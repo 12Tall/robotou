@@ -137,6 +137,25 @@ impl SealKey {
         };
         serde_json::to_string_pretty(&backup).expect("plain struct serialises")
     }
+
+    /// Verifies `password` directly by deriving the Argon2id key with this seal's salt and cost,
+    /// without consulting any keyring or cached passphrase.
+    pub fn verify_passphrase(&self, password: &str) -> Result<(), Error> {
+        let derived = Self::derive(password, self.salt, self.cost)?;
+        if ct_eq(&self.key, &derived.key) {
+            Ok(())
+        } else {
+            Err(Error::WrongPassword)
+        }
+    }
+}
+
+fn ct_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
 }
 
 /// Whether `text` looks like an encrypted export (rather than a list of URIs).
@@ -223,5 +242,19 @@ mod tests {
         v["version"] = 2.into();
         assert!(matches!(open(&v.to_string(), "pw"), Err(Error::Version(2))));
         assert!(!is_encrypted("otpauth://totp/a?secret=JBSWY3DP"));
+    }
+
+    #[test]
+    fn verify_passphrase_checks_against_derived_key() {
+        let seal = SealKey::new("secret phrase", Cost::MIN).unwrap();
+        assert!(seal.verify_passphrase("secret phrase").is_ok());
+        assert!(matches!(
+            seal.verify_passphrase("wrong phrase"),
+            Err(Error::WrongPassword)
+        ));
+        assert!(matches!(
+            seal.verify_passphrase(""),
+            Err(Error::WrongPassword)
+        ));
     }
 }

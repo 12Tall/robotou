@@ -50,11 +50,47 @@ pub enum Language {
     Toml,
     Bash,
     Markdown,
+    /// JavaScript, JSX included.
+    JavaScript,
+    TypeScript,
+    Tsx,
+    /// HTML, with the JavaScript and CSS of its `<script>` and `<style>` elements.
+    Html,
+    Css,
+    Go,
+    C,
+    Cpp,
+    Java,
+    Yaml,
+    Lua,
+    CSharp,
     /// Unified diff text, highlighted line by line.
     Diff,
     /// SQL (SQLite's dialect), highlighted by a small lexer: no grammar is bundled.
     Sql,
 }
+
+/// The languages with a tree-sitter grammar, in the order of their [`CONFIGS`] cells.
+const GRAMMARS: [Language; 18] = [
+    Language::Rust,
+    Language::Python,
+    Language::Json,
+    Language::Toml,
+    Language::Bash,
+    Language::Markdown,
+    Language::JavaScript,
+    Language::TypeScript,
+    Language::Tsx,
+    Language::Html,
+    Language::Css,
+    Language::Go,
+    Language::C,
+    Language::Cpp,
+    Language::Java,
+    Language::Yaml,
+    Language::Lua,
+    Language::CSharp,
+];
 
 impl Language {
     /// The language for a file name, judged by its extension.
@@ -67,11 +103,23 @@ impl Language {
     pub fn from_extension(ext: &str) -> Option<Language> {
         match ext {
             "rs" => Some(Language::Rust),
-            "py" => Some(Language::Python),
+            "py" | "pyi" => Some(Language::Python),
             "json" => Some(Language::Json),
             "toml" => Some(Language::Toml),
             "sh" | "bash" => Some(Language::Bash),
             "md" | "markdown" => Some(Language::Markdown),
+            "js" | "mjs" | "cjs" | "jsx" => Some(Language::JavaScript),
+            "ts" | "mts" | "cts" => Some(Language::TypeScript),
+            "tsx" => Some(Language::Tsx),
+            "html" | "htm" | "xhtml" => Some(Language::Html),
+            "css" => Some(Language::Css),
+            "go" => Some(Language::Go),
+            "c" | "h" => Some(Language::C),
+            "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" => Some(Language::Cpp),
+            "java" => Some(Language::Java),
+            "yaml" | "yml" => Some(Language::Yaml),
+            "lua" => Some(Language::Lua),
+            "cs" => Some(Language::CSharp),
             "diff" | "patch" => Some(Language::Diff),
             "sql" => Some(Language::Sql),
             _ => None,
@@ -87,9 +135,36 @@ impl Language {
             Language::Toml => "toml",
             Language::Bash => "bash",
             Language::Markdown => "markdown",
+            Language::JavaScript => "javascript",
+            Language::TypeScript => "typescript",
+            Language::Tsx => "tsx",
+            Language::Html => "html",
+            Language::Css => "css",
+            Language::Go => "go",
+            Language::C => "c",
+            Language::Cpp => "cpp",
+            Language::Java => "java",
+            Language::Yaml => "yaml",
+            Language::Lua => "lua",
+            Language::CSharp => "csharp",
             Language::Diff => "diff",
             Language::Sql => "sql",
         }
+    }
+
+    /// The language an injection names (`#set! injection.language "javascript"`), when it has
+    /// a grammar here.
+    fn injected(name: &str) -> Option<Language> {
+        GRAMMARS
+            .into_iter()
+            .find(|lang| lang.name() == name)
+            .or(match name {
+                "js" => Some(Language::JavaScript),
+                "ts" => Some(Language::TypeScript),
+                "sh" => Some(Language::Bash),
+                "c_sharp" => Some(Language::CSharp),
+                _ => None,
+            })
     }
 }
 
@@ -97,58 +172,128 @@ impl Language {
 /// sorted by start and do not overlap.
 pub type Span = (Range<usize>, &'static str);
 
-static RUST: OnceLock<HighlightConfiguration> = OnceLock::new();
-static PYTHON: OnceLock<HighlightConfiguration> = OnceLock::new();
-static JSON: OnceLock<HighlightConfiguration> = OnceLock::new();
-static TOML: OnceLock<HighlightConfiguration> = OnceLock::new();
-static BASH: OnceLock<HighlightConfiguration> = OnceLock::new();
-static MARKDOWN: OnceLock<HighlightConfiguration> = OnceLock::new();
+static CONFIGS: [OnceLock<HighlightConfiguration>; GRAMMARS.len()] =
+    [const { OnceLock::new() }; GRAMMARS.len()];
 
-/// The compiled configuration of a tree-sitter language, built on first use.
-/// Diff has no grammar and returns `None`.
-fn config(lang: Language) -> Option<&'static HighlightConfiguration> {
-    let (cell, name, grammar, query) = match lang {
+/// A grammar, its highlight query and its injections query. TypeScript and C++ extend the
+/// queries of JavaScript and C, as their grammars' own `tree-sitter.json` composes them.
+fn grammar(lang: Language) -> Option<(tree_sitter::Language, String, &'static str)> {
+    use tree_sitter_javascript as js;
+    let joined = |parts: &[&str]| parts.join("\n");
+    Some(match lang {
         Language::Rust => (
-            &RUST,
-            "rust",
             tree_sitter_rust::LANGUAGE.into(),
-            tree_sitter_rust::HIGHLIGHTS_QUERY,
+            tree_sitter_rust::HIGHLIGHTS_QUERY.into(),
+            tree_sitter_rust::INJECTIONS_QUERY,
         ),
         Language::Python => (
-            &PYTHON,
-            "python",
             tree_sitter_python::LANGUAGE.into(),
-            tree_sitter_python::HIGHLIGHTS_QUERY,
+            tree_sitter_python::HIGHLIGHTS_QUERY.into(),
+            "",
         ),
         Language::Json => (
-            &JSON,
-            "json",
             tree_sitter_json::LANGUAGE.into(),
-            tree_sitter_json::HIGHLIGHTS_QUERY,
+            tree_sitter_json::HIGHLIGHTS_QUERY.into(),
+            "",
         ),
         Language::Toml => (
-            &TOML,
-            "toml",
             tree_sitter_toml_ng::LANGUAGE.into(),
-            tree_sitter_toml_ng::HIGHLIGHTS_QUERY,
+            tree_sitter_toml_ng::HIGHLIGHTS_QUERY.into(),
+            "",
         ),
         Language::Bash => (
-            &BASH,
-            "bash",
             tree_sitter_bash::LANGUAGE.into(),
-            tree_sitter_bash::HIGHLIGHT_QUERY,
+            tree_sitter_bash::HIGHLIGHT_QUERY.into(),
+            "",
         ),
         Language::Markdown => (
-            &MARKDOWN,
-            "markdown",
             tree_sitter_md::LANGUAGE.into(),
-            tree_sitter_md::HIGHLIGHT_QUERY_BLOCK,
+            tree_sitter_md::HIGHLIGHT_QUERY_BLOCK.into(),
+            "",
+        ),
+        Language::JavaScript => (
+            js::LANGUAGE.into(),
+            joined(&[js::HIGHLIGHT_QUERY, js::JSX_HIGHLIGHT_QUERY]),
+            js::INJECTIONS_QUERY,
+        ),
+        Language::TypeScript => (
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            joined(&[
+                js::HIGHLIGHT_QUERY,
+                tree_sitter_typescript::HIGHLIGHTS_QUERY,
+            ]),
+            js::INJECTIONS_QUERY,
+        ),
+        Language::Tsx => (
+            tree_sitter_typescript::LANGUAGE_TSX.into(),
+            joined(&[
+                js::HIGHLIGHT_QUERY,
+                js::JSX_HIGHLIGHT_QUERY,
+                tree_sitter_typescript::HIGHLIGHTS_QUERY,
+            ]),
+            js::INJECTIONS_QUERY,
+        ),
+        Language::Html => (
+            tree_sitter_html::LANGUAGE.into(),
+            tree_sitter_html::HIGHLIGHTS_QUERY.into(),
+            tree_sitter_html::INJECTIONS_QUERY,
+        ),
+        Language::Css => (
+            tree_sitter_css::LANGUAGE.into(),
+            tree_sitter_css::HIGHLIGHTS_QUERY.into(),
+            "",
+        ),
+        Language::Go => (
+            tree_sitter_go::LANGUAGE.into(),
+            tree_sitter_go::HIGHLIGHTS_QUERY.into(),
+            "",
+        ),
+        Language::C => (
+            tree_sitter_c::LANGUAGE.into(),
+            tree_sitter_c::HIGHLIGHT_QUERY.into(),
+            "",
+        ),
+        Language::Cpp => (
+            tree_sitter_cpp::LANGUAGE.into(),
+            joined(&[
+                tree_sitter_c::HIGHLIGHT_QUERY,
+                tree_sitter_cpp::HIGHLIGHT_QUERY,
+            ]),
+            "",
+        ),
+        Language::Java => (
+            tree_sitter_java::LANGUAGE.into(),
+            tree_sitter_java::HIGHLIGHTS_QUERY.into(),
+            "",
+        ),
+        Language::Yaml => (
+            tree_sitter_yaml::LANGUAGE.into(),
+            tree_sitter_yaml::HIGHLIGHTS_QUERY.into(),
+            "",
+        ),
+        Language::Lua => (
+            tree_sitter_lua::LANGUAGE.into(),
+            tree_sitter_lua::HIGHLIGHTS_QUERY.into(),
+            tree_sitter_lua::INJECTIONS_QUERY,
+        ),
+        Language::CSharp => (
+            tree_sitter_c_sharp::LANGUAGE.into(),
+            tree_sitter_c_sharp::HIGHLIGHTS_QUERY.into(),
+            "",
         ),
         Language::Diff | Language::Sql => return None,
-    };
-    Some(cell.get_or_init(|| {
-        let mut config = HighlightConfiguration::new(grammar, name, query, "", "")
-            .expect("bundled highlight query must compile");
+    })
+}
+
+/// The compiled configuration of a tree-sitter language, built on first use.
+/// Diff and SQL have no grammar and return `None`.
+fn config(lang: Language) -> Option<&'static HighlightConfiguration> {
+    let index = GRAMMARS.iter().position(|known| *known == lang)?;
+    let (language, highlights, injections) = grammar(lang)?;
+    Some(CONFIGS[index].get_or_init(|| {
+        let mut config =
+            HighlightConfiguration::new(language, lang.name(), &highlights, injections, "")
+                .expect("bundled highlight query must compile");
         config.configure(CAPTURE_NAMES);
         config
     }))
@@ -164,11 +309,12 @@ pub fn highlight(lang: Language, text: &str) -> Vec<Span> {
         Language::Sql => return sql_spans(text),
         _ => {}
     }
-    let Some(config) = config(lang) else {
+    let Some(root_config) = config(lang) else {
         return Vec::new();
     };
     let mut highlighter = Highlighter::new();
-    let Ok(events) = highlighter.highlight(config, text.as_bytes(), None, |_| None) else {
+    let injected = |name: &str| Language::injected(name).and_then(config);
+    let Ok(events) = highlighter.highlight(root_config, text.as_bytes(), None, injected) else {
         return Vec::new();
     };
     // Each start pushes the capture it opens; the innermost (last) one colours the source.

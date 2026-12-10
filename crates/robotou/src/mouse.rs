@@ -79,6 +79,10 @@ impl App {
             self.handle_jobs_mouse(ev);
             return;
         }
+        if matches!(self.mode, Mode::Metrics(_)) {
+            self.handle_metrics_card_mouse(ev);
+            return;
+        }
         if ev.kind == MouseEventKind::Down(MouseButton::Left)
             && matches!(self.mode, Mode::Normal)
             && self.click_status(ev)

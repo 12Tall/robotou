@@ -1,10 +1,13 @@
 //! Reading messages: the line a list shows for each, and a whole message as text with its
 //! attachments. HTML-only mail is shown as text.
 
+use std::collections::HashSet;
+
 use mail_parser::{AddressList, MessageParser};
+use serde::{Deserialize, Serialize};
 
 /// One line of a message list.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
     pub uid: u32,
     /// The sender's name, else address.
@@ -16,6 +19,97 @@ pub struct Summary {
     pub flagged: bool,
     pub answered: bool,
     pub size: u32,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    #[serde(default)]
+    pub in_reply_to: Option<String>,
+    #[serde(default)]
+    pub references: Vec<String>,
+    #[serde(default)]
+    pub has_attachments: bool,
+}
+
+/// Filter criteria for IMAP server-side search and local list filtering.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchFilter {
+    /// Free-text query matching subject, sender, recipients, or body text.
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub subject: Option<String>,
+    #[serde(default)]
+    pub unread_only: bool,
+    #[serde(default)]
+    pub starred_only: bool,
+    #[serde(default)]
+    pub has_attachment: bool,
+}
+
+impl SearchFilter {
+    /// Whether no filter criteria are set.
+    pub fn is_empty(&self) -> bool {
+        self.query.trim().is_empty()
+            && self.from.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.subject.as_deref().is_none_or(|s| s.trim().is_empty())
+            && !self.unread_only
+            && !self.starred_only
+            && !self.has_attachment
+    }
+}
+
+/// Pure client-side check for whether `summary` matches `filter`.
+pub fn matches_summary(summary: &Summary, filter: &SearchFilter) -> bool {
+    if filter.unread_only && summary.seen {
+        return false;
+    }
+    if filter.starred_only && !summary.flagged {
+        return false;
+    }
+    if filter.has_attachment && !summary.has_attachments {
+        return false;
+    }
+    if let Some(from) = filter
+        .from
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !contains_case_insensitive(&summary.from, from) {
+            return false;
+        }
+    }
+    if let Some(subject) = filter
+        .subject
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !contains_case_insensitive(&summary.subject, subject) {
+            return false;
+        }
+    }
+    let query = filter.query.trim();
+    query.is_empty()
+        || contains_case_insensitive(&summary.subject, query)
+        || contains_case_insensitive(&summary.from, query)
+}
+
+fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+/// Returns messages in `current` that are unread (`!seen`) and whose UID was not in
+/// `previous_uids`, preserving their order in `current`.
+pub fn diff_new_unread<'a>(
+    previous_uids: &HashSet<u32>,
+    current: &'a [Summary],
+) -> Vec<&'a Summary> {
+    current
+        .iter()
+        .filter(|summary| !summary.seen && !previous_uids.contains(&summary.uid))
+        .collect()
 }
 
 /// An address as `Name <addr>`, or the address alone.
@@ -58,11 +152,13 @@ pub struct Message {
     pub from: Vec<Mailbox>,
     pub to: Vec<Mailbox>,
     pub cc: Vec<Mailbox>,
+    pub bcc: Vec<Mailbox>,
     pub reply_to: Vec<Mailbox>,
     pub subject: String,
     /// The Date header as written (RFC 822 form), empty when missing.
     pub date: String,
     pub message_id: Option<String>,
+    pub in_reply_to: Option<String>,
     pub references: Vec<String>,
     /// The text body, or the HTML body as text.
     pub text: String,
@@ -91,6 +187,10 @@ pub fn parse(raw: &[u8]) -> Message {
             ..Message::default()
         };
     };
+    let in_reply_to = m
+        .in_reply_to()
+        .and_then(|l| l.iter().next())
+        .map(str::to_string);
     let references: Vec<String> = m
         .references()
         .map(|l| l.iter().map(str::to_string).collect())
@@ -103,10 +203,12 @@ pub fn parse(raw: &[u8]) -> Message {
         from: mailboxes(m.from()),
         to: mailboxes(m.to()),
         cc: mailboxes(m.cc()),
+        bcc: mailboxes(m.bcc()),
         reply_to: mailboxes(m.reply_to()),
         subject: m.subject().unwrap_or_default().to_string(),
         date: m.date().map(|d| d.to_rfc822()).unwrap_or_default(),
         message_id: m.message_id().map(str::to_string),
+        in_reply_to,
         references,
         text: text.replace("\r\n", "\n"),
         attachments: m
@@ -137,10 +239,29 @@ pub fn attachment(raw: &[u8], index: usize) -> Option<Vec<u8>> {
     bytes
 }
 
+/// Whether top-level MIME headers indicate the message carries attachments.
+fn header_has_attachments(message: &mail_parser::Message<'_>) -> bool {
+    if let Some(disposition) = message.content_disposition() {
+        if disposition.ctype().eq_ignore_ascii_case("attachment") {
+            return true;
+        }
+    }
+    if let Some(content_type) = message.content_type() {
+        let ctype = content_type.ctype();
+        if ctype.eq_ignore_ascii_case("multipart") {
+            return content_type
+                .subtype()
+                .is_some_and(|sub| sub.eq_ignore_ascii_case("mixed"));
+        }
+        return !ctype.eq_ignore_ascii_case("text");
+    }
+    false
+}
+
 /// The list line of a message from its header bytes and flags.
 pub fn summary(uid: u32, header: &[u8], flags: &[&str], size: u32) -> Summary {
     let m = MessageParser::default().parse_headers(header);
-    let (from, subject, date) = match &m {
+    let (from, subject, date, message_id, in_reply_to, references, has_attachments) = match &m {
         Some(m) => (
             mailboxes(m.from())
                 .first()
@@ -148,6 +269,14 @@ pub fn summary(uid: u32, header: &[u8], flags: &[&str], size: u32) -> Summary {
                 .unwrap_or_default(),
             m.subject().unwrap_or_default().to_string(),
             m.date().map(|d| d.to_timestamp()).unwrap_or(0),
+            m.message_id().map(str::to_string),
+            m.in_reply_to()
+                .and_then(|l| l.iter().next())
+                .map(str::to_string),
+            m.references()
+                .map(|l| l.iter().map(str::to_string).collect())
+                .unwrap_or_default(),
+            header_has_attachments(m),
         ),
         None => Default::default(),
     };
@@ -161,6 +290,10 @@ pub fn summary(uid: u32, header: &[u8], flags: &[&str], size: u32) -> Summary {
         flagged: has("\\Flagged"),
         answered: has("\\Answered"),
         size,
+        message_id,
+        in_reply_to,
+        references,
+        has_attachments,
     }
 }
 
@@ -302,6 +435,75 @@ mod tests {
         assert_eq!(s.subject, "Café plans");
         assert!(s.seen && s.answered && !s.flagged);
         assert_eq!(s.date, 1_796_292_000);
+        assert_eq!(s.message_id.as_deref(), Some("m2@example.com"));
+        assert_eq!(s.references, ["m0@example.com", "m1@example.com"]);
+        assert!(s.has_attachments);
+
+        let reply_hdr = "From: Bob <bob@example.com>\r\n\
+            Subject: Re: Café plans\r\n\
+            Message-ID: <m3@example.com>\r\n\
+            In-Reply-To: <m2@example.com>\r\n\
+            Content-Type: text/plain; charset=utf-8\r\n\r\n";
+        let r = summary(8, reply_hdr.as_bytes(), &[], 200);
+        assert_eq!(r.in_reply_to.as_deref(), Some("m2@example.com"));
+        assert!(!r.has_attachments);
+    }
+
+    #[test]
+    fn matches_summary_and_unread_diff_work() {
+        let s1 = Summary {
+            uid: 10,
+            from: "Alice".into(),
+            subject: "Quarterly Café Report".into(),
+            seen: false,
+            flagged: true,
+            has_attachments: true,
+            ..Summary::default()
+        };
+        let s2 = Summary {
+            uid: 11,
+            from: "Bob".into(),
+            subject: "Lunch".into(),
+            seen: true,
+            flagged: false,
+            has_attachments: false,
+            ..Summary::default()
+        };
+        let s3 = Summary {
+            uid: 12,
+            from: "Carol".into(),
+            subject: "Follow up".into(),
+            seen: false,
+            flagged: false,
+            has_attachments: false,
+            ..Summary::default()
+        };
+
+        assert!(SearchFilter::default().is_empty());
+        assert!(matches_summary(&s1, &SearchFilter::default()));
+
+        let f = SearchFilter {
+            query: "café".into(),
+            from: Some("ali".into()),
+            subject: Some("report".into()),
+            unread_only: true,
+            starred_only: true,
+            has_attachment: true,
+        };
+        assert!(!f.is_empty());
+        assert!(matches_summary(&s1, &f));
+        assert!(!matches_summary(&s2, &f));
+        assert!(!matches_summary(&s3, &f));
+
+        let roundtrip: SearchFilter =
+            serde_json::from_str(&serde_json::to_string(&f).unwrap()).unwrap();
+        assert_eq!(roundtrip, f);
+
+        let prev: HashSet<u32> = [10, 11].into_iter().collect();
+        let current = [s3.clone(), s2.clone(), s1.clone()];
+        let new_unread = diff_new_unread(&prev, &current);
+        assert_eq!(new_unread.len(), 1);
+        assert_eq!(new_unread[0].uid, 12);
     }
 
     #[test]

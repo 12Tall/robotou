@@ -311,7 +311,7 @@ fn a_waiting_debug_session_is_in_the_status_with_the_editor_focused() {
     lost.store(true, Ordering::SeqCst);
     app.tick();
     let shown = screen(&mut app);
-    let status = shown.lines().last().unwrap_or_default();
+    let status = shown.lines().rev().nth(1).unwrap_or_default();
     assert!(status.contains("debug waiting"), "{status}");
     app.debug.session.as_mut().unwrap().stop();
 }

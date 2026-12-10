@@ -1,0 +1,1505 @@
+//! Live target-host telemetry for the second row of the status bar, its tooltip breakdown,
+//! and the upward Host Monitor detail card.
+
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::Frame;
+use robotou_core::hitmap::contains;
+use robotou_core::i18n::tr;
+use robotou_core::t;
+use robotou_remote::ConnectionState;
+use robotou_server::metrics::MetricsSampler;
+use robotou_server::HostMetrics;
+use unicode_width::UnicodeWidthStr;
+
+use crate::app::App;
+use crate::modes::Mode;
+
+/// Minimum and maximum polling interval in seconds (`[ui] status_metrics_interval`).
+pub const MIN_INTERVAL_SECS: u64 = 1;
+pub const MAX_INTERVAL_SECS: u64 = 60;
+pub const DEFAULT_INTERVAL_SECS: u64 = 2;
+
+/// User configuration for status bar telemetry (`[ui] status_metrics*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusMetricsConfig {
+    pub enabled: bool,
+    pub interval_secs: u64,
+    pub cpu: bool,
+    pub mem: bool,
+    pub io: bool,
+    pub net: bool,
+    pub battery: bool,
+    pub rtt: bool,
+}
+
+impl Default for StatusMetricsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_secs: DEFAULT_INTERVAL_SECS,
+            cpu: true,
+            mem: true,
+            io: true,
+            net: true,
+            battery: true,
+            rtt: true,
+        }
+    }
+}
+
+/// One collected telemetry reading for the active workspace's target host.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TelemetrySnapshot {
+    pub metrics: HostMetrics,
+    /// Measured RPC RTT for remote hosts; always `None` on local workspaces.
+    pub rtt: Option<Duration>,
+    /// True when sampled from a remote target host.
+    pub remote: bool,
+    /// Target host label (`"local"` or the remote destination).
+    pub target: String,
+    /// When the sample was collected.
+    pub collected_at: Instant,
+}
+
+/// Whether the active target server advertises `CAN_METRICS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MetricsSupport {
+    #[default]
+    Unknown,
+    Supported,
+    Unsupported,
+}
+
+enum PollOutcome {
+    Sample(Box<TelemetrySnapshot>),
+    Unsupported,
+    Unavailable,
+}
+
+/// Background telemetry polling state owned by [`App`].
+pub struct MetricsPoll {
+    pub config: StatusMetricsConfig,
+    pub snapshot: Option<TelemetrySnapshot>,
+    pub support: MetricsSupport,
+    target_key: String,
+    link_generation: u64,
+    asking: Option<(String, Receiver<PollOutcome>)>,
+    asked: Option<Instant>,
+    local_sampler: Arc<Mutex<Option<MetricsSampler>>>,
+}
+
+impl Default for MetricsPoll {
+    fn default() -> Self {
+        Self {
+            config: StatusMetricsConfig::default(),
+            snapshot: None,
+            support: MetricsSupport::Unknown,
+            target_key: String::from("local"),
+            link_generation: 0,
+            asking: None,
+            asked: None,
+            local_sampler: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+/// State of the upward Host Monitor detail card (`Mode::Metrics`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MetricsCardState {
+    /// Selected footer action: `0` = Refresh now, `1` = Settings….
+    pub selected: usize,
+    /// Screen column where the user clicked on the status bar.
+    pub anchor: (u16, u16),
+}
+
+/// Remote latency quality band for display and coloring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RttQuality {
+    Good,
+    Fair,
+    Poor,
+    Degraded,
+}
+
+impl RttQuality {
+    pub fn from_rtt(rtt: Duration) -> Self {
+        let ms = rtt.as_millis();
+        if ms < 60 {
+            Self::Good
+        } else if ms < 200 {
+            Self::Fair
+        } else {
+            Self::Poor
+        }
+    }
+
+    pub fn color(self) -> Color {
+        match self {
+            Self::Good => Color::Green,
+            Self::Fair => Color::Yellow,
+            Self::Poor | Self::Degraded => Color::Red,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Good => tr("good"),
+            Self::Fair => tr("fair"),
+            Self::Poor => tr("poor"),
+            Self::Degraded => tr("degraded"),
+        }
+    }
+}
+
+/// Formats a bytes/sec rate compactly (`0B`, `45K`, `1.2M`, `2.4G`).
+pub fn format_rate(bps: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bps < 1024 {
+        format!("{bps}B")
+    } else if (bps as f64) < MIB {
+        let k = bps as f64 / KIB;
+        if k >= 10.0 {
+            format!("{k:.0}K")
+        } else {
+            format!("{k:.1}K")
+        }
+    } else if (bps as f64) < GIB {
+        let m = bps as f64 / MIB;
+        if m >= 10.0 {
+            format!("{m:.0}M")
+        } else {
+            format!("{m:.1}M")
+        }
+    } else {
+        let g = bps as f64 / GIB;
+        format!("{g:.1}G")
+    }
+}
+
+/// Formats memory used/total compactly for the status bar (`MEM 6.2/16G`, `MEM 512/1024M`).
+pub fn format_mem(used: u64, total: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if (total as f64) >= GIB {
+        let u = used as f64 / GIB;
+        let t = total as f64 / GIB;
+        let total_s = if (t - t.round()).abs() < 0.05 {
+            format!("{t:.0}")
+        } else {
+            format!("{t:.1}")
+        };
+        format!("MEM {u:.1}/{total_s}G")
+    } else if (total as f64) >= MIB {
+        let u = used as f64 / MIB;
+        let t = total as f64 / MIB;
+        format!("MEM {u:.0}/{t:.0}M")
+    } else if (total as f64) >= KIB {
+        let u = used as f64 / KIB;
+        let t = total as f64 / KIB;
+        format!("MEM {u:.0}/{t:.0}K")
+    } else {
+        format!("MEM {used}/{total}B")
+    }
+}
+
+/// Formats memory used/total with units and percent for tooltips and the detail card.
+pub fn format_mem_detail(used: u64, total: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let pct = mem_percent(used, total);
+    if (total as f64) >= GIB {
+        format!(
+            "{:.1} GiB / {:.1} GiB ({pct}%)",
+            used as f64 / GIB,
+            total as f64 / GIB
+        )
+    } else if (total as f64) >= MIB {
+        format!(
+            "{:.0} MiB / {:.0} MiB ({pct}%)",
+            used as f64 / MIB,
+            total as f64 / MIB
+        )
+    } else {
+        format!("{used} B / {total} B ({pct}%)")
+    }
+}
+
+pub fn mem_percent(used: u64, total: u64) -> u32 {
+    if total == 0 {
+        return 0;
+    }
+    ((used as f64 / total as f64) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u32
+}
+
+/// Formats uptime seconds concisely (`3d 4h 12m`, `4h 12m`, `12m`, `45s`).
+pub fn format_uptime(secs: u64) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    if days > 0 {
+        format!("{days}d {hours}h {mins}m")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else if mins > 0 {
+        format!("{mins}m")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// One metric pill segment rendered in Row 2's telemetry cluster.
+#[derive(Debug, Clone)]
+pub struct MetricSegment {
+    /// Lower number = higher priority (kept longer on narrow terminals).
+    pub priority: u8,
+    pub text: String,
+    pub style: Style,
+    /// Optional shorter form used when width is tight before dropping segments.
+    pub compact: Option<String>,
+}
+
+impl App {
+    /// Target key and current link generation for telemetry invalidation.
+    fn metrics_target(&self) -> (String, bool, u64) {
+        if let Some(ws) = &self.remote.workspace {
+            let gen = ws
+                .host_link()
+                .map(|l| l.generation())
+                .or_else(|| self.remote.connection.as_ref().map(|c| c.generation()))
+                .unwrap_or(0);
+            (ws.destination.clone(), true, gen)
+        } else {
+            let gen = self
+                .local_link
+                .as_ref()
+                .map(|l| l.generation())
+                .unwrap_or(0);
+            (String::from("local"), false, gen)
+        }
+    }
+
+    /// Whether the active remote connection is degraded or not connected.
+    pub(crate) fn remote_connection_degraded(&self) -> bool {
+        if self.remote.workspace.is_none() {
+            return false;
+        }
+        !self
+            .remote
+            .connection
+            .as_ref()
+            .is_some_and(|c| matches!(c.state(), ConnectionState::Connected(_)))
+    }
+
+    /// Current remote latency quality band, including [`RttQuality::Degraded`] when the
+    /// remote connection is offline or reconnecting.
+    pub(crate) fn remote_rtt_quality(&self, rtt: Option<Duration>) -> Option<RttQuality> {
+        if self.remote_connection_degraded() {
+            Some(RttQuality::Degraded)
+        } else {
+            rtt.map(RttQuality::from_rtt)
+        }
+    }
+
+    /// Applies updated `[ui] status_metrics*` configuration live.
+    pub(crate) fn apply_status_metrics_config(&mut self, config: StatusMetricsConfig) {
+        let changed = self.metrics.config != config;
+        self.metrics.config = config;
+        if !config.enabled {
+            self.metrics.asking = None;
+            self.metrics.asked = None;
+        } else if changed {
+            self.metrics.asked = None;
+        }
+        if changed {
+            self.redraw = true;
+        }
+    }
+
+    /// Forces an immediate background telemetry refresh on the next tick.
+    pub(crate) fn refresh_host_metrics(&mut self) {
+        self.metrics.asked = None;
+        self.metrics.support = MetricsSupport::Unknown;
+        self.redraw = true;
+    }
+
+    /// Polls target-host telemetry without blocking the UI thread.
+    /// Returns `true` when telemetry state changed and the screen should redraw.
+    pub(crate) fn poll_host_metrics(&mut self) -> bool {
+        let (target_key, is_remote, generation) = self.metrics_target();
+        let mut dirty = false;
+
+        if self.metrics.target_key != target_key
+            || (is_remote && self.metrics.link_generation != generation)
+        {
+            self.metrics.target_key = target_key.clone();
+            self.metrics.link_generation = generation;
+            self.metrics.snapshot = None;
+            self.metrics.support = MetricsSupport::Unknown;
+            self.metrics.asking = None;
+            self.metrics.asked = None;
+            dirty = true;
+        }
+
+        if !self.metrics.config.enabled {
+            self.metrics.asking = None;
+            return dirty;
+        }
+
+        if let Some((asked_for, rx)) = &self.metrics.asking {
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    let matches_target = *asked_for == target_key;
+                    self.metrics.asking = None;
+                    if matches_target {
+                        match outcome {
+                            PollOutcome::Sample(snap) => {
+                                self.metrics.support = MetricsSupport::Supported;
+                                self.metrics.snapshot = Some(*snap);
+                                dirty = true;
+                            }
+                            PollOutcome::Unsupported => {
+                                if self.metrics.support != MetricsSupport::Unsupported
+                                    || self.metrics.snapshot.is_some()
+                                {
+                                    self.metrics.support = MetricsSupport::Unsupported;
+                                    self.metrics.snapshot = None;
+                                    dirty = true;
+                                }
+                            }
+                            PollOutcome::Unavailable => {}
+                        }
+                    }
+                    return dirty;
+                }
+                Err(TryRecvError::Empty) => return dirty,
+                Err(TryRecvError::Disconnected) => self.metrics.asking = None,
+            }
+        }
+
+        if is_remote && self.metrics.support == MetricsSupport::Unsupported {
+            return dirty;
+        }
+
+        let interval = Duration::from_secs(
+            self.metrics
+                .config
+                .interval_secs
+                .clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS),
+        );
+        if self.metrics.asked.is_some_and(|at| at.elapsed() < interval) {
+            return dirty;
+        }
+        self.metrics.asked = Some(Instant::now());
+
+        if is_remote {
+            let client = self
+                .remote
+                .workspace
+                .as_ref()
+                .and_then(|ws| ws.host_link())
+                .or_else(|| self.remote.connection.as_ref().and_then(|c| c.link()))
+                .and_then(|link| link.connected());
+            let Some(client) = client else {
+                return dirty;
+            };
+            let (tx, rx) = channel();
+            let dest = target_key.clone();
+            std::thread::spawn(move || {
+                let outcome = if !client.supports_metrics() {
+                    PollOutcome::Unsupported
+                } else {
+                    match client.metrics() {
+                        Ok(Some((metrics, rtt))) => {
+                            PollOutcome::Sample(Box::new(TelemetrySnapshot {
+                                metrics,
+                                rtt: Some(rtt),
+                                remote: true,
+                                target: dest,
+                                collected_at: Instant::now(),
+                            }))
+                        }
+                        Ok(None) => PollOutcome::Unsupported,
+                        Err(_) => PollOutcome::Unavailable,
+                    }
+                };
+                let _ = tx.send(outcome);
+            });
+            self.metrics.asking = Some((target_key, rx));
+        } else {
+            let client = self
+                .local_link
+                .as_ref()
+                .and_then(|link| link.connected())
+                .filter(|c| c.supports_metrics());
+            let sampler = Arc::clone(&self.metrics.local_sampler);
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                let sampled = client
+                    .and_then(|c| c.metrics().ok().flatten().map(|(m, _)| m))
+                    .unwrap_or_else(|| {
+                        let mut guard = sampler.lock().unwrap_or_else(|e| e.into_inner());
+                        let fresh = guard.is_none();
+                        let s = guard.get_or_insert_with(MetricsSampler::new);
+                        if fresh {
+                            // One short baseline delay on the background worker so the very first
+                            // sample already includes CPU and I/O deltas without blocking the UI.
+                            std::thread::sleep(Duration::from_millis(60));
+                        }
+                        s.sample()
+                    });
+                let _ = tx.send(PollOutcome::Sample(Box::new(TelemetrySnapshot {
+                    metrics: sampled,
+                    rtt: None,
+                    remote: false,
+                    target: String::from("local"),
+                    collected_at: Instant::now(),
+                })));
+            });
+            self.metrics.asking = Some((target_key, rx));
+        }
+
+        dirty
+    }
+
+    /// Builds ordered metric segments for Row 2 right side according to settings and workspace mode.
+    pub(crate) fn status_metric_segments(&self, base: Style) -> Vec<MetricSegment> {
+        let cfg = self.metrics.config;
+        if !cfg.enabled {
+            return Vec::new();
+        }
+        let is_remote = self.remote.workspace.is_some();
+        if is_remote && self.metrics.support == MetricsSupport::Unsupported {
+            return Vec::new();
+        }
+        let snap = self
+            .metrics
+            .snapshot
+            .as_ref()
+            .filter(|s| s.remote == is_remote);
+
+        let mut segments = Vec::new();
+
+        if let Some(snap) = snap {
+            let m = &snap.metrics;
+            if cfg.cpu {
+                if let Some(pct) = m.cpu_percent {
+                    let rounded = pct.clamp(0.0, 100.0).round() as u32;
+                    let style = if pct >= 90.0 {
+                        base.fg(Color::Red).add_modifier(Modifier::BOLD)
+                    } else if pct >= 75.0 {
+                        base.fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                    } else {
+                        base.fg(Color::Green)
+                    };
+                    segments.push(MetricSegment {
+                        priority: 1,
+                        text: format!("CPU {rounded}%"),
+                        style,
+                        compact: None,
+                    });
+                }
+            }
+
+            if cfg.mem {
+                if let (Some(used), Some(total)) = (m.mem_used_bytes, m.mem_total_bytes) {
+                    if total > 0 {
+                        let pct = mem_percent(used, total);
+                        let style = if pct >= 90 {
+                            base.fg(Color::Red).add_modifier(Modifier::BOLD)
+                        } else if pct >= 80 {
+                            base.fg(Color::Yellow)
+                        } else {
+                            base.fg(Color::White)
+                        };
+                        segments.push(MetricSegment {
+                            priority: 2,
+                            text: format_mem(used, total),
+                            style,
+                            compact: Some(format!("MEM {pct}%")),
+                        });
+                    }
+                }
+            }
+
+            if cfg.io && (m.disk_read_bps.is_some() || m.disk_write_bps.is_some()) {
+                let r = format_rate(m.disk_read_bps.unwrap_or(0));
+                let w = format_rate(m.disk_write_bps.unwrap_or(0));
+                segments.push(MetricSegment {
+                    priority: 6,
+                    text: format!("R {r} W {w}"),
+                    style: base.fg(Color::Gray),
+                    compact: None,
+                });
+            }
+
+            if cfg.net && (m.net_rx_bps.is_some() || m.net_tx_bps.is_some()) {
+                let rx = format_rate(m.net_rx_bps.unwrap_or(0));
+                let tx = format_rate(m.net_tx_bps.unwrap_or(0));
+                segments.push(MetricSegment {
+                    priority: 5,
+                    text: format!("↓{rx} ↑{tx}"),
+                    style: base.fg(Color::Cyan),
+                    compact: None,
+                });
+            }
+        }
+
+        // Remote connection latency & quality: ONLY shown on remote workspaces; hidden on local.
+        if is_remote && cfg.rtt {
+            let rtt = snap.and_then(|s| s.rtt);
+            if let Some(quality) = self.remote_rtt_quality(rtt) {
+                let mut style = base.fg(quality.color());
+                if matches!(quality, RttQuality::Poor | RttQuality::Degraded) {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                let text = match quality {
+                    RttQuality::Degraded => format!("● {}", tr("offline")),
+                    _ => format!("● RTT {}ms", rtt.unwrap_or_default().as_millis()),
+                };
+                segments.push(MetricSegment {
+                    priority: 3,
+                    text,
+                    style,
+                    compact: None,
+                });
+            }
+        }
+
+        // Battery: auto-hidden when battery_percent is None.
+        if let Some(snap) = snap {
+            if cfg.battery {
+                if let Some(pct) = snap.metrics.battery_percent {
+                    let charging = snap.metrics.battery_charging == Some(true);
+                    let bolt = if charging { "⚡" } else { "" };
+                    let style = if !charging && pct <= 15 {
+                        base.fg(Color::Red).add_modifier(Modifier::BOLD)
+                    } else if !charging && pct <= 30 {
+                        base.fg(Color::Yellow)
+                    } else if charging {
+                        base.fg(Color::Green)
+                    } else {
+                        base.fg(Color::White)
+                    };
+                    segments.push(MetricSegment {
+                        priority: 4,
+                        text: format!("BAT {pct}%{bolt}"),
+                        style,
+                        compact: None,
+                    });
+                }
+            }
+        }
+
+        segments
+    }
+
+    /// Detailed multi-line tooltip for `StatusItem::Metrics`.
+    pub(crate) fn metrics_tooltip_lines(&self) -> Vec<String> {
+        let is_remote = self.remote.workspace.is_some();
+        let snap = self
+            .metrics
+            .snapshot
+            .as_ref()
+            .filter(|s| s.remote == is_remote);
+
+        let host_label = self.metrics_host_title(snap);
+        let mut lines = vec![host_label];
+
+        if is_remote && self.metrics.support == MetricsSupport::Unsupported {
+            lines.push(tr("Host telemetry unavailable on this server").to_string());
+        } else if let Some(snap) = snap {
+            let m = &snap.metrics;
+            if let Some(pct) = m.cpu_percent {
+                let mut cpu = format!("CPU: {:.0}%", pct.clamp(0.0, 100.0));
+                if let Some(cores) = m.cpu_cores {
+                    cpu.push_str(&format!(" · {}", t!("{n} cores", n = cores)));
+                }
+                if let Some([l1, l5, l15]) = m.load_avg {
+                    cpu.push_str(&format!(" · {} {l1:.2} {l5:.2} {l15:.2}", tr("load")));
+                }
+                lines.push(cpu);
+            }
+            if let (Some(used), Some(total)) = (m.mem_used_bytes, m.mem_total_bytes) {
+                if total > 0 {
+                    lines.push(format!("MEM: {}", format_mem_detail(used, total)));
+                }
+            }
+            if m.disk_read_bps.is_some() || m.disk_write_bps.is_some() {
+                lines.push(format!(
+                    "{}: R {}/s · W {}/s",
+                    tr("Disk"),
+                    format_rate(m.disk_read_bps.unwrap_or(0)),
+                    format_rate(m.disk_write_bps.unwrap_or(0)),
+                ));
+            }
+            if m.net_rx_bps.is_some() || m.net_tx_bps.is_some() {
+                lines.push(format!(
+                    "{}: ↓{}/s · ↑{}/s",
+                    tr("Net"),
+                    format_rate(m.net_rx_bps.unwrap_or(0)),
+                    format_rate(m.net_tx_bps.unwrap_or(0)),
+                ));
+            }
+            if let Some(pct) = m.battery_percent {
+                let state = match m.battery_charging {
+                    Some(true) => format!(" ({})", tr("charging")),
+                    Some(false) => format!(" ({})", tr("on battery")),
+                    None => String::new(),
+                };
+                lines.push(format!("{}: {pct}%{state}", tr("Battery")));
+            }
+            if is_remote {
+                if let Some(q) = self.remote_rtt_quality(snap.rtt) {
+                    if q == RttQuality::Degraded {
+                        lines.push(format!("RTT: {} ({})", tr("offline"), q.label()));
+                    } else if let Some(rtt) = snap.rtt {
+                        lines.push(format!("RTT: {}ms ({})", rtt.as_millis(), q.label()));
+                    }
+                }
+            }
+        } else if is_remote && self.remote_connection_degraded() {
+            lines.push(format!(
+                "RTT: {} ({})",
+                tr("offline"),
+                RttQuality::Degraded.label()
+            ));
+        } else {
+            lines.push(tr("Collecting host telemetry…").to_string());
+        }
+
+        lines.push(tr("Click opens host monitor card").to_string());
+        lines
+    }
+
+    pub(crate) fn metrics_host_title(&self, snap: Option<&TelemetrySnapshot>) -> String {
+        let base = if let Some(ws) = &self.remote.workspace {
+            match snap.and_then(|s| s.metrics.hostname.as_deref()) {
+                Some(host) if host != ws.destination => format!("{} ({host})", ws.destination),
+                _ => ws.destination.clone(),
+            }
+        } else {
+            match snap.and_then(|s| s.metrics.hostname.as_deref()) {
+                Some(host) => format!("{} ({host})", tr("local")),
+                None => tr("local").to_string(),
+            }
+        };
+        let mut header = format!("{}: {base}", tr("Host"));
+        if let Some(up) = snap.and_then(|s| s.metrics.uptime_secs) {
+            header.push_str(&format!(" · {} {}", tr("up"), format_uptime(up)));
+        }
+        header
+    }
+
+    /// Opens the upward Host Monitor detail card anchored above the status bar.
+    pub(crate) fn open_metrics_card(&mut self, anchor: (u16, u16)) {
+        self.mode = Mode::Metrics(MetricsCardState {
+            selected: 0,
+            anchor,
+        });
+    }
+
+    /// Keyboard handling for the Host Monitor detail card.
+    pub(crate) fn handle_metrics_card_key(&mut self, key: KeyEvent) {
+        let Mode::Metrics(mut state) = std::mem::take(&mut self.mode) else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::Up | KeyCode::Down => {
+                state.selected = 1 - (state.selected % 2);
+                self.mode = Mode::Metrics(state);
+            }
+            KeyCode::Char('r') => {
+                self.refresh_host_metrics();
+                self.mode = Mode::Metrics(MetricsCardState {
+                    selected: 0,
+                    ..state
+                });
+            }
+            KeyCode::Char('s') => {
+                self.run_command("settings.show", vec!["ui.status_metrics".into()]);
+            }
+            KeyCode::Enter => {
+                if state.selected == 0 {
+                    self.refresh_host_metrics();
+                    self.mode = Mode::Metrics(state);
+                } else {
+                    self.run_command("settings.show", vec!["ui.status_metrics".into()]);
+                }
+            }
+            _ => {
+                self.mode = Mode::Metrics(state);
+            }
+        }
+    }
+
+    /// Mouse handling for the Host Monitor detail card.
+    pub(crate) fn handle_metrics_card_mouse(&mut self, ev: MouseEvent) {
+        if ev.kind != MouseEventKind::Down(MouseButton::Left) {
+            return;
+        }
+        let Mode::Metrics(state) = self.mode else {
+            return;
+        };
+        let layout = card_layout(self.screen, self, &state);
+        if contains(layout.refresh_btn, ev.column, ev.row) {
+            self.refresh_host_metrics();
+            self.mode = Mode::Metrics(MetricsCardState {
+                selected: 0,
+                ..state
+            });
+        } else if contains(layout.settings_btn, ev.column, ev.row) {
+            self.mode = Mode::Normal;
+            self.run_command("settings.show", vec!["ui.status_metrics".into()]);
+        } else if !contains(layout.area, ev.column, ev.row) {
+            self.mode = Mode::Normal;
+        }
+    }
+
+    /// Test helper: injects a deterministic telemetry snapshot.
+    #[cfg(test)]
+    pub(crate) fn set_metrics_snapshot_for_test(&mut self, snapshot: TelemetrySnapshot) {
+        self.metrics.target_key = if snapshot.remote {
+            snapshot.target.clone()
+        } else {
+            String::from("local")
+        };
+        self.metrics.support = MetricsSupport::Supported;
+        self.metrics.snapshot = Some(snapshot);
+        self.metrics.asked = Some(Instant::now());
+    }
+
+    /// Test helper: marks the current target server as not supporting `CAN_METRICS`.
+    #[cfg(test)]
+    pub(crate) fn set_metrics_unsupported_for_test(&mut self) {
+        let (target_key, _, generation) = self.metrics_target();
+        self.metrics.target_key = target_key;
+        self.metrics.link_generation = generation;
+        self.metrics.support = MetricsSupport::Unsupported;
+        self.metrics.snapshot = None;
+        self.metrics.asked = Some(Instant::now());
+    }
+}
+
+pub(crate) struct CardLayout {
+    pub area: Rect,
+    pub refresh_btn: Rect,
+    pub settings_btn: Rect,
+    rows: Vec<Line<'static>>,
+}
+
+pub(crate) fn card_layout(screen: Rect, app: &App, state: &MetricsCardState) -> CardLayout {
+    let is_remote = app.remote.workspace.is_some();
+    let snap = app
+        .metrics
+        .snapshot
+        .as_ref()
+        .filter(|s| s.remote == is_remote);
+
+    let bg = Style::default().fg(Color::White).bg(Color::Black);
+    let label_style = Style::default().fg(Color::Gray).bg(Color::Black);
+    let header_style = Style::default()
+        .fg(Color::Cyan)
+        .bg(Color::Black)
+        .add_modifier(Modifier::BOLD);
+
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    rows.push(Line::from(Span::styled(
+        format!(" {}", app.metrics_host_title(snap)),
+        header_style,
+    )));
+
+    let kv = |key: &str, val: String, val_style: Style| -> Line<'static> {
+        Line::from(vec![
+            Span::styled(format!(" {:<9} ", key), label_style),
+            Span::styled(val, val_style),
+        ])
+    };
+
+    if is_remote && app.metrics.support == MetricsSupport::Unsupported {
+        rows.push(Line::from(Span::styled(
+            format!(" {}", tr("Host telemetry unavailable on this server")),
+            label_style,
+        )));
+    } else if let Some(snap) = snap {
+        let m = &snap.metrics;
+        let cpu_val = match m.cpu_percent {
+            Some(pct) => {
+                let mut s = format!("{:.0}%", pct.clamp(0.0, 100.0));
+                if let Some(cores) = m.cpu_cores {
+                    s.push_str(&format!(" · {}", t!("{n} cores", n = cores)));
+                }
+                if let Some([l1, l5, l15]) = m.load_avg {
+                    s.push_str(&format!(" · {} {l1:.2} {l5:.2} {l15:.2}", tr("load")));
+                }
+                let style = if pct >= 90.0 {
+                    bg.fg(Color::Red).add_modifier(Modifier::BOLD)
+                } else if pct >= 75.0 {
+                    bg.fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                } else {
+                    bg.fg(Color::Green)
+                };
+                (s, style)
+            }
+            None => ("—".into(), label_style),
+        };
+        rows.push(kv("CPU", cpu_val.0, cpu_val.1));
+
+        let mem_val = match (m.mem_used_bytes, m.mem_total_bytes) {
+            (Some(used), Some(total)) if total > 0 => {
+                let pct = mem_percent(used, total);
+                let style = if pct >= 90 {
+                    bg.fg(Color::Red).add_modifier(Modifier::BOLD)
+                } else if pct >= 80 {
+                    bg.fg(Color::Yellow)
+                } else {
+                    bg
+                };
+                (format_mem_detail(used, total), style)
+            }
+            _ => ("—".into(), label_style),
+        };
+        rows.push(kv(tr("Memory"), mem_val.0, mem_val.1));
+
+        let io_val = if m.disk_read_bps.is_some() || m.disk_write_bps.is_some() {
+            format!(
+                "R {}/s · W {}/s",
+                format_rate(m.disk_read_bps.unwrap_or(0)),
+                format_rate(m.disk_write_bps.unwrap_or(0)),
+            )
+        } else {
+            "—".into()
+        };
+        rows.push(kv(tr("Disk I/O"), io_val, bg));
+
+        let net_val = if m.net_rx_bps.is_some() || m.net_tx_bps.is_some() {
+            format!(
+                "↓{}/s · ↑{}/s",
+                format_rate(m.net_rx_bps.unwrap_or(0)),
+                format_rate(m.net_tx_bps.unwrap_or(0)),
+            )
+        } else {
+            "—".into()
+        };
+        rows.push(kv(tr("Network"), net_val, bg.fg(Color::Cyan)));
+
+        if let Some(pct) = m.battery_percent {
+            let charging = m.battery_charging == Some(true);
+            let state_text = match m.battery_charging {
+                Some(true) => format!(" ({})", tr("charging")),
+                Some(false) => format!(" ({})", tr("on battery")),
+                None => String::new(),
+            };
+            let style = if !charging && pct <= 15 {
+                bg.fg(Color::Red).add_modifier(Modifier::BOLD)
+            } else if charging {
+                bg.fg(Color::Green)
+            } else {
+                bg
+            };
+            rows.push(kv(tr("Battery"), format!("{pct}%{state_text}"), style));
+        }
+
+        if is_remote {
+            let (lat_val, lat_style) = match app.remote_rtt_quality(snap.rtt) {
+                Some(RttQuality::Degraded) => (
+                    format!("● {} ({})", tr("offline"), RttQuality::Degraded.label()),
+                    bg.fg(RttQuality::Degraded.color())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Some(q) => {
+                    let mut st = bg.fg(q.color());
+                    if matches!(q, RttQuality::Poor) {
+                        st = st.add_modifier(Modifier::BOLD);
+                    }
+                    let ms = snap.rtt.unwrap_or_default().as_millis();
+                    (format!("● {ms}ms ({})", q.label()), st)
+                }
+                None => ("—".into(), label_style),
+            };
+            rows.push(kv(tr("Latency"), lat_val, lat_style));
+        }
+    } else if is_remote && app.remote_connection_degraded() {
+        rows.push(kv(
+            tr("Latency"),
+            format!("● {} ({})", tr("offline"), RttQuality::Degraded.label()),
+            bg.fg(RttQuality::Degraded.color())
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        rows.push(Line::from(Span::styled(
+            format!(" {}", tr("Collecting host telemetry…")),
+            label_style,
+        )));
+    }
+
+    let refresh_label = format!(" [ {} ] ", tr("Refresh now"));
+    let settings_label = format!(" [ {} ] ", tr("Settings…"));
+    let btn_sel = Style::default()
+        .fg(Color::Black)
+        .bg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let btn_norm = Style::default().fg(Color::Cyan).bg(Color::Black);
+    let refresh_style = if state.selected == 0 {
+        btn_sel
+    } else {
+        btn_norm
+    };
+    let settings_style = if state.selected == 1 {
+        btn_sel
+    } else {
+        btn_norm
+    };
+
+    rows.push(Line::raw(""));
+    rows.push(Line::from(vec![
+        Span::styled(" ", bg),
+        Span::styled(refresh_label.clone(), refresh_style),
+        Span::styled("  ", bg),
+        Span::styled(settings_label.clone(), settings_style),
+    ]));
+
+    let content_width = rows
+        .iter()
+        .map(Line::width)
+        .max()
+        .unwrap_or(28)
+        .max(tr("Host monitor").width() + 4);
+    let width = ((content_width + 3) as u16).min(screen.width);
+    let height = ((rows.len() + 2) as u16).min(screen.height);
+
+    let status_top = crate::ui::regions(screen, app.hint_row()).status.y;
+    let y = status_top.saturating_sub(height);
+    let right_x = screen.right().saturating_sub(width);
+    // Anchor near the clicked column when possible, clamped inside the screen and biased right.
+    let x = if state.anchor.0 > 0 {
+        state
+            .anchor
+            .0
+            .saturating_sub(width / 2)
+            .min(right_x)
+            .max(screen.x)
+    } else {
+        right_x
+    };
+    let area = Rect::new(x, y, width, height);
+
+    let btn_y = area.y + area.height.saturating_sub(2);
+    let inner_x = area.x.saturating_add(1);
+    let refresh_x = inner_x.saturating_add(1);
+    let refresh_w = (refresh_label.width() as u16).min(area.right().saturating_sub(refresh_x));
+    let settings_x = refresh_x.saturating_add(refresh_w).saturating_add(2);
+    let settings_w = (settings_label.width() as u16).min(area.right().saturating_sub(settings_x));
+
+    let refresh_btn = if area.height >= 3 && refresh_w > 0 {
+        Rect::new(refresh_x, btn_y, refresh_w, 1)
+    } else {
+        Rect::default()
+    };
+    let settings_btn = if area.height >= 3 && settings_w > 0 {
+        Rect::new(settings_x, btn_y, settings_w, 1)
+    } else {
+        Rect::default()
+    };
+
+    CardLayout {
+        area,
+        refresh_btn,
+        settings_btn,
+        rows,
+    }
+}
+
+/// Renders the upward Host Monitor detail card above the status bar.
+pub fn render_card(frame: &mut Frame, screen: Rect, app: &App, state: &MetricsCardState) {
+    let layout = card_layout(screen, app, state);
+    if layout.area.width < 3 || layout.area.height < 3 {
+        return;
+    }
+    let bg = Style::default().fg(Color::White).bg(Color::Black);
+    let border = Style::default().fg(Color::Cyan).bg(Color::Black);
+    frame.render_widget(Clear, layout.area);
+    let block = Block::bordered()
+        .title(format!(" {} ", tr("Host monitor")))
+        .style(bg)
+        .border_style(border);
+    frame.render_widget(
+        Paragraph::new(layout.rows).style(bg).block(block),
+        layout.area,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use ratatui::crossterm::event::KeyModifiers;
+    use ratatui::Terminal;
+    use robotou_core::PaneKind;
+
+    use crate::statusbar::{StatusItem, HOVER_STYLE};
+    use crate::tooltip::REST;
+    use crate::ui;
+
+    fn sample_metrics(battery: Option<(u8, bool)>) -> HostMetrics {
+        HostMetrics {
+            cpu_percent: Some(42.4),
+            cpu_cores: Some(8),
+            load_avg: Some([1.25, 0.90, 0.75]),
+            mem_used_bytes: Some(6_442_450_944),   // 6.0 GiB
+            mem_total_bytes: Some(17_179_869_184), // 16.0 GiB
+            disk_read_bps: Some(12 * 1024),
+            disk_write_bps: Some(4 * 1024 * 1024),
+            net_rx_bps: Some(120 * 1024),
+            net_tx_bps: Some(45 * 1024),
+            battery_percent: battery.map(|(pct, _)| pct),
+            battery_charging: battery.map(|(_, charging)| charging),
+            hostname: Some("devbox".into()),
+            uptime_secs: Some(3 * 86_400 + 4 * 3_600 + 12 * 60),
+        }
+    }
+
+    fn local_snapshot(battery: Option<(u8, bool)>) -> TelemetrySnapshot {
+        TelemetrySnapshot {
+            metrics: sample_metrics(battery),
+            rtt: Some(Duration::from_millis(24)), // must stay hidden on local workspaces
+            remote: false,
+            target: "local".into(),
+            collected_at: Instant::now(),
+        }
+    }
+
+    fn draw_size(app: &mut App, width: u16, height: u16) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| ui::render(frame, app)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn row_text(buf: &Buffer, y: u16) -> String {
+        (0..buf.area.width)
+            .map(|x| buf[(x, y)].symbol().to_string())
+            .collect()
+    }
+
+    fn target_rect(app: &App, item: StatusItem) -> Rect {
+        app.status_targets
+            .iter()
+            .find(|(_, kind)| *kind == item)
+            .map(|(rect, _)| *rect)
+            .unwrap_or_else(|| panic!("missing {item:?} in {:?}", app.status_targets))
+    }
+
+    fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn two_row_layout_renders_wide_narrow_and_tiny_gracefully() {
+        let mut app = App::new_default();
+        app.set_metrics_snapshot_for_test(local_snapshot(Some((85, true))));
+
+        // Wide terminal: Row 1 has workspace/editor context; Row 2 has host label + full telemetry
+        // (and hides RTT on local workspaces even if snapshot carried a Duration).
+        let wide = draw_size(&mut app, 120, 24);
+        let row1 = row_text(&wide, 22);
+        let row2 = row_text(&wide, 23);
+        assert!(row1.contains("⌂ local"), "{row1}");
+        assert!(row2.contains("⌂ devbox"), "{row2}");
+        assert!(row2.contains("CPU 42%"), "{row2}");
+        assert!(row2.contains("MEM 6.0/16G"), "{row2}");
+        assert!(row2.contains("R 12K W 4.0M"), "{row2}");
+        assert!(row2.contains("↓120K ↑45K"), "{row2}");
+        assert!(row2.contains("BAT 85%⚡"), "{row2}");
+        assert!(!row2.contains("RTT"), "local must hide RTT: {row2}");
+
+        // Narrow terminal (34 cols): drops low-priority disk/net and compacts MEM without overflow.
+        let narrow = draw_size(&mut app, 34, 24);
+        let nrow2 = row_text(&narrow, 23);
+        assert!(nrow2.contains("CPU 42%"), "{nrow2}");
+        assert!(
+            !nrow2.contains("R 12K"),
+            "disk I/O should drop first: {nrow2}"
+        );
+        assert!(
+            !nrow2.contains("↓120K"),
+            "net should drop on narrow: {nrow2}"
+        );
+
+        // Ultra-narrow (12 cols): still keeps CPU without panicking or overflowing.
+        let ultra = draw_size(&mut app, 12, 24);
+        let urow2 = row_text(&ultra, 23);
+        assert!(urow2.contains("CPU 42%"), "{urow2}");
+
+        // Tiny height (< 5 rows): degrades gracefully to 1-row status bar.
+        let regs = ui::regions(Rect::new(0, 0, 80, 4), true);
+        assert_eq!(regs.status.height, 1);
+    }
+
+    #[test]
+    fn battery_auto_hides_when_absent_and_formats_charging_vs_discharging() {
+        let mut app = App::new_default();
+        app.set_metrics_snapshot_for_test(local_snapshot(None));
+        let buf = draw_size(&mut app, 120, 24);
+        let row2 = row_text(&buf, 23);
+        assert!(!row2.contains("BAT"), "absent battery must hide: {row2}");
+
+        app.set_metrics_snapshot_for_test(local_snapshot(Some((64, false))));
+        let buf = draw_size(&mut app, 120, 24);
+        let row2 = row_text(&buf, 23);
+        assert!(row2.contains("BAT 64%"), "{row2}");
+        assert!(!row2.contains("⚡"), "{row2}");
+
+        app.set_metrics_snapshot_for_test(local_snapshot(Some((64, true))));
+        let buf = draw_size(&mut app, 120, 24);
+        let row2 = row_text(&buf, 23);
+        assert!(row2.contains("BAT 64%⚡"), "{row2}");
+    }
+
+    #[test]
+    fn settings_toggles_and_config_parsing_control_status_metrics() {
+        // TOML parsing & validation.
+        let parsed = crate::persist::ui_status_metrics(
+            "[ui]\nstatus_metrics = true\nstatus_metrics_interval = 5\nstatus_metrics_io = false\nstatus_metrics_net = false\n",
+        )
+        .unwrap();
+        assert!(parsed.enabled);
+        assert_eq!(parsed.interval_secs, 5);
+        assert!(parsed.cpu && parsed.mem && parsed.battery && parsed.rtt);
+        assert!(!parsed.io && !parsed.net);
+
+        assert!(crate::persist::ui_status_metrics("[ui]\nstatus_metrics_interval = 0\n").is_err());
+        assert!(crate::persist::ui_status_metrics("[ui]\nstatus_metrics_interval = 61\n").is_err());
+        assert!(crate::persist::ui_status_metrics("[ui]\nstatus_metrics = \"yes\"\n").is_err());
+
+        // Per-metric toggles applied live via `ui.reload_status_metrics`.
+        let mut app = App::new_default();
+        app.set_metrics_snapshot_for_test(local_snapshot(Some((70, false))));
+        app.execute(
+            "ui.reload_status_metrics",
+            vec!["[ui]\nstatus_metrics_io = false\nstatus_metrics_net = false\nstatus_metrics_battery = false\n".into()],
+        )
+        .unwrap();
+        let buf = draw_size(&mut app, 120, 24);
+        let row2 = row_text(&buf, 23);
+        assert!(
+            row2.contains("CPU 42%") && row2.contains("MEM 6.0/16G"),
+            "{row2}"
+        );
+        assert!(
+            !row2.contains("R 12K") && !row2.contains("↓120K") && !row2.contains("BAT"),
+            "{row2}"
+        );
+
+        // Master toggle off hides metrics pill and removes Metrics hit target.
+        app.execute(
+            "ui.reload_status_metrics",
+            vec!["[ui]\nstatus_metrics = false\n".into()],
+        )
+        .unwrap();
+        let buf = draw_size(&mut app, 120, 24);
+        let row2 = row_text(&buf, 23);
+        assert!(!row2.contains("CPU") && !row2.contains("MEM"), "{row2}");
+        assert!(app
+            .status_targets
+            .iter()
+            .all(|(_, k)| *k != StatusItem::Metrics));
+    }
+
+    #[test]
+    fn immediate_hover_highlight_redraws_before_rest_and_tooltips_are_high_contrast() {
+        let mut app = App::new_default();
+        app.set_metrics_snapshot_for_test(local_snapshot(Some((85, true))));
+        draw_size(&mut app, 120, 24);
+
+        let place = target_rect(&app, StatusItem::Place);
+        let metrics = target_rect(&app, StatusItem::Metrics);
+        let t0 = Instant::now();
+
+        // Moving onto Place immediately requests redraw (before 600ms REST) and renders HOVER_STYLE.
+        app.redraw = false;
+        app.handle_mouse_at(mouse_event(MouseEventKind::Moved, place.x + 1, place.y), t0);
+        assert!(
+            app.redraw,
+            "entering a status item must trigger immediate redraw"
+        );
+        assert!(
+            !app.hover_tick(t0 + Duration::from_millis(100)),
+            "tooltip must wait for REST"
+        );
+        let buf = draw_size(&mut app, 120, 24);
+        let cell = &buf[(place.x + 1, place.y)];
+        assert_eq!(cell.fg, HOVER_STYLE.fg.unwrap());
+        assert_eq!(cell.bg, HOVER_STYLE.bg.unwrap());
+        assert!(cell.modifier.contains(Modifier::BOLD));
+
+        // After REST, detailed local Place tooltip appears with high-contrast styling.
+        assert!(app.hover_tick(t0 + REST));
+        let tip = app.hover.as_ref().and_then(|h| h.shown.as_ref()).unwrap();
+        let joined = tip.join("\n");
+        assert!(
+            joined.contains("Workspace:") && joined.contains("Click opens workspace menu"),
+            "{joined}"
+        );
+        let buf_tip = draw_size(&mut app, 120, 24);
+        // Tooltip renders above the status bar with Cyan border on Black background.
+        let has_high_contrast_border = (0..buf_tip.area.width).any(|x| {
+            (0..place.y).any(|y| {
+                let c = &buf_tip[(x, y)];
+                c.symbol() == "┌" && c.fg == Color::Cyan && c.bg == Color::Black
+            })
+        });
+        assert!(
+            has_high_contrast_border,
+            "tooltip should use high-contrast cyan-on-black box"
+        );
+
+        // Moving to Metrics triggers immediate redraw and switches highlight to Row 2.
+        app.redraw = false;
+        let t1 = t0 + REST + Duration::from_millis(50);
+        app.handle_mouse_at(
+            mouse_event(MouseEventKind::Moved, metrics.x + 1, metrics.y),
+            t1,
+        );
+        assert!(app.redraw);
+        let buf2 = draw_size(&mut app, 120, 24);
+        assert_eq!(buf2[(metrics.x + 1, metrics.y)].bg, Color::Cyan);
+        assert_ne!(buf2[(place.x + 1, place.y)].bg, Color::Cyan);
+
+        // After REST on Metrics, detailed host telemetry tooltip appears.
+        assert!(app.hover_tick(t1 + REST));
+        let mtip = app
+            .hover
+            .as_ref()
+            .and_then(|h| h.shown.as_ref())
+            .unwrap()
+            .join("\n");
+        assert!(
+            mtip.contains("Host: local (devbox)") && mtip.contains("up 3d 4h 12m"),
+            "{mtip}"
+        );
+        assert!(
+            mtip.contains("CPU: 42%") && mtip.contains("8 cores") && mtip.contains("load 1.25"),
+            "{mtip}"
+        );
+        assert!(mtip.contains("MEM: 6.0 GiB / 16.0 GiB (38%)"), "{mtip}");
+        assert!(mtip.contains("Disk: R 12K/s · W 4.0M/s"), "{mtip}");
+        assert!(mtip.contains("Net: ↓120K/s · ↑45K/s"), "{mtip}");
+        assert!(mtip.contains("Battery: 85% (charging)"), "{mtip}");
+        assert!(
+            !mtip.contains("RTT:"),
+            "local metrics tooltip must not show RTT: {mtip}"
+        );
+        assert!(mtip.contains("Click opens host monitor card"), "{mtip}");
+
+        // Moving away clears hover highlight immediately.
+        app.redraw = false;
+        app.handle_mouse_at(
+            mouse_event(MouseEventKind::Moved, 0, 5),
+            t1 + REST + Duration::from_millis(10),
+        );
+        assert!(app.redraw);
+        let buf3 = draw_size(&mut app, 120, 24);
+        assert_ne!(buf3[(metrics.x + 1, metrics.y)].bg, Color::Cyan);
+    }
+
+    #[test]
+    fn click_routing_toggles_git_and_problems_and_opens_upward_popovers() {
+        let mut app = App::new_default();
+        app.set_metrics_snapshot_for_test(local_snapshot(Some((85, true))));
+        app.git_badge.badge = Some(crate::statusbar::GitBadge {
+            branch: "main".into(),
+            ahead: 1,
+            behind: 0,
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("demo.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        app.execute("editor.open", vec![file.to_string_lossy().into_owned()])
+            .unwrap();
+        app.status = None;
+        draw_size(&mut app, 120, 24);
+        let status_top = ui::regions(app.screen, app.hint_row()).status.y;
+
+        // 1. Git click directly toggles the Git dock panel (open -> close).
+        let git_rect = target_rect(&app, StatusItem::Git);
+        assert!(!crate::app::DockKind::Git.visible(app.ws.active_tab()));
+        app.handle_mouse(mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            git_rect.x + 1,
+            git_rect.y,
+        ));
+        assert!(
+            crate::app::DockKind::Git.visible(app.ws.active_tab())
+                && matches!(app.mode, Mode::Normal)
+        );
+        draw_size(&mut app, 120, 24);
+        let git_rect = target_rect(&app, StatusItem::Git);
+        app.handle_mouse(mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            git_rect.x + 1,
+            git_rect.y,
+        ));
+        assert!(!crate::app::DockKind::Git.visible(app.ws.active_tab()));
+
+        // 2. Problems click directly toggles the Problems pane (open -> close).
+        draw_size(&mut app, 120, 24);
+        let prob_rect = target_rect(&app, StatusItem::Problems);
+        app.handle_mouse(mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            prob_rect.x + 1,
+            prob_rect.y,
+        ));
+        assert_eq!(app.focused_kind(), PaneKind::Problems);
+        draw_size(&mut app, 120, 24);
+        let prob_rect = target_rect(&app, StatusItem::Problems);
+        app.handle_mouse(mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            prob_rect.x + 1,
+            prob_rect.y,
+        ));
+        assert_ne!(app.focused_kind(), PaneKind::Problems);
+
+        // 3. Place click opens upward Workspace menu; Esc and click-outside dismiss it.
+        draw_size(&mut app, 120, 24);
+        let place_rect = target_rect(&app, StatusItem::Place);
+        app.handle_mouse(mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            place_rect.x + 1,
+            place_rect.y,
+        ));
+        let Mode::Context(menu) = &app.mode else {
+            panic!("Place click should open upward Workspace menu");
+        };
+        assert_eq!(menu.question.as_deref(), Some("Workspace"));
+        assert!(menu.area(app.screen).bottom() <= status_top);
+        assert!(menu.items.iter().any(|i| i.label == "Switch workspace…"));
+        assert!(menu
+            .items
+            .iter()
+            .any(|i| i.label == "Open remote workspace…"));
+        assert!(menu.items.iter().any(|i| i.label == "Connect to SSH host…"));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Normal));
+
+        // 4. Language click opens upward Language server menu.
+        draw_size(&mut app, 120, 24);
+        let lang_rect = target_rect(&app, StatusItem::Language);
+        app.handle_mouse(mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            lang_rect.x + 1,
+            lang_rect.y,
+        ));
+        let Mode::Context(menu) = &app.mode else {
+            panic!("Language click should open upward Language server menu");
+        };
+        assert_eq!(menu.question.as_deref(), Some("Language server"));
+        assert!(menu.area(app.screen).bottom() <= status_top);
+        assert!(menu.items.iter().any(|i| i.command.0 == "lsp.status"));
+        assert!(menu
+            .items
+            .iter()
+            .any(|i| i.command.0 == "lsp.status restart"));
+        // Click outside dismisses menu.
+        app.handle_mouse(mouse_event(MouseEventKind::Down(MouseButton::Left), 0, 2));
+        assert!(matches!(app.mode, Mode::Normal));
+
+        // 5. Metrics click opens upward Host Monitor detail card; Refresh & Settings & Esc & click-outside work.
+        draw_size(&mut app, 120, 24);
+        let metrics_rect = target_rect(&app, StatusItem::Metrics);
+        app.handle_mouse(mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            metrics_rect.x + 1,
+            metrics_rect.y,
+        ));
+        let Mode::Metrics(state) = app.mode else {
+            panic!("Metrics click should open Mode::Metrics card");
+        };
+        let layout = card_layout(app.screen, &app, &state);
+        assert!(layout.area.bottom() <= status_top);
+        // Click Refresh now keeps card open and clears `asked` so next tick refreshes.
+        app.handle_mouse(mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            layout.refresh_btn.x + 1,
+            layout.refresh_btn.y,
+        ));
+        assert!(matches!(app.mode, Mode::Metrics(_)));
+        assert!(app.metrics.asked.is_none());
+        // Click outside dismisses card.
+        app.handle_mouse(mouse_event(MouseEventKind::Down(MouseButton::Left), 0, 2));
+        assert!(matches!(app.mode, Mode::Normal));
+        // Reopen and press `s` to jump to Settings.
+        app.handle_mouse(mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            metrics_rect.x + 1,
+            metrics_rect.y,
+        ));
+        assert!(matches!(app.mode, Mode::Metrics(_)));
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.focused_kind(), PaneKind::Settings);
+        // Close settings modal back to editor.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // 6. Message click opens upward Notifications popover.
+        app.notify("build succeeded");
+        draw_size(&mut app, 120, 24);
+        let msg_rect = target_rect(&app, StatusItem::Message);
+        app.handle_mouse(mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            msg_rect.x + 1,
+            msg_rect.y,
+        ));
+        let Mode::Context(menu) = &app.mode else {
+            panic!("Message click should open upward Notifications popover");
+        };
+        assert_eq!(menu.question.as_deref(), Some("Notifications"));
+        assert!(menu.area(app.screen).bottom() <= status_top);
+        assert!(menu
+            .items
+            .iter()
+            .any(|i| i.label.contains("build succeeded")));
+        assert!(menu.items.iter().any(|i| i.label == "Open full messages…"));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Normal));
+
+        // 7. Jobs click opens upward Jobs popover anchored above status bar.
+        let _job = robotou_core::jobs::Job::cancellable("Indexing project");
+        app.add_job(_job.watch());
+        app.status = None;
+        draw_size(&mut app, 120, 24);
+        let jobs_rect = target_rect(&app, StatusItem::Jobs);
+        app.handle_mouse(mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            jobs_rect.x + 1,
+            jobs_rect.y,
+        ));
+        let Mode::Jobs(ref jstate) = app.mode else {
+            panic!("Jobs click should open upward Jobs popover");
+        };
+        assert!(jstate.anchor.is_some());
+        let jarea = crate::jobs::area(app.screen, &app, jstate);
+        assert!(jarea.bottom() <= status_top);
+        // Click outside dismisses Jobs popover.
+        app.handle_mouse(mouse_event(MouseEventKind::Down(MouseButton::Left), 0, 2));
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+}

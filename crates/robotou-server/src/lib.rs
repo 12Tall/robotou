@@ -14,6 +14,7 @@ pub mod jobs;
 pub(crate) mod kept_process;
 pub mod legacy;
 pub mod local;
+pub mod metrics;
 pub mod place;
 pub mod process;
 pub mod proto;
@@ -23,7 +24,7 @@ pub mod window;
 pub use client::{Attached, Channel, ChannelEvent, Client, Incoming, KeptProcess, Process, Ran};
 pub use daemon::{default_shell, take_queries};
 pub use place::Place;
-pub use proto::{HostInfo, SessionInfo};
+pub use proto::{HostInfo, HostMetrics, SessionInfo, CAN_METRICS};
 
 #[cfg(test)]
 mod tests;

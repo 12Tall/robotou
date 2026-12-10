@@ -17,8 +17,9 @@ use serde_json::Value;
 use crate::place::Place;
 use crate::proto::{
     read_frame, write_frame, Closed, Environment, FileEntry, FileStat, FileVersion, Frame, Hello,
-    HostInfo, Kind, Op, Opened, Reply, Request, SessionInfo, Signal, Welcome, WriteBase,
-    BETWEEN_PATHS, CAN_ENVIRONMENT, CAN_WRITE_IN_PLACE, CHUNK, MAX_BODY, MAX_REPLY, VERSION,
+    HostInfo, HostMetrics, Kind, Op, Opened, Reply, Request, SessionInfo, Signal, Welcome,
+    WriteBase, BETWEEN_PATHS, CAN_ENVIRONMENT, CAN_METRICS, CAN_WRITE_IN_PLACE, CHUNK, MAX_BODY,
+    MAX_REPLY, VERSION,
 };
 use crate::window::{Taken, Window};
 use robotou_core::workspace_fs::RelPath;
@@ -598,6 +599,24 @@ impl Client {
     /// The machine the server runs on.
     pub fn info(&self) -> io::Result<HostInfo> {
         serde_json::from_value(self.request(Op::Info)?).map_err(io::Error::other)
+    }
+
+    /// Whether the server supports live host telemetry ([`Op::Metrics`]).
+    pub fn supports_metrics(&self) -> bool {
+        self.can(CAN_METRICS)
+    }
+
+    /// Live host telemetry from the server, paired with the measured RPC round-trip duration.
+    ///
+    /// Returns `Ok(None)` without sending a request when talking to an older server that does not
+    /// advertise [`CAN_METRICS`].
+    pub fn metrics(&self) -> io::Result<Option<(HostMetrics, Duration)>> {
+        if !self.supports_metrics() {
+            return Ok(None);
+        }
+        let started = Instant::now();
+        let metrics: HostMetrics = self.typed(Op::Metrics)?;
+        Ok(Some((metrics, started.elapsed())))
     }
 
     /// The sessions running.

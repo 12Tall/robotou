@@ -5,9 +5,18 @@ use std::path::PathBuf;
 
 use mail_builder::headers::address::Address as BuildAddress;
 use mail_builder::headers::message_id::MessageId;
+use mail_builder::headers::text::Text as BuildText;
 use mail_builder::MessageBuilder;
 
 use crate::message::{Mailbox, Message};
+
+/// An in-memory attachment preserved across draft edits or uploaded without a disk file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttachmentData {
+    pub name: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
 
 /// A message being written. Address fields are as typed: `a@b.c, Name <d@e.f>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -18,6 +27,8 @@ pub struct Draft {
     pub subject: String,
     pub body: String,
     pub attachments: Vec<PathBuf>,
+    /// Existing or in-memory attachments preserved alongside disk `attachments`.
+    pub inline_attachments: Vec<AttachmentData>,
     /// The Message-ID answered, for replies.
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
@@ -148,6 +159,7 @@ impl Draft {
             subject: with_prefix("Re:", &original.subject),
             body: quoted(original),
             attachments: Vec::new(),
+            inline_attachments: Vec::new(),
             in_reply_to: original.message_id.clone(),
             references,
         }
@@ -192,6 +204,25 @@ impl Draft {
     /// The message as sent: Bcc is left out of the headers.
     pub fn build(&self, from_name: &str, from_address: &str) -> Result<Vec<u8>, ComposeError> {
         self.recipients()?;
+        self.build_inner(from_name, from_address, false)
+    }
+
+    /// The draft as saved to an IMAP Drafts folder: tolerates missing or incomplete recipients,
+    /// empty subject/body, and preserves Bcc headers so reopening the draft restores every field.
+    pub fn build_draft(
+        &self,
+        from_name: &str,
+        from_address: &str,
+    ) -> Result<Vec<u8>, ComposeError> {
+        self.build_inner(from_name, from_address, true)
+    }
+
+    fn build_inner(
+        &self,
+        from_name: &str,
+        from_address: &str,
+        lenient_draft: bool,
+    ) -> Result<Vec<u8>, ComposeError> {
         let list = |text: &str| -> Result<Option<BuildAddress<'static>>, ComposeError> {
             let boxes = parse_addresses(text)?;
             if boxes.is_empty() {
@@ -211,25 +242,54 @@ impl Draft {
             )))
         };
         let from_name = from_name.trim();
+        let from_address = from_address.trim();
         let mut builder = MessageBuilder::new()
-            .from(if from_name.is_empty() {
+            .subject(self.subject.clone())
+            .text_body(self.body.replace("\r\n", "\n"));
+        if !from_address.is_empty() {
+            builder = builder.from(if from_name.is_empty() {
                 BuildAddress::new_address(None::<String>, from_address.to_string())
             } else {
                 BuildAddress::new_address(Some(from_name.to_string()), from_address.to_string())
-            })
-            .subject(self.subject.clone())
-            .text_body(self.body.replace("\r\n", "\n"));
-        if let Some(to) = list(&self.to)? {
-            builder = builder.to(to);
+            });
         }
-        if let Some(cc) = list(&self.cc)? {
-            builder = builder.cc(cc);
+        if lenient_draft {
+            for (header, raw_field) in [("To", &self.to), ("Cc", &self.cc), ("Bcc", &self.bcc)] {
+                let trimmed = raw_field.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match list(trimmed) {
+                    Ok(Some(addrs)) => {
+                        builder = builder.header(header, addrs);
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        builder = builder.header(header, BuildText::new(trimmed.to_string()));
+                    }
+                }
+            }
+        } else {
+            if let Some(to) = list(&self.to)? {
+                builder = builder.to(to);
+            }
+            if let Some(cc) = list(&self.cc)? {
+                builder = builder.cc(cc);
+            }
         }
         if let Some(id) = &self.in_reply_to {
             builder = builder.in_reply_to(MessageId::new(id.clone()));
         }
         if !self.references.is_empty() {
             builder = builder.references(MessageId::from(self.references.clone()));
+        }
+        for att in &self.inline_attachments {
+            let mime = if att.mime.trim().is_empty() {
+                "application/octet-stream"
+            } else {
+                att.mime.as_str()
+            };
+            builder = builder.attachment(mime, att.name.clone(), att.bytes.clone());
         }
         for path in &self.attachments {
             let data = std::fs::read(path).map_err(|error| {
@@ -350,6 +410,140 @@ mod tests {
                 "carol@example.com",
                 "secret@example.com"
             ]
+        );
+    }
+
+    #[test]
+    fn incomplete_drafts_still_build_valid_rfc5322_bytes() {
+        let empty = Draft::default();
+        let raw = empty.build_draft("Me", "me@example.com").unwrap();
+        let parsed = parse(&raw);
+        assert_eq!(parsed.from[0].address, "me@example.com");
+        assert!(parsed.to.is_empty());
+        assert!(parsed.subject.is_empty());
+
+        let partial = Draft {
+            to: "still-typing".into(),
+            bcc: "hidden@example.com".into(),
+            subject: "".into(),
+            body: "Work in progress".into(),
+            ..Draft::default()
+        };
+        let raw = partial.build_draft("", "me@example.com").unwrap();
+        let text = String::from_utf8(raw.clone()).unwrap();
+        assert!(text.contains("Bcc: <hidden@example.com>"), "{text}");
+        assert!(text.contains("To: still-typing"), "{text}");
+        let parsed = parse(&raw);
+        assert_eq!(parsed.text.trim(), "Work in progress");
+        assert_eq!(parsed.bcc.len(), 1);
+        assert_eq!(parsed.bcc[0].address, "hidden@example.com");
+    }
+
+    #[test]
+    fn draft_roundtrip_preserves_bcc_and_inline_attachments() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk_file = dir.path().join("extra.txt");
+        std::fs::write(&disk_file, b"extra bytes").unwrap();
+
+        let original_draft = Draft {
+            to: "alice@example.com".into(),
+            cc: "bob@example.com".into(),
+            bcc: "Secret <secret@example.com>, audit@example.com".into(),
+            subject: "Quarterly Plan".into(),
+            body: "Draft body text".into(),
+            inline_attachments: vec![AttachmentData {
+                name: "report.pdf".into(),
+                mime: "application/pdf".into(),
+                bytes: b"%PDF-1.7\n".to_vec(),
+            }],
+            attachments: vec![disk_file],
+            in_reply_to: Some("m0@example.com".into()),
+            references: vec!["m0@example.com".into()],
+        };
+
+        let raw_draft = original_draft.build_draft("Me", "me@example.com").unwrap();
+        let parsed = parse(&raw_draft);
+        assert_eq!(parsed.bcc.len(), 2);
+        assert_eq!(parsed.bcc[0].shown(), "Secret <secret@example.com>");
+        assert_eq!(parsed.bcc[1].address, "audit@example.com");
+        assert_eq!(parsed.attachments.len(), 2);
+        assert_eq!(parsed.attachments[0].name, "report.pdf");
+        assert_eq!(parsed.attachments[0].mime, "application/pdf");
+        assert_eq!(parsed.attachments[1].name, "extra.txt");
+        assert_eq!(
+            crate::message::attachment(&raw_draft, 0).unwrap(),
+            b"%PDF-1.7\n"
+        );
+        assert_eq!(
+            crate::message::attachment(&raw_draft, 1).unwrap(),
+            b"extra bytes"
+        );
+
+        // Reconstruct an edited Draft from the parsed draft and verify resaving + sending.
+        let preserved: Vec<AttachmentData> = parsed
+            .attachments
+            .iter()
+            .enumerate()
+            .filter_map(|(i, att)| {
+                Some(AttachmentData {
+                    name: att.name.clone(),
+                    mime: att.mime.clone(),
+                    bytes: crate::message::attachment(&raw_draft, i)?,
+                })
+            })
+            .collect();
+        let edited = Draft {
+            to: parsed
+                .to
+                .iter()
+                .map(Mailbox::shown)
+                .collect::<Vec<_>>()
+                .join(", "),
+            cc: parsed
+                .cc
+                .iter()
+                .map(Mailbox::shown)
+                .collect::<Vec<_>>()
+                .join(", "),
+            bcc: parsed
+                .bcc
+                .iter()
+                .map(Mailbox::shown)
+                .collect::<Vec<_>>()
+                .join(", "),
+            subject: parsed.subject.clone(),
+            body: format!("{} (edited)", parsed.text.trim()),
+            attachments: Vec::new(),
+            inline_attachments: preserved,
+            in_reply_to: parsed.in_reply_to.clone(),
+            references: parsed.references.clone(),
+        };
+
+        // Re-saved draft keeps Bcc and both attachments.
+        let resaved = edited.build_draft("Me", "me@example.com").unwrap();
+        let parsed2 = parse(&resaved);
+        assert_eq!(parsed2.bcc.len(), 2);
+        assert_eq!(parsed2.attachments.len(), 2);
+        assert_eq!(
+            crate::message::attachment(&resaved, 0).unwrap(),
+            b"%PDF-1.7\n"
+        );
+        assert_eq!(
+            crate::message::attachment(&resaved, 1).unwrap(),
+            b"extra bytes"
+        );
+
+        // Sending strips Bcc from headers but keeps Bcc in envelope recipients and keeps attachments!
+        let sent_recipients = edited.recipients().unwrap();
+        assert!(sent_recipients.contains(&"secret@example.com".to_string()));
+        assert!(sent_recipients.contains(&"audit@example.com".to_string()));
+        let sent_raw = edited.build("Me", "me@example.com").unwrap();
+        let parsed_sent = parse(&sent_raw);
+        assert!(parsed_sent.bcc.is_empty());
+        assert_eq!(parsed_sent.attachments.len(), 2);
+        assert_eq!(
+            crate::message::attachment(&sent_raw, 0).unwrap(),
+            b"%PDF-1.7\n"
         );
     }
 }

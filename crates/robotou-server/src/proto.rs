@@ -35,6 +35,9 @@ pub const CAN_KEEP_PROCESS: &str = "keep-process";
 /// [`Welcome::can`]: the host can install a pinned language server in its data folder.
 pub const CAN_LSP_INSTALL: &str = "lsp-install";
 
+/// [`Welcome::can`]: there is [`Op::Metrics`].
+pub const CAN_METRICS: &str = "metrics";
+
 /// What is between the paths of [`Op::FsWalk`]'s joined answer. No path holds it: they are relative
 /// and have no empty part.
 pub const BETWEEN_PATHS: &str = "//";
@@ -47,6 +50,7 @@ pub const CAN: &[&str] = &[
     CAN_REMOVE,
     CAN_KEEP_PROCESS,
     CAN_LSP_INSTALL,
+    CAN_METRICS,
 ];
 
 /// A whole environment, for a program to run as if the client had started it. It can hold keys:
@@ -328,12 +332,59 @@ pub struct HostInfo {
     pub data_dir: String,
 }
 
+/// Live resource telemetry of the machine a server runs on, as [`Op::Metrics`] reports it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HostMetrics {
+    /// Overall CPU utilization in percent (`0.0..=100.0`), from the delta since the previous
+    /// sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<f32>,
+    /// Logical CPU core count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<u32>,
+    /// Used memory in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_used_bytes: Option<u64>,
+    /// Total physical memory in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_total_bytes: Option<u64>,
+    /// Aggregate disk read throughput in bytes/sec across block devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_read_bps: Option<u64>,
+    /// Aggregate disk write throughput in bytes/sec across block devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_write_bps: Option<u64>,
+    /// Aggregate network receive throughput in bytes/sec across non-loopback interfaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_rx_bps: Option<u64>,
+    /// Aggregate network transmit throughput in bytes/sec across non-loopback interfaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_tx_bps: Option<u64>,
+    /// Battery charge percentage (`0..=100`); `None` when the machine has no battery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_percent: Option<u8>,
+    /// Whether the battery is charging (or full on AC); `None` when unknown or no battery exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_charging: Option<bool>,
+    /// 1-, 5-, and 15-minute load averages (Linux); `None` where unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_avg: Option<[f32; 3]>,
+    /// Hostname of the machine, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    /// System uptime in seconds, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uptime_secs: Option<u64>,
+}
+
 /// What a client asks for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
     /// The machine the server runs on: [`HostInfo`].
     Info,
+    /// Live host telemetry: [`HostMetrics`].
+    Metrics,
     /// Where each of `names` is on the server's `PATH`: an object of the ones found.
     Which { names: Vec<String> },
     /// The sessions running.
@@ -795,5 +846,25 @@ mod tests {
         assert_eq!(Reply::ok(2, ()).opened(), Vec::<u32>::new());
         let spawned = Reply::ok(3, serde_json::json!({ "channel": 6, "stderr": 7 }));
         assert_eq!(spawned.opened(), [6, 7]);
+    }
+
+    #[test]
+    fn metrics_op_and_host_metrics_round_trip_and_tolerate_partial_json() {
+        assert!(CAN.contains(&CAN_METRICS));
+        let request = Request {
+            id: 9,
+            op: Op::Metrics,
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json, serde_json::json!({ "id": 9, "op": "metrics" }));
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
+
+        // Forward compatibility: empty JSON and unknown future fields deserialize cleanly.
+        let empty: HostMetrics = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, HostMetrics::default());
+        let future: HostMetrics =
+            serde_json::from_str(r#"{"cpu_percent":12.5,"future_field":true}"#).unwrap();
+        assert_eq!(future.cpu_percent, Some(12.5));
+        assert_eq!(future.battery_percent, None);
     }
 }

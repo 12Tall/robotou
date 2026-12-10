@@ -1947,3 +1947,90 @@ fn an_answer_too_long_for_a_frame_comes_in_parts() {
     assert_eq!(refused["id"], 7);
     assert_eq!(refused["error"]["code"], "too_large", "{refused}");
 }
+
+#[test]
+fn client_metrics_returns_live_host_telemetry_and_rtt() {
+    let server = TestServer::start();
+    let client = server.client();
+    assert!(client.supports_metrics());
+    assert!(client.can(crate::proto::CAN_METRICS));
+
+    let (first, first_rtt) = client
+        .metrics()
+        .unwrap()
+        .expect("server advertises metrics");
+    assert!(first_rtt < Duration::from_secs(5), "rtt={first_rtt:?}");
+
+    std::thread::sleep(Duration::from_millis(120));
+
+    let (second, second_rtt) = client
+        .metrics()
+        .unwrap()
+        .expect("server advertises metrics");
+    assert!(second_rtt < Duration::from_secs(5), "rtt={second_rtt:?}");
+
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        assert!(first.cpu_cores.is_some_and(|c| c >= 1), "{first:?}");
+        let total = second.mem_total_bytes.expect("mem_total_bytes");
+        let used = second.mem_used_bytes.expect("mem_used_bytes");
+        assert!(total > 0 && used <= total, "used={used} total={total}");
+        assert!(
+            second
+                .cpu_percent
+                .is_some_and(|p| (0.0..=100.0).contains(&p)),
+            "{second:?}"
+        );
+        assert!(second.uptime_secs.is_some(), "{second:?}");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        assert!(second.load_avg.is_some(), "{second:?}");
+        assert!(second.hostname.is_some(), "{second:?}");
+    }
+}
+
+#[test]
+fn older_server_without_metrics_capability_degrades_gracefully() {
+    let (mut server_in, client_out) = std::io::pipe().unwrap();
+    let (client_in, mut server_out) = std::io::pipe().unwrap();
+
+    let mock_server = std::thread::spawn(move || -> Vec<String> {
+        let hello = read_frame(&mut server_in).unwrap().unwrap();
+        assert_eq!(hello.kind, Kind::Hello);
+        let welcome = Welcome {
+            version: VERSION,
+            server: "0.older".into(),
+            commit: None,
+            error: None,
+            info: None,
+            can: vec!["environment".into(), "parts".into()],
+        };
+        write_frame(&mut server_out, &Frame::json(Kind::Welcome, &welcome)).unwrap();
+
+        let mut ops = Vec::new();
+        while let Ok(Some(frame)) = read_frame(&mut server_in) {
+            if frame.kind == Kind::Request {
+                let value: serde_json::Value = frame.parse().unwrap();
+                if let Some(op) = value["op"].as_str() {
+                    ops.push(op.to_string());
+                    if op == "bye" {
+                        break;
+                    }
+                }
+            }
+        }
+        ops
+    });
+
+    let client = Client::over(client_in, client_out).unwrap();
+    assert!(!client.supports_metrics());
+    assert_eq!(client.metrics().unwrap(), None);
+    drop(client);
+
+    let seen_ops = mock_server.join().unwrap();
+    assert!(
+        !seen_ops.iter().any(|op| op == "metrics"),
+        "must not send Op::Metrics to an older server; saw {seen_ops:?}"
+    );
+}

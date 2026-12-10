@@ -2,12 +2,38 @@
 //! `otpauth://totp/Issuer:account?secret=BASE32&issuer=Issuer&algorithm=SHA1&digits=6&period=30`.
 //! `otpauth://hotp/…&counter=N` and Ente's `otpauth://steam/…` are read too.
 
+use std::collections::HashSet;
+
 use data_encoding::BASE32_NOPAD;
 use robotou_core::t;
 use url::Url;
 use zeroize::Zeroizing;
 
 use crate::otp::{Algorithm, Kind, Params};
+
+/// Canonical query parameter key used by Ente Auth for display metadata (`note`, `tags`, `pinned`, …).
+const CODE_DISPLAY_KEY: &str = "codeDisplay";
+
+/// Normalizes a list of tags by trimming whitespace, dropping empty strings, and deduplicating
+/// case-insensitively while preserving the first occurrence's casing and deterministic order.
+pub fn normalize_tags<I, S>(tags: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in tags {
+        let trimmed = raw.as_ref().trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_lowercase()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
 
 /// One account's 2FA code: who it is for and how to make it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +81,140 @@ impl Entry {
     /// The secret as base32, without padding: what a person types into another app.
     pub fn secret_base32(&self) -> Zeroizing<String> {
         Zeroizing::new(BASE32_NOPAD.encode(&self.params.secret))
+    }
+
+    fn code_display_map(&self) -> Option<serde_json::Map<String, serde_json::Value>> {
+        let (_, raw) = self
+            .extra
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(CODE_DISPLAY_KEY))?;
+        match serde_json::from_str::<serde_json::Value>(raw).ok()? {
+            serde_json::Value::Object(map) => Some(map),
+            _ => None,
+        }
+    }
+
+    fn update_code_display(
+        &mut self,
+        mutate: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+    ) {
+        let first_idx = self
+            .extra
+            .iter()
+            .position(|(k, _)| k.eq_ignore_ascii_case(CODE_DISPLAY_KEY));
+        let mut map = first_idx
+            .and_then(|idx| serde_json::from_str::<serde_json::Value>(&self.extra[idx].1).ok())
+            .and_then(|v| match v {
+                serde_json::Value::Object(m) => Some(m),
+                _ => None,
+            })
+            .unwrap_or_default();
+        mutate(&mut map);
+        if map.is_empty() {
+            self.extra
+                .retain(|(k, _)| !k.eq_ignore_ascii_case(CODE_DISPLAY_KEY));
+            return;
+        }
+        let encoded =
+            serde_json::to_string(&serde_json::Value::Object(map)).expect("JSON map serializes");
+        match first_idx {
+            Some(idx) => {
+                self.extra[idx] = (CODE_DISPLAY_KEY.to_string(), encoded);
+                let mut i = idx + 1;
+                while i < self.extra.len() {
+                    if self.extra[i].0.eq_ignore_ascii_case(CODE_DISPLAY_KEY) {
+                        self.extra.remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            None => self.extra.push((CODE_DISPLAY_KEY.to_string(), encoded)),
+        }
+    }
+
+    /// Whether this entry has a non-empty note in Ente's `codeDisplay` JSON.
+    pub fn has_note(&self) -> bool {
+        self.code_display_map()
+            .as_ref()
+            .and_then(|m| m.get("note"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    /// Reads the optional note from Ente's `codeDisplay` JSON (case-insensitive query key).
+    /// Returns `None` if absent or whitespace-only.
+    pub fn note(&self) -> Option<Zeroizing<String>> {
+        let map = self.code_display_map()?;
+        let s = map.get("note")?.as_str()?;
+        if s.trim().is_empty() {
+            None
+        } else {
+            Some(Zeroizing::new(s.to_string()))
+        }
+    }
+
+    /// Sets or clears `codeDisplay.note` (using canonical `"codeDisplay"` key).
+    /// Empty or whitespace-only notes clear the field. Unknown `codeDisplay` fields are preserved;
+    /// if `codeDisplay` becomes an empty object `{}`, the query parameter is removed.
+    pub fn set_note(&mut self, note: Option<&str>) {
+        let cleaned = note.map(str::trim).filter(|s| !s.is_empty());
+        if cleaned.is_none() && self.code_display_map().is_none() {
+            return;
+        }
+        self.update_code_display(|map| match cleaned {
+            Some(text) => {
+                map.insert(
+                    "note".to_string(),
+                    serde_json::Value::String(text.to_string()),
+                );
+            }
+            None => {
+                map.remove("note");
+            }
+        });
+    }
+
+    /// Reads normalized tags from Ente's `codeDisplay.tags` (case-insensitive query key).
+    /// Tags are trimmed, non-empty, and deduplicated case-insensitively in first-seen order.
+    pub fn tags(&self) -> Vec<String> {
+        let Some(map) = self.code_display_map() else {
+            return Vec::new();
+        };
+        let Some(arr) = map.get("tags").and_then(|v| v.as_array()) else {
+            return Vec::new();
+        };
+        normalize_tags(arr.iter().filter_map(|v| v.as_str()))
+    }
+
+    /// Sets `codeDisplay.tags` after normalization (trimmed, non-empty, case-insensitively
+    /// deduplicated in first-seen order), using canonical `"codeDisplay"` key.
+    /// An empty list clears the `tags` field. Unknown `codeDisplay` fields are preserved;
+    /// if `codeDisplay` becomes an empty object `{}`, the query parameter is removed.
+    pub fn set_tags<I, S>(&mut self, tags: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let normalized = normalize_tags(tags);
+        if normalized.is_empty() && self.code_display_map().is_none() {
+            return;
+        }
+        self.update_code_display(|map| {
+            if normalized.is_empty() {
+                map.remove("tags");
+            } else {
+                map.insert(
+                    "tags".to_string(),
+                    serde_json::Value::Array(
+                        normalized
+                            .into_iter()
+                            .map(serde_json::Value::String)
+                            .collect(),
+                    ),
+                );
+            }
+        });
     }
 
     /// Reads one URI. Leading and trailing spaces are ignored.
@@ -392,5 +552,107 @@ mod tests {
             parse_lines("\n# comment\notpauth://totp/a?secret=JBSWY3DP\nnonsense\n");
         assert_eq!(entries.len(), 1);
         assert_eq!(errors, vec![(4, UriError::NotOtpauth)]);
+    }
+
+    #[test]
+    fn codedisplay_note_tags_and_unknown_fields_round_trip() {
+        let uri = "otpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP&issuer=GitHub&codedisplay=%7B%22pinned%22%3Atrue%2C%22trashed%22%3Afalse%2C%22icon%22%3A%22gh%22%2C%22note%22%3A%22backup%20codes%22%2C%22tags%22%3A%5B%22%20Work%20%22%2C%22cloud%22%2C%22work%22%2C%22%22%5D%7D";
+        let mut e = Entry::parse(uri).unwrap();
+        assert!(e.has_note());
+        assert_eq!(
+            e.note().as_deref().map(String::as_str),
+            Some("backup codes")
+        );
+        assert_eq!(e.tags(), vec!["Work".to_string(), "cloud".to_string()]);
+
+        // Updating note preserves unknown fields and canonicalizes query key to "codeDisplay".
+        e.set_note(Some("  new recovery #1 + & = %  \nline2  "));
+        assert!(e.extra.iter().any(|(k, _)| k == "codeDisplay"));
+        assert!(!e.extra.iter().any(|(k, _)| k == "codedisplay"));
+
+        let round = Entry::parse(&e.to_uri()).unwrap();
+        assert_eq!(round, e);
+        assert_eq!(
+            round.note().as_deref().map(String::as_str),
+            Some("new recovery #1 + & = %  \nline2")
+        );
+        assert_eq!(round.tags(), vec!["Work".to_string(), "cloud".to_string()]);
+        let raw = round
+            .extra
+            .iter()
+            .find(|(k, _)| k == "codeDisplay")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        let obj: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(obj["pinned"], serde_json::Value::Bool(true));
+        assert_eq!(obj["trashed"], serde_json::Value::Bool(false));
+        assert_eq!(obj["icon"], serde_json::Value::String("gh".into()));
+
+        // Clearing note & tags still preserves unknown fields.
+        e.set_note(Some("   \t  "));
+        e.set_tags::<_, &str>([]);
+        assert!(!e.has_note());
+        assert!(e.note().is_none());
+        assert!(e.tags().is_empty());
+        let raw = e
+            .extra
+            .iter()
+            .find(|(k, _)| k == "codeDisplay")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        let obj: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert!(obj.get("note").is_none());
+        assert!(obj.get("tags").is_none());
+        assert_eq!(obj["pinned"], serde_json::Value::Bool(true));
+    }
+
+    #[test]
+    fn clearing_note_and_tags_removes_empty_codedisplay() {
+        let mut e = Entry::parse("otpauth://totp/Ex:me?secret=JBSWY3DPEHPK3PXP").unwrap();
+        assert!(e.extra.is_empty());
+        // Clearing when absent is a no-op.
+        e.set_note(None);
+        e.set_tags::<_, &str>([]);
+        assert!(e.extra.is_empty());
+
+        e.set_note(Some("secret note"));
+        e.set_tags(["Dev", "ops"]);
+        assert_eq!(e.extra.len(), 1);
+        assert_eq!(e.extra[0].0, "codeDisplay");
+
+        e.set_note(None);
+        assert_eq!(e.extra.len(), 1);
+        assert_eq!(e.tags(), vec!["Dev".to_string(), "ops".to_string()]);
+
+        e.set_tags(["   ", ""]);
+        assert!(
+            e.extra.is_empty(),
+            "empty codeDisplay object is removed cleanly: {:?}",
+            e.extra
+        );
+        let again = Entry::parse(&e.to_uri()).unwrap();
+        assert!(again.extra.is_empty());
+    }
+
+    #[test]
+    fn tag_normalization_trims_drops_empty_and_deduplicates_case_insensitively() {
+        assert_eq!(
+            normalize_tags(["  Work ", "", "   ", "Cloud", "work", "CLOUD", "中文", "dev"]),
+            vec![
+                "Work".to_string(),
+                "Cloud".to_string(),
+                "中文".to_string(),
+                "dev".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_codedisplay_is_ignored_safely_on_read() {
+        let e = Entry::parse("otpauth://totp/Ex:me?secret=JBSWY3DPEHPK3PXP&codeDisplay=not-json")
+            .unwrap();
+        assert!(!e.has_note());
+        assert!(e.note().is_none());
+        assert!(e.tags().is_empty());
     }
 }

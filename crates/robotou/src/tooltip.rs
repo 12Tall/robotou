@@ -6,19 +6,20 @@
 use std::time::{Duration, Instant};
 
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 use robotou_core::hitmap::{contains, Hit};
 use robotou_core::i18n::tr;
 use robotou_core::{t, Ctx, PaneId};
+use robotou_lsp::ServerState;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 use crate::hintbar::HintAction;
 use crate::modes::Mode;
-use crate::statusbar::StatusItem;
+use crate::statusbar::{cut_to, display_language, StatusItem};
 
 /// How long the pointer rests before the tooltip shows.
 pub const REST: Duration = Duration::from_millis(600);
@@ -40,12 +41,26 @@ pub struct Hover {
 }
 
 impl App {
-    /// The pointer moved to `at`: a tooltip shown goes, and a new one may come after [`REST`].
+    /// Which status-bar item is under `at`, if any.
+    pub(crate) fn status_item_at(&self, at: (u16, u16)) -> Option<StatusItem> {
+        self.status_targets
+            .iter()
+            .find(|(r, _)| contains(*r, at.0, at.1))
+            .map(|(_, item)| *item)
+    }
+
+    /// The pointer moved to `at`: a tooltip shown goes, status-item hover highlight updates
+    /// immediately, and a new tooltip may come after [`REST`].
     pub(crate) fn pointer_moved(&mut self, at: (u16, u16), now: Instant) {
         if self.hover.as_ref().is_some_and(|h| h.at == at) {
             return;
         }
+        let prev_status = self.hover.as_ref().and_then(|h| self.status_item_at(h.at));
+        let next_status = self.status_item_at(at);
         self.hide_tooltip();
+        if prev_status != next_status {
+            self.redraw = true;
+        }
         self.hover = Some(Hover {
             at,
             since: now,
@@ -59,6 +74,9 @@ impl App {
     pub(crate) fn hide_tooltip(&mut self) {
         if let Some(hover) = self.hover.take() {
             self.redraw |= hover.shown.as_ref().is_some_and(|lines| !lines.is_empty());
+            if self.status_item_at(hover.at).is_some() {
+                self.redraw = true;
+            }
             if let Some(pane) = hover.rested.and_then(|id| self.panes.get_mut(&id)) {
                 self.redraw |= pane.pointer_left();
             }
@@ -107,6 +125,117 @@ impl App {
         false
     }
 
+    /// Rich multi-line tooltip for each status-bar item.
+    fn status_tooltip(&self, item: StatusItem) -> Vec<String> {
+        match item {
+            StatusItem::Place => {
+                let mut lines = Vec::new();
+                if let Some(ws) = &self.remote.workspace {
+                    lines.push(t!(
+                        "Remote workspace: {dest} ({root})",
+                        dest = ws.destination,
+                        root = ws.root
+                    ));
+                    if let Some(status) = self.remote.status(Instant::now()) {
+                        lines.push(status);
+                    }
+                } else {
+                    lines.push(t!("Workspace: {place}", place = self.ws.target.label()));
+                    if let Some(status) = self.remote.status(Instant::now()) {
+                        lines.push(status);
+                    }
+                }
+                lines.push(tr("Click opens workspace menu").to_string());
+                lines
+            }
+            StatusItem::Git => {
+                let mut lines = Vec::new();
+                if let Some(badge) = &self.git_badge.badge {
+                    let mut header = t!("Git branch: {branch}", branch = badge.branch);
+                    let mut sync = Vec::new();
+                    if badge.ahead > 0 {
+                        sync.push(t!("{n} ahead", n = badge.ahead));
+                    }
+                    if badge.behind > 0 {
+                        sync.push(t!("{n} behind", n = badge.behind));
+                    }
+                    if !sync.is_empty() {
+                        header.push_str(&format!(" ({})", sync.join(", ")));
+                    }
+                    lines.push(header);
+                } else {
+                    lines.push(tr("Git").to_string());
+                }
+                lines.push(tr("Click toggles Git panel").to_string());
+                lines
+            }
+            StatusItem::Problems => {
+                let (errors, warnings) = self.problem_counts();
+                vec![
+                    t!(
+                        "Problems: {errors} errors, {warnings} warnings",
+                        errors,
+                        warnings
+                    ),
+                    tr("Click toggles Problems panel").to_string(),
+                ]
+            }
+            StatusItem::Message => {
+                let mut lines = Vec::new();
+                if let Some((msg, _)) = self.status.as_ref().or_else(|| self.messages.back()) {
+                    let single = msg.replace('\n', " ⏎ ");
+                    lines.push(cut_to(&single, 60));
+                } else {
+                    lines.push(tr("No messages yet.").to_string());
+                }
+                lines.push(tr("Click opens notifications").to_string());
+                lines
+            }
+            StatusItem::Cursor => {
+                let mut lines = Vec::new();
+                if let Some(pane) = self.panes.get(&self.focused_id()) {
+                    let title = pane.status_title();
+                    let status = pane.status().map(|s| tr(&s).to_string());
+                    match status {
+                        Some(st) if !title.is_empty() => lines.push(format!("{title} · {st}")),
+                        Some(st) => lines.push(st),
+                        None if !title.is_empty() => lines.push(title),
+                        None => {}
+                    }
+                }
+                lines.push(tr("Click goes to a line").to_string());
+                lines
+            }
+            StatusItem::Language => {
+                let mut lines = Vec::new();
+                if let Some((lang, state)) = self.language_and_state() {
+                    let name = display_language(&lang);
+                    let state_label = match state {
+                        Some(ServerState::Running) => tr("running").to_string(),
+                        Some(ServerState::Starting) => tr("starting").to_string(),
+                        Some(ServerState::Failed(reason)) => t!("failed: {reason}", reason),
+                        Some(ServerState::Stopped) | None => tr("stopped").to_string(),
+                    };
+                    lines.push(format!("{name} · {state_label}"));
+                } else {
+                    lines.push(tr("Language server").to_string());
+                }
+                lines.push(tr("Click opens language server menu").to_string());
+                lines
+            }
+            StatusItem::Jobs => {
+                let views = self.job_views();
+                let mut lines = vec![t!("Running jobs: {count}", count = views.len())];
+                if let Some(newest) = views.last() {
+                    lines.push(cut_to(&newest.title, 56));
+                }
+                lines.push(tr("Click opens jobs menu").to_string());
+                lines
+            }
+            StatusItem::Metrics => self.metrics_tooltip_lines(),
+        }
+    }
+
     /// The lines of the tooltip for what is at `at`, if it has one.
     pub(crate) fn tooltip_at(&self, at: (u16, u16)) -> Option<Vec<String>> {
         let (x, y) = at;
@@ -119,19 +248,7 @@ impl App {
             }
         };
         if let Some((_, item)) = self.status_targets.iter().find(|(r, _)| contains(*r, x, y)) {
-            let line = match item {
-                StatusItem::Place => t!(
-                    "{place}: click to open another workspace",
-                    place = self.ws.target.label()
-                ),
-                StatusItem::Git => tr("Git branch: click shows the git panel").to_string(),
-                StatusItem::Problems => tr("Problems: click lists them").to_string(),
-                StatusItem::Message => tr("Click shows the last messages").to_string(),
-                StatusItem::Cursor => tr("Click goes to a line").to_string(),
-                StatusItem::Language => tr("Language server: click shows its state").to_string(),
-                StatusItem::Jobs => tr("Jobs running: click lists them, and stops one").to_string(),
-            };
-            return Some(vec![line]);
+            return Some(self.status_tooltip(*item));
         }
         if let Some((_, action)) = self.hint_targets.iter().find(|(r, _)| contains(*r, x, y)) {
             let HintAction::Command(command) = action else {
@@ -203,7 +320,8 @@ impl App {
     }
 }
 
-/// Draws the tooltip under the pointer (above it near the bottom), inside `screen`.
+/// Draws the tooltip under the pointer (above it near the bottom), inside `screen`, with
+/// high-contrast styling so it stands out clearly over underlying panes.
 pub fn render(frame: &mut Frame, screen: Rect, app: &App) {
     let Some(lines) = app.hover.as_ref().and_then(|h| h.shown.as_ref()) else {
         return;
@@ -223,11 +341,35 @@ pub fn render(frame: &mut Frame, screen: Rect, app: &App) {
     };
     let left = x.min(screen.right().saturating_sub(width));
     let area = Rect::new(left, top, width, height);
-    let text: Vec<Line> = lines.iter().map(|l| Line::raw(format!(" {l}"))).collect();
+
+    let bg = Style::default().fg(Color::White).bg(Color::Black);
+    let header_style = Style::default()
+        .fg(Color::Cyan)
+        .bg(Color::Black)
+        .add_modifier(Modifier::BOLD);
+    let hint_style = Style::default().fg(Color::Gray).bg(Color::Black);
+    let border_style = Style::default().fg(Color::Cyan).bg(Color::Black);
+
+    let last = lines.len().saturating_sub(1);
+    let text: Vec<Line> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let style = if lines.len() > 1 && i == 0 {
+                header_style
+            } else if lines.len() > 1 && i == last {
+                hint_style
+            } else {
+                bg
+            };
+            Line::styled(format!(" {l} "), style)
+        })
+        .collect();
     frame.render_widget(Clear, area);
     frame.render_widget(
         Paragraph::new(text)
-            .block(Block::bordered().border_style(Style::default().fg(Color::DarkGray))),
+            .style(bg)
+            .block(Block::bordered().style(bg).border_style(border_style)),
         area,
     );
 }

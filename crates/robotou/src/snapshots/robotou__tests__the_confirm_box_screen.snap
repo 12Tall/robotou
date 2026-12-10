@@ -29,6 +29,6 @@ expression: screen(&mut app)
 "                           │                                                                        "
 "                           │                                                                        "
 "                           │                                                                        "
-"                           │                                                                        "
 "  y go ahead  n cancel  ←→ choose  Enter press the chosen button  Esc cancel                        "
 " CONFIRM  ⌂ local │ ⊘ 0  ⚠ 0  code › confirm_snapshot.txt ●              │ Ln 1, Col 2 │ Plain text "
+" ⌂ local                                                                                            "

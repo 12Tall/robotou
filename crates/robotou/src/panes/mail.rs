@@ -11,11 +11,13 @@
 //! d delete, u read/unread, s star, g refresh, M more, F folders, Tab next account,
 //! A add an account, X remove it, L lock. While reading, o shows the message in the browser.
 
+mod agent_panel;
 mod fields;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
@@ -35,11 +37,14 @@ use robotou_mail::imap::{Folder, Role};
 use robotou_mail::message::{self, Message, Summary};
 use robotou_mail::net::{Security, Server};
 use robotou_mail::oauth::{self, OAuthError, Provider, SignIn, Tokens};
-use robotou_mail::{ComposeError, Draft, MailError, Reply, Request, Vault, VaultError, Worker};
+use robotou_mail::{
+    ComposeError, Draft, MailError, Reply, Request, SearchFilter, Vault, VaultError, Worker,
+};
 use robotou_otp::{Cost, Keyring, Recall, Unlocked};
 use unicode_width::UnicodeWidthStr;
 use zeroize::Zeroizing;
 
+use self::agent_panel::{AgentPanelAction, MailAgentPanel};
 use self::fields::{Field, Form, FormField};
 use super::list::{
     enter, render_rows, render_text, rows_from, set_first, ListCursor, ListMouse, WHEEL_STEP,
@@ -161,6 +166,22 @@ pub fn texts() -> Vec<&'static str> {
         "copy address",
         "use the pasted address",
         "yes",
+        "new folder",
+        "rename folder",
+        "delete folder",
+        "empty folder",
+        "Search:",
+        "query:",
+        "unread",
+        "starred",
+        "attachments",
+        "Filtered:",
+        "New folder:",
+        "Rename folder to:",
+        "search",
+        "filters",
+        "threads",
+        "save draft",
     ]
 }
 
@@ -323,6 +344,8 @@ struct Mailbox {
     messages: Vec<Summary>,
     total: u32,
     uid_validity: u32,
+    /// The Drafts folder's own `UIDVALIDITY` (distinct from the currently viewed folder).
+    drafts_uid_validity: Option<u32>,
     marks: Marking<MailKey>,
     /// How many of the newest messages are asked for.
     count: u32,
@@ -330,6 +353,12 @@ struct Mailbox {
     loading: bool,
     /// The message being fetched, and what then.
     opening: Option<(u32, Then)>,
+    search_filter: SearchFilter,
+    search_active: bool,
+    search_input: Option<String>,
+    threaded: bool,
+    last_bg_refresh: Instant,
+    seen_uids: HashSet<u32>,
 }
 
 impl Mailbox {
@@ -343,11 +372,18 @@ impl Mailbox {
             messages: Vec::new(),
             total: 0,
             uid_validity: 0,
+            drafts_uid_validity: None,
             marks: Marking::default(),
             count: PAGE,
             cursor: ListCursor::default(),
             loading: false,
             opening: None,
+            search_filter: SearchFilter::default(),
+            search_active: false,
+            search_input: None,
+            threaded: false,
+            last_bg_refresh: Instant::now(),
+            seen_uids: HashSet::new(),
         };
         if folders {
             b.worker.send(Request::Folders);
@@ -372,6 +408,10 @@ impl Mailbox {
         self.marks.clear();
         self.count = PAGE;
         self.cursor = ListCursor::default();
+        self.search_filter = SearchFilter::default();
+        self.search_active = false;
+        self.search_input = None;
+        self.seen_uids.clear();
         self.refresh();
     }
 
@@ -390,6 +430,13 @@ impl Mailbox {
             .map(|f| f.name.clone())
     }
 
+    fn is_drafts_folder(&self, folder: &str) -> bool {
+        self.folder_with(Role::Drafts)
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case(folder))
+            || folder.eq_ignore_ascii_case("Drafts")
+    }
+
     fn shown_folder(&self) -> String {
         self.folders
             .iter()
@@ -398,7 +445,35 @@ impl Mailbox {
     }
 
     fn selected(&self) -> Option<&Summary> {
-        self.messages.get(self.cursor.selected)
+        if self.threaded {
+            let groups = robotou_mail::group_threads(&self.messages);
+            let uid = groups.get(self.cursor.selected)?.latest_uid;
+            self.messages.iter().find(|message| message.uid == uid)
+        } else {
+            self.messages.get(self.cursor.selected)
+        }
+    }
+
+    fn row_count(&self) -> usize {
+        if self.threaded {
+            robotou_mail::group_threads(&self.messages).len()
+        } else {
+            self.messages.len()
+        }
+    }
+
+    fn run_search(&mut self) {
+        self.loading = true;
+        self.search_active = !self.search_filter.is_empty();
+        if self.search_active {
+            self.worker.send(Request::Search {
+                folder: self.folder.clone(),
+                filter: self.search_filter.clone(),
+                limit: PAGE,
+            });
+        } else {
+            self.refresh();
+        }
     }
 
     fn key(&self, uid: u32) -> MailKey {
@@ -455,15 +530,20 @@ struct ReadingLayout {
 
 /// A message being written.
 struct Compose {
+    id: u64,
     account: usize,
     form: Form,
     attachments: Vec<PathBuf>,
+    /// Existing attachments preserved in memory when editing a saved draft.
+    inline_attachments: Vec<robotou_mail::AttachmentData>,
     sending: bool,
+    saving_draft: bool,
     /// The message answered: In-Reply-To and References.
     in_reply_to: Option<String>,
     references: Vec<String>,
     /// The message read before, to go back to.
     back: Option<Box<Reading>>,
+    draft_uid: Option<(u32, u32)>,
 }
 
 /// A browser sign-in under way for a new account.
@@ -488,9 +568,14 @@ impl MessageGroup {
     }
 }
 
+enum FolderPrompt {
+    New(String),
+    Rename { from: String, to: String },
+}
+
 enum View {
     List,
-    Folders(ListCursor),
+    Folders(ListCursor, Option<FolderPrompt>),
     MoveFolders(ListCursor, MessageGroup),
     Read(Box<Reading>),
     Compose(Box<Compose>),
@@ -513,6 +598,14 @@ enum Confirm {
     },
     RemoveAccount(usize),
     Discard,
+    DeleteFolder {
+        account: usize,
+        name: String,
+    },
+    EmptyFolder {
+        account: usize,
+        folder: String,
+    },
 }
 
 #[derive(Default)]
@@ -531,6 +624,9 @@ struct Open {
     confirm: Option<Confirm>,
     bulks: std::collections::HashMap<u64, BulkResult>,
     next_bulk: u64,
+    next_compose_id: u64,
+    pending_draft_saves: std::collections::VecDeque<(usize, u64)>,
+    agent: MailAgentPanel,
 }
 
 enum State {
@@ -577,6 +673,20 @@ pub struct MailPane {
     open_url: fn(&str) -> bool,
     /// The token endpoints of sign-ins (replaced in tests).
     endpoints: fn(Provider) -> oauth::Endpoints,
+    /// Loopback Web Mail server, kept alive while the vault remains unlocked.
+    web_server: Option<crate::mail_web::MailWebServer>,
+    /// GUI detector and browser launcher hooks, replaced by tests so they never spawn programs.
+    detect_gui: fn() -> bool,
+    launch_web: fn(&str) -> crate::mail_web::LaunchMode,
+    /// Channel receiving OAuth2-refreshed account snapshots from `WorkerMailBackend` instances.
+    renewed_tx: std::sync::mpsc::Sender<Account>,
+    renewed_rx: Receiver<Account>,
+}
+
+impl Drop for MailPane {
+    fn drop(&mut self) {
+        self.drain_renewed_accounts();
+    }
 }
 
 impl Default for MailPane {
@@ -599,6 +709,23 @@ fn attachment_path_field(path: &str) -> Field {
     Field::path(path)
 }
 
+fn compose_attachments_note(
+    attachments: &[PathBuf],
+    inline_attachments: &[robotou_mail::AttachmentData],
+) -> String {
+    inline_attachments
+        .iter()
+        .map(|att| att.name.clone())
+        .chain(
+            attachments
+                .iter()
+                .filter_map(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned()),
+        )
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn add_compose_attachments(compose: &mut Compose, paths: Vec<String>) -> Option<String> {
     for text in paths {
         let path = expand_home(text.trim());
@@ -610,13 +737,7 @@ fn add_compose_attachments(compose: &mut Compose, paths: Vec<String>) -> Option<
             compose.attachments.push(path);
         }
     }
-    let note = compose
-        .attachments
-        .iter()
-        .filter_map(|path| path.file_name())
-        .map(|name| name.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let note = compose_attachments_note(&compose.attachments, &compose.inline_attachments);
     if let Some(field) = compose.form.field_mut(ATTACHMENTS) {
         field.note = note;
     }
@@ -664,6 +785,7 @@ impl MailPane {
     }
 
     pub fn with(path: Option<PathBuf>, cost: Cost, clipboard: Clipboard) -> Self {
+        let (renewed_tx, renewed_rx) = channel();
         let mut pane = Self {
             part: Part::Whole,
             go: None,
@@ -683,9 +805,55 @@ impl MailPane {
             sibling: None,
             open_url: open_in_system_browser,
             endpoints: Provider::endpoints,
+            web_server: None,
+            detect_gui: if cfg!(test) {
+                || false
+            } else {
+                crate::mail_web::detect_gui_available
+            },
+            launch_web: if cfg!(test) {
+                |_| crate::mail_web::LaunchMode::Unavailable("disabled in tests".into())
+            } else {
+                crate::mail_web::launch_mail_window
+            },
+            renewed_tx,
+            renewed_rx,
         };
         pane.state = pane.start();
         pane
+    }
+
+    fn account_renewed_callback(&self) -> crate::mail_agent::AccountRenewedCallback {
+        let tx = Arc::new(std::sync::Mutex::new(self.renewed_tx.clone()));
+        Arc::new(move |account: Account| {
+            if let Ok(guard) = tx.lock() {
+                let _ = guard.send(account);
+            }
+        })
+    }
+
+    fn drain_renewed_accounts(&mut self) -> bool {
+        let mut renewed = Vec::new();
+        while let Ok(account) = self.renewed_rx.try_recv() {
+            renewed.push(account);
+        }
+        if renewed.is_empty() {
+            return false;
+        }
+        for account in renewed {
+            if let Some(open) = self.open_mut() {
+                if let Some(slot) = open
+                    .vault
+                    .accounts
+                    .iter_mut()
+                    .find(|a| a.address.eq_ignore_ascii_case(&account.address))
+                {
+                    *slot = account.clone();
+                }
+            }
+            self.persist(Change::Renew(Box::new(account)));
+        }
+        true
     }
 
     /// The mail panel of the left column.
@@ -741,7 +909,10 @@ impl MailPane {
         };
         match &open.view {
             View::Compose(c) => {
-                c.sending || !c.form.get(BODY).trim().is_empty() || !c.attachments.is_empty()
+                c.sending
+                    || !c.form.get(BODY).trim().is_empty()
+                    || !c.attachments.is_empty()
+                    || !c.inline_attachments.is_empty()
             }
             View::AddAccount(form) => !form.get(ADDRESS).trim().is_empty(),
             View::SigningIn(_) => true,
@@ -841,6 +1012,71 @@ impl MailPane {
         self.asks.push((command.to_string(), args));
     }
 
+    /// Starts or reuses Web Mail for the unlocked vault. Returns false when the TUI must remain
+    /// open (locked vault, headless session, or browser launch failure).
+    fn open_web_mail(&mut self) -> bool {
+        if !matches!(self.state, State::Open(_)) {
+            return false;
+        }
+        if !(self.detect_gui)() {
+            self.warn(t!(
+                "Web Mail unavailable: {reason}; using the terminal view",
+                reason = "no GUI display detected"
+            ));
+            return false;
+        }
+        let reuse = self
+            .web_server
+            .as_ref()
+            .is_some_and(|server| server.is_running() && !server.is_locked());
+        if !reuse {
+            if let Some(mut old) = self.web_server.take() {
+                old.shutdown();
+            }
+            let State::Open(open) = &self.state else {
+                return false;
+            };
+            let accounts = open.vault.accounts.clone();
+            let active = open
+                .vault
+                .accounts
+                .get(open.current)
+                .map(|account| account.address.clone());
+            let on_renewed = self.account_renewed_callback();
+            let backend: Arc<Mutex<dyn crate::mail_agent::MailBackend>> = Arc::new(Mutex::new(
+                crate::mail_agent::WorkerMailBackend::new(accounts, active)
+                    .with_on_account_renewed(on_renewed),
+            ));
+            let agent = crate::mail_agent::MailAgentConfig::from_user_config()
+                .ok()
+                .map(|config| {
+                    crate::mail_agent::MailAgentSession::new(config, Arc::clone(&backend))
+                });
+            match crate::mail_web::MailWebServer::start(backend, agent) {
+                Ok(server) => self.web_server = Some(server),
+                Err(error) => {
+                    self.warn(t!("could not start Web Mail: {error}", error));
+                    return false;
+                }
+            }
+        }
+        let url = self.web_server.as_ref().expect("started above").app_url();
+        match (self.launch_web)(&url) {
+            crate::mail_web::LaunchMode::AppWindow(_)
+            | crate::mail_web::LaunchMode::SystemBrowser(_) => {
+                self.say(t!("Mail opened in web window"));
+                true
+            }
+            crate::mail_web::LaunchMode::Unavailable(reason) => {
+                self.warn(t!(
+                    "Web Mail unavailable: {reason}; using the terminal view",
+                    reason
+                ));
+                false
+            }
+        }
+    }
+
     /// Shares the passphrase through `keyring` with the vault at `sibling`.
     pub fn sharing(mut self, keyring: Arc<Keyring>, sibling: Option<PathBuf>) -> Self {
         self.keyring = keyring;
@@ -884,6 +1120,17 @@ impl MailPane {
     }
 
     fn lock_here(&mut self) {
+        self.drain_renewed_accounts();
+        if let State::Open(open) = &mut self.state {
+            open.agent.clear();
+        }
+        if let Some(mut server) = self.web_server.take() {
+            let state = server.state();
+            if let Ok(mut state) = state.lock() {
+                state.lock();
+            }
+            server.shutdown();
+        }
         if matches!(self.state, State::Open(_) | State::Unlocking(..)) {
             // Unlocked again, the tab is where it was.
             if self.part == Part::Whole && matches!(self.state, State::Open(_)) {
@@ -978,6 +1225,7 @@ impl MailPane {
         let unlocked = self.keyring.get().0;
         let path = self.path.clone();
         let part = self.part;
+        let on_renewed = self.account_renewed_callback();
         let Some(open) = self.open_mut() else { return };
         let apply = |accounts: &mut Vec<Account>| match &change {
             Change::Put(a) => match accounts
@@ -1006,7 +1254,7 @@ impl MailPane {
                 apply(&mut fresh.accounts);
                 let saved = fresh.save();
                 if saved.is_ok() && !holds_account(&open.view) {
-                    follow_accounts(open, fresh, part);
+                    follow_accounts(open, fresh, part, Some(on_renewed));
                 } else {
                     apply(&mut open.vault.accounts);
                 }
@@ -1043,12 +1291,13 @@ impl MailPane {
             return false;
         };
         let part = self.part;
+        let on_renewed = self.account_renewed_callback();
         let Some(open) = self.open_mut() else {
             return false;
         };
         match Vault::open_unlocked(&path, &u) {
             Ok(fresh) => {
-                follow_accounts(open, fresh, part);
+                follow_accounts(open, fresh, part, Some(on_renewed));
                 true
             }
             Err(_) => false,
@@ -1335,6 +1584,7 @@ impl MailPane {
     }
 
     fn add_account(&mut self, account: Account) {
+        let on_renewed = self.account_renewed_callback();
         let Some(open) = self.open_mut() else { return };
         let address = account.address.clone();
         if let Some(i) = open
@@ -1354,6 +1604,7 @@ impl MailPane {
             open.current = open.boxes.len() - 1;
         }
         open.view = View::List;
+        open.agent = MailAgentPanel::new(open.vault.accounts.clone(), Some(on_renewed));
         self.persist(Change::Put(Box::new(account)));
         if !matches!(&self.message, Some((_, true))) {
             self.say(t!("added {address}; connecting…", address));
@@ -1406,17 +1657,70 @@ impl MailPane {
                 f.home();
             }
         }
+        let attachments_note =
+            compose_attachments_note(&draft.attachments, &draft.inline_attachments);
+        if let Some(field) = form.field_mut(ATTACHMENTS) {
+            field.note = attachments_note;
+        }
         if let Some(open) = self.open_mut() {
+            let id = open.next_compose_id;
+            open.next_compose_id = open.next_compose_id.saturating_add(1);
             open.view = View::Compose(Box::new(Compose {
+                id,
                 account,
                 form,
                 attachments: draft.attachments,
+                inline_attachments: draft.inline_attachments,
                 sending: false,
+                saving_draft: false,
                 in_reply_to: draft.in_reply_to,
                 references: draft.references,
                 back,
+                draft_uid: None,
             }));
         }
+    }
+
+    fn compose_draft(compose: &Compose) -> Draft {
+        Draft {
+            to: compose.form.get(TO).to_string(),
+            cc: compose.form.get(CC).to_string(),
+            bcc: compose.form.get(BCC).to_string(),
+            subject: compose.form.get(SUBJECT).to_string(),
+            body: compose.form.get(BODY).to_string(),
+            attachments: compose.attachments.clone(),
+            inline_attachments: compose.inline_attachments.clone(),
+            in_reply_to: compose.in_reply_to.clone(),
+            references: compose.references.clone(),
+        }
+    }
+
+    fn save_draft(&mut self) {
+        let Some(open) = self.open_mut() else { return };
+        let View::Compose(compose) = &mut open.view else {
+            return;
+        };
+        if compose.saving_draft || compose.sending {
+            return;
+        }
+        let account = compose.account;
+        let compose_id = compose.id;
+        let draft = Self::compose_draft(compose);
+        let replace_uid = compose.draft_uid;
+        let Some(mailbox) = open.boxes.get(account) else {
+            return;
+        };
+        compose.saving_draft = true;
+        open.pending_draft_saves.push_back((account, compose_id));
+        let drafts_folder = mailbox
+            .folder_with(Role::Drafts)
+            .unwrap_or_else(|| "Drafts".to_string());
+        mailbox.worker.send(Request::SaveDraft {
+            drafts_folder,
+            draft,
+            replace_uid,
+        });
+        self.say(t!("saving draft…"));
     }
 
     fn send(&mut self) {
@@ -1427,16 +1731,7 @@ impl MailPane {
         if c.sending {
             return;
         }
-        let draft = Draft {
-            to: c.form.get(TO).to_string(),
-            cc: c.form.get(CC).to_string(),
-            bcc: c.form.get(BCC).to_string(),
-            subject: c.form.get(SUBJECT).to_string(),
-            body: c.form.get(BODY).to_string(),
-            attachments: c.attachments.clone(),
-            in_reply_to: c.in_reply_to.clone(),
-            references: c.references.clone(),
-        };
+        let draft = Self::compose_draft(c);
         if let Err(e) = draft.recipients() {
             let e = e.to_string();
             self.warn(t!("not sent: {e}", e));
@@ -1733,6 +2028,22 @@ impl MailPane {
                     self.say(t!("removed {address}", address = gone.address));
                 }
             }
+            Confirm::DeleteFolder { account, name } if yes => {
+                if let Some(open) = self.open_mut() {
+                    if let Some(mailbox) = open.boxes.get(account) {
+                        mailbox.worker.send(Request::DeleteFolder { name });
+                    }
+                }
+                self.say(t!("deleting folder…"));
+            }
+            Confirm::EmptyFolder { account, folder } if yes => {
+                if let Some(open) = self.open_mut() {
+                    if let Some(mailbox) = open.boxes.get(account) {
+                        mailbox.worker.send(Request::EmptyFolder { folder });
+                    }
+                }
+                self.say(t!("emptying folder…"));
+            }
             Confirm::Discard if yes => {
                 let Some(open) = self.open_mut() else { return };
                 if let View::Compose(c) = std::mem::replace(&mut open.view, View::List) {
@@ -1764,7 +2075,30 @@ impl MailPane {
             };
         }
         let current = open.current;
-        let count = open.boxes[current].messages.len();
+        if let Some(mut input) = open.boxes[current].search_input.take() {
+            match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    open.boxes[current].search_filter.query = input.trim().to_string();
+                    open.boxes[current].run_search();
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                    open.boxes[current].search_input = Some(input);
+                }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    input.push(c);
+                    open.boxes[current].search_input = Some(input);
+                }
+                _ => open.boxes[current].search_input = Some(input),
+            }
+            return Handled::Yes;
+        }
+        let count = open.boxes[current].row_count();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         if ctrl && key.code == KeyCode::Char('a') {
@@ -1799,6 +2133,31 @@ impl MailPane {
             return Handled::No;
         }
         match key.code {
+            KeyCode::Char('/') => {
+                let query = open.boxes[current].search_filter.query.clone();
+                open.boxes[current].search_input = Some(query);
+            }
+            KeyCode::Char('!') | KeyCode::Char('*') | KeyCode::Char('@') => {
+                let b = &mut open.boxes[current];
+                match key.code {
+                    KeyCode::Char('!') => {
+                        b.search_filter.unread_only = !b.search_filter.unread_only
+                    }
+                    KeyCode::Char('*') => {
+                        b.search_filter.starred_only = !b.search_filter.starred_only
+                    }
+                    KeyCode::Char('@') => {
+                        b.search_filter.has_attachment = !b.search_filter.has_attachment
+                    }
+                    _ => unreachable!(),
+                }
+                b.run_search();
+            }
+            KeyCode::Char('T') => {
+                let b = &mut open.boxes[current];
+                b.threaded = !b.threaded;
+                b.cursor = ListCursor::default();
+            }
             KeyCode::Enter => self.open_selected(Then::Read),
             KeyCode::Char('r') => self.open_selected(Then::Reply),
             KeyCode::Char('R') => self.open_selected(Then::ReplyAll),
@@ -1841,6 +2200,12 @@ impl MailPane {
                 }
             }
             KeyCode::Char('u') => self.toggle_marked_seen(),
+            KeyCode::Esc if open.boxes[current].search_active => {
+                let b = &mut open.boxes[current];
+                b.search_filter = SearchFilter::default();
+                b.search_active = false;
+                b.refresh();
+            }
             KeyCode::Esc if open.boxes.iter().any(|b| !b.marks.is_empty()) => {
                 for b in &mut open.boxes {
                     b.marks.clear();
@@ -1871,7 +2236,7 @@ impl MailPane {
                         .unwrap_or(0),
                     ..ListCursor::default()
                 };
-                open.view = View::Folders(cursor);
+                open.view = View::Folders(cursor, None);
             }
             KeyCode::Tab => {
                 open.current = (current + 1) % open.boxes.len();
@@ -1938,6 +2303,59 @@ impl MailPane {
                 let draft = Draft::forward(&reading.message);
                 self.compose(account, draft, Some(reading));
                 return Handled::Yes;
+            }
+            KeyCode::Char('e') => {
+                let drafts = self
+                    .open_mut()
+                    .and_then(|open| open.boxes.get(account))
+                    .is_some_and(|mailbox| {
+                        mailbox.folder == reading.folder
+                            && (mailbox.folder_with(Role::Drafts).as_deref()
+                                == Some(reading.folder.as_str())
+                                || reading.folder.eq_ignore_ascii_case("Drafts"))
+                    });
+                if drafts {
+                    let addresses = |mailboxes: &[message::Mailbox]| {
+                        mailboxes
+                            .iter()
+                            .map(message::Mailbox::shown)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    let inline_attachments: Vec<robotou_mail::AttachmentData> = reading
+                        .message
+                        .attachments
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, att)| {
+                            let bytes = robotou_mail::message::attachment(&reading.raw, idx)?;
+                            Some(robotou_mail::AttachmentData {
+                                name: att.name.clone(),
+                                mime: att.mime.clone(),
+                                bytes,
+                            })
+                        })
+                        .collect();
+                    let draft = Draft {
+                        to: addresses(&reading.message.to),
+                        cc: addresses(&reading.message.cc),
+                        bcc: addresses(&reading.message.bcc),
+                        subject: reading.message.subject.clone(),
+                        body: reading.message.text.clone(),
+                        attachments: Vec::new(),
+                        inline_attachments,
+                        in_reply_to: reading.message.in_reply_to.clone(),
+                        references: reading.message.references.clone(),
+                    };
+                    let draft_uid = Some((reading.uid_validity, reading.uid));
+                    self.compose(account, draft, None);
+                    if let Some(open) = self.open_mut() {
+                        if let View::Compose(compose) = &mut open.view {
+                            compose.draft_uid = draft_uid;
+                        }
+                    }
+                    return Handled::Yes;
+                }
             }
             KeyCode::Char('d') => {
                 if let Some(open) = self.open_mut() {
@@ -2089,13 +2507,48 @@ impl MailPane {
         let submit = ctrl && matches!(key.code, KeyCode::Char('s') | KeyCode::Enter);
         match std::mem::replace(&mut open.view, View::List) {
             View::List => self.list_key(key),
-            View::Folders(mut cursor) => {
+            View::Folders(mut cursor, mut prompt) => {
                 let current = open.current;
                 let Some(b) = open.boxes.get_mut(current) else {
                     return Handled::Yes;
                 };
+                if let Some(folder_prompt) = &mut prompt {
+                    let text = match folder_prompt {
+                        FolderPrompt::New(text) => text,
+                        FolderPrompt::Rename { to, .. } => to,
+                    };
+                    match key.code {
+                        KeyCode::Esc => prompt = None,
+                        KeyCode::Backspace => {
+                            text.pop();
+                        }
+                        KeyCode::Char(c)
+                            if !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        {
+                            text.push(c);
+                        }
+                        KeyCode::Enter if !text.trim().is_empty() => {
+                            let request = match folder_prompt {
+                                FolderPrompt::New(name) => Request::CreateFolder {
+                                    name: name.trim().to_string(),
+                                },
+                                FolderPrompt::Rename { from, to } => Request::RenameFolder {
+                                    from: from.clone(),
+                                    to: to.trim().to_string(),
+                                },
+                            };
+                            b.worker.send(request);
+                            prompt = None;
+                        }
+                        _ => {}
+                    }
+                    open.view = View::Folders(cursor, prompt);
+                    return Handled::Yes;
+                }
                 if cursor.handle_key(key, b.folders.len()) && key.code != KeyCode::Enter {
-                    open.view = View::Folders(cursor);
+                    open.view = View::Folders(cursor, None);
                     return Handled::Yes;
                 }
                 match key.code {
@@ -2105,8 +2558,52 @@ impl MailPane {
                             b.go_to(&name);
                         }
                     }
+                    KeyCode::Char('n') => {
+                        open.view = View::Folders(cursor, Some(FolderPrompt::New(String::new())));
+                    }
+                    KeyCode::Char('m') => {
+                        if let Some(folder) = b.folders.get(cursor.selected) {
+                            open.view = View::Folders(
+                                cursor,
+                                Some(FolderPrompt::Rename {
+                                    from: folder.name.clone(),
+                                    to: folder.name.clone(),
+                                }),
+                            );
+                        }
+                    }
+                    KeyCode::Char('x') => {
+                        if let Some(folder) = b.folders.get(cursor.selected) {
+                            if folder.name.eq_ignore_ascii_case("INBOX") {
+                                self.warn(t!("INBOX cannot be deleted"));
+                            } else {
+                                open.confirm = Some(Confirm::DeleteFolder {
+                                    account: current,
+                                    name: folder.name.clone(),
+                                });
+                                open.view = View::Folders(cursor, None);
+                            }
+                        }
+                    }
+                    KeyCode::Char('E') => {
+                        if let Some(folder) = b.folders.get(cursor.selected) {
+                            let allowed = matches!(folder.role, Some(Role::Trash | Role::Junk))
+                                || ["trash", "junk", "spam"]
+                                    .iter()
+                                    .any(|name| folder.name.eq_ignore_ascii_case(name));
+                            if allowed {
+                                open.confirm = Some(Confirm::EmptyFolder {
+                                    account: current,
+                                    folder: folder.name.clone(),
+                                });
+                                open.view = View::Folders(cursor, None);
+                            } else {
+                                self.warn(t!("only Trash or Junk folders can be emptied"));
+                            }
+                        }
+                    }
                     KeyCode::Esc => {}
-                    _ => open.view = View::Folders(cursor),
+                    _ => open.view = View::Folders(cursor, None),
                 }
                 Handled::Yes
             }
@@ -2150,6 +2647,11 @@ impl MailPane {
                 if key.code == KeyCode::Esc && marking {
                     c.form.key(key);
                     open.view = View::Compose(c);
+                } else if key.code == KeyCode::Char('s')
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                {
+                    open.view = View::Compose(c);
+                    self.save_draft();
                 } else if submit {
                     open.view = View::Compose(c);
                     self.send();
@@ -2157,7 +2659,9 @@ impl MailPane {
                     // Stay until the server answers: a failed message is kept to try again.
                     open.view = View::Compose(c);
                 } else if key.code == KeyCode::Esc {
-                    let empty = c.form.get(BODY).trim().is_empty() && c.attachments.is_empty();
+                    let empty = c.form.get(BODY).trim().is_empty()
+                        && c.attachments.is_empty()
+                        && c.inline_attachments.is_empty();
                     open.view = View::Compose(c);
                     if empty {
                         open.confirm = None;
@@ -2525,15 +3029,46 @@ impl MailPane {
                 total,
                 uid_validity,
             } => {
+                if b.is_drafts_folder(&folder) && uid_validity != 0 {
+                    b.drafts_uid_validity = Some(uid_validity);
+                }
                 if folder == b.folder {
+                    let new_unread = if b.seen_uids.is_empty() {
+                        0
+                    } else {
+                        robotou_mail::diff_new_unread(&b.seen_uids, &messages).len()
+                    };
+                    b.seen_uids = messages.iter().map(|message| message.uid).collect();
                     b.messages = messages;
                     b.total = total;
                     b.uid_validity = uid_validity;
                     b.loading = false;
-                    b.cursor.clamp(b.messages.len());
-                    let existing: std::collections::HashSet<MailKey> =
-                        b.shown_keys().into_iter().collect();
+                    let row_count = b.row_count();
+                    b.cursor.clamp(row_count);
+                    let existing: HashSet<MailKey> = b.shown_keys().into_iter().collect();
                     b.marks.retain(|key| existing.contains(key));
+                    if new_unread > 0 {
+                        self.say(t!("{n} new unread message(s)", n = new_unread));
+                    }
+                }
+            }
+            Reply::Search {
+                folder,
+                filter,
+                messages,
+                total,
+                uid_validity,
+            } => {
+                if b.is_drafts_folder(&folder) && uid_validity != 0 {
+                    b.drafts_uid_validity = Some(uid_validity);
+                }
+                if folder == b.folder && filter == b.search_filter {
+                    b.messages = messages;
+                    b.total = total;
+                    b.uid_validity = uid_validity;
+                    b.loading = false;
+                    b.search_active = !filter.is_empty();
+                    b.cursor = ListCursor::default();
                 }
             }
             Reply::Read {
@@ -2627,8 +3162,57 @@ impl MailPane {
                     }
                     self.say(t!("moved"));
                 }
+                Request::CreateFolder { .. }
+                | Request::RenameFolder { .. }
+                | Request::DeleteFolder { .. } => {
+                    b.worker.send(Request::Folders);
+                    self.say(t!("folders updated"));
+                }
                 _ => {}
             },
+            Reply::DraftSaved {
+                folder,
+                uid_validity,
+                uid,
+            } => {
+                if let Some(v) = uid_validity.filter(|&v| v != 0) {
+                    b.drafts_uid_validity = Some(v);
+                }
+                let resolved_validity = uid_validity
+                    .filter(|&v| v != 0)
+                    .or(b.drafts_uid_validity)
+                    .or_else(|| {
+                        (b.folder == folder && b.uid_validity != 0).then_some(b.uid_validity)
+                    })
+                    .unwrap_or(0);
+                let saved_compose_id = open
+                    .pending_draft_saves
+                    .iter()
+                    .position(|(acc, _)| *acc == index)
+                    .and_then(|pos| open.pending_draft_saves.remove(pos))
+                    .map(|(_, id)| id);
+                if let View::Compose(compose) = &mut open.view {
+                    if compose.account == index
+                        && saved_compose_id.is_some_and(|id| id == compose.id)
+                    {
+                        compose.saving_draft = false;
+                        if let Some(uid) = uid {
+                            compose.draft_uid = Some((resolved_validity, uid));
+                        }
+                    }
+                }
+                if b.folder == folder {
+                    b.refresh();
+                }
+                self.say(t!("Draft saved"));
+            }
+            Reply::FolderEmptied { folder, removed } => {
+                b.worker.send(Request::Folders);
+                if b.folder == folder {
+                    b.refresh();
+                }
+                self.say(t!("Emptied {count} messages", count = removed));
+            }
             Reply::Sent { not_kept } => {
                 if matches!(open.view, View::Compose(_)) {
                     if let View::Compose(c) = std::mem::replace(&mut open.view, View::List) {
@@ -2652,6 +3236,21 @@ impl MailPane {
                 b.loading = false;
                 if matches!(request, Request::Read { .. }) {
                     b.opening = None;
+                }
+                if let Request::SaveDraft { .. } = request {
+                    let failed_compose_id = open
+                        .pending_draft_saves
+                        .iter()
+                        .position(|(acc, _)| *acc == index)
+                        .and_then(|pos| open.pending_draft_saves.remove(pos))
+                        .map(|(_, id)| id);
+                    if let View::Compose(compose) = &mut open.view {
+                        if compose.account == index
+                            && failed_compose_id.is_some_and(|id| id == compose.id)
+                        {
+                            compose.saving_draft = false;
+                        }
+                    }
                 }
                 if let Request::Send { .. } = request {
                     if let View::Compose(c) = &mut open.view {
@@ -2794,9 +3393,16 @@ impl MailPane {
                 lines.extend(wrap_body(&r.message.text, width).into_iter().skip(r.scroll));
                 None
             }
-            View::Folders(cursor) => {
+            View::Folders(cursor, prompt) => {
                 let b = b?;
                 lines.push(Line::styled(tr("Folders (Enter opens one)"), bold));
+                if let Some(prompt) = prompt {
+                    let (label, value) = match prompt {
+                        FolderPrompt::New(value) => (tr("New folder:"), value),
+                        FolderPrompt::Rename { to, .. } => (tr("Rename folder to:"), to),
+                    };
+                    lines.push(Line::raw(format!("{label} {value}")));
+                }
                 let first = lines.len();
                 for f in &b.folders {
                     let mark = if f.name == b.folder { "▸ " } else { "  " };
@@ -2859,21 +3465,70 @@ impl MailPane {
                     ));
                 }
                 lines.push(Line::from(head));
+                if let Some(input) = &b.search_input {
+                    lines.push(Line::styled(
+                        format!("{} {input}", tr("Search:")),
+                        Style::default().fg(Color::Cyan),
+                    ));
+                } else if b.search_active {
+                    let mut filters = Vec::new();
+                    if !b.search_filter.query.trim().is_empty() {
+                        filters.push(format!("{} {}", tr("query:"), b.search_filter.query));
+                    }
+                    if b.search_filter.unread_only {
+                        filters.push(tr("unread").to_string());
+                    }
+                    if b.search_filter.starred_only {
+                        filters.push(tr("starred").to_string());
+                    }
+                    if b.search_filter.has_attachment {
+                        filters.push(tr("attachments").to_string());
+                    }
+                    lines.push(Line::styled(
+                        format!("{} {}", tr("Filtered:"), filters.join(" · ")),
+                        Style::default().fg(Color::Cyan),
+                    ));
+                }
                 if b.messages.is_empty() && !b.loading {
                     lines.push(Line::styled(tr("No messages here."), dim));
                 }
                 let now = oauth::now() as i64;
                 let first = lines.len();
-                for m in &b.messages {
-                    lines.push(summary_line(
-                        m,
-                        now,
-                        width,
-                        b.opening.map(|o| o.0) == Some(m.uid),
-                        b.marks.contains(&b.key(m.uid)),
-                    ));
+                if b.threaded {
+                    for thread in robotou_mail::group_threads(&b.messages) {
+                        if let Some(latest) = thread.messages.last() {
+                            let mut shown = latest.clone();
+                            shown.subject = if thread.messages.len() > 1 {
+                                format!("{} ({})", thread.subject, thread.messages.len())
+                            } else {
+                                thread.subject
+                            };
+                            shown.seen = thread.unread_count == 0;
+                            shown.flagged = thread.starred;
+                            lines.push(summary_line(
+                                &shown,
+                                now,
+                                width,
+                                b.opening.map(|o| o.0) == Some(thread.latest_uid),
+                                thread
+                                    .messages
+                                    .iter()
+                                    .any(|message| b.marks.contains(&b.key(message.uid))),
+                            ));
+                        }
+                    }
+                } else {
+                    for m in &b.messages {
+                        lines.push(summary_line(
+                            m,
+                            now,
+                            width,
+                            b.opening.map(|o| o.0) == Some(m.uid),
+                            b.marks.contains(&b.key(m.uid)),
+                        ));
+                    }
                 }
-                (!b.messages.is_empty()).then_some(first + b.cursor.selected)
+                (b.row_count() > 0).then_some(first + b.cursor.selected)
             }
         }
     }
@@ -2906,6 +3561,9 @@ impl MailPane {
             confirm: None,
             bulks: std::collections::HashMap::new(),
             next_bulk: 1,
+            next_compose_id: 1,
+            pending_draft_saves: std::collections::VecDeque::new(),
+            agent: MailAgentPanel::new(Vec::new(), None),
         }));
         pane
     }
@@ -2928,13 +3586,20 @@ impl MailPane {
 fn holds_account(view: &View) -> bool {
     !matches!(
         view,
-        View::List | View::Folders(_) | View::MoveFolders(_, _)
+        View::List | View::Folders(_, _) | View::MoveFolders(_, _)
     )
 }
 
 /// Takes the accounts of `fresh` (the vault as saved), keeping the threads of those already
 /// shown and starting threads for new ones.
-fn follow_accounts(open: &mut Open, fresh: Vault, part: Part) {
+fn follow_accounts(
+    open: &mut Open,
+    fresh: Vault,
+    part: Part,
+    on_account_renewed: Option<crate::mail_agent::AccountRenewedCallback>,
+) {
+    let accounts_changed = serde_json::to_string(&open.vault.accounts).ok()
+        != serde_json::to_string(&fresh.accounts).ok();
     let shown = open
         .vault
         .accounts
@@ -2966,6 +3631,9 @@ fn follow_accounts(open: &mut Open, fresh: Vault, part: Part) {
         .unwrap_or(open.current)
         .min(open.boxes.len().saturating_sub(1));
     open.vault = fresh;
+    if accounts_changed {
+        open.agent = MailAgentPanel::new(open.vault.accounts.clone(), on_account_renewed);
+    }
 }
 
 fn size_text(bytes: usize) -> String {
@@ -2999,6 +3667,11 @@ fn confirm_line(confirm: &Confirm) -> Line<'static> {
             tr("Remove this account and its password from the vault? y removes it").to_string()
         }
         Confirm::Discard => tr("Discard this message? y discards it").to_string(),
+        Confirm::DeleteFolder { name, .. } => t!("Delete folder {name}? y deletes it", name),
+        Confirm::EmptyFolder { folder, .. } => t!(
+            "Empty folder {folder}? y permanently deletes its messages",
+            folder
+        ),
     };
     Line::styled(q, warn)
 }
@@ -3316,16 +3989,22 @@ impl Pane for MailPane {
     fn toolbar(&self) -> Vec<robotou_core::Tool> {
         use robotou_core::Tool;
         if self.part != Part::Panel {
-            let reading = matches!(&self.state, State::Open(o) if matches!(&o.view, View::Read(r) if r.has_page));
-            return if reading {
-                vec![Tool::new(
+            let State::Open(open) = &self.state else {
+                return Vec::new();
+            };
+            let mut tools = if open.vault.accounts.is_empty() {
+                Vec::new()
+            } else {
+                vec![Tool::new("W", "mail.web", "Open Web Mail")]
+            };
+            if matches!(&open.view, View::Read(r) if r.has_page) {
+                tools.push(Tool::new(
                     "↗",
                     "mail.page",
                     "Show this message in the system's browser",
-                )]
-            } else {
-                Vec::new()
-            };
+                ));
+            }
+            return tools;
         }
         let open = matches!(self.state, State::Open(_));
         vec![
@@ -3422,7 +4101,7 @@ impl Pane for MailPane {
             return;
         };
         match &mut open.view {
-            View::Folders(cursor) | View::MoveFolders(cursor, _) => {
+            View::Folders(cursor, _) | View::MoveFolders(cursor, _) => {
                 let count = open.boxes.get(open.current).map_or(0, |b| b.folders.len());
                 let Some(line) = selected_line else { return };
                 let rows = rows_from(line.saturating_sub(cursor.selected), count);
@@ -3439,10 +4118,7 @@ impl Pane for MailPane {
                     return;
                 };
                 let Some(line) = selected_line else { return };
-                let rows = rows_from(
-                    line.saturating_sub(box_.cursor.selected),
-                    box_.messages.len(),
-                );
+                let rows = rows_from(line.saturating_sub(box_.cursor.selected), box_.row_count());
                 set_first(&mut box_.cursor, first, &rows);
             }
             _ => {}
@@ -3451,7 +4127,7 @@ impl Pane for MailPane {
 
     fn render(
         &mut self,
-        area: Rect,
+        mut area: Rect,
         buf: &mut Buffer,
         focused: bool,
         scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
@@ -3461,6 +4137,23 @@ impl Pane for MailPane {
             self.keyring.recall(self.vaults());
         }
         let content_id = self.content.get();
+        if self.part == Part::Whole {
+            if let State::Open(open) = &mut self.state {
+                if open.agent.visible && area.height >= 14 {
+                    let bottom_height = (area.height * 2 / 5).max(6).min(area.height - 8);
+                    let bottom = Rect::new(
+                        area.x,
+                        area.bottom() - bottom_height,
+                        area.width,
+                        bottom_height,
+                    );
+                    area.height -= bottom_height;
+                    open.agent.render(bottom, buf, focused);
+                } else {
+                    open.agent.render(Rect::default(), buf, focused);
+                }
+            }
+        }
         if let State::Open(open) = &mut self.state {
             if let View::Read(reading) = &mut open.view {
                 // The same rows the other views have above them: the last message, then a
@@ -3482,7 +4175,7 @@ impl Pane for MailPane {
         let panel = self.part == Part::Panel;
         let metrics = match &self.state {
             State::Open(open) => match &open.view {
-                View::Folders(cursor) | View::MoveFolders(cursor, _) => Some((
+                View::Folders(cursor, _) | View::MoveFolders(cursor, _) => Some((
                     robotou_core::ScrollbarPart::MailFolders,
                     lines.len(),
                     area.height as usize,
@@ -3514,7 +4207,7 @@ impl Pane for MailPane {
             State::Open(open) => {
                 let current = open.current;
                 match &mut open.view {
-                    View::Folders(c) | View::MoveFolders(c, _) => Some(c),
+                    View::Folders(c, _) | View::MoveFolders(c, _) => Some(c),
                     View::List if panel => Some(&mut self.tree),
                     View::List => open.boxes.get_mut(current).map(|b| &mut b.cursor),
                     _ => None,
@@ -3560,6 +4253,9 @@ impl Pane for MailPane {
 
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         self.content.changed();
+        if self.part == Part::Whole && self.agent_key(key) {
+            return Handled::Yes;
+        }
         let handled = self.take_key(key);
         for (command, args) in self.asks.drain(..) {
             ctx.run(command, args);
@@ -3570,6 +4266,31 @@ impl Pane for MailPane {
     /// An open field list takes clicks first. Otherwise folder and message lists take clicks and
     /// the wheel (a double click opens, as Enter does); the wheel scrolls a message being read.
     fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        if self.part == Part::Whole {
+            let action = if let State::Open(open) = &mut self.state {
+                if open.agent.visible {
+                    open.agent.handle_mouse(ev)
+                } else {
+                    AgentPanelAction::PassThrough
+                }
+            } else {
+                AgentPanelAction::PassThrough
+            };
+            match action {
+                AgentPanelAction::Handled => return Handled::Yes,
+                AgentPanelAction::LoadDraft(draft) => {
+                    self.compose_agent_draft(*draft);
+                    return Handled::Yes;
+                }
+                AgentPanelAction::Unfocus | AgentPanelAction::PassThrough => {
+                    if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
+                        if let State::Open(open) = &mut self.state {
+                            open.agent.focused = false;
+                        }
+                    }
+                }
+            }
+        }
         if let State::Open(open) = &mut self.state {
             let field = match &mut open.view {
                 View::Read(reading) => reading.save.as_mut().map(|(_, field)| field),
@@ -3606,7 +4327,26 @@ impl Pane for MailPane {
     }
 
     fn tick(&mut self) -> bool {
-        let changed = self.tick_mail();
+        let mut changed = self.tick_mail();
+        if self.part == Part::Whole {
+            if let State::Open(open) = &mut self.state {
+                let account = open
+                    .vault
+                    .accounts
+                    .get(open.current)
+                    .map(|a| a.address.as_str());
+                let mailbox = open.boxes.get(open.current);
+                let folder = mailbox.map(|b| b.folder.as_str());
+                let selected = mailbox.and_then(Mailbox::selected);
+                open.agent.sync_context(
+                    account,
+                    folder,
+                    selected.map(|m| m.uid),
+                    selected.map(|m| m.subject.as_str()),
+                );
+                changed |= open.agent.poll();
+            }
+        }
         if changed {
             self.content.changed();
         }
@@ -3615,6 +4355,11 @@ impl Pane for MailPane {
 
     fn wants_esc(&self) -> bool {
         match &self.state {
+            State::Open(open)
+                if open.agent.focused || open.agent.session.pending_action().is_some() =>
+            {
+                true
+            }
             State::Open(open) if open.confirm.is_some() => true,
             State::Open(open) if matches!(open.view, View::List) => {
                 open.boxes.iter().any(|b| !b.marks.is_empty())
@@ -3657,6 +4402,12 @@ impl Pane for MailPane {
                 self.lock_on_purpose();
                 true
             }
+            "mail.web" => {
+                if self.open_web_mail() {
+                    ctx.run("mail.web_opened", Vec::new());
+                }
+                true
+            }
             "mail.page" if self.part == Part::Whole => {
                 self.show_page(false);
                 true
@@ -3676,6 +4427,87 @@ impl Pane for MailPane {
 }
 
 impl MailPane {
+    fn agent_key(&mut self, key: KeyEvent) -> bool {
+        let action = {
+            let State::Open(open) = &mut self.state else {
+                return false;
+            };
+            if key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                open.agent.visible = !open.agent.visible;
+                if !open.agent.visible {
+                    open.agent.focused = false;
+                }
+                return true;
+            }
+            if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                open.agent
+                    .last_draft()
+                    .cloned()
+                    .map(|d| AgentPanelAction::LoadDraft(Box::new(d)))
+                    .unwrap_or(AgentPanelAction::Handled)
+            } else if open.agent.visible && open.agent.focused {
+                if matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+                    && open.agent.input.is_empty()
+                {
+                    open.agent.focused = false;
+                    return true;
+                }
+                open.agent.handle_key(key)
+            } else if open.agent.visible
+                && key.code == KeyCode::Char('j')
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && !matches!(
+                    open.view,
+                    View::Compose(_) | View::AddAccount(_) | View::SigningIn(_)
+                )
+                && open.confirm.is_none()
+            {
+                open.agent.focused = true;
+                return true;
+            } else {
+                return false;
+            }
+        };
+        match action {
+            AgentPanelAction::LoadDraft(draft) => self.compose_agent_draft(*draft),
+            AgentPanelAction::Handled | AgentPanelAction::Unfocus => {}
+            AgentPanelAction::PassThrough => return false,
+        }
+        true
+    }
+
+    fn compose_agent_draft(&mut self, draft: crate::mail_agent::ComposedDraft) {
+        let Some(open) = self.open_mut() else { return };
+        let account = open
+            .vault
+            .accounts
+            .iter()
+            .position(|a| a.address.eq_ignore_ascii_case(&draft.account))
+            .unwrap_or(open.current);
+        let mail_draft = Draft {
+            to: draft.to,
+            cc: draft.cc,
+            bcc: draft.bcc,
+            subject: draft.subject,
+            body: draft.body,
+            attachments: Vec::new(),
+            inline_attachments: Vec::new(),
+            in_reply_to: draft.in_reply_to,
+            references: draft.references,
+        };
+        self.compose(account, mail_draft, None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_agent_session_for_test(
+        &mut self,
+        session: crate::mail_agent::MailAgentSession,
+    ) {
+        if let State::Open(open) = &mut self.state {
+            open.agent = MailAgentPanel::with_session(session);
+        }
+    }
+
     fn take_key(&mut self, key: KeyEvent) -> Handled {
         self.last_key = Instant::now();
         self.keyring.touch();
@@ -3761,12 +4593,12 @@ impl MailPane {
                 }
                 return Handled::Yes;
             }
-            View::Folders(cursor) | View::MoveFolders(cursor, _) => {
+            View::Folders(cursor, _) | View::MoveFolders(cursor, _) => {
                 let count = open.boxes.get(current).map_or(0, |b| b.folders.len());
                 Some((cursor, count, false))
             }
             View::List => open.boxes.get_mut(current).map(|b| {
-                let count = b.messages.len();
+                let count = b.row_count();
                 (&mut b.cursor, count, true)
             }),
             _ => None,
@@ -3821,7 +4653,8 @@ impl MailPane {
     }
 
     fn tick_mail(&mut self) -> bool {
-        let mut followed = self.follow_keyring() | self.follow_saves();
+        let mut followed =
+            self.follow_keyring() | self.follow_saves() | self.drain_renewed_accounts();
         if let State::Open(open) = &mut self.state {
             match &mut open.view {
                 View::Read(reading) => {
@@ -3860,6 +4693,8 @@ impl MailPane {
                         .map(|a| Mailbox::for_part(part, a))
                         .collect();
                     let n = vault.accounts.len();
+                    let agent_accounts = vault.accounts.clone();
+                    let on_renewed = self.account_renewed_callback();
                     self.state = State::Open(Box::new(Open {
                         vault,
                         boxes,
@@ -3868,6 +4703,9 @@ impl MailPane {
                         confirm: None,
                         bulks: std::collections::HashMap::new(),
                         next_bulk: 1,
+                        next_compose_id: 1,
+                        pending_draft_saves: std::collections::VecDeque::new(),
+                        agent: MailAgentPanel::new(agent_accounts, Some(on_renewed)),
                     }));
                     self.last_key = Instant::now();
                     self.saves_seen = VAULT_SAVES.load(std::sync::atomic::Ordering::SeqCst);
@@ -3897,10 +4735,31 @@ impl MailPane {
             }
             return true;
         }
-        let mut dirty = false;
+        let mut dirty = followed;
         let Some(open) = self.open_mut() else {
             return followed;
         };
+        let may_refresh = open.confirm.is_none()
+            && !matches!(
+                open.view,
+                View::Compose(_) | View::AddAccount(_) | View::SigningIn(_)
+            )
+            && !matches!(open.view, View::Folders(_, Some(_)))
+            && open
+                .boxes
+                .iter()
+                .all(|mailbox| mailbox.search_input.is_none() && !mailbox.search_active);
+        if may_refresh {
+            for mailbox in &mut open.boxes {
+                if mailbox.last_bg_refresh.elapsed() >= Duration::from_secs(60) {
+                    mailbox.last_bg_refresh = Instant::now();
+                    mailbox.worker.send_background(Request::List {
+                        folder: mailbox.folder.clone(),
+                        count: PAGE,
+                    });
+                }
+            }
+        }
         let mut replies = Vec::new();
         for (i, b) in open.boxes.iter().enumerate() {
             while let Some(r) = b.worker.try_recv() {
@@ -3951,6 +4810,9 @@ impl MailPane {
                 View::List => &[
                     ("Space", "mark"),
                     ("Enter", "read"),
+                    ("/", "search"),
+                    ("!/*/@", "filters"),
+                    ("T", "threads"),
                     ("c", "write"),
                     ("r", "reply"),
                     ("R", "reply all"),
@@ -3991,9 +4853,21 @@ impl MailPane {
                     ("1-9", "save attachment"),
                     ("Esc", "back"),
                 ],
-                View::Folders(_) => &[("Enter", "open"), ("Esc", "back")],
+                View::Folders(_, _) => &[
+                    ("Enter", "open"),
+                    ("n", "new folder"),
+                    ("m", "rename folder"),
+                    ("x", "delete folder"),
+                    ("E", "empty folder"),
+                    ("Esc", "back"),
+                ],
                 View::MoveFolders(_, _) => &[("Enter", "choose"), ("Esc", "back")],
-                View::Compose(_) => &[("Tab", "next field"), ("Ctrl+S", "send"), ("Esc", "cancel")],
+                View::Compose(_) => &[
+                    ("Tab", "next field"),
+                    ("Ctrl+S", "save draft"),
+                    ("Ctrl+Enter", "send"),
+                    ("Esc", "cancel"),
+                ],
                 View::AddAccount(_) => {
                     &[("Tab", "next field"), ("Ctrl+S", "add"), ("Esc", "cancel")]
                 }

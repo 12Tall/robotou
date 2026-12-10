@@ -89,6 +89,51 @@ impl SettingsPane {
         self.form.reload(&text);
     }
 
+    /// Emits a live reload for `[ui] status_metrics*` after `config.toml` is saved.
+    fn notify_ui_reload(&self, ctx: &mut Ctx) {
+        if let Some(dir) = self.dir.as_deref() {
+            if let Ok((_, text)) = Document::load(dir, FileKind::Config) {
+                ctx.run("ui.reload_status_metrics", vec![text]);
+            }
+        }
+    }
+
+    fn change_setting_live(
+        &mut self,
+        change: form::Change,
+        name: &str,
+        ctx: &mut Ctx,
+    ) -> Result<()> {
+        self.change_setting(change, name)?;
+        self.notify_ui_reload(ctx);
+        Ok(())
+    }
+
+    fn save_live(&mut self, ctx: &mut Ctx) -> Result<()> {
+        let is_config = self
+            .document
+            .as_ref()
+            .is_some_and(|d| d.kind == FileKind::Config);
+        self.save()?;
+        if is_config {
+            self.notify_ui_reload(ctx);
+        }
+        Ok(())
+    }
+
+    fn resolve_live(&mut self, save: bool, ctx: &mut Ctx) -> Result<()> {
+        let is_config = save
+            && self
+                .document
+                .as_ref()
+                .is_some_and(|d| d.kind == FileKind::Config);
+        self.resolve(save)?;
+        if is_config {
+            self.notify_ui_reload(ctx);
+        }
+        Ok(())
+    }
+
     /// Makes a change from the form: config.toml as on disk with the change, checked, saved.
     fn change_setting(&mut self, change: form::Change, name: &str) -> Result<()> {
         if self
@@ -565,9 +610,9 @@ impl Pane for SettingsPane {
             "settings.config" => Some(self.request(Pending::Open(FileKind::Config))),
             "settings.keymap" => Some(self.request(Pending::Open(FileKind::Keymap))),
             "settings.save" | "editor.save" => Some(if self.pending.is_some() {
-                self.resolve(true)
+                self.resolve_live(true, ctx)
             } else {
-                self.save()
+                self.save_live(ctx)
             }),
             "settings.reload" => Some(self.request(Pending::Reload)),
             "settings.close" => Some(self.request(Pending::Close)),
@@ -675,7 +720,7 @@ impl Pane for SettingsPane {
         }
         if self.pending.is_some() {
             let result = match key.code {
-                KeyCode::Char('s') => self.resolve(true),
+                KeyCode::Char('s') => self.resolve_live(true, ctx),
                 KeyCode::Char('d') => self.resolve(false),
                 KeyCode::Esc => {
                     self.pending = None;
@@ -689,7 +734,7 @@ impl Pane for SettingsPane {
         }
         if self.showing_form() && self.form.editing.is_some() {
             let result = match self.form.handle_key(&key) {
-                form::Outcome::Change(change, name) => self.change_setting(change, &name),
+                form::Outcome::Change(change, name) => self.change_setting_live(change, &name, ctx),
                 form::Outcome::Run(id, args) => {
                     self.run_command(id, &args, ctx);
                     Ok(())
@@ -736,14 +781,14 @@ impl Pane for SettingsPane {
             return Handled::Yes;
         }
         if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            let result = self.save();
+            let result = self.save_live(ctx);
             self.report(result, ctx);
             return Handled::Yes;
         }
         if self.showing_form() {
             let typing = self.form.editing.is_some();
             let result = match self.form.handle_key(&key) {
-                form::Outcome::Change(change, name) => self.change_setting(change, &name),
+                form::Outcome::Change(change, name) => self.change_setting_live(change, &name, ctx),
                 form::Outcome::Run(id, args) => {
                     self.run_command(id, &args, ctx);
                     Ok(())
@@ -801,7 +846,7 @@ impl Pane for SettingsPane {
         }
         if self.showing_form() {
             let result = match self.form.handle_mouse(&ev) {
-                form::Outcome::Change(change, name) => self.change_setting(change, &name),
+                form::Outcome::Change(change, name) => self.change_setting_live(change, &name, ctx),
                 form::Outcome::Run(id, args) => {
                     self.run_command(id, &args, ctx);
                     Ok(())

@@ -145,6 +145,13 @@ pub fn start(
         }
         Err(err) => Some(err),
     };
+    let status_metrics_notice = match ui_status_metrics(&config_text) {
+        Ok(config) => {
+            app.apply_status_metrics_config(config);
+            None
+        }
+        Err(err) => Some(err),
+    };
     let terminal_notice = match terminal_keep_running(&config_text) {
         Ok(keep) => {
             if keep.unwrap_or(true) && robotou_term::kept::available() {
@@ -186,6 +193,7 @@ pub fn start(
         .or(hints_notice)
         .or(tooltips_notice)
         .or(scrollbars_notice)
+        .or(status_metrics_notice)
         .or(terminal_notice)
         .or(update_notice)
         .or(tmux_notice)
@@ -250,6 +258,49 @@ pub fn ui_scrollbars(text: &str) -> Result<bool, String> {
         Some(toml::Value::String(name)) if name == "off" => Ok(false),
         Some(_) => Err(t!("[ui] scrollbars must be auto or off")),
     }
+}
+
+/// `[ui] status_metrics*` of a `config.toml` text: live target-host telemetry toggles and poll
+/// interval (`1..=60` seconds, default `2`).
+pub fn ui_status_metrics(text: &str) -> Result<crate::host_metrics::StatusMetricsConfig, String> {
+    let value: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    let mut cfg = crate::host_metrics::StatusMetricsConfig::default();
+    let Some(ui) = value.get("ui").and_then(toml::Value::as_table) else {
+        return Ok(cfg);
+    };
+    let parse_bool = |key: &str, out: &mut bool| -> Result<(), String> {
+        match ui.get(key) {
+            None => Ok(()),
+            Some(toml::Value::Boolean(on)) => {
+                *out = *on;
+                Ok(())
+            }
+            Some(_) => Err(t!("[ui] {key} must be true or false", key)),
+        }
+    };
+    parse_bool("status_metrics", &mut cfg.enabled)?;
+    parse_bool("status_metrics_cpu", &mut cfg.cpu)?;
+    parse_bool("status_metrics_mem", &mut cfg.mem)?;
+    parse_bool("status_metrics_io", &mut cfg.io)?;
+    parse_bool("status_metrics_net", &mut cfg.net)?;
+    parse_bool("status_metrics_battery", &mut cfg.battery)?;
+    parse_bool("status_metrics_rtt", &mut cfg.rtt)?;
+    match ui.get("status_metrics_interval") {
+        None => {}
+        Some(toml::Value::Integer(n))
+            if (crate::host_metrics::MIN_INTERVAL_SECS as i64
+                ..=crate::host_metrics::MAX_INTERVAL_SECS as i64)
+                .contains(n) =>
+        {
+            cfg.interval_secs = *n as u64;
+        }
+        Some(_) => {
+            return Err(t!(
+                "[ui] status_metrics_interval must be an integer from 1 to 60"
+            ));
+        }
+    }
+    Ok(cfg)
 }
 
 /// `[files] icons` of a `config.toml` text: whether the files tree shows icons; `None` when it
