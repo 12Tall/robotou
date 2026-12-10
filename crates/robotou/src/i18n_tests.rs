@@ -70,6 +70,13 @@ fn chrome() -> BTreeSet<String> {
         }
         add(&pane.esc_hint());
     }
+    // The boxes' names, the history's too though the top row does not show it.
+    for launcher in crate::app::Launcher::ALL
+        .into_iter()
+        .chain([crate::app::Launcher::History])
+    {
+        add(launcher.word());
+    }
     for scope in [
         crate::palette::Scope::Everything,
         crate::palette::Scope::Commands,

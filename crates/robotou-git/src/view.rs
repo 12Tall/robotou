@@ -34,7 +34,7 @@ pub fn strip_labels() -> [String; 2] {
 }
 
 /// Writes `text` at `(x, y)` without going past `limit`. Returns the column after it.
-fn put(buf: &mut Buffer, x: u16, y: u16, limit: u16, text: &str, style: Style) -> u16 {
+pub(crate) fn put(buf: &mut Buffer, x: u16, y: u16, limit: u16, text: &str, style: Style) -> u16 {
     if x >= limit {
         return x;
     }
@@ -42,7 +42,7 @@ fn put(buf: &mut Buffer, x: u16, y: u16, limit: u16, text: &str, style: Style) -
     end
 }
 
-fn selected(style: Style, on: bool) -> Style {
+pub(crate) fn selected(style: Style, on: bool) -> Style {
     if on {
         style.add_modifier(Modifier::REVERSED)
     } else {
@@ -101,6 +101,10 @@ pub fn strip(area: Rect, buf: &mut Buffer, changes_active: bool, error: Option<&
     }
 }
 
+/// Below this width the log leaves out the date and puts the subject before the ref labels, so
+/// the subject stays readable in a narrow panel.
+pub const NARROW_LOG: u16 = 50;
+
 /// The log: graph, short hash, ref labels, subject and the relative date at the right edge.
 pub fn draw_log(
     area: Rect,
@@ -120,12 +124,24 @@ pub fn draw_log(
         .map(|r| r.cells.chars().count())
         .max()
         .unwrap_or(0);
-    let date_width = commits
-        .iter()
-        .map(|c| cells::width(&relative_time(c.time, now)))
-        .max()
-        .unwrap_or(0) as u16;
-    let date_x = area.right().saturating_sub(date_width + 1);
+    let narrow = area.width < NARROW_LOG;
+    let date_width = if narrow {
+        0
+    } else {
+        commits
+            .iter()
+            .map(|c| cells::width(&relative_time(c.time, now)))
+            .max()
+            .unwrap_or(0) as u16
+            + 1
+    };
+    let date_x = area.right().saturating_sub(date_width);
+    // The text before the date stops a column short of it.
+    let text_end = if narrow {
+        date_x
+    } else {
+        date_x.saturating_sub(1)
+    };
     for (offset, index) in (top..commits.len()).take(area.height as usize).enumerate() {
         let commit = &commits[index];
         let y = area.y + offset as u16;
@@ -145,7 +161,7 @@ pub fn draw_log(
             buf,
             area.x,
             y,
-            date_x,
+            text_end,
             &format!("{cells:<graph_width$} "),
             base,
         );
@@ -154,10 +170,14 @@ pub fn draw_log(
             buf,
             x,
             y,
-            date_x,
+            text_end,
             &format!("{short} "),
             base.fg(Color::Yellow),
         );
+        if narrow {
+            x = put(buf, x, y, text_end, &commit.subject, base);
+            x = put(buf, x, y, text_end, " ", base);
+        }
         for name in &commit.refs {
             let colour = if name.starts_with("tag: ") {
                 Color::Yellow
@@ -166,10 +186,13 @@ pub fn draw_log(
             } else {
                 Color::Green
             };
-            x = put(buf, x, y, date_x, &format!("[{name}]"), base.fg(colour));
-            x = put(buf, x, y, date_x, " ", base);
+            x = put(buf, x, y, text_end, &format!("[{name}]"), base.fg(colour));
+            x = put(buf, x, y, text_end, " ", base);
         }
-        put(buf, x, y, date_x, &commit.subject, base);
+        if narrow {
+            continue;
+        }
+        put(buf, x, y, text_end, &commit.subject, base);
         let date = relative_time(commit.time, now);
         put(
             buf,

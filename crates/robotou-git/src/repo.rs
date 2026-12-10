@@ -40,6 +40,43 @@ pub struct Change {
     pub orig_path: Option<PathBuf>,
 }
 
+/// One commit in full, for the history view.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CommitDetail {
+    pub hash: String,
+    pub author: String,
+    pub email: String,
+    /// Author time, seconds since the epoch.
+    pub time: i64,
+    /// The whole message.
+    pub message: String,
+    /// The files it changed: status letter and path (the new path of a rename).
+    pub files: Vec<crate::changes::Entry>,
+}
+
+/// Reads `git diff-tree --name-status -z`: a status (`M`, `A`, `R100`…), then the path, or for a
+/// rename or copy the old path and the new one.
+pub fn parse_name_status(out: &[u8]) -> Vec<crate::changes::Entry> {
+    let text = String::from_utf8_lossy(out);
+    let mut parts = text.split('\0').filter(|p| !p.is_empty());
+    let mut files = Vec::new();
+    while let Some(status) = parts.next() {
+        let letter = status.chars().next().unwrap_or('M');
+        let mut path = parts.next().unwrap_or_default();
+        if matches!(letter, 'R' | 'C') {
+            path = parts.next().unwrap_or(path);
+        }
+        if !path.is_empty() {
+            files.push(crate::changes::Entry {
+                path: path.replace('\\', "/"),
+                letter,
+            });
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files
+}
+
 /// How a line of the working file differs from the index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkKind {
@@ -212,6 +249,91 @@ impl GitRepo {
         let format = "--format=%H%x1f%P%x1f%D%x1f%an%x1f%at%x1f%s%x1e";
         let out = self.output(&["log", "-n", &count, format])?;
         Ok(parse_log(&String::from_utf8_lossy(&out)))
+    }
+
+    /// The newest `limit` commits of every branch and tag (`all`) or of HEAD, newest first,
+    /// children always before their parents.
+    pub fn log_of(&self, limit: usize, all: bool) -> Result<Vec<Commit>> {
+        if !all {
+            return self.log(limit);
+        }
+        if self
+            .output(&["rev-parse", "--verify", "-q", "HEAD"])
+            .is_err()
+        {
+            return Ok(Vec::new());
+        }
+        let count = limit.max(1).to_string();
+        let format = "--format=%H%x1f%P%x1f%D%x1f%an%x1f%at%x1f%s%x1e";
+        let out = self.output(&["log", "--all", "--date-order", "-n", &count, format])?;
+        Ok(parse_log(&String::from_utf8_lossy(&out)))
+    }
+
+    /// One commit's author, date, whole message and the files it changed against its first
+    /// parent (`parent`; none for the first commit).
+    pub fn commit_detail(&self, hash: &str, parent: Option<&str>) -> Result<CommitDetail> {
+        for id in std::iter::once(hash).chain(parent) {
+            if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+                bail!("{}", t!("not a commit id: {hash}", hash = id));
+            }
+        }
+        let head = self.output(&["show", "-s", "--format=%H%x1f%an%x1f%ae%x1f%at%x1f%B", hash])?;
+        let head = String::from_utf8_lossy(&head);
+        let mut fields = head.splitn(5, '\x1f');
+        let mut next = || fields.next().unwrap_or_default().to_string();
+        let (full, author, email, time, message) = (next(), next(), next(), next(), next());
+        let mut args = vec![
+            "diff-tree",
+            "-r",
+            "-M",
+            "--name-status",
+            "-z",
+            "--no-commit-id",
+        ];
+        match parent {
+            Some(parent) => args.extend([parent, hash]),
+            None => args.extend(["--root", hash]),
+        }
+        let files = parse_name_status(&self.output(&args)?);
+        Ok(CommitDetail {
+            hash: full.trim().to_string(),
+            author,
+            email,
+            time: time.trim().parse().unwrap_or(0),
+            message: message.trim_end().to_string(),
+            files,
+        })
+    }
+
+    /// The diff of one file in a commit, against its first parent (`parent`).
+    pub fn commit_file_diff(&self, hash: &str, parent: Option<&str>, path: &str) -> Result<String> {
+        for id in std::iter::once(hash).chain(parent) {
+            if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+                bail!("{}", t!("not a commit id: {hash}", hash = id));
+            }
+        }
+        let out = match parent {
+            Some(parent) => self.output(&[
+                "diff",
+                "-M",
+                "--no-color",
+                "--no-ext-diff",
+                parent,
+                hash,
+                "--",
+                path,
+            ])?,
+            None => self.output(&[
+                "show",
+                "--format=",
+                "--no-color",
+                "--no-ext-diff",
+                hash,
+                "--",
+                path,
+            ])?,
+        };
+        Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
     /// Every changed path: staged, unstaged and untracked (each file listed on its own).
@@ -601,6 +723,18 @@ static MARKS_HOST: std::sync::Mutex<Option<(PathBuf, Arc<dyn GitHost>)>> =
 /// workspace's host, its cache seen as `root`), or, with `None`, this machine for every file.
 pub fn use_marks_host(host: Option<(PathBuf, Arc<dyn GitHost>)>) {
     *MARKS_HOST.lock().unwrap_or_else(|e| e.into_inner()) = host;
+}
+
+/// How git runs for the local path `path`: on the host for a remote workspace's files (see
+/// [`use_marks_host`]), else on this machine.
+pub fn host_for(path: &Path) -> Arc<dyn GitHost> {
+    MARKS_HOST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|(root, _)| path.starts_with(root))
+        .map(|(_, host)| Arc::clone(host))
+        .unwrap_or_else(local_host)
 }
 
 /// Gutter marks for the file at `path`, found by discovering its repository: on the host for a

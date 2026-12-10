@@ -7,6 +7,7 @@
 
 pub mod changes;
 pub mod graph;
+pub mod history;
 pub mod repo;
 pub mod worker;
 
@@ -33,6 +34,7 @@ use serde_json::Value;
 
 pub use changes::{Row, RowKind, Section};
 pub use graph::{layout_graph, GraphRow};
+pub use history::HistoryPane;
 #[cfg(any(test, feature = "testing"))]
 pub use repo::{git_available, LocalGit};
 pub use repo::{
@@ -436,6 +438,9 @@ impl GitPane {
                     Err(e) => ctx.notify(e),
                 }
             }
+            // The history view's own answers; this panel never asks for them.
+            GitResult::History(_) | GitResult::Detail { .. } | GitResult::CommitFileDiff { .. } => {
+            }
             GitResult::Show { hash, text } => match text {
                 Ok(text) => {
                     let short: String = hash.chars().take(7).collect();
@@ -636,8 +641,8 @@ impl GitPane {
                 let Some(commit) = self.commits.get(self.log_sel) else {
                     return;
                 };
-                let hash = commit.hash.clone();
-                self.submit(GitJob::Show { hash }, ctx);
+                // The history box shows it with its files, beside the whole graph.
+                ctx.run("git.history", vec![commit.hash.clone()]);
             }
             SubTab::Changes => {
                 let Some(row) = self.rows.get(self.changes_sel).cloned() else {
@@ -1223,17 +1228,27 @@ impl Pane for GitPane {
     }
 
     fn hints(&self) -> Vec<(String, String)> {
-        [
+        let log = [
+            ("Enter", "history"),
+            ("Ctrl+K", "commit"),
+            ("Alt+←/→", "log/changes"),
+        ];
+        let changes = [
             ("Space", "mark"),
             ("i", "stage / unstage"),
             ("Enter", "diff"),
             ("Ctrl+K", "commit"),
             ("v", "tree"),
             ("Alt+←/→", "log/changes"),
-        ]
-        .into_iter()
-        .map(|(key, label)| (key.to_string(), label.to_string()))
-        .collect()
+        ];
+        let shown: &[(&str, &str)] = match self.sub {
+            SubTab::Log => &log,
+            SubTab::Changes => &changes,
+        };
+        shown
+            .iter()
+            .map(|(key, label)| (key.to_string(), label.to_string()))
+            .collect()
     }
 
     fn wants_esc(&self) -> bool {
