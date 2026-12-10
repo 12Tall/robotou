@@ -20,7 +20,7 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -76,6 +76,57 @@ fn session_cwd(session: &TermSession) -> PathBuf {
         .and_then(kept::current_dir)
         .map(PathBuf::from)
         .unwrap_or_else(|| session.current_cwd())
+}
+
+/// Makes the scrollbar's column independent of a wide character immediately to its left.
+fn clear_wide_cells_under_scrollbar(area: Rect, buf: &mut Buffer) {
+    if area.width == 0 {
+        return;
+    }
+    let right = area.right() - 1;
+    for y in area.top()..area.bottom() {
+        let continuation = buf
+            .cell((right, y))
+            .is_some_and(|cell| cell.diff_option == CellDiffOption::Skip);
+        let wide_lead = area.width >= 2
+            && buf
+                .cell((right - 1, y))
+                .is_some_and(|cell| robotou_core::cells::width(cell.symbol()) > 1);
+        let split_wide = continuation || wide_lead;
+        if split_wide && area.width >= 2 {
+            if let Some(lead) = buf.cell_mut((right - 1, y)) {
+                let style = lead.style();
+                lead.reset();
+                lead.set_symbol(" ")
+                    .set_style(style)
+                    .set_diff_option(CellDiffOption::None);
+            }
+        }
+        // The scrollbar renderer sets a symbol and style but deliberately preserves other cell
+        // state, so reset its track first to clear continuation/skip flags and modifiers.
+        if let Some(tail) = buf.cell_mut((right, y)) {
+            tail.reset();
+        }
+    }
+}
+
+fn draw_terminal_scrollbar(
+    area: Rect,
+    position: robotou_core::ScrollPosition,
+    content: u64,
+    focused: bool,
+    buf: &mut Buffer,
+) -> Option<robotou_core::ScrollbarRegion> {
+    robotou_core::scrollbar::Scrollbar::new(area, position)?;
+    clear_wide_cells_under_scrollbar(area, buf);
+    robotou_core::scrollbar::draw(
+        area,
+        position,
+        robotou_core::ScrollbarPart::Terminal,
+        content,
+        focused,
+        buf,
+    )
 }
 
 /// The terminal pane: a list of shell sessions shown as sub-tabs, one of them active.
@@ -203,6 +254,14 @@ impl TerminalPane {
             .get(self.active)
             .map(|s| s.unsent().to_vec())
             .unwrap_or_default()
+    }
+
+    /// Updates the terminal body size and every existing sub-tab.
+    fn resize(&mut self, size: Size) {
+        self.size = clamp_size(size);
+        for session in &mut self.sessions {
+            session.resize(self.size);
+        }
     }
 
     /// Starts the shells that were restored, or the first shell, once.
@@ -1101,7 +1160,7 @@ impl Pane for TerminalPane {
         if area.is_empty() {
             return;
         }
-        self.size = clamp_size((area.height.saturating_sub(1), area.width));
+        self.resize((area.height.saturating_sub(1), area.width));
         self.ensure_started();
         // While the panel is about to be hidden (its last session was just closed) nothing starts.
         if self.sessions.is_empty() && !self.hide && self.start_error.is_none() {
@@ -1135,10 +1194,11 @@ impl Pane for TerminalPane {
         if body.is_empty() {
             return;
         }
+        // Background sub-tabs must format output at the same width as the visible one.
+        self.resize((body.height, body.width));
         let selection = self.selection;
         if let Some(session) = self.sessions.get_mut(self.active) {
             session.unread = false;
-            session.resize((body.height, body.width));
             session.screen_with(|screen| {
                 view::draw_screen(body, buf, screen, focused, selection.as_ref())
             });
@@ -1152,10 +1212,9 @@ impl Pane for TerminalPane {
                     shown,
                     history.saturating_sub(scrollback),
                 );
-                if let Some(region) = robotou_core::scrollbar::draw(
+                if let Some(region) = draw_terminal_scrollbar(
                     body,
                     position,
-                    robotou_core::ScrollbarPart::Terminal,
                     session.scroll_content.get(),
                     focused,
                     buf,
@@ -1418,7 +1477,11 @@ impl Pane for TerminalPane {
     }
 
     fn tick_ctx(&mut self, ctx: &mut Ctx) -> bool {
-        let mut changed = self.relaunch_due(Instant::now(), ctx);
+        let now = Instant::now();
+        let mut changed = self.relaunch_due(now, ctx);
+        for session in &self.sessions {
+            changed |= session.flush_stale_sync(now);
+        }
         changed |= self.remove_ended(ctx);
         if let Some(name) = self.want_remote.take() {
             let args = if name.is_empty() {
@@ -1460,6 +1523,14 @@ impl Pane for TerminalPane {
 
     fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
         let result = match id {
+            "term.resize" => match args {
+                [rows, cols] => rows
+                    .parse::<u16>()
+                    .and_then(|rows| cols.parse::<u16>().map(|cols| (rows, cols)))
+                    .map(|size| self.resize(size))
+                    .map_err(|_| "usage: term.resize <rows> <cols>".to_string()),
+                _ => Err("usage: term.resize <rows> <cols>".to_string()),
+            },
             "term.new" => {
                 let name = args.join(" ");
                 let name = name.trim();

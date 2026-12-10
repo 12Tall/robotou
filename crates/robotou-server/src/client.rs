@@ -910,7 +910,12 @@ impl Client {
             .get("created")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        Ok(Attached { channel, created })
+        let snapshot_bytes = reply.get("snapshot_bytes").and_then(Value::as_u64);
+        Ok(Attached {
+            channel,
+            created,
+            snapshot_bytes,
+        })
     }
 }
 
@@ -1295,12 +1300,18 @@ pub enum Incoming {
 pub struct Attached {
     channel: Channel,
     created: bool,
+    snapshot_bytes: Option<u64>,
 }
 
 impl Attached {
     /// Whether this attachment made the session rather than finding it already running.
     pub fn created(&self) -> bool {
         self.created
+    }
+
+    /// Bytes in the initial screen snapshot, when the server reports its boundary.
+    pub fn snapshot_bytes(&self) -> Option<u64> {
+        self.snapshot_bytes
     }
 
     /// Types `bytes` into the session.

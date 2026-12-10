@@ -165,12 +165,13 @@ impl Session {
     }
 
     /// Shows the session to a new client: its current screen first, then what comes after.
-    fn subscribe(&self, id: u64, conn: usize) -> (Receiver<Out>, Arc<AtomicUsize>) {
+    fn subscribe(&self, id: u64, conn: usize) -> (Receiver<Out>, Arc<AtomicUsize>, usize) {
         let (tx, rx) = channel();
         let pending = Arc::new(AtomicUsize::new(0));
         let mut screen = lock(&self.screen);
         let first = screen.parser.screen().state_formatted().into_bytes();
-        pending.fetch_add(first.len(), Ordering::Relaxed);
+        let snapshot_len = first.len();
+        pending.fetch_add(snapshot_len, Ordering::Relaxed);
         let _ = tx.send(Out::Bytes(first));
         screen.subscribers.push(Subscriber {
             id,
@@ -178,7 +179,7 @@ impl Session {
             tx,
             pending: Arc::clone(&pending),
         });
-        (rx, pending)
+        (rx, pending, snapshot_len)
     }
 
     fn unsubscribe(&self, id: u64) {
@@ -989,7 +990,7 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             session.resize(rows, cols);
             let channel = conn.next_channel.fetch_add(1, Ordering::Relaxed);
             let subscriber = server.next_id.fetch_add(1, Ordering::Relaxed);
-            let (rx, pending) = session.subscribe(subscriber, conn_id(conn));
+            let (rx, pending, snapshot_len) = session.subscribe(subscriber, conn_id(conn));
             let window = Arc::new(Window::default());
             let (keys, typed) = channel_of_keys();
             {
@@ -1007,7 +1008,14 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                 }),
             );
             // The reply first: the client learns of the channel before its first data.
-            conn.reply(&Reply::ok(rid, Opened { channel, created }))?;
+            conn.reply(&Reply::ok(
+                rid,
+                Opened {
+                    channel,
+                    created,
+                    snapshot_bytes: Some(snapshot_len as u64),
+                },
+            ))?;
             let conn = Arc::clone(conn);
             std::thread::spawn(move || forward(&conn, channel, &rx, &pending, &window));
             Ok(())
@@ -1144,6 +1152,7 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                 Opened {
                     channel,
                     created: false,
+                    snapshot_bytes: None,
                 },
             ))?;
             let conn = Arc::clone(conn);
@@ -1176,6 +1185,7 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                 Opened {
                     channel,
                     created: false,
+                    snapshot_bytes: None,
                 },
             ))?;
             let conn = Arc::clone(conn);
@@ -1721,6 +1731,7 @@ fn tunnel(conn: &Arc<Conn>, rid: u64, host: &str, port: u16) {
     let opened = Opened {
         channel: id,
         created: false,
+        snapshot_bytes: None,
     };
     if conn.reply(&Reply::ok(rid, opened)).is_err() {
         conn.drop_channel(id);

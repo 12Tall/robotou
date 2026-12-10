@@ -642,6 +642,9 @@ pub struct Opened {
     /// Attach: whether the session was made now.
     #[serde(default)]
     pub created: bool,
+    /// Attach: bytes in the initial screen snapshot before live output begins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_bytes: Option<u64>,
 }
 
 /// How a channel ended.
@@ -840,9 +843,24 @@ mod tests {
             Opened {
                 channel: 5,
                 created: true,
+                snapshot_bytes: None,
             },
         );
         assert_eq!(reply.opened(), [5]);
+        let old: Opened = serde_json::from_str(r#"{"channel":5,"created":true}"#).unwrap();
+        assert_eq!(old.snapshot_bytes, None);
+        assert!(serde_json::to_value(&old)
+            .unwrap()
+            .get("snapshot_bytes")
+            .is_none());
+        let with_snapshot = Opened {
+            snapshot_bytes: Some(17),
+            ..old
+        };
+        assert_eq!(
+            serde_json::to_value(with_snapshot).unwrap()["snapshot_bytes"],
+            17
+        );
         assert_eq!(Reply::ok(2, ()).opened(), Vec::<u32>::new());
         let spawned = Reply::ok(3, serde_json::json!({ "channel": 6, "stderr": 7 }));
         assert_eq!(spawned.opened(), [6, 7]);

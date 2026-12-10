@@ -48,8 +48,172 @@ const HOST_END_STALL: Duration = Duration::from_secs(2);
 const HOST_NAME_REAP: Duration = Duration::from_secs(2);
 /// How often a killing cleanup checks whether the session is gone.
 const HOST_NAME_POLL: Duration = Duration::from_millis(20);
+/// DEC synchronized-output mode delimiters.
+const SYNC_START: &[u8] = b"\x1b[?2026h";
+const SYNC_END: &[u8] = b"\x1b[?2026l";
+const CURSOR_QUERY: &[u8] = b"\x1b[6n";
+/// Synchronized output is a latency optimization, not permission for unbounded buffering.
+const SYNC_LIMIT: usize = 2 * 1024 * 1024;
+/// A missing synchronized-output end marker must not leave the visible screen stale.
+const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
 
 type HostNameTurns = Mutex<HashMap<(usize, String), Weak<HostNameTurn>>>;
+
+/// Frames terminal output delimited by DEC synchronized-output markers. `scan` holds only a
+/// possible marker prefix; ordinary bytes move immediately to either a visible batch or `frame`.
+#[derive(Default)]
+struct SyncStream {
+    active: bool,
+    scan: Vec<u8>,
+    frame: Vec<u8>,
+    started: Option<Instant>,
+    queries: CursorQueryTracker,
+}
+
+/// Incrementally recognizes DSR 6 across reads and synchronized-output timeout flushes.
+#[derive(Default)]
+struct CursorQueryTracker {
+    matched: usize,
+}
+
+impl CursorQueryTracker {
+    fn push(&mut self, byte: u8) -> bool {
+        if byte == CURSOR_QUERY[self.matched] {
+            self.matched += 1;
+        } else {
+            self.matched = usize::from(byte == CURSOR_QUERY[0]);
+        }
+        if self.matched == CURSOR_QUERY.len() {
+            self.matched = 0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl SyncStream {
+    fn push(&mut self, bytes: &[u8], now: Instant) -> Vec<Vec<u8>> {
+        self.scan.extend_from_slice(bytes);
+        let mut visible = Vec::new();
+        loop {
+            if self.active {
+                if let Some((at, marker)) = first_sync_marker(&self.scan) {
+                    self.frame.extend(self.scan.drain(..at));
+                    self.scan.drain(..marker.len());
+                    if marker == CURSOR_QUERY {
+                        self.frame.extend_from_slice(CURSOR_QUERY);
+                        if !self.frame.is_empty() {
+                            visible.push(std::mem::take(&mut self.frame));
+                        }
+                        self.started = Some(now);
+                    } else {
+                        if !self.frame.is_empty() {
+                            visible.push(std::mem::take(&mut self.frame));
+                        }
+                        self.active = false;
+                        self.started = None;
+                    }
+                    self.flush_oversized(now, &mut visible);
+                    continue;
+                }
+                let keep = partial_marker_suffix(&self.scan, &[SYNC_END, CURSOR_QUERY]);
+                let ready = self.scan.len() - keep;
+                self.frame.extend(self.scan.drain(..ready));
+                self.flush_oversized(now, &mut visible);
+                break;
+            }
+
+            if let Some(at) = find_bytes(&self.scan, SYNC_START) {
+                if at > 0 {
+                    visible.push(self.scan.drain(..at).collect());
+                }
+                self.scan.drain(..SYNC_START.len());
+                self.active = true;
+                self.started = Some(now);
+                continue;
+            }
+            let keep = partial_marker_suffix(&self.scan, &[SYNC_START, CURSOR_QUERY]);
+            let ready = self.scan.len() - keep;
+            if ready > 0 {
+                visible.push(self.scan.drain(..ready).collect());
+            }
+            break;
+        }
+        if !self.active {
+            if self.scan.is_empty() {
+                self.started = None;
+            } else {
+                self.started.get_or_insert(now);
+            }
+        }
+        visible
+    }
+
+    fn flush_oversized(&mut self, now: Instant, visible: &mut Vec<Vec<u8>>) {
+        while self.frame.len() >= SYNC_LIMIT {
+            let rest = self.frame.split_off(SYNC_LIMIT);
+            visible.push(std::mem::replace(&mut self.frame, rest));
+            self.started = Some(now);
+        }
+    }
+
+    fn flush_stale(&mut self, now: Instant) -> Option<Vec<u8>> {
+        let stale = self
+            .started
+            .is_some_and(|started| now.saturating_duration_since(started) >= SYNC_TIMEOUT);
+        stale
+            .then(|| self.flush_all())
+            .filter(|bytes| !bytes.is_empty())
+    }
+
+    fn finish(&mut self) -> Option<Vec<u8>> {
+        let bytes = self.flush_all();
+        (!bytes.is_empty()).then_some(bytes)
+    }
+
+    fn flush_all(&mut self) -> Vec<u8> {
+        self.active = false;
+        self.started = None;
+        self.frame.append(&mut self.scan);
+        std::mem::take(&mut self.frame)
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+fn find_bytes(bytes: &[u8], needle: &[u8]) -> Option<usize> {
+    bytes
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn first_sync_marker(bytes: &[u8]) -> Option<(usize, &'static [u8])> {
+    [SYNC_END, CURSOR_QUERY]
+        .into_iter()
+        .filter_map(|marker| find_bytes(bytes, marker).map(|at| (at, marker)))
+        .min_by_key(|(at, _)| *at)
+}
+
+fn partial_marker_suffix(bytes: &[u8], markers: &[&[u8]]) -> usize {
+    let most = markers
+        .iter()
+        .map(|marker| marker.len().saturating_sub(1))
+        .max()
+        .unwrap_or(0)
+        .min(bytes.len());
+    (1..=most)
+        .rev()
+        .find(|&len| {
+            let suffix = &bytes[bytes.len() - len..];
+            markers
+                .iter()
+                .any(|marker| len < marker.len() && marker.starts_with(suffix))
+        })
+        .unwrap_or(0)
+}
 
 /// Turns for one `(connection, session name)` have two states. Enqueuing and dropping jobs only
 /// change `waiting`:
@@ -136,6 +300,87 @@ impl vt100::Callbacks for Copies {
 /// Locks a parser, recovering from a poisoned lock (the parser state is still usable).
 pub fn lock(parser: &Mutex<Parser>) -> MutexGuard<'_, Parser> {
     parser.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn sync_lock(sync: &Mutex<SyncStream>) -> MutexGuard<'_, SyncStream> {
+    sync.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Returns whether visible parser state was updated and any cursor-query answers to send back.
+fn process_output(
+    parser: &Mutex<Parser>,
+    sync: &Mutex<SyncStream>,
+    bytes: &[u8],
+    now: Instant,
+) -> (bool, Vec<u8>) {
+    let mut sync = sync_lock(sync);
+    let batches = sync.push(bytes, now);
+    process_visible_locked(&mut lock(parser), &mut sync.queries, batches)
+}
+
+fn finish_output(parser: &Mutex<Parser>, sync: &Mutex<SyncStream>) -> (bool, Vec<u8>) {
+    let mut sync = sync_lock(sync);
+    let batches = sync.finish().into_iter().collect();
+    process_visible_locked(&mut lock(parser), &mut sync.queries, batches)
+}
+
+fn flush_stale_output(
+    parser: &Mutex<Parser>,
+    sync: &Mutex<SyncStream>,
+    now: Instant,
+) -> (bool, Vec<u8>) {
+    let mut sync = sync_lock(sync);
+    let batches = sync.flush_stale(now).into_iter().collect();
+    process_visible_locked(&mut lock(parser), &mut sync.queries, batches)
+}
+
+fn process_visible_locked(
+    parser: &mut Parser,
+    queries: &mut CursorQueryTracker,
+    batches: Vec<Vec<u8>>,
+) -> (bool, Vec<u8>) {
+    if batches.is_empty() {
+        return (false, Vec::new());
+    }
+    let mut answers = Vec::new();
+    for bytes in batches {
+        answers.extend(feed_with_queries(parser, queries, &bytes));
+    }
+    (true, answers)
+}
+
+fn feed_with_queries(
+    parser: &mut Parser,
+    queries: &mut CursorQueryTracker,
+    bytes: &[u8],
+) -> Vec<u8> {
+    let mut answers = Vec::new();
+    for byte in bytes {
+        parser.process(std::slice::from_ref(byte));
+        if queries.push(*byte) {
+            let (row, col) = parser.screen().cursor_position();
+            answers.extend_from_slice(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
+        }
+    }
+    answers
+}
+
+fn finish_output_locked(sync: &mut SyncStream, parser: &mut Parser) -> (bool, Vec<u8>) {
+    let batches = sync.finish().into_iter().collect();
+    process_visible_locked(parser, &mut sync.queries, batches)
+}
+
+fn parser_size(parser: &Parser) -> Size {
+    let (rows, cols) = parser.screen().size();
+    (rows.get(), cols.get())
+}
+
+fn set_parser_size(parser: &mut Parser, size: Size) -> bool {
+    if parser_size(parser) == size {
+        return false;
+    }
+    parser.set_size(nonzero(size.0), nonzero(size.1));
+    true
 }
 
 fn new_parser(size: Size) -> Parser {
@@ -227,6 +472,9 @@ struct HostState {
     current_size: Size,
     next_attachment: u64,
     ever_attached: bool,
+    snapshot_pending: bool,
+    deferred_resize: bool,
+    legacy_snapshot_since: Option<Instant>,
     closing: Option<HostClose>,
     close_deadline: Option<Instant>,
     close_stall: Option<Duration>,
@@ -243,6 +491,7 @@ struct HostShared {
     state: Mutex<HostState>,
     changed: Condvar,
     parser: Arc<Mutex<Parser>>,
+    sync: Arc<Mutex<SyncStream>>,
     dirty: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     ended: Arc<Mutex<Option<u32>>>,
@@ -266,6 +515,7 @@ pub struct TermSession {
     pty: Option<Pty>,
     host: Option<OnHost>,
     parser: Arc<Mutex<Parser>>,
+    sync: Arc<Mutex<SyncStream>>,
     dirty: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     size: Size,
@@ -338,12 +588,14 @@ impl TermSession {
 
         let writer = Arc::new(Mutex::new(writer));
         let parser = Arc::new(Mutex::new(new_parser(size)));
+        let sync = Arc::new(Mutex::new(SyncStream::default()));
         let dirty = Arc::new(AtomicBool::new(true));
         let exited = Arc::new(AtomicBool::new(false));
         spawn_reader(
             reader,
             Arc::clone(&writer),
             Arc::clone(&parser),
+            Arc::clone(&sync),
             Arc::clone(&dirty),
             Arc::clone(&exited),
         );
@@ -358,6 +610,7 @@ impl TermSession {
             }),
             host: None,
             parser,
+            sync,
             dirty,
             exited,
             size,
@@ -391,6 +644,7 @@ impl TermSession {
         };
         let size = clamp_size(size);
         let parser = Arc::new(Mutex::new(new_parser(size)));
+        let sync = Arc::new(Mutex::new(SyncStream::default()));
         let dirty = Arc::new(AtomicBool::new(true));
         let exited = Arc::new(AtomicBool::new(false));
         let ended = Arc::new(Mutex::new(None));
@@ -406,6 +660,9 @@ impl TermSession {
                 current_size: size,
                 next_attachment: 0,
                 ever_attached: false,
+                snapshot_pending: false,
+                deferred_resize: false,
+                legacy_snapshot_since: None,
                 closing: None,
                 close_deadline: None,
                 close_stall: None,
@@ -417,6 +674,7 @@ impl TermSession {
             }),
             changed: Condvar::new(),
             parser: Arc::clone(&parser),
+            sync: Arc::clone(&sync),
             dirty: Arc::clone(&dirty),
             exited: Arc::clone(&exited),
             ended,
@@ -429,6 +687,7 @@ impl TermSession {
             pty: None,
             host: Some(OnHost { shared, dialer }),
             parser,
+            sync,
             dirty,
             exited,
             size,
@@ -452,6 +711,7 @@ impl TermSession {
             pty: None,
             host: None,
             parser: Arc::new(Mutex::new(new_parser(size))),
+            sync: Arc::new(Mutex::new(SyncStream::default())),
             dirty: Arc::new(AtomicBool::new(false)),
             exited: Arc::new(AtomicBool::new(false)),
             size,
@@ -596,6 +856,31 @@ impl TermSession {
             .is_some_and(|host| host.shared.detached.load(Ordering::Relaxed))
     }
 
+    /// Flushes a synchronized-output frame whose program omitted the end marker.
+    pub fn flush_stale_sync(&self, now: Instant) -> bool {
+        if let Some(host) = &self.host {
+            return host.shared.flush_stale_sync(now);
+        }
+        let (changed, answers) = flush_stale_output(&self.parser, &self.sync, now);
+        self.send_answers(answers);
+        if changed {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
+        changed
+    }
+
+    fn send_answers(&self, answers: Vec<u8>) {
+        if answers.is_empty() {
+            return;
+        }
+        if let Some(host) = &self.host {
+            host.shared.answer_current(answers);
+        } else if let Some(pty) = &self.pty {
+            let mut writer = pty.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = writer.write_all(&answers).and_then(|()| writer.flush());
+        }
+    }
+
     /// Returns the dirty flag and clears it.
     pub fn take_dirty(&self) -> bool {
         self.dirty.swap(false, Ordering::Relaxed)
@@ -628,14 +913,28 @@ impl TermSession {
             return;
         }
         self.size = size;
-        lock(&self.parser).set_size(nonzero(size.0), nonzero(size.1));
+        if let Some(host) = &self.host {
+            host.shared.resize(size);
+            return;
+        }
+        let answers = {
+            let mut sync = sync_lock(&self.sync);
+            let mut parser = lock(&self.parser);
+            let (_, answers) = finish_output_locked(&mut sync, &mut parser);
+            parser.set_size(nonzero(size.0), nonzero(size.1));
+            answers
+        };
+        if let Some(pty) = &self.pty {
+            if !self.exited.load(Ordering::Relaxed) && !answers.is_empty() {
+                let mut writer = pty.writer.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = writer.write_all(&answers).and_then(|()| writer.flush());
+            }
+        }
+        self.dirty.store(true, Ordering::Relaxed);
         if let Some(pty) = &self.pty {
             if let Err(err) = pty.master.resize(pty_size(size)) {
                 tracing::debug!("terminal resize failed: {err}");
             }
-        }
-        if let Some(host) = &self.host {
-            host.shared.resize(size);
         }
     }
 
@@ -714,7 +1013,12 @@ impl TermSession {
     /// Clears the screen and the scrollback, then asks the program to draw itself again
     /// (Ctrl+L: a shell shows its prompt at the top).
     pub fn clear(&mut self) -> Result<(), String> {
-        *lock(&self.parser) = new_parser(self.size);
+        let mut sync = sync_lock(&self.sync);
+        let mut parser = lock(&self.parser);
+        sync.reset();
+        *parser = new_parser(self.size);
+        drop(parser);
+        drop(sync);
         self.dirty.store(true, Ordering::Relaxed);
         self.write(b"\x0c")
     }
@@ -878,20 +1182,100 @@ impl HostShared {
         self.changed.notify_all();
     }
 
+    fn answer_current(&self, bytes: Vec<u8>) {
+        let attachment = match self.state().phase {
+            HostPhase::Attached(id) => id,
+            _ => return,
+        };
+        self.answer(attachment, bytes);
+    }
+
+    fn flush_stale_sync(&self, now: Instant) -> bool {
+        let mut sync = sync_lock(&self.sync);
+        let mut parser = lock(&self.parser);
+        let mut state = self.state();
+        let batches = sync.flush_stale(now).into_iter().collect();
+        let (mut changed, mut answers) =
+            process_visible_locked(&mut parser, &mut sync.queries, batches);
+        let mut resized = false;
+        let legacy_stale = state.snapshot_pending
+            && state
+                .legacy_snapshot_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= SYNC_TIMEOUT);
+        if legacy_stale {
+            state.snapshot_pending = false;
+            state.legacy_snapshot_since = None;
+            let send_resize = std::mem::take(&mut state.deferred_resize);
+            let target = state.current_size;
+            let (finished, more_answers) = finish_output_locked(&mut sync, &mut parser);
+            changed |= finished;
+            answers.extend(more_answers);
+            resized = set_parser_size(&mut parser, target);
+            if send_resize {
+                let HostPhase::Attached(attachment) = state.phase else {
+                    unreachable!("a pending snapshot has a live attachment")
+                };
+                state.operations.retain(|operation| {
+                    !matches!(
+                        operation,
+                        HostOperation::Resize {
+                            target: HostTarget::Attachment(queued),
+                            ..
+                        } if *queued == attachment
+                    )
+                });
+                state.operations.push_back(HostOperation::Resize {
+                    target: HostTarget::Attachment(attachment),
+                    size: target,
+                });
+                self.changed.notify_all();
+            }
+        }
+        let attachment = match state.phase {
+            HostPhase::Attached(id) => Some(id),
+            _ => None,
+        };
+        drop(state);
+        drop(parser);
+        drop(sync);
+        if let Some(attachment) = attachment {
+            self.answer(attachment, answers);
+        }
+        if changed || resized {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
+        changed || resized
+    }
+
+    /// Updates the parser immediately when no attachment owns output ordering; otherwise queues a
+    /// resize for the attachment worker. Locks always follow sync → parser → state.
     fn resize(&self, size: Size) {
+        let _sync = sync_lock(&self.sync);
+        let mut parser = lock(&self.parser);
         let mut state = self.state();
         state.current_size = size;
         if state.closing.is_some() || state.done {
+            if set_parser_size(&mut parser, size) {
+                self.dirty.store(true, Ordering::Relaxed);
+            }
             return;
         }
         if let Some(attach) = &mut state.attach {
             attach.size = size;
+            if set_parser_size(&mut parser, size) {
+                self.dirty.store(true, Ordering::Relaxed);
+            }
             return;
         }
         let target = match state.phase {
             HostPhase::Connecting { .. } => HostTarget::Pending,
             HostPhase::Attached(id) => HostTarget::Attachment(id),
-            HostPhase::Waiting | HostPhase::Closed => return,
+            HostPhase::Waiting | HostPhase::Closed => {
+                if set_parser_size(&mut parser, size) {
+                    self.dirty.store(true, Ordering::Relaxed);
+                }
+                return;
+            }
         };
         state.operations.retain(|operation| {
             !matches!(operation, HostOperation::Resize { target: queued, .. } if *queued == target)
@@ -967,10 +1351,14 @@ impl HostShared {
             HostPhase::Waiting => {
                 discard_operations(&mut state, |_| true);
                 state.phase = HostPhase::Closed;
+                state.deferred_resize = false;
                 state.name_turn = None;
                 state.done = state.worker.is_none();
             }
-            HostPhase::Closed => state.done = state.worker.is_none(),
+            HostPhase::Closed => {
+                state.deferred_resize = false;
+                state.done = state.worker.is_none();
+            }
         }
         self.dirty.store(true, Ordering::Relaxed);
         self.changed.notify_all();
@@ -1018,6 +1406,7 @@ impl HostShared {
         if state.closing.is_some() {
             discard_operations(&mut state, |_| true);
             state.phase = HostPhase::Closed;
+            state.deferred_resize = false;
             state.name_turn = None;
             state.done = true;
         } else if state.phase == HostPhase::Waiting {
@@ -1040,6 +1429,7 @@ impl HostShared {
                 }
             )
         });
+        state.deferred_resize = false;
         let cleanup = if state.closing.is_some() {
             let cleanup = take_host_cleanup(&mut state);
             discard_operations(&mut state, |_| true);
@@ -1057,7 +1447,12 @@ impl HostShared {
         cleanup
     }
 
-    fn prepare_attachment(&self, id: u64) -> PreparedAttachment {
+    fn prepare_attachment(
+        &self,
+        id: u64,
+        attach_size: Size,
+        legacy_snapshot: bool,
+    ) -> PreparedAttachment {
         let mut state = self.state();
         if !matches!(state.phase, HostPhase::Connecting { id: current } if current == id) {
             return PreparedAttachment::Stale;
@@ -1067,6 +1462,9 @@ impl HostShared {
                 .map_or(PreparedAttachment::Stale, PreparedAttachment::Close);
         }
         state.ever_attached = true;
+        state.snapshot_pending = true;
+        state.deferred_resize = false;
+        state.legacy_snapshot_since = legacy_snapshot.then(Instant::now);
         state.phase = HostPhase::Attached(id);
         for operation in &mut state.operations {
             match operation {
@@ -1078,7 +1476,28 @@ impl HostShared {
                 _ => {}
             }
         }
-        PreparedAttachment::Use(state.current_size)
+        let current_size = state.current_size;
+        if current_size != attach_size {
+            if let Some(HostOperation::Resize { size, .. }) =
+                state.operations.iter_mut().find(|operation| {
+                    matches!(
+                        operation,
+                        HostOperation::Resize {
+                            target: HostTarget::Attachment(current),
+                            ..
+                        } if *current == id
+                    )
+                })
+            {
+                *size = current_size;
+            } else {
+                state.operations.push_back(HostOperation::Resize {
+                    target: HostTarget::Attachment(id),
+                    size: current_size,
+                });
+            }
+        }
+        PreparedAttachment::Use(attach_size)
     }
 
     fn announce_attachment(&self) {
@@ -1150,6 +1569,7 @@ impl HostShared {
             } else {
                 if state.closing.is_none() {
                     state.phase = HostPhase::Waiting;
+                    state.deferred_resize = false;
                     discard_operations(&mut state, |operation| match operation {
                         HostOperation::Input { target, .. }
                         | HostOperation::Resize { target, .. } => {
@@ -1177,6 +1597,7 @@ impl HostShared {
         let mut state = self.state();
         discard_operations(&mut state, |_| true);
         state.phase = HostPhase::Closed;
+        state.deferred_resize = false;
         state.name_turn = None;
         state.worker = None;
         state.done = true;
@@ -1185,6 +1606,15 @@ impl HostShared {
 
     fn is_current(&self, attachment: u64) -> bool {
         self.state().phase == HostPhase::Attached(attachment)
+    }
+
+    fn note_legacy_snapshot_chunk(&self, attachment: u64, now: Instant) -> bool {
+        let mut state = self.state();
+        if state.phase != HostPhase::Attached(attachment) || !state.snapshot_pending {
+            return false;
+        }
+        state.legacy_snapshot_since = Some(now);
+        true
     }
 }
 
@@ -1391,7 +1821,8 @@ fn host_worker(shared: Arc<HostShared>, worker: u64) {
             return;
         }
     };
-    match shared.prepare_attachment(id) {
+    let legacy_snapshot = attached.snapshot_bytes().is_none();
+    match shared.prepare_attachment(id, size, legacy_snapshot) {
         PreparedAttachment::Close(cleanup) => {
             drop(attach_turn);
             close_host_attachment(&shared, &client, Some(&attached), cleanup, true);
@@ -1409,7 +1840,12 @@ fn host_worker(shared: Arc<HostShared>, worker: u64) {
             return;
         }
         PreparedAttachment::Use(size) => {
-            *lock(&shared.parser) = new_parser(size);
+            {
+                let mut sync = sync_lock(&shared.sync);
+                let mut parser = lock(&shared.parser);
+                sync.reset();
+                *parser = new_parser(size);
+            }
             *shared.ended.lock().unwrap_or_else(PoisonError::into_inner) = None;
             shared.detached.store(false, Ordering::Relaxed);
             shared.exited.store(false, Ordering::Relaxed);
@@ -1436,9 +1872,7 @@ fn host_worker(shared: Arc<HostShared>, worker: u64) {
                 shared.release_input(bytes.len());
             }
             HostOperation::Resize { size, .. } => {
-                if let Err(error) = attached.resize(size.0, size.1) {
-                    tracing::debug!("terminal resize failed: {error}");
-                }
+                resize_host_attachment(&shared, id, &attached, size);
             }
             HostOperation::Close(cleanup) => {
                 close_host_attachment(&shared, &client, Some(&attached), cleanup, false);
@@ -1503,30 +1937,159 @@ fn wait_for_host_session_end(client: &robotou_server::Client, session: &str) {
     }
 }
 
+fn process_host_output(shared: &HostShared, attachment: u64, bytes: &[u8]) {
+    if !shared.is_current(attachment) {
+        return;
+    }
+    let (changed, answers) = process_output(&shared.parser, &shared.sync, bytes, Instant::now());
+    if !answers.is_empty() {
+        shared.answer(attachment, answers);
+    }
+    if changed {
+        shared.dirty.store(true, Ordering::Relaxed);
+    }
+}
+
+fn complete_host_snapshot(shared: &HostShared, attachment: u64) {
+    let mut sync = sync_lock(&shared.sync);
+    let mut parser = lock(&shared.parser);
+    let mut state = shared.state();
+    if state.phase != HostPhase::Attached(attachment) || !state.snapshot_pending {
+        return;
+    }
+    state.snapshot_pending = false;
+    state.legacy_snapshot_since = None;
+    let send_resize = std::mem::take(&mut state.deferred_resize);
+    let target = state.current_size;
+    let (changed, answers) = finish_output_locked(&mut sync, &mut parser);
+    let resized = set_parser_size(&mut parser, target);
+    if send_resize {
+        state.operations.retain(|operation| {
+            !matches!(
+                operation,
+                HostOperation::Resize {
+                    target: HostTarget::Attachment(queued),
+                    ..
+                } if *queued == attachment
+            )
+        });
+        state.operations.push_back(HostOperation::Resize {
+            target: HostTarget::Attachment(attachment),
+            size: target,
+        });
+        shared.changed.notify_all();
+    }
+    drop(state);
+    drop(parser);
+    drop(sync);
+    shared.answer(attachment, answers);
+    if changed || resized {
+        shared.dirty.store(true, Ordering::Relaxed);
+    }
+}
+
+fn flush_host_output(shared: &HostShared, attachment: u64) {
+    if !shared.is_current(attachment) {
+        return;
+    }
+    let (changed, answers) = finish_output(&shared.parser, &shared.sync);
+    if !answers.is_empty() {
+        shared.answer(attachment, answers);
+    }
+    if changed {
+        shared.dirty.store(true, Ordering::Relaxed);
+    }
+}
+
+fn resize_host_attachment(
+    shared: &HostShared,
+    attachment: u64,
+    attached: &robotou_server::Attached,
+    _size: Size,
+) {
+    let mut sync = sync_lock(&shared.sync);
+    let mut parser = lock(&shared.parser);
+    let mut state = shared.state();
+    if state.phase != HostPhase::Attached(attachment) {
+        return;
+    }
+    if state.snapshot_pending {
+        state.deferred_resize = true;
+        drop(state);
+        drop(parser);
+        drop(sync);
+        return;
+    }
+    let target = state.current_size;
+    let (changed, answers) = finish_output_locked(&mut sync, &mut parser);
+    let resized = set_parser_size(&mut parser, target);
+    drop(state);
+    drop(parser);
+    drop(sync);
+    shared.answer(attachment, answers);
+    if changed || resized {
+        shared.dirty.store(true, Ordering::Relaxed);
+    }
+
+    // A remote write may block indefinitely; never hold UI or state locks across it.
+    if let Err(error) = attached.resize(target.0, target.1) {
+        tracing::debug!("terminal resize failed: {error}");
+    }
+}
+
 fn spawn_host_reader(
     shared: Arc<HostShared>,
     attachment: u64,
     attached: robotou_server::Attached,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
+        let mut snapshot_remaining = attached.snapshot_bytes();
+        if snapshot_remaining == Some(0) {
+            complete_host_snapshot(&shared, attachment);
+        }
         let (code, was_detached) = loop {
             match attached.next() {
                 Ok(Some(robotou_server::Incoming::Output(bytes))) => {
                     if !shared.is_current(attachment) {
                         return;
                     }
-                    let (_, answers) =
-                        robotou_server::take_queries(&mut lock(&shared.parser), &bytes);
-                    if !answers.is_empty() {
-                        shared.answer(attachment, answers);
+                    match snapshot_remaining {
+                        Some(0) => process_host_output(&shared, attachment, &bytes),
+                        Some(remaining) => {
+                            let count = bytes.len() as u64;
+                            if count <= remaining {
+                                process_host_output(&shared, attachment, &bytes);
+                                let left = remaining - count;
+                                snapshot_remaining = Some(left);
+                                if left == 0 {
+                                    complete_host_snapshot(&shared, attachment);
+                                }
+                            } else {
+                                let boundary = remaining as usize;
+                                process_host_output(&shared, attachment, &bytes[..boundary]);
+                                complete_host_snapshot(&shared, attachment);
+                                snapshot_remaining = Some(0);
+                                process_host_output(&shared, attachment, &bytes[boundary..]);
+                            }
+                        }
+                        None => {
+                            if !shared.note_legacy_snapshot_chunk(attachment, Instant::now()) {
+                                snapshot_remaining = Some(0);
+                            }
+                            process_host_output(&shared, attachment, &bytes);
+                            if bytes.len() < robotou_server::proto::CHUNK {
+                                complete_host_snapshot(&shared, attachment);
+                                snapshot_remaining = Some(0);
+                            }
+                        }
                     }
-                    shared.dirty.store(true, Ordering::Relaxed);
                 }
                 Ok(Some(robotou_server::Incoming::Exited(code))) => break (code, false),
                 Ok(Some(robotou_server::Incoming::Detached)) => break (LOST, true),
                 Ok(None) | Err(_) => break (LOST, false),
             }
         };
+        flush_host_output(&shared, attachment);
         shared.attachment_ended(attachment, code, was_detached);
     })
 }
@@ -1546,6 +2109,7 @@ fn spawn_reader(
     mut reader: Box<dyn Read + Send>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     parser: Arc<Mutex<Parser>>,
+    sync: Arc<Mutex<SyncStream>>,
     dirty: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
 ) {
@@ -1557,18 +2121,186 @@ fn spawn_reader(
                 Ok(n) => {
                     // This pane is the program's terminal: it answers the cursor position
                     // query (the Windows console host sends one at start and waits for it).
-                    let (_, answers) = robotou_server::take_queries(&mut lock(&parser), &buf[..n]);
+                    let (changed, answers) =
+                        process_output(&parser, &sync, &buf[..n], Instant::now());
                     if !answers.is_empty() {
                         let mut writer = writer.lock().unwrap_or_else(PoisonError::into_inner);
                         let _ = writer.write_all(&answers).and_then(|()| writer.flush());
                     }
-                    dirty.store(true, Ordering::Relaxed);
+                    if changed {
+                        dirty.store(true, Ordering::Relaxed);
+                    }
                 }
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
+        let (changed, answers) = finish_output(&parser, &sync);
+        if !answers.is_empty() {
+            let mut writer = writer.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = writer.write_all(&answers).and_then(|()| writer.flush());
+        }
+        if changed {
+            dirty.store(true, Ordering::Relaxed);
+        }
         exited.store(true, Ordering::Relaxed);
         dirty.store(true, Ordering::Relaxed);
     });
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+
+    #[test]
+    fn synchronized_output_markers_may_cross_chunks() {
+        let now = Instant::now();
+        let mut stream = SyncStream::default();
+        assert_eq!(stream.push(b"plain\x1b[?20", now), [b"plain".to_vec()]);
+        assert!(stream.push(b"26hhidden\x1b[?202", now).is_empty());
+        assert_eq!(
+            stream.push(b"6lafter", now),
+            [b"hidden".to_vec(), b"after".to_vec()]
+        );
+    }
+
+    #[test]
+    fn cursor_query_flushes_the_frame_without_ending_sync() {
+        let now = Instant::now();
+        let mut stream = SyncStream::default();
+        assert_eq!(
+            stream.push(b"\x1b[?2026hab\x1b[6ncd", now),
+            [b"ab\x1b[6n".to_vec()]
+        );
+        assert_eq!(stream.push(SYNC_END, now), [b"cd".to_vec()]);
+    }
+
+    #[test]
+    fn cursor_queries_may_cross_every_chunk_boundary() {
+        let now = Instant::now();
+        for split in 1..CURSOR_QUERY.len() {
+            let parser = Mutex::new(new_parser((4, 20)));
+            let sync = Mutex::new(SyncStream::default());
+            assert_eq!(
+                process_output(&parser, &sync, &CURSOR_QUERY[..split], now),
+                (false, Vec::new()),
+                "outside sync at {split}"
+            );
+            assert_eq!(
+                process_output(&parser, &sync, &CURSOR_QUERY[split..], now),
+                (true, b"\x1b[1;1R".to_vec()),
+                "outside sync at {split}"
+            );
+
+            let parser = Mutex::new(new_parser((4, 20)));
+            let sync = Mutex::new(SyncStream::default());
+            assert_eq!(
+                process_output(&parser, &sync, b"\x1b[?2026hab", now),
+                (false, Vec::new())
+            );
+            assert_eq!(
+                process_output(&parser, &sync, &CURSOR_QUERY[..split], now),
+                (false, Vec::new()),
+                "inside sync at {split}"
+            );
+            assert_eq!(
+                process_output(&parser, &sync, &CURSOR_QUERY[split..], now),
+                (true, b"\x1b[1;3R".to_vec()),
+                "inside sync at {split}"
+            );
+        }
+
+        let parser = Mutex::new(new_parser((4, 20)));
+        let sync = Mutex::new(SyncStream::default());
+        let mut answers = Vec::new();
+        for byte in CURSOR_QUERY {
+            answers.extend(process_output(&parser, &sync, &[*byte], now).1);
+        }
+        assert_eq!(answers, b"\x1b[1;1R");
+    }
+
+    #[test]
+    fn cursor_query_survives_a_timeout_between_its_prefix_and_last_byte() {
+        let now = Instant::now();
+        let parser = Mutex::new(new_parser((4, 20)));
+        let sync = Mutex::new(SyncStream::default());
+        assert_eq!(
+            process_output(&parser, &sync, b"ab\x1b[6", now),
+            (true, Vec::new())
+        );
+        assert_eq!(
+            flush_stale_output(&parser, &sync, now + SYNC_TIMEOUT),
+            (true, Vec::new())
+        );
+        assert_eq!(
+            process_output(&parser, &sync, b"n", now + SYNC_TIMEOUT),
+            (true, b"\x1b[1;3R".to_vec())
+        );
+    }
+
+    #[test]
+    fn synchronized_output_is_invisible_until_its_end_is_consumed() {
+        let now = Instant::now();
+        let parser = Mutex::new(new_parser((4, 30)));
+        let sync = Mutex::new(SyncStream::default());
+        assert!(process_output(&parser, &sync, b"stable", now).0);
+        assert!(!process_output(&parser, &sync, b"\x1b[?2026h\x1b[2Jpartial", now).0);
+        assert!(lock(&parser).screen().contents().contains("stable"));
+        assert!(!process_output(&parser, &sync, b" complete", now).0);
+        assert!(lock(&parser).screen().contents().contains("stable"));
+        assert!(process_output(&parser, &sync, SYNC_END, now).0);
+        let contents = lock(&parser).screen().contents();
+        assert!(contents.contains("partial complete"), "{contents:?}");
+        assert!(!contents.contains("stable"), "{contents:?}");
+    }
+
+    #[test]
+    fn stale_synchronized_output_and_incomplete_escapes_are_released() {
+        let now = Instant::now();
+        let mut stream = SyncStream::default();
+        assert!(stream.push(b"\x1b[?2026hframe", now).is_empty());
+        assert_eq!(
+            stream.flush_stale(now + SYNC_TIMEOUT),
+            Some(b"frame".to_vec())
+        );
+        assert_eq!(stream.push(b"next", now), [b"next".to_vec()]);
+
+        let mut stream = SyncStream::default();
+        assert!(stream
+            .push(b"plain\x1b", now)
+            .iter()
+            .any(|bytes| bytes == b"plain"));
+        assert_eq!(stream.flush_stale(now + SYNC_TIMEOUT), Some(vec![0x1b]));
+    }
+
+    #[test]
+    fn clear_discards_buffered_synchronized_output() {
+        let now = Instant::now();
+        let mut session = TermSession::detached("test", Path::new("."), (4, 30));
+        assert!(!process_output(&session.parser, &session.sync, b"\x1b[?2026hpre-clear", now).0);
+        session.clear().unwrap();
+        process_output(&session.parser, &session.sync, SYNC_END, now);
+        assert!(!session.flush_stale_sync(now + SYNC_TIMEOUT));
+        assert!(!session
+            .screen_with(|screen| screen.contents())
+            .contains("pre-clear"));
+    }
+
+    #[test]
+    fn local_resize_flushes_synchronized_output_at_the_old_width() {
+        let now = Instant::now();
+        let mut session = TermSession::detached("test", Path::new("."), (4, 80));
+        let mut output = SYNC_START.to_vec();
+        output.extend(std::iter::repeat_n(b'a', 80));
+        output.push(b'B');
+        assert!(!process_output(&session.parser, &session.sync, &output, now).0);
+
+        session.resize((4, 92));
+        process_output(&session.parser, &session.sync, SYNC_END, now);
+
+        session.screen_with(|screen| {
+            assert_eq!(screen.size().1.get(), 92);
+            assert_eq!(screen.cell(1, 0).unwrap().contents(), "B");
+        });
+    }
 }

@@ -1345,6 +1345,7 @@ impl App {
         }
         let args = host_terminal(ws, extra);
         let name = args[0].clone();
+        self.sync_terminal_size();
         self.run_on_terminal("term.open_relaunch", &args);
         if let Some(ws) = self.remote.workspace.as_mut() {
             if !ws.terminals.contains(&name) {

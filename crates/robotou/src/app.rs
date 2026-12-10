@@ -924,6 +924,30 @@ impl App {
         }
     }
 
+    /// Gives the terminal pane its real body size before a command can start or attach a session.
+    /// Geometry is computed as if the dock were visible, then pane chrome and its sub-tab strip
+    /// are removed.
+    pub(crate) fn sync_terminal_size(&mut self) {
+        if self.screen.is_empty() {
+            return;
+        }
+        let was_visible = DockKind::Terminal.visible(self.ws.active_tab());
+        DockKind::Terminal.set_visible(self.ws.active_tab_mut(), true);
+        let geometry = self.geometry(self.screen);
+        DockKind::Terminal.set_visible(self.ws.active_tab_mut(), was_visible);
+        let Some(bottom) = geometry.bottom else {
+            return;
+        };
+        let inner = ui::chrome(bottom, geometry.body).inner;
+        let args = [
+            inner.height.saturating_sub(1).to_string(),
+            inner.width.to_string(),
+        ];
+        if let Some(pane) = self.panes.get_mut(&self.docks.terminal) {
+            pane.run_command("term.resize", &args, &mut Ctx::new());
+        }
+    }
+
     /// Rectangles of every visible pane for a screen of size `screen`.
     pub fn pane_rects(&self, screen: Rect) -> Vec<(PaneId, Rect)> {
         let tab = self.ws.active_tab();
@@ -1898,6 +1922,7 @@ impl App {
             DockKind::Terminal.set_visible(self.ws.active_tab_mut(), true);
             self.focus = Focus::Dock(DockKind::Terminal);
         }
+        self.sync_terminal_size();
         let target = self.docks.terminal;
         let mut ctx = Ctx::new();
         let handled = self
@@ -2893,6 +2918,9 @@ impl App {
         let visible = kind.visible(self.ws.active_tab());
         if !visible {
             kind.set_visible(self.ws.active_tab_mut(), true);
+            if kind == DockKind::Terminal {
+                self.sync_terminal_size();
+            }
             self.focus = Focus::Dock(kind);
         } else if self.focus != Focus::Dock(kind) {
             self.focus = Focus::Dock(kind);
