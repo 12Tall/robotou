@@ -4726,7 +4726,8 @@ fn quitting_twice_leaves_a_move_the_host_never_answers_about() {
     });
     app.execute("app.quit", Vec::new()).unwrap();
     assert!(!app.quit);
-    assert!(message(&app).contains("again"), "{}", message(&app));
+    let asked = crate::confirm::asked(&app);
+    assert!(asked.contains("has not said whether"), "{asked}");
     app.execute("app.quit", Vec::new()).unwrap();
     assert!(app.quit, "a host that is gone must not keep robotou open");
 
@@ -5430,7 +5431,7 @@ fn a_plugin_reads_and_edits_the_hosts_files_through_robotou() {
     drop(plugins);
     app.load_plugins(fake_plugins_reloaded(&home));
     app.execute("plugins.enable", vec!["works".into()]).unwrap();
-    app.execute("plugins.enable", vec!["works".into()]).unwrap();
+    app.answer_confirm(true);
 
     // The host's file, never the local project's; paths are the workspace's.
     ask(
@@ -10204,7 +10205,7 @@ fn wait_for_message(app: &mut App, needle: &str) {
 static INSTALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[test]
-fn a_host_without_a_server_is_offered_it_which_installs_on_the_second_ask() {
+fn a_host_without_a_server_is_offered_it_which_installs_once_agreed() {
     let (mut app, fake) = app_with(probe_report(""));
     app.remote.deploy.install = |job, _, _, _| {
         assert_eq!(job.destination, "deb@dev");
@@ -10226,20 +10227,21 @@ fn a_host_without_a_server_is_offered_it_which_installs_on_the_second_ask() {
     assert_eq!(message(&app), "");
 
     app.execute("remote.server_install", Vec::new()).unwrap();
-    let first = message(&app);
-    assert!(first.contains("run it again to confirm"), "{first}");
+    let first = crate::confirm::asked(&app);
     assert!(
-        first.contains("/home/deb/.robotou/bin/robotou") && first.contains("SHA-256"),
+        first.contains("Install the robotou server on deb@dev?")
+            && first.contains("/home/deb/.robotou/bin/robotou")
+            && first.contains("SHA-256"),
         "{first}"
     );
     assert_eq!(
         INSTALLS.load(Ordering::SeqCst),
         0,
-        "nothing before the second ask"
+        "nothing before the user agrees"
     );
 
     let probes = fake.destinations.lock().unwrap().len();
-    app.execute("remote.server_install", Vec::new()).unwrap();
+    app.answer_confirm(true);
     assert!(message(&app).contains("installing"), "{}", message(&app));
     wait_for_message(&mut app, "installed the robotou server");
     assert_eq!(INSTALLS.load(Ordering::SeqCst), 1);
@@ -10326,12 +10328,13 @@ fn install_upgrades_a_server_refuses_hosts_without_a_build_and_needs_a_connectio
     app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
     settle(&mut app);
     app.execute("remote.server_install", Vec::new()).unwrap();
+    let asked = crate::confirm::asked(&app);
     assert!(
-        message(&app).contains("upgrades the robotou server on deb@dev")
-            && message(&app).contains("run it again to confirm"),
-        "{}",
-        message(&app)
+        asked.contains("Upgrade the robotou server on deb@dev?")
+            && asked.contains("its terminals end"),
+        "{asked}"
     );
+    app.answer_confirm(false);
     // Not one robotou put there: remove leaves it alone.
     app.execute("remote.server_remove", Vec::new()).unwrap();
     assert!(
@@ -10363,18 +10366,20 @@ fn install_upgrades_a_server_refuses_hosts_without_a_build_and_needs_a_connectio
 }
 
 #[test]
-fn remove_asks_twice_then_runs_the_hosts_uninstall() {
+fn remove_asks_first_then_runs_the_hosts_uninstall() {
     let (mut app, fake) = app_with(probe_report("server=/home/deb/.robotou/bin/robotou\n"));
     app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
     settle(&mut app);
     app.execute("remote.server_remove", Vec::new()).unwrap();
-    assert!(
-        message(&app).contains("ending the terminals it keeps"),
-        "{}",
-        message(&app)
-    );
+    let asked = crate::confirm::asked(&app);
+    assert!(asked.contains("ending the terminals it keeps"), "{asked}");
+    // Cancel leaves the server alone; the next ask asks again.
     let before = fake.destinations.lock().unwrap().len();
+    app.answer_confirm(false);
+    assert_eq!(fake.destinations.lock().unwrap().len(), before);
     app.execute("remote.server_remove", Vec::new()).unwrap();
+    assert!(crate::confirm::asked(&app).contains("Remove"));
+    app.answer_confirm(true);
     wait_for_message(&mut app, "removed the robotou server from deb@dev");
     assert!(fake.destinations.lock().unwrap().len() > before);
 }

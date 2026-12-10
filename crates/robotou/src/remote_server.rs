@@ -15,9 +15,6 @@ use robotou_remote::{deploy, Capabilities, ConnectionState, OpenSsh, Sftp, Trans
 
 use crate::app::App;
 
-/// How long a first `remote server install` / `remove` waits for the second one.
-const CONFIRM_WITHIN: Duration = Duration::from_secs(30);
-
 /// How long opening a workspace waits for the check of the host's server; then it opens anyway.
 const CHECK_WAIT: Duration = Duration::from_secs(10);
 
@@ -127,8 +124,6 @@ fn stop_server(job: &InstallJob, transport: &dyn Transport) -> Result<(), String
 /// What the server commands keep between calls.
 pub struct ServerDeploy {
     pub install: InstallServer,
-    /// A first `install` or `remove` for a host, waiting for the second.
-    armed: Option<(&'static str, String, Instant)>,
     /// The install or removal running now, and its host.
     running: Option<(String, Receiver<Result<String, String>>)>,
     /// Hosts told already that they have no server.
@@ -156,7 +151,6 @@ impl Default for ServerDeploy {
             } else {
                 install_from_release
             },
-            armed: None,
             running: None,
             hinted: Vec::new(),
             open_after: None,
@@ -172,18 +166,6 @@ impl Default for ServerDeploy {
             checked: Vec::new(),
             checking: None,
         }
-    }
-}
-
-impl ServerDeploy {
-    /// Whether `action` on `destination` was asked once already, recently: the second time
-    /// confirms it. Otherwise the request is remembered for the next call.
-    fn confirmed(&mut self, action: &'static str, destination: &str) -> bool {
-        let again = self.armed.as_ref().is_some_and(|(a, d, at)| {
-            *a == action && d == destination && at.elapsed() < CONFIRM_WITHIN
-        });
-        self.armed = (!again).then(|| (action, destination.to_string(), Instant::now()));
-        again
     }
 }
 
@@ -369,23 +351,28 @@ impl App {
             ));
         };
         let path = deploy::reported_path(&caps.home, caps.is_windows());
-        if agreed != Some(destination.as_str())
-            && !self.remote.deploy.confirmed("install", &destination)
-        {
-            return self.notify(if upgrade {
-                t!(
-                    "remote server install upgrades the robotou server on {destination}: it downloads the newest robotou for {target}, checks its SHA-256, uploads it to {path} and stops the server running, whose terminals end (kept jobs go on): run it again to confirm",
-                    destination,
-                    target,
-                    path
-                )
-            } else {
-                t!(
-                    "remote server install downloads the newest robotou for {target}, checks its SHA-256 and uploads it to {path} on {destination} (about 10 MB, no root): run it again to confirm",
-                    target,
-                    path,
-                    destination
-                )
+        if agreed != Some(destination.as_str()) {
+            return self.ask(robotou_core::Confirm {
+                title: if upgrade {
+                    t!("Upgrade the robotou server on {destination}?", destination)
+                } else {
+                    t!("Install the robotou server on {destination}?", destination)
+                },
+                message: if upgrade {
+                    t!(
+                        "robotou downloads the newest build for {target}, checks its SHA-256, uploads it and stops the server running: its terminals end (kept jobs go on).",
+                        target
+                    )
+                } else {
+                    t!(
+                        "robotou downloads the newest build for {target}, checks its SHA-256 and uploads it (about 10 MB, no root).",
+                        target
+                    )
+                },
+                items: vec![path],
+                yes: if upgrade { t!("Upgrade") } else { t!("Install") },
+                command: "remote.server_install".into(),
+                args: vec![destination],
             });
         }
         let job = InstallJob {
@@ -422,8 +409,8 @@ impl App {
     }
 
     /// `remote server remove`: stops the host's server (its terminals end) and removes what
-    /// `install` put there, after a second call confirms it.
-    pub(crate) fn remote_server_remove(&mut self) {
+    /// `install` put there, once the user agrees in the confirm box.
+    pub(crate) fn remote_server_remove(&mut self, agreed: Option<&str>) {
         let (destination, caps) = match self.connected_host() {
             Ok(host) => host,
             Err(why) => return self.notify(why),
@@ -441,12 +428,17 @@ impl App {
                 path
             ));
         }
-        if !self.remote.deploy.confirmed("remove", &destination) {
-            return self.notify(t!(
-                "remote server remove stops the robotou server on {destination}, ending the terminals it keeps, and deletes {path}: run it again to confirm",
-                destination,
-                path
-            ));
+        if agreed != Some(destination.as_str()) {
+            return self.ask(robotou_core::Confirm {
+                title: t!("Remove the robotou server from {destination}?", destination),
+                message: t!(
+                    "The server stops, ending the terminals it keeps, and its file is deleted."
+                ),
+                items: vec![path],
+                yes: t!("Remove"),
+                command: "remote.server_remove".into(),
+                args: vec![destination],
+            });
         }
         let transport = Arc::clone(&self.remote.transport);
         let line = deploy::uninstall_command(&caps.home, caps.is_windows());

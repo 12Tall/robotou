@@ -13,7 +13,7 @@ It asks only for `read-files`, and works the same in a remote workspace: robotou
 host's files for it.
 
 To try it, copy this folder to the `plugins` folder beside your `config.toml` (on Windows,
-change `command` in `plugin.toml` to `["python", "todos.py"]`). Then type `plugin enable todos`
-twice and `todos list`. Its log is `logs/plugins/todos.log` in robotou's data folder.
+change `command` in `plugin.toml` to `["python", "todos.py"]`). Then type `plugin enable todos`,
+agree in the confirm box, and type `todos list`. Its log is `logs/plugins/todos.log` in robotou's data folder.
 
 The protocol is described in [docs/usage.md](../../../docs/usage.md#plugins).

@@ -126,15 +126,16 @@ fn sql_commands_from_another_tab_go_back_to_the_console_used_last() {
 }
 
 #[test]
-fn closing_a_console_with_a_draft_asks_once() {
+fn closing_a_console_with_a_draft_asks_first() {
     let mut app = App::new_default();
     app.execute("sql.focus", vec![]).unwrap();
     let console = app.focused_id();
     app.handle_paste("SELECT 1;");
-    let err = app.execute("pane.close", vec![]).unwrap_err();
-    assert!(err.to_string().contains("close it again"), "{err}");
-    assert!(app.panes.contains_key(&console));
     app.execute("pane.close", vec![]).unwrap();
+    let asked = crate::confirm::asked(&app);
+    assert!(asked.contains("SQL draft"), "{asked}");
+    assert!(app.panes.contains_key(&console));
+    app.answer_confirm(true);
     assert!(!app.panes.contains_key(&console));
 }
 

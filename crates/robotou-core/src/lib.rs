@@ -47,8 +47,9 @@ pub use lsp::{
 };
 pub use marking::Marking;
 pub use pane::{
-    is_text_field_key, Ctx, Handled, MenuItem, PageLoad, PageSnapshot, Pane, PaneEvent, PaneId,
-    PaneKind, Request, SqlSnapshot, Tool, WorkspaceFileOperation,
+    is_text_field_key, take_confirmed, Confirm, Ctx, Handled, MenuItem, PageLoad, PageSnapshot,
+    Pane, PaneEvent, PaneId, PaneKind, Request, SqlSnapshot, Tool, WorkspaceFileOperation,
+    CONFIRMED,
 };
 pub use scrollbar::{ScrollPosition, Scrollbar, ScrollbarPart, ScrollbarRegion};
 pub use session::{PaneRecord, SessionError, SessionFile};

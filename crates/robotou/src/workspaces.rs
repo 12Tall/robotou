@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::app::App;
+use crate::confirm::{ConfirmState, Then};
 use crate::modes::Mode;
 
 /// How many recent workspaces are kept.
@@ -557,6 +558,14 @@ impl App {
                 };
                 self.workspace_switch_armed = confirming;
                 self.workspace_open(&parent);
+                if let Mode::Confirm(ConfirmState {
+                    then: Then::Switch(switch),
+                    ..
+                }) = &mut self.mode
+                {
+                    // Asked first: agreeing opens the parent with this folder selected.
+                    switch.select = Some(child.clone());
+                }
                 if let Some(switch) = &mut self.switch_to {
                     switch.select = Some(child);
                 } else if self.workspace_switch_armed {
@@ -621,11 +630,19 @@ impl App {
         }
         if ask {
             self.workspace_switch_armed = true;
-            return self.notify(t!(
-                "unsaved files: {files} — choose it again to leave them",
-                files = unsaved.join(", ")
-            ));
+            let confirm = robotou_core::Confirm {
+                title: t!("Leave this workspace?"),
+                message: t!(
+                    "These files have unsaved changes; opening another workspace loses them."
+                ),
+                items: unsaved,
+                yes: t!("Leave without saving"),
+                command: "workspace.pick".into(),
+                args: Vec::new(),
+            };
+            return self.ask_then(confirm, Then::Switch(to));
         }
+        self.close_confirm();
         let deadline = Instant::now() + crate::remote::QUIT_WAIT;
         self.remote.cancel_opening();
         self.cancel_debug_start_before(deadline);

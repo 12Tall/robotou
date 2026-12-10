@@ -1,5 +1,5 @@
 # A sample robotou plugin: finds TODO and FIXME notes in the workspace.
-# Copy this folder to <config>/plugins/todos, then: plugin enable todos (twice).
+# Copy this folder to <config>/plugins/todos, then: plugin enable todos (and agree in the box).
 name = "todos"
 version = "1.0"
 description = "Finds TODO and FIXME notes in the workspace"

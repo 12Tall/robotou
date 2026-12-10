@@ -497,7 +497,7 @@ fn paste_inserts_into_the_focused_editor() {
 }
 
 #[test]
-fn quit_with_unsaved_files_asks_once_more() {
+fn quit_with_unsaved_files_asks_and_the_same_key_again_quits() {
     let file = TempFile::new("unsaved.txt", "x\n");
     let mut app = App::new_default();
     app.execute(
@@ -510,11 +510,76 @@ fn quit_with_unsaved_files_asks_once_more() {
     // Ctrl+Q is hover inside an editor, so quitting from here uses Alt+Q.
     press(&mut app, KeyCode::Char('q'), KeyModifiers::ALT);
     assert!(!app.quit);
-    assert_eq!(
-        status_text(&app),
-        Some("unsaved files: unsaved.txt — quit again to confirm")
+    let asked = crate::confirm::asked(&app);
+    assert!(
+        asked.contains("Quit robotou?")
+            && asked.contains("unsaved.txt")
+            && asked.contains("Quit anyway"),
+        "{asked}"
     );
     press(&mut app, KeyCode::Char('q'), KeyModifiers::ALT);
+    assert!(app.quit);
+}
+
+#[test]
+fn quitting_from_the_command_line_asks_in_the_box_too() {
+    let file = TempFile::new("typed_quit.txt", "x\n");
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    press(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('a'), KeyModifiers::ALT);
+    type_text(&mut app, "quit");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(!app.quit);
+    assert!(crate::confirm::asked(&app).contains("typed_quit.txt"));
+    press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(app.quit);
+}
+
+#[test]
+fn the_confirm_box_screen() {
+    let file = TempFile::new("confirm_snapshot.txt", "x\n");
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    press(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('q'), KeyModifiers::ALT);
+    insta::assert_snapshot!(screen(&mut app));
+}
+
+#[test]
+fn the_confirm_box_says_what_it_asks() {
+    let file = TempFile::new("shown.txt", "x\n");
+    let mut app = App::new_default();
+    app.execute(
+        "editor.open",
+        vec![file.path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    press(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('q'), KeyModifiers::ALT);
+    let shown = screen(&mut app);
+    for text in [
+        "Quit robotou?",
+        "quitting loses them",
+        "shown.txt",
+        "Cancel",
+        "Quit anyway",
+        "CONFIRM",
+    ] {
+        assert!(shown.contains(text), "{text}:\n{shown}");
+    }
+    // ← → choose the button; Enter presses it.
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    assert!(!app.quit);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(app.quit);
 }
 
@@ -696,7 +761,7 @@ fn ctrl_f4_closes_an_editor_tab_while_there_are_several_then_the_pane() {
 }
 
 #[test]
-fn repeated_ctrl_f4_closes_a_dirty_editor_tab_and_an_intervening_key_disarms_it() {
+fn ctrl_f4_on_a_dirty_tab_asks_and_closes_only_when_agreed() {
     let a = TempFile::new("dirty_f4_a.txt", "a\n");
     let b = TempFile::new("dirty_f4_b.txt", "b\n");
     let mut app = App::new_default();
@@ -708,17 +773,23 @@ fn repeated_ctrl_f4_closes_a_dirty_editor_tab_and_an_intervening_key_disarms_it(
 
     press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
     assert_eq!(app.panes[&app.focused_id()].sub_tab_count(), 2);
+    let asked = crate::confirm::asked(&app);
+    assert!(
+        asked.contains("Close dirty_f4_b.txt without saving?") && asked.contains("dirty_f4_b.txt"),
+        "{asked}"
+    );
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
-    press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
     assert_eq!(
         app.panes[&app.focused_id()]
             .open_file_text(&b.path)
             .as_deref(),
         Some("xyb\n"),
-        "the intervening key disarmed the first close"
+        "cancelled: the tab and its text stay, and keys go to it again"
     );
 
     press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
+    press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
     assert_eq!(app.panes[&app.focused_id()].sub_tab_count(), 1);
     assert_eq!(
         app.panes[&app.focused_id()]
@@ -729,43 +800,6 @@ fn repeated_ctrl_f4_closes_a_dirty_editor_tab_and_an_intervening_key_disarms_it(
     assert!(app.panes[&app.focused_id()]
         .open_file_text(&b.path)
         .is_none());
-}
-
-#[test]
-fn keys_taken_by_the_find_bar_disarm_a_pending_close() {
-    let a = TempFile::new("find_f4_a.txt", "a\n");
-    let b = TempFile::new("find_f4_b.txt", "xb\n");
-    let mut app = App::new_default();
-    app.execute("editor.open", vec![a.path.to_string_lossy().into_owned()])
-        .unwrap();
-    app.execute("editor.open", vec![b.path.to_string_lossy().into_owned()])
-        .unwrap();
-    press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
-
-    // The warning, then a replacement in the find bar, which is closed again.
-    press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
-    press(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
-    press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
-    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-    press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
-    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    let text = app.panes[&app.focused_id()].open_file_text(&b.path);
-    assert!(
-        text.as_deref().is_some_and(|text| text.contains('y')),
-        "{text:?}"
-    );
-
-    press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
-    assert_eq!(
-        app.panes[&app.focused_id()].sub_tab_count(),
-        2,
-        "the changed file is still open after a new warning"
-    );
-    assert_eq!(app.panes[&app.focused_id()].open_file_text(&b.path), text);
-
-    press(&mut app, KeyCode::F(4), KeyModifiers::CONTROL);
-    assert_eq!(app.panes[&app.focused_id()].sub_tab_count(), 1);
 }
 
 #[test]
@@ -3164,21 +3198,16 @@ fn workspace_parent_asks_for_unsaved_text_then_selects_the_folder_left() {
 
     app.execute("workspace.parent", Vec::new()).unwrap();
     assert!(app.switch_to.is_none());
-    assert!(
-        status_text(&app)
-            .unwrap_or_default()
-            .starts_with("unsaved files:"),
-        "the ordinary workspace warning is used"
-    );
+    assert!(crate::confirm::asked(&app).contains("Leave this workspace?"));
 
-    app.execute("workspace.parent", Vec::new()).unwrap();
-    let switched = app.switch_to.expect("the second command switches");
+    app.answer_confirm(true);
+    let switched = app.switch_to.expect("agreeing switches");
     assert_eq!(switched.folder, Some(real_path(parent.path())));
     assert_eq!(switched.select, Some(real_path(&child)));
 }
 
 #[test]
-fn enter_on_parent_twice_confirms_the_named_unsaved_file() {
+fn enter_on_parent_asks_cancel_is_chosen_first_and_y_goes_ahead() {
     let parent = tempfile::tempdir().unwrap();
     let child = parent.path().join("child");
     std::fs::create_dir(&child).unwrap();
@@ -3192,10 +3221,14 @@ fn enter_on_parent_twice_confirms_the_named_unsaved_file() {
     press(&mut app, KeyCode::Home, KeyModifiers::NONE);
 
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(crate::confirm::asked(&app).contains("note.txt"));
+    // Enter again presses Cancel, chosen at first: nothing is lost by a key pressed twice.
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Normal));
     assert!(app.switch_to.is_none());
-    assert!(status_text(&app).unwrap_or_default().contains("note.txt"));
 
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
     assert_eq!(
         app.switch_to.and_then(|switch| switch.folder),
         Some(real_path(parent.path()))
@@ -3203,7 +3236,7 @@ fn enter_on_parent_twice_confirms_the_named_unsaved_file() {
 }
 
 #[test]
-fn another_key_cancels_parent_confirmation() {
+fn esc_cancels_the_parent_question_and_the_next_enter_asks_again() {
     let parent = tempfile::tempdir().unwrap();
     let child = parent.path().join("child");
     std::fs::create_dir(&child).unwrap();
@@ -3216,13 +3249,12 @@ fn another_key_cancels_parent_confirmation() {
     press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
     press(&mut app, KeyCode::Home, KeyModifiers::NONE);
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Normal));
 
-    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
-    press(&mut app, KeyCode::Home, KeyModifiers::NONE);
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-
     assert!(app.switch_to.is_none());
-    assert!(status_text(&app).unwrap_or_default().contains("note.txt"));
+    assert!(crate::confirm::asked(&app).contains("note.txt"));
 }
 
 #[test]
@@ -3238,19 +3270,19 @@ fn parent_and_quit_questions_do_not_confirm_each_other() {
         .unwrap();
 
     app.execute("workspace.parent", Vec::new()).unwrap();
+    assert!(crate::confirm::asked(&app).contains("Leave this workspace?"));
     app.execute("app.quit", Vec::new()).unwrap();
     assert!(!app.quit);
-    assert!(status_text(&app)
-        .unwrap_or_default()
-        .contains("quit again to confirm"));
+    assert!(crate::confirm::asked(&app).contains("Quit robotou?"));
+    app.answer_confirm(false);
 
     app.execute("workspace.parent", Vec::new()).unwrap();
     assert!(app.switch_to.is_none());
-    assert!(status_text(&app).unwrap_or_default().contains("note.txt"));
+    assert!(crate::confirm::asked(&app).contains("note.txt"));
 }
 
 #[test]
-fn a_second_double_click_on_parent_confirms_the_named_unsaved_file() {
+fn a_double_click_on_parent_asks_in_the_box_and_its_button_goes_ahead() {
     let parent = tempfile::tempdir().unwrap();
     let child = parent.path().join("child");
     std::fs::create_dir(&child).unwrap();
@@ -3263,39 +3295,34 @@ fn a_second_double_click_on_parent_confirms_the_named_unsaved_file() {
     screen(&mut app);
     let inner = app.pane_inner(app.docks.files).unwrap();
     let at = Instant::now();
-    let click_parent = |app: &mut App, at: Instant| {
+    for (offset, kind) in [
+        (0, MouseEventKind::Down(MouseButton::Left)),
+        (20, MouseEventKind::Up(MouseButton::Left)),
+        (100, MouseEventKind::Down(MouseButton::Left)),
+        (120, MouseEventKind::Up(MouseButton::Left)),
+    ] {
         app.handle_mouse_at(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                inner.x + 1,
-                inner.y,
-            ),
-            at,
+            mouse(kind, inner.x + 1, inner.y),
+            at + Duration::from_millis(offset),
         );
-        app.handle_mouse_at(
-            mouse(MouseEventKind::Up(MouseButton::Left), inner.x + 1, inner.y),
-            at + Duration::from_millis(20),
-        );
-    };
-
-    click_parent(&mut app, at);
-    click_parent(&mut app, at + Duration::from_millis(100));
+    }
     assert!(app.switch_to.is_none());
-    assert!(status_text(&app).unwrap_or_default().contains("note.txt"));
+    let asked = crate::confirm::asked(&app);
+    assert!(
+        asked.contains("Leave this workspace?") && asked.contains("note.txt"),
+        "{asked}"
+    );
 
-    click_parent(&mut app, at + Duration::from_secs(1));
-    click_parent(
-        &mut app,
-        at + Duration::from_secs(1) + Duration::from_millis(100),
-    );
-    assert_eq!(
-        app.switch_to.and_then(|switch| switch.folder),
-        Some(real_path(parent.path()))
-    );
+    screen(&mut app);
+    let (x, y) = crate::confirm::yes_button(&app);
+    click(&mut app, x, y);
+    let switched = app.switch_to.expect("the button goes ahead");
+    assert_eq!(switched.folder, Some(real_path(parent.path())));
+    assert_eq!(switched.select, Some(real_path(&child)));
 }
 
 #[test]
-fn quit_confirmation_survives_its_key_or_mouse_action_after_a_parent_question() {
+fn quit_from_the_menu_asks_and_the_box_answers_by_key_or_mouse() {
     for by_mouse in [false, true] {
         let parent = tempfile::tempdir().unwrap();
         let child = parent.path().join(if by_mouse { "mouse" } else { "keys" });
@@ -3306,47 +3333,49 @@ fn quit_confirmation_survives_its_key_or_mouse_action_after_a_parent_question() 
         app.open_file(file);
         app.execute("editor.insert_text", vec!["unsaved ".into()])
             .unwrap();
-        press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
-        press(&mut app, KeyCode::Home, KeyModifiers::NONE);
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(status_text(&app).unwrap_or_default().contains("note.txt"));
-
-        for attempt in 0..2 {
-            if by_mouse {
-                screen(&mut app);
-                let file_menu = rect_of(&app, &Hit::Menu(0));
-                click(&mut app, file_menu.x + 1, file_menu.y);
-                let (area, row) = match &app.mode {
-                    Mode::Context(menu) => (
-                        menu.area(app.screen),
-                        menu.items
-                            .iter()
-                            .position(|item| item.command.as_str() == "app.quit")
-                            .unwrap(),
-                    ),
-                    other => panic!("no File menu: {other:?}"),
-                };
-                click(&mut app, area.x + 2, area.y + 1 + row as u16);
-            } else {
-                press(&mut app, KeyCode::Char('f'), KeyModifiers::ALT);
-                let quit = match &app.mode {
-                    Mode::Context(menu) => menu
-                        .items
+        if by_mouse {
+            screen(&mut app);
+            let file_menu = rect_of(&app, &Hit::Menu(0));
+            click(&mut app, file_menu.x + 1, file_menu.y);
+            let (area, row) = match &app.mode {
+                Mode::Context(menu) => (
+                    menu.area(app.screen),
+                    menu.items
                         .iter()
-                        .find(|item| item.command.as_str() == "app.quit")
-                        .and_then(|item| item.key.chars().next())
+                        .position(|item| item.command.as_str() == "app.quit")
                         .unwrap(),
-                    other => panic!("no File menu: {other:?}"),
-                };
-                press(&mut app, KeyCode::Char(quit), KeyModifiers::NONE);
-            }
-            assert_eq!(app.quit, attempt == 1);
+                ),
+                other => panic!("no File menu: {other:?}"),
+            };
+            click(&mut app, area.x + 2, area.y + 1 + row as u16);
+        } else {
+            press(&mut app, KeyCode::Char('f'), KeyModifiers::ALT);
+            let quit = match &app.mode {
+                Mode::Context(menu) => menu
+                    .items
+                    .iter()
+                    .find(|item| item.command.as_str() == "app.quit")
+                    .and_then(|item| item.key.chars().next())
+                    .unwrap(),
+                other => panic!("no File menu: {other:?}"),
+            };
+            press(&mut app, KeyCode::Char(quit), KeyModifiers::NONE);
         }
+        assert!(!app.quit);
+        assert!(crate::confirm::asked(&app).contains("note.txt"));
+        if by_mouse {
+            screen(&mut app);
+            let (x, y) = crate::confirm::yes_button(&app);
+            click(&mut app, x, y);
+        } else {
+            press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        }
+        assert!(app.quit);
     }
 }
 
 #[test]
-fn workspace_switch_confirmation_survives_its_key_or_mouse_action_after_a_parent_question() {
+fn a_workspace_switch_asks_and_the_box_answers_by_key_or_mouse() {
     for by_mouse in [false, true] {
         let parent = tempfile::tempdir().unwrap();
         let child = parent.path().join(if by_mouse { "mouse" } else { "keys" });
@@ -3359,28 +3388,29 @@ fn workspace_switch_confirmation_survives_its_key_or_mouse_action_after_a_parent
         app.open_file(file);
         app.execute("editor.insert_text", vec!["unsaved ".into()])
             .unwrap();
-        press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
-        press(&mut app, KeyCode::Home, KeyModifiers::NONE);
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(status_text(&app).unwrap_or_default().contains("note.txt"));
-
         let choice = crate::workspaces::Choice::Recent {
             place: crate::workspaces::Place::Local(other.clone()),
             current: false,
         };
-        for attempt in 0..2 {
-            app.mode = Mode::Workspaces(crate::workspaces::PickerState {
-                choices: vec![choice.clone()],
-                ..Default::default()
-            });
-            if by_mouse {
-                screen(&mut app);
-                let area = ui::popup_area(app.screen);
-                click(&mut app, area.x + 2, area.y + 2);
-            } else {
-                press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-            }
-            assert_eq!(app.switch_to.is_some(), attempt == 1);
+        app.mode = Mode::Workspaces(crate::workspaces::PickerState {
+            choices: vec![choice.clone()],
+            ..Default::default()
+        });
+        if by_mouse {
+            screen(&mut app);
+            let area = ui::popup_area(app.screen);
+            click(&mut app, area.x + 2, area.y + 2);
+        } else {
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        }
+        assert!(app.switch_to.is_none());
+        assert!(crate::confirm::asked(&app).contains("note.txt"));
+        if by_mouse {
+            screen(&mut app);
+            let (x, y) = crate::confirm::yes_button(&app);
+            click(&mut app, x, y);
+        } else {
+            press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
         }
         assert_eq!(
             app.switch_to.and_then(|switch| switch.folder),
@@ -3402,10 +3432,6 @@ fn quit_and_workspace_switch_questions_do_not_confirm_each_other() {
     app.open_file(file);
     app.execute("editor.insert_text", vec!["unsaved ".into()])
         .unwrap();
-    press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
-    press(&mut app, KeyCode::Home, KeyModifiers::NONE);
-    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-
     let choice = crate::workspaces::Choice::Recent {
         place: crate::workspaces::Place::Local(other),
         current: false,
@@ -3416,6 +3442,8 @@ fn quit_and_workspace_switch_questions_do_not_confirm_each_other() {
     });
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(app.switch_to.is_none());
+    assert!(crate::confirm::asked(&app).contains("Leave this workspace?"));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
 
     press(&mut app, KeyCode::Char('f'), KeyModifiers::ALT);
     let quit = match &app.mode {
@@ -3429,9 +3457,8 @@ fn quit_and_workspace_switch_questions_do_not_confirm_each_other() {
     };
     press(&mut app, KeyCode::Char(quit), KeyModifiers::NONE);
     assert!(!app.quit);
-    assert!(status_text(&app)
-        .unwrap_or_default()
-        .contains("quit again to confirm"));
+    assert!(crate::confirm::asked(&app).contains("Quit robotou?"));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
 
     app.mode = Mode::Workspaces(crate::workspaces::PickerState {
         choices: vec![choice],
@@ -3439,9 +3466,7 @@ fn quit_and_workspace_switch_questions_do_not_confirm_each_other() {
     });
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(app.switch_to.is_none());
-    assert!(status_text(&app)
-        .unwrap_or_default()
-        .contains("choose it again"));
+    assert!(crate::confirm::asked(&app).contains("Leave this workspace?"));
 }
 
 #[test]
@@ -4688,12 +4713,15 @@ fn closing_a_pane_with_unsaved_text_asks_first() {
     app.execute("editor.open", vec![path]).unwrap();
     let id = app.focused_id();
     press(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
-    for left in [true, false] {
-        draw(&mut app);
-        let at = rect_of(&app, &Hit::StackClose(id));
-        click(&mut app, at.x, at.y);
-        assert_eq!(app.panes.contains_key(&id), left);
-    }
+    draw(&mut app);
+    let at = rect_of(&app, &Hit::StackClose(id));
+    click(&mut app, at.x, at.y);
+    assert!(app.panes.contains_key(&id));
+    assert!(crate::confirm::asked(&app).contains("closed.txt"));
+    draw(&mut app);
+    let (x, y) = crate::confirm::yes_button(&app);
+    click(&mut app, x, y);
+    assert!(!app.panes.contains_key(&id));
 }
 
 /// With more tabs than fit, the one shown is always there, and `‹` and `›` go to the others.

@@ -33,6 +33,8 @@ pub enum Mode {
     Password(crate::ssh_password::PasswordState),
     /// Whether to trust a new host's key is asked.
     HostKey(crate::ssh_password::HostKeyState),
+    /// The confirm box asks before a risky action.
+    Confirm(crate::confirm::ConfirmState),
 }
 
 impl Mode {
@@ -48,6 +50,7 @@ impl Mode {
             Mode::Workspaces(_) => "WORKSPACES",
             Mode::Password(_) => "PASSWORD",
             Mode::HostKey(_) => "HOST KEY",
+            Mode::Confirm(_) => "CONFIRM",
         }
     }
 
@@ -79,6 +82,15 @@ impl Mode {
             }
             Mode::HostKey(_) => {
                 return vec![("yes + Enter", "trust and connect"), ("Esc", "close")]
+            }
+            Mode::Confirm(_) => {
+                return vec![
+                    ("y", "go ahead"),
+                    ("n", "cancel"),
+                    ("←→", "choose"),
+                    ("Enter", "press the chosen button"),
+                    ("Esc", "cancel"),
+                ]
             }
             Mode::HostPicker(st) if st.open_workspace => vec![("Enter", "choose its folder")],
             Mode::HostPicker(_) => vec![("Enter", "connect")],

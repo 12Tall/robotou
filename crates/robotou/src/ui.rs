@@ -268,6 +268,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             render_popup(frame, area, " New host ", &state.text, &rows, rows.len());
             None
         }
+        Mode::Confirm(state) => {
+            crate::confirm::render(frame, area, state);
+            None
+        }
         _ => None,
     };
     crate::tooltip::render(frame, area, app);

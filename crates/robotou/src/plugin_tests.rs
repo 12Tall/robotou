@@ -202,7 +202,7 @@ pub(crate) fn fake_plugins(home: &std::path::Path, name: &str, more_config: &str
 }
 
 #[test]
-fn a_plugin_is_enabled_on_the_second_ask_and_its_commands_run() {
+fn a_plugin_is_enabled_once_the_user_agrees_and_its_commands_run() {
     let (mut app, home) = app_with_greet();
     assert!(
         app.registry.get("plugin.greet.hello").is_none(),
@@ -215,15 +215,15 @@ fn a_plugin_is_enabled_on_the_second_ask_and_its_commands_run() {
     assert!(err.contains("not enabled"), "{err}");
 
     app.execute("plugins.enable", vec!["greet".into()]).unwrap();
-    let asked = status(&app);
+    let asked = crate::confirm::asked(&app);
     assert!(
-        asked.contains("not sandboxed")
-            && asked.contains("read-files")
-            && asked.contains("run it again"),
+        asked.contains("Enable plugin greet?")
+            && asked.contains("not sandboxed")
+            && asked.contains("read-files"),
         "{asked}"
     );
     assert!(app.registry.get("plugin.greet.hello").is_none());
-    app.execute("plugins.enable", vec!["greet".into()]).unwrap();
+    app.answer_confirm(true);
     assert!(
         status(&app).contains("plugin greet enabled: 5 command(s)"),
         "{}",
@@ -278,8 +278,7 @@ fn a_plugin_asking_for_other_permissions_must_be_enabled_again() {
     let (mut app, home) = app_with("greet2", "");
     app.execute("plugins.enable", vec!["greet2".into()])
         .unwrap();
-    app.execute("plugins.enable", vec!["greet2".into()])
-        .unwrap();
+    app.answer_confirm(true);
     assert!(app.registry.get("plugin.greet2.hello").is_some());
     let manifest = home.path().join("config/plugins/greet2/plugin.toml");
     let text = std::fs::read_to_string(&manifest).unwrap();
@@ -312,7 +311,7 @@ fn run_of_one_program_is_shown_with_what_it_does_not_hold_back() {
         .replace("[\"read-files\"]", "[\"read-files\", \"run:git\"]");
     std::fs::write(&manifest, text).unwrap();
     app.execute("plugins.enable", vec!["greet".into()]).unwrap();
-    let asked = status(&app);
+    let asked = crate::confirm::asked(&app);
     assert!(
         asked.contains("read-files, run:git (git may start other programs)"),
         "{asked}"
@@ -446,7 +445,7 @@ fn the_agent_gets_the_tools_of_enabled_plugins_and_mcp_servers() {
     // A plugin's tools only once it is enabled; it is started for them.
     assert!(!tool_names().contains(&"plugin__tooly__echo".to_string()));
     app.execute("plugins.enable", vec!["tooly".into()]).unwrap();
-    app.execute("plugins.enable", vec!["tooly".into()]).unwrap();
+    app.answer_confirm(true);
     assert!(tool_names().contains(&"plugin__tooly__echo".to_string()));
     let (ok, text) = tool_call(&mut app, "plugin__tooly__echo", json!({"x": "hi"}));
     assert!(ok, "{text}");
@@ -483,7 +482,7 @@ fn a_plugin_reads_writes_and_runs_as_its_permissions_allow() {
     app.local_link = Some(link);
     std::fs::write(root.join("notes.txt"), "line one\nline two\n").unwrap();
     app.execute("plugins.enable", vec!["works".into()]).unwrap();
-    app.execute("plugins.enable", vec!["works".into()]).unwrap();
+    app.answer_confirm(true);
 
     // read-files: it searches, reads and lists the workspace's files.
     ask(&mut app, "works", "files/search", json!({"pattern": "two"}));
@@ -556,7 +555,7 @@ fn a_plugin_reads_writes_and_runs_as_its_permissions_allow() {
     std::fs::write(&manifest, text).unwrap();
     app.execute("plugins.reload", vec!["works".into()]).unwrap();
     app.execute("plugins.enable", vec!["works".into()]).unwrap();
-    app.execute("plugins.enable", vec!["works".into()]).unwrap();
+    app.answer_confirm(true);
     ask(
         &mut app,
         "works",
@@ -653,7 +652,7 @@ fn the_sample_plugin_lists_todos_and_answers_the_agent() {
     app.local_link = Some(link);
     app.load_plugins(Plugins::at(&root.join("config"), &root.join("data"), ""));
     app.execute("plugins.enable", vec!["todos".into()]).unwrap();
-    app.execute("plugins.enable", vec!["todos".into()]).unwrap();
+    app.answer_confirm(true);
     assert!(tool_names().contains(&"plugin__todos__find_todos".to_string()));
 
     // Its command shows a page of them.
@@ -691,7 +690,7 @@ fn the_sample_plugin_lists_todos_and_answers_the_agent() {
 fn a_plugin_asks_the_user_to_pick_in_the_palette() {
     let (mut app, _home) = app_with("picky", "");
     app.execute("plugins.enable", vec!["picky".into()]).unwrap();
-    app.execute("plugins.enable", vec!["picky".into()]).unwrap();
+    app.answer_confirm(true);
     let items = json!({"title": "Which branch?", "items": ["main", "feature x"]});
     ask(&mut app, "picky", "ui/pick", items.clone());
     let until = Instant::now() + Duration::from_secs(20);
