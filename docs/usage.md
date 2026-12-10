@@ -465,7 +465,8 @@ twice) also goes ahead. Deleting in a list (sessions, mail, files) still asks in
 ### Jobs
 
 Work that takes a while shows in the status line as it runs: installing, upgrading or removing a
-host's server, installing a language server, and copies, uploads, downloads, moves and deletes in
+host's server, installing a language server, updating robotou itself (Help › Check for updates),
+and copies, uploads, downloads, moves and deletes in
 the files pane. The status line gives the newest one with its percent when the size is known, what
 it does now and how long it has run, and "+N more" when others run too. A click there, or `jobs`
 on the command line, lists them all with a bar each; ↑ ↓ choose one and `x` (or Delete) stops it.

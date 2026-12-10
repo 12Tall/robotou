@@ -136,6 +136,7 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
             ("All keys", "keys.show", Always),
             ("What to type in the palette", "palette.open ?", Always),
             ("Messages", "messages.show", Always),
+            ("Check for updates…", "app.update", Always),
         ],
     }
 }

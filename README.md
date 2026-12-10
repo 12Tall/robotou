@@ -107,7 +107,7 @@ Then:
 
 ```sh
 robotou update           # install the newest build over this one (used from the next start)
-robotou update --check   # only say whether there is a newer one
+robotou update --check   # only say whether there is a newer one, when it was published and what changed
 robotou completions install bash  # install completion for a particular shell
 robotou --version        # robotou 0.1.0 (7248187): the commit it was built from
 ```
@@ -116,6 +116,11 @@ An installed robotou also looks for a newer build once a day when it starts and 
 status line; `[update] auto = true` in `config.toml` installs it too, and `check = false` stops
 looking. A build of your own (`cargo build`) never looks, and `robotou update` replaces it only
 with `--force`.
+
+Inside robotou, **Help › Check for updates** (or `update` on the command line) shows the newest
+build, the day it was published and the changes since the one running, and **Update now**
+downloads it as a job (its progress in the status line, stoppable in the jobs list) for the next
+start. The first start after an update shows once what changed since the build that ran before.
 
 ## Releases
 

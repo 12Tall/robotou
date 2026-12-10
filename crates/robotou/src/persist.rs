@@ -158,6 +158,7 @@ pub fn start(
         Ok(settings) => {
             app.remote.deploy.auto = settings.server;
             app.update_check = crate::update::check_in_background(settings);
+            app.updates.whats_new = crate::update::whats_new_in_background();
             None
         }
         Err(err) => Some(err),

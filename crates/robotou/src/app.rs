@@ -298,6 +298,8 @@ pub struct App {
     pub switch_to: Option<crate::workspaces::Switch>,
     /// The start-up update check, while it runs: its message, if any, goes on the status line.
     pub update_check: Option<std::sync::mpsc::Receiver<String>>,
+    /// Help › Check for updates, the install it starts, and what is new after an update.
+    pub updates: crate::update_box::Updates,
     /// The diff of `changes` (Alt+D), on its way from a worker.
     pub changes_job: Option<crate::changes::ChangesJob>,
     /// When the session was last saved.
@@ -484,6 +486,7 @@ impl App {
             changed: false,
             persist: false,
             update_check: None,
+            updates: Default::default(),
             changes_job: None,
             switch_to: None,
             last_save: Instant::now(),
@@ -956,6 +959,7 @@ impl App {
             requests.extend(ctx.take_requests());
         }
         self.process_requests(requests);
+        dirty |= self.poll_updates();
         if let Some(check) = &self.update_check {
             match check.try_recv() {
                 Ok(message) => {
@@ -2330,6 +2334,7 @@ impl App {
             }
             "lsp.status" => self.lsp_command(&args)?,
             "jobs.list" => self.open_jobs(),
+            "app.update" => self.update_command(args),
             "lsp.install_answer" => self.answer_lsp_install(&args)?,
             "problems.open" => self.open_problems(true),
             "messages.show" => self.show_messages(),
@@ -3212,6 +3217,8 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("problems.prev", "Previous problem"),
         CommandSpec::new("lsp.status", "Language servers").slash("lsp"),
         CommandSpec::new("jobs.list", "Jobs running: progress, stop one").slash("jobs"),
+        CommandSpec::new("app.update", "Check for updates: what changed, update now")
+            .slash("update"),
         CommandSpec::new("editor.complete", "Complete"),
         CommandSpec::new("editor.signature_help", "Signature help").slash("editor signature"),
         CommandSpec::new("lsp.rename", "Rename symbol")
