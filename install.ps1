@@ -89,7 +89,11 @@ try {
 }
 
 $path = [Environment]::GetEnvironmentVariable('Path', 'User')
-if (-not (($path -split ';') -contains $dir)) {
+if ($env:ROBOTOU_NO_MODIFY_PATH -eq '1') {
+    if (-not (($path -split ';') -contains $dir)) {
+        Write-Host "note: $dir is not on your PATH (ROBOTOU_NO_MODIFY_PATH=1: PATH left alone)"
+    }
+} elseif (-not (($path -split ';') -contains $dir)) {
     [Environment]::SetEnvironmentVariable('Path', ($(if ($path) { "$path;" } else { '' }) + $dir), 'User')
     Write-Host "added $dir to your user PATH; open a new terminal to use it"
 }
