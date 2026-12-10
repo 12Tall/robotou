@@ -188,6 +188,50 @@ fn a_terminal_opens_where_no_server_can_run_apart() {
     assert!(succeeded, "robotou exited with an error:\n{screen}");
 }
 
+/// A program in the terminal that copies with OSC 52 (as Claude Code does after a selection)
+/// reaches the clipboard: the status line says so and, without a system clipboard, robotou passes
+/// the copy on to the outer terminal.
+#[test]
+#[ignore = "starts the binary in a pseudo terminal; run explicitly"]
+fn a_copy_from_a_program_in_the_terminal_reaches_the_clipboard() {
+    let project = scratch_dir("osc52-project");
+    let home = scratch_dir("osc52-home");
+    // "copied from a program", base64; printed by the shell as the program's output.
+    let data = "Y29waWVkIGZyb20gYSBwcm9ncmFt";
+    fs::write(project.join("copy.txt"), format!("\x1b]52;c;{data}\x07")).unwrap();
+    let session = format!("pty-osc52-{}", std::process::id());
+    // No display: the system clipboard cannot open (a Unix setting; Windows has its own).
+    let none = std::path::Path::new("");
+    let env = [("DISPLAY", none), ("WAYLAND_DISPLAY", none)];
+    let mut app = App::start_with(&project, &home, &session, true, &env);
+    app.wait_for("copy.txt");
+    // Alt+F12: the terminal.
+    app.send(b"\x1b[24;3~");
+    app.wait_for(" terminal ");
+    if cfg!(windows) {
+        app.send(b"type copy.txt\r");
+    } else {
+        app.send(b"cat copy.txt\r");
+    }
+    app.wait_for("copied 21 characters");
+    let copies = app.copies();
+    app.send(b"\x1bq");
+    let succeeded = app.wait_exit();
+    let screen = app.contents();
+    drop(app);
+    let _ = fs::remove_dir_all(&project);
+    let _ = fs::remove_dir_all(&home);
+    assert!(succeeded, "robotou exited with an error:\n{screen}");
+    // Windows has a system clipboard on the CI machine; elsewhere the copy goes to this terminal.
+    if !cfg!(windows) {
+        assert_eq!(
+            copies,
+            [data],
+            "the outer terminal got other copies:\n{screen}"
+        );
+    }
+}
+
 /// A session started under a new name is offered by `robotou --session <Tab>` in another shell
 /// while it runs, not only once it quits.
 #[test]
