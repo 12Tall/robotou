@@ -12,6 +12,7 @@ mod context_menu;
 mod debug;
 mod find_files;
 mod hintbar;
+mod jobs;
 mod logging;
 mod lsp;
 mod mentions;

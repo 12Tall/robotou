@@ -462,6 +462,17 @@ habit loses nothing; ← → (or Tab) choose the other button. `y` goes ahead an
 a click on a button answers, and a click outside cancels. Pressing the same shortcut again (Alt+Q
 twice) also goes ahead. Deleting in a list (sessions, mail, files) still asks in the list itself.
 
+### Jobs
+
+Work that takes a while shows in the status line as it runs: installing, upgrading or removing a
+host's server, installing a language server, and copies, uploads, downloads, moves and deletes in
+the files pane. The status line gives the newest one with its percent when the size is known, what
+it does now and how long it has run, and "+N more" when others run too. A click there, or `jobs`
+on the command line, lists them all with a bar each; ↑ ↓ choose one and `x` (or Delete) stops it.
+A server install stops between chunks and leaves the host as it was; a group of file operations
+stops after the one running now. A job that cannot stop safely says so. A job goes from the list
+as soon as it ends; what it did is told in the status line as before.
+
 ### Copy and paste
 
 Every pane shares one clipboard: text copied in the terminal pastes in the editor and back. It is

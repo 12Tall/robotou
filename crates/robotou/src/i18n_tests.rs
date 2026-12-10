@@ -135,6 +135,7 @@ fn chrome() -> BTreeSet<String> {
             args: Vec::new(),
         },
     )));
+    modes.push(Mode::Jobs(crate::jobs::JobsState::default()));
     app.open_main_menu((0, 0));
     modes.push(std::mem::take(&mut app.mode));
     app.execute("workspace.pick", Vec::new()).unwrap();

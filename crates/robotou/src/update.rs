@@ -288,17 +288,48 @@ fn add_line_once(rc: &Path, line: &str, dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Most a download may be.
+const DOWNLOAD_LIMIT: u64 = 200 * 1024 * 1024;
+
 /// Downloads `release` and checks it against its SHA-256.
 fn download(release: &Release) -> Result<Vec<u8>> {
-    let bytes = agent()
+    download_with(release, &mut |_, _| true)
+}
+
+/// [`download`], telling `on` the bytes read so far and the size when known; `on` returning
+/// false stops it.
+fn download_with(
+    release: &Release,
+    on: &mut dyn FnMut(u64, Option<u64>) -> bool,
+) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut response = agent()
         .get(&release.url)
         .call()
-        .with_context(|| t!("cannot download {url}", url = release.url))?
-        .body_mut()
-        .with_config()
-        .limit(200 * 1024 * 1024)
-        .read_to_vec()
-        .context(t!("the download broke off"))?;
+        .with_context(|| t!("cannot download {url}", url = release.url))?;
+    let total = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    let mut reader = response.body_mut().as_reader();
+    let mut bytes = Vec::with_capacity(total.unwrap_or(0).min(DOWNLOAD_LIMIT) as usize);
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .context(t!("the download broke off"))?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+        if bytes.len() as u64 > DOWNLOAD_LIMIT {
+            bail!(t!("the download broke off"));
+        }
+        if !on(bytes.len() as u64, total) {
+            bail!(t!("stopped"));
+        }
+    }
     verify(&bytes, &release.sha256)?;
     Ok(bytes)
 }
@@ -323,8 +354,12 @@ fn unpack(release: &Release, bytes: &[u8], work: &Path) -> Result<()> {
 
 /// The robotou binary of `release` (a build for another platform, such as a host's), checked
 /// against the release's SHA-256, and the hex SHA-256 of the binary itself.
-pub fn binary_for_host(release: &Release) -> Result<(Vec<u8>, String)> {
-    let bytes = download(release)?;
+/// `on` is told how far the download is (see [`download_with`]).
+pub fn binary_for_host_with(
+    release: &Release,
+    on: &mut dyn FnMut(u64, Option<u64>) -> bool,
+) -> Result<(Vec<u8>, String)> {
+    let bytes = download_with(release, on)?;
     let binary = if release.asset.ends_with(".zip") {
         // A Windows host's build: read here, since tar on Linux may not read a zip.
         exe_in_zip(&bytes, "robotou.exe")?
@@ -610,7 +645,7 @@ mod tests {
     #[ignore = "downloads the nightly from GitHub"]
     fn the_nightly_for_a_linux_host_comes_unpacked_and_checked() {
         let release = latest_for("x86_64-unknown-linux-gnu").unwrap();
-        let (binary, digest) = binary_for_host(&release).unwrap();
+        let (binary, digest) = binary_for_host_with(&release, &mut |_, _| true).unwrap();
         assert!(binary.starts_with(b"\x7fELF"), "an ELF binary");
         assert_eq!(digest, hex(&Sha256::digest(&binary)));
     }

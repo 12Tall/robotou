@@ -65,6 +65,32 @@ pub fn install(
     sha256: &str,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
+    install_with(
+        transport,
+        open,
+        destination,
+        home,
+        windows,
+        binary,
+        sha256,
+        cancel,
+        &mut |_, _| {},
+    )
+}
+
+/// [`install`], telling `uploaded` the bytes sent so far and the size while it uploads.
+#[allow(clippy::too_many_arguments)]
+pub fn install_with(
+    transport: &dyn Transport,
+    open: impl FnOnce() -> Result<Sftp, SftpError>,
+    destination: &str,
+    home: &str,
+    windows: bool,
+    binary: &[u8],
+    sha256: &str,
+    cancel: &AtomicBool,
+    uploaded: &mut dyn FnMut(u64, u64),
+) -> Result<String, String> {
     if !home.starts_with('/') {
         return Err(t!("the host did not say where its home folder is"));
     }
@@ -97,9 +123,14 @@ pub fn install(
                 .map_err(|e| t!("cannot create {folder} on the host: {e}", folder, e))?;
         }
     }
-    client
-        .write_file(&temp, binary, 0o755, true)
-        .map_err(|e| t!("cannot upload to {temp}: {e}", temp, e))?;
+    let size = binary.len() as u64;
+    let written = client.write_file_with(&temp, binary, 0o755, true, &mut |done| {
+        uploaded(done, size);
+        !cancel.load(std::sync::atomic::Ordering::Relaxed)
+    });
+    if let Err(e) = written {
+        return Err(t!("cannot upload to {temp}: {e}", temp, e));
+    }
     let checked = client
         .set_permissions(&temp, 0o755)
         .map_err(|e| t!("cannot make {temp} executable: {e}", temp, e))

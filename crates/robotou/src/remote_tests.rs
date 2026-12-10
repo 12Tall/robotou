@@ -10204,6 +10204,63 @@ fn wait_for_message(app: &mut App, needle: &str) {
 
 static INSTALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// A server install shows as a job with its phase and amount, and stopping it in the jobs list
+/// reaches the install, which gives up.
+#[test]
+fn a_server_install_shows_its_progress_and_stops_from_the_jobs_list() {
+    let (mut app, _fake) = app_with(probe_report(""));
+    app.remote.deploy.install = |_, _, _, progress| {
+        progress.phase("uploading");
+        progress.progress(3 << 20, Some(10 << 20), robotou_core::jobs::Unit::Bytes);
+        let until = Instant::now() + Duration::from_secs(20);
+        while !progress.cancelled() {
+            assert!(Instant::now() < until, "never stopped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err("stopped".into())
+    };
+    app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
+    settle(&mut app);
+    app.execute("remote.server_install", vec!["deb@dev".into()])
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    let line = loop {
+        let views = app.job_views();
+        if let Some(view) = views.iter().find(|v| v.phase.is_some()) {
+            break view.line();
+        }
+        assert!(Instant::now() < until, "no job: {views:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(
+        line.starts_with(
+            "installing the robotou server on deb@dev · uploading · 3.0 MB of 10.0 MB · 30%"
+        ),
+        "{line}"
+    );
+    let shown = crate::tests::screen(&mut app);
+    assert!(shown.contains("installing the robotou server"), "{shown}");
+
+    app.execute("jobs.list", Vec::new()).unwrap();
+    let listed = crate::tests::screen(&mut app);
+    assert!(
+        listed.contains("Jobs") && listed.contains("30%"),
+        "{listed}"
+    );
+    app.handle_key(ratatui::crossterm::event::KeyEvent::new(
+        ratatui::crossterm::event::KeyCode::Char('x'),
+        ratatui::crossterm::event::KeyModifiers::NONE,
+    ));
+    wait_for_message(&mut app, "stopped");
+    let until = Instant::now() + Duration::from_secs(20);
+    while !app.job_views().is_empty() {
+        assert!(Instant::now() < until, "the job stayed");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!crate::tests::screen(&mut app).contains("installing the robotou server"));
+}
+
 #[test]
 fn a_host_without_a_server_is_offered_it_which_installs_once_agreed() {
     let (mut app, fake) = app_with(probe_report(""));

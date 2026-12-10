@@ -10,6 +10,7 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use robotou_core::t;
 use robotou_core::workspace_fs::{write_local, DirEntry, FileSystemBackend, RelPath};
 use robotou_remote::{Base, Fetched, RemoteFiles, StoreError, Version};
 use serde_json::Value;
@@ -360,6 +361,8 @@ pub(crate) struct RemoteFileOps {
     databases: HashSet<PathBuf>,
     pending_saves: HashMap<PathBuf, PendingSave>,
     next_id: u64,
+    /// Jobs started since [`RemoteFileOps::take_jobs`], for the jobs list.
+    new_jobs: Vec<robotou_core::jobs::JobWatch>,
 }
 
 impl RemoteFileOps {
@@ -380,7 +383,20 @@ impl RemoteFileOps {
             databases: HashSet::new(),
             pending_saves: HashMap::new(),
             next_id: 1,
+            new_jobs: Vec::new(),
         }
+    }
+
+    /// A job for the jobs list, which shows it until the worker drops it.
+    fn job(&mut self, title: String) -> robotou_core::jobs::Job {
+        let job = robotou_core::jobs::Job::new(title);
+        self.new_jobs.push(job.watch());
+        job
+    }
+
+    /// The jobs started since the last call.
+    pub(crate) fn take_jobs(&mut self) -> Vec<robotou_core::jobs::JobWatch> {
+        std::mem::take(&mut self.new_jobs)
     }
 
     pub(crate) fn read_files(&self) -> Arc<RemoteReadFiles> {
@@ -1033,6 +1049,7 @@ impl RemoteFileOps {
             .queued = queued;
         let files = Arc::clone(&self.files);
         let result_source = source.clone();
+        let job = self.job(t!("uploading {name}", name = shown_name(&source)));
         spawn_finished(permit, move || Finished::TreeUpload {
             source: result_source,
             target,
@@ -1041,7 +1058,11 @@ impl RemoteFileOps {
             result: robotou_core::workspace_fs::read_local(&source, 256 << 20)
                 .map_err(StoreError::Failed)
                 .and_then(|data| {
-                    files.store(&rel, &data, if overwrite { Base::Any } else { Base::New })
+                    job.phase(robotou_core::jobs::bytes(data.len() as u64));
+                    let stored =
+                        files.store(&rel, &data, if overwrite { Base::Any } else { Base::New });
+                    drop(job);
+                    stored
                 }),
         });
         Ok(())
@@ -1066,15 +1087,20 @@ impl RemoteFileOps {
             .expect("reserved download")
             .queued = queued;
         let files = Arc::clone(&self.files);
-        spawn_finished(permit, move || Finished::Download {
-            source,
-            rel: rel.clone(),
-            target: target.clone(),
-            queued,
-            result: files
+        let job = self.job(t!("downloading {name}", name = shown_name(&source)));
+        spawn_finished(permit, move || {
+            let result = files
                 .fetch(&rel, 256 << 20)
                 .and_then(|fetched| write_local(&target, &fetched.data, overwrite))
-                .map_err(OpError::from),
+                .map_err(OpError::from);
+            drop(job);
+            Finished::Download {
+                source,
+                rel: rel.clone(),
+                target: target.clone(),
+                queued,
+                result,
+            }
         });
         Ok(())
     }
@@ -1412,6 +1438,13 @@ fn spawn_replace_writes(
             },
         ));
     });
+}
+
+/// A path's last part, for a job's title.
+fn shown_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 fn spawn_worker(permit: Permit, work: impl FnOnce(u64) -> WorkerResult + Send + 'static) {

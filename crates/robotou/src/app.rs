@@ -309,6 +309,10 @@ pub struct App {
     /// A console whose draft is not empty, after a first close: the next close discards it.
     /// The first quit with unsaved files was shown; a second one quits.
     pub quit_armed: bool,
+    /// Long jobs running, oldest first (see [`crate::jobs`]).
+    pub(crate) jobs: Vec<robotou_core::jobs::JobWatch>,
+    /// The spinner's frame last drawn.
+    pub(crate) jobs_frame: u128,
     /// Choosing another workspace with unsaved files was shown; choosing one again switches.
     pub(crate) workspace_switch_armed: bool,
     /// Leaving through the parent row was asked about; only that action may confirm it.
@@ -486,6 +490,8 @@ impl App {
             last_editor: None,
             last_sql: None,
             quit_armed: false,
+            jobs: Vec::new(),
+            jobs_frame: 0,
             workspace_switch_armed: false,
             workspace_parent_armed: false,
             repeating_workspace_parent: false,
@@ -980,6 +986,7 @@ impl App {
         dirty |= self.poll_sessions();
         dirty |= self.poll_agent_jobs();
         dirty |= self.poll_outside_open();
+        dirty |= self.poll_jobs();
         if self
             .status
             .as_ref()
@@ -1025,6 +1032,7 @@ impl App {
             Mode::Password(_) => self.handle_password_key(key),
             Mode::HostKey(_) => self.handle_host_key_key(key),
             Mode::Confirm(_) => self.handle_confirm_key(key),
+            Mode::Jobs(_) => self.handle_jobs_key(key),
         }
         self.note_editor_focus();
         if outer {
@@ -1282,6 +1290,7 @@ impl App {
             match request {
                 Request::Run { command, args } => self.run_command(command.as_str(), args),
                 Request::Confirm(confirm) => self.ask(confirm),
+                Request::Job(job) => self.add_job(job),
                 Request::Notify(message) => self.notify(message),
                 Request::OpenFile(path) => self.open_file(path),
                 Request::FileSaved(path) => {
@@ -2320,6 +2329,7 @@ impl App {
                 self.jump_to(PathBuf::from(path), pos);
             }
             "lsp.status" => self.lsp_command(&args)?,
+            "jobs.list" => self.open_jobs(),
             "lsp.install_answer" => self.answer_lsp_install(&args)?,
             "problems.open" => self.open_problems(true),
             "messages.show" => self.show_messages(),
@@ -3201,6 +3211,7 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("problems.next", "Next problem"),
         CommandSpec::new("problems.prev", "Previous problem"),
         CommandSpec::new("lsp.status", "Language servers").slash("lsp"),
+        CommandSpec::new("jobs.list", "Jobs running: progress, stop one").slash("jobs"),
         CommandSpec::new("editor.complete", "Complete"),
         CommandSpec::new("editor.signature_help", "Signature help").slash("editor signature"),
         CommandSpec::new("lsp.rename", "Rename symbol")

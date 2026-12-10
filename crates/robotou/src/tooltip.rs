@@ -129,6 +129,7 @@ impl App {
                 StatusItem::Message => tr("Click shows the last messages").to_string(),
                 StatusItem::Cursor => tr("Click goes to a line").to_string(),
                 StatusItem::Language => tr("Language server: click shows its state").to_string(),
+                StatusItem::Jobs => tr("Jobs running: click lists them, and stops one").to_string(),
             };
             return Some(vec![line]);
         }

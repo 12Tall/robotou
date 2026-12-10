@@ -36,6 +36,7 @@ pub enum StatusItem {
     Message,
     Cursor,
     Language,
+    Jobs,
 }
 
 /// The branch and how far it is from its upstream.
@@ -203,6 +204,7 @@ impl App {
             StatusItem::Message => self.run_command("messages.show", Vec::new()),
             StatusItem::Cursor => self.open_palette(":"),
             StatusItem::Language => self.run_command("lsp.status", Vec::new()),
+            StatusItem::Jobs => self.open_jobs(),
         }
     }
 
@@ -391,6 +393,15 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> (bool, Vec<(Rect, Sta
         .as_ref()
         .is_some_and(robotou_dap::Session::waiting);
     let mut right: Vec<Piece> = Vec::new();
+    // The newest long job, first so it is the last to give way.
+    if let Some(text) = crate::jobs::status_text(&app.job_views()) {
+        right.push(sep());
+        right.push(Piece {
+            text: cut_to(&text, (area.width as usize * 2 / 3).max(12)),
+            style: bar.fg(Color::Blue).add_modifier(Modifier::BOLD),
+            item: Some(StatusItem::Jobs),
+        });
+    }
     if let (true, Some(status)) = (is_editor, &pane_status) {
         right.push(sep());
         right.push(Piece {

@@ -272,6 +272,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             crate::confirm::render(frame, area, state);
             None
         }
+        Mode::Jobs(state) => {
+            crate::jobs::render(frame, area, app, state);
+            None
+        }
         _ => None,
     };
     crate::tooltip::render(frame, area, app);

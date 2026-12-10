@@ -497,6 +497,20 @@ impl<R: Read, W: Write> SftpClient<R, W> {
         permissions: u32,
         exclusive: bool,
     ) -> Result<(), SftpError> {
+        self.write_file_with(path, data, permissions, exclusive, &mut |_| true)
+    }
+
+    /// [`SftpClient::write_file`], telling `on` the bytes written so far; `on` returning false
+    /// stops it. When `exclusive`, a file this call made and could not finish is removed; any
+    /// other is left as the failure left it.
+    pub fn write_file_with(
+        &mut self,
+        path: &str,
+        data: &[u8],
+        permissions: u32,
+        exclusive: bool,
+        on: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<(), SftpError> {
         let mut flags = FXF_WRITE | FXF_CREAT | FXF_TRUNC;
         if exclusive {
             flags |= FXF_EXCL;
@@ -506,16 +520,28 @@ impl<R: Read, W: Write> SftpClient<R, W> {
             ..Attrs::default()
         };
         let handle = self.handle(FXP_OPEN, |p| p.str(path).u32(flags).attrs(&attrs))?;
-        let written = self.write_handle(&handle, data);
+        let written = self.write_handle(&handle, data, on);
         let closed = self.close(&handle);
-        written?;
-        closed
+        let result = written.and(closed);
+        if result.is_err() && exclusive {
+            // Made by the open above: nobody else's.
+            let _ = self.remove(path);
+        }
+        result
     }
 
-    fn write_handle(&mut self, handle: &[u8], data: &[u8]) -> Result<(), SftpError> {
+    fn write_handle(
+        &mut self,
+        handle: &[u8],
+        data: &[u8],
+        on: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<(), SftpError> {
         for (i, chunk) in data.chunks(CHUNK as usize).enumerate() {
             let offset = i as u64 * CHUNK as u64;
             self.expect_ok(FXP_WRITE, |p| p.bytes(handle).u64(offset).bytes(chunk))?;
+            if !on(offset + chunk.len() as u64) {
+                return Err(SftpError::Io(t!("stopped")));
+            }
         }
         Ok(())
     }
@@ -877,5 +903,29 @@ mod tests {
             .bytes(&[7u8; 10])
             .0;
         assert!(c.writer.windows(second.len()).any(|w| w == &second[..]));
+    }
+
+    /// Stopped after the first chunk, an exclusive write closes and removes the file it made.
+    #[test]
+    fn a_stopped_write_reports_progress_and_removes_its_file() {
+        let data = vec![7u8; CHUNK as usize + 10];
+        let mut c = client(&[
+            Packet::new(FXP_HANDLE).u32(1).bytes(b"h").0,
+            status_reply(2, status::OK, ""),
+            status_reply(3, status::OK, ""),
+            status_reply(4, status::OK, ""),
+        ]);
+        c.writer.clear();
+        let mut seen = Vec::new();
+        let err = c
+            .write_file_with("/f", &data, 0o644, true, &mut |done| {
+                seen.push(done);
+                false
+            })
+            .unwrap_err();
+        assert!(matches!(err, SftpError::Io(_)), "{err:?}");
+        assert_eq!(seen, vec![CHUNK as u64]);
+        let removed = Packet::new(FXP_REMOVE).u32(4).str("/f").0;
+        assert!(c.writer.windows(removed.len()).any(|w| w == &removed[..]));
     }
 }

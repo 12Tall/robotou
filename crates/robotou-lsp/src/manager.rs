@@ -170,6 +170,8 @@ enum InstalledAt {
 
 struct Installation {
     cancel: Arc<AtomicBool>,
+    /// Shown in the jobs list while it runs; ends when the installation is dropped.
+    _job: robotou_core::jobs::Job,
     answer: Receiver<Result<InstalledAt, String>>,
     languages: HashSet<String>,
     platform: crate::install::Platform,
@@ -202,6 +204,8 @@ pub struct LspManager {
     install_asked: HashSet<String>,
     /// One background installation per destination, shared by languages using one package.
     installing: HashMap<InstallKey, Installation>,
+    /// Jobs started since [`LspManager::take_jobs`] was last called.
+    new_jobs: Vec<robotou_core::jobs::JobWatch>,
     /// Private launchers installed on the current remote host, by language.
     remote_executables: HashMap<String, String>,
     /// Remote servers waiting for the host connection before another start is tried.
@@ -246,6 +250,7 @@ impl LspManager {
             unavailable: HashSet::new(),
             install_asked: HashSet::new(),
             installing: HashMap::new(),
+            new_jobs: Vec::new(),
             remote_executables: HashMap::new(),
             deferred: HashSet::new(),
             remote_recovery: 0,
@@ -311,6 +316,11 @@ impl LspManager {
 
     /// Reads everything the servers have said since the last poll and returns the replies. Never
     /// waits.
+    /// The installations started since the last call, for the jobs list.
+    pub fn take_jobs(&mut self) -> Vec<robotou_core::jobs::JobWatch> {
+        std::mem::take(&mut self.new_jobs)
+    }
+
     pub fn poll(&mut self) -> Vec<LspReply> {
         self.poll_installations();
         while let Ok(result) = self.spawns_rx.try_recv() {
@@ -418,9 +428,18 @@ impl LspManager {
                 let _ = tx.send(result);
             });
         }
+        let job = robotou_core::jobs::Job::with_cancel(
+            t!(
+                "installing the {language} server",
+                language = language_owned
+            ),
+            Arc::clone(&cancel),
+        );
+        self.new_jobs.push(job.watch());
         self.installing.insert(
             key,
             Installation {
+                _job: job,
                 cancel,
                 answer: rx,
                 languages: HashSet::from([language_owned.clone()]),

@@ -16,6 +16,7 @@ pub mod config;
 pub mod debug;
 pub mod hitmap;
 pub mod i18n;
+pub mod jobs;
 pub mod keymap;
 pub mod layout;
 pub mod links;
