@@ -56,8 +56,14 @@ impl Platform {
 /// How a server can be installed without installing a runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallMethod {
-    Npm { package: &'static str },
-    Go { module: &'static str },
+    /// `package`, and `with` (pinned `name@version`) installed beside it in the same folder.
+    Npm {
+        package: &'static str,
+        with: &'static [&'static str],
+    },
+    Go {
+        module: &'static str,
+    },
     Release,
     Manual(ManualReason),
 }
@@ -84,7 +90,10 @@ const SPECS: &[InstallSpec] = &[
         server: "pyright",
         version: "1.1.396",
         executable: "pyright-langserver",
-        method: InstallMethod::Npm { package: "pyright" },
+        method: InstallMethod::Npm {
+            package: "pyright",
+            with: &[],
+        },
     },
     InstallSpec {
         language: "typescript",
@@ -93,6 +102,8 @@ const SPECS: &[InstallSpec] = &[
         executable: "typescript-language-server",
         method: InstallMethod::Npm {
             package: "typescript-language-server",
+            // The server needs a TypeScript; a project without one gets this.
+            with: &["typescript@5.7.3"],
         },
     },
     InstallSpec {
@@ -102,6 +113,8 @@ const SPECS: &[InstallSpec] = &[
         executable: "typescript-language-server",
         method: InstallMethod::Npm {
             package: "typescript-language-server",
+            // The server needs a TypeScript; a project without one gets this.
+            with: &["typescript@5.7.3"],
         },
     },
     InstallSpec {
@@ -111,6 +124,7 @@ const SPECS: &[InstallSpec] = &[
         executable: "vscode-json-language-server",
         method: InstallMethod::Npm {
             package: "vscode-langservers-extracted",
+            with: &[],
         },
     },
     InstallSpec {
@@ -120,6 +134,7 @@ const SPECS: &[InstallSpec] = &[
         executable: "yaml-language-server",
         method: InstallMethod::Npm {
             package: "yaml-language-server",
+            with: &[],
         },
     },
     InstallSpec {
@@ -129,6 +144,7 @@ const SPECS: &[InstallSpec] = &[
         executable: "bash-language-server",
         method: InstallMethod::Npm {
             package: "bash-language-server",
+            with: &[],
         },
     },
     InstallSpec {
@@ -138,6 +154,7 @@ const SPECS: &[InstallSpec] = &[
         executable: "vscode-html-language-server",
         method: InstallMethod::Npm {
             package: "vscode-langservers-extracted",
+            with: &[],
         },
     },
     InstallSpec {
@@ -147,6 +164,7 @@ const SPECS: &[InstallSpec] = &[
         executable: "vscode-css-language-server",
         method: InstallMethod::Npm {
             package: "vscode-langservers-extracted",
+            with: &[],
         },
     },
     InstallSpec {
@@ -156,6 +174,7 @@ const SPECS: &[InstallSpec] = &[
         executable: "docker-langserver",
         method: InstallMethod::Npm {
             package: "dockerfile-language-server-nodejs",
+            with: &[],
         },
     },
     InstallSpec {
@@ -263,7 +282,25 @@ pub fn unsupported_note(spec: &InstallSpec, platform: &Platform) -> String {
 
 /// Robotou's install root for a server.
 pub fn install_dir(data: &Path, spec: &InstallSpec) -> PathBuf {
-    data.join("lsp").join(spec.server).join(spec.version)
+    data.join("lsp").join(spec.server).join(spec.folder())
+}
+
+impl InstallSpec {
+    /// The install's folder name under `lsp/<server>/`: the version, and the packages installed
+    /// beside it, so an install made without them is not taken for this one.
+    pub fn folder(&self) -> String {
+        match self.method {
+            InstallMethod::Npm { with, .. } if !with.is_empty() => {
+                let mut name = self.version.to_string();
+                for package in with {
+                    name.push('+');
+                    name.push_str(&package.replace(['@', '/'], "-"));
+                }
+                name
+            }
+            _ => self.version.to_string(),
+        }
+    }
 }
 
 fn executable_name(name: &str, platform: &Platform) -> String {
@@ -787,7 +824,7 @@ fn install_package(data: &Path, spec: &InstallSpec, cancel: &AtomicBool) -> Resu
             bail!("{}", t!("language server installation cancelled"));
         }
         match spec.method {
-            InstallMethod::Npm { package } => {
+            InstallMethod::Npm { package, with } => {
                 #[cfg(unix)]
                 let runtime = npm_runtime::Runtime::discover(&staging, cancel)?;
                 #[cfg(unix)]
@@ -800,7 +837,8 @@ fn install_package(data: &Path, spec: &InstallSpec, cancel: &AtomicBool) -> Resu
                 command.args(["install", "--no-audit", "--no-fund", "--prefix"]);
                 command
                     .arg(&staging)
-                    .arg(format!("{package}@{}", spec.version));
+                    .arg(format!("{package}@{}", spec.version))
+                    .args(with);
                 run(command, cancel)?;
                 #[cfg(unix)]
                 runtime.persist_launchers(&staging)?;
@@ -2251,7 +2289,7 @@ done
 [ "$1" = --version ] && exit 0
 kind=${0##*/}
 case "$kind" in
-  npm) while [ "$1" != "--prefix" ]; do shift; done; root=$2; out="$root/node_modules/.bin/fake" ;;
+  npm) while [ "$1" != "--prefix" ]; do shift; done; root=$2; shift 2; out="$root/node_modules/.bin/fake"; /bin/mkdir -p "$root"; echo "$@" > "$root/packages" ;;
   go) [ "$GOTOOLCHAIN" = local ] || exit 41; root=$GOBIN; out="$root/fake" ;;
 esac
 dir=${out%/*}
@@ -2271,7 +2309,13 @@ printf '#!/bin/sh\nexit 0\n' > "$out"
         }
         std::env::set_var("PATH", tools.path());
         for (server, method) in [
-            ("npm-test", InstallMethod::Npm { package: "fake" }),
+            (
+                "npm-test",
+                InstallMethod::Npm {
+                    package: "fake",
+                    with: &["extra@2"],
+                },
+            ),
             (
                 "go-test",
                 InstallMethod::Go {
@@ -2290,6 +2334,12 @@ printf '#!/bin/sh\nexit 0\n' > "$out"
             assert!(root
                 .join(executable_relative(&spec, &Platform::current()))
                 .is_file());
+            if server == "npm-test" {
+                // The packages beside it are installed with it, and name its folder.
+                assert_eq!(root, data.path().join("lsp/npm-test/1+extra-2"));
+                let packages = fs::read_to_string(root.join("packages")).unwrap();
+                assert_eq!(packages.trim(), "fake@1 extra@2");
+            }
         }
         std::env::set_var("PATH", tools.path().join("minimal"));
         let spec = InstallSpec {
@@ -2297,7 +2347,10 @@ printf '#!/bin/sh\nexit 0\n' > "$out"
             server: "refused",
             version: "1",
             executable: "fake",
-            method: InstallMethod::Npm { package: "fake" },
+            method: InstallMethod::Npm {
+                package: "fake",
+                with: &[],
+            },
         };
         assert!(install_package(data.path(), &spec, &AtomicBool::new(false))
             .unwrap_err()
@@ -2376,7 +2429,10 @@ printf ready > "$root/ready"
             server: "cancelled",
             version: "1",
             executable: "fake",
-            method: InstallMethod::Npm { package: "fake" },
+            method: InstallMethod::Npm {
+                package: "fake",
+                with: &[],
+            },
         };
         let worker = std::thread::spawn(move || install_package(&data_path, &spec, &worker_cancel));
         let start = Instant::now();
@@ -2424,7 +2480,10 @@ printf ready > "$root/ready"
             server: "loud",
             version: "1",
             executable: "fake",
-            method: InstallMethod::Npm { package: "fake" },
+            method: InstallMethod::Npm {
+                package: "fake",
+                with: &[],
+            },
         };
         let start = Instant::now();
         let error = install_package(data.path(), &spec, &AtomicBool::new(false)).unwrap_err();
@@ -2466,5 +2525,19 @@ printf ready > "$root/ready"
             Some(path) => std::env::set_var("PATH", path),
             None => std::env::remove_var("PATH"),
         }
+    }
+
+    /// The TypeScript server cannot start without a TypeScript, which a project may not have:
+    /// one is installed beside it, and an install made without it is not reused.
+    #[test]
+    fn the_typescript_server_is_installed_with_a_typescript() {
+        for language in ["typescript", "javascript"] {
+            let spec = spec(language).unwrap();
+            assert!(
+                matches!(spec.method, InstallMethod::Npm { with, .. } if with.iter().any(|p| p.starts_with("typescript@")))
+            );
+            assert_eq!(spec.folder(), "4.3.3+typescript-5.7.3");
+        }
+        assert_eq!(spec("python").unwrap().folder(), "1.1.396");
     }
 }

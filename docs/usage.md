@@ -953,7 +953,7 @@ the LSP `languageId`.
 | --- | --- | --- |
 | Rust | `rust-analyzer` | Pinned official release: Linux, macOS, Windows; x86-64 and Arm64 |
 | Python | `pyright-langserver --stdio` | npm: `pyright` |
-| TypeScript / JavaScript | `typescript-language-server --stdio` | npm |
+| TypeScript / JavaScript | `typescript-language-server --stdio` | npm: `typescript-language-server`, with `typescript` beside it for projects that have none |
 | C / C++ | `clangd` | Pinned official ZIP: Linux/Windows x86-64; macOS x86-64/Arm64 |
 | Go | `gopls` | `go install` |
 | TOML | `taplo lsp stdio` | Pinned official release: Linux, macOS, Windows; x86-64 and Arm64 |
