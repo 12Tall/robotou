@@ -10204,6 +10204,43 @@ fn wait_for_message(app: &mut App, needle: &str) {
 
 static INSTALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// `remote server install --from <archive>` says so in the box and hands the archive to the
+/// install, which then needs no internet.
+#[test]
+fn a_server_install_from_a_copied_archive_takes_that_archive() {
+    let (mut app, _fake) = app_with(probe_report(""));
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("robotou-x86_64-unknown-linux-musl.tar.gz");
+    std::fs::write(&archive, b"x").unwrap();
+    app.remote.deploy.install = |job, _, _, _| {
+        let archive = job.archive.as_ref().expect("the archive is passed on");
+        assert!(archive.ends_with("robotou-x86_64-unknown-linux-musl.tar.gz"));
+        Ok("/home/deb/.robotou/bin/robotou (robotou-x86_64-unknown-linux-musl.tar.gz)".into())
+    };
+    app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
+    settle(&mut app);
+    // A file that is not there is said at once.
+    app.execute(
+        "remote.server_install",
+        vec![
+            "--from".into(),
+            dir.path()
+                .join("nope.tar.gz")
+                .to_string_lossy()
+                .into_owned(),
+        ],
+    )
+    .unwrap();
+    assert!(message(&app).contains("no such file"), "{}", message(&app));
+    let from = archive.to_string_lossy().into_owned();
+    app.execute("remote.server_install", vec!["--from".into(), from.clone()])
+        .unwrap();
+    let asked = crate::confirm::asked(&app);
+    assert!(asked.contains(&format!("from {from}")), "{asked}");
+    press(&mut app, KeyCode::Char('y'));
+    wait_for_message(&mut app, "installed the robotou server");
+}
+
 /// A server install shows as a job with its phase and amount, and stopping it in the jobs list
 /// reaches the install, which gives up.
 #[test]

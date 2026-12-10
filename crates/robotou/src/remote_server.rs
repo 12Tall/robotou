@@ -64,6 +64,8 @@ pub struct InstallJob {
     pub windows: bool,
     /// Replacing a server that runs: it is stopped once the new one is in place.
     pub upgrade: bool,
+    /// A release archive copied here to install from, instead of downloading the newest build.
+    pub archive: Option<std::path::PathBuf>,
 }
 
 /// Installs the server for `job`; the installed path. The real one downloads the nightly and
@@ -79,14 +81,31 @@ pub fn install_from_release(
     ssh: &OpenSsh,
     progress: &Job,
 ) -> Result<String, String> {
-    progress.phase(t!("finding the newest build"));
-    let release = crate::update::latest_for(job.target).map_err(|e| format!("{e:#}"))?;
-    progress.phase(t!("downloading"));
-    let (binary, digest) = crate::update::binary_for_host_with(&release, &mut |done, total| {
-        progress.progress(done, total, Unit::Bytes);
-        !progress.cancelled()
-    })
-    .map_err(|e| format!("{e:#}"))?;
+    let (binary, digest, shown) = match &job.archive {
+        Some(archive) => {
+            progress.phase(t!("reading the archive"));
+            let (binary, digest) =
+                crate::update::binary_from_copy(archive, job.target, &mut |_| {})
+                    .map_err(|e| format!("{e:#}"))?;
+            let name = archive
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (binary, digest, name)
+        }
+        None => {
+            progress.phase(t!("finding the newest build"));
+            let release = crate::update::latest_for(job.target).map_err(|e| format!("{e:#}"))?;
+            progress.phase(t!("downloading"));
+            let (binary, digest) =
+                crate::update::binary_for_host_with(&release, &mut |done, total| {
+                    progress.progress(done, total, Unit::Bytes);
+                    !progress.cancelled()
+                })
+                .map_err(|e| format!("{e:#}"))?;
+            (binary, digest, release.short().to_string())
+        }
+    };
     progress.phase(t!("uploading"));
     let destination = job.destination.clone();
     let ssh = ssh.clone();
@@ -108,7 +127,7 @@ pub fn install_from_release(
             }
         },
     )
-    .map(|path| format!("{path} ({})", release.short()))
+    .map(|path| format!("{path} ({shown})"))
 }
 
 /// Stops the server running on `job`'s host with the robotou just installed there (which
@@ -255,7 +274,7 @@ impl App {
                 ));
                 // It reopens once the new server answers.
                 self.remote.deploy.open_after = self.remote.pending_open.take();
-                self.remote_server_install(Some(&destination));
+                self.remote_server_install(std::slice::from_ref(&destination));
             }
             Some(NewerServer { short, terminals }) => self.notify(t!(
                 "a newer robotou server ({short}) is out for {destination}; it runs {terminals} terminals, so it was not updated: remote server install updates it (they end)",
@@ -347,7 +366,23 @@ impl App {
     /// `remote server install`: the first time says what it would do; the second, within 30
     /// seconds, does it in the background. `agreed` names the host for which the question of
     /// [`App::offer_server`] was answered: that is not asked again.
-    pub(crate) fn remote_server_install(&mut self, agreed: Option<&str>) {
+    /// `remote server install [--from <archive>]`: the newest build, or the one in a release
+    /// archive copied here (no internet needed). A host name among the arguments is the one the
+    /// user agreed to in the box.
+    pub(crate) fn remote_server_install(&mut self, args: &[String]) {
+        let mut archive = None;
+        let mut agreed = None;
+        let mut words = args.iter();
+        while let Some(word) = words.next() {
+            match word.as_str() {
+                "--from" => archive = words.next().map(std::path::PathBuf::from),
+                robotou_core::CONFIRMED => {}
+                other => agreed = Some(other),
+            }
+        }
+        if args.iter().any(|a| a == "--from") && archive.is_none() {
+            return self.notify(t!("--from needs an archive"));
+        }
         let (destination, caps) = match self.connected_host() {
             Ok(host) => host,
             Err(why) => return self.notify(why),
@@ -367,7 +402,29 @@ impl App {
             ));
         };
         let path = deploy::reported_path(&caps.home, caps.is_windows());
+        if let Some(archive) = &archive {
+            if !archive.is_file() {
+                return self.notify(t!("no such file: {path}", path = archive.display()));
+            }
+        }
         if agreed != Some(destination.as_str()) {
+            let mut box_args = Vec::new();
+            if let Some(archive) = &archive {
+                box_args.push("--from".to_string());
+                box_args.push(archive.to_string_lossy().into_owned());
+            }
+            box_args.push(destination.clone());
+            let source = match &archive {
+                Some(archive) => t!(
+                    "robotou takes the build for {target} from {archive} (checked against the SHA256SUMS beside it, when there is one)",
+                    target,
+                    archive = archive.display()
+                ),
+                None => t!(
+                    "robotou downloads the newest build for {target} and checks its SHA-256",
+                    target
+                ),
+            };
             return self.ask(robotou_core::Confirm {
                 title: if upgrade {
                     t!("Upgrade the robotou server on {destination}?", destination)
@@ -376,19 +433,19 @@ impl App {
                 },
                 message: if upgrade {
                     t!(
-                        "robotou downloads the newest build for {target}, checks its SHA-256, uploads it and stops the server running: its terminals end (kept jobs go on).",
-                        target
+                        "{source}, uploads it and stops the server running: its terminals end (kept jobs go on).",
+                        source
                     )
                 } else {
                     t!(
-                        "robotou downloads the newest build for {target}, checks its SHA-256 and uploads it (about 10 MB, no root).",
-                        target
+                        "{source}, and uploads it (about 10 MB, no root).",
+                        source
                     )
                 },
                 items: vec![path],
                 yes: if upgrade { t!("Upgrade") } else { t!("Install") },
                 command: "remote.server_install".into(),
-                args: vec![destination],
+                args: box_args,
             });
         }
         let job = InstallJob {
@@ -397,6 +454,7 @@ impl App {
             target,
             windows: caps.is_windows(),
             upgrade,
+            archive,
         };
         let install = self.remote.deploy.install;
         let transport = Arc::clone(&self.remote.transport);

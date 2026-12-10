@@ -460,8 +460,8 @@ fn download_with(
 }
 
 /// Unpacks the downloaded `bytes` of `release` in `work`, with `tar`.
-fn unpack(release: &Release, bytes: &[u8], work: &Path) -> Result<()> {
-    let archive = work.join(&release.asset);
+fn unpack(asset: &str, bytes: &[u8], work: &Path) -> Result<()> {
+    let archive = work.join(asset);
     std::fs::write(&archive, bytes)?;
     // tar unpacks both: GNU/BSD tar the .tar.gz, and Windows' own tar (bsdtar) the .zip.
     let status = Command::new("tar")
@@ -472,7 +472,7 @@ fn unpack(release: &Release, bytes: &[u8], work: &Path) -> Result<()> {
         .status()
         .context(t!("cannot run tar to unpack the download"))?;
     if !status.success() {
-        bail!(t!("tar could not unpack {asset}", asset = release.asset));
+        bail!(t!("tar could not unpack {asset}", asset));
     }
     Ok(())
 }
@@ -485,15 +485,20 @@ pub fn binary_for_host_with(
     on: &mut dyn FnMut(u64, Option<u64>) -> bool,
 ) -> Result<(Vec<u8>, String)> {
     let bytes = download_with(release, on)?;
-    let binary = if release.asset.ends_with(".zip") {
+    binary_in_archive(&release.asset, &bytes)
+}
+
+/// The robotou binary in the release archive `asset` (its bytes), and its hex SHA-256.
+fn binary_in_archive(asset: &str, bytes: &[u8]) -> Result<(Vec<u8>, String)> {
+    let binary = if asset.ends_with(".zip") {
         // A Windows host's build: read here, since tar on Linux may not read a zip.
-        exe_in_zip(&bytes, "robotou.exe")?
+        exe_in_zip(bytes, "robotou.exe")?
     } else {
         let work = tempfile::Builder::new()
             .prefix("robotou-host-")
             .tempdir()
             .context(t!("cannot make a temporary folder"))?;
-        unpack(release, &bytes, work.path())?;
+        unpack(asset, bytes, work.path())?;
         let file = find(work.path(), "robotou")
             .with_context(|| t!("no {name} in the download", name = "robotou"))?;
         std::fs::read(&file)?
@@ -531,13 +536,19 @@ pub fn install_with(
     on: &mut dyn FnMut(u64, Option<u64>) -> bool,
 ) -> Result<()> {
     let bytes = download_with(release, on)?;
+    install_archive(&release.asset, &bytes, exe)
+}
+
+/// Unpacks the release archive `asset` (its bytes), checks that its robotou runs here, and puts
+/// it in place of `exe`.
+fn install_archive(asset: &str, bytes: &[u8], exe: &Path) -> Result<()> {
     let dir = exe.parent().context(t!("the binary has no folder"))?;
     // Unpacked next to the binary, so the final rename stays on one file system.
     let work = tempfile::Builder::new()
         .prefix(".robotou-update-")
         .tempdir_in(dir)
         .with_context(|| t!("cannot write in {dir} (is it yours?)", dir = dir.display()))?;
-    unpack(release, &bytes, work.path())?;
+    unpack(asset, bytes, work.path())?;
     let name = exe_name();
     let fresh = find(work.path(), name).with_context(|| t!("no {name} in the download", name))?;
     let output = Command::new(&fresh)
@@ -550,6 +561,88 @@ pub fn install_with(
         ));
     }
     replace(exe, &fresh)
+}
+
+/// The SHA-256 that a `SHA256SUMS` file (as `sha256sum` writes it) lists for the file `name`.
+pub fn listed_sum(sums: &str, name: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let (sum, file) = line.trim().split_once(char::is_whitespace)?;
+        let file = file.trim_start();
+        let file = file.strip_prefix('*').unwrap_or(file);
+        (file == name && sum.len() == 64 && sum.chars().all(|c| c.is_ascii_hexdigit()))
+            .then(|| sum.to_ascii_lowercase())
+    })
+}
+
+/// Reads a release archive copied here, checking it against the `SHA256SUMS` beside it when
+/// there is one (`say` tells which); its file name and bytes.
+fn read_copied(archive: &Path, say: Say) -> Result<(String, Vec<u8>)> {
+    let name = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !name.starts_with("robotou-") || !(name.ends_with(".tar.gz") || name.ends_with(".zip")) {
+        bail!(t!(
+            "{name} is not a robotou release archive (robotou-<target>.tar.gz or .zip)",
+            name
+        ));
+    }
+    let bytes = std::fs::read(archive)
+        .with_context(|| t!("cannot read {path}", path = archive.display()))?;
+    let sums = archive.with_file_name("SHA256SUMS");
+    match std::fs::read_to_string(&sums) {
+        Ok(text) => {
+            let expected = listed_sum(&text, &name).with_context(|| {
+                t!(
+                    "{sums} does not list {name}; nothing was changed",
+                    sums = sums.display(),
+                    name
+                )
+            })?;
+            verify(&bytes, &expected)?;
+            say(&t!(
+                "checked {name} against {sums}",
+                name,
+                sums = sums.display()
+            ));
+        }
+        Err(_) => say(&t!(
+            "no SHA256SUMS beside {name}, so it is not checked against the release's sums",
+            name
+        )),
+    }
+    Ok((name, bytes))
+}
+
+/// The robotou binary for a host whose build is `target`, from a release archive copied here
+/// (see [`read_copied`]), and its hex SHA-256.
+pub fn binary_from_copy(archive: &Path, target: &str, say: Say) -> Result<(Vec<u8>, String)> {
+    let (name, bytes) = read_copied(archive, say)?;
+    if !name.contains(target) {
+        bail!(t!(
+            "{name} is not the build this host needs: robotou-{target}",
+            name,
+            target
+        ));
+    }
+    binary_in_archive(&name, &bytes)
+}
+
+/// `robotou update --from <archive>`: installs a release archive copied from elsewhere, with no
+/// internet. With the release's `SHA256SUMS` beside it, the archive must match it; the new
+/// binary must run before it takes this one's place. With `check`, only checks it.
+pub fn install_from(archive: &Path, exe: &Path, check: bool, say: Say) -> Result<()> {
+    let (name, bytes) = read_copied(archive, say)?;
+    if check {
+        return Ok(());
+    }
+    install_archive(&name, &bytes, exe)?;
+    say(&t!(
+        "updated {exe} from {name}; it is used from the next start",
+        exe = exe.display(),
+        name
+    ));
+    Ok(())
 }
 
 fn exe_name() -> &'static str {
@@ -844,6 +937,102 @@ mod tests {
         dated["published_at"] = json!("2026-12-10T03:04:05Z");
         let release = parse_release(&dated, "x86_64-unknown-linux-gnu").unwrap();
         assert_eq!(release.date.as_deref(), Some("2026-12-10"));
+    }
+
+    /// A SHA256SUMS line as sha256sum writes it, in text or binary mode.
+    #[test]
+    fn sums_files_list_their_files() {
+        let a = "a".repeat(64);
+        let text = format!(
+            "{a}  robotou-x.tar.gz\n{}  *robotou-y.zip\n",
+            "B".repeat(64)
+        );
+        assert_eq!(listed_sum(&text, "robotou-x.tar.gz"), Some(a));
+        assert_eq!(listed_sum(&text, "robotou-y.zip"), Some("b".repeat(64)));
+        assert_eq!(listed_sum(&text, "robotou-z.zip"), None);
+        assert_eq!(
+            listed_sum("short  robotou-x.tar.gz", "robotou-x.tar.gz"),
+            None
+        );
+    }
+
+    /// A copied archive whose name or sum is wrong changes nothing; a right one gives the host
+    /// its binary.
+    #[cfg(unix)]
+    #[test]
+    fn a_copied_archive_is_checked_before_anything_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("robotou");
+        std::fs::write(&exe, b"old").unwrap();
+        let folder = dir.path().join("robotou-x86_64-unknown-linux-musl");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("robotou"), b"#!/bin/sh\necho robotou 9\n").unwrap();
+        let archive = dir.path().join("robotou-x86_64-unknown-linux-musl.tar.gz");
+        let status = Command::new("tar")
+            .arg("czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(dir.path())
+            .arg("robotou-x86_64-unknown-linux-musl")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let bytes = std::fs::read(&archive).unwrap();
+        let mut said = Vec::new();
+
+        // Not a release archive by name.
+        let other = dir.path().join("something.tar.gz");
+        std::fs::write(&other, &bytes).unwrap();
+        let err = install_from(&other, &exe, false, &mut |l| said.push(l.to_string())).unwrap_err();
+        assert!(
+            err.to_string().contains("not a robotou release archive"),
+            "{err}"
+        );
+
+        // Listed with another sum.
+        let sums = dir.path().join("SHA256SUMS");
+        std::fs::write(
+            &sums,
+            format!(
+                "{}  robotou-x86_64-unknown-linux-musl.tar.gz\n",
+                "0".repeat(64)
+            ),
+        )
+        .unwrap();
+        let err =
+            install_from(&archive, &exe, false, &mut |l| said.push(l.to_string())).unwrap_err();
+        assert!(err.to_string().contains("nothing was changed"), "{err}");
+        // Not listed at all.
+        std::fs::write(&sums, "").unwrap();
+        let err =
+            install_from(&archive, &exe, false, &mut |l| said.push(l.to_string())).unwrap_err();
+        assert!(err.to_string().contains("does not list"), "{err}");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+
+        // Listed right: a host of that target gets its binary; another target does not.
+        std::fs::write(
+            &sums,
+            format!(
+                "{}  robotou-x86_64-unknown-linux-musl.tar.gz\n",
+                hex(&Sha256::digest(&bytes))
+            ),
+        )
+        .unwrap();
+        let (binary, digest) = binary_from_copy(&archive, "x86_64-unknown-linux-musl", &mut |l| {
+            said.push(l.to_string())
+        })
+        .unwrap();
+        assert!(binary.starts_with(b"#!/bin/sh"));
+        assert_eq!(digest, hex(&Sha256::digest(&binary)));
+        assert!(said
+            .iter()
+            .any(|l| l.starts_with("checked robotou-x86_64-unknown-linux-musl.tar.gz")));
+        let err =
+            binary_from_copy(&archive, "aarch64-unknown-linux-musl", &mut |_| {}).unwrap_err();
+        assert!(
+            err.to_string().contains("not the build this host needs"),
+            "{err}"
+        );
     }
 
     /// GitHub lists the oldest commit first; the box shows the newest first, by title.

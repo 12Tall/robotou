@@ -883,12 +883,15 @@ While a remote workspace is open:
   `robotou server interrupt <name>` types Ctrl+C into it);
 - `remote server install` puts robotou's server on a host that has none, or upgrades one too old
   for this robotou (robotou suggests it once when you connect to such a host; a remote workspace
-  needs the server): it says what it will upload and where (`~/.robotou/bin/robotou`, no root),
-  and runs only when you give the command again within 30 seconds. An upgrade then stops the
+  needs the server): the confirm box says what it will upload and where (`~/.robotou/bin/robotou`,
+  no root), and it runs once you agree; it then shows as a job you can stop. An upgrade then stops the
   server running, so its terminals end; kept jobs go on. For a platform without a published
   build, build robotou on the host and put it on the `PATH` or in `~/.robotou/bin`. It takes the newest nightly for the host (a static build for Linux x86_64 or arm64,
   or Windows x86_64, see below), checks its
   SHA-256 here and on the host and that it runs there, then reconnects so `ssh status` shows it.
+  `remote server install --from <archive>` takes the build from a release archive copied here
+  instead (the host's `robotou-<target>.tar.gz`, checked against the `SHA256SUMS` beside it), so
+  neither this machine nor the host needs to reach GitHub.
   **Kept up to date:** before a folder opens on a host, robotou compares the commit its server was
   built from with the newest nightly, once per host each time robotou runs. When they differ and
   the server runs no terminals, it is updated without asking and the folder opens after; when it

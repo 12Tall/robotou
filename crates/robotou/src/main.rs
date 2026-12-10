@@ -63,12 +63,12 @@ mod sql_tests;
 #[cfg(test)]
 mod tests;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context as _, Result};
 use robotou_core::session::session_path;
 use robotou_core::t;
 
 const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--version]
-       robotou update [--check] [--force]
+       robotou update [--check] [--force] [--from <archive>]
        robotou completions bash|zsh|fish|powershell|install [shell]
        robotou server run|attach|list|kill|stop|status
 
@@ -79,6 +79,8 @@ const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--v
   update            install the newest build (the nightly release) over this one
     --check         only say whether there is a newer one
     --force         install it even over a local build, or the same build
+    --from <archive>  install a release archive copied here (no internet); checked
+                    against the SHA256SUMS beside it when there is one
   completions       print or install shell completion
   server            the server that keeps terminals running (started when needed);
                     `robotou server` alone lists its commands";
@@ -108,7 +110,12 @@ struct Options {
 #[derive(Debug, PartialEq, Eq)]
 enum Parsed {
     Run(Options),
-    Update { check: bool, force: bool },
+    Update {
+        check: bool,
+        force: bool,
+        /// A release archive copied here, installed without internet.
+        from: Option<std::path::PathBuf>,
+    },
     Completions(Vec<String>),
     Complete(Vec<String>),
     Print(String),
@@ -131,11 +138,15 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
     }
     if iter.peek().is_some_and(|a| a == "update") {
         iter.next();
-        let (mut check, mut force) = (false, false);
-        for arg in iter {
+        let (mut check, mut force, mut from) = (false, false, None);
+        while let Some(arg) = iter.next() {
             match arg.as_str() {
                 "--check" => check = true,
                 "--force" => force = true,
+                "--from" => match iter.next() {
+                    Some(path) => from = Some(std::path::PathBuf::from(path)),
+                    None => return Err(format!("{}\n{USAGE}", t!("--from needs an archive"))),
+                },
                 "-h" | "--help" => return Ok(Parsed::Print(USAGE.to_string())),
                 other => {
                     return Err(format!(
@@ -145,7 +156,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
                 }
             }
         }
-        return Ok(Parsed::Update { check, force });
+        return Ok(Parsed::Update { check, force, from });
     }
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -187,7 +198,19 @@ fn main() -> Result<()> {
             println!("{text}");
             return Ok(());
         }
-        Ok(Parsed::Update { check, force }) => {
+        Ok(Parsed::Update {
+            check,
+            from: Some(archive),
+            ..
+        }) => {
+            let exe = std::env::current_exe().context(t!("cannot tell where this robotou is"))?;
+            return update::install_from(&archive, &exe, check, &mut |line| println!("{line}"));
+        }
+        Ok(Parsed::Update {
+            check,
+            force,
+            from: None,
+        }) => {
             return update::run(check, force, &mut |line| println!("{line}"));
         }
         Ok(Parsed::Completions(args)) => {
@@ -369,17 +392,32 @@ mod main_tests {
             args(&["update"]),
             Ok(Parsed::Update {
                 check: false,
-                force: false
+                force: false,
+                from: None
             })
         );
         assert_eq!(
             args(&["update", "--check", "--force"]),
             Ok(Parsed::Update {
                 check: true,
-                force: true
+                force: true,
+                from: None
             })
         );
         assert!(args(&["update", "--now"]).is_err());
+        assert_eq!(
+            args(&[
+                "update",
+                "--from",
+                "robotou-x86_64-unknown-linux-gnu.tar.gz"
+            ]),
+            Ok(Parsed::Update {
+                check: false,
+                force: false,
+                from: Some("robotou-x86_64-unknown-linux-gnu.tar.gz".into())
+            })
+        );
+        assert!(args(&["update", "--from"]).is_err());
     }
 
     #[test]
