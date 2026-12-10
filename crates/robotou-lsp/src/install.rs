@@ -1551,7 +1551,8 @@ mod tests {
     #[test]
     fn the_offline_guide_in_the_docs_matches_the_pinned_servers() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/install.md");
-        let doc = std::fs::read_to_string(&path).unwrap();
+        // A Windows checkout may have CRLF line ends.
+        let doc = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
         let (begin, end) = (
             "<!-- language servers: generated -->\n",
             "<!-- end generated -->",
