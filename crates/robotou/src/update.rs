@@ -48,6 +48,8 @@ pub struct Release {
     pub url: String,
     /// Hex SHA-256 of the asset.
     pub sha256: String,
+    /// When it was published, `YYYY-MM-DD`, when GitHub says.
+    pub date: Option<String>,
 }
 
 impl Release {
@@ -83,12 +85,128 @@ pub fn parse_release(json: &Value, target: &str) -> Result<Release> {
         .as_str()
         .filter(|u| u.starts_with("https://github.com/"))
         .context(t!("the release lists no download link"))?;
+    let date = json["published_at"]
+        .as_str()
+        .or_else(|| json["created_at"].as_str())
+        .and_then(|d| d.get(..10))
+        .filter(|d| d.chars().all(|c| c.is_ascii_digit() || c == '-'))
+        .map(str::to_string);
     Ok(Release {
         commit: commit.to_ascii_lowercase(),
         asset: asset["name"].as_str().unwrap_or_default().to_string(),
         url: url.to_string(),
         sha256: sha256.to_ascii_lowercase(),
+        date,
     })
+}
+
+/// The changes between two builds: the titles of the commits, newest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Changes {
+    pub titles: Vec<String>,
+    /// How many commits there are; more than `titles` when GitHub lists only some.
+    pub total: usize,
+}
+
+/// Reads GitHub's comparison of two commits (`/compare/{from}...{to}`).
+pub fn parse_changes(json: &Value) -> Result<Changes> {
+    let commits = json["commits"]
+        .as_array()
+        .context(t!("unreadable answer from GitHub"))?;
+    let titles: Vec<String> = commits
+        .iter()
+        .rev()
+        .filter_map(|c| c["commit"]["message"].as_str())
+        .filter_map(|m| m.lines().next())
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect();
+    let total = json["total_commits"]
+        .as_u64()
+        .map_or(titles.len(), |n| n as usize)
+        .max(titles.len());
+    Ok(Changes { titles, total })
+}
+
+/// What changed from commit `from` to commit `to`, by GitHub.
+pub fn changes(from: &str, to: &str) -> Result<Changes> {
+    let url = format!("https://api.github.com/repos/{REPO}/compare/{from}...{to}");
+    let json: Value = agent()
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .with_context(|| t!("cannot reach {url}", url))?
+        .body_mut()
+        .read_json()
+        .context(t!("unreadable answer from GitHub"))?;
+    parse_changes(&json)
+}
+
+/// The newest build and, when this one is a release build behind it, what changed since.
+#[derive(Debug, Clone)]
+pub struct Available {
+    pub release: Release,
+    pub changes: Option<Changes>,
+}
+
+/// Asks GitHub for the newest build and the changes since this one (those are left out when they
+/// cannot be had).
+pub fn available() -> Result<Available, String> {
+    let release = latest().map_err(|e| format!("{e:#}"))?;
+    let changes = match BUILD_COMMIT {
+        Some(built) if !release.is_current() => changes(built, &release.commit)
+            .map_err(|e| tracing::info!("update changes: {e:#}"))
+            .ok(),
+        _ => None,
+    };
+    Ok(Available { release, changes })
+}
+
+/// The short commit of this build, or "a local build".
+pub fn this_build() -> String {
+    match BUILD_COMMIT {
+        Some(commit) => commit[..commit.len().min(7)].to_string(),
+        None => t!("a local build"),
+    }
+}
+
+/// The file that keeps the build that ran last, for telling what is new after an update.
+fn last_build_path() -> Option<PathBuf> {
+    robotou_core::config::data_dir().map(|d| d.join("last-build"))
+}
+
+/// Records `current` as the build that runs, in `file`; returns the build that ran before when it
+/// was another one (none the first time).
+pub fn note_build(file: &Path, current: &str) -> Option<String> {
+    let before = std::fs::read_to_string(file)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if before.as_deref() != Some(current) {
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(file, current);
+    }
+    before.filter(|b| b != current)
+}
+
+/// After an update: what changed since the build that ran before, fetched on a thread. `None`
+/// when this build ran last time too, or on its first start, or for a local build.
+pub fn whats_new_in_background() -> Option<std::sync::mpsc::Receiver<(String, Changes)>> {
+    let current = BUILD_COMMIT?;
+    let before = note_build(&last_build_path()?, current)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("robotou-whats-new".into())
+        .spawn(move || match changes(&before, current) {
+            Ok(changes) => {
+                let _ = tx.send((before, changes));
+            }
+            Err(err) => tracing::info!("what's new: {err:#}"),
+        })
+        .ok()?;
+    Some(rx)
 }
 
 fn agent() -> ureq::Agent {
@@ -150,15 +268,26 @@ pub fn run(check: bool, force: bool, say: Say) -> Result<()> {
         _ => {}
     }
     if check {
-        let this = match current {
-            Some(version) => version.to_string(),
-            None => t!("a local build"),
-        };
+        let this = this_build();
         say(&t!(
             "a newer robotou is available: {release} (this is {this}); robotou update installs it",
             release = release.short(),
             this
         ));
+        if let Some(date) = &release.date {
+            say(&t!("published {date}", date));
+        }
+        if let Some(built) = BUILD_COMMIT {
+            if let Ok(changes) = changes(built, &release.commit) {
+                say(&t!(
+                    "{count} change(s) since this build:",
+                    count = changes.total
+                ));
+                for title in &changes.titles {
+                    say(&format!("  • {title}"));
+                }
+            }
+        }
         return Ok(());
     }
     let exe = std::env::current_exe().context(t!("cannot tell where this robotou is"))?;
@@ -292,10 +421,6 @@ fn add_line_once(rc: &Path, line: &str, dir: &Path) -> Result<bool> {
 const DOWNLOAD_LIMIT: u64 = 200 * 1024 * 1024;
 
 /// Downloads `release` and checks it against its SHA-256.
-fn download(release: &Release) -> Result<Vec<u8>> {
-    download_with(release, &mut |_, _| true)
-}
-
 /// [`download`], telling `on` the bytes read so far and the size when known; `on` returning
 /// false stops it.
 fn download_with(
@@ -396,7 +521,16 @@ fn exe_in_zip(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
 
 /// Downloads `release`, checks it, and puts its binary in place of `exe`.
 pub fn install(release: &Release, exe: &Path) -> Result<()> {
-    let bytes = download(release)?;
+    install_with(release, exe, &mut |_, _| true)
+}
+
+/// [`install`], telling `on` how far the download is (see [`download_with`]).
+pub fn install_with(
+    release: &Release,
+    exe: &Path,
+    on: &mut dyn FnMut(u64, Option<u64>) -> bool,
+) -> Result<()> {
+    let bytes = download_with(release, on)?;
     let dir = exe.parent().context(t!("the binary has no folder"))?;
     // Unpacked next to the binary, so the final rename stays on one file system.
     let work = tempfile::Builder::new()
@@ -601,7 +735,7 @@ pub fn check_in_background(settings: UpdateSettings) -> Option<std::sync::mpsc::
                 }
             } else {
                 t!(
-                    "a newer robotou is available ({release}): run robotou update",
+                    "a newer robotou is available ({release}): Help › Check for updates shows what changed",
                     release = release.short()
                 )
             };
@@ -705,6 +839,44 @@ mod tests {
         assert_eq!(release.short(), "7248187");
         let err = parse_release(&answer(), "riscv64gc-unknown-linux-gnu").unwrap_err();
         assert!(err.to_string().contains("no build for"), "{err}");
+        assert_eq!(release.date, None);
+        let mut dated = answer();
+        dated["published_at"] = json!("2026-12-10T03:04:05Z");
+        let release = parse_release(&dated, "x86_64-unknown-linux-gnu").unwrap();
+        assert_eq!(release.date.as_deref(), Some("2026-12-10"));
+    }
+
+    /// GitHub lists the oldest commit first; the box shows the newest first, by title.
+    #[test]
+    fn the_changes_are_commit_titles_newest_first() {
+        let json = json!({
+            "total_commits": 3,
+            "commits": [
+                {"commit": {"message": "One confirm box asks before risky actions (#277)\n\nbody"}},
+                {"commit": {"message": "Long work shows its progress (#278)"}},
+            ]
+        });
+        let changes = parse_changes(&json).unwrap();
+        assert_eq!(
+            changes.titles,
+            vec![
+                "Long work shows its progress (#278)".to_string(),
+                "One confirm box asks before risky actions (#277)".to_string(),
+            ]
+        );
+        assert_eq!(changes.total, 3);
+        assert!(parse_changes(&json!({"message": "Not Found"})).is_err());
+    }
+
+    /// The build that ran last is told once, when another one starts.
+    #[test]
+    fn the_build_before_is_told_once_after_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("data/last-build");
+        assert_eq!(note_build(&file, "aaa"), None);
+        assert_eq!(note_build(&file, "aaa"), None);
+        assert_eq!(note_build(&file, "bbb"), Some("aaa".to_string()));
+        assert_eq!(note_build(&file, "bbb"), None);
     }
 
     #[test]

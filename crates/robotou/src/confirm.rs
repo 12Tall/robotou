@@ -29,6 +29,8 @@ pub enum Then {
     Run,
     /// Open another workspace.
     Switch(Switch),
+    /// Nothing: the box only tells something, with one button that closes it.
+    Info,
 }
 
 /// The open confirm box.
@@ -74,10 +76,19 @@ impl ConfirmState {
         shown
     }
 
-    /// The two buttons' labels: Cancel, then the one that goes ahead.
+    /// Whether the box only tells something (one button).
+    fn info(&self) -> bool {
+        matches!(self.then, Then::Info)
+    }
+
+    /// The two buttons' labels: Cancel, then the one that goes ahead. An info box has no Cancel.
     fn buttons(&self) -> [String; 2] {
         [
-            format!(" {} ", tr("Cancel")),
+            if self.info() {
+                String::new()
+            } else {
+                format!(" {} ", tr("Cancel"))
+            },
             format!(" {} ", self.confirm.yes),
         ]
     }
@@ -149,7 +160,11 @@ pub fn render(frame: &mut Frame, screen: Rect, state: &ConfirmState) {
     let area = placed.area;
     frame.render_widget(Clear, area);
     let block = Block::bordered()
-        .border_style(Style::default().fg(Color::Yellow))
+        .border_style(Style::default().fg(if state.info() {
+            Color::Cyan
+        } else {
+            Color::Yellow
+        }))
         .title(Span::styled(
             format!(" {} ", state.confirm.title),
             Style::default().add_modifier(Modifier::BOLD),
@@ -170,7 +185,9 @@ pub fn render(frame: &mut Frame, screen: Rect, state: &ConfirmState) {
     let [cancel, yes] = state.buttons();
     let chosen = Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
     let plain = Style::default();
-    let (cancel_style, yes_style) = if state.yes {
+    let (cancel_style, yes_style) = if state.info() {
+        (plain, chosen)
+    } else if state.yes {
         (plain, chosen.fg(Color::Red))
     } else {
         (chosen, plain.fg(Color::Red))
@@ -213,6 +230,16 @@ impl App {
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if state.info() {
+            // Any of the answering keys closes it.
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ' | 'y' | 'Y' | 'n' | 'N' | 'q')
+            ) {
+                self.answer_confirm(false);
+            }
+            return;
+        }
         match key.code {
             KeyCode::Esc => self.answer_confirm(false),
             KeyCode::Char('y' | 'Y') if plain => self.answer_confirm(true),
@@ -283,6 +310,7 @@ impl App {
                 self.workspace_switch_armed = true;
                 self.switch_workspace(to);
             }
+            Then::Info => {}
         }
     }
 }

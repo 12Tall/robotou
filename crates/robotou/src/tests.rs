@@ -594,6 +594,122 @@ fn a_job_shows_in_the_status_line_and_the_list_until_it_ends() {
     assert!(!screen(&mut app).contains("copying big.iso"));
 }
 
+fn fake_release() -> crate::update::Release {
+    crate::update::Release {
+        commit: "2995bae40f652e0048fa9a17781598df6c9ea744".into(),
+        asset: "robotou-x86_64-unknown-linux-musl.tar.gz".into(),
+        url: "https://github.com/12Tall/robotou/releases/download/nightly/x".into(),
+        sha256: "a".repeat(64),
+        date: Some("2026-12-10".into()),
+    }
+}
+
+static UPDATE_INSTALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Help › Check for updates shows the newest build, its date and what changed; "Update now"
+/// installs it as a job, and Cancel leaves everything as it was.
+#[test]
+fn checking_for_updates_shows_what_changed_and_updates_when_agreed() {
+    let mut app = App::new_default();
+    app.updates.built = Some("6c6ce1b42dd239a454a29d512182babeb33f5660");
+    app.updates.find = || {
+        Ok(crate::update::Available {
+            release: fake_release(),
+            changes: Some(crate::update::Changes {
+                titles: vec![
+                    "Long work shows its progress (#278)".into(),
+                    "One confirm box asks before risky actions (#277)".into(),
+                ],
+                total: 2,
+            }),
+        })
+    };
+    app.updates.install = |release, progress| {
+        assert_eq!(release.short(), "2995bae");
+        progress.progress(1, Some(2), robotou_core::jobs::Unit::Bytes);
+        UPDATE_INSTALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    };
+    let wait_for = |app: &mut App, done: &dyn Fn(&App) -> bool| {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !done(app) {
+            assert!(Instant::now() < until, "timed out");
+            app.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    app.execute("app.update", Vec::new()).unwrap();
+    wait_for(&mut app, &|app| matches!(app.mode, Mode::Confirm(_)));
+    let asked = crate::confirm::asked(&app);
+    assert!(
+        asked.contains("Update robotou?")
+            && asked.contains("2995bae, published 2026-12-10")
+            && asked.contains("2 change(s)")
+            && asked.contains("• Long work shows its progress (#278)")
+            && asked.contains("Update now"),
+        "{asked}"
+    );
+    // Cancel (chosen at first) installs nothing.
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(UPDATE_INSTALLS.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    app.execute("app.update", Vec::new()).unwrap();
+    wait_for(&mut app, &|app| matches!(app.mode, Mode::Confirm(_)));
+    press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    wait_for(&mut app, &|app| {
+        status_text(app).is_some_and(|s| s.contains("robotou was updated to 2995bae"))
+    });
+    assert_eq!(UPDATE_INSTALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    wait_for(&mut app, &|app| app.job_views().is_empty());
+
+    // A local build is told what is newest, and never replaced from here.
+    app.updates.built = None;
+    app.execute("app.update", Vec::new()).unwrap();
+    wait_for(&mut app, &|app| {
+        status_text(app).is_some_and(|s| s.contains("built locally"))
+    });
+    assert!(matches!(app.mode, Mode::Normal));
+
+    // A failed check says why.
+    app.updates.find = || Err("cannot reach GitHub".into());
+    app.execute("app.update", Vec::new()).unwrap();
+    wait_for(&mut app, &|app| {
+        status_text(app)
+            .is_some_and(|s| s.contains("cannot check for updates: cannot reach GitHub"))
+    });
+}
+
+/// After an update, what changed shows once in a box with one button, which only closes it.
+#[test]
+fn what_is_new_shows_once_after_an_update() {
+    let mut app = App::new_default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.updates.whats_new = Some(rx);
+    tx.send((
+        "6c6ce1b42dd239a454a29d512182babeb33f5660".to_string(),
+        crate::update::Changes {
+            titles: vec!["Long work shows its progress (#278)".into()],
+            total: 1,
+        },
+    ))
+    .unwrap();
+    app.tick();
+    let asked = crate::confirm::asked(&app);
+    assert!(
+        asked.contains("What's new in robotou")
+            && asked.contains("Updated from 6c6ce1b")
+            && asked.contains("• Long work shows its progress (#278)")
+            && asked.contains("Close"),
+        "{asked}"
+    );
+    let shown = screen(&mut app);
+    assert!(!shown.contains("Cancel"), "{shown}");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Normal));
+    app.tick();
+    assert!(matches!(app.mode, Mode::Normal));
+}
+
 #[test]
 fn the_confirm_box_screen() {
     let file = TempFile::new("confirm_snapshot.txt", "x\n");

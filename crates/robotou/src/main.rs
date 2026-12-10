@@ -43,6 +43,7 @@ mod term_setup;
 mod tooltip;
 mod ui;
 mod update;
+mod update_box;
 mod workspaces;
 
 #[cfg(test)]
