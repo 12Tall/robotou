@@ -1,6 +1,11 @@
-//! The status row: clickable items as in an IDE. On the left where you are (local or the host),
-//! the git branch, the problems and the focused tab and pane; in the middle the last message; on
-//! the right the cursor and the file's language with its server's state.
+//! The two-row status bar: clickable items as in an IDE.
+//!
+//! Row 1 (workspace & editor): mode badge (when not normal), place (local or remote host),
+//! remote file sync status, git branch, problems, middle message or focused tab › pane, and
+//! right-aligned jobs, editor cursor and language server status.
+//!
+//! Row 2 (target-host telemetry): minimal target host label on the left, and live CPU, memory,
+//! disk I/O, network, remote RTT/quality (remote only) and battery (when present) on the right.
 
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
@@ -11,6 +16,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
+use robotou_core::hitmap::contains;
 use robotou_core::i18n::tr;
 use robotou_core::{t, MenuItem, PaneKind, Severity};
 use robotou_lsp::ServerState;
@@ -18,16 +24,20 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 use crate::context_menu::ContextMenu;
+use crate::host_metrics::MetricSegment;
 use crate::modes::Mode;
 
 /// The messages kept for the message item's list.
 pub const MESSAGES_KEPT: usize = 50;
 
+/// Maximum recent messages shown directly in the upward notifications popover.
+const POPOVER_MESSAGES: usize = 8;
+
 /// How often the git item asks git again: on this machine, and on a host.
 const GIT_EVERY: Duration = Duration::from_secs(5);
 const GIT_EVERY_REMOTE: Duration = Duration::from_secs(30);
 
-/// A clickable item of the status row.
+/// A clickable item of the status bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusItem {
     Place,
@@ -37,6 +47,7 @@ pub enum StatusItem {
     Cursor,
     Language,
     Jobs,
+    Metrics,
 }
 
 /// The branch and how far it is from its upstream.
@@ -120,7 +131,7 @@ impl App {
     }
 
     /// Errors and warnings among the problems.
-    fn problem_counts(&self) -> (usize, usize) {
+    pub(crate) fn problem_counts(&self) -> (usize, usize) {
         let mut counts = (0, 0);
         for item in self.problems.values().flatten() {
             match item.severity {
@@ -133,41 +144,65 @@ impl App {
     }
 
     /// The language of the focused editor's file and its server's state, as shown.
-    fn language_text(&self) -> Option<String> {
+    pub(crate) fn language_text(&self) -> Option<String> {
+        let (language, state) = self.language_and_state()?;
+        let mark = match state {
+            Some(ServerState::Running) => " ✓",
+            Some(ServerState::Starting) => " ⟳",
+            Some(ServerState::Failed(_)) => " ✗",
+            Some(ServerState::Stopped) | None => "",
+        };
+        Some(format!("{}{mark}", display_language(&language)))
+    }
+
+    /// Focused editor's language id and current LSP server state (for status bar and tooltip).
+    pub(crate) fn language_and_state(&self) -> Option<(String, Option<ServerState>)> {
         let pane = self.panes.get(&self.focused_id())?;
         if pane.kind() != PaneKind::Editor {
             return None;
         }
         let (path, _) = pane.location()?;
         let language = self.lsp.language_for_path(&path).unwrap_or("plain");
-        let mark = match self.lsp.key_for_path(&path) {
-            None => "",
-            Some((language, root)) => self
-                .lsp
+        let state = self.lsp.key_for_path(&path).and_then(|(lang, root)| {
+            self.lsp
                 .status()
                 .iter()
-                .find(|s| s.language == language && s.root == root)
-                .map_or("", |s| match s.state {
-                    ServerState::Running => " ✓",
-                    ServerState::Starting => " ⟳",
-                    ServerState::Failed(_) => " ✗",
-                    ServerState::Stopped => "",
-                }),
-        };
-        Some(format!("{}{mark}", display_language(language)))
+                .find(|s| s.language == lang && s.root == root)
+                .map(|s| s.state.clone())
+        });
+        Some((language.to_string(), state))
     }
 
-    /// A click on the status row does what its item stands for. Returns whether there was one.
+    /// Opens an upward status-bar menu anchored above the status bar near column `anchor.0`.
+    fn open_status_menu(
+        &mut self,
+        title: String,
+        items: Vec<MenuItem>,
+        dimmed: Vec<bool>,
+        anchor: (u16, u16),
+    ) {
+        let status_top = crate::ui::regions(self.screen, self.hint_row()).status.y;
+        let height = (items.len() as u16 + 2).min(self.screen.height);
+        let y = status_top.saturating_sub(height);
+        let mut menu = ContextMenu {
+            items,
+            at: (anchor.0, y),
+            selected: 0,
+            dimmed,
+            question: Some(title),
+            ..Default::default()
+        };
+        let area = menu.area(self.screen);
+        menu.at = (area.x, area.y);
+        self.mode = Mode::Context(menu);
+    }
+
+    /// A click on the status bar does what its item stands for. Returns whether there was one.
     pub(crate) fn click_status(&mut self, ev: MouseEvent) -> bool {
         let Some(item) = self
             .status_targets
             .iter()
-            .find(|(rect, _)| {
-                ev.column >= rect.x
-                    && ev.column < rect.x + rect.width
-                    && ev.row >= rect.y
-                    && ev.row < rect.y + rect.height
-            })
+            .find(|(rect, _)| contains(*rect, ev.column, ev.row))
             .map(|(_, item)| *item)
         else {
             return false;
@@ -177,34 +212,79 @@ impl App {
     }
 
     pub(crate) fn run_status_item(&mut self, item: StatusItem, at: (u16, u16)) {
+        let entry = |label: String, command: &str| MenuItem {
+            key: String::new(),
+            label,
+            command: command.into(),
+        };
         match item {
             StatusItem::Place if self.remote.workspace.is_some() => {
-                let entry = |label: &str, command: &str| MenuItem {
-                    key: String::new(),
-                    label: label.into(),
-                    command: command.into(),
-                };
                 let items = vec![
-                    entry("Ports: forward one here…", "remote.ports"),
-                    entry("Terminal on the host", "remote.terminal"),
-                    entry("Close remote workspace", "remote.close"),
+                    entry(tr("Switch workspace…").to_string(), "workspace.pick"),
+                    entry(tr("Ports: forward one here…").to_string(), "remote.ports"),
+                    entry(tr("Terminal on the host").to_string(), "remote.terminal"),
+                    entry(tr("Close remote workspace").to_string(), "remote.close"),
                 ];
-                // Above the status row.
-                let up = at.1.saturating_sub(items.len() as u16 + 3);
-                self.mode = Mode::Context(ContextMenu {
-                    items,
-                    at: (at.0, up),
-                    selected: 0,
-                    ..Default::default()
-                });
+                self.open_status_menu(tr("Workspace").to_string(), items, Vec::new(), at);
             }
-            StatusItem::Place => self.run_command("workspace.pick", Vec::new()),
+            StatusItem::Place => {
+                let items = vec![
+                    entry(tr("Switch workspace…").to_string(), "workspace.pick"),
+                    entry(tr("Open remote workspace…").to_string(), "remote.open"),
+                    entry(tr("Connect to SSH host…").to_string(), "ssh.connect"),
+                ];
+                self.open_status_menu(tr("Workspace").to_string(), items, Vec::new(), at);
+            }
             StatusItem::Git => self.run_command("panel.toggle_git", Vec::new()),
             StatusItem::Problems => self.run_command("problems.open", Vec::new()),
-            StatusItem::Message => self.run_command("messages.show", Vec::new()),
+            StatusItem::Message => {
+                let now = Instant::now();
+                let mut items = Vec::new();
+                let mut dimmed = Vec::new();
+                for (message, when_at) in self.messages.iter().rev().take(POPOVER_MESSAGES) {
+                    let ago = now.saturating_duration_since(*when_at).as_secs();
+                    let when = if ago < 60 {
+                        t!("{n}s ago", n = ago)
+                    } else {
+                        t!("{n} min ago", n = ago / 60)
+                    };
+                    let single = message.replace('\n', " ⏎ ");
+                    let label = format!("{when}  {}", cut_to(&single, 52));
+                    items.push(entry(label, "messages.show"));
+                    dimmed.push(false);
+                }
+                if items.is_empty() {
+                    items.push(entry(tr("No messages yet.").to_string(), ""));
+                    dimmed.push(true);
+                }
+                items.push(entry(
+                    tr("Open full messages…").to_string(),
+                    "messages.show",
+                ));
+                dimmed.push(false);
+                self.open_status_menu(tr("Notifications").to_string(), items, dimmed, at);
+            }
             StatusItem::Cursor => self.open_palette(":"),
-            StatusItem::Language => self.run_command("lsp.status", Vec::new()),
-            StatusItem::Jobs => self.open_jobs(),
+            StatusItem::Language => {
+                let can_restart = self
+                    .panes
+                    .get(&self.focused_id())
+                    .filter(|p| p.kind() == PaneKind::Editor)
+                    .and_then(|p| p.location())
+                    .and_then(|(path, _)| self.lsp.key_for_path(&path))
+                    .is_some();
+                let items = vec![
+                    entry(tr("Show language server status").to_string(), "lsp.status"),
+                    entry(
+                        tr("Restart language server").to_string(),
+                        "lsp.status restart",
+                    ),
+                ];
+                let dimmed = vec![false, !can_restart];
+                self.open_status_menu(tr("Language server").to_string(), items, dimmed, at);
+            }
+            StatusItem::Jobs => self.open_jobs_at(Some(at)),
+            StatusItem::Metrics => self.open_metrics_card(at),
         }
     }
 
@@ -235,7 +315,7 @@ impl App {
 }
 
 /// A language as people write it.
-fn display_language(language: &str) -> String {
+pub(crate) fn display_language(language: &str) -> String {
     match language {
         "rust" => "Rust".into(),
         "python" => "Python".into(),
@@ -264,7 +344,7 @@ fn display_language(language: &str) -> String {
     }
 }
 
-/// One drawn piece of the row.
+/// One drawn piece of a status row.
 struct Piece {
     text: String,
     style: Style,
@@ -278,7 +358,10 @@ impl Piece {
 }
 
 /// `text` cut to `room` cells with `…`.
-fn cut_to(text: &str, room: usize) -> String {
+pub(crate) fn cut_to(text: &str, room: usize) -> String {
+    if room == 0 {
+        return String::new();
+    }
     if text.width() <= room {
         return text.to_string();
     }
@@ -293,9 +376,42 @@ fn cut_to(text: &str, room: usize) -> String {
     out
 }
 
-/// Draws the status row. Returns whether the message was cut short (so it is shown in full
-/// above) and where each item was drawn.
+/// High-contrast hover style applied immediately when the pointer rests over any clickable item.
+pub(crate) const HOVER_STYLE: Style = Style::new()
+    .fg(Color::Black)
+    .bg(Color::Cyan)
+    .add_modifier(Modifier::BOLD);
+
+/// Draws the status bar (Row 1 workspace/editor status, Row 2 target-host telemetry when
+/// `area.height >= 2`). Returns whether the message was cut short (so it is shown in full
+/// above) and every clickable item's screen rectangle.
 pub fn render(frame: &mut Frame, area: Rect, app: &App) -> (bool, Vec<(Rect, StatusItem)>) {
+    if area.width == 0 || area.height == 0 {
+        return (false, Vec::new());
+    }
+    let hovered_at = matches!(app.mode, Mode::Normal)
+        .then(|| app.hover.as_ref().map(|h| h.at))
+        .flatten();
+
+    let row1 = Rect::new(area.x, area.y, area.width, 1);
+    let (cut, mut targets) = render_row1(frame, row1, app, hovered_at);
+
+    if area.height >= 2 {
+        let row2 = Rect::new(area.x, area.y + 1, area.width, 1);
+        render_row2(frame, row2, app, hovered_at, &mut targets);
+    }
+
+    (cut, targets)
+}
+
+/// Row 1: workspace, mode, git, problems, transient message or focused tab › pane, jobs, cursor,
+/// and language server state.
+fn render_row1(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    hovered_at: Option<(u16, u16)>,
+) -> (bool, Vec<(Rect, StatusItem)>) {
     let bar = Style::default().fg(Color::Black).bg(Color::Gray);
     let strong = bar.add_modifier(Modifier::BOLD);
     let sep = || Piece {
@@ -382,8 +498,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> (bool, Vec<(Rect, Sta
         });
     }
 
-    // Right: the cursor (the editor's own status: line, column, the problem under it) and the
-    // language. Other panes' status goes after the title in the middle.
+    // Right: jobs, editor cursor, language.
     let focused = app.panes.get(&app.focused_id());
     let is_editor = focused.is_some_and(|p| p.kind() == PaneKind::Editor);
     let pane_status = focused.and_then(|p| p.status()).map(|s| tr(&s).to_string());
@@ -473,11 +588,18 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> (bool, Vec<(Rect, Sta
     let mut x = area.x;
     let mut push = |piece: Piece, spans: &mut Vec<Span<'static>>, x: &mut u16| {
         let width = piece.width() as u16;
+        let rect = Rect::new(*x, area.y, width, 1);
+        let hovered =
+            piece.item.is_some() && hovered_at.is_some_and(|(hx, hy)| contains(rect, hx, hy));
         if let Some(item) = piece.item {
-            targets.push((Rect::new(*x, area.y, width, 1), item));
+            if width > 0 && *x < area.right() {
+                let clipped = width.min(area.right().saturating_sub(*x));
+                targets.push((Rect::new(*x, area.y, clipped, 1), item));
+            }
         }
+        let style = if hovered { HOVER_STYLE } else { piece.style };
         *x = x.saturating_add(width);
-        spans.push(Span::styled(piece.text, piece.style));
+        spans.push(Span::styled(piece.text, style));
     };
     for piece in left {
         push(piece, &mut spans, &mut x);
@@ -493,6 +615,152 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> (bool, Vec<(Rect, Sta
     }
     frame.render_widget(Paragraph::new(Line::from(spans)).style(bar), area);
     (cut, targets)
+}
+
+/// Computes total rendered cell width of metric segments including surrounding padding and ` · `
+/// separators.
+fn segments_width(segments: &[MetricSegment], compact: bool) -> usize {
+    if segments.is_empty() {
+        return 0;
+    }
+    let body: usize = segments
+        .iter()
+        .map(|s| {
+            if compact {
+                s.compact.as_deref().unwrap_or(&s.text).width()
+            } else {
+                s.text.width()
+            }
+        })
+        .sum();
+    2 + body + 3 * segments.len().saturating_sub(1)
+}
+
+/// Fits metric segments into `budget` cells, progressively dropping lower-priority segments and
+/// switching compact forms so narrow terminals never overflow.
+fn fit_segments(mut segments: Vec<MetricSegment>, budget: usize) -> (Vec<MetricSegment>, bool) {
+    if segments.is_empty() || budget < 4 {
+        return (Vec::new(), false);
+    }
+    let mut compact = false;
+    // Drop lowest-priority rates (Disk I/O=6, Net=5) first before compacting MEM.
+    for drop_prio in [6u8, 5u8] {
+        if segments_width(&segments, compact) <= budget {
+            return (segments, compact);
+        }
+        segments.retain(|s| s.priority != drop_prio);
+    }
+    if segments_width(&segments, compact) > budget {
+        compact = true;
+    }
+    // Continue dropping by descending priority (Battery=4, RTT=3, MEM=2, CPU=1).
+    for drop_prio in [4u8, 3u8, 2u8, 1u8] {
+        if segments_width(&segments, compact) <= budget {
+            return (segments, compact);
+        }
+        segments.retain(|s| s.priority != drop_prio);
+    }
+    (segments, compact)
+}
+
+/// Row 2: distinct darker telemetry strip with minimal target-host label on the left and live
+/// target-host metrics (`StatusItem::Metrics`) on the right.
+fn render_row2(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    hovered_at: Option<(u16, u16)>,
+    targets: &mut Vec<(Rect, StatusItem)>,
+) {
+    let bar2 = Style::default().fg(Color::Gray).bg(Color::Black);
+    let sep_style = Style::default().fg(Color::DarkGray).bg(Color::Black);
+    let total = area.width as usize;
+
+    let is_remote = app.remote.workspace.is_some();
+    let snap = app
+        .metrics
+        .snapshot
+        .as_ref()
+        .filter(|s| s.remote == is_remote);
+    let mut left_text = if let Some(ws) = &app.remote.workspace {
+        match snap.and_then(|s| s.metrics.hostname.as_deref()) {
+            Some(host) if host != ws.destination => format!(" ⇄ {} ({host}) ", ws.destination),
+            _ => format!(" ⇄ {} ", ws.destination),
+        }
+    } else {
+        match snap.and_then(|s| s.metrics.hostname.as_deref()) {
+            Some(host) => format!(" ⌂ {host} "),
+            None => format!(" ⌂ {} ", tr("local")),
+        }
+    };
+
+    let raw_segments = app.status_metric_segments(bar2);
+    let full_seg_w = segments_width(&raw_segments, false);
+    if !raw_segments.is_empty() && left_text.width() + 1 + full_seg_w > total {
+        let room_for_left = total.saturating_sub(full_seg_w + 1);
+        if room_for_left >= 6 {
+            left_text = cut_to(&left_text, room_for_left);
+        } else {
+            left_text.clear();
+        }
+    } else if left_text.width() > total {
+        left_text = cut_to(&left_text, total);
+    }
+
+    let metrics_budget =
+        total.saturating_sub(left_text.width() + usize::from(!left_text.is_empty()));
+    let (segments, compact) = fit_segments(raw_segments, metrics_budget);
+    let metrics_w = segments_width(&segments, compact);
+
+    // If left_text was cleared but segments shrank enough to fit a minimal left label, restore it.
+    if left_text.is_empty() && metrics_w + 8 <= total {
+        let short = if let Some(ws) = &app.remote.workspace {
+            format!(" ⇄ {} ", ws.destination)
+        } else {
+            format!(" ⌂ {} ", tr("local"))
+        };
+        left_text = cut_to(&short, total.saturating_sub(metrics_w + 1));
+    }
+
+    let left_w = left_text.width();
+    let pad = total.saturating_sub(left_w + metrics_w);
+
+    let mut spans = Vec::new();
+    if !left_text.is_empty() {
+        spans.push(Span::styled(left_text, bar2.fg(Color::DarkGray)));
+    }
+    if pad > 0 {
+        spans.push(Span::styled(" ".repeat(pad), bar2));
+    }
+
+    if !segments.is_empty() && metrics_w > 0 {
+        let mx = area.x.saturating_add((left_w + pad) as u16);
+        let mw = (metrics_w as u16).min(area.right().saturating_sub(mx));
+        let metrics_rect = Rect::new(mx, area.y, mw, 1);
+        let hovered = hovered_at.is_some_and(|(hx, hy)| contains(metrics_rect, hx, hy));
+        if mw > 0 {
+            targets.push((metrics_rect, StatusItem::Metrics));
+        }
+
+        let edge_style = if hovered { HOVER_STYLE } else { bar2 };
+        let mid_sep = if hovered { HOVER_STYLE } else { sep_style };
+        spans.push(Span::styled(" ", edge_style));
+        for (i, seg) in segments.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled(" · ", mid_sep));
+            }
+            let text = if compact {
+                seg.compact.as_deref().unwrap_or(&seg.text)
+            } else {
+                seg.text.as_str()
+            };
+            let style = if hovered { HOVER_STYLE } else { seg.style };
+            spans.push(Span::styled(text.to_string(), style));
+        }
+        spans.push(Span::styled(" ", edge_style));
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(bar2), area);
 }
 
 /// The kept messages (for tests).

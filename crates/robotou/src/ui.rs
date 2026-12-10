@@ -28,13 +28,19 @@ pub struct Regions {
 }
 
 /// Splits the screen into its four rows; with `hint_row` false (`[ui] hints = "off"`) the hint
-/// row has no height and the panes get its line.
+/// row has no height and the panes get its line. The status bar is 2 rows high on normal
+/// terminals and falls back gracefully to 1 row on tiny terminals (`height < 5`).
 pub fn regions(area: Rect, hint_row: bool) -> Regions {
+    let status_height = if area.height < 5 {
+        area.height.min(1)
+    } else {
+        2
+    };
     let [tabs, body, hint, status] = RLayout::vertical([
         Constraint::Length(1),
         Constraint::Min(0),
         Constraint::Length(u16::from(hint_row)),
-        Constraint::Length(1),
+        Constraint::Length(status_height),
     ])
     .areas(area);
     Regions {
@@ -274,6 +280,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         }
         Mode::Jobs(state) => {
             crate::jobs::render(frame, area, app, state);
+            None
+        }
+        Mode::Metrics(state) => {
+            crate::host_metrics::render_card(frame, area, app, state);
             None
         }
         _ => None,

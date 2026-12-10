@@ -343,6 +343,8 @@ pub struct App {
     pub messages: std::collections::VecDeque<crate::statusbar::Message>,
     /// The git branch for the status row, asked for in the background.
     pub git_badge: crate::statusbar::GitPoll,
+    /// Target-host telemetry for Row 2 of the status bar, polled in the background.
+    pub metrics: crate::host_metrics::MetricsPoll,
     /// The column each menu word of the top row starts at, for opening its menu there.
     pub menu_words: Vec<u16>,
     /// What the hint row learned, and `[ui] hints`.
@@ -511,6 +513,7 @@ impl App {
             hidden_docks: Vec::new(),
             messages: std::collections::VecDeque::new(),
             git_badge: crate::statusbar::GitPoll::default(),
+            metrics: crate::host_metrics::MetricsPoll::default(),
             status_targets: Vec::new(),
             menu_words: Vec::new(),
             hint_learning: crate::hintbar::Learning::default(),
@@ -810,10 +813,24 @@ impl App {
         }
     }
 
+    /// Opens Mail web-first. The panel keeps the TUI modal open when the vault is locked or no
+    /// GUI browser can be launched; a successful web launch reports back with `mail.web_opened`.
+    fn open_mail_web_first(&mut self) {
+        self.open_modal(Launcher::Mail);
+        let panel = self.docks.mail;
+        let mut ctx = Ctx::new();
+        if let Some(pane) = self.panes.get_mut(&panel) {
+            pane.run_command("mail.web", &[], &mut ctx);
+        }
+        self.process_requests(ctx.take_requests());
+    }
+
     /// A launcher clicked or its key: opens its box, or closes it when it is the one open.
     pub fn toggle_modal(&mut self, launcher: Launcher) {
         if self.modal == Some(launcher) {
             self.close_modal();
+        } else if launcher == Launcher::Mail {
+            self.open_mail_web_first();
         } else {
             self.open_modal(launcher);
         }
@@ -1000,6 +1017,7 @@ impl App {
     pub fn tick(&mut self) -> bool {
         self.refresh_replace_open_epochs();
         let mut dirty = self.poll_git_badge();
+        dirty |= self.poll_host_metrics();
         dirty |= self.poll_plugins();
         dirty |= self.hover_tick(Instant::now());
         let mut requests = Vec::new();
@@ -1087,6 +1105,7 @@ impl App {
             Mode::HostKey(_) => self.handle_host_key_key(key),
             Mode::Confirm(_) => self.handle_confirm_key(key),
             Mode::Jobs(_) => self.handle_jobs_key(key),
+            Mode::Metrics(_) => self.handle_metrics_card_key(key),
         }
         self.note_editor_focus();
         if outer {
@@ -2008,6 +2027,7 @@ impl App {
                     | "stack.next"
                     | "subtab.new"
                     | "subtab.close"
+                    | "ui.reload_status_metrics"
             );
         if !in_place && !self.allow_leave_focused() {
             return Ok(());
@@ -2024,7 +2044,7 @@ impl App {
                     // OTP and settings open their boxes.
                     match name.to_ascii_lowercase().as_str() {
                         "sql" | "db" => self.open_modal(Launcher::Db),
-                        "mail" => self.open_modal(Launcher::Mail),
+                        "mail" => self.open_mail_web_first(),
                         "otp" => self.open_modal(Launcher::Otp),
                         "settings" => self.open_modal(Launcher::Settings),
                         _ => bail!(t!("no tab named {name}", name)),
@@ -2232,7 +2252,12 @@ impl App {
                     "the remembered passphrase is forgotten; [vault] remember = false keeps robotou from remembering it again"
                 ));
             }
-            "mail.open" => self.open_modal(Launcher::Mail),
+            "mail.open" => self.open_mail_web_first(),
+            "mail.open_tui" => self.open_modal(Launcher::Mail),
+            "mail.web_opened" => {
+                self.notify(t!("Mail opened in web window"));
+                self.close_modal();
+            }
             "app.settings" => self.open_modal(Launcher::Settings),
             "launcher.toggle" => {
                 let launcher = args
@@ -2390,6 +2415,13 @@ impl App {
             "lsp.install_answer" => self.answer_lsp_install(&args)?,
             "problems.open" => self.open_problems(true),
             "messages.show" => self.show_messages(),
+            "ui.reload_status_metrics" => {
+                if let Some(text) = args.first() {
+                    if let Ok(config) = crate::persist::ui_status_metrics(text) {
+                        self.apply_status_metrics_config(config);
+                    }
+                }
+            }
             "menu.bar" => {
                 let index = args.first().and_then(|a| a.parse().ok()).unwrap_or(0);
                 self.open_menu(index);
@@ -3226,7 +3258,12 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("launcher.toggle", "Top row: open or close a launcher's box")
             .args("<otp|db|mail|settings>"),
         CommandSpec::new("modal.close", "Close the open box"),
-        CommandSpec::new("mail.open", "Mail: the Mail box (IMAP/SMTP accounts)").slash("mail"),
+        CommandSpec::new(
+            "mail.open",
+            "Mail: open Web Mail, falling back to the terminal Mail box",
+        )
+        .slash("mail"),
+        CommandSpec::new("mail.open_tui", "Mail: open the terminal Mail box"),
         CommandSpec::new("mail.lock", "Mail: lock the account vault"),
         CommandSpec::new(
             "vault.forget",

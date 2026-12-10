@@ -106,8 +106,8 @@ fn status_line(app: &mut App) -> String {
     let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
     terminal.draw(|frame| ui::render(frame, app)).unwrap();
     let buffer = terminal.backend().buffer().clone();
-    // The status bar is the last row.
-    let y = buffer.area.height - 1;
+    // Row 1 of the two-row status bar holds workspace/editor/remote status.
+    let y = buffer.area.height - 2;
     (0..buffer.area.width)
         .map(|x| buffer[(x, y)].symbol().to_string())
         .collect()
@@ -5672,7 +5672,7 @@ fn bottom_rows(app: &mut App) -> (String, String, ratatui::style::Color) {
             .map(|x| buffer[(x, y)].symbol().to_string())
             .collect()
     };
-    let status = buffer.area.height - 1;
+    let status = buffer.area.height - 2;
     (row(status), row(status - 1), buffer[(1, status)].bg)
 }
 
@@ -11913,4 +11913,147 @@ fn a_server_built_from_the_newest_nightly_or_locally_is_left_alone() {
         });
         assert_eq!(LEFT_ALONE_INSTALLS.load(Ordering::SeqCst), 0);
     }
+}
+
+#[test]
+fn remote_status_bar_shows_rtt_quality_degraded_place_menu_and_older_server_fallback() {
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use robotou_server::HostMetrics;
+
+    use crate::host_metrics::{RttQuality, TelemetrySnapshot};
+    use crate::statusbar::StatusItem;
+
+    let (_host, mut app) = test_workspace("status-metrics-remote");
+
+    let draw_buf = |app: &mut App| {
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        terminal.draw(|frame| ui::render(frame, app)).unwrap();
+        terminal.backend().buffer().clone()
+    };
+    let row_of = |buf: &ratatui::buffer::Buffer, y: u16| -> String {
+        (0..buf.area.width)
+            .map(|x| buf[(x, y)].symbol().to_string())
+            .collect()
+    };
+    let make_snap = |rtt_ms: u64| TelemetrySnapshot {
+        metrics: HostMetrics {
+            cpu_percent: Some(33.0),
+            cpu_cores: Some(4),
+            load_avg: Some([0.5, 0.4, 0.3]),
+            mem_used_bytes: Some(2 * 1024 * 1024 * 1024),
+            mem_total_bytes: Some(8 * 1024 * 1024 * 1024),
+            disk_read_bps: Some(0),
+            disk_write_bps: Some(0),
+            net_rx_bps: Some(1024),
+            net_tx_bps: Some(2048),
+            battery_percent: None,
+            battery_charging: None,
+            hostname: Some("devhost".into()),
+            uptime_secs: Some(7200),
+        },
+        rtt: Some(Duration::from_millis(rtt_ms)),
+        remote: true,
+        target: "deb@dev".into(),
+        collected_at: Instant::now(),
+    };
+
+    // Connected remote workspace: shows RTT + quality band (good / fair / poor) and hides absent battery.
+    app.set_metrics_snapshot_for_test(make_snap(24));
+    assert_eq!(
+        app.remote_rtt_quality(Some(Duration::from_millis(24))),
+        Some(RttQuality::Good)
+    );
+    assert_eq!(
+        app.remote_rtt_quality(Some(Duration::from_millis(120))),
+        Some(RttQuality::Fair)
+    );
+    assert_eq!(
+        app.remote_rtt_quality(Some(Duration::from_millis(320))),
+        Some(RttQuality::Poor)
+    );
+    let buf = draw_buf(&mut app);
+    let row2 = row_of(&buf, 29);
+    assert!(row2.contains("⇄ deb@dev (devhost)"), "{row2}");
+    assert!(
+        row2.contains("CPU 33%") && row2.contains("MEM 2.0/8G"),
+        "{row2}"
+    );
+    assert!(row2.contains("● RTT 24ms"), "{row2}");
+    assert!(!row2.contains("BAT"), "{row2}");
+
+    // Remote Place tooltip shows remote destination, root, and click hint.
+    let place = app
+        .status_targets
+        .iter()
+        .find(|(_, k)| *k == StatusItem::Place)
+        .map(|(r, _)| *r)
+        .unwrap();
+    let place_tip = app.tooltip_at((place.x + 1, place.y)).unwrap().join("\n");
+    assert!(
+        place_tip.contains("Remote workspace: deb@dev (/home/deb/p)")
+            && place_tip.contains("Click opens workspace menu"),
+        "{place_tip}"
+    );
+
+    // Remote Metrics tooltip includes remote RTT quality.
+    let metrics_rect = app
+        .status_targets
+        .iter()
+        .find(|(_, k)| *k == StatusItem::Metrics)
+        .map(|(r, _)| *r)
+        .unwrap();
+    let metrics_tip = app
+        .tooltip_at((metrics_rect.x + 1, metrics_rect.y))
+        .unwrap()
+        .join("\n");
+    assert!(
+        metrics_tip.contains("Host: deb@dev (devhost)") && metrics_tip.contains("RTT: 24ms (good)"),
+        "{metrics_tip}"
+    );
+
+    // Clicking remote Place opens upward Workspace menu with remote actions.
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: place.x + 1,
+        row: place.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    let Mode::Context(menu) = &app.mode else {
+        panic!("remote Place click should open Workspace menu");
+    };
+    assert!(menu.items.iter().any(|i| i.label == "Switch workspace…"));
+    assert!(menu.items.iter().any(|i| i.command.0 == "remote.ports"));
+    assert!(menu.items.iter().any(|i| i.command.0 == "remote.terminal"));
+    assert!(menu.items.iter().any(|i| i.command.0 == "remote.close"));
+    press(&mut app, KeyCode::Esc);
+
+    // Degraded / offline remote connection maps to RttQuality::Degraded and renders offline pill.
+    app.remote.connection = None;
+    assert_eq!(
+        app.remote_rtt_quality(Some(Duration::from_millis(24))),
+        Some(RttQuality::Degraded)
+    );
+    let buf_deg = draw_buf(&mut app);
+    let row2_deg = row_of(&buf_deg, 29);
+    assert!(row2_deg.contains("● offline"), "{row2_deg}");
+    let deg_tip = app.metrics_tooltip_lines().join("\n");
+    assert!(deg_tip.contains("RTT: offline (degraded)"), "{deg_tip}");
+
+    // Older server without CAN_METRICS degrades cleanly: hides metrics pill and shows graceful notice.
+    app.set_metrics_unsupported_for_test();
+    let buf_old = draw_buf(&mut app);
+    let row2_old = row_of(&buf_old, 29);
+    assert!(
+        !row2_old.contains("CPU") && !row2_old.contains("RTT") && !row2_old.contains("offline"),
+        "{row2_old}"
+    );
+    assert!(app
+        .status_targets
+        .iter()
+        .all(|(_, k)| *k != StatusItem::Metrics));
+    let old_tip = app.metrics_tooltip_lines().join("\n");
+    assert!(
+        old_tip.contains("Host telemetry unavailable on this server"),
+        "{old_tip}"
+    );
 }

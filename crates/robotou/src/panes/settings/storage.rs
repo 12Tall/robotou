@@ -41,6 +41,7 @@ impl FileKind {
                 crate::persist::ui_hints(text).map_err(anyhow::Error::msg)?;
                 crate::persist::ui_scrollbars(text).map_err(anyhow::Error::msg)?;
                 crate::persist::ui_tooltips(text).map_err(anyhow::Error::msg)?;
+                crate::persist::ui_status_metrics(text).map_err(anyhow::Error::msg)?;
                 robotou_core::i18n::setting_from_toml(text).map_err(anyhow::Error::msg)?;
                 crate::update::settings_from_toml(text).map_err(anyhow::Error::msg)?;
                 if let (_, Some(err)) = crate::persist::preset_keymap(text) {

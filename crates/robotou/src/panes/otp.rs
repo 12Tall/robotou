@@ -7,19 +7,25 @@
 //! [`AUTO_LOCK`] without a key press here (and opens by itself when shown, if remembered), or
 //! with `L` (then it is asked until robotou restarts). Deriving the key takes about a second, so it runs on a thread.
 //!
-//! Keys: ↑↓ choose, Enter/c copy the code, / filter, a add (an otpauth:// URI), i import a file,
-//! d delete (asks), n next code of a counter (HOTP) entry, L lock.
+//! Keys: ↑↓ choose, Enter/c copy the code, v note (asks passphrase), e edit note, y copy
+//! revealed note, t edit tags, Tab/Shift+Tab or [/] switch tag group, / filter (name & tags),
+//! a add (an otpauth:// URI), i import a file, d delete (asks), n next code of a counter (HOTP)
+//! entry, L lock.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use ratatui::widgets::{Paragraph, Widget};
 use robotou_core::clipboard::Clipboard;
 use robotou_core::i18n::tr;
 use robotou_core::suggest::{Action as SuggestAction, SuggestionList};
@@ -30,7 +36,7 @@ use robotou_otp::{
 };
 use zeroize::Zeroizing;
 
-use super::list::{enter, render_rows, render_text, rows_from, set_first, ListCursor, ListMouse};
+use super::list::{enter, render_rows, render_text, set_first, ListCursor, ListMouse};
 
 /// How long the vault stays open without a key press in this tab.
 pub const AUTO_LOCK: Duration = Duration::from_secs(10 * 60);
@@ -61,6 +67,13 @@ impl Input {
         }
     }
 
+    fn with_text(text: &str) -> Self {
+        Self {
+            text: Zeroizing::new(text.to_string()),
+            secret: false,
+        }
+    }
+
     /// Edits for a printable key, Backspace and Ctrl+U. False for other keys.
     fn key(&mut self, key: &KeyEvent) -> bool {
         match key.code {
@@ -83,17 +96,110 @@ impl Input {
     }
 
     fn paste(&mut self, text: &str) {
-        // One line: a pasted URI often ends in a newline.
-        self.text.push_str(text.trim_end_matches(['\r', '\n']));
+        // One line: a pasted URI often ends in a newline; collapse embedded line breaks too.
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        let clean = trimmed.replace("\r\n", " ").replace(['\r', '\n'], " ");
+        self.text.push_str(&clean);
     }
 
     fn shown(&self) -> String {
         if self.secret {
             "•".repeat(self.text.chars().count())
         } else {
-            self.text.to_string()
+            sanitize_single_line(&self.text)
         }
     }
+}
+
+/// Replaces line breaks with `↵` and other control characters with spaces so a single-line
+/// ratatui `Line` and its caret never receive raw CR/LF or control bytes.
+fn sanitize_single_line(text: &str) -> String {
+    text.replace("\r\n", "↵")
+        .replace(['\n', '\r'], "↵")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// Active tag group filter for the open vault.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum TagFilter {
+    #[default]
+    All,
+    Tag(String),
+    Untagged,
+}
+
+impl TagFilter {
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::All, Self::All) | (Self::Untagged, Self::Untagged) => true,
+            (Self::Tag(a), Self::Tag(b)) => a.to_lowercase() == b.to_lowercase(),
+            _ => false,
+        }
+    }
+}
+
+/// What to do after manual vault passphrase verification succeeds for a note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoteGoal {
+    Reveal,
+    Edit,
+}
+
+/// Revealed note for a single selected entry; wiped immediately on drop.
+struct RevealedNote {
+    entry_index: usize,
+    text: Zeroizing<String>,
+}
+
+/// Result of background manual passphrase verification for note access.
+struct NoteVerifyResult {
+    entry_index: usize,
+    goal: NoteGoal,
+    result: Result<(), VaultError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NoteActionHit {
+    Badge {
+        row_index: usize,
+        entry_index: usize,
+    },
+    Copy,
+    Edit,
+    Hide,
+}
+
+struct TagChipHit {
+    row: usize,
+    col_start: u16,
+    col_end: u16,
+    filter: TagFilter,
+}
+
+struct NoteHit {
+    row: usize,
+    col_start: u16,
+    col_end: u16,
+    action: NoteActionHit,
+}
+
+struct Layout {
+    /// Pinned header lines drawn at the top of the pane (message, tag bar, active prompt).
+    header: Vec<Line<'static>>,
+    /// Clickable tag filter chips inside `header` (`row` relative to `header` top).
+    tag_chips: Vec<TagChipHit>,
+    /// Scrollable body lines (entries + inline revealed note in `Open`, or full text otherwise).
+    body: Vec<Line<'static>>,
+    /// Line index inside `body` of the selected entry.
+    selected_line: Option<usize>,
+    /// Line index inside `body` of each visible entry (in visible order).
+    entry_rows: Vec<usize>,
+    /// Last line index inside `body` of the revealed note panel, if any.
+    revealed_end_line: Option<usize>,
+    /// Clickable note controls inside `body` (`row` relative to `body` top before scrolling).
+    note_hits: Vec<NoteHit>,
 }
 
 /// What the open vault is asking for.
@@ -105,14 +211,81 @@ enum Prompt {
     ImportPassword(ImportFile, Input),
     /// Delete the entry at this vault index? `y` deletes.
     Delete(usize),
+    /// Ask the user to type the vault passphrase manually before revealing/editing a note.
+    NotePassphrase {
+        entry_index: usize,
+        goal: NoteGoal,
+        input: Input,
+    },
+    /// Edit the note of an entry (only entered after manual passphrase verification).
+    EditNote {
+        entry_index: usize,
+        input: Input,
+    },
+    /// Edit comma-separated tags of an entry.
+    EditTags {
+        entry_index: usize,
+        input: Input,
+    },
 }
 
 struct Open {
     vault: Vault,
     cursor: ListCursor,
     filter: String,
+    tag_filter: TagFilter,
     prompt: Option<Prompt>,
     importing: Option<Receiver<Imported>>,
+    verifying: Option<Receiver<NoteVerifyResult>>,
+    revealed: Option<RevealedNote>,
+}
+
+impl Open {
+    fn clear_revealed(&mut self) {
+        self.revealed = None;
+    }
+
+    fn sync_revealed(&mut self) {
+        if self
+            .revealed
+            .as_ref()
+            .is_some_and(|rev| OtpPane::selected(self) != Some(rev.entry_index))
+        {
+            self.revealed = None;
+        }
+    }
+
+    fn set_tag_filter(&mut self, filter: TagFilter) {
+        if !self.tag_filter.matches(&filter) {
+            self.tag_filter = filter;
+            self.cursor.selected = 0;
+            self.cursor.top = 0;
+            self.clear_revealed();
+        }
+    }
+
+    fn normalize_tag_filter(&mut self) {
+        match &self.tag_filter {
+            TagFilter::All => {}
+            TagFilter::Tag(tag) => {
+                let want = tag.to_lowercase();
+                let exists = self
+                    .vault
+                    .entries
+                    .iter()
+                    .any(|e| e.tags().iter().any(|t| t.to_lowercase() == want));
+                if !exists {
+                    self.tag_filter = TagFilter::All;
+                }
+            }
+            TagFilter::Untagged => {
+                let exists = self.vault.entries.iter().any(|e| e.tags().is_empty());
+                if !exists {
+                    self.tag_filter = TagFilter::All;
+                }
+            }
+        }
+    }
 }
 
 enum State {
@@ -216,6 +389,9 @@ impl OtpPane {
                         | Prompt::ImportPath(..)
                         | Prompt::ImportPassword(..)
                         | Prompt::Filter
+                        | Prompt::NotePassphrase { .. }
+                        | Prompt::EditNote { .. }
+                        | Prompt::EditTags { .. }
                 )
             ),
             _ => false,
@@ -230,9 +406,14 @@ impl OtpPane {
             State::Open(open) => match &mut open.prompt {
                 Some(Prompt::Add(i))
                 | Some(Prompt::ImportPath(i, _))
-                | Some(Prompt::ImportPassword(_, i)) => Some(i),
+                | Some(Prompt::ImportPassword(_, i))
+                | Some(Prompt::NotePassphrase { input: i, .. })
+                | Some(Prompt::EditNote { input: i, .. })
+                | Some(Prompt::EditTags { input: i, .. }) => Some(i),
                 Some(Prompt::Filter) => {
                     open.filter.push_str(text.trim());
+                    open.cursor.selected = 0;
+                    open.sync_revealed();
                     None
                 }
                 _ => None,
@@ -318,14 +499,34 @@ impl OtpPane {
         }
     }
 
-    /// Indices into the vault's entries that the filter lets through, in vault order.
+    /// Indices into the vault's entries that the active tag group and text filter let through,
+    /// in vault order. Text search matches issuer, account, and tags — never hidden notes.
     fn visible(open: &Open) -> Vec<usize> {
         let needle = open.filter.to_lowercase();
         open.vault
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| needle.is_empty() || e.label().to_lowercase().contains(&needle))
+            .filter(|(_, e)| match &open.tag_filter {
+                TagFilter::All => true,
+                TagFilter::Untagged => e.tags().is_empty(),
+                TagFilter::Tag(tag) => {
+                    let want = tag.to_lowercase();
+                    e.tags().iter().any(|t| t.to_lowercase() == want)
+                }
+            })
+            .filter(|(_, e)| {
+                if needle.is_empty() {
+                    return true;
+                }
+                if e.label().to_lowercase().contains(&needle) {
+                    return true;
+                }
+                e.tags().iter().any(|t| {
+                    let lower = t.to_lowercase();
+                    lower.contains(&needle) || format!("#{lower}").contains(&needle)
+                })
+            })
             .map(|(i, _)| i)
             .collect()
     }
@@ -334,11 +535,201 @@ impl OtpPane {
         Self::visible(open).get(open.cursor.selected).copied()
     }
 
-    fn save(&mut self) {
-        let Some(open) = self.open_mut() else { return };
+    fn save(&mut self) -> bool {
+        let Some(open) = self.open_mut() else {
+            return false;
+        };
         if let Err(e) = open.vault.save() {
             self.warn(t!("not saved: {e}", e));
+            return false;
         }
+        true
+    }
+
+    /// Available tag filter groups: `[All]`, each distinct tag sorted alphabetically, and
+    /// `[Untagged]` when untagged entries exist.
+    fn tag_groups(entries: &[Entry]) -> Vec<(TagFilter, String, usize)> {
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let mut groups = vec![(TagFilter::All, tr("All").to_string(), entries.len())];
+        let mut by_lower: BTreeMap<String, (String, usize)> = BTreeMap::new();
+        let mut untagged = 0usize;
+        for entry in entries {
+            let tags = entry.tags();
+            if tags.is_empty() {
+                untagged += 1;
+            } else {
+                for tag in tags {
+                    let key = tag.to_lowercase();
+                    by_lower
+                        .entry(key)
+                        .and_modify(|(_, count)| *count += 1)
+                        .or_insert((tag, 1));
+                }
+            }
+        }
+        for (_, (display, count)) in by_lower {
+            groups.push((TagFilter::Tag(display.clone()), display, count));
+        }
+        if untagged > 0 {
+            groups.push((TagFilter::Untagged, tr("Untagged").to_string(), untagged));
+        }
+        groups
+    }
+
+    fn cycle_tag_filter(open: &mut Open, forward: bool) {
+        let groups = Self::tag_groups(&open.vault.entries);
+        if groups.len() <= 1 {
+            return;
+        }
+        let current = groups
+            .iter()
+            .position(|(filter, _, _)| filter.matches(&open.tag_filter))
+            .unwrap_or(0);
+        let next = if forward {
+            (current + 1) % groups.len()
+        } else {
+            (current + groups.len() - 1) % groups.len()
+        };
+        open.set_tag_filter(groups[next].0.clone());
+    }
+
+    fn toggle_or_ask_note(&mut self) {
+        let Some(open) = self.open_mut() else { return };
+        let Some(entry_index) = Self::selected(open) else {
+            return;
+        };
+        if open
+            .revealed
+            .as_ref()
+            .is_some_and(|r| r.entry_index == entry_index)
+        {
+            open.clear_revealed();
+            return;
+        }
+        open.clear_revealed();
+        open.prompt = Some(Prompt::NotePassphrase {
+            entry_index,
+            goal: NoteGoal::Reveal,
+            input: Input::secret(),
+        });
+    }
+
+    fn start_edit_note(&mut self) {
+        let Some(open) = self.open_mut() else { return };
+        let Some(entry_index) = Self::selected(open) else {
+            return;
+        };
+        if open
+            .revealed
+            .as_ref()
+            .is_some_and(|r| r.entry_index == entry_index)
+        {
+            let current = open.vault.entries[entry_index]
+                .note()
+                .unwrap_or_else(|| Zeroizing::new(String::new()));
+            open.prompt = Some(Prompt::EditNote {
+                entry_index,
+                input: Input::with_text(&current),
+            });
+        } else {
+            open.clear_revealed();
+            open.prompt = Some(Prompt::NotePassphrase {
+                entry_index,
+                goal: NoteGoal::Edit,
+                input: Input::secret(),
+            });
+        }
+    }
+
+    /// Runs manual vault passphrase verification on a background thread (never consulting OS keyring).
+    fn start_note_verify(
+        &mut self,
+        entry_index: usize,
+        goal: NoteGoal,
+        passphrase: Zeroizing<String>,
+    ) {
+        let Some(open) = self.open_mut() else { return };
+        let seal = open.vault.key().clone();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let result = seal
+                .verify_passphrase(&passphrase)
+                .map_err(VaultError::from);
+            let _ = tx.send(NoteVerifyResult {
+                entry_index,
+                goal,
+                result,
+            });
+        });
+        open.verifying = Some(rx);
+        self.say(t!("verifying passphrase…"));
+    }
+
+    fn finish_note_verify(&mut self, outcome: NoteVerifyResult) {
+        match outcome.result {
+            Ok(()) => {
+                let Some(open) = self.open_mut() else { return };
+                if Self::selected(open) != Some(outcome.entry_index)
+                    || outcome.entry_index >= open.vault.entries.len()
+                {
+                    open.clear_revealed();
+                    return;
+                }
+                let note = open.vault.entries[outcome.entry_index]
+                    .note()
+                    .unwrap_or_else(|| Zeroizing::new(String::new()));
+                open.revealed = Some(RevealedNote {
+                    entry_index: outcome.entry_index,
+                    text: note.clone(),
+                });
+                if outcome.goal == NoteGoal::Edit {
+                    open.prompt = Some(Prompt::EditNote {
+                        entry_index: outcome.entry_index,
+                        input: Input::with_text(&note),
+                    });
+                }
+                self.message = None;
+            }
+            Err(e) => {
+                if let Some(open) = self.open_mut() {
+                    open.clear_revealed();
+                }
+                self.warn(e.to_string());
+            }
+        }
+    }
+
+    fn copy_revealed_note(&mut self) {
+        let Some(open) = self.open_mut() else { return };
+        let Some(selected) = Self::selected(open) else {
+            return;
+        };
+        let Some(rev) = open.revealed.as_ref().filter(|r| r.entry_index == selected) else {
+            return;
+        };
+        if rev.text.trim().is_empty() {
+            self.warn(t!("this entry has no note"));
+            return;
+        }
+        let note = rev.text.clone();
+        let label = open.vault.entries[selected].label();
+        self.clipboard.set(&note);
+        self.say(t!("copied the note of {label}", label));
+    }
+
+    fn start_edit_tags(&mut self) {
+        let Some(open) = self.open_mut() else { return };
+        let Some(entry_index) = Self::selected(open) else {
+            return;
+        };
+        open.clear_revealed();
+        let current = open.vault.entries[entry_index].tags().join(", ");
+        open.prompt = Some(Prompt::EditTags {
+            entry_index,
+            input: Input::with_text(&current),
+        });
     }
 
     fn copy_selected(&mut self) {
@@ -430,6 +821,8 @@ impl OtpPane {
             return;
         }
         open.filter.clear();
+        open.tag_filter = TagFilter::All;
+        open.clear_revealed();
         open.cursor.selected = open.vault.entries.len() - 1;
         self.save();
         if total == 1 {
@@ -479,18 +872,25 @@ impl OtpPane {
         match prompt {
             Prompt::Filter => {
                 match key.code {
-                    KeyCode::Esc => open.filter.clear(),
+                    KeyCode::Esc => {
+                        open.filter.clear();
+                        open.cursor.selected = 0;
+                        open.sync_revealed();
+                    }
                     KeyCode::Enter | KeyCode::Up | KeyCode::Down => {
                         open.cursor.handle_key(key, Self::visible(open).len());
+                        open.sync_revealed();
                     }
                     KeyCode::Backspace => {
                         open.filter.pop();
                         open.cursor.selected = 0;
+                        open.sync_revealed();
                         open.prompt = Some(Prompt::Filter);
                     }
                     KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                         open.filter.push(c);
                         open.cursor.selected = 0;
+                        open.sync_revealed();
                         open.prompt = Some(Prompt::Filter);
                     }
                     _ => open.prompt = Some(Prompt::Filter),
@@ -554,12 +954,107 @@ impl OtpPane {
             }
             Prompt::Delete(i) => {
                 if key.code == KeyCode::Char('y') && i < open.vault.entries.len() {
+                    open.clear_revealed();
                     let gone = open.vault.entries.remove(i);
+                    open.normalize_tag_filter();
                     open.cursor.clamp(Self::visible(open).len());
                     self.save();
                     self.say(t!("deleted {label}", label = gone.label()));
                 } else {
                     self.say(t!("kept"));
+                }
+            }
+            Prompt::NotePassphrase {
+                entry_index,
+                goal,
+                mut input,
+            } => {
+                if enter {
+                    if input.text.is_empty() {
+                        self.warn(t!("enter the vault passphrase"));
+                        if let Some(open) = self.open_mut() {
+                            open.prompt = Some(Prompt::NotePassphrase {
+                                entry_index,
+                                goal,
+                                input,
+                            });
+                        }
+                    } else {
+                        let passphrase = input.text.clone();
+                        self.start_note_verify(entry_index, goal, passphrase);
+                    }
+                } else if !esc {
+                    input.key(key);
+                    open.prompt = Some(Prompt::NotePassphrase {
+                        entry_index,
+                        goal,
+                        input,
+                    });
+                }
+            }
+            Prompt::EditNote {
+                entry_index,
+                mut input,
+            } => {
+                if enter {
+                    let new_note = input.text.clone();
+                    if let Some(entry) = open.vault.entries.get_mut(entry_index) {
+                        entry.set_note(Some(&new_note));
+                        let updated = entry.note();
+                        let label = entry.label();
+                        let cleared = updated.is_none();
+                        match updated {
+                            Some(text) => {
+                                open.revealed = Some(RevealedNote { entry_index, text });
+                            }
+                            None => open.clear_revealed(),
+                        }
+                        if self.save() {
+                            if cleared {
+                                self.say(t!("cleared note for {label}", label));
+                            } else {
+                                self.say(t!("saved note for {label}", label));
+                            }
+                        }
+                    }
+                } else if !esc {
+                    input.key(key);
+                    open.prompt = Some(Prompt::EditNote { entry_index, input });
+                }
+            }
+            Prompt::EditTags {
+                entry_index,
+                mut input,
+            } => {
+                if enter {
+                    let raw = input.text.clone();
+                    let parsed: Vec<String> = raw
+                        .split([',', '，'])
+                        .map(|s| s.trim().trim_start_matches('#').trim().to_string())
+                        .collect();
+                    if let Some(entry) = open.vault.entries.get_mut(entry_index) {
+                        entry.set_tags(parsed);
+                        let has_tags = !entry.tags().is_empty();
+                        let label = entry.label();
+                        open.normalize_tag_filter();
+                        let visible = Self::visible(open);
+                        if let Some(pos) = visible.iter().position(|&idx| idx == entry_index) {
+                            open.cursor.selected = pos;
+                        } else {
+                            open.cursor.clamp(visible.len());
+                        }
+                        open.sync_revealed();
+                        if self.save() {
+                            if has_tags {
+                                self.say(t!("updated tags for {label}", label));
+                            } else {
+                                self.say(t!("cleared tags for {label}", label));
+                            }
+                        }
+                    }
+                } else if !esc {
+                    input.key(key);
+                    open.prompt = Some(Prompt::EditTags { entry_index, input });
                 }
             }
         }
@@ -569,12 +1064,20 @@ impl OtpPane {
         let Some(open) = self.open_mut() else {
             return Handled::No;
         };
+        if open.verifying.is_some() {
+            if key.code == KeyCode::Esc {
+                open.verifying = None;
+                self.say(t!("cancelled"));
+            }
+            return Handled::Yes;
+        }
         if open.prompt.is_some() {
             self.prompt_key(key);
             return Handled::Yes;
         }
         let count = Self::visible(open).len();
         if open.cursor.handle_key(key, count) {
+            open.sync_revealed();
             return Handled::Yes;
         }
         if key
@@ -585,36 +1088,75 @@ impl OtpPane {
         }
         match key.code {
             KeyCode::Enter | KeyCode::Char('c') => self.copy_selected(),
-            KeyCode::Char('/') => open.prompt = Some(Prompt::Filter),
-            KeyCode::Char('a') => open.prompt = Some(Prompt::Add(Input::default())),
+            KeyCode::Char('v') => self.toggle_or_ask_note(),
+            KeyCode::Char('e') => self.start_edit_note(),
+            KeyCode::Char('y') if open.revealed.is_some() => self.copy_revealed_note(),
+            KeyCode::Char('t') => self.start_edit_tags(),
+            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                Self::cycle_tag_filter(open, false);
+            }
+            KeyCode::Tab | KeyCode::Char(']') => Self::cycle_tag_filter(open, true),
+            KeyCode::BackTab | KeyCode::Char('[') => Self::cycle_tag_filter(open, false),
+            KeyCode::Char('/') => {
+                open.clear_revealed();
+                open.prompt = Some(Prompt::Filter);
+            }
+            KeyCode::Char('a') => {
+                open.clear_revealed();
+                open.prompt = Some(Prompt::Add(Input::default()));
+            }
             KeyCode::Char('i') => {
+                open.clear_revealed();
                 open.prompt = Some(Prompt::ImportPath(
                     Input::default(),
                     SuggestionList::default(),
-                ))
+                ));
             }
             KeyCode::Char('d') => {
                 if let Some(i) = Self::selected(open) {
+                    open.clear_revealed();
                     open.prompt = Some(Prompt::Delete(i));
                 }
             }
             KeyCode::Char('n') => self.next_counter(),
             KeyCode::Char('L') => self.lock_on_purpose(),
+            KeyCode::Esc if open.revealed.is_some() => {
+                open.clear_revealed();
+            }
             KeyCode::Esc if !open.filter.is_empty() => {
                 open.filter.clear();
                 open.cursor.selected = 0;
+                open.sync_revealed();
+            }
+            KeyCode::Esc if open.tag_filter != TagFilter::All => {
+                open.set_tag_filter(TagFilter::All);
             }
             _ => return Handled::No,
         }
         Handled::Yes
     }
 
-    /// The lines of the tab and the line of the selected entry.
-    fn lines(&self) -> (Vec<Line<'static>>, Option<usize>) {
+    /// Computes the pinned header and scrollable body lines along with mouse hit regions.
+    fn layout(&self) -> Layout {
         let dim = Style::default().fg(Color::DarkGray);
         let bold = Style::default().add_modifier(Modifier::BOLD);
-        let mut lines = Vec::new();
+        let mut header = Vec::new();
+        let mut body = Vec::new();
         let mut selected_line = None;
+        let mut entry_rows = Vec::new();
+        let mut revealed_end_line = None;
+        let mut tag_chips = Vec::new();
+        let mut note_hits = Vec::new();
+
+        let message_line = self.message.as_ref().map(|(text, problem)| {
+            let style = if *problem {
+                Style::default().fg(Color::Red)
+            } else {
+                Style::default().fg(Color::Green)
+            };
+            Line::styled(text.clone(), style)
+        });
+
         let ask = |lines: &mut Vec<Line<'static>>, q: &str, input: &Input| {
             lines.push(Line::from(vec![
                 Span::styled(format!("{q} "), bold),
@@ -624,98 +1166,184 @@ impl OtpPane {
         };
         match &self.state {
             State::NoPlace => {
-                lines.push(Line::raw(tr(
+                if let Some(msg) = message_line {
+                    body.push(msg);
+                }
+                body.push(Line::raw(tr(
                     "No data folder (set HOME or ROBOTOU_HOME), so there is nowhere to keep codes.",
                 )));
             }
             State::Create { first, again } => {
-                lines.push(Line::styled(tr("New 2FA vault"), bold));
-                lines.push(Line::styled(
+                if let Some(msg) = message_line {
+                    body.push(msg);
+                }
+                body.push(Line::styled(tr("New 2FA vault"), bold));
+                body.push(Line::styled(
                     tr("Codes are kept encrypted with this passphrase (Argon2id + XChaCha20). It cannot be recovered."),
                     dim,
                 ));
-                lines.push(Line::styled(
+                body.push(Line::styled(
                     tr("The vault is an Ente Auth encrypted export: Ente imports it with the same passphrase."),
                     dim,
                 ));
-                lines.push(Line::styled(
+                body.push(Line::styled(
                     tr("One passphrase for the 2FA and mail vaults: unlocking either unlocks both."),
                     dim,
                 ));
-                lines.push(Line::raw(""));
+                body.push(Line::raw(""));
                 match again {
-                    None => ask(&mut lines, tr("Choose a passphrase:"), first),
-                    Some(again) => ask(&mut lines, tr("Type it again:"), again),
+                    None => ask(&mut body, tr("Choose a passphrase:"), first),
+                    Some(again) => ask(&mut body, tr("Type it again:"), again),
                 }
             }
             State::Locked(input) => {
-                lines.push(Line::styled(tr("2FA vault — locked"), bold));
-                if let Some(path) = &self.path {
-                    lines.push(Line::styled(path.display().to_string(), dim));
+                if let Some(msg) = message_line {
+                    body.push(msg);
                 }
-                lines.push(Line::raw(""));
+                body.push(Line::styled(tr("2FA vault — locked"), bold));
+                if let Some(path) = &self.path {
+                    body.push(Line::styled(path.display().to_string(), dim));
+                }
+                body.push(Line::raw(""));
                 if self.keyring.recall_state() == Recall::Running {
-                    lines.push(Line::styled(
+                    body.push(Line::styled(
                         tr("Opening with the remembered passphrase…"),
                         dim,
                     ));
                 } else {
-                    ask(&mut lines, tr("Passphrase:"), input);
+                    ask(&mut body, tr("Passphrase:"), input);
                 }
             }
-            State::Unlocking(..) => lines.push(Line::styled(tr("Unlocking…"), bold)),
+            State::Unlocking(..) => {
+                if let Some(msg) = message_line {
+                    body.push(msg);
+                }
+                body.push(Line::styled(tr("Unlocking…"), bold));
+            }
             State::Open(open) => {
                 let now = (self.now)();
-                match &open.prompt {
-                    Some(Prompt::Filter) => {
-                        lines.push(Line::from(vec![
-                            Span::styled("/", bold),
-                            Span::raw(open.filter.clone()),
-                            robotou_core::caret::bar(dim),
-                            Span::styled(format!("  {}", tr("Enter keeps it, Esc clears it")), dim),
-                        ]));
-                    }
-                    Some(Prompt::Add(input)) => {
-                        ask(&mut lines, tr("Add (otpauth:// URI or setup key):"), input);
-                    }
-                    Some(Prompt::ImportPath(input, _)) => {
-                        ask(
-                            &mut lines,
-                            tr("Import file (Ente export, plain or encrypted; otpauth:// list):"),
-                            input,
-                        );
-                    }
-                    Some(Prompt::ImportPassword(_, input)) => {
-                        ask(&mut lines, tr("Password of the encrypted export:"), input);
-                    }
-                    Some(Prompt::Delete(i)) => {
-                        let ask = Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD);
-                        lines.push(Line::styled(
-                            tr("Delete this code? y deletes it, other keys keep it"),
-                            ask,
-                        ));
-                        if let Some(e) = open.vault.entries.get(*i) {
-                            lines.push(Line::styled(format!("  {}", e.label()), ask));
+                if let Some(msg) = message_line {
+                    header.push(msg);
+                }
+                let groups = Self::tag_groups(&open.vault.entries);
+                if !groups.is_empty() {
+                    let row = header.len();
+                    let mut spans = vec![Span::raw("  ")];
+                    let mut col: u16 = 2;
+                    for (idx, (filter, name, count)) in groups.into_iter().enumerate() {
+                        if idx > 0 {
+                            spans.push(Span::raw(" "));
+                            col = col.saturating_add(1);
                         }
+                        let active = filter.matches(&open.tag_filter);
+                        let chip = match &filter {
+                            TagFilter::Tag(_) if active => format!("[#{name} {count}]"),
+                            TagFilter::Tag(_) => format!("#{name} ({count})"),
+                            _ if active => format!("[{name} {count}]"),
+                            _ => format!("{name} ({count})"),
+                        };
+                        let w = robotou_core::cells::width(&chip) as u16;
+                        tag_chips.push(TagChipHit {
+                            row,
+                            col_start: col,
+                            col_end: col.saturating_add(w),
+                            filter,
+                        });
+                        col = col.saturating_add(w);
+                        let style = if active {
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            dim
+                        };
+                        spans.push(Span::styled(chip, style));
                     }
-                    None if !open.filter.is_empty() => {
-                        lines.push(Line::styled(
-                            t!("filter: {filter}", filter = open.filter),
-                            dim,
-                        ));
+                    header.push(Line::from(spans));
+                }
+                if open.verifying.is_some() {
+                    header.push(Line::styled(tr("Verifying passphrase…"), bold));
+                } else {
+                    match &open.prompt {
+                        Some(Prompt::Filter) => {
+                            header.push(Line::from(vec![
+                                Span::styled("/", bold),
+                                Span::raw(sanitize_single_line(&open.filter)),
+                                robotou_core::caret::bar(dim),
+                                Span::styled(
+                                    format!("  {}", tr("Enter keeps it, Esc clears it")),
+                                    dim,
+                                ),
+                            ]));
+                        }
+                        Some(Prompt::Add(input)) => {
+                            ask(&mut header, tr("Add (otpauth:// URI or setup key):"), input);
+                        }
+                        Some(Prompt::ImportPath(input, _)) => {
+                            ask(
+                                &mut header,
+                                tr("Import file (Ente export, plain or encrypted; otpauth:// list):"),
+                                input,
+                            );
+                        }
+                        Some(Prompt::ImportPassword(_, input)) => {
+                            ask(&mut header, tr("Password of the encrypted export:"), input);
+                        }
+                        Some(Prompt::Delete(i)) => {
+                            let ask_style = Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD);
+                            header.push(Line::styled(
+                                tr("Delete this code? y deletes it, other keys keep it"),
+                                ask_style,
+                            ));
+                            if let Some(e) = open.vault.entries.get(*i) {
+                                header.push(Line::styled(format!("  {}", e.label()), ask_style));
+                            }
+                        }
+                        Some(Prompt::NotePassphrase {
+                            entry_index,
+                            goal,
+                            input,
+                        }) => {
+                            if let Some(e) = open.vault.entries.get(*entry_index) {
+                                header.push(Line::styled(format!("  {}", e.label()), dim));
+                            }
+                            let heading = match goal {
+                                NoteGoal::Reveal => tr("Enter vault passphrase to view note:"),
+                                NoteGoal::Edit => tr("Enter vault passphrase to edit note:"),
+                            };
+                            ask(&mut header, heading, input);
+                        }
+                        Some(Prompt::EditNote { entry_index, input }) => {
+                            if let Some(e) = open.vault.entries.get(*entry_index) {
+                                header.push(Line::styled(format!("  {}", e.label()), dim));
+                            }
+                            ask(&mut header, tr("Note (empty clears):"), input);
+                        }
+                        Some(Prompt::EditTags { entry_index, input }) => {
+                            if let Some(e) = open.vault.entries.get(*entry_index) {
+                                header.push(Line::styled(format!("  {}", e.label()), dim));
+                            }
+                            ask(&mut header, tr("Tags (comma-separated):"), input);
+                        }
+                        None if !open.filter.is_empty() => {
+                            header.push(Line::styled(
+                                t!("filter: {filter}", filter = open.filter),
+                                dim,
+                            ));
+                        }
+                        None => {}
                     }
-                    None => {}
                 }
                 let visible = Self::visible(open);
                 if open.vault.entries.is_empty() {
-                    lines.push(Line::styled(
+                    body.push(Line::styled(
                         tr("No codes yet: i imports an Ente export or otpauth:// list, a adds one URI."),
                         dim,
                     ));
                 } else if visible.is_empty() {
-                    lines.push(Line::styled(tr("No code matches the filter."), dim));
+                    body.push(Line::styled(tr("No code matches the filter."), dim));
                 }
                 let width = visible
                     .iter()
@@ -724,23 +1352,115 @@ impl OtpPane {
                     .unwrap_or(0)
                     .min(40);
                 for (row, &i) in visible.iter().enumerate() {
+                    let line_row = body.len();
+                    entry_rows.push(line_row);
                     if row == open.cursor.selected {
-                        selected_line = Some(lines.len());
+                        selected_line = Some(line_row);
                     }
-                    lines.push(entry_line(&open.vault.entries[i], now, width));
+                    let (line, badge_cols) = entry_line(&open.vault.entries[i], now, width);
+                    body.push(line);
+                    if let Some((col_start, col_end)) = badge_cols {
+                        note_hits.push(NoteHit {
+                            row: line_row,
+                            col_start,
+                            col_end,
+                            action: NoteActionHit::Badge {
+                                row_index: row,
+                                entry_index: i,
+                            },
+                        });
+                    }
+                    if let Some(rev) = open
+                        .revealed
+                        .as_ref()
+                        .filter(|rev| row == open.cursor.selected && rev.entry_index == i)
+                    {
+                        let accent = Style::default().fg(Color::Yellow);
+                        body.push(Line::from(vec![
+                            Span::raw("    "),
+                            Span::styled(format!("┌─ {} ─", tr("Note (unlocked)")), accent),
+                        ]));
+                        if rev.text.trim().is_empty() {
+                            body.push(Line::from(vec![
+                                Span::raw("    "),
+                                Span::styled("│ ", accent),
+                                Span::styled(tr("(no note — press e to add)"), dim),
+                            ]));
+                        } else {
+                            for note_line in rev.text.lines() {
+                                let safe: String = note_line
+                                    .chars()
+                                    .map(|c| if c.is_control() { ' ' } else { c })
+                                    .collect();
+                                body.push(Line::from(vec![
+                                    Span::raw("    "),
+                                    Span::styled("│ ", accent),
+                                    Span::raw(safe),
+                                ]));
+                            }
+                        }
+                        let action_row = body.len();
+                        let prefix = "    └─ ";
+                        let copy_btn = format!("[y] {}", tr("Copy note"));
+                        let edit_btn = format!("[e] {}", tr("Edit note"));
+                        let hide_btn = format!("[Esc] {}", tr("Hide"));
+                        let mut col = robotou_core::cells::width(prefix) as u16;
+                        let copy_w = robotou_core::cells::width(&copy_btn) as u16;
+                        note_hits.push(NoteHit {
+                            row: action_row,
+                            col_start: col,
+                            col_end: col.saturating_add(copy_w),
+                            action: NoteActionHit::Copy,
+                        });
+                        col = col.saturating_add(copy_w + 2);
+                        let edit_w = robotou_core::cells::width(&edit_btn) as u16;
+                        note_hits.push(NoteHit {
+                            row: action_row,
+                            col_start: col,
+                            col_end: col.saturating_add(edit_w),
+                            action: NoteActionHit::Edit,
+                        });
+                        col = col.saturating_add(edit_w + 2);
+                        let hide_w = robotou_core::cells::width(&hide_btn) as u16;
+                        note_hits.push(NoteHit {
+                            row: action_row,
+                            col_start: col,
+                            col_end: col.saturating_add(hide_w),
+                            action: NoteActionHit::Hide,
+                        });
+                        body.push(Line::from(vec![
+                            Span::raw("    "),
+                            Span::styled("└─ ", accent),
+                            Span::styled(copy_btn, Style::default().fg(Color::Cyan)),
+                            Span::raw("  "),
+                            Span::styled(edit_btn, Style::default().fg(Color::Cyan)),
+                            Span::raw("  "),
+                            Span::styled(hide_btn, dim),
+                        ]));
+                        revealed_end_line = Some(action_row);
+                    }
                 }
             }
         }
-        if let Some((text, problem)) = &self.message {
-            let style = if *problem {
-                Style::default().fg(Color::Red)
-            } else {
-                Style::default().fg(Color::Green)
-            };
-            lines.insert(0, Line::styled(text.clone(), style));
-            selected_line = selected_line.map(|l| l + 1);
+        Layout {
+            header,
+            tag_chips,
+            body,
+            selected_line,
+            entry_rows,
+            revealed_end_line,
+            note_hits,
         }
-        (lines, selected_line)
+    }
+
+    /// The lines of the tab and the line of the selected entry.
+    #[cfg(test)]
+    fn lines(&self) -> (Vec<Line<'static>>, Option<usize>) {
+        let layout = self.layout();
+        let header_len = layout.header.len();
+        let mut lines = layout.header;
+        lines.extend(layout.body);
+        (lines, layout.selected_line.map(|r| r + header_len))
     }
 
     #[cfg(test)]
@@ -748,14 +1468,14 @@ impl OtpPane {
         self.now = now;
     }
 
-    /// Waits for the key derivation or an import to finish (tests).
+    /// Waits for the key derivation, import, or passphrase verification to finish (tests).
     #[cfg(test)]
     fn settle(&mut self) {
         for _ in 0..500 {
             self.tick();
             let busy = match &self.state {
                 State::Unlocking(..) => true,
-                State::Open(open) => open.importing.is_some(),
+                State::Open(open) => open.importing.is_some() || open.verifying.is_some(),
                 _ => false,
             };
             if !busy {
@@ -801,28 +1521,69 @@ fn grouped(code: &str) -> String {
     format!("{a} {b}")
 }
 
-/// One entry: the code, the seconds left (red near the end), then the name.
-fn entry_line(entry: &Entry, now: u64, width: usize) -> Line<'static> {
+/// One entry: the code, the seconds left (red near the end), the name, any tags, and a subtle
+/// masked note indicator when a note exists (never showing the note's text).
+/// Returns the line and the column range `[start, end)` of the note indicator if present.
+fn entry_line(entry: &Entry, now: u64, width: usize) -> (Line<'static>, Option<(u16, u16)>) {
     let dim = Style::default().fg(Color::DarkGray);
     let code = Zeroizing::new(entry.params.code(now));
-    let left = match entry.params.remaining(now) {
-        Some(s) if s <= 5 => Span::styled(format!("{s:>3}s"), Style::default().fg(Color::Red)),
-        Some(s) => Span::styled(format!("{s:>3}s"), dim),
-        None => Span::styled(format!(" #{}", entry.params.counter), dim),
+    let code_str = format!("{:<11}", grouped(&code));
+    let (left_str, left_style) = match entry.params.remaining(now) {
+        Some(s) if s <= 5 => (format!("{s:>3}s"), Style::default().fg(Color::Red)),
+        Some(s) => (format!("{s:>3}s"), dim),
+        None => (format!(" #{}", entry.params.counter), dim),
     };
-    let label = robotou_core::cells::cut(&entry.label(), width);
-    Line::from(vec![
+    let tags = entry.tags();
+    let has_note = entry.has_note();
+    let raw_label = robotou_core::cells::cut(&entry.label(), width);
+    let label = if tags.is_empty() && !has_note {
+        raw_label
+    } else {
+        robotou_core::i18n::pad(&raw_label, width)
+    };
+    let mut col = (2
+        + robotou_core::cells::width(&code_str)
+        + robotou_core::cells::width(&left_str)
+        + 2
+        + robotou_core::cells::width(&label)) as u16;
+    let mut spans = vec![
         Span::raw("  "),
         Span::styled(
-            format!("{:<11}", grouped(&code)),
+            code_str,
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-        left,
+        Span::styled(left_str, left_style),
         Span::raw("  "),
         Span::raw(label),
-    ])
+    ];
+    if !tags.is_empty() {
+        spans.push(Span::raw("  "));
+        col = col.saturating_add(2);
+        let tag_style = Style::default().fg(Color::Magenta);
+        for (idx, tag) in tags.iter().enumerate() {
+            if idx > 0 {
+                spans.push(Span::raw(" "));
+                col = col.saturating_add(1);
+            }
+            let badge = format!("#{tag}");
+            col = col.saturating_add(robotou_core::cells::width(&badge) as u16);
+            spans.push(Span::styled(badge, tag_style));
+        }
+    }
+    let badge_cols = if has_note {
+        spans.push(Span::raw("  "));
+        col = col.saturating_add(2);
+        let badge = format!("🔒 {}", tr("Note"));
+        let w = robotou_core::cells::width(&badge) as u16;
+        let range = (col, col.saturating_add(w));
+        spans.push(Span::styled(badge, dim));
+        Some(range)
+    } else {
+        None
+    };
+    (Line::from(spans), badge_cols)
 }
 
 impl Pane for OtpPane {
@@ -841,16 +1602,15 @@ impl Pane for OtpPane {
         if part != robotou_core::ScrollbarPart::Otp {
             return;
         }
-        let (_, selected_line) = self.lines();
-        let Some(selected_line) = selected_line else {
+        let layout = self.layout();
+        if layout.selected_line.is_none() {
             return;
-        };
+        }
         let Some(open) = self.open_mut() else {
             return;
         };
-        let base = selected_line.saturating_sub(open.cursor.selected);
-        let rows = rows_from(base, Self::visible(open).len());
-        set_first(&mut open.cursor, first, &rows);
+        set_first(&mut open.cursor, first, &layout.entry_rows);
+        open.sync_revealed();
     }
 
     fn render(
@@ -865,37 +1625,60 @@ impl Pane for OtpPane {
             self.keyring.recall(self.vaults());
         }
         self.drawn_second = (self.now)();
-        let (lines, selected) = self.lines();
-        let total = lines.len();
+        let layout = self.layout();
+        let header_height = (layout.header.len() as u16).min(area.height);
+        let header_area = Rect::new(area.x, area.y, area.width, header_height);
+        let body_area = Rect::new(
+            area.x,
+            area.y.saturating_add(header_height),
+            area.width,
+            area.height.saturating_sub(header_height),
+        );
+        if header_height > 0 {
+            Paragraph::new(layout.header).render(header_area, buf);
+        }
+        let total = layout.body.len();
         let first = match &self.state {
             State::Open(open) => open.cursor.top,
             _ => 0,
         };
-        let position = robotou_core::ScrollPosition::new(total, area.height as usize, first);
-        let content = robotou_core::scrollbar::content_area(area, position.total > position.shown);
-        match (selected, self.open_mut()) {
-            (Some(row), Some(open)) => render_rows(content, buf, lines, row, &mut open.cursor),
-            _ => render_text(content, buf, lines),
+        let position = robotou_core::ScrollPosition::new(total, body_area.height as usize, first);
+        let list_content =
+            robotou_core::scrollbar::content_area(body_area, position.total > position.shown);
+        if body_area.height > 0 {
+            match (layout.selected_line, self.open_mut()) {
+                (Some(row), Some(open)) => {
+                    let page = list_content.height.max(1) as usize;
+                    if let Some(end) = layout
+                        .revealed_end_line
+                        .filter(|&end| end >= open.cursor.top + page)
+                    {
+                        open.cursor.top = (end + 1).saturating_sub(page).min(row);
+                    }
+                    render_rows(list_content, buf, layout.body, row, &mut open.cursor);
+                }
+                _ => render_text(list_content, buf, layout.body),
+            }
         }
-        let cursor = robotou_core::caret::position(buf, content);
+        let cursor = robotou_core::caret::position(buf, area);
         if let (Some(cursor), Some(open)) = (cursor, self.open_mut()) {
             if let Some(Prompt::ImportPath(_, suggestions)) = &mut open.prompt {
                 suggestions.render(
-                    content,
-                    Rect::new(content.x, cursor.y, content.width, 1),
-                    (content.x, content.y),
+                    area,
+                    Rect::new(area.x, cursor.y, area.width, 1),
+                    (area.x, area.y),
                     buf,
                 );
             }
         }
-        if selected.is_some() {
+        if layout.selected_line.is_some() && body_area.height > 0 {
             let first = match &self.state {
                 State::Open(open) => open.cursor.top,
                 _ => 0,
             };
             if let Some(region) = robotou_core::scrollbar::draw(
-                area,
-                robotou_core::ScrollPosition::new(total, area.height as usize, first),
+                body_area,
+                robotou_core::ScrollPosition::new(total, body_area.height as usize, first),
                 robotou_core::ScrollbarPart::Otp,
                 self.content.get(),
                 focused,
@@ -969,7 +1752,8 @@ impl Pane for OtpPane {
         }
     }
 
-    /// The codes take clicks and the wheel while no prompt is open; a double click copies.
+    /// The codes, tag chips, and note controls take clicks while no prompt is open; a double
+    /// click on an entry copies its code.
     fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
         if let Some(open) = self.open_mut() {
             if let Some(Prompt::ImportPath(input, suggestions)) = &mut open.prompt {
@@ -984,16 +1768,98 @@ impl Pane for OtpPane {
                 }
             }
         }
-        let (_, selected_line) = self.lines();
-        let Some(open) = self.open_mut() else {
-            return Handled::No;
+        let layout = self.layout();
+        let top = match &self.state {
+            State::Open(open) if open.prompt.is_none() && open.verifying.is_none() => {
+                open.cursor.top
+            }
+            _ => return Handled::No,
         };
-        let (Some(line), None) = (selected_line, &open.prompt) else {
+        let header_rows = layout.header.len();
+        let ev_row = usize::from(ev.row);
+        if ev.kind == MouseEventKind::Down(MouseButton::Left) {
+            if ev_row < header_rows {
+                if let Some(chip) = layout
+                    .tag_chips
+                    .iter()
+                    .find(|c| c.row == ev_row && ev.column >= c.col_start && ev.column < c.col_end)
+                {
+                    let filter = chip.filter.clone();
+                    if let Some(open) = self.open_mut() {
+                        open.set_tag_filter(filter);
+                    }
+                    self.last_key = Instant::now();
+                    self.keyring.touch();
+                    return Handled::Yes;
+                }
+                return Handled::No;
+            }
+            let logical_body_row = top + (ev_row - header_rows);
+            if let Some(hit) = layout.note_hits.iter().find(|h| {
+                h.row == logical_body_row && ev.column >= h.col_start && ev.column < h.col_end
+            }) {
+                let action = hit.action.clone();
+                self.last_key = Instant::now();
+                self.keyring.touch();
+                match action {
+                    NoteActionHit::Badge {
+                        row_index,
+                        entry_index,
+                    } => {
+                        if let Some(open) = self.open_mut() {
+                            open.cursor.selected = row_index;
+                            open.sync_revealed();
+                            if open
+                                .revealed
+                                .as_ref()
+                                .is_some_and(|r| r.entry_index == entry_index)
+                            {
+                                open.clear_revealed();
+                            } else {
+                                open.clear_revealed();
+                                open.prompt = Some(Prompt::NotePassphrase {
+                                    entry_index,
+                                    goal: NoteGoal::Reveal,
+                                    input: Input::secret(),
+                                });
+                            }
+                        }
+                    }
+                    NoteActionHit::Copy => self.copy_revealed_note(),
+                    NoteActionHit::Edit => self.start_edit_note(),
+                    NoteActionHit::Hide => {
+                        if let Some(open) = self.open_mut() {
+                            open.clear_revealed();
+                        }
+                    }
+                }
+                return Handled::Yes;
+            }
+        }
+        if layout.selected_line.is_none() {
             return Handled::No;
+        }
+        let body_ev = match ev.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => ev,
+            _ if ev_row >= header_rows => MouseEvent {
+                row: (ev_row - header_rows) as u16,
+                ..ev
+            },
+            _ => return Handled::No,
         };
-        // The codes are drawn one per row, the selected one at `line`.
-        let rows = rows_from(line - open.cursor.selected, Self::visible(open).len());
-        match open.cursor.mouse(&ev, ctx.double_click(), &rows) {
+        let mouse = {
+            let Some(open) = self.open_mut() else {
+                return Handled::No;
+            };
+            let result = open
+                .cursor
+                .mouse(&body_ev, ctx.double_click(), &layout.entry_rows);
+            if result.is_some() {
+                open.sync_revealed();
+            }
+            result
+        };
+        match mouse {
             Some(ListMouse::Activate) => self.handle_key(enter(), ctx),
             Some(ListMouse::Moved) => {
                 self.last_key = Instant::now();
@@ -1031,8 +1897,11 @@ impl Pane for OtpPane {
                         vault,
                         cursor: ListCursor::default(),
                         filter: String::new(),
+                        tag_filter: TagFilter::All,
                         prompt: None,
                         importing: None,
+                        verifying: None,
+                        revealed: None,
                     }));
                     self.last_key = Instant::now();
                     match errors.first() {
@@ -1076,6 +1945,26 @@ impl Pane for OtpPane {
                 }
             }
         }
+        let verified = self
+            .open_mut()
+            .and_then(|open| match open.verifying.as_ref()?.try_recv() {
+                Ok(outcome) => {
+                    open.verifying = None;
+                    Some(Ok(outcome))
+                }
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    open.verifying = None;
+                    Some(Err(()))
+                }
+            });
+        if let Some(res) = verified {
+            match res {
+                Ok(outcome) => self.finish_note_verify(outcome),
+                Err(()) => self.warn(t!("verification stopped unexpectedly")),
+            }
+            dirty = true;
+        }
         if matches!(self.state, State::Open(_)) {
             if self.keyring.idle() >= AUTO_LOCK {
                 self.lock();
@@ -1089,7 +1978,13 @@ impl Pane for OtpPane {
 
     fn wants_esc(&self) -> bool {
         match &self.state {
-            State::Open(open) => open.prompt.is_some() || !open.filter.is_empty(),
+            State::Open(open) => {
+                open.prompt.is_some()
+                    || open.verifying.is_some()
+                    || open.revealed.is_some()
+                    || !open.filter.is_empty()
+                    || open.tag_filter != TagFilter::All
+            }
             State::Create { again, .. } => again.is_some(),
             _ => false,
         }
@@ -1097,30 +1992,49 @@ impl Pane for OtpPane {
 
     fn hints(&self) -> Vec<(String, String)> {
         let pairs: &[(&str, &str)] = match &self.state {
-            State::Open(open) => match open.prompt {
-                Some(Prompt::Delete(_)) => &[("y", "delete"), ("other", "keep")],
-                Some(Prompt::ImportPath(_, ref suggestions)) if suggestions.is_open() => &[
-                    ("↑↓", "choose"),
-                    ("Tab", "fill in"),
-                    ("Enter", "choose"),
-                    ("Esc", "close"),
-                ],
-                Some(Prompt::ImportPath(..)) => &[
-                    ("Ctrl+Space", "complete"),
-                    ("Enter", "ok"),
-                    ("Esc", "cancel"),
-                ],
-                Some(_) => &[("Enter", "ok"), ("Esc", "cancel")],
-                None => &[
-                    ("Enter", "copy"),
-                    ("/", "filter"),
-                    ("a", "add"),
-                    ("i", "import"),
-                    ("d", "delete"),
-                    ("n", "next (HOTP)"),
-                    ("L", "lock"),
-                ],
-            },
+            State::Open(open) => {
+                if open.verifying.is_some() {
+                    &[("Esc", "cancel")]
+                } else {
+                    match open.prompt {
+                        Some(Prompt::Delete(_)) => &[("y", "delete"), ("other", "keep")],
+                        Some(Prompt::ImportPath(_, ref suggestions)) if suggestions.is_open() => &[
+                            ("↑↓", "choose"),
+                            ("Tab", "fill in"),
+                            ("Enter", "choose"),
+                            ("Esc", "close"),
+                        ],
+                        Some(Prompt::ImportPath(..)) => &[
+                            ("Ctrl+Space", "complete"),
+                            ("Enter", "ok"),
+                            ("Esc", "cancel"),
+                        ],
+                        Some(_) => &[("Enter", "ok"), ("Esc", "cancel")],
+                        None if open.revealed.is_some() => &[
+                            ("y", "copy note"),
+                            ("e", "edit note"),
+                            ("Esc", "hide note"),
+                            ("Enter", "copy"),
+                            ("t", "tags"),
+                            ("Tab", "group"),
+                            ("L", "lock"),
+                        ],
+                        None => &[
+                            ("Enter", "copy"),
+                            ("v", "note"),
+                            ("e", "edit note"),
+                            ("t", "tags"),
+                            ("Tab", "group"),
+                            ("/", "filter"),
+                            ("a", "add"),
+                            ("i", "import"),
+                            ("d", "delete"),
+                            ("n", "next (HOTP)"),
+                            ("L", "lock"),
+                        ],
+                    }
+                }
+            }
             State::Locked(_) | State::Create { .. } => &[("Enter", "ok")],
             _ => &[],
         };
@@ -1543,5 +2457,636 @@ mod tests {
         enter(&mut p);
         p.settle();
         assert!(text(&p).contains("A (a)"), "{}", text(&p));
+    }
+
+    const WITH_NOTES_AND_TAGS: &str = concat!(
+        "otpauth://totp/Example:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example&codeDisplay=%7B%22note%22%3A%22ALICE_SECRET_RECOVERY%22%2C%22tags%22%3A%5B%22work%22%2C%22cloud%22%5D%7D\n",
+        "otpauth://totp/GitHub:bob?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=GitHub&codeDisplay=%7B%22note%22%3A%22BOB_PRIVATE_NOTE%22%2C%22tags%22%3A%5B%22work%22%5D%7D\n",
+        "otpauth://hotp/Bank:dave?secret=MFRGGZDFMZTWQ2LK&issuer=Bank&counter=5\n",
+    );
+
+    fn unlocked_rich(dir: &std::path::Path) -> OtpPane {
+        let mut p = pane(dir);
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        p.settle();
+        let file = dir.join("rich.txt");
+        std::fs::write(&file, WITH_NOTES_AND_TAGS).unwrap();
+        typed(&mut p, "i");
+        p.run_command("otp.paste", &[file.display().to_string()], &mut Ctx::new());
+        enter(&mut p);
+        p.settle();
+        p
+    }
+
+    fn click(row: u16, col: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn note_hidden_by_default_even_after_keyring_auto_unlock_and_gated_by_passphrase() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(Remembered::default());
+        let keyring = Keyring::new();
+        keyring.set_store(store.clone());
+
+        // First run: create vault, import entries with notes & tags, remember passphrase.
+        let mut first = pane(dir.path()).sharing(keyring, None);
+        typed(&mut first, "long passphrase");
+        enter(&mut first);
+        typed(&mut first, "long passphrase");
+        enter(&mut first);
+        first.settle();
+        let file = dir.path().join("rich.txt");
+        std::fs::write(&file, WITH_NOTES_AND_TAGS).unwrap();
+        typed(&mut first, "i");
+        first.run_command("otp.paste", &[file.display().to_string()], &mut Ctx::new());
+        enter(&mut first);
+        first.settle();
+        until(&mut first, "remembered", |_| {
+            store.0.lock().unwrap().is_some()
+        });
+
+        // Second run: auto-unlocks via keyring, yet notes stay strictly hidden!
+        let keyring2 = Keyring::new();
+        keyring2.set_store(store.clone());
+        let mut next = pane(dir.path()).sharing(keyring2, None);
+        until(&mut next, "auto-unlocked", |p| {
+            matches!(p.state, State::Open(_))
+        });
+
+        let view = text(&next);
+        assert!(view.contains("🔒 Note"), "masked indicator shown: {view}");
+        assert!(
+            !view.contains("ALICE_SECRET_RECOVERY"),
+            "first note must be hidden by default: {view}"
+        );
+        assert!(
+            !view.contains("BOB_PRIVATE_NOTE"),
+            "second note must be hidden by default: {view}"
+        );
+
+        // Wrong passphrase keeps note hidden.
+        typed(&mut next, "v");
+        assert!(text(&next).contains("Enter vault passphrase to view note:"));
+        typed(&mut next, "wrong pass");
+        assert!(
+            !text(&next).contains("wrong pass"),
+            "passphrase input must be masked"
+        );
+        enter(&mut next);
+        next.settle();
+        let after_wrong = text(&next);
+        assert!(after_wrong.contains("wrong password"), "{after_wrong}");
+        assert!(!after_wrong.contains("ALICE_SECRET_RECOVERY"));
+
+        // Correct passphrase reveals ONLY the selected entry's note.
+        typed(&mut next, "v");
+        typed(&mut next, "long passphrase");
+        assert!(!text(&next).contains("long passphrase"));
+        enter(&mut next);
+        next.settle();
+        let revealed = text(&next);
+        assert!(revealed.contains("ALICE_SECRET_RECOVERY"), "{revealed}");
+        assert!(
+            !revealed.contains("BOB_PRIVATE_NOTE"),
+            "other entry's note must remain hidden: {revealed}"
+        );
+    }
+
+    #[test]
+    fn revealed_note_auto_hides_on_navigation_esc_tag_filter_and_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked_rich(dir.path());
+
+        let reveal_current = |p: &mut OtpPane| {
+            typed(p, "v");
+            typed(p, "long passphrase");
+            enter(p);
+            p.settle();
+        };
+
+        // Reveal on entry 0, then move Down -> immediately hidden.
+        reveal_current(&mut p);
+        assert!(text(&p).contains("ALICE_SECRET_RECOVERY"));
+        p.handle_key(key(KeyCode::Down), &mut Ctx::new());
+        assert!(
+            !text(&p).contains("ALICE_SECRET_RECOVERY"),
+            "switching entry must auto-hide note"
+        );
+        assert!(!text(&p).contains("BOB_PRIVATE_NOTE"));
+
+        // Move back Up, reveal, then press Esc -> immediately hidden.
+        p.handle_key(key(KeyCode::Up), &mut Ctx::new());
+        reveal_current(&mut p);
+        assert!(text(&p).contains("ALICE_SECRET_RECOVERY"));
+        assert!(p.wants_esc());
+        p.handle_key(key(KeyCode::Esc), &mut Ctx::new());
+        assert!(!text(&p).contains("ALICE_SECRET_RECOVERY"));
+
+        // Reveal, then change tag filter -> immediately hidden.
+        reveal_current(&mut p);
+        assert!(text(&p).contains("ALICE_SECRET_RECOVERY"));
+        p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
+        assert!(
+            !text(&p).contains("ALICE_SECRET_RECOVERY"),
+            "changing tag filter must hide revealed note"
+        );
+
+        // Return to All, reveal, then lock with L -> wiped; unlocking again keeps it hidden.
+        p.handle_key(key(KeyCode::Esc), &mut Ctx::new());
+        reveal_current(&mut p);
+        assert!(text(&p).contains("ALICE_SECRET_RECOVERY"));
+        typed(&mut p, "L");
+        assert!(text(&p).contains("locked"));
+        assert!(!text(&p).contains("ALICE_SECRET_RECOVERY"));
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        p.settle();
+        assert!(!text(&p).contains("ALICE_SECRET_RECOVERY"));
+
+        // AUTO_LOCK (lock()) also clears revealed note.
+        reveal_current(&mut p);
+        assert!(text(&p).contains("ALICE_SECRET_RECOVERY"));
+        p.lock();
+        assert!(!text(&p).contains("ALICE_SECRET_RECOVERY"));
+    }
+
+    #[test]
+    fn copy_edit_add_and_clear_note_persists_to_encrypted_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked_rich(dir.path());
+
+        // Reveal entry 0's note and copy it with `y`.
+        typed(&mut p, "v");
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        p.settle();
+        typed(&mut p, "y");
+        assert_eq!(p.clipboard.get().as_deref(), Some("ALICE_SECRET_RECOVERY"));
+
+        // Edit revealed note directly with `e`.
+        typed(&mut p, "e");
+        p.handle_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &mut Ctx::new(),
+        );
+        typed(&mut p, "NEW_RECOVERY_9999");
+        enter(&mut p);
+        let after_edit = text(&p);
+        assert!(after_edit.contains("saved note"), "{after_edit}");
+        assert!(after_edit.contains("NEW_RECOVERY_9999"), "{after_edit}");
+
+        // Verify disk file is encrypted and never contains plaintext note.
+        let disk = std::fs::read_to_string(dir.path().join("otp/codes.json")).unwrap();
+        assert!(!disk.contains("NEW_RECOVERY_9999"));
+
+        // Adding a note to entry 2 (which has no note) via `e` requires passphrase verification.
+        p.handle_key(key(KeyCode::Down), &mut Ctx::new());
+        p.handle_key(key(KeyCode::Down), &mut Ctx::new());
+        typed(&mut p, "e");
+        assert!(text(&p).contains("Enter vault passphrase to edit note:"));
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        p.settle();
+        assert!(text(&p).contains("Note (empty clears):"));
+        typed(&mut p, "BANK_PIN_HINT");
+        enter(&mut p);
+        assert!(text(&p).contains("BANK_PIN_HINT"));
+
+        // Lock and reopen: persisted notes survive and remain hidden until unlocked.
+        typed(&mut p, "L");
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        p.settle();
+        assert!(!text(&p).contains("NEW_RECOVERY_9999"));
+        assert!(!text(&p).contains("BANK_PIN_HINT"));
+
+        typed(&mut p, "v");
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        p.settle();
+        assert!(text(&p).contains("NEW_RECOVERY_9999"));
+
+        // Clearing the note removes it from the vault.
+        typed(&mut p, "e");
+        p.handle_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &mut Ctx::new(),
+        );
+        enter(&mut p);
+        assert!(text(&p).contains("cleared note"));
+        assert!(!text(&p).contains("NEW_RECOVERY_9999"));
+    }
+
+    #[test]
+    fn tag_grouping_filtering_keyboard_and_mouse_and_note_clicks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked_rich(dir.path());
+        shown(&mut p);
+
+        let initial = text(&p);
+        assert!(initial.contains("[All 3]"), "{initial}");
+        assert!(initial.contains("#cloud (1)"), "{initial}");
+        assert!(initial.contains("#work (2)"), "{initial}");
+        assert!(initial.contains("Untagged (1)"), "{initial}");
+        assert!(initial.contains("#work #cloud"), "{initial}");
+
+        // Keyboard cycling: Tab -> #cloud -> #work -> Untagged -> All.
+        p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
+        let cloud = text(&p);
+        assert!(cloud.contains("[#cloud 1]"), "{cloud}");
+        assert!(cloud.contains("Example (alice@example.com)"));
+        assert!(!cloud.contains("GitHub (bob)"));
+        assert!(!cloud.contains("Bank (dave)"));
+
+        p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
+        let work = text(&p);
+        assert!(work.contains("[#work 2]"), "{work}");
+        assert!(work.contains("Example (alice@example.com)"));
+        assert!(work.contains("GitHub (bob)"));
+        assert!(!work.contains("Bank (dave)"));
+
+        p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
+        let untagged = text(&p);
+        assert!(untagged.contains("[Untagged 1]"), "{untagged}");
+        assert!(untagged.contains("Bank (dave)"));
+        assert!(!untagged.contains("Example"));
+
+        // Shift+Tab (BackTab) moves back to #work.
+        p.handle_key(
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+            &mut Ctx::new(),
+        );
+        assert!(text(&p).contains("[#work 2]"));
+
+        // Mouse click on `Untagged` chip switches filter directly.
+        shown(&mut p);
+        let layout = p.layout();
+        let untagged_chip = layout
+            .tag_chips
+            .iter()
+            .find(|c| c.filter == TagFilter::Untagged)
+            .expect("Untagged chip");
+        let handled = p.handle_mouse(
+            click(untagged_chip.row as u16, untagged_chip.col_start),
+            &mut Ctx::new(),
+        );
+        assert_eq!(handled, Handled::Yes);
+        assert!(text(&p).contains("[Untagged 1]"));
+
+        // Mouse click on `All` chip returns to all entries.
+        let layout = p.layout();
+        let all_chip = layout
+            .tag_chips
+            .iter()
+            .find(|c| c.filter == TagFilter::All)
+            .expect("All chip");
+        p.handle_mouse(
+            click(all_chip.row as u16, all_chip.col_start),
+            &mut Ctx::new(),
+        );
+        assert!(text(&p).contains("[All 3]"));
+
+        // Mouse click on `🔒 Note` badge of entry 1 (GitHub) opens passphrase prompt for entry 1.
+        let layout = p.layout();
+        let bob_badge = layout
+            .note_hits
+            .iter()
+            .find(|h| {
+                matches!(
+                    h.action,
+                    NoteActionHit::Badge {
+                        row_index: 1,
+                        entry_index: 1
+                    }
+                )
+            })
+            .expect("Bob note badge");
+        p.handle_mouse(
+            click(
+                (layout.header.len() + bob_badge.row) as u16,
+                bob_badge.col_start,
+            ),
+            &mut Ctx::new(),
+        );
+        assert!(text(&p).contains("Enter vault passphrase to view note:"));
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        p.settle();
+        assert!(text(&p).contains("BOB_PRIVATE_NOTE"));
+
+        // Click `[y] Copy note`, then `[Esc] Hide`.
+        let layout = p.layout();
+        let copy_hit = layout
+            .note_hits
+            .iter()
+            .find(|h| h.action == NoteActionHit::Copy)
+            .expect("Copy button");
+        p.handle_mouse(
+            click(
+                (layout.header.len() + copy_hit.row) as u16,
+                copy_hit.col_start,
+            ),
+            &mut Ctx::new(),
+        );
+        assert_eq!(p.clipboard.get().as_deref(), Some("BOB_PRIVATE_NOTE"));
+
+        let layout = p.layout();
+        let hide_hit = layout
+            .note_hits
+            .iter()
+            .find(|h| h.action == NoteActionHit::Hide)
+            .expect("Hide button");
+        p.handle_mouse(
+            click(
+                (layout.header.len() + hide_hit.row) as u16,
+                hide_hit.col_start,
+            ),
+            &mut Ctx::new(),
+        );
+        assert!(!text(&p).contains("BOB_PRIVATE_NOTE"));
+    }
+
+    #[test]
+    fn search_matches_issuer_account_and_tags_and_never_leaks_hidden_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked_rich(dir.path());
+
+        // Searching hidden note text returns zero matches.
+        typed(&mut p, "/ALICE_SECRET");
+        enter(&mut p);
+        let no_leak = text(&p);
+        assert!(no_leak.contains("No code matches the filter."), "{no_leak}");
+        assert!(!no_leak.contains("Example (alice@example.com)"));
+
+        // Clear filter, search by tag name (`cloud`) and `#tag` (`#cloud`).
+        p.handle_key(key(KeyCode::Esc), &mut Ctx::new());
+        typed(&mut p, "/cloud");
+        enter(&mut p);
+        let by_tag = text(&p);
+        assert!(by_tag.contains("Example (alice@example.com)"), "{by_tag}");
+        assert!(!by_tag.contains("GitHub (bob)"));
+        assert!(!by_tag.contains("Bank (dave)"));
+
+        p.handle_key(key(KeyCode::Esc), &mut Ctx::new());
+        typed(&mut p, "/#work");
+        enter(&mut p);
+        let by_hash = text(&p);
+        assert!(by_hash.contains("Example (alice@example.com)"));
+        assert!(by_hash.contains("GitHub (bob)"));
+        assert!(!by_hash.contains("Bank (dave)"));
+    }
+
+    #[test]
+    fn in_tui_tag_editing_persists_to_vault_and_updates_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked_rich(dir.path());
+
+        // Select Bank (dave) (untagged) and assign normalized tags via `t`.
+        p.handle_key(key(KeyCode::Down), &mut Ctx::new());
+        p.handle_key(key(KeyCode::Down), &mut Ctx::new());
+        typed(&mut p, "t");
+        assert!(text(&p).contains("Tags (comma-separated):"));
+        typed(&mut p, " Finance, #ops , finance, ");
+        enter(&mut p);
+        let updated = text(&p);
+        assert!(
+            updated.contains("updated tags for Bank (dave)"),
+            "{updated}"
+        );
+        assert!(updated.contains("#Finance #ops"), "{updated}");
+        assert!(updated.contains("#Finance (1)"), "{updated}");
+        assert!(updated.contains("#ops (1)"), "{updated}");
+        assert!(
+            !updated.contains("Untagged"),
+            "all entries now have tags: {updated}"
+        );
+
+        // Lock and reopen: tags persist in encrypted vault.
+        typed(&mut p, "L");
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        p.settle();
+        let reopened = text(&p);
+        assert!(reopened.contains("#Finance #ops"), "{reopened}");
+        assert!(reopened.contains("#Finance (1)"), "{reopened}");
+
+        // Clear tags on Bank (dave): moves back to Untagged.
+        p.handle_key(key(KeyCode::Down), &mut Ctx::new());
+        p.handle_key(key(KeyCode::Down), &mut Ctx::new());
+        typed(&mut p, "t");
+        p.handle_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &mut Ctx::new(),
+        );
+        enter(&mut p);
+        let cleared = text(&p);
+        assert!(
+            cleared.contains("cleared tags for Bank (dave)"),
+            "{cleared}"
+        );
+        assert!(cleared.contains("Untagged (1)"), "{cleared}");
+    }
+
+    fn render_screen(p: &mut OtpPane, width: u16, height: u16) -> String {
+        let area = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(area);
+        p.render(area, &mut buf, true, &mut Vec::new());
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn editing_tags_with_t_immediately_clears_revealed_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked_rich(dir.path());
+
+        // Reveal entry 0's note.
+        typed(&mut p, "v");
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        p.settle();
+        assert!(text(&p).contains("ALICE_SECRET_RECOVERY"));
+
+        // Pressing `t` must immediately clear/hide the revealed note.
+        typed(&mut p, "t");
+        let view = text(&p);
+        assert!(view.contains("Tags (comma-separated):"), "{view}");
+        assert!(
+            !view.contains("ALICE_SECRET_RECOVERY"),
+            "t must immediately clear revealed note: {view}"
+        );
+
+        // Cancelling tag edit keeps the note hidden.
+        p.handle_key(key(KeyCode::Esc), &mut Ctx::new());
+        assert!(!text(&p).contains("ALICE_SECRET_RECOVERY"));
+    }
+
+    #[test]
+    fn pinned_header_keeps_prompts_tag_bar_and_errors_visible_when_scrolled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = pane(dir.path());
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        p.settle();
+
+        // Populate 25 entries, with tags and a note on entry #20 (0-based index 19 -> Service20).
+        let mut lines = String::new();
+        for n in 1..=25 {
+            let tag = if n % 5 == 0 { "ops" } else { "dev" };
+            lines.push_str(&format!(
+                "otpauth://totp/Service{n:02}:user{n}@ex.com?secret=JBSWY3DPEHPK3PXP&issuer=Service{n:02}&codeDisplay=%7B%22note%22%3A%22NOTE_{n:02}%22%2C%22tags%22%3A%5B%22{tag}%22%5D%7D\n"
+            ));
+        }
+        let file = dir.path().join("many.txt");
+        std::fs::write(&file, lines).unwrap();
+        typed(&mut p, "i");
+        p.run_command("otp.paste", &[file.display().to_string()], &mut Ctx::new());
+        enter(&mut p);
+        p.settle();
+
+        // Navigate down to entry #20 in a 10-row viewport.
+        render_screen(&mut p, 80, 10);
+        for _ in 0..19 {
+            p.handle_key(key(KeyCode::Down), &mut Ctx::new());
+        }
+        let scrolled = render_screen(&mut p, 80, 10);
+        assert!(
+            scrolled.contains("[All 25]"),
+            "tag bar pinned while scrolled: {scrolled}"
+        );
+        assert!(
+            scrolled.contains("Service20"),
+            "entry #20 visible in scrollable body: {scrolled}"
+        );
+
+        // Pressing `v` keeps the passphrase prompt visible in the 10-row viewport.
+        typed(&mut p, "v");
+        let prompt_v = render_screen(&mut p, 80, 10);
+        assert!(
+            prompt_v.contains("Enter vault passphrase to view note:"),
+            "v prompt must stay visible when scrolled: {prompt_v}"
+        );
+        assert!(prompt_v.contains("Service20"), "{prompt_v}");
+
+        // Wrong password error banner stays visible in the 10-row viewport.
+        typed(&mut p, "wrong");
+        enter(&mut p);
+        p.settle();
+        let err_screen = render_screen(&mut p, 80, 10);
+        assert!(
+            err_screen.contains("wrong password"),
+            "error banner must stay visible when scrolled: {err_screen}"
+        );
+
+        // Pressing `e` keeps the edit-note passphrase prompt visible.
+        typed(&mut p, "e");
+        let prompt_e = render_screen(&mut p, 80, 10);
+        assert!(
+            prompt_e.contains("Enter vault passphrase to edit note:"),
+            "e prompt must stay visible when scrolled: {prompt_e}"
+        );
+        p.handle_key(key(KeyCode::Esc), &mut Ctx::new());
+
+        // Pressing `t` keeps the tag edit prompt visible.
+        typed(&mut p, "t");
+        let prompt_t = render_screen(&mut p, 80, 10);
+        assert!(
+            prompt_t.contains("Tags (comma-separated):"),
+            "t prompt must stay visible when scrolled: {prompt_t}"
+        );
+        p.handle_key(key(KeyCode::Esc), &mut Ctx::new());
+
+        // Clicking a tag chip in the pinned header works while scrolled down.
+        let layout = p.layout();
+        let ops_chip = layout
+            .tag_chips
+            .iter()
+            .find(|c| matches!(&c.filter, TagFilter::Tag(t) if t == "ops"))
+            .expect("ops tag chip");
+        let handled = p.handle_mouse(
+            click(ops_chip.row as u16, ops_chip.col_start),
+            &mut Ctx::new(),
+        );
+        assert_eq!(handled, Handled::Yes);
+        let filtered = render_screen(&mut p, 80, 10);
+        assert!(filtered.contains("[#ops 5]"), "{filtered}");
+    }
+
+    #[test]
+    fn multiline_note_edit_sanitizes_control_chars_on_display_and_paste() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = pane(dir.path());
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        p.settle();
+
+        let uri = "otpauth://totp/Multi:me?secret=JBSWY3DPEHPK3PXP&issuer=Multi&codeDisplay=%7B%22note%22%3A%22first%20line%5Cnsecond%20line%5Cr%5Cnthird%20line%22%7D";
+        typed(&mut p, "a");
+        p.run_command("otp.paste", &[uri.to_string()], &mut Ctx::new());
+        enter(&mut p);
+
+        // Reveal and enter EditNote on the multiline note.
+        typed(&mut p, "e");
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        p.settle();
+
+        let layout = p.layout();
+        let prompt_line = layout
+            .header
+            .iter()
+            .map(ToString::to_string)
+            .find(|l| l.contains("Note (empty clears):"))
+            .expect("EditNote prompt line");
+        assert!(
+            prompt_line.contains("first line↵second line↵third line"),
+            "newlines displayed as ↵: {prompt_line:?}"
+        );
+        assert!(
+            !prompt_line.chars().any(|c| c.is_control()),
+            "rendered line must not contain raw control chars: {prompt_line:?}"
+        );
+
+        let screen = render_screen(&mut p, 100, 10);
+        assert!(
+            screen.contains("first line↵second line↵third line"),
+            "{screen}"
+        );
+
+        // Pasting multiline text into a single-line input collapses embedded CR/LF.
+        p.run_command("otp.paste", &["\textra\r\nmore\n".into()], &mut Ctx::new());
+        let after_paste = p
+            .layout()
+            .header
+            .iter()
+            .map(ToString::to_string)
+            .find(|l| l.contains("Note (empty clears):"))
+            .expect("EditNote prompt line");
+        assert!(
+            !after_paste.chars().any(|c| c.is_control()),
+            "pasted text must not emit raw control chars: {after_paste:?}"
+        );
+        assert!(after_paste.contains("extra more"), "{after_paste:?}");
     }
 }

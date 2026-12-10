@@ -143,6 +143,9 @@ fn chrome() -> BTreeSet<String> {
         },
     )));
     modes.push(Mode::Jobs(crate::jobs::JobsState::default()));
+    modes.push(Mode::Metrics(
+        crate::host_metrics::MetricsCardState::default(),
+    ));
     app.open_main_menu((0, 0));
     modes.push(std::mem::take(&mut app.mode));
     app.execute("workspace.pick", Vec::new()).unwrap();

@@ -119,6 +119,12 @@ impl Vault {
         &self.seal
     }
 
+    /// Verifies `passphrase` directly against the vault's key derivation parameters (Argon2id),
+    /// without consulting any keyring or cached passphrase.
+    pub fn verify_passphrase(&self, passphrase: &str) -> Result<(), VaultError> {
+        self.seal.verify_passphrase(passphrase).map_err(Into::into)
+    }
+
     /// Seals the vault with `seal` from now on, and saves it so.
     pub fn rekey(&mut self, seal: SealKey) -> Result<(), VaultError> {
         self.seal = seal;
@@ -252,5 +258,63 @@ mod tests {
             Vault::open(&path, "wrong"),
             Err(VaultError::Ente(ente::Error::WrongPassword))
         ));
+    }
+
+    #[test]
+    fn verify_passphrase_accepts_real_and_rejects_wrong() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codes.json");
+        let v = Vault::create(&path, "real vault pass", Cost::MIN).unwrap();
+        assert!(v.verify_passphrase("real vault pass").is_ok());
+        assert!(matches!(
+            v.verify_passphrase("wrong pass"),
+            Err(VaultError::Ente(ente::Error::WrongPassword))
+        ));
+        let (reopened, _) = Vault::open(&path, "real vault pass").unwrap();
+        assert!(reopened.verify_passphrase("real vault pass").is_ok());
+        assert!(matches!(
+            reopened.verify_passphrase("real vault pass "),
+            Err(VaultError::Ente(ente::Error::WrongPassword))
+        ));
+    }
+
+    #[test]
+    fn note_and_tags_round_trip_through_encrypted_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codes.json");
+        let mut v = Vault::create(&path, "vault pass", Cost::MIN).unwrap();
+        let mut entry = Entry::parse(
+            "otpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP&issuer=GitHub&codeDisplay=%7B%22pinned%22%3Atrue%7D",
+        )
+        .unwrap();
+        entry.set_note(Some("recovery: 1111-2222 & #backup+1\nline 2"));
+        entry.set_tags(["Work", " cloud ", "work", ""]);
+        v.entries.push(entry);
+        v.save().unwrap();
+
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !on_disk.contains("recovery:"),
+            "notes must be encrypted on disk"
+        );
+        assert!(!on_disk.contains("cloud"), "tags must be encrypted on disk");
+
+        let (reopened, errors) = Vault::open(&path, "vault pass").unwrap();
+        assert!(errors.is_empty());
+        assert_eq!(reopened.entries.len(), 1);
+        let e = &reopened.entries[0];
+        assert_eq!(
+            e.note().as_deref().map(String::as_str),
+            Some("recovery: 1111-2222 & #backup+1\nline 2")
+        );
+        assert_eq!(e.tags(), vec!["Work".to_string(), "cloud".to_string()]);
+        let raw = e
+            .extra
+            .iter()
+            .find(|(k, _)| k == "codeDisplay")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed["pinned"], serde_json::Value::Bool(true));
     }
 }

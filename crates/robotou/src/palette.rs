@@ -1370,6 +1370,46 @@ pub const SETTINGS: &[(&str, &str, &str)] = &[
         "Tooltips when the pointer rests on a button, tab or status item",
     ),
     (
+        "ui",
+        "status_metrics",
+        "Show live host telemetry on the second row of the status bar",
+    ),
+    (
+        "ui",
+        "status_metrics_interval",
+        "Host telemetry refresh interval in seconds (1 to 60)",
+    ),
+    (
+        "ui",
+        "status_metrics_cpu",
+        "Show target host CPU usage in the status bar",
+    ),
+    (
+        "ui",
+        "status_metrics_mem",
+        "Show target host memory usage in the status bar",
+    ),
+    (
+        "ui",
+        "status_metrics_io",
+        "Show target host disk read/write rate in the status bar",
+    ),
+    (
+        "ui",
+        "status_metrics_net",
+        "Show target host network RX/TX rate in the status bar",
+    ),
+    (
+        "ui",
+        "status_metrics_battery",
+        "Show battery level when a battery is present",
+    ),
+    (
+        "ui",
+        "status_metrics_rtt",
+        "Show remote connection latency and quality on remote workspaces",
+    ),
+    (
         "keys",
         "preset",
         "Key preset: jetbrains (default) or vscode",

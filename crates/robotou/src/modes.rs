@@ -37,6 +37,8 @@ pub enum Mode {
     Confirm(crate::confirm::ConfirmState),
     /// The list of running jobs.
     Jobs(crate::jobs::JobsState),
+    /// The upward host monitor telemetry detail card.
+    Metrics(crate::host_metrics::MetricsCardState),
 }
 
 impl Mode {
@@ -54,6 +56,7 @@ impl Mode {
             Mode::HostKey(_) => "HOST KEY",
             Mode::Confirm(_) => "CONFIRM",
             Mode::Jobs(_) => "JOBS",
+            Mode::Metrics(_) => "MONITOR",
         }
     }
 
@@ -87,6 +90,15 @@ impl Mode {
                 return vec![("yes + Enter", "trust and connect"), ("Esc", "close")]
             }
             Mode::Jobs(_) => return vec![("↑↓", "choose"), ("x", "stop it"), ("Esc", "close")],
+            Mode::Metrics(_) => {
+                return vec![
+                    ("←→", "choose"),
+                    ("Enter", "run"),
+                    ("r", "refresh"),
+                    ("s", "settings"),
+                    ("Esc", "close"),
+                ]
+            }
             Mode::Confirm(_) => {
                 return vec![
                     ("y", "go ahead"),

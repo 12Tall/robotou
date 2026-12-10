@@ -3020,19 +3020,19 @@ fn a_message_too_long_for_the_status_line_shows_in_full_above_it() {
     let mut app = App::new_default();
     app.notify("first line of the answer\nsecond line\nthird");
     let (rows, _) = screen_rows(&mut app);
-    // Above the input row (28); the status bar (29) has it on one line.
-    assert_eq!(rows[25].trim(), "first line of the answer");
-    assert_eq!(rows[26].trim(), "second line");
-    assert_eq!(rows[27].trim(), "third");
+    // Above the input row (27); Row 1 of the two-row status bar (28) has it on one line.
+    assert_eq!(rows[24].trim(), "first line of the answer");
+    assert_eq!(rows[25].trim(), "second line");
+    assert_eq!(rows[26].trim(), "third");
     assert!(
-        rows[29].contains("first line of the answer ⏎ second line"),
+        rows[28].contains("first line of the answer ⏎ second line"),
         "{}",
-        rows[29]
+        rows[28]
     );
     // A short message stays on the status bar alone.
     app.notify("saved");
     let (rows, _) = screen_rows(&mut app);
-    assert!(!rows[27].contains("saved") && rows[29].contains("saved"));
+    assert!(!rows[26].contains("saved") && rows[28].contains("saved"));
 }
 
 #[test]
@@ -4254,15 +4254,18 @@ fn status_items_are_clickable_and_messages_are_kept() {
     app.notify("second");
     assert_eq!(crate::statusbar::kept(&app).len(), 2);
     draw(&mut app);
-    // The message is an item; a click lists the messages, newest first.
+    // The message is an item; a click opens the upward notifications popover, newest first.
     let message = target(&app, StatusItem::Message);
     click(&mut app, message.x + 1, message.y);
+    assert!(matches!(app.mode, Mode::Context(_)));
     let (rows, _) = screen_rows(&mut app);
     let text = rows.join("\n");
     let (second, first) = (text.find("second").unwrap(), text.find("first").unwrap());
     assert!(second < first, "{text}");
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Normal));
 
-    // Problems open the Problems pane.
+    // Problems toggle the Problems pane directly.
     app.status = None;
     draw(&mut app);
     let problems = target(&app, StatusItem::Problems);
@@ -4282,9 +4285,9 @@ fn status_items_are_clickable_and_messages_are_kept() {
     assert_eq!(palette(&app).text(), ":");
     let (rows, _) = screen_rows(&mut app);
     assert!(
-        rows[29].contains("Ln 1, Col 1") && rows[29].contains("Rust"),
+        rows[28].contains("Ln 1, Col 1") && rows[28].contains("Rust"),
         "{}",
-        rows[29]
+        rows[28]
     );
 }
 
@@ -4324,7 +4327,7 @@ fn the_git_item_names_the_branch() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let (rows, _) = screen_rows(&mut app);
-    assert!(rows[29].contains(" topic"), "{}", rows[29]);
+    assert!(rows[28].contains(" topic"), "{}", rows[28]);
 }
 
 #[test]

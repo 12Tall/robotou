@@ -14,14 +14,16 @@ pub mod page;
 pub mod smtp;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+pub mod thread;
 pub mod vault;
 pub mod worker;
 
 use zeroize::Zeroizing;
 
 pub use account::{Account, Auth};
-pub use compose::{ComposeError, Draft};
-pub use message::{Message, Summary};
+pub use compose::{AttachmentData, ComposeError, Draft};
+pub use message::{diff_new_unread, matches_summary, Message, SearchFilter, Summary};
+pub use thread::{group_threads, ThreadGroup};
 pub use vault::{Vault, VaultError};
 pub use worker::{Reply, Request, Worker};
 

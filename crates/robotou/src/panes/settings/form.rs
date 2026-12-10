@@ -1197,6 +1197,19 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
             "Vault",
             vec![("vault", "remember", Control::Toggle, "true")],
         ),
+        (
+            "Status bar",
+            vec![
+                ("ui", "status_metrics", Control::Toggle, "true"),
+                ("ui", "status_metrics_interval", Control::Number(1, 60), "2"),
+                ("ui", "status_metrics_cpu", Control::Toggle, "true"),
+                ("ui", "status_metrics_mem", Control::Toggle, "true"),
+                ("ui", "status_metrics_io", Control::Toggle, "true"),
+                ("ui", "status_metrics_net", Control::Toggle, "true"),
+                ("ui", "status_metrics_battery", Control::Toggle, "true"),
+                ("ui", "status_metrics_rtt", Control::Toggle, "true"),
+            ],
+        ),
     ]
 }
 
@@ -1207,6 +1220,14 @@ pub fn help_of(section: &str, key: &str) -> &'static str {
         ("ui", "hints") => "Key hints row: smart (learns), always or off",
         ("ui", "scrollbars") => "Vertical scrollbars when content does not fit: auto or off",
         ("ui", "tooltips") => "Tooltips when the pointer rests on a button, tab or status item",
+        ("ui", "status_metrics") => "Show live host telemetry on the second row of the status bar",
+        ("ui", "status_metrics_interval") => "Host telemetry refresh interval in seconds (1 to 60)",
+        ("ui", "status_metrics_cpu") => "Show target host CPU usage in the status bar",
+        ("ui", "status_metrics_mem") => "Show target host memory usage in the status bar",
+        ("ui", "status_metrics_io") => "Show target host disk read/write rate in the status bar",
+        ("ui", "status_metrics_net") => "Show target host network RX/TX rate in the status bar",
+        ("ui", "status_metrics_battery") => "Show battery level when a battery is present",
+        ("ui", "status_metrics_rtt") => "Show remote connection latency and quality on remote workspaces",
         ("keys", "preset") => "Key preset: jetbrains (default) or vscode",
         ("agent", "provider") => "The agent's provider: claude, ollama, …",
         ("agent", "effort") => "How hard the agent thinks: low to max",

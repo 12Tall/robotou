@@ -137,7 +137,7 @@ pub fn now() -> u64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn random_text(bytes: usize) -> String {
+pub fn random_text(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     getrandom::getrandom(&mut buf).expect("the OS gives random bytes");
     URL_SAFE_NO_PAD.encode(buf)

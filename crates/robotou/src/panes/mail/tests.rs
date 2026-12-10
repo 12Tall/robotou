@@ -22,6 +22,13 @@ fn ctrl(p: &mut MailPane, c: char) {
     );
 }
 
+fn ctrl_enter(p: &mut MailPane) {
+    p.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+        &mut Ctx::new(),
+    );
+}
+
 fn typed(p: &mut MailPane, text: &str) {
     for c in text.chars() {
         press(p, KeyCode::Char(c));
@@ -51,6 +58,40 @@ fn wait(p: &mut MailPane, what: &str, done: impl Fn(&MailPane) -> bool) {
 
 fn no_browser(_: &str) -> bool {
     false
+}
+
+fn gui_available() -> bool {
+    true
+}
+
+fn web_app_window(_: &str) -> crate::mail_web::LaunchMode {
+    crate::mail_web::LaunchMode::AppWindow("test-browser".into())
+}
+
+#[test]
+fn web_mail_launch_reuses_the_server_and_lock_stops_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pane = opened(dir.path());
+    pane.detect_gui = gui_available;
+    pane.launch_web = web_app_window;
+
+    assert!(pane.open_web_mail());
+    let port = pane.web_server.as_ref().unwrap().port();
+    assert!(pane.open_web_mail());
+    assert_eq!(pane.web_server.as_ref().unwrap().port(), port);
+
+    pane.lock_on_purpose();
+    assert!(pane.web_server.is_none());
+    assert!(matches!(pane.state, State::Locked(_)));
+}
+
+#[test]
+fn unavailable_web_mail_keeps_the_tui_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pane = opened(dir.path());
+    assert!(!pane.open_web_mail());
+    assert!(matches!(pane.state, State::Open(_)));
+    assert!(text(&pane).contains("using the terminal view"));
 }
 
 fn marked_mail_pane() -> (MailPane, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
@@ -127,6 +168,7 @@ fn marked_mail_pane_server(
             flagged: false,
             answered: false,
             size: 10,
+            ..Summary::default()
         })
         .collect();
     open.boxes.push(box_);
@@ -635,7 +677,7 @@ fn an_account_is_added_then_mail_is_read_answered_and_deleted() {
         "{shown}"
     );
     typed(&mut p, "Yes.");
-    ctrl(&mut p, 's');
+    ctrl_enter(&mut p);
     wait(&mut p, "sending", |p| text(p).contains("sent"));
     // Back to the message read before.
     assert!(text(&p).contains("Noon?"));
@@ -787,16 +829,20 @@ fn compose_attachments_add_several_files_once_and_still_take_one_typed_path() {
     std::fs::write(&one, "one").unwrap();
     std::fs::write(&two, "two").unwrap();
     let mut compose = Compose {
+        id: 1,
         account: 0,
         form: Form {
             fields: vec![FormField::text(ATTACHMENTS, Field::paths(""))],
             focus: 0,
         },
         attachments: Vec::new(),
+        inline_attachments: Vec::new(),
         sending: false,
+        saving_draft: false,
         in_reply_to: None,
         references: Vec::new(),
         back: None,
+        draft_uid: None,
     };
     assert!(add_compose_attachments(
         &mut compose,
@@ -838,16 +884,20 @@ fn enter_on_an_attachment_folder_navigates_without_clearing_the_path() {
         }],
     );
     let compose = Compose {
+        id: 1,
         account: 0,
         form: Form {
             fields: vec![FormField::text(ATTACHMENTS, field)],
             focus: 0,
         },
         attachments: Vec::new(),
+        inline_attachments: Vec::new(),
         sending: false,
+        saving_draft: false,
         in_reply_to: None,
         references: Vec::new(),
         back: None,
+        draft_uid: None,
     };
     let vault = Vault::create(&dir.path().join("vault"), "long passphrase", Cost::MIN).unwrap();
     let mut pane = MailPane::new();
@@ -859,6 +909,9 @@ fn enter_on_an_attachment_folder_navigates_without_clearing_the_path() {
         confirm: None,
         bulks: std::collections::HashMap::new(),
         next_bulk: 1,
+        next_compose_id: 2,
+        pending_draft_saves: std::collections::VecDeque::new(),
+        agent: MailAgentPanel::new(Vec::new(), None),
     }));
 
     press(&mut pane, KeyCode::Down);
@@ -947,7 +1000,7 @@ fn a_message_that_fails_to_send_is_kept_to_try_again() {
         press(&mut p, KeyCode::Tab);
     }
     typed(&mut p, "Draft text");
-    ctrl(&mut p, 's');
+    ctrl_enter(&mut p);
     // Esc while it is sent does not leave it.
     press(&mut p, KeyCode::Esc);
     assert!(
@@ -966,7 +1019,7 @@ fn a_message_that_fails_to_send_is_kept_to_try_again() {
         View::Compose(c) => c.form.set(TO, "ann"),
         _ => unreachable!(),
     }
-    ctrl(&mut p, 's');
+    ctrl_enter(&mut p);
     assert!(
         text(&p).contains("not sent: not an address: ann"),
         "{}",
@@ -1114,7 +1167,7 @@ fn the_panel_says_what_the_one_mail_tab_shows() {
     wait(&mut tab, "the folder", |q| text(q).contains("Lunch"));
     assert!(text(&tab).contains("me@example.com ▸ Sent"));
     assert_eq!(tab.save_state(), state);
-    assert!(tab.toolbar().is_empty());
+    assert_eq!(tab.toolbar().len(), 1); // Web Mail is available for an unlocked account.
     assert!(!tab.run_command("mail.write", &[], &mut Ctx::new()));
     let go = |tab: &mut MailPane, command: &str, args: &[&str]| {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
@@ -1213,7 +1266,7 @@ fn a_message_with_html_is_shown_in_the_browser() {
         wait(&mut p, "the inbox", |p| text(p).contains("Lunch"));
         press(&mut p, KeyCode::Enter);
         wait(&mut p, "the message", |p| p.wants_esc());
-        assert_eq!(p.toolbar().len(), usize::from(has_page));
+        assert_eq!(p.toolbar().len(), 1 + usize::from(has_page));
         press(&mut p, KeyCode::Char('o'));
         assert!(p.wants_esc(), "the message stays");
         let shown = text(&p);
@@ -1381,4 +1434,789 @@ fn compose_suggestion_click_accepts_the_visible_address() {
         panic!("not composing");
     };
     assert_eq!(compose.form.get(TO), "amy@example.com");
+}
+
+#[test]
+fn agent_panel_split_toggle_and_focus() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pane = opened(dir.path());
+    let draw = |pane: &mut MailPane, height| {
+        let area = Rect::new(0, 0, 80, height);
+        let mut buf = Buffer::empty(area);
+        pane.render(area, &mut buf, true, &mut Vec::new());
+        (0..height)
+            .map(|row| {
+                (0..80)
+                    .map(|column| buf[(column, row)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    assert!(draw(&mut pane, 24).contains("Mail Agent"));
+    assert!(!draw(&mut pane, 10).contains("Mail Agent"));
+    ctrl(&mut pane, 'g');
+    assert!(!draw(&mut pane, 24).contains("Mail Agent"));
+    ctrl(&mut pane, 'g');
+    ctrl(&mut pane, 'j');
+    assert!(pane.open_mut().unwrap().agent.focused);
+    press(&mut pane, KeyCode::Esc);
+    assert!(!pane.open_mut().unwrap().agent.focused);
+    pane.lock();
+    assert!(!matches!(pane.state, State::Open(_)));
+}
+
+#[test]
+fn tui_search_threading_drafts_and_folder_management() {
+    let (mut pane, log) = marked_mail_pane();
+    {
+        let mailbox = &mut pane.open_mut().unwrap().boxes[0];
+        mailbox.folders.push(Folder {
+            name: "Drafts".into(),
+            shown: "Drafts".into(),
+            role: Some(Role::Drafts),
+        });
+        mailbox.messages[0].subject = "Re: conversation".into();
+        mailbox.messages[0].in_reply_to = Some("root@example.com".into());
+        mailbox.messages[1].subject = "conversation".into();
+        mailbox.messages[1].message_id = Some("root@example.com".into());
+    }
+
+    press(&mut pane, KeyCode::Char('T'));
+    assert!(pane.open_mut().unwrap().boxes[0].threaded);
+    assert!(text(&pane).contains("conversation (2)"));
+    press(&mut pane, KeyCode::Char('T'));
+
+    press(&mut pane, KeyCode::Char('/'));
+    typed(&mut pane, "conversation");
+    press(&mut pane, KeyCode::Enter);
+    assert!(pane.open_mut().unwrap().boxes[0].search_active);
+    wait(&mut pane, "search command", |_| {
+        log.lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("SEARCH"))
+    });
+
+    press(&mut pane, KeyCode::Char('c'));
+    match &mut pane.open_mut().unwrap().view {
+        View::Compose(compose) => {
+            compose.form.set(TO, "a@example.com");
+            compose.form.set(SUBJECT, "saved draft");
+            compose.form.set(BODY, "body");
+        }
+        _ => panic!("not composing"),
+    }
+    ctrl(&mut pane, 's');
+    assert!(text(&pane).contains("saving draft"));
+
+    press(&mut pane, KeyCode::Esc);
+    press(&mut pane, KeyCode::Char('y'));
+    press(&mut pane, KeyCode::Char('F'));
+    press(&mut pane, KeyCode::Char('n'));
+    typed(&mut pane, "Projects");
+    press(&mut pane, KeyCode::Enter);
+    wait(&mut pane, "folder create", |_| {
+        log.lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("CREATE"))
+    });
+}
+
+struct TestAgentProvider {
+    replies: std::sync::Mutex<std::collections::VecDeque<robotou_agent::testing::Reply>>,
+}
+
+impl TestAgentProvider {
+    fn new(replies: Vec<robotou_agent::testing::Reply>) -> Arc<Self> {
+        Arc::new(Self {
+            replies: std::sync::Mutex::new(std::collections::VecDeque::from(replies)),
+        })
+    }
+}
+
+impl robotou_agent::Provider for TestAgentProvider {
+    fn name(&self) -> &str {
+        "test-mail-agent"
+    }
+
+    fn stream(
+        &self,
+        _req: &robotou_agent::ChatRequest,
+        _cancel: &std::sync::atomic::AtomicBool,
+        sink: &mut dyn FnMut(robotou_agent::StreamEvent),
+    ) -> anyhow::Result<robotou_agent::Turn> {
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| anyhow::anyhow!("no scripted reply left"))?;
+        for step in reply.steps {
+            match step {
+                robotou_agent::testing::Step::Emit(ev) => sink(ev),
+                robotou_agent::testing::Step::Fail(msg) => anyhow::bail!("{msg}"),
+                robotou_agent::testing::Step::Wait(_) => {}
+            }
+        }
+        Ok(reply.turn)
+    }
+}
+
+struct TestAgentBackend {
+    mutations: Arc<std::sync::Mutex<Vec<crate::mail_agent::MailMutation>>>,
+}
+
+impl crate::mail_agent::MailBackend for TestAgentBackend {
+    fn list_accounts(&mut self) -> Result<Vec<crate::mail_agent::MailAccountInfo>, String> {
+        Ok(vec![crate::mail_agent::MailAccountInfo {
+            address: "me@example.com".into(),
+            display_name: "Me".into(),
+            active: true,
+        }])
+    }
+
+    fn list_folders(
+        &mut self,
+        _account: &str,
+    ) -> Result<Vec<crate::mail_agent::MailFolderInfo>, String> {
+        Ok(vec![crate::mail_agent::MailFolderInfo {
+            name: "INBOX".into(),
+            shown: "INBOX".into(),
+            role: Some("inbox".into()),
+            unread: Some(0),
+            total: Some(0),
+        }])
+    }
+
+    fn list_messages(
+        &mut self,
+        account: &str,
+        folder: &str,
+        _limit: u32,
+    ) -> Result<crate::mail_agent::MailListPage, String> {
+        Ok(crate::mail_agent::MailListPage {
+            account: account.into(),
+            folder: folder.into(),
+            uid_validity: 1,
+            total: 0,
+            messages: Vec::new(),
+        })
+    }
+
+    fn search_messages(
+        &mut self,
+        account: &str,
+        folder: &str,
+        _filter: &robotou_mail::SearchFilter,
+        _limit: u32,
+    ) -> Result<crate::mail_agent::MailListPage, String> {
+        Ok(crate::mail_agent::MailListPage {
+            account: account.into(),
+            folder: folder.into(),
+            uid_validity: 1,
+            total: 0,
+            messages: Vec::new(),
+        })
+    }
+
+    fn read_message(
+        &mut self,
+        _account: &str,
+        _folder: &str,
+        _uid: u32,
+    ) -> Result<crate::mail_agent::MailMessageDetail, String> {
+        Err("not found".into())
+    }
+
+    fn execute_mutation(
+        &mut self,
+        action: &crate::mail_agent::MailMutation,
+    ) -> Result<String, String> {
+        self.mutations.lock().unwrap().push(action.clone());
+        Ok("ok".into())
+    }
+}
+
+#[test]
+fn agent_panel_chat_confirmation_approve_and_reject() {
+    use robotou_agent::testing::{turn as make_turn, Reply as FakeReply};
+    use robotou_agent::{Block, StopReason};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut pane = opened(dir.path());
+    let mutations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider = TestAgentProvider::new(vec![
+        FakeReply::turn(make_turn(
+            vec![Block::ToolUse {
+                id: "call_1".into(),
+                name: "mail_create_folder".into(),
+                input: serde_json::json!({ "name": "Archive2026" }),
+            }],
+            StopReason::ToolUse,
+            None,
+        )),
+        FakeReply::text(&["Created Archive2026."]),
+        FakeReply::turn(make_turn(
+            vec![Block::ToolUse {
+                id: "call_2".into(),
+                name: "mail_delete_folder".into(),
+                input: serde_json::json!({ "name": "Archive2026" }),
+            }],
+            StopReason::ToolUse,
+            None,
+        )),
+        FakeReply::text(&["Okay, left Archive2026 intact."]),
+    ]);
+    let session = crate::mail_agent::MailAgentSession::with_provider(
+        crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+        provider,
+        Arc::new(std::sync::Mutex::new(TestAgentBackend {
+            mutations: Arc::clone(&mutations),
+        })),
+    );
+    pane.set_agent_session_for_test(session);
+
+    let draw_24 = |pane: &mut MailPane| {
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        pane.render(area, &mut buf, true, &mut Vec::new());
+        (0..24)
+            .map(|r| (0..80).map(|c| buf[(c, r)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    ctrl(&mut pane, 'j');
+    typed(&mut pane, "Create Archive2026");
+    press(&mut pane, KeyCode::Enter);
+    wait(
+        &mut pane,
+        "pending create confirmation",
+        |p| matches!(&p.state, State::Open(o) if o.agent.session.pending_action().is_some()),
+    );
+    assert!(mutations.lock().unwrap().is_empty());
+    let rendered = draw_24(&mut pane);
+    assert!(rendered.contains("Approve"), "{rendered}");
+    assert!(rendered.contains("Reject"), "{rendered}");
+
+    press(&mut pane, KeyCode::Char('y'));
+    wait(
+        &mut pane,
+        "approved turn finishes",
+        |p| matches!(&p.state, State::Open(o) if !o.agent.session.is_busy()),
+    );
+    assert_eq!(mutations.lock().unwrap().len(), 1);
+    assert!(draw_24(&mut pane).contains("Created Archive2026."));
+
+    typed(&mut pane, "Delete Archive2026");
+    press(&mut pane, KeyCode::Enter);
+    wait(
+        &mut pane,
+        "pending delete confirmation",
+        |p| matches!(&p.state, State::Open(o) if o.agent.session.pending_action().is_some()),
+    );
+    press(&mut pane, KeyCode::Char('n'));
+    wait(
+        &mut pane,
+        "rejected turn finishes",
+        |p| matches!(&p.state, State::Open(o) if !o.agent.session.is_busy()),
+    );
+    assert_eq!(
+        mutations.lock().unwrap().len(),
+        1,
+        "rejected action must not execute"
+    );
+}
+
+#[test]
+fn agent_panel_ctrl_o_loads_draft_into_composer() {
+    use robotou_agent::testing::{turn as make_turn, Reply as FakeReply};
+    use robotou_agent::{Block, StopReason};
+
+    let (mut pane, _log) = marked_mail_pane();
+    let mutations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider = TestAgentProvider::new(vec![
+        FakeReply::turn(make_turn(
+            vec![Block::ToolUse {
+                id: "call_draft".into(),
+                name: "mail_compose_draft".into(),
+                input: serde_json::json!({
+                    "to": "alice@example.com",
+                    "subject": "Follow-up",
+                    "body": "Hi Alice, thanks for the update."
+                }),
+            }],
+            StopReason::ToolUse,
+            None,
+        )),
+        FakeReply::text(&["Draft ready."]),
+    ]);
+    let session = crate::mail_agent::MailAgentSession::with_provider(
+        crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+        provider,
+        Arc::new(std::sync::Mutex::new(TestAgentBackend { mutations })),
+    );
+    pane.set_agent_session_for_test(session);
+
+    ctrl(&mut pane, 'j');
+    typed(&mut pane, "Draft reply to Alice");
+    press(&mut pane, KeyCode::Enter);
+    wait(&mut pane, "draft ready", |p| {
+        matches!(
+            &p.state,
+            State::Open(o) if o.agent.last_draft().is_some() && !o.agent.session.is_busy()
+        )
+    });
+
+    ctrl(&mut pane, 'o');
+    let State::Open(open) = &pane.state else {
+        panic!("mail is not open");
+    };
+    let View::Compose(compose) = &open.view else {
+        panic!("Ctrl+O should open composer with Agent draft");
+    };
+    assert_eq!(compose.form.get(TO), "alice@example.com");
+    assert_eq!(compose.form.get(SUBJECT), "Follow-up");
+    assert_eq!(compose.form.get(BODY), "Hi Alice, thanks for the update.");
+}
+
+#[test]
+fn agent_panel_approval_renders_all_preview_lines_and_scrolls_while_pending() {
+    use robotou_agent::testing::{turn as make_turn, Reply as FakeReply};
+    use robotou_agent::{Block, StopReason};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut pane = opened(dir.path());
+    let mutations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider = TestAgentProvider::new(vec![
+        FakeReply::turn(make_turn(
+            vec![Block::ToolUse {
+                id: "call_send".into(),
+                name: "mail_send_message".into(),
+                input: serde_json::json!({
+                    "to": "alice@example.com",
+                    "cc": "carol@example.com",
+                    "bcc": "secret-audit@example.com",
+                    "subject": "Quarterly Numbers",
+                    "body": "Line 1 of body\nLine 2 of body\nLine 3 of body\nLine 4 of body"
+                }),
+            }],
+            StopReason::ToolUse,
+            None,
+        )),
+        FakeReply::text(&["Cancelled."]),
+    ]);
+    let session = crate::mail_agent::MailAgentSession::with_provider(
+        crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+        provider,
+        Arc::new(std::sync::Mutex::new(TestAgentBackend {
+            mutations: Arc::clone(&mutations),
+        })),
+    );
+    pane.set_agent_session_for_test(session);
+
+    let draw_small = |pane: &mut MailPane| {
+        let area = Rect::new(0, 0, 80, 14);
+        let mut buf = Buffer::empty(area);
+        pane.render(area, &mut buf, true, &mut Vec::new());
+        (0..14)
+            .map(|r| (0..80).map(|c| buf[(c, r)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    ctrl(&mut pane, 'j');
+    typed(&mut pane, "Send quarterly report");
+    press(&mut pane, KeyCode::Enter);
+    wait(
+        &mut pane,
+        "pending send confirmation",
+        |p| matches!(&p.state, State::Open(o) if o.agent.session.pending_action().is_some()),
+    );
+
+    // Collect every line visible across bottom + scrolled-up frames while confirmation is pending.
+    let mut observed = draw_small(&mut pane);
+    for _ in 0..12 {
+        press(&mut pane, KeyCode::Up);
+        observed.push('\n');
+        observed.push_str(&draw_small(&mut pane));
+    }
+    // PageUp / PageDown also work while confirmation is pending.
+    press(&mut pane, KeyCode::PageDown);
+    observed.push('\n');
+    observed.push_str(&draw_small(&mut pane));
+    press(&mut pane, KeyCode::PageUp);
+    observed.push('\n');
+    observed.push_str(&draw_small(&mut pane));
+
+    assert!(observed.contains("[HIGH]"), "{observed}");
+    assert!(observed.contains("To: alice@example.com"), "{observed}");
+    assert!(observed.contains("Cc: carol@example.com"), "{observed}");
+    assert!(
+        observed.contains("Bcc: secret-audit@example.com"),
+        "{observed}"
+    );
+    assert!(
+        observed.contains("Subject: Quarterly Numbers"),
+        "{observed}"
+    );
+    assert!(observed.contains("Line 1 of body"), "{observed}");
+    assert!(observed.contains("Line 4 of body"), "{observed}");
+    assert!(
+        observed.contains("WARNING: Sending an email cannot be undone."),
+        "{observed}"
+    );
+
+    // Confirmation is still pending until user explicitly approves or rejects.
+    assert!(matches!(
+        &pane.state,
+        State::Open(o) if o.agent.session.pending_action().is_some()
+    ));
+    press(&mut pane, KeyCode::Char('n'));
+    wait(
+        &mut pane,
+        "rejected turn finishes",
+        |p| matches!(&p.state, State::Open(o) if !o.agent.session.is_busy()),
+    );
+    assert!(mutations.lock().unwrap().is_empty());
+}
+
+fn opened_with_account(dir: &std::path::Path, imap: Server) -> MailPane {
+    let mut pane = opened(dir);
+    let account = Account {
+        address: "me@example.com".into(),
+        display_name: "Me".into(),
+        login: "me@example.com".into(),
+        imap,
+        smtp: Server::new("127.0.0.1", 9, Security::Plain),
+        auth: Auth::Password {
+            password: Zeroizing::new("pw".into()),
+        },
+    };
+    pane.add_account(account);
+    pane
+}
+
+#[test]
+fn editing_draft_in_tui_preserves_bcc_and_existing_attachments() {
+    use robotou_mail::testing::{stateful_imap, MockImapState};
+    use robotou_mail::AttachmentData;
+
+    let mut initial = MockImapState::default();
+    let draft_raw = Draft {
+        to: "alice@example.com".into(),
+        cc: "bob@example.com".into(),
+        bcc: "hidden@example.com".into(),
+        subject: "Draft With Attachment".into(),
+        body: "Initial draft body".into(),
+        inline_attachments: vec![AttachmentData {
+            name: "spec.pdf".into(),
+            mime: "application/pdf".into(),
+            bytes: b"%PDF-1.4\n".to_vec(),
+        }],
+        ..Draft::default()
+    }
+    .build_draft("Me", "me@example.com")
+    .unwrap();
+    initial
+        .folder_mut("Drafts")
+        .unwrap()
+        .push(&["\\Draft", "\\Seen"], draft_raw);
+
+    let (imap, state, _) = stateful_imap(initial);
+    let dir = tempfile::tempdir().unwrap();
+    let mut pane = opened_with_account(dir.path(), imap);
+    wait(
+        &mut pane,
+        "folders",
+        |p| matches!(&p.state, State::Open(o) if o.boxes[0].folders.len() >= 4),
+    );
+
+    // Switch to Drafts and open the draft.
+    if let State::Open(open) = &mut pane.state {
+        open.boxes[0].go_to("Drafts");
+    }
+    wait(
+        &mut pane,
+        "drafts list",
+        |p| matches!(&p.state, State::Open(o) if o.boxes[0].messages.len() == 1),
+    );
+    press(&mut pane, KeyCode::Enter);
+    wait(
+        &mut pane,
+        "reading draft",
+        |p| matches!(&p.state, State::Open(o) if matches!(o.view, View::Read(_))),
+    );
+
+    // Press 'e' to edit the draft -> Bcc and existing attachment bytes must be preserved!
+    press(&mut pane, KeyCode::Char('e'));
+    let State::Open(open) = &pane.state else {
+        panic!("mail not open");
+    };
+    let View::Compose(compose) = &open.view else {
+        panic!("pressing e in Drafts should open composer");
+    };
+    assert_eq!(compose.form.get(TO), "alice@example.com");
+    assert_eq!(compose.form.get(CC), "bob@example.com");
+    assert_eq!(compose.form.get(BCC), "hidden@example.com");
+    assert_eq!(compose.inline_attachments.len(), 1);
+    assert_eq!(compose.inline_attachments[0].name, "spec.pdf");
+    assert_eq!(compose.inline_attachments[0].mime, "application/pdf");
+    assert_eq!(compose.inline_attachments[0].bytes, b"%PDF-1.4\n");
+
+    // Re-save the draft via Ctrl+S -> replaced draft in Drafts still keeps Bcc and attachment!
+    ctrl(&mut pane, 's');
+    wait(&mut pane, "draft resaved", |p| {
+        matches!(
+            &p.state,
+            State::Open(o) if matches!(&o.view, View::Compose(c) if c.draft_uid == Some((2, 2)))
+        )
+    });
+    let st = state.lock().unwrap();
+    let drafts = st.folder("Drafts").unwrap();
+    assert_eq!(drafts.messages.len(), 1);
+    let saved_msg = robotou_mail::message::parse(&drafts.messages[0].raw);
+    assert_eq!(saved_msg.bcc.len(), 1);
+    assert_eq!(saved_msg.bcc[0].address, "hidden@example.com");
+    assert_eq!(saved_msg.attachments.len(), 1);
+    assert_eq!(saved_msg.attachments[0].name, "spec.pdf");
+    assert_eq!(
+        robotou_mail::message::attachment(&drafts.messages[0].raw, 0).unwrap(),
+        b"%PDF-1.4\n"
+    );
+}
+
+#[test]
+fn tui_search_preserves_server_body_matches_and_draft_save_uses_drafts_uid_validity() {
+    use robotou_mail::testing::{stateful_imap, MockImapState};
+
+    let mut initial = MockImapState::default();
+    initial.folder_mut("INBOX").unwrap().push(
+        &[],
+        b"From: Alice <alice@example.com>\r\nSubject: Generic\r\n\r\nHidden body needle xyz123\r\n"
+            .to_vec(),
+    );
+    let (imap, state, _) = stateful_imap(initial);
+    let dir = tempfile::tempdir().unwrap();
+    let mut pane = opened_with_account(dir.path(), imap);
+    wait(
+        &mut pane,
+        "inbox list",
+        |p| matches!(&p.state, State::Open(o) if o.boxes[0].messages.len() == 1 && o.boxes[0].uid_validity == 1),
+    );
+
+    // 1. Server-side search matching body-only needle must NOT be stripped by matches_summary!
+    if let State::Open(open) = &mut pane.state {
+        open.boxes[0].search_filter.query = "xyz123".into();
+        open.boxes[0].run_search();
+    }
+    wait(
+        &mut pane,
+        "search completes",
+        |p| matches!(&p.state, State::Open(o) if !o.boxes[0].loading && o.boxes[0].search_active),
+    );
+    if let State::Open(open) = &pane.state {
+        assert_eq!(
+            open.boxes[0].messages.len(),
+            1,
+            "body-only search match must not be filtered out by matches_summary"
+        );
+        assert_eq!(open.boxes[0].messages[0].subject, "Generic");
+    }
+
+    // 2. While still viewing INBOX (uid_validity = 1), compose and save a draft twice:
+    // Drafts has uid_validity = 2, so Reply::DraftSaved must bind (2, uid) instead of (1, uid)!
+    pane.compose(
+        0,
+        Draft {
+            to: "bob@example.com".into(),
+            subject: "WIP".into(),
+            body: "v1".into(),
+            ..Draft::default()
+        },
+        None,
+    );
+    ctrl(&mut pane, 's');
+    wait(&mut pane, "first draft saved", |p| {
+        matches!(
+            &p.state,
+            State::Open(o) if matches!(&o.view, View::Compose(c) if c.draft_uid == Some((2, 1)))
+        )
+    });
+    // Saving a second time replaces UID 1 under Drafts' uid_validity = 2 cleanly without duplicates.
+    ctrl(&mut pane, 's');
+    wait(&mut pane, "second draft saved", |p| {
+        matches!(
+            &p.state,
+            State::Open(o) if matches!(&o.view, View::Compose(c) if c.draft_uid == Some((2, 2)))
+        )
+    });
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .folder("Drafts")
+            .unwrap()
+            .messages
+            .len(),
+        1,
+        "repeated draft save must replace previous draft using Drafts uid_validity"
+    );
+}
+
+#[test]
+fn open_web_mail_never_reuses_locked_or_stopped_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pane = opened(dir.path());
+    pane.detect_gui = || true;
+    pane.launch_web = |_| crate::mail_web::LaunchMode::AppWindow("test-browser".into());
+
+    assert!(pane.open_web_mail());
+    let first_port = pane.web_server.as_ref().unwrap().port();
+    let first_token = pane.web_server.as_ref().unwrap().token().to_string();
+
+    // Simulate the user locking the session inside the Web Mail window.
+    pane.web_server
+        .as_ref()
+        .unwrap()
+        .state()
+        .lock()
+        .unwrap()
+        .lock();
+    assert!(pane.web_server.as_ref().unwrap().is_locked());
+    assert!(!pane.web_server.as_ref().unwrap().is_running());
+
+    // Reopening Web Mail must NOT reuse the locked/stopped server; it starts a fresh one!
+    assert!(pane.open_web_mail());
+    let second = pane.web_server.as_ref().unwrap();
+    assert!(second.is_running());
+    assert!(!second.is_locked());
+    assert_ne!(second.token(), first_token);
+    assert!(second.port() != first_port || second.token() != first_token);
+}
+
+#[test]
+fn account_renewed_callback_persists_refreshed_oauth_tokens_to_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pane = opened(dir.path());
+    let original = Account {
+        address: "oauth@example.com".into(),
+        display_name: "OAuth User".into(),
+        login: "oauth@example.com".into(),
+        imap: Server::new("127.0.0.1", 9, Security::Plain),
+        smtp: Server::new("127.0.0.1", 9, Security::Plain),
+        auth: Auth::OAuth2 {
+            provider: Provider::Microsoft,
+            client_id: "cid".into(),
+            client_secret: None,
+            refresh_token: Zeroizing::new("old-refresh".into()),
+            access_token: Zeroizing::new("old-access".into()),
+            expires_at: 100,
+        },
+    };
+    pane.add_account(original.clone());
+
+    let cb = pane.account_renewed_callback();
+    let mut rotated = original;
+    rotated.auth = Auth::OAuth2 {
+        provider: Provider::Microsoft,
+        client_id: "cid".into(),
+        client_secret: None,
+        refresh_token: Zeroizing::new("new-rotated-refresh".into()),
+        access_token: Zeroizing::new("new-access".into()),
+        expires_at: 9_999_999,
+    };
+    cb(rotated);
+
+    assert!(pane.tick());
+
+    // Reopen vault from disk and verify the rotated refresh token was persisted!
+    let reopened = Vault::open(&dir.path().join("mail/accounts.json"), "long passphrase").unwrap();
+    let saved = reopened
+        .accounts
+        .iter()
+        .find(|a| a.address == "oauth@example.com")
+        .unwrap();
+    match &saved.auth {
+        Auth::OAuth2 {
+            refresh_token,
+            access_token,
+            expires_at,
+            ..
+        } => {
+            assert_eq!(refresh_token.as_str(), "new-rotated-refresh");
+            assert_eq!(access_token.as_str(), "new-access");
+            assert_eq!(*expires_at, 9_999_999);
+        }
+        other => panic!("expected OAuth2 auth, got {other:?}"),
+    }
+}
+
+#[test]
+fn delayed_draft_save_reply_never_binds_to_a_newer_composer() {
+    let (mut pane, _log) = marked_mail_pane();
+    // Open Draft A and start saving it (sets saving_draft = true and queues compose_id A).
+    pane.compose(
+        0,
+        Draft {
+            to: "a@example.com".into(),
+            subject: "Draft A".into(),
+            ..Draft::default()
+        },
+        None,
+    );
+    pane.save_draft();
+    assert_eq!(pane.open_mut().unwrap().pending_draft_saves.len(), 1);
+    // Repeated Ctrl+S while in-flight is serialized (ignored until reply arrives).
+    pane.save_draft();
+    assert_eq!(pane.open_mut().unwrap().pending_draft_saves.len(), 1);
+
+    // User discards Draft A and opens a brand new Draft B before Draft A's reply returns.
+    pane.compose(
+        0,
+        Draft {
+            to: "b@example.com".into(),
+            subject: "Draft B".into(),
+            ..Draft::default()
+        },
+        None,
+    );
+
+    // Delayed DraftSaved reply for Draft A arrives.
+    pane.take_reply(
+        0,
+        robotou_mail::worker::Reply::DraftSaved {
+            folder: "Drafts".into(),
+            uid_validity: Some(42),
+            uid: Some(99),
+        },
+    );
+
+    let View::Compose(compose_b) = &pane.open_mut().unwrap().view else {
+        panic!("expected Draft B composer");
+    };
+    assert_eq!(compose_b.form.get(SUBJECT), "Draft B");
+    assert_eq!(
+        compose_b.draft_uid, None,
+        "Draft A's delayed UID must not bind to Draft B"
+    );
+}
+
+#[test]
+fn agent_panel_wraps_wide_cjk_preview_by_display_cell_width() {
+    let sample = "发送给：张三 <zhangsan@example.com> 抄送：李四，主题：季度安全审计确认";
+    let wrapped = agent_panel::wrap(sample, 16);
+    assert!(wrapped.len() >= 4, "expected CJK wrapping: {wrapped:?}");
+    for line in &wrapped {
+        assert!(
+            line.width() <= 16,
+            "line exceeded terminal cell width 16: {:?} (width {})",
+            line,
+            line.width()
+        );
+    }
+    assert_eq!(wrapped.concat(), sample);
 }
