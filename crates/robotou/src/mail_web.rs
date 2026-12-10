@@ -4981,7 +4981,9 @@ mod tests {
         let mode = launch_mail_window_with(
             "http://127.0.0.1:9999/app?token=t",
             true,
-            &|bin| (bin == "google-chrome").then(|| "/usr/bin/google-chrome".into()),
+            &|bin| {
+                matches!(bin, "google-chrome" | "chrome").then(|| "/usr/bin/google-chrome".into())
+            },
             &|bin, args| {
                 captured
                     .lock()
