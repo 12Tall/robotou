@@ -727,9 +727,20 @@ fn hex(bytes: &[u8]) -> String {
 pub struct UpdateSettings {
     pub check: bool,
     pub auto: bool,
-    /// After connecting to a host, update its robotou server when it is older than the newest
-    /// build (only when it runs no terminals; else it is offered).
-    pub server: bool,
+    /// After connecting to a host whose robotou server is older than the newest build.
+    pub server: ServerUpdates,
+}
+
+/// `[update] server`: what happens to a host's robotou server older than the newest build, once
+/// connected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerUpdates {
+    /// The confirm box offers the upgrade (the default): nothing is downloaded unasked.
+    Ask,
+    /// Upgraded without asking when it runs no terminals (`true`); else offered.
+    Always,
+    /// Left alone (`false`).
+    Never,
 }
 
 impl Default for UpdateSettings {
@@ -737,7 +748,7 @@ impl Default for UpdateSettings {
         UpdateSettings {
             check: true,
             auto: false,
-            server: true,
+            server: ServerUpdates::Ask,
         }
     }
 }
@@ -752,13 +763,21 @@ pub fn settings_from_toml(text: &str) -> Result<UpdateSettings, String> {
         .as_table()
         .ok_or_else(|| t!("[update] must be a table"))?;
     for (key, value) in update {
+        if key == "server" {
+            settings.server = match (value.as_bool(), value.as_str()) {
+                (Some(true), _) | (_, Some("always")) => ServerUpdates::Always,
+                (Some(false), _) | (_, Some("never")) => ServerUpdates::Never,
+                (_, Some("ask")) => ServerUpdates::Ask,
+                _ => return Err(t!("[update] server must be ask, always or never")),
+            };
+            continue;
+        }
         let on = value
             .as_bool()
             .ok_or_else(|| t!("[update] {key} must be true or false", key))?;
         match key.as_str() {
             "check" => settings.check = on,
             "auto" => settings.auto = on,
-            "server" => settings.server = on,
             _ => {
                 return Err(t!(
                     "[update] has no setting {key} (check, auto, server)",
@@ -1089,9 +1108,16 @@ mod tests {
             UpdateSettings {
                 check: false,
                 auto: true,
-                server: true
+                server: ServerUpdates::Ask
             }
         );
+        let server = |text: &str| settings_from_toml(&format!("[update]\nserver = {text}\n"));
+        assert_eq!(server("true").unwrap().server, ServerUpdates::Always);
+        assert_eq!(server("\"always\"").unwrap().server, ServerUpdates::Always);
+        assert_eq!(server("false").unwrap().server, ServerUpdates::Never);
+        assert_eq!(server("\"never\"").unwrap().server, ServerUpdates::Never);
+        assert_eq!(server("\"ask\"").unwrap().server, ServerUpdates::Ask);
+        assert!(server("\"sometimes\"").is_err());
         assert!(settings_from_toml("[update]\nauto = \"yes\"\n").is_err());
         assert!(settings_from_toml("[update]\nnightly = true\n").is_err());
     }

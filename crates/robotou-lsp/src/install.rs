@@ -1435,6 +1435,109 @@ pub fn install(
     }
 }
 
+/// The part of `docs/install.md` that says what to fetch for each language server on a machine
+/// without internet: made from [`SPECS`] and [`release_asset`], so it never goes stale (a test
+/// compares them).
+pub fn offline_guide() -> String {
+    let mut out = String::new();
+    let mut npm: Vec<String> = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    let languages = |server: &str| {
+        SPECS
+            .iter()
+            .filter(|s| s.server == server)
+            .map(|s| s.language)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    out.push_str(
+        "| Server | Version | For | How robotou installs it |\n| --- | --- | --- | --- |\n",
+    );
+    for spec in SPECS {
+        if seen.contains(&spec.server) {
+            continue;
+        }
+        seen.push(spec.server);
+        let how = match spec.method {
+            InstallMethod::Npm { package, with } => {
+                for extra in std::iter::once(format!("{package}@{}", spec.version))
+                    .chain(with.iter().map(|w| w.to_string()))
+                {
+                    if !npm.contains(&extra) {
+                        npm.push(extra);
+                    }
+                }
+                let mut how = format!("npm: `{package}@{}`", spec.version);
+                for extra in with {
+                    how.push_str(&format!(" with `{extra}`"));
+                }
+                how
+            }
+            InstallMethod::Go { module } => format!("go: `{module}@{}`", spec.version),
+            InstallMethod::Release => "a release download (below)".to_string(),
+            InstallMethod::Manual(_) => "not installed by robotou".to_string(),
+        };
+        let version = if spec.version.is_empty() {
+            "—"
+        } else {
+            spec.version
+        };
+        out.push_str(&format!(
+            "| {} | {version} | {} | {how} |\n",
+            spec.server,
+            languages(spec.server)
+        ));
+    }
+    out.push_str("\nThe npm servers, all in one folder (on a machine of the same OS family):\n\n```sh\nnpm install --prefix robotou-servers");
+    for package in &npm {
+        out.push_str(&format!(" \\\n  {package}"));
+    }
+    out.push_str("\n```\n\nThe Go servers, built for the offline machine's platform:\n\n```sh\n");
+    for spec in SPECS {
+        if let InstallMethod::Go { module } = spec.method {
+            out.push_str(&format!(
+                "GOOS=linux GOARCH=amd64 go install {module}@{}\n",
+                spec.version
+            ));
+        }
+    }
+    out.push_str(
+        "```\n\nThe release downloads, by platform (robotou checks each against its SHA-256):\n\n",
+    );
+    let platforms = [
+        ("linux", "x86_64", "Linux x86_64"),
+        ("linux", "aarch64", "Linux arm64"),
+        ("windows", "x86_64", "Windows x86_64"),
+        ("windows", "aarch64", "Windows arm64"),
+        ("macos", "aarch64", "macOS arm64"),
+    ];
+    let mut done: Vec<&str> = Vec::new();
+    for spec in SPECS {
+        if !matches!(spec.method, InstallMethod::Release) || done.contains(&spec.server) {
+            continue;
+        }
+        done.push(spec.server);
+        let links: Vec<String> = platforms
+            .iter()
+            .filter_map(|(os, arch, label)| {
+                let asset = release_asset(spec, &Platform::new(*os, *arch))?;
+                Some(format!("[{label}]({})", asset.url))
+            })
+            .collect();
+        out.push_str(&format!(
+            "- **{}** {}: {}\n",
+            spec.server,
+            spec.version,
+            if links.is_empty() {
+                "no build published".to_string()
+            } else {
+                links.join(" · ")
+            }
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -1442,6 +1545,33 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    /// docs/install.md lists what robotou would install, version for version. Run with
+    /// `ROBOTOU_BLESS=1` to rewrite its generated part after changing a server.
+    #[test]
+    fn the_offline_guide_in_the_docs_matches_the_pinned_servers() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/install.md");
+        // A Windows checkout may have CRLF line ends.
+        let doc = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\r\n", "\n");
+        let (begin, end) = (
+            "<!-- language servers: generated -->\n",
+            "<!-- end generated -->",
+        );
+        let start = doc.find(begin).expect("the generated part's start") + begin.len();
+        let stop = doc[start..].find(end).expect("the generated part's end") + start;
+        let fresh = offline_guide();
+        if std::env::var_os("ROBOTOU_BLESS").is_some() {
+            std::fs::write(&path, format!("{}{fresh}{}", &doc[..start], &doc[stop..])).unwrap();
+        } else {
+            assert_eq!(
+                doc[start..stop],
+                fresh,
+                "docs/install.md is out of date: run ROBOTOU_BLESS=1 cargo test -p robotou-lsp the_offline_guide"
+            );
+        }
+    }
 
     #[cfg(unix)]
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
