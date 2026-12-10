@@ -27,8 +27,6 @@ use serde_json::{json, Value};
 
 use crate::app::App;
 
-/// How long `plugin enable` waits for the second ask.
-const CONFIRM_FOR: Duration = Duration::from_secs(60);
 /// How long a plugin asked to stop has before it is ended.
 const STOP_GRACE: Duration = Duration::from_secs(2);
 /// How long `mcp test` waits: a first start may download the server (npx, uvx).
@@ -113,8 +111,6 @@ pub struct Plugins {
     settings: HashMap<String, Value>,
     pub(crate) running: HashMap<String, Running>,
     backoff: HashMap<String, Backoff>,
-    /// The plugin `plugin enable` was asked for once, and when.
-    confirming: Option<(String, Instant)>,
     /// Command ids registered for plugins, to take away on reload.
     registered: Vec<String>,
     /// Tool sources set for plugins (`plugin:<name>`), to take away on reload.
@@ -665,8 +661,10 @@ impl App {
                 Ok(())
             }
             "plugins.enable" => {
+                let mut args = args.to_vec();
+                let confirmed = robotou_core::take_confirmed(&mut args);
                 let name = args.first().context(t!("usage: plugin enable <name>"))?;
-                self.enable_plugin(name)
+                self.enable_plugin(name, confirmed)
             }
             "plugins.disable" => {
                 let name = args.first().context(t!("usage: plugin disable <name>"))?;
@@ -755,7 +753,8 @@ impl App {
     }
 
     /// Enables `name` on the second ask, after saying what it asks for.
-    fn enable_plugin(&mut self, name: &str) -> anyhow::Result<()> {
+    /// Enables a plugin once the user has agreed in the confirm box (`confirmed`).
+    fn enable_plugin(&mut self, name: &str, confirmed: bool) -> anyhow::Result<()> {
         self.plugins.rescan();
         let (manifest, _) = match self.plugins.manifest(name) {
             Some((m, dir)) => (m.clone(), dir.to_path_buf()),
@@ -778,24 +777,23 @@ impl App {
             self.notify(t!("plugin {name} is enabled already", name));
             return Ok(());
         }
-        let asked = self
-            .plugins
-            .confirming
-            .take()
-            .is_some_and(|(n, at)| n == name && at.elapsed() < CONFIRM_FOR);
-        if !asked {
+        if !confirmed {
             let permissions = if manifest.permissions.is_empty() {
                 t!("nothing beyond adding commands and showing text")
             } else {
                 permissions_text(&manifest.permissions)
             };
-            self.plugins.confirming = Some((name.to_string(), Instant::now()));
-            self.notify(t!(
-                "plugin enable {name} runs {program} as you (not sandboxed) and lets it ask for: {permissions}: run it again to confirm",
-                name,
-                program = manifest.command.join(" "),
-                permissions
-            ));
+            self.ask(robotou_core::Confirm {
+                title: t!("Enable plugin {name}?", name),
+                message: t!("It runs as you, not sandboxed."),
+                items: vec![
+                    t!("runs: {program}", program = manifest.command.join(" ")),
+                    t!("may ask for: {permissions}", permissions),
+                ],
+                yes: t!("Enable"),
+                command: "plugins.enable".into(),
+                args: vec![name.to_string()],
+            });
             return Ok(());
         }
         self.plugins

@@ -451,6 +451,17 @@ session entries; elsewhere the pane's own entries. Every menu ends with `all act
 palette on actions. ↑↓ and Enter, an entry's letter, or a click run an entry; Esc or a click elsewhere
 closes it. Shift+F10 opens it from the keyboard.
 
+### Confirmations
+
+Before something that loses work or ends what runs elsewhere, robotou asks in a box: quitting or
+detaching with unsaved files, opening another workspace over them, closing a pane or an editor tab
+with unsaved text (or a console with an SQL draft), installing, upgrading or removing a host's
+server, and enabling a plugin. The box says what will happen and lists what it touches (files,
+the server's path, what a plugin runs). **Cancel** is chosen at first, so an Enter pressed out of
+habit loses nothing; ← → (or Tab) choose the other button. `y` goes ahead and `n` or Esc cancels;
+a click on a button answers, and a click outside cancels. Pressing the same shortcut again (Alt+Q
+twice) also goes ahead. Deleting in a list (sessions, mail, files) still asks in the list itself.
+
 ### Copy and paste
 
 Every pane shares one clipboard: text copied in the terminal pastes in the editor and back. It is
@@ -758,7 +769,7 @@ robotou connects. A host without robotou's server
 shows `no robotou server: remote server install`, and one whose server is too old for this
 robotou says so; a workspace does not open on either until it has the right server. `remote open`
 asks whether to put it there, and opens the folder after; or type `remote server install` in the
-command line (Alt+A), twice to confirm. An unreachable host, or one whose
+command line (Alt+A) and agree in the confirm box. An unreachable host, or one whose
 connection is lost, is tried again quickly 3 times (about 1 s, 2 s, 4 s), then about once a
 minute, with a little jitter, until it comes back. The status line says that it is still trying,
 when the next try is, and that `ssh connect <host>` tries now. The once-a-minute tries never ask
@@ -858,7 +869,7 @@ While a remote workspace is open:
   runs terminals, they are left alone and the status line offers `remote server install`. A
   server built by hand (which knows no commit) is never touched, the check gives up after 10
   seconds, and `[update] server = false` turns it off;
-  `remote server remove` (also asked twice) stops that server, ending the terminals it keeps, and
+  `remote server remove` (asked in the confirm box) stops that server, ending the terminals it keeps, and
   deletes what install put there;
 - a full-screen program in it takes Esc; robotou's shortcuts still work, and the hint line
   says so: Alt+F12 leaves the terminal panel, Ctrl+Shift+A opens the actions;
@@ -1087,7 +1098,7 @@ editable draft. `sql …` commands go to the focused console (or the db panel); 
 to the console used last, which opens the box and gets focus. The box always has a console: a blank
 one is there until something opens, and the last one closed gives way to a blank one. A `.db`
 opened from the files tree gets a console of its own in the box. Closing a console whose draft is
-not empty asks once (close again to discard the draft). `stack next` and `stack prev` go
+not empty asks in the confirm box first. `stack next` and `stack prev` go
 through the consoles, and `focus left` and `focus right` move between the panel and the consoles. Paths are literal file paths; no SQLite URI parameters or
 remote databases. A session saved with the old SQL tab, or with consoles in the code tab, opens
 them in the box, with their drafts and connections.
@@ -1497,7 +1508,7 @@ pick, read and change the workspace's files, run programs there, hear events and
 tools. It is a folder under `plugins/` in the config folder (beside `config.toml`) with a
 `plugin.toml`. A working sample, in Python with nothing but its standard library, is
 [`examples/plugins/todos`](../examples/plugins/todos): copy the folder to `plugins/todos`, then
-`plugin enable todos` (twice) and `todos list`.
+`plugin enable todos` (agree in the confirm box) and `todos list`.
 
 ```toml
 name = "ticket"                       # the folder's name: lowercase letters, digits and -
@@ -1519,7 +1530,7 @@ args = "<words>"
 `plugin list` shows the plugins found, whether each is enabled, what it asks for, its commands
 and its log (`logs/plugins/<name>.log` in robotou's data folder: what it writes on its standard
 error, and when it started and ended). A plugin runs only once **enabled**: `plugin enable
-<name>` says what it runs and what it asks for, and enables it when run again. A plugin is a
+<name>` shows what it runs and what it asks for in the confirm box, and enables it when you agree. A plugin is a
 program running **as you, not in a sandbox**: robotou's permissions gate what robotou does for it,
 not what the program can do by itself, so enable only plugins you trust. `run:<program>` is shown
 with a warning, since many programs can start others. When a plugin asks for

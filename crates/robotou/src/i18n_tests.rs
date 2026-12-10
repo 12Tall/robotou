@@ -125,6 +125,16 @@ fn chrome() -> BTreeSet<String> {
             },
         )),
     ];
+    modes.push(Mode::Confirm(crate::confirm::ConfirmState::new(
+        robotou_core::Confirm {
+            title: String::new(),
+            message: String::new(),
+            items: Vec::new(),
+            yes: String::new(),
+            command: "app.quit".into(),
+            args: Vec::new(),
+        },
+    )));
     app.open_main_menu((0, 0));
     modes.push(std::mem::take(&mut app.mode));
     app.execute("workspace.pick", Vec::new()).unwrap();

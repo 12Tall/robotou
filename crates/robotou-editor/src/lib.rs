@@ -81,9 +81,6 @@ pub struct EditorPane {
     find: FindState,
     /// The go-to-line prompt, when open, with the text typed so far.
     goto: GotoPrompt,
-    /// The first Close on a dirty buffer was pressed, for the buffer at this index; a second
-    /// Close of that buffer discards it.
-    close_armed: Option<usize>,
     /// First tab column shown by the strip, and the active index the strip last scrolled to.
     strip_offset: usize,
     strip_shown: Option<usize>,
@@ -166,7 +163,6 @@ impl EditorPane {
             clipboard,
             find: FindState::default(),
             goto: None,
-            close_armed: None,
             strip_offset: 0,
             strip_shown: None,
             strip_width: 0,
@@ -229,7 +225,6 @@ impl EditorPane {
         buf.read_only = true;
         buf.language = language.and_then(Language::from_extension);
         self.insert_after_active(buf);
-        self.close_armed = None;
         self.read_only_warned = false;
     }
 
@@ -567,7 +562,6 @@ impl EditorPane {
         if index >= self.buffers.len() {
             return;
         }
-        self.close_armed = None;
         self.close_popups();
         self.active = index;
     }
@@ -716,23 +710,32 @@ impl EditorPane {
         });
     }
 
-    /// Closes the tab at `index`. A dirty buffer needs a second close of the same tab to be
-    /// discarded; the first one only warns. The active tab stays on the same buffer, or the
-    /// one that moved into its place.
-    fn close_at(&mut self, index: usize, ctx: &mut Ctx) {
+    /// Closes the tab at `index`. A dirty buffer is asked about in the confirm box first,
+    /// unless `confirmed`. The active tab stays on the same buffer, or the one that moved into
+    /// its place.
+    fn close_at(&mut self, index: usize, ctx: &mut Ctx, confirmed: bool) {
         let Some(buf) = self.buffers.get(index) else {
             return;
         };
-        if buf.dirty() && self.close_armed != Some(index) {
-            self.close_armed = Some(index);
-            ctx.notify(t!("unsaved changes — press again to discard"));
+        if buf.dirty() && !confirmed {
+            let item = buf
+                .path
+                .as_ref()
+                .map_or_else(|| buf.name(), |p| p.display().to_string());
+            ctx.confirm(robotou_core::Confirm {
+                title: t!("Close {name} without saving?", name = buf.name()),
+                message: t!("It has unsaved changes; closing the tab loses them."),
+                items: vec![item],
+                yes: t!("Close and discard"),
+                command: "editor.close_tab".into(),
+                args: vec![index.to_string()],
+            });
             return;
         }
         let removed = self.buffers.remove(index);
         if let Some(path) = removed.path.clone().filter(|_| removed.lsp_opened()) {
             ctx.lsp_sync(DocSync::Close { path });
         }
-        self.close_armed = None;
         if index < self.active {
             self.active -= 1;
         }
@@ -989,7 +992,7 @@ impl EditorPane {
             let buf = &self.buffers[index];
             if !buf.dirty() && buf.path.as_ref().is_some_and(|p| p.starts_with(gone)) {
                 self.close_popups();
-                self.close_at(index, ctx);
+                self.close_at(index, ctx, false);
             }
         }
     }
@@ -1356,7 +1359,6 @@ impl Pane for EditorPane {
 
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         self.keep_scroll = false;
-        self.close_armed = None;
         if self.buffers.is_empty() {
             return Handled::No;
         }
@@ -1368,37 +1370,26 @@ impl Pane for EditorPane {
         if self.buffers.is_empty() {
             return Handled::No;
         }
-        let handled = self.priority_key(key, ctx);
-        // A key the open bar or popup took is input like any other: a second Ctrl+F4 after it
-        // asks again before throwing changes away.
-        if handled == Handled::Yes {
-            self.close_armed = None;
-        }
-        handled
+        self.priority_key(key, ctx)
     }
 
     fn popup_paste(&mut self, text: &str, _ctx: &mut Ctx) -> Handled {
         if self.buffers.is_empty() {
             return Handled::No;
         }
-        let handled = self.priority_paste(text);
-        if handled == Handled::Yes {
-            self.close_armed = None;
-        }
-        handled
+        self.priority_paste(text)
     }
 
     fn handle_event(&mut self, ev: &PaneEvent, ctx: &mut Ctx) {
         match ev {
             PaneEvent::SubTab(step) => self.step_tab(i64::from(*step)),
             PaneEvent::NewSubTab => {
-                self.close_armed = None;
                 self.close_popups();
                 self.insert_after_active(Buffer::untitled());
             }
             PaneEvent::CloseSubTab => {
                 self.close_popups();
-                self.close_at(self.active, ctx);
+                self.close_at(self.active, ctx, false);
             }
             PaneEvent::GitStatus(_) => self.request_all_marks(),
             PaneEvent::Lsp(reply) => self.lsp_reply(reply, ctx),
@@ -1698,9 +1689,17 @@ impl Pane for EditorPane {
             "editor.revert" => self.revert(ctx),
             "editor.next_tab" => self.step_tab(1),
             "editor.prev_tab" => self.step_tab(-1),
+            // `editor.close_tab [index] [--confirmed]`: the confirm box names the tab it asked
+            // about.
             "editor.close_tab" => {
+                let mut args = args.to_vec();
+                let confirmed = robotou_core::take_confirmed(&mut args);
+                let index = args
+                    .first()
+                    .and_then(|a| a.parse().ok())
+                    .unwrap_or(self.active);
                 self.close_popups();
-                self.close_at(self.active, ctx);
+                self.close_at(index, ctx, confirmed);
             }
             "editor.cut" | "editor.paste" if self.refuse_edit(ctx) => {}
             "editor.cut" => self.cut(),
@@ -1946,20 +1945,27 @@ mod tests {
     }
 
     #[test]
-    fn close_on_dirty_buffer_needs_two_presses() {
+    fn close_on_dirty_buffer_asks_in_the_confirm_box_first() {
         let mut pane = EditorPane::new();
         pane.handle_event(&PaneEvent::NewSubTab, &mut Ctx::new());
         press(&mut pane, KeyCode::Char('x'), KeyModifiers::NONE);
         let mut ctx = Ctx::new();
         pane.handle_event(&PaneEvent::CloseSubTab, &mut ctx);
-        assert_eq!(pane.buffers().len(), 1, "first press only warns");
-        assert_eq!(
-            ctx.take_requests(),
-            vec![robotou_core::Request::Notify(
-                "unsaved changes — press again to discard".into()
-            )]
-        );
-        pane.handle_event(&PaneEvent::CloseSubTab, &mut Ctx::new());
+        assert_eq!(pane.buffers().len(), 1, "it only asks");
+        let requests = ctx.take_requests();
+        let [robotou_core::Request::Confirm(confirm)] = requests.as_slice() else {
+            panic!("{requests:?}");
+        };
+        assert_eq!(confirm.command.as_str(), "editor.close_tab");
+        assert_eq!(confirm.args, vec!["0".to_string()]);
+        assert!(confirm.title.contains("untitled"), "{}", confirm.title);
+        // Closing again still asks; agreeing closes.
+        let mut ctx = Ctx::new();
+        pane.handle_event(&PaneEvent::CloseSubTab, &mut ctx);
+        assert_eq!(pane.buffers().len(), 1);
+        let mut args = confirm.args.clone();
+        args.push(robotou_core::CONFIRMED.into());
+        pane.run_command("editor.close_tab", &args, &mut Ctx::new());
         assert!(pane.buffers().is_empty());
         assert_eq!(pane.title(), "editor");
     }
@@ -2682,22 +2688,29 @@ mod find_tests {
     }
 
     #[test]
-    fn a_dirty_tab_needs_two_clicks_on_its_x() {
+    fn the_x_of_a_dirty_tab_asks_about_that_tab() {
         let (_a, _b, mut pane) = two_files("dirty_a.rs", "dirty_b.rs");
         type_into(&mut pane, "x");
         let screen = render(&mut pane, 60, 4);
         let x_of_b = columns_of(&screen, 0, "×")[1];
-        mouse_ctx(
-            &mut pane,
+        let mut ctx = Ctx::new();
+        pane.handle_mouse(
             mouse(MouseEventKind::Down(MouseButton::Left), x_of_b, 0),
-            false,
+            &mut ctx,
         );
-        assert_eq!(pane.buffers().len(), 2, "the first click only warns");
-        mouse_ctx(
-            &mut pane,
-            mouse(MouseEventKind::Down(MouseButton::Left), x_of_b, 0),
-            false,
+        assert_eq!(pane.buffers().len(), 2, "the click only asks");
+        let requests = ctx.take_requests();
+        let [robotou_core::Request::Confirm(confirm)] = requests.as_slice() else {
+            panic!("{requests:?}");
+        };
+        assert!(
+            confirm.items[0].ends_with("dirty_b.rs"),
+            "{:?}",
+            confirm.items
         );
+        let mut args = confirm.args.clone();
+        args.push(robotou_core::CONFIRMED.into());
+        pane.run_command("editor.close_tab", &args, &mut Ctx::new());
         assert_eq!(names(&pane), vec!["dirty_a.rs".to_string()]);
     }
 

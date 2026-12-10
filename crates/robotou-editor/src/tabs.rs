@@ -66,7 +66,7 @@ impl EditorPane {
             (MouseEventKind::Down(MouseButton::Left), Some(Click::Tab(i))) => self.activate(i),
             (MouseEventKind::Down(MouseButton::Left), Some(Click::Close(i)))
             | (MouseEventKind::Down(MouseButton::Middle), Some(Click::Tab(i) | Click::Close(i))) => {
-                self.close_at(i, ctx)
+                self.close_at(i, ctx, false)
             }
             _ => {}
         }

@@ -71,6 +71,10 @@ impl App {
         } else {
             self.hide_tooltip();
         }
+        if matches!(self.mode, Mode::Confirm(_)) {
+            self.handle_confirm_mouse(ev, self.screen);
+            return;
+        }
         if ev.kind == MouseEventKind::Down(MouseButton::Left)
             && matches!(self.mode, Mode::Normal)
             && self.click_status(ev)

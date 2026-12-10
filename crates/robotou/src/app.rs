@@ -307,7 +307,6 @@ pub struct App {
     /// The SQL console that had focus last: where `sql …` commands go from elsewhere.
     pub last_sql: Option<PaneId>,
     /// A console whose draft is not empty, after a first close: the next close discards it.
-    close_armed: Option<PaneId>,
     /// The first quit with unsaved files was shown; a second one quits.
     pub quit_armed: bool,
     /// Choosing another workspace with unsaved files was shown; choosing one again switches.
@@ -486,7 +485,6 @@ impl App {
             last_save: Instant::now(),
             last_editor: None,
             last_sql: None,
-            close_armed: None,
             quit_armed: false,
             workspace_switch_armed: false,
             workspace_parent_armed: false,
@@ -1026,6 +1024,7 @@ impl App {
             Mode::Context(_) => self.handle_context_key(key),
             Mode::Password(_) => self.handle_password_key(key),
             Mode::HostKey(_) => self.handle_host_key_key(key),
+            Mode::Confirm(_) => self.handle_confirm_key(key),
         }
         self.note_editor_focus();
         if outer {
@@ -1282,6 +1281,7 @@ impl App {
         for request in requests {
             match request {
                 Request::Run { command, args } => self.run_command(command.as_str(), args),
+                Request::Confirm(confirm) => self.ask(confirm),
                 Request::Notify(message) => self.notify(message),
                 Request::OpenFile(path) => self.open_file(path),
                 Request::FileSaved(path) => {
@@ -1983,7 +1983,10 @@ impl App {
             "focus.down" => self.move_focus(Direction::Down),
             "pane.split_right" => self.split_focused(SplitDir::Right)?,
             "pane.split_down" => self.split_focused(SplitDir::Down)?,
-            "pane.close" => self.close_focused()?,
+            "pane.close" => {
+                let confirmed = robotou_core::take_confirmed(&mut args);
+                self.close_focused(confirmed)?
+            }
             "pane.resize" => {
                 let dir = parse_direction(args.first().map(String::as_str))?;
                 self.resize_focused(dir)?;
@@ -2193,7 +2196,7 @@ impl App {
             "remote.unforward" => self.remote_unforward(&args.join(" ")),
             "remote.forwards" => self.remote_list_forwards(),
             "remote.server_install" => self.remote_server_install(args.first().map(String::as_str)),
-            "remote.server_remove" => self.remote_server_remove(),
+            "remote.server_remove" => self.remote_server_remove(args.first().map(String::as_str)),
             "remote.ports" => self.open_ports(),
             "ssh.connect" => match args.first() {
                 Some(destination) => self.ssh_connect(destination),
@@ -2229,29 +2232,45 @@ impl App {
                 self.workspace_switch_armed = false;
                 let deadline = Instant::now() + crate::remote::QUIT_WAIT;
                 self.prepare_previews_to_close_before(deadline);
-                let unsaved = self.unsaved_files().join(", ");
+                let confirmed = robotou_core::take_confirmed(&mut args);
+                let unsaved = self.unsaved_files();
                 let unanswered = self.unanswered_move();
-                if !self.quit_armed && (!unsaved.is_empty() || unanswered.is_some()) {
+                if !confirmed && !self.quit_armed && (!unsaved.is_empty() || unanswered.is_some()) {
                     self.quit_armed = true;
-                    self.notify(match unanswered {
-                        Some(path) if unsaved.is_empty() => t!(
-                            "the host has not said whether {path} was moved — again to leave anyway",
-                            path
-                        ),
-                        Some(path) => t!(
-                            "the host has not said whether {path} was moved; unsaved files: {files} — again to leave anyway",
-                            path,
-                            files = unsaved
-                        ),
-                        None if id == "app.quit" => {
-                            t!("unsaved files: {files} — quit again to confirm", files = unsaved)
-                        }
-                        None => {
-                            t!("unsaved files: {files} — detach again to confirm", files = unsaved)
-                        }
+                    let quit = id == "app.quit";
+                    let mut message = Vec::new();
+                    if let Some(path) = &unanswered {
+                        message.push(t!(
+                            "The host has not said whether {path} was moved.",
+                            path = path.to_string()
+                        ));
+                    }
+                    if !unsaved.is_empty() {
+                        message.push(if quit {
+                            t!("These files have unsaved changes; quitting loses them.")
+                        } else {
+                            t!("These files have unsaved changes; detaching loses them.")
+                        });
+                    }
+                    self.ask(robotou_core::Confirm {
+                        title: if quit {
+                            t!("Quit robotou?")
+                        } else {
+                            t!("Detach from robotou?")
+                        },
+                        message: message.join(" "),
+                        items: unsaved,
+                        yes: if quit {
+                            t!("Quit anyway")
+                        } else {
+                            t!("Detach anyway")
+                        },
+                        command: id.into(),
+                        args,
                     });
                     return Ok(());
                 }
+                self.close_confirm();
                 // Only now: this stops running SQL.
                 self.prepare_panes_to_close();
                 if let Err(message) = self.remote_file_ops_ready_to_leave() {
@@ -2536,7 +2555,7 @@ impl App {
             && self.focused_kind() != PaneKind::Settings
             && self.can_close(id);
         if whole {
-            return self.close_focused();
+            return self.close_focused(false);
         }
         self.send_subtab(PaneEvent::CloseSubTab);
         Ok(())
@@ -2559,9 +2578,15 @@ impl App {
     }
 
     /// The checks before the pane `id` closes: replacements being applied, a console's draft,
-    /// unsaved files (each asked about once), `closable` (else the last pane stays) and
+    /// unsaved files (asked about in the confirm box), `closable` (else the last pane stays) and
     /// operations running on a host. Stops the pane's work when it may close.
-    fn ready_to_close(&mut self, id: PaneId, closable: bool) -> anyhow::Result<()> {
+    /// False when the confirm box was opened instead: the pane stays until the user agrees.
+    fn ready_to_close(
+        &mut self,
+        id: PaneId,
+        closable: bool,
+        confirmed: bool,
+    ) -> anyhow::Result<bool> {
         if self
             .panes
             .get(&id)
@@ -2577,12 +2602,6 @@ impl App {
                     .as_str()
                     .is_some_and(|d| !d.trim().is_empty())
         });
-        if has_draft && self.close_armed != Some(id) {
-            self.close_armed = Some(id);
-            bail!(t!(
-                "the console's draft is not saved: close it again to discard it"
-            ));
-        }
         // So do unsaved files, a message being written, an open transaction.
         let unsaved = self
             .panes
@@ -2592,12 +2611,21 @@ impl App {
         if !closable {
             bail!(t!("cannot close the last pane"));
         }
-        if !unsaved.is_empty() && self.close_armed != Some(id) {
-            self.close_armed = Some(id);
-            bail!(t!(
-                "not saved: {files} — close it again to discard",
-                files = unsaved.join(", ")
-            ));
+        if !confirmed && (has_draft || !unsaved.is_empty()) {
+            let mut items = Vec::new();
+            if has_draft {
+                items.push(t!("the console's SQL draft"));
+            }
+            items.extend(unsaved);
+            self.ask(robotou_core::Confirm {
+                title: t!("Close without saving?"),
+                message: t!("This pane has work that is not saved; closing it loses it."),
+                items,
+                yes: t!("Close and discard"),
+                command: "pane.close".into(),
+                args: Vec::new(),
+            });
+            return Ok(false);
         }
         // Only now: this stops running SQL.
         if let Some(pane) = self.panes.get_mut(&id) {
@@ -2614,11 +2642,11 @@ impl App {
         if remote_operation {
             bail!(t!("wait for the operation to finish first"));
         }
-        self.close_armed = None;
-        Ok(())
+        Ok(true)
     }
 
-    fn close_focused(&mut self) -> anyhow::Result<()> {
+    /// Closes the focused pane; one with unsaved work is asked about first, unless `confirmed`.
+    fn close_focused(&mut self, confirmed: bool) -> anyhow::Result<()> {
         match self.focus {
             Focus::Modal => {
                 let id = self.focused_id();
@@ -2635,7 +2663,9 @@ impl App {
                     self.close_modal();
                     return Ok(());
                 }
-                self.ready_to_close(id, true)?;
+                if !self.ready_to_close(id, true, confirmed)? {
+                    return Ok(());
+                }
                 let panel = match launcher {
                     Launcher::Mail => self.docks.mail,
                     _ => self.docks.db,
@@ -2671,7 +2701,9 @@ impl App {
             Focus::Center => {
                 let id = self.ws.active_tab().focus;
                 let closable = self.can_close(id);
-                self.ready_to_close(id, closable)?;
+                if !self.ready_to_close(id, closable, confirmed)? {
+                    return Ok(());
+                }
                 if self.ws.active_tab().layout.pane_ids().len() == 1 {
                     let editor = self.ws.alloc_pane_id();
                     self.panes

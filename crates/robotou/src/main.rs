@@ -7,6 +7,7 @@ mod app;
 mod changes;
 mod cmdbar;
 mod completions;
+mod confirm;
 mod context_menu;
 mod debug;
 mod find_files;

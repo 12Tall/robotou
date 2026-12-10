@@ -274,9 +274,40 @@ pub struct Ctx {
     triple_click: bool,
 }
 
+/// What the app's confirm box asks before a risky action: what will happen, the things it
+/// touches, and the command that does it when the user agrees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Confirm {
+    /// The question, e.g. `Quit robotou?`.
+    pub title: String,
+    /// What will happen, in a sentence or two.
+    pub message: String,
+    /// What it touches (files, sessions); listed under the message.
+    pub items: Vec<String>,
+    /// The label of the button that goes ahead, e.g. `Discard and quit`.
+    pub yes: String,
+    /// The command run when the user agrees, with [`CONFIRMED`] added to `args`.
+    pub command: CommandId,
+    pub args: Vec<String>,
+}
+
+/// The last argument of a command run from the confirm box: the user has agreed.
+pub const CONFIRMED: &str = "--confirmed";
+
+/// Whether `args` end with [`CONFIRMED`]; removes it.
+pub fn take_confirmed(args: &mut Vec<String>) -> bool {
+    let confirmed = args.last().is_some_and(|a| a == CONFIRMED);
+    if confirmed {
+        args.pop();
+    }
+    confirmed
+}
+
 /// A single request recorded in a [`Ctx`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
+    /// Ask in the confirm box before a risky action.
+    Confirm(Confirm),
     /// Run a command with arguments.
     Run {
         /// Command to run.
@@ -372,6 +403,11 @@ impl Ctx {
             command: command.into(),
             args,
         });
+    }
+
+    /// Asks in the confirm box; the command runs only when the user agrees.
+    pub fn confirm(&mut self, confirm: Confirm) {
+        self.requests.push(Request::Confirm(confirm));
     }
 
     /// Requests a notification.
