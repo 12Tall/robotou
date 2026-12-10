@@ -29,15 +29,17 @@ use crate::convert::{
 pub type TextOf<'a> = dyn Fn(&Path) -> Option<Cow<'a, str>> + 'a;
 
 /// The `initialize` parameters: root folder, and the client capabilities for everything the
-/// editor uses.
-pub fn initialize_params(root: &Path) -> Value {
+/// editor uses. `process_id` is robotou's process when the server runs on this machine; a
+/// server on a host gets none, as robotou's id means nothing there, and servers that watch
+/// their client's process (those built on `vscode-languageserver`) would end within seconds.
+pub fn initialize_params(root: &Path, process_id: Option<u32>) -> Value {
     let uri = path_to_uri(root).map_or(Value::Null, Value::String);
     let name = root
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("workspace");
     json!({
-        "processId": std::process::id(),
+        "processId": process_id,
         "clientInfo": {"name": "robotou", "version": env!("CARGO_PKG_VERSION")},
         "rootUri": uri,
         "workspaceFolders": [{"uri": uri, "name": name}],

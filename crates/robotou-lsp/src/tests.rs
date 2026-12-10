@@ -533,6 +533,32 @@ fn server_configuration_request_is_answered_with_nulls() {
     assert_eq!(reply["result"], json!([null]));
 }
 
+/// Servers built on `vscode-languageserver` end when the `processId` they were given is not a
+/// live process on their machine: a host's server gets none, as robotou's id means nothing there.
+#[test]
+fn only_a_server_here_is_given_robotous_process_id() {
+    let root = project("process-id");
+    let cache = project("process-id-cache");
+    let (log_tx, here_log) = channel();
+    let spawner = fake_spawner(FakeOpts::default(), log_tx, Arc::new(AtomicUsize::new(0)));
+    let mut manager = LspManager::with_spawner(config("rust-analyzer"), root.clone(), spawner);
+    manager.sync(open(&root.join("src").join("main.rs"), 1, ""));
+    wait_running(&mut manager);
+    let initialize = |log: &Receiver<Value>| {
+        expect_log(log, |message| message["method"] == "initialize")["params"]["processId"].clone()
+    };
+    assert_eq!(initialize(&here_log), json!(std::process::id()));
+
+    let local: crate::Spawner = Box::new(|_, _, _, _| panic!("remote files stay remote"));
+    let mut manager = LspManager::with_spawner(config("rust-analyzer"), cache.clone(), local);
+    let (log_tx, host_log) = channel();
+    let remote = fake_spawner(FakeOpts::default(), log_tx, Arc::new(AtomicUsize::new(0)));
+    manager.set_remote(cache.clone(), remote);
+    manager.sync(open(&cache.join("src").join("main.rs"), 1, ""));
+    wait_running(&mut manager);
+    assert_eq!(initialize(&host_log), Value::Null);
+}
+
 #[test]
 fn a_server_here_does_not_edit_the_copies_of_a_remote_workspace() {
     let root = project("edits-copies");
@@ -1591,7 +1617,7 @@ fn completion_items_say_whether_they_are_snippets() {
         ]
     );
     // And robotou tells servers it takes snippets.
-    let params = crate::translate::initialize_params(Path::new("/p"));
+    let params = crate::translate::initialize_params(Path::new("/p"), Some(1));
     assert_eq!(
         params["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"],
         true

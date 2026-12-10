@@ -958,7 +958,7 @@ impl LspManager {
         let state = if client
             .request(
                 "initialize",
-                translate::initialize_params(&key.1),
+                translate::initialize_params(&key.1, Some(std::process::id())),
                 PendingKind::Initialize,
             )
             .is_some()
@@ -997,7 +997,7 @@ impl LspManager {
                 let state = if client
                     .request(
                         "initialize",
-                        translate::initialize_params(&spawned.key.1),
+                        translate::initialize_params(&spawned.key.1, None),
                         PendingKind::Initialize,
                     )
                     .is_some()
