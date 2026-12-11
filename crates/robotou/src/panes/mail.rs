@@ -644,7 +644,7 @@ enum Confirm {
     DeleteFolder {
         account: String,
         name: String,
-        count: u32,
+        count: Option<u32>,
     },
     EmptyFolder {
         account: String,
@@ -2935,10 +2935,14 @@ impl MailPane {
                     }
                     KeyCode::Char('n' | 'N') => {
                         let prefix = if key.code == KeyCode::Char('N') {
-                            b.folders
-                                .get(cursor.selected)
-                                .map(|folder| format!("{}/", folder.name))
-                                .unwrap_or_default()
+                            let Some(folder) = b.folders.get(cursor.selected) else {
+                                return Handled::Yes;
+                            };
+                            let Some(delimiter) = folder.delimiter.as_deref() else {
+                                self.warn(t!("this server does not support nested folders here"));
+                                return Handled::Yes;
+                            };
+                            format!("{}{delimiter}", folder.name)
                         } else {
                             String::new()
                         };
@@ -2946,10 +2950,13 @@ impl MailPane {
                     }
                     KeyCode::Char('m') => {
                         if let Some(folder) = b.folders.get(cursor.selected) {
-                            if matches!(
-                                folder.role,
-                                Some(Role::Inbox | Role::Sent | Role::Drafts | Role::Trash)
-                            ) {
+                            if folder.role == Some(Role::Inbox)
+                                || (folder.special_use
+                                    && matches!(
+                                        folder.role,
+                                        Some(Role::Sent | Role::Drafts | Role::Trash)
+                                    ))
+                            {
                                 self.warn(t!("special-use folders cannot be renamed"));
                             } else {
                                 open.view = View::Folders(
@@ -2964,17 +2971,20 @@ impl MailPane {
                     }
                     KeyCode::Char('x') => {
                         if let Some(folder) = b.folders.get(cursor.selected) {
-                            if matches!(
-                                folder.role,
-                                Some(Role::Inbox | Role::Sent | Role::Drafts | Role::Trash)
-                            ) {
+                            if folder.role == Some(Role::Inbox)
+                                || (folder.special_use
+                                    && matches!(
+                                        folder.role,
+                                        Some(Role::Sent | Role::Drafts | Role::Trash)
+                                    ))
+                            {
                                 self.warn(t!("special-use folders cannot be deleted"));
                             } else {
                                 if let Some(account) = open.vault.accounts.get(current) {
                                     open.confirm = Some(Confirm::DeleteFolder {
                                         account: account.address.clone(),
                                         name: folder.name.clone(),
-                                        count: if folder.name == b.folder { b.total } else { 0 },
+                                        count: (folder.name == b.folder).then_some(b.total),
                                     });
                                 }
                                 open.view = View::Folders(cursor, None);
@@ -4150,6 +4160,8 @@ impl MailPane {
                 } else {
                     format!("Folder {index:02}")
                 },
+                delimiter: Some("/".into()),
+                special_use: index == 0,
                 role: (index == 0).then_some(Role::Inbox),
             })
             .collect();
@@ -4351,11 +4363,18 @@ fn confirm_line(confirm: &Confirm) -> Line<'static> {
             tr("Remove this account and its password from the vault? y removes it").to_string()
         }
         Confirm::Discard => tr("Discard this message? y discards it").to_string(),
-        Confirm::DeleteFolder { name, count, .. } => t!(
+        Confirm::DeleteFolder {
+            name,
+            count: Some(count),
+            ..
+        } => t!(
             "Delete folder {name} with {count} messages? y deletes it",
             name,
             count
         ),
+        Confirm::DeleteFolder {
+            name, count: None, ..
+        } => t!("Delete folder {name}? y deletes it", name),
         Confirm::EmptyFolder { folder, .. } => t!(
             "Empty folder {folder}? y permanently deletes its messages",
             folder

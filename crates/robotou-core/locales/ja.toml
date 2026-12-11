@@ -2790,6 +2790,7 @@
 "Select one or more messages to export." = "エクスポートするメッセージを1件以上選択してください。"
 "Export failed: {detail}" = "エクスポートに失敗しました：{detail}"
 "Create inside \"{folder}\"?" = "「{folder}」の中に作成しますか？"
+"This server does not support nested folders here." = "このサーバーでは、ここに入れ子のフォルダーを作成できません。"
 "Delete folder \"{folder}\" with {count} message(s)?" = "{count}件のメッセージを含むフォルダー「{folder}」を削除しますか？"
 "Special-use folders cannot be removed or renamed." = "特殊用途フォルダーは削除または名前変更できません。"
 "export message" = "メッセージをエクスポート"
@@ -2797,4 +2798,5 @@
 "new folder / inside selected" = "新規フォルダー / 選択項目の中に作成"
 "special-use folders cannot be renamed" = "特殊用途フォルダーは名前変更できません"
 "special-use folders cannot be deleted" = "特殊用途フォルダーは削除できません"
+"this server does not support nested folders here" = "このサーバーでは、ここに入れ子のフォルダーを作成できません"
 "Delete folder {name} with {count} messages? y deletes it" = "{count}件のメッセージを含むフォルダー{name}を削除しますか？yで削除"

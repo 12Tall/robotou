@@ -495,6 +495,7 @@ impl MailWebState {
         self.known_uids.clear();
         self.unread_counts.clear();
         if let Some(mut agent) = self.agent.take() {
+            agent.cancel();
             agent.clear();
         }
         self.agent_error = None;
@@ -800,7 +801,9 @@ fn accept_loop(listener: TcpListener, ctx: Arc<ServerContext>, shutdown: Arc<Ato
         // Agent progression is server-owned: closing or hiding the browser must not pause a
         // provider stream between tool rounds or while it waits for confirmation.
         if let Ok(mut state) = ctx.state.try_lock() {
-            state.poll_agent();
+            if state.sync_keyring() && !state.is_locked() {
+                state.poll_agent();
+            }
         }
         match listener.accept() {
             Ok((mut stream, _peer)) => {
@@ -1701,7 +1704,9 @@ fn handle_search(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
     };
 
     let all_folders = body.scope.as_deref() == Some("all");
-    let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
+    let backend = Arc::clone(&state.backend);
+    drop(state);
+    let mut backend = backend.lock().unwrap_or_else(|e| e.into_inner());
     if !outbound_generation_valid(ctx) {
         return HttpResponse::error(
             423,
@@ -1715,8 +1720,20 @@ fn handle_search(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         };
         let mut total = 0u32;
         let mut messages = Vec::new();
-        for candidate in folders {
-            let page = match backend.search_messages(&account, &candidate.name, &filter, limit) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for candidate in folders.into_iter().take(50) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if messages.len() >= limit as usize {
+                break;
+            }
+            if !outbound_generation_valid(ctx) {
+                return HttpResponse::error(423, "mail session locked during search");
+            }
+            let remaining = limit.saturating_sub(messages.len() as u32);
+            let page = match backend.search_messages(&account, &candidate.name, &filter, remaining)
+            {
                 Ok(page) => page,
                 Err(error) => return HttpResponse::error(500, error),
             };
@@ -2018,14 +2035,14 @@ fn handle_attachment(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
 
 #[derive(Deserialize)]
 struct ExportTarget {
+    account: String,
     folder: String,
+    uid_validity: u32,
     uid: u32,
 }
 
 #[derive(Deserialize)]
 struct ExportReq {
-    #[serde(default)]
-    account: Option<String>,
     messages: Vec<ExportTarget>,
 }
 
@@ -2043,21 +2060,21 @@ fn handle_export(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
     if body.messages.is_empty() || body.messages.len() > MAX_PAGE_LIMIT as usize {
         return HttpResponse::error(400, "messages must contain between 1 and 200 entries");
     }
-    if body
-        .messages
-        .iter()
-        .any(|target| target.uid == 0 || target.folder.trim().is_empty())
-    {
-        return HttpResponse::error(400, "every export target needs a folder and positive uid");
+    if body.messages.iter().any(|target| {
+        target.uid == 0
+            || target.uid_validity == 0
+            || target.account.trim().is_empty()
+            || target.folder.trim().is_empty()
+    }) {
+        return HttpResponse::error(
+            400,
+            "every export target needs account, folder, uid_validity, and positive uid",
+        );
     }
-    let mut state = ctx.state.lock().unwrap_or_else(|error| error.into_inner());
+    let state = ctx.state.lock().unwrap_or_else(|error| error.into_inner());
     if let Err(response) = require_unlocked(&state) {
         return response;
     }
-    let account = match state.resolve_account(body.account.as_deref()) {
-        Ok(account) => account,
-        Err(error) => return HttpResponse::error(400, error),
-    };
     let mut raws = Vec::with_capacity(body.messages.len());
     {
         let mut backend = state
@@ -2071,7 +2088,16 @@ fn handle_export(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
             );
         }
         for target in &body.messages {
-            match backend.read_raw_message(&account, target.folder.trim(), target.uid) {
+            if let Err(response) = check_uid_validity(
+                &mut *backend,
+                target.account.trim(),
+                target.folder.trim(),
+                Some(target.uid_validity),
+            ) {
+                return response;
+            }
+            match backend.read_raw_message(target.account.trim(), target.folder.trim(), target.uid)
+            {
                 Ok(Some(raw)) => raws.push(raw),
                 Ok(None) => {
                     return HttpResponse::error(404, "raw message is not available for export")
@@ -2096,7 +2122,7 @@ fn handle_export(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
     let mut mbox = Vec::new();
     for raw in raws {
         mbox.extend_from_slice(b"From robotou@localhost Thu Jan 01 00:00:00 1970\r\n");
-        mbox.extend_from_slice(&raw);
+        append_mboxrd_message(&mut mbox, &raw);
         if !raw.ends_with(b"\n") {
             mbox.extend_from_slice(b"\r\n");
         }
@@ -2111,6 +2137,25 @@ fn handle_export(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         )],
         mbox,
     )
+}
+
+fn append_mboxrd_message(out: &mut Vec<u8>, raw: &[u8]) {
+    let mut start = 0;
+    while start < raw.len() {
+        let end = raw[start..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(raw.len(), |offset| start + offset + 1);
+        let line = &raw[start..end];
+        let content = line.strip_suffix(b"\n").unwrap_or(line);
+        let content = content.strip_suffix(b"\r").unwrap_or(content);
+        let from_offset = content.iter().take_while(|byte| **byte == b'>').count();
+        if content[from_offset..].starts_with(b"From ") {
+            out.push(b'>');
+        }
+        out.extend_from_slice(line);
+        start = end;
+    }
 }
 
 #[derive(Deserialize)]
@@ -2529,10 +2574,9 @@ fn protected_folder(
 ) -> Result<bool, String> {
     Ok(backend.list_folders(account)?.iter().any(|folder| {
         folder.name.eq_ignore_ascii_case(name)
-            && matches!(
-                folder.role.as_deref(),
-                Some("inbox" | "sent" | "drafts" | "trash")
-            )
+            && (folder.role.as_deref() == Some("inbox")
+                || (folder.special_use
+                    && matches!(folder.role.as_deref(), Some("sent" | "drafts" | "trash"))))
     }))
 }
 
@@ -3227,6 +3271,8 @@ mod tests {
                     MailFolderInfo {
                         name: "INBOX".into(),
                         shown: "Inbox".into(),
+                        delimiter: Some("/".into()),
+                        special_use: true,
                         role: Some("inbox".into()),
                         unread: Some(1),
                         total: Some(2),
@@ -3234,6 +3280,8 @@ mod tests {
                     MailFolderInfo {
                         name: "Drafts".into(),
                         shown: "Drafts".into(),
+                        delimiter: Some("/".into()),
+                        special_use: true,
                         role: Some("drafts".into()),
                         unread: Some(0),
                         total: Some(0),
@@ -3241,6 +3289,8 @@ mod tests {
                     MailFolderInfo {
                         name: "Archive".into(),
                         shown: "Archive".into(),
+                        delimiter: Some("/".into()),
+                        special_use: false,
                         role: Some("archive".into()),
                         unread: Some(0),
                         total: Some(1),
@@ -3248,6 +3298,8 @@ mod tests {
                     MailFolderInfo {
                         name: "Trash".into(),
                         shown: "Trash".into(),
+                        delimiter: Some("/".into()),
+                        special_use: true,
                         role: Some("trash".into()),
                         unread: Some(0),
                         total: Some(0),
@@ -3555,6 +3607,8 @@ mod tests {
                         .push(MailFolderInfo {
                             name: name.clone(),
                             shown: name.clone(),
+                            delimiter: Some("/".into()),
+                            special_use: false,
                             role: None,
                             unread: Some(0),
                             total: Some(0),
@@ -3580,10 +3634,23 @@ mod tests {
                 MailMutation::SetFlags { folder, uids, .. } => {
                     Ok(format!("Updated {} message(s) in {folder}.", uids.len()))
                 }
-                MailMutation::RenameFolder { from, to, .. } => {
+                MailMutation::RenameFolder { account, from, to } => {
+                    if let Some(folder) = self
+                        .folders
+                        .get_mut(account)
+                        .and_then(|folders| folders.iter_mut().find(|folder| folder.name == *from))
+                    {
+                        folder.name = to.clone();
+                        folder.shown = to.clone();
+                    }
                     Ok(format!("Renamed folder '{from}' to '{to}'."))
                 }
-                MailMutation::DeleteFolder { name, .. } => Ok(format!("Deleted folder '{name}'.")),
+                MailMutation::DeleteFolder { account, name } => {
+                    if let Some(folders) = self.folders.get_mut(account) {
+                        folders.retain(|folder| folder.name != *name);
+                    }
+                    Ok(format!("Deleted folder '{name}'."))
+                }
                 MailMutation::EmptyFolder { folder, .. } => {
                     Ok(format!("Emptied folder '{folder}'."))
                 }
@@ -4540,9 +4607,29 @@ mod tests {
             .get(&("me@example.com".into(), "INBOX".into(), 10))
             .unwrap()
             .clone();
+        let other_raw =
+            b"From: other@example.com\r\nSubject: Other account\r\n\r\nBody\r\n".to_vec();
+        {
+            let mut backend = mock.lock().unwrap();
+            backend.folders.insert(
+                "other@example.com".into(),
+                vec![MailFolderInfo {
+                    name: "INBOX".into(),
+                    shown: "Inbox".into(),
+                    delimiter: Some("/".into()),
+                    special_use: true,
+                    role: Some("inbox".into()),
+                    unread: Some(0),
+                    total: Some(1),
+                }],
+            );
+            backend.raw_messages.insert(
+                ("other@example.com".into(), "INBOX".into(), 10),
+                other_raw.clone(),
+            );
+        }
         let one = serde_json::to_vec(&json!({
-            "account": "me@example.com",
-            "messages": [{"folder": "INBOX", "uid": 10}]
+            "messages": [{"account": "me@example.com", "folder": "INBOX", "uid_validity": 1, "uid": 10}]
         }))
         .unwrap();
         let response = raw_request(
@@ -4556,11 +4643,42 @@ mod tests {
         assert_eq!(response.body, expected);
         assert_eq!(response.header("content-type"), Some("message/rfc822"));
 
+        let other = serde_json::to_vec(&json!({
+            "messages": [{"account": "other@example.com", "folder": "INBOX", "uid_validity": 1, "uid": 10}]
+        }))
+        .unwrap();
+        assert_eq!(
+            raw_request(
+                server.addr(),
+                "POST",
+                "/api/export",
+                &[("X-Robotou-Token", server.token())],
+                Some(&other),
+            )
+            .body,
+            other_raw
+        );
+
+        let stale = serde_json::to_vec(&json!({
+            "messages": [{"account": "me@example.com", "folder": "INBOX", "uid_validity": 999, "uid": 10}]
+        }))
+        .unwrap();
+        assert_eq!(
+            raw_request(
+                server.addr(),
+                "POST",
+                "/api/export",
+                &[("X-Robotou-Token", server.token())],
+                Some(&stale),
+            )
+            .status,
+            409
+        );
+
         let many = serde_json::to_vec(&json!({
-            "account": "me@example.com",
             "messages": [
-                {"folder": "INBOX", "uid": 10},
-                {"folder": "Archive", "uid": 10}
+                {"account": "me@example.com", "folder": "INBOX", "uid_validity": 1, "uid": 10},
+                {"account": "me@example.com", "folder": "Archive", "uid_validity": 1, "uid": 10}
             ]
         }))
         .unwrap();
@@ -4585,6 +4703,37 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn mboxrd_quoting_round_trips_from_lines_and_existing_quotes() {
+        let messages = [
+            b"Subject: one\n\nFrom body\n>From quoted\nlast".as_slice(),
+            b"Subject: two\r\n\r\n>>From already\r\n".as_slice(),
+        ];
+        for original in messages {
+            let mut quoted = Vec::new();
+            append_mboxrd_message(&mut quoted, original);
+            let mut restored = Vec::new();
+            let mut start = 0;
+            while start < quoted.len() {
+                let end = quoted[start..]
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .map_or(quoted.len(), |offset| start + offset + 1);
+                let line = &quoted[start..end];
+                let content = line.strip_suffix(b"\n").unwrap_or(line);
+                let content = content.strip_suffix(b"\r").unwrap_or(content);
+                let from_offset = content.iter().take_while(|byte| **byte == b'>').count();
+                if from_offset > 0 && content[from_offset..].starts_with(b"From ") {
+                    restored.extend_from_slice(&line[1..]);
+                } else {
+                    restored.extend_from_slice(line);
+                }
+                start = end;
+            }
+            assert_eq!(restored, original);
+        }
     }
 
     #[test]
@@ -5537,6 +5686,11 @@ mod tests {
         assert!(SPA_HTML.contains("validityChanged"));
         assert!(SPA_HTML.contains("uid_validity: String(uidValidity)"));
         assert!(SPA_HTML.contains("uid_validity: String(msg.uidValidity)"));
+        assert!(!SPA_HTML.contains("selectedUids"));
+        assert!(SPA_HTML.contains("const rowKeys = identities.map(messageKey);"));
+        assert!(SPA_HTML.contains("cb.checked = rowKeys.every"));
+        assert!(SPA_HTML.contains("exportMessages(selectedTargets())"));
+        assert!(SPA_HTML.contains("if (state.listStatus !== 'ready') return null;"));
 
         // Editing drafts preserves Bcc and attachments, and repeated saves update replace_uid.
         assert!(SPA_HTML.contains("bcc: (msg.bcc || []).join(', ')"));

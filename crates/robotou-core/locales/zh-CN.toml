@@ -2790,6 +2790,7 @@
 "Select one or more messages to export." = "请选择一封或多封邮件进行导出。"
 "Export failed: {detail}" = "导出失败：{detail}"
 "Create inside \"{folder}\"?" = "在“{folder}”内创建吗？"
+"This server does not support nested folders here." = "此服务器不支持在此处创建嵌套文件夹。"
 "Delete folder \"{folder}\" with {count} message(s)?" = "删除包含 {count} 封邮件的文件夹“{folder}”吗？"
 "Special-use folders cannot be removed or renamed." = "不能删除或重命名特殊用途文件夹。"
 "export message" = "导出邮件"
@@ -2797,4 +2798,5 @@
 "new folder / inside selected" = "新建文件夹 / 在所选项内新建"
 "special-use folders cannot be renamed" = "不能重命名特殊用途文件夹"
 "special-use folders cannot be deleted" = "不能删除特殊用途文件夹"
+"this server does not support nested folders here" = "此服务器不支持在此处创建嵌套文件夹"
 "Delete folder {name} with {count} messages? y deletes it" = "删除包含 {count} 封邮件的文件夹 {name}？按 y 删除"

@@ -232,6 +232,7 @@ pub(crate) const KEYS: &[&str] = &[
     "Delete folder \"{folder}\"?",
     "Delete folder \"{folder}\" with {count} message(s)?",
     "Create inside \"{folder}\"?",
+    "This server does not support nested folders here.",
     "Special-use folders cannot be removed or renamed.",
     "Delete folder",
     "Permanently delete EVERY message in \"{folder}\"?",

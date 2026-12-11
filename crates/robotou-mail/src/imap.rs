@@ -35,6 +35,10 @@ pub struct Folder {
     pub name: String,
     /// The name shown: decoded, with `/` between levels.
     pub shown: String,
+    /// The server hierarchy delimiter, or `None` when hierarchy is unsupported.
+    pub delimiter: Option<String>,
+    /// Whether `role` came from an authoritative SPECIAL-USE attribute.
+    pub special_use: bool,
     pub role: Option<Role>,
 }
 
@@ -173,12 +177,11 @@ impl Imap {
                     })
             })
             .map(|n| {
-                let delimiter = n.delimiter().unwrap_or("/");
+                let delimiter = n.delimiter();
                 let decoded = utf7_decode(n.name());
-                let shown = if delimiter == "/" {
-                    decoded
-                } else {
-                    decoded.replace(delimiter, "/")
+                let shown = match delimiter {
+                    Some("/") | None => decoded,
+                    Some(delimiter) => decoded.replace(delimiter, "/"),
                 };
                 let marked = n.attributes().iter().find_map(|a| match a {
                     NameAttribute::Sent => Some(Role::Sent),
@@ -192,30 +195,33 @@ impl Imap {
                     role: marked.or_else(|| role_by_name(n.name(), &shown)),
                     name: n.name().to_string(),
                     shown,
+                    delimiter: delimiter.map(str::to_string),
+                    special_use: marked.is_some(),
                 }
             })
             .collect();
         // Some servers keep deleted mailboxes in LIST as `\\NonExistent`. Others expose
         // provider-internal mailboxes below Trash/Deleted Items. The former are filtered above;
         // hide the latter while keeping the actual Trash mailbox visible and usable.
-        let trash_roots: Vec<String> = out
+        let trash_roots: Vec<(String, String)> = out
             .iter()
-            .filter(|folder| folder.role == Some(Role::Trash))
-            .map(|folder| folder.shown.trim_end_matches('/').to_string())
+            .filter(|folder| folder.special_use && folder.role == Some(Role::Trash))
+            .filter_map(|folder| Some((folder.name.clone(), folder.delimiter.clone()?)))
             .collect();
         out.retain(|folder| {
-            let shown = folder.shown.to_lowercase();
-            !trash_roots.iter().any(|trash| {
-                shown
-                    .strip_prefix(&trash.to_lowercase())
-                    .is_some_and(|rest| rest.starts_with('/'))
+            !trash_roots.iter().any(|(trash, delimiter)| {
+                folder.name != *trash
+                    && folder
+                        .name
+                        .strip_prefix(trash)
+                        .is_some_and(|rest| rest.starts_with(delimiter))
             })
         });
         // One folder per role: a marked one over one named like it.
         let mut seen = Vec::new();
         for f in &mut out {
             if let Some(role) = f.role {
-                if seen.contains(&role) {
+                if seen.contains(&role) && !f.special_use {
                     f.role = None;
                 } else {
                     seen.push(role);
@@ -433,7 +439,7 @@ impl Imap {
                     }
                 }
             }
-            if results.len() >= limit as usize && scanned >= 500 {
+            if scanned >= 500 {
                 break;
             }
         }
@@ -1065,8 +1071,10 @@ mod tests {
                     r#"* LIST (\Noselect) "/" "[Gmail]""#.into(),
                     r#"* LIST (\NonExistent) "/" "Old deleted folder""#.into(),
                     r#"* LIST (\HasNoChildren) "/" "Deleted Items/Recovered""#.into(),
+                    r#"* LIST (\HasNoChildren) "/" "deleted items/Kept""#.into(),
                     r#"* LIST (\HasNoChildren) "/" "&UXZO1mWHTvZZOQ-""#.into(),
                     r#"* LIST (\HasNoChildren) "." "Work.Projects""#.into(),
+                    r#"* LIST (\HasNoChildren) NIL "Flat""#.into(),
                 ]
             } else if upper.starts_with("SELECT") {
                 vec!["* 3 EXISTS".into(), "* OK [UIDVALIDITY 1] ok".into()]
@@ -1099,12 +1107,27 @@ mod tests {
                 "INBOX",
                 "Sent",
                 "Deleted Items",
+                "deleted items/Kept",
+                "Flat",
                 "Work/Projects",
                 "其他文件夹"
             ]
         );
         assert_eq!(folders[2].role, Some(Role::Trash));
         assert_eq!(folders[1].role, Some(Role::Sent));
+        assert_eq!(
+            folders
+                .iter()
+                .find(|f| f.name == "Work.Projects")
+                .unwrap()
+                .delimiter
+                .as_deref(),
+            Some(".")
+        );
+        assert_eq!(
+            folders.iter().find(|f| f.name == "Flat").unwrap().delimiter,
+            None
+        );
 
         let (list, exists, uid_validity) = imap.list("INBOX", 2).unwrap();
         assert_eq!((exists, uid_validity), (3, 1));

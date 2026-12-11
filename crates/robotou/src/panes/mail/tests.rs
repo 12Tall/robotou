@@ -192,16 +192,22 @@ fn marked_mail_pane_server(
         Folder {
             name: "INBOX".into(),
             shown: "INBOX".into(),
+            delimiter: Some("/".into()),
+            special_use: false,
             role: Some(Role::Inbox),
         },
         Folder {
             name: "Archive".into(),
             shown: "Archive".into(),
+            delimiter: Some("/".into()),
+            special_use: false,
             role: Some(Role::Archive),
         },
         Folder {
             name: "Trash".into(),
             shown: "Trash".into(),
+            delimiter: Some("/".into()),
+            special_use: false,
             role: Some(Role::Trash),
         },
     ];
@@ -2170,6 +2176,8 @@ fn tui_search_threading_drafts_and_folder_management() {
         mailbox.folders.push(Folder {
             name: "Drafts".into(),
             shown: "Drafts".into(),
+            delimiter: Some("/".into()),
+            special_use: false,
             role: Some(Role::Drafts),
         });
         mailbox.messages[0].subject = "Re: conversation".into();
@@ -2280,6 +2288,8 @@ impl crate::mail_agent::MailBackend for TestAgentBackend {
         Ok(vec![crate::mail_agent::MailFolderInfo {
             name: "INBOX".into(),
             shown: "INBOX".into(),
+            delimiter: Some("/".into()),
+            special_use: false,
             role: Some("inbox".into()),
             unread: Some(0),
             total: Some(0),

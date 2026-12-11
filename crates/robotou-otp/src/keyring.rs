@@ -71,13 +71,20 @@ impl KeyringClock for SystemClock {
     }
 }
 
+struct LeaseState {
+    count: usize,
+    started_at: Duration,
+}
+
 struct State {
     unlocked: Option<Unlocked>,
     generation: u64,
     used_at: Duration,
     recall: Recall,
-    activity_leases: HashMap<u64, usize>,
+    activity_leases: HashMap<u64, LeaseState>,
 }
+
+const MAX_ACTIVITY_LEASE: Duration = Duration::from_secs(60 * 60);
 
 /// A generation-bound hold that defers the shared idle lock while background Mail work is active.
 /// Explicit locks ignore leases. Dropping the final lease starts a fresh idle interval, while an
@@ -89,15 +96,11 @@ pub struct ActivityLease {
 
 impl Drop for ActivityLease {
     fn drop(&mut self) {
-        let now = self.keyring.clock.now();
         let mut inner = self.keyring.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = inner.activity_leases.get_mut(&self.generation) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
+        if let Some(lease) = inner.activity_leases.get_mut(&self.generation) {
+            lease.count = lease.count.saturating_sub(1);
+            if lease.count == 0 {
                 inner.activity_leases.remove(&self.generation);
-                if inner.generation == self.generation && inner.unlocked.is_some() {
-                    inner.used_at = now;
-                }
             }
         }
     }
@@ -299,7 +302,9 @@ impl Keyring {
         let leased = inner
             .activity_leases
             .get(&inner.generation)
-            .is_some_and(|count| *count > 0);
+            .is_some_and(|lease| {
+                lease.count > 0 && now.saturating_sub(lease.started_at) < MAX_ACTIVITY_LEASE
+            });
         if inner.unlocked.is_some() && !leased && now.saturating_sub(inner.used_at) >= max_idle {
             inner.recall = Recall::Idle;
             Some(Self::lock_inner(&mut inner))
@@ -315,7 +320,14 @@ impl Keyring {
         if inner.generation != generation || inner.unlocked.is_none() {
             return None;
         }
-        *inner.activity_leases.entry(generation).or_default() += 1;
+        inner
+            .activity_leases
+            .entry(generation)
+            .and_modify(|lease| lease.count += 1)
+            .or_insert(LeaseState {
+                count: 1,
+                started_at: self.clock.now(),
+            });
         Some(ActivityLease {
             keyring: Arc::clone(self),
             generation,
@@ -333,7 +345,10 @@ impl Keyring {
         inner
             .activity_leases
             .get(&inner.generation)
-            .is_some_and(|count| *count > 0)
+            .is_some_and(|lease| {
+                lease.count > 0
+                    && self.clock.now().saturating_sub(lease.started_at) < MAX_ACTIVITY_LEASE
+            })
     }
 
     /// The key and the generation it belongs to; it changes on every unlock and lock, so a
@@ -568,10 +583,7 @@ mod tests {
         assert!(keyring.idle_expired(Duration::from_secs(10 * 60)));
 
         drop(lease);
-        assert_eq!(keyring.idle(), Duration::ZERO);
-        clock.advance(Duration::from_secs(9 * 60));
-        assert_eq!(keyring.lock_if_idle(Duration::from_secs(10 * 60)), None);
-        clock.advance(Duration::from_secs(60));
+        assert_eq!(keyring.idle(), Duration::from_secs(20 * 60));
         assert!(keyring.lock_if_idle(Duration::from_secs(10 * 60)).is_some());
 
         let current = keyring.unlock(Unlocked {
@@ -581,6 +593,19 @@ mod tests {
         let _lease = keyring.activity_lease(current).unwrap();
         assert!(keyring.hold_generation(current).is_some());
         assert!(!keyring.is_generation_unlocked(current));
+    }
+
+    #[test]
+    fn stalled_activity_lease_stops_deferring_after_one_hour() {
+        let clock = Arc::new(ManualClock::default());
+        let keyring = Keyring::new_with_clock(clock.clone());
+        let generation = keyring.unlock(Unlocked {
+            key: SealKey::new("test passphrase", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("test passphrase".into()),
+        });
+        let _lease = keyring.activity_lease(generation).unwrap();
+        clock.advance(Duration::from_secs(60 * 60));
+        assert!(keyring.lock_if_idle(Duration::from_secs(10 * 60)).is_some());
     }
 
     #[test]

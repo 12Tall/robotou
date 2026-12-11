@@ -568,6 +568,7 @@ impl OtpPane {
         self.seen = generation;
         match unlocked {
             None => self.lock_here(),
+            Some(_) if self.keyring.idle_expired(AUTO_LOCK) => self.lock_here(),
             Some(u) if matches!(self.state, State::Locked(_) | State::Create { .. }) => {
                 self.open_by_key(u)
             }
@@ -3375,21 +3376,31 @@ mod tests {
         let store = std::sync::Arc::new(Remembered::default());
         robotou_otp::PassphraseStore::save(store.as_ref(), "long passphrase").unwrap();
         keyring.set_store(store);
-        let mut pane = pane(dir.path()).sharing(keyring.clone(), None);
-        until(&mut pane, "startup recall", |p| {
+        let mut otp = pane(dir.path()).sharing(keyring.clone(), None);
+        until(&mut otp, "startup recall", |p| {
             matches!(p.state, State::Open(_))
         });
         let generation = keyring.generation();
-        let _lease = keyring.activity_lease(generation).unwrap();
+        let lease = keyring.activity_lease(generation).unwrap();
 
         clock.0.fetch_add(
             AUTO_LOCK.as_millis() as u64,
             std::sync::atomic::Ordering::SeqCst,
         );
-        assert!(pane.tick());
-        assert!(matches!(pane.state, State::Locked(_)), "{}", text(&pane));
+        assert!(otp.tick());
+        assert!(matches!(otp.state, State::Locked(_)), "{}", text(&otp));
         assert!(keyring.is_generation_unlocked(generation));
         assert_ne!(keyring.recall_state(), Recall::Idle);
+
+        drop(lease);
+        assert!(keyring.idle_expired(AUTO_LOCK));
+        let mut reopened = pane(dir.path()).sharing(keyring.clone(), None);
+        reopened.tick();
+        assert!(
+            matches!(reopened.state, State::Locked(_)),
+            "{}",
+            text(&reopened)
+        );
     }
 
     #[test]

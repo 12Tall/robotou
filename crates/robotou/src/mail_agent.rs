@@ -205,6 +205,10 @@ pub struct MailFolderInfo {
     pub name: String,
     pub shown: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delimiter: Option<String>,
+    #[serde(default)]
+    pub special_use: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unread: Option<u32>,
@@ -217,6 +221,8 @@ impl MailFolderInfo {
         Self {
             name: folder.name.clone(),
             shown: folder.shown.clone(),
+            delimiter: folder.delimiter.clone(),
+            special_use: folder.special_use,
             role: folder.role.map(folder_role_name),
             unread,
             total,
@@ -1437,6 +1443,26 @@ impl MailBackend for WorkerMailBackend {
                 let gate = self.generation_gate();
                 let addr = {
                     let entry = self.find_mut(account)?;
+                    if entry.folders.is_empty() {
+                        if let Reply::Folders(folders) = Self::request(entry, Request::Folders)? {
+                            entry.folders = folders;
+                        }
+                    }
+                    if entry.folders.iter().any(|folder| {
+                        same_folder(&folder.name, from)
+                            && (folder.role == Some(FolderRole::Inbox)
+                                || (folder.special_use
+                                    && matches!(
+                                        folder.role,
+                                        Some(
+                                            FolderRole::Sent
+                                                | FolderRole::Drafts
+                                                | FolderRole::Trash
+                                        )
+                                    )))
+                    }) {
+                        return Err("special-use folders cannot be renamed".into());
+                    }
                     Self::admit_mutation(&gate)?;
                     Self::request(
                         entry,
@@ -1456,6 +1482,26 @@ impl MailBackend for WorkerMailBackend {
                 let gate = self.generation_gate();
                 let addr = {
                     let entry = self.find_mut(account)?;
+                    if entry.folders.is_empty() {
+                        if let Reply::Folders(folders) = Self::request(entry, Request::Folders)? {
+                            entry.folders = folders;
+                        }
+                    }
+                    if entry.folders.iter().any(|folder| {
+                        same_folder(&folder.name, name)
+                            && (folder.role == Some(FolderRole::Inbox)
+                                || (folder.special_use
+                                    && matches!(
+                                        folder.role,
+                                        Some(
+                                            FolderRole::Sent
+                                                | FolderRole::Drafts
+                                                | FolderRole::Trash
+                                        )
+                                    )))
+                    }) {
+                        return Err("special-use folders cannot be deleted".into());
+                    }
                     Self::admit_mutation(&gate)?;
                     Self::request(entry, Request::DeleteFolder { name: name.clone() })?;
                     entry.folders.clear();
@@ -2127,7 +2173,7 @@ struct RoundCall {
 struct TurnContext {
     account: Option<String>,
     folder: Option<String>,
-    selected_message: Option<(u32, Option<String>)>,
+    selected_message: Option<(String, String, u32, Option<String>)>,
 }
 
 /// Account and folder scope captured for an Agent task and shown by both Mail frontends.
@@ -2147,7 +2193,8 @@ pub struct MailAgentSession {
     backend: Arc<Mutex<dyn MailBackend>>,
     active_account_hint: Option<String>,
     active_folder_hint: Option<String>,
-    selected_message_hint: Option<(u32, Option<String>)>,
+    selected_message_hint: Option<(String, String, u32, Option<String>)>,
+    task_request: Option<String>,
     active_turn_context: Option<TurnContext>,
     target_context: Option<TurnContext>,
     target_pinned: bool,
@@ -2205,6 +2252,7 @@ impl MailAgentSession {
             active_account_hint: None,
             active_folder_hint: None,
             selected_message_hint: None,
+            task_request: None,
             active_turn_context: None,
             target_context: None,
             target_pinned: false,
@@ -2269,13 +2317,24 @@ impl MailAgentSession {
 
     /// Updates the currently selected message UID/subject hint for the next turn.
     pub fn set_selected_message_hint(&mut self, uid: Option<u32>, subject: Option<String>) {
-        self.selected_message_hint = uid.map(|u| (u, subject));
+        self.selected_message_hint = uid.and_then(|uid| {
+            Some((
+                self.active_account_hint.clone()?,
+                self.active_folder_hint.clone()?,
+                uid,
+                subject,
+            ))
+        });
     }
 
     /// Binds queued backend dispatch to one unlocked keyring generation.
     pub fn bind_generation(&mut self, keyring: Arc<Keyring>, generation: u64) {
         self.generation_gate = Some((Arc::clone(&keyring), generation));
-        if self.is_busy() && self.activity_lease.is_none() {
+        if matches!(
+            self.status,
+            SessionStatus::Streaming | SessionStatus::RunningTool { .. }
+        ) && self.activity_lease.is_none()
+        {
             self.activity_lease = keyring.activity_lease(generation);
         }
     }
@@ -2396,10 +2455,23 @@ impl MailAgentSession {
             folder: self.active_folder_hint.clone(),
             selected_message: None,
         });
-        context.selected_message = self.selected_message_hint.clone();
+        context.selected_message =
+            self.selected_message_hint
+                .clone()
+                .filter(|(account, folder, _, _)| {
+                    context
+                        .account
+                        .as_deref()
+                        .is_some_and(|target| target.eq_ignore_ascii_case(account))
+                        && context
+                            .folder
+                            .as_deref()
+                            .is_some_and(|target| same_folder(target, folder))
+                });
         self.target_context = Some(context.clone());
         self.target_pinned = true;
         self.active_turn_context = Some(context);
+        self.task_request = Some(text.clone());
         self.messages.push(Message::user_text(text.clone()));
         let id = self.alloc_item_id();
         self.items.push(MailChatItem::User { id, text });
@@ -2543,6 +2615,7 @@ impl MailAgentSession {
         self.active_stream_item = None;
         self.thinking = false;
         self.last_draft = None;
+        self.task_request = None;
         self.turn_start = 0;
         self.continuations = 0;
         self.status = SessionStatus::Idle;
@@ -2552,6 +2625,13 @@ impl MailAgentSession {
     /// Non-blocking poll of background streaming and tool execution threads.
     pub fn poll(&mut self) -> Vec<MailAgentEvent> {
         let mut events = Vec::new();
+        if !self.generation_is_valid() && !matches!(self.status, SessionStatus::RunningTool { .. })
+        {
+            self.cancel.store(true, Ordering::Relaxed);
+            self.worker_rx = None;
+            self.activity_lease = None;
+            return events;
+        }
         loop {
             let msg = match self.worker_rx.as_ref().map(Receiver::try_recv) {
                 Some(Ok(msg)) => msg,
@@ -2642,13 +2722,22 @@ impl MailAgentSession {
         self.mutation_outcomes.alloc_action_id()
     }
 
+    fn generation_is_valid(&self) -> bool {
+        self.generation_gate
+            .as_ref()
+            .is_none_or(|(keyring, generation)| keyring.is_generation_unlocked(*generation))
+    }
+
     fn set_status(&mut self, status: SessionStatus, events: &mut Vec<MailAgentEvent>) {
-        let busy = !matches!(status, SessionStatus::Idle | SessionStatus::Error { .. });
-        if busy && self.activity_lease.is_none() {
+        let actively_running = matches!(
+            status,
+            SessionStatus::Streaming | SessionStatus::RunningTool { .. }
+        );
+        if actively_running && self.activity_lease.is_none() {
             if let Some((keyring, generation)) = &self.generation_gate {
                 self.activity_lease = keyring.activity_lease(*generation);
             }
-        } else if !busy {
+        } else if !actively_running {
             self.activity_lease = None;
         }
         if self.status != status {
@@ -2696,6 +2785,13 @@ impl MailAgentSession {
     }
 
     fn start_stream(&mut self, events: &mut Vec<MailAgentEvent>) {
+        if !self.generation_is_valid() {
+            self.push_error(
+                "mail session locked before provider dispatch".into(),
+                events,
+            );
+            return;
+        }
         self.thinking = false;
         let stream_item_id = self.alloc_item_id();
         self.items.push(MailChatItem::Assistant {
@@ -2715,7 +2811,7 @@ impl MailAgentSession {
                 selected_message: self.selected_message_hint.clone(),
             });
         let mut system = mail_system_prompt(context.account.as_deref(), context.folder.as_deref());
-        if let Some((uid, subject)) = &context.selected_message {
+        if let Some((_, _, uid, subject)) = &context.selected_message {
             if context.account.is_none() && context.folder.is_none() {
                 system.push_str("\n\nCurrent UI context:");
             }
@@ -3084,17 +3180,26 @@ impl MailAgentSession {
         let context = self.active_turn_context.clone().unwrap_or_default();
         let account_hint = context.account;
         let folder_hint = context.folder;
+        let task_request = self.task_request.clone();
         let (tx, rx) = mpsc::channel();
         self.worker_rx = Some(rx);
         thread::Builder::new()
             .name("mail-agent-confirmation".into())
             .spawn(move || {
-                let result = validate_tool_target(
+                let result = validate_move_destination_named(
                     &tool_name,
                     &input,
-                    account_hint.as_deref(),
                     folder_hint.as_deref(),
+                    task_request.as_deref(),
                 )
+                .and_then(|()| {
+                    validate_tool_target(
+                        &tool_name,
+                        &input,
+                        account_hint.as_deref(),
+                        folder_hint.as_deref(),
+                    )
+                })
                 .and_then(|()| {
                     let mut guard = backend.lock().unwrap_or_else(|e| e.into_inner());
                     build_pending_action(
@@ -3182,6 +3287,7 @@ impl MailAgentSession {
 
     fn spawn_read_tool(&mut self, tool_use_id: String, tool_name: String, input: Value) {
         let backend = Arc::clone(&self.backend);
+        let generation_gate = self.generation_gate.clone();
         let context = self.active_turn_context.clone().unwrap_or_default();
         let account_hint = context.account;
         let folder_hint = context.folder;
@@ -3190,24 +3296,38 @@ impl MailAgentSession {
         thread::Builder::new()
             .name("mail-agent-tool".into())
             .spawn(move || {
-                let (ok, content, draft) = match validate_tool_target(
-                    &tool_name,
-                    &input,
-                    account_hint.as_deref(),
-                    folder_hint.as_deref(),
-                ) {
-                    Ok(()) => {
-                        let mut guard = backend.lock().unwrap_or_else(|e| e.into_inner());
-                        execute_direct_tool(
-                            &mut *guard,
+                let (ok, content, draft) =
+                    if generation_gate
+                        .as_ref()
+                        .is_some_and(|(keyring, generation)| {
+                            !keyring.is_generation_unlocked(*generation)
+                        })
+                    {
+                        (
+                            false,
+                            "mail session locked before tool dispatch".into(),
+                            None,
+                        )
+                    } else {
+                        match validate_tool_target(
                             &tool_name,
                             &input,
                             account_hint.as_deref(),
                             folder_hint.as_deref(),
-                        )
-                    }
-                    Err(error) => (false, error, None),
-                };
+                        ) {
+                            Ok(()) => {
+                                let mut guard = backend.lock().unwrap_or_else(|e| e.into_inner());
+                                execute_direct_tool(
+                                    &mut *guard,
+                                    &tool_name,
+                                    &input,
+                                    account_hint.as_deref(),
+                                    folder_hint.as_deref(),
+                                )
+                            }
+                            Err(error) => (false, error, None),
+                        }
+                    };
                 let _ = tx.send(WorkerMsg::ToolDone {
                     tool_use_id,
                     action_id: None,
@@ -3439,8 +3559,6 @@ fn validate_tool_target(
         "mail_compose_draft" if opt_str(input, "mode").unwrap_or("new") != "new" => {
             opt_str(input, "folder").into_iter().collect()
         }
-        // A move's destination is allowed because the approved move itself is the explicit user
-        // request; its source must remain inside the captured task target.
         "mail_move_messages" => opt_str(input, "from_folder").into_iter().collect(),
         "mail_create_folder" | "mail_delete_folder" => opt_str(input, "name").into_iter().collect(),
         "mail_rename_folder" => [opt_str(input, "from"), opt_str(input, "to")]
@@ -3460,6 +3578,29 @@ fn validate_tool_target(
         }
     }
     Ok(())
+}
+
+fn validate_move_destination_named(
+    tool_name: &str,
+    input: &Value,
+    folder_target: Option<&str>,
+    task_request: Option<&str>,
+) -> Result<(), String> {
+    if tool_name != "mail_move_messages" {
+        return Ok(());
+    }
+    let Some(destination) = opt_str(input, "to_folder") else {
+        return Ok(());
+    };
+    if folder_target.is_some_and(|target| same_folder(target, destination)) {
+        return Ok(());
+    }
+    if task_request.is_some_and(|task| task.to_lowercase().contains(&destination.to_lowercase())) {
+        return Ok(());
+    }
+    Err(format!(
+        "TARGET_SCOPE_REFUSED: move destination '{destination}' must be named by the user in the current task."
+    ))
 }
 
 fn resolve_account(
@@ -3876,8 +4017,14 @@ fn build_pending_action(
             let to = opt_str(input, "to")
                 .ok_or_else(|| "to folder must not be empty".to_string())?
                 .to_string();
-            if from.eq_ignore_ascii_case("INBOX") {
-                return Err("INBOX cannot be renamed".into());
+            let protected = backend.list_folders(&account)?.into_iter().any(|folder| {
+                same_folder(&folder.name, &from)
+                    && (folder.role.as_deref() == Some("inbox")
+                        || (folder.special_use
+                            && matches!(folder.role.as_deref(), Some("sent" | "drafts" | "trash"))))
+            });
+            if protected {
+                return Err("special-use folders cannot be renamed".into());
             }
             if from == to {
                 return Err("from and to folder names must differ".into());
@@ -3898,8 +4045,14 @@ fn build_pending_action(
             let name = opt_str(input, "name")
                 .ok_or_else(|| "folder name must not be empty".to_string())?
                 .to_string();
-            if name.eq_ignore_ascii_case("INBOX") {
-                return Err("INBOX cannot be deleted".into());
+            let protected = backend.list_folders(&account)?.into_iter().any(|folder| {
+                same_folder(&folder.name, &name)
+                    && (folder.role.as_deref() == Some("inbox")
+                        || (folder.special_use
+                            && matches!(folder.role.as_deref(), Some("sent" | "drafts" | "trash"))))
+            });
+            if protected {
+                return Err("special-use folders cannot be deleted".into());
             }
             let lines = vec![
                 format!("Account: {account}"),
@@ -4489,6 +4642,8 @@ mod tests {
                     MailFolderInfo {
                         name: "INBOX".into(),
                         shown: "INBOX".into(),
+                        delimiter: Some("/".into()),
+                        special_use: true,
                         role: Some("inbox".into()),
                         unread: Some(2),
                         total: Some(2),
@@ -4496,6 +4651,8 @@ mod tests {
                     MailFolderInfo {
                         name: "Drafts".into(),
                         shown: "Drafts".into(),
+                        delimiter: Some("/".into()),
+                        special_use: true,
                         role: Some("drafts".into()),
                         unread: Some(0),
                         total: Some(0),
@@ -4503,6 +4660,8 @@ mod tests {
                     MailFolderInfo {
                         name: "Trash".into(),
                         shown: "Trash".into(),
+                        delimiter: Some("/".into()),
+                        special_use: true,
                         role: Some("trash".into()),
                         unread: Some(0),
                         total: Some(0),
@@ -4719,6 +4878,52 @@ mod tests {
             session.target().unwrap().folders,
             vec!["Archive".to_string()]
         );
+    }
+
+    #[test]
+    fn waiting_confirmation_drops_the_activity_lease() {
+        use robotou_otp::{Cost, SealKey, Unlocked};
+        use zeroize::Zeroizing;
+
+        let provider = MockProvider::new(vec![tool_turn(vec![(
+            "confirm",
+            "mail_create_folder",
+            json!({"name": "Projects"}),
+        )])]);
+        let backend: Arc<Mutex<dyn MailBackend>> = Arc::new(Mutex::new(MockMailBackend::sample()));
+        let keyring = Keyring::new();
+        let generation = keyring.unlock(Unlocked {
+            key: SealKey::new("test passphrase", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("test passphrase".into()),
+        });
+        let mut session = MailAgentSession::with_provider(test_config(), provider, backend);
+        session.bind_generation(Arc::clone(&keyring), generation);
+        session.send_user_message("Create Projects").unwrap();
+        wait_settled(&mut session);
+        assert!(matches!(
+            session.status(),
+            SessionStatus::WaitingConfirmation { .. }
+        ));
+        assert!(!keyring.has_activity_lease());
+    }
+
+    #[test]
+    fn move_destination_must_be_named_in_the_user_task() {
+        let input = json!({"from_folder": "INBOX", "to_folder": "Archive", "uids": [1]});
+        assert!(validate_move_destination_named(
+            "mail_move_messages",
+            &input,
+            Some("INBOX"),
+            Some("clean this up")
+        )
+        .is_err());
+        validate_move_destination_named(
+            "mail_move_messages",
+            &input,
+            Some("INBOX"),
+            Some("move this message to Archive"),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -5003,7 +5208,12 @@ mod tests {
             let mut session =
                 MailAgentSession::with_provider(test_config(), provider.clone(), backend.clone());
 
-            session.send_user_message("Do it").unwrap();
+            let request = if tool_name == "mail_move_messages" {
+                "Move it to Archive"
+            } else {
+                "Do it"
+            };
+            session.send_user_message(request).unwrap();
             wait_settled(&mut session);
 
             let pending = session
@@ -6007,6 +6217,26 @@ mod tests {
                 None,
             ))
         }
+    }
+
+    #[test]
+    fn selection_from_another_mailbox_is_not_attached_to_the_pinned_target() {
+        let provider = MockProvider::new(vec![FakeReply::text(&["Done."])]);
+        let backend: Arc<Mutex<dyn MailBackend>> = Arc::new(Mutex::new(MockMailBackend::sample()));
+        let mut session = MailAgentSession::with_provider(test_config(), provider.clone(), backend);
+        session.set_context_hint(Some("me@example.com".into()), Some("INBOX".into()));
+        session.use_current_context_as_target().unwrap();
+        session.set_context_hint(Some("other@example.com".into()), Some("Archive".into()));
+        session.set_selected_message_hint(Some(101), Some("colliding UID".into()));
+        session
+            .send_user_message("Summarize the pinned folder")
+            .unwrap();
+        wait_settled(&mut session);
+        let request = provider.requests().pop().unwrap();
+        assert!(request.system.contains("me@example.com"));
+        assert!(request.system.contains("INBOX"));
+        assert!(!request.system.contains("Selected message UID"));
+        assert!(!request.system.contains("colliding UID"));
     }
 
     #[test]
