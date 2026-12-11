@@ -370,14 +370,19 @@ impl Keyring {
     }
 
     pub fn has_activity_lease(&self) -> bool {
+        self.activity_lease_remaining().is_some()
+    }
+
+    /// Time until the current generation's continuous background-activity lease reaches its cap.
+    pub fn activity_lease_remaining(&self) -> Option<Duration> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner
-            .activity_leases
-            .get(&inner.generation)
-            .is_some_and(|lease| {
-                lease.count > 0
-                    && self.clock.now().saturating_sub(lease.started_at) < MAX_ACTIVITY_LEASE
-            })
+        let lease = inner.activity_leases.get(&inner.generation)?;
+        if lease.count == 0 {
+            return None;
+        }
+        MAX_ACTIVITY_LEASE
+            .checked_sub(self.clock.now().saturating_sub(lease.started_at))
+            .filter(|remaining| !remaining.is_zero())
     }
 
     /// The key and the generation it belongs to; it changes on every unlock and lock, so a
@@ -633,7 +638,17 @@ mod tests {
             passphrase: Zeroizing::new("test passphrase".into()),
         });
         let _lease = keyring.activity_lease(generation).unwrap();
-        clock.advance(Duration::from_secs(60 * 60));
+        assert_eq!(
+            keyring.activity_lease_remaining(),
+            Some(Duration::from_secs(60 * 60))
+        );
+        clock.advance(Duration::from_secs(60 * 60 - 1));
+        assert_eq!(
+            keyring.activity_lease_remaining(),
+            Some(Duration::from_secs(1))
+        );
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(keyring.activity_lease_remaining(), None);
         assert!(keyring.lock_if_idle(Duration::from_secs(10 * 60)).is_some());
     }
 

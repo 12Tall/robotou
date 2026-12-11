@@ -389,6 +389,7 @@ struct Mailbox {
     opening: Option<(u32, Then)>,
     search_filter: SearchFilter,
     search_active: bool,
+    search_truncated: bool,
     search_input: Option<String>,
     threaded: bool,
     last_bg_refresh: Instant,
@@ -415,6 +416,7 @@ impl Mailbox {
             opening: None,
             search_filter: SearchFilter::default(),
             search_active: false,
+            search_truncated: false,
             search_input: None,
             threaded: false,
             last_bg_refresh: Instant::now(),
@@ -446,6 +448,7 @@ impl Mailbox {
         self.follow_selection = true;
         self.search_filter = SearchFilter::default();
         self.search_active = false;
+        self.search_truncated = false;
         self.search_input = None;
         self.seen_uids.clear();
         self.refresh();
@@ -501,6 +504,7 @@ impl Mailbox {
     fn run_search(&mut self) {
         self.loading = true;
         self.search_active = !self.search_filter.is_empty();
+        self.search_truncated = false;
         if self.search_active {
             self.worker.send(Request::Search {
                 folder: self.folder.clone(),
@@ -755,6 +759,12 @@ pub struct MailPane {
     endpoints: fn(Provider) -> oauth::Endpoints,
     /// Loopback Web Mail server, kept alive while the vault remains unlocked.
     web_server: Option<crate::mail_web::MailWebServer>,
+    /// Suspended Web Agent approval retained until replacement server startup succeeds.
+    parked_web_agent: Option<crate::mail_agent::MailAgentSession>,
+    #[cfg(test)]
+    fail_web_start: bool,
+    #[cfg(test)]
+    before_web_restore: fn(&Arc<Keyring>),
     /// GUI detector and browser launcher hooks, replaced by tests so they never spawn programs.
     detect_gui: fn() -> bool,
     launch_web: fn(&str) -> crate::mail_web::LaunchMode,
@@ -901,6 +911,11 @@ impl MailPane {
             open_url: open_in_system_browser,
             endpoints: Provider::endpoints,
             web_server: None,
+            parked_web_agent: None,
+            #[cfg(test)]
+            fail_web_start: false,
+            #[cfg(test)]
+            before_web_restore: |_| {},
             detect_gui: if cfg!(test) {
                 || false
             } else {
@@ -1136,13 +1151,12 @@ impl MailPane {
             .as_ref()
             .is_some_and(|server| server.is_running() && !server.is_locked());
         if !reuse {
-            let suspended_agent = if let Some(mut old) = self.web_server.take() {
-                let agent = old.take_suspended_agent();
+            if let Some(mut old) = self.web_server.take() {
+                if let Some(agent) = old.take_suspended_agent() {
+                    self.parked_web_agent = Some(agent);
+                }
                 old.shutdown();
-                agent
-            } else {
-                None
-            };
+            }
             let State::Open(open) = &self.state else {
                 return false;
             };
@@ -1158,7 +1172,13 @@ impl MailPane {
                     .with_generation(Arc::clone(&self.keyring), self.seen)
                     .with_on_account_renewed(on_renewed),
             ));
-            let agent = if let Some(mut pending) = suspended_agent {
+            #[cfg(test)]
+            (self.before_web_restore)(&self.keyring);
+            if !self.keyring.is_generation_unlocked(self.seen) {
+                self.follow_keyring();
+                return false;
+            }
+            let agent = if let Some(mut pending) = self.parked_web_agent.take() {
                 pending.resume_pending_after_unlock(
                     Arc::clone(&backend),
                     Arc::clone(&self.keyring),
@@ -1172,11 +1192,16 @@ impl MailPane {
                         crate::mail_agent::MailAgentSession::new(config, Arc::clone(&backend))
                     })
             };
-            if !self.keyring.is_generation_unlocked(self.seen) {
-                self.follow_keyring();
+            #[cfg(test)]
+            if self.fail_web_start {
+                self.parked_web_agent = agent;
+                self.warn(t!(
+                    "could not start Web Mail: {error}",
+                    error = "test failure"
+                ));
                 return false;
             }
-            match crate::mail_web::MailWebServer::start_shared(
+            match crate::mail_web::MailWebServer::start_shared_recovering_agent(
                 backend,
                 agent,
                 Arc::clone(&self.keyring),
@@ -1184,6 +1209,13 @@ impl MailPane {
             ) {
                 Ok(server) => self.web_server = Some(server),
                 Err(error) => {
+                    let (error, agent) = *error;
+                    if agent
+                        .as_ref()
+                        .is_some_and(|session| session.pending_action().is_some())
+                    {
+                        self.parked_web_agent = agent;
+                    }
                     self.warn(t!("could not start Web Mail: {error}", error));
                     return false;
                 }
@@ -2569,6 +2601,7 @@ impl MailPane {
                 let b = &mut open.boxes[current];
                 b.search_filter = SearchFilter::default();
                 b.search_active = false;
+                b.search_truncated = false;
                 b.refresh();
             }
             KeyCode::Esc if open.boxes.iter().any(|b| !b.marks.is_empty()) => {
@@ -3633,7 +3666,7 @@ impl MailPane {
                 messages,
                 total,
                 uid_validity,
-                ..
+                truncated,
             } => {
                 if b.is_drafts_folder(&folder) && uid_validity != 0 {
                     b.drafts_uid_validity = Some(uid_validity);
@@ -3644,6 +3677,7 @@ impl MailPane {
                     b.uid_validity = uid_validity;
                     b.loading = false;
                     b.search_active = !filter.is_empty();
+                    b.search_truncated = truncated || total as usize > b.messages.len();
                     b.cursor = ListCursor::default();
                 }
             }
@@ -4060,7 +4094,7 @@ impl MailPane {
                     .map(|a| a.address.clone())
                     .unwrap_or_default();
                 let mut head = vec![
-                    Span::styled(me, bold),
+                    Span::styled(me.clone(), bold),
                     Span::styled(" ▸ ", dim),
                     Span::styled(b.shown_folder(), bold),
                     Span::styled(
@@ -4068,6 +4102,12 @@ impl MailPane {
                             "  {}",
                             if b.loading {
                                 tr("loading…").to_string()
+                            } else if b.search_truncated {
+                                t!(
+                                    "{account} · showing newest {count} of more",
+                                    account = me,
+                                    count = b.messages.len()
+                                )
                             } else {
                                 t!(
                                     "{shown} of {total}",
@@ -4732,6 +4772,12 @@ fn render_message_cards(
     let mut path = format!("{} ▸ {}", account, mailbox.shown_folder());
     if let Some(input) = &mailbox.search_input {
         path.push_str(&format!("  {} {input}", tr("Search:")));
+    } else if mailbox.search_truncated {
+        path = t!(
+            "{account} · showing newest {count} of more",
+            account,
+            count = mailbox.messages.len()
+        );
     } else if mailbox.search_active {
         path.push_str(&format!("  {}", tr("Filtered:")));
     } else if mailbox.loading {

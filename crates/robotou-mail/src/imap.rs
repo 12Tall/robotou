@@ -404,15 +404,19 @@ impl Imap {
             if limit == 0 {
                 return Ok((Vec::new(), total, uid_validity, false));
             }
-            let take = uids.len().min(limit as usize);
-            let fetches = self
-                .session
-                .uid_fetch(
-                    uid_set(&uids[..take]),
-                    "(UID FLAGS RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])",
-                )
-                .map_err(imap_err("FETCH"))?;
-            let mut summaries = summaries_from_fetches(&fetches);
+            let mut summaries = Vec::new();
+            for chunk in uids.chunks(100) {
+                let fetches = self
+                    .session
+                    .uid_fetch(
+                        uid_set(chunk),
+                        "(UID FLAGS RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])",
+                    )
+                    .map_err(imap_err("FETCH"))?;
+                summaries.extend(summaries_from_fetches(&fetches));
+            }
+            summaries.sort_by_key(|message| std::cmp::Reverse((message.date, message.uid)));
+            summaries.truncate(limit as usize);
             self.populate_previews(&mut summaries);
             return Ok((summaries, total, uid_validity, false));
         }
@@ -437,9 +441,7 @@ impl Imap {
                 };
                 if keep {
                     total_matches += 1;
-                    if results.len() < limit as usize {
-                        results.push(item);
-                    }
+                    results.push(item);
                 }
             }
             if scanned >= 500 {
@@ -447,6 +449,8 @@ impl Imap {
             }
         }
         let truncated = scanned < uids.len();
+        results.sort_by_key(|message| std::cmp::Reverse((message.date, message.uid)));
+        results.truncate(limit as usize);
         self.populate_previews(&mut results);
         Ok((results, total_matches, uid_validity, truncated))
     }
@@ -1224,7 +1228,7 @@ mod tests {
             b"From: Alice <alice@example.com>\r\n\
               To: me@example.com\r\n\
               Subject: Release \"v1\"\r\n\
-              Date: Thu, 03 Dec 2026 09:00:00 +0000\r\n\
+              Date: Thu, 03 Dec 2026 12:00:00 +0000\r\n\
               Message-ID: <m1@example.com>\r\n\
               Content-Type: text/plain; charset=utf-8\r\n\r\n\
               Body mentions secret-token here.\r\n"
@@ -1287,7 +1291,7 @@ mod tests {
         let (found, total, _, _) = imap.search("INBOX", &quote_filter, 1).unwrap();
         assert_eq!(total, 2);
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].uid, 3); // newest matching message
+        assert_eq!(found[0].uid, 1); // newest by Date, despite its lower UID
 
         // 3. Body-only text match via `query`.
         let body_filter = SearchFilter {

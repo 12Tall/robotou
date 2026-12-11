@@ -3354,24 +3354,34 @@ impl MailAgentSession {
         thread::Builder::new()
             .name("mail-agent-confirmation".into())
             .spawn(move || {
-                let result = validate_move_destination_named(
+                let result = validate_tool_target(
                     &tool_name,
                     &input,
+                    account_hint.as_deref(),
                     folder_hint.as_deref(),
-                    task_request.as_deref(),
                 )
-                .and_then(|()| {
-                    validate_tool_target(
-                        &tool_name,
-                        &input,
-                        account_hint.as_deref(),
-                        folder_hint.as_deref(),
-                    )
-                })
                 .and_then(|()| {
                     let mut guard = backend.lock().unwrap_or_else(|e| e.into_inner());
                     admit_generation(&generation_gate)?;
                     let mut guarded = GenerationCheckedBackend::new(&mut *guard, generation_gate);
+                    let folders = if tool_name == "mail_move_messages" {
+                        let accounts = guarded.list_accounts()?;
+                        let account = resolve_account(
+                            &accounts,
+                            opt_str(&input, "account"),
+                            account_hint.as_deref(),
+                        )?;
+                        guarded.list_folders(&account)?
+                    } else {
+                        Vec::new()
+                    };
+                    validate_move_destination_named(
+                        &tool_name,
+                        &input,
+                        folder_hint.as_deref(),
+                        task_request.as_deref(),
+                        &folders,
+                    )?;
                     build_pending_action(
                         action_id.clone(),
                         &tool_use_id,
@@ -3763,6 +3773,7 @@ fn validate_move_destination_named(
     input: &Value,
     folder_target: Option<&str>,
     task_request: Option<&str>,
+    folders: &[MailFolderInfo],
 ) -> Result<(), String> {
     if tool_name != "mail_move_messages" {
         return Ok(());
@@ -3773,35 +3784,63 @@ fn validate_move_destination_named(
     if folder_target.is_some_and(|target| same_folder(target, destination)) {
         return Ok(());
     }
-    if task_request.is_some_and(|task| task_names_folder(task, destination)) {
+    let Some(actual) = folders.iter().find(|folder| {
+        if destination.eq_ignore_ascii_case("INBOX") {
+            folder.name.eq_ignore_ascii_case(destination)
+        } else {
+            folder.name == destination
+        }
+    }) else {
+        return Err(format!(
+            "TARGET_SCOPE_REFUSED: move destination '{destination}' is not an exact mailbox in the account."
+        ));
+    };
+    if task_request.is_some_and(|task| task_names_folder(task, actual, folders)) {
         return Ok(());
     }
     Err(format!(
-        "TARGET_SCOPE_REFUSED: move destination '{destination}' must be named by the user in the current task."
+        "TARGET_SCOPE_REFUSED: move destination '{destination}' must be named unambiguously by the user in the current task."
     ))
 }
 
-fn task_names_folder(task: &str, destination: &str) -> bool {
-    let matches_case = destination.eq_ignore_ascii_case("INBOX");
-    let mut offset = 0;
-    while let Some(relative) = if matches_case {
-        task[offset..]
-            .to_lowercase()
-            .find(&destination.to_lowercase())
-    } else {
-        task[offset..].find(destination)
-    } {
-        let start = offset + relative;
-        let end = start + destination.len();
-        let continues_name = |c: char| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-');
-        let before = task[..start].chars().next_back();
-        let after = task[end..].chars().next();
-        if before.is_none_or(|c| !continues_name(c)) && after.is_none_or(|c| !continues_name(c)) {
-            return true;
-        }
-        offset = end;
+fn folder_occurrences(task: &str, name: &str) -> Vec<std::ops::Range<usize>> {
+    if name.eq_ignore_ascii_case("INBOX") {
+        let needle = b"INBOX";
+        return task
+            .as_bytes()
+            .windows(needle.len())
+            .enumerate()
+            .filter(|(_, candidate)| candidate.eq_ignore_ascii_case(needle))
+            .map(|(start, _)| start..start + needle.len())
+            .collect();
     }
-    false
+    task.match_indices(name)
+        .map(|(start, value)| start..start + value.len())
+        .collect()
+}
+
+fn task_names_folder(task: &str, destination: &MailFolderInfo, folders: &[MailFolderInfo]) -> bool {
+    folder_occurrences(task, &destination.name)
+        .into_iter()
+        .any(|occurrence| {
+            let embedded_in_text = task[..occurrence.start]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+                || task[occurrence.end..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphanumeric);
+            if embedded_in_text {
+                return false;
+            }
+            !folders.iter().any(|folder| {
+                folder.name != destination.name
+                    && folder_occurrences(task, &folder.name)
+                        .into_iter()
+                        .any(|other| other.start <= occurrence.start && other.end >= occurrence.end)
+            })
+        })
 }
 
 fn resolve_account(
@@ -4867,6 +4906,15 @@ mod tests {
                         unread: Some(0),
                         total: Some(0),
                     },
+                    MailFolderInfo {
+                        name: "Archive".into(),
+                        shown: "Archive".into(),
+                        delimiter: Some("/".into()),
+                        special_use: false,
+                        role: None,
+                        unread: Some(0),
+                        total: Some(0),
+                    },
                 ],
                 summaries: vec![
                     Summary {
@@ -5112,12 +5160,28 @@ mod tests {
 
     #[test]
     fn move_destination_must_be_named_in_the_user_task() {
+        let folder = |name: &str| MailFolderInfo {
+            name: name.into(),
+            shown: name.into(),
+            delimiter: Some(">".into()),
+            special_use: false,
+            role: None,
+            unread: None,
+            total: None,
+        };
+        let folders = [
+            folder("INBOX"),
+            folder("Archive"),
+            folder("Old Archive"),
+            folder("Archive>2026"),
+        ];
         let input = json!({"from_folder": "INBOX", "to_folder": "Archive", "uids": [1]});
         assert!(validate_move_destination_named(
             "mail_move_messages",
             &input,
             Some("INBOX"),
-            Some("clean this up")
+            Some("clean this up"),
+            &folders,
         )
         .is_err());
         validate_move_destination_named(
@@ -5125,12 +5189,14 @@ mod tests {
             &input,
             Some("INBOX"),
             Some("move this message to Archive"),
+            &folders,
         )
         .unwrap();
         for task in [
             "archiveable messages should be reviewed",
-            "move this to Archive/2026",
+            "move this to Archive>2026",
             "move this to archive",
+            "move this to ‘Old Archive’",
         ] {
             assert!(
                 validate_move_destination_named(
@@ -5138,19 +5204,35 @@ mod tests {
                     &input,
                     Some("INBOX"),
                     Some(task),
+                    &folders,
                 )
                 .is_err(),
                 "must not authorize Archive from {task:?}"
             );
         }
-        let inbox = json!({"from_folder": "Archive", "to_folder": "INBOX", "uids": [1]});
+        let old_archive = json!({"from_folder": "INBOX", "to_folder": "Old Archive", "uids": [1]});
         validate_move_destination_named(
             "mail_move_messages",
-            &inbox,
-            Some("Archive"),
-            Some("move this to inbox"),
+            &old_archive,
+            Some("INBOX"),
+            Some("move this to ‘Old Archive’"),
+            &folders,
         )
         .unwrap();
+        let inbox = json!({"from_folder": "Archive", "to_folder": "INBOX", "uids": [1]});
+        for task in [
+            "move this after İİİ to inbox",
+            "move this after ẞ past inboxable, then to inbox",
+        ] {
+            validate_move_destination_named(
+                "mail_move_messages",
+                &inbox,
+                Some("Archive"),
+                Some(task),
+                &folders,
+            )
+            .unwrap();
+        }
     }
 
     #[test]

@@ -2813,7 +2813,8 @@ impl Pane for OtpPane {
         if let State::Unlocking(rx, typed) = &self.state {
             match rx.try_recv() {
                 Ok(Ok((mut vault, errors))) => {
-                    if let Some(typed) = typed.clone() {
+                    let typed_authentication = typed.clone();
+                    if let Some(typed) = typed_authentication {
                         // The mail tab unlocked meanwhile, or this vault had a passphrase of
                         // its own: from now on it is sealed with the shared key.
                         let (shared, generation) = self.keyring.join(vault.key(), typed);
@@ -2824,8 +2825,15 @@ impl Pane for OtpPane {
                             }
                         }
                         self.keyring.otp_authenticated();
+                        self.keyring.touch();
+                        self.last_key = Instant::now();
+                    } else if !self.keyring.is_generation_unlocked(self.seen)
+                        || self.keyring.idle_expired(AUTO_LOCK)
+                        || self.keyring.otp_reauthentication_required()
+                    {
+                        self.expire_otp_here();
+                        return true;
                     }
-                    self.keyring.touch();
                     let count = vault.entries.len();
                     self.state = State::Open(Box::new(Open {
                         vault,
@@ -2837,7 +2845,6 @@ impl Pane for OtpPane {
                         verifying: None,
                         revealed: None,
                     }));
-                    self.last_key = Instant::now();
                     match errors.first() {
                         Some((line, e)) => self.warn(t!("{count} codes; {errors} unreadable lines dropped at the next save (line {line}: {e})", count, errors = errors.len(), line, e)),
                         None => self.say(t!("unlocked: {count} codes", count)),
@@ -3362,6 +3369,44 @@ mod tests {
         assert!(matches!(pane.state, State::Locked(_)), "{}", text(&pane));
         assert_eq!(keyring.recall_state(), Recall::Idle);
         assert!(keyring.get().0.is_none());
+    }
+
+    #[test]
+    fn automatic_shared_key_open_completing_at_idle_deadline_stays_locked() {
+        #[derive(Default)]
+        struct IdleClock(std::sync::atomic::AtomicU64);
+        impl robotou_otp::keyring::KeyringClock for IdleClock {
+            fn now(&self) -> Duration {
+                Duration::from_millis(self.0.load(std::sync::atomic::Ordering::SeqCst))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("otp/codes.json");
+        std::fs::create_dir_all(vault_path.parent().unwrap()).unwrap();
+        robotou_otp::Vault::create(&vault_path, "long passphrase", Cost::MIN).unwrap();
+        let clock = std::sync::Arc::new(IdleClock::default());
+        let keyring = Keyring::new_with_clock(clock.clone());
+        let unlocked = Unlocked {
+            key: robotou_otp::SealKey::new("long passphrase", Cost::MIN).unwrap(),
+            passphrase: zeroize::Zeroizing::new("long passphrase".into()),
+        };
+        let generation = keyring.unlock(unlocked.clone());
+        let result = Vault::open_unlocked(&vault_path, &unlocked);
+        let (tx, rx) = channel();
+        tx.send(result).unwrap();
+        let mut pane = pane(dir.path()).sharing(keyring.clone(), None);
+        pane.seen = generation;
+        pane.state = State::Unlocking(rx, None);
+
+        clock.0.fetch_add(
+            AUTO_LOCK.as_millis() as u64,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        assert!(pane.tick());
+        assert!(matches!(pane.state, State::Locked(_)), "{}", text(&pane));
+        assert!(keyring.otp_reauthentication_required());
+        assert!(keyring.idle_expired(AUTO_LOCK));
     }
 
     #[test]

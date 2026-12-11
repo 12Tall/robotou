@@ -642,13 +642,35 @@ impl MailWebServer {
         keyring: Arc<Keyring>,
         session_generation: u64,
     ) -> std::io::Result<Self> {
+        Self::start_shared_recovering_agent(backend, agent, keyring, session_generation)
+            .map_err(|error| error.0)
+    }
+
+    /// Starts a shared server while returning an Agent session if listener/thread setup fails.
+    /// This lets a caller keep a suspended approval durable across a later retry.
+    pub fn start_shared_recovering_agent(
+        backend: Arc<Mutex<dyn MailBackend>>,
+        agent: Option<MailAgentSession>,
+        keyring: Arc<Keyring>,
+        session_generation: u64,
+    ) -> Result<Self, Box<(std::io::Error, Option<MailAgentSession>)>> {
         let state = Arc::new(Mutex::new(MailWebState::new_shared(
             backend,
             agent,
             keyring,
             session_generation,
         )));
-        Self::start_with_state(state)
+        match Self::start_with_state(Arc::clone(&state)) {
+            Ok(server) => Ok(server),
+            Err(error) => {
+                let agent = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .agent
+                    .take();
+                Err(Box::new((error, agent)))
+            }
+        }
     }
 
     /// Starts the loopback HTTP server using a pre-constructed [`MailWebState`].
@@ -725,6 +747,17 @@ impl MailWebServer {
 
     pub fn state(&self) -> Arc<Mutex<MailWebState>> {
         Arc::clone(&self.state)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_action_id(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .agent
+            .as_ref()
+            .and_then(MailAgentSession::pending_action)
+            .map(|action| action.id.clone())
     }
 
     pub fn is_locked(&self) -> bool {
@@ -1335,6 +1368,7 @@ fn locked_state_response(state: &MailWebState) -> HttpResponse {
             "idle_seconds": null,
             "idle_timeout_seconds": 600,
             "idle_deferred": false,
+            "idle_deferred_millis_remaining": null,
             "backend_released": state.backend_released
         }),
     )
@@ -1444,6 +1478,7 @@ fn handle_state(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
             "idle_seconds": state.keyring.as_ref().map(|keyring| keyring.idle().as_secs()),
             "idle_timeout_seconds": 600,
             "idle_deferred": state.keyring.as_ref().is_some_and(|keyring| keyring.has_activity_lease()),
+            "idle_deferred_millis_remaining": state.keyring.as_ref().and_then(|keyring| keyring.activity_lease_remaining()).map(|remaining| remaining.as_millis() as u64),
             "backend_released": state.backend_released
         }),
     )
@@ -5843,6 +5878,10 @@ mod tests {
             SPA_HTML.contains("if (epoch !== state.sessionEpoch || state.locked || state.hidden)")
         );
         assert!(SPA_HTML.contains("state.activityLeased = !!data.idle_deferred;"));
+        assert!(SPA_HTML.contains("data.idle_deferred_millis_remaining"));
+        assert!(SPA_HTML.contains("state.leaseRefreshTimer = setTimeout"));
+        assert!(SPA_HTML.contains("state.agentLeaseState !== leaseState"));
+        assert!(SPA_HTML.contains("refreshState().catch((error) =>"));
         assert!(!SPA_HTML.contains(
             "state.locked || state.hidden || state.agentBusy || state.sessionGeneration === null"
         ));

@@ -366,6 +366,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     pollTimer: null,
     idleWarningTimer: null,
     idleLockTimer: null,
+    leaseRefreshTimer: null,
     idleTimeoutMs: 600000,
     idleWarningMs: 60000,
     activityTimer: null,
@@ -414,6 +415,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     agentAvailable: false,
     agentError: null,
     agentBusy: false,
+    agentLeaseState: null,
     activityLeased: false,
     eventSeq: 0,
     sse: null,
@@ -524,6 +526,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     clearTimeout(state.sseHealthyTimer);
     clearTimeout(state.idleWarningTimer);
     clearTimeout(state.idleLockTimer);
+    clearTimeout(state.leaseRefreshTimer);
     state.autoSaveTimer = null;
     state.activityTimer = null;
     state.readRetryTimer = null;
@@ -531,6 +534,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     state.sseHealthyTimer = null;
     state.idleWarningTimer = null;
     state.idleLockTimer = null;
+    state.leaseRefreshTimer = null;
     if (state.pollTimer) clearInterval(state.pollTimer);
     state.pollTimer = null;
     if (state.sse) state.sse.close();
@@ -566,6 +570,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     state.agentAvailable = false;
     state.agentError = null;
     state.agentBusy = false;
+    state.agentLeaseState = null;
     state.activityLeased = false;
     state.eventSeq = 0;
     state.draftDirty = false;
@@ -938,10 +943,20 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     hidePrivacyOverlay();
     if (data.idle_timeout_seconds) state.idleTimeoutMs = data.idle_timeout_seconds * 1000;
     state.activityLeased = !!data.idle_deferred;
+    clearTimeout(state.leaseRefreshTimer);
+    state.leaseRefreshTimer = null;
     if (state.activityLeased) {
       clearTimeout(state.idleWarningTimer);
       clearTimeout(state.idleLockTimer);
       $('idleWarning').style.display = 'none';
+      const remaining = Number(data.idle_deferred_millis_remaining);
+      if (Number.isFinite(remaining)) {
+        state.leaseRefreshTimer = setTimeout(() => {
+          refreshState().catch((error) => {
+            if (!error.stale && !state.locked) enterTransportUncertain();
+          });
+        }, Math.max(50, remaining + 50));
+      }
     } else if (data.idle_seconds !== null && data.idle_seconds !== undefined) {
       const remaining = Math.max(0, state.idleTimeoutMs - data.idle_seconds * 1000);
       clearTimeout(state.idleWarningTimer);
@@ -2258,6 +2273,13 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     const snap = state.agent;
     modelPill.textContent = snap.provider + ' / ' + snap.model;
     const st = snap.status || { state: 'idle' };
+    const leaseState = (st.state === 'streaming' || st.state === 'running_tool') ? 'active' : 'inactive';
+    if (state.agentLeaseState !== null && state.agentLeaseState !== leaseState) {
+      refreshState().catch((error) => {
+        if (!error.stale && !state.locked) enterTransportUncertain();
+      });
+    }
+    state.agentLeaseState = leaseState;
     const busy = st.state !== 'idle' && st.state !== 'error';
     const wasBusy = state.agentBusy;
     state.agentBusy = busy;

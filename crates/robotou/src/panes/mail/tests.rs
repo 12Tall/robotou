@@ -133,6 +133,89 @@ fn web_explicit_lock_invalidates_the_shared_tui_generation() {
     assert!(!pane.web_server.as_ref().unwrap().is_locked());
 }
 
+fn lock_keyring_for_web_restore(keyring: &Arc<Keyring>) {
+    keyring.lock();
+}
+
+fn pane_with_locked_pending_web_server() -> (
+    MailPane,
+    String,
+    Arc<Mutex<Vec<crate::mail_agent::MailMutation>>>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pane = opened(dir.path());
+    pane.detect_gui = gui_available;
+    pane.launch_web = web_app_window;
+    let mutations = Arc::new(Mutex::new(Vec::new()));
+    let backend: Arc<Mutex<dyn crate::mail_agent::MailBackend>> =
+        Arc::new(Mutex::new(TestAgentBackend {
+            mutations: Arc::clone(&mutations),
+        }));
+    let mut session = crate::mail_agent::MailAgentSession::new(
+        crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+        Arc::clone(&backend),
+    );
+    session.seed_controls_for_test();
+    let action_id = session.pending_action().unwrap().id.clone();
+    let server = crate::mail_web::MailWebServer::start_shared(
+        backend,
+        Some(session),
+        Arc::clone(&pane.keyring),
+        pane.seen,
+    )
+    .unwrap();
+    server.lock_session();
+    pane.web_server = Some(server);
+    (pane, action_id, mutations)
+}
+
+#[test]
+fn web_restore_interrupted_by_lock_keeps_the_same_approval_for_retry() {
+    let (mut pane, action_id, mutations) = pane_with_locked_pending_web_server();
+    let unlocked = pane.keyring.get().0.unwrap();
+    pane.before_web_restore = lock_keyring_for_web_restore;
+    assert!(!pane.open_web_mail());
+    assert_eq!(
+        pane.parked_web_agent
+            .as_ref()
+            .and_then(|agent| agent.pending_action())
+            .map(|action| action.id.as_str()),
+        Some(action_id.as_str())
+    );
+
+    pane.keyring.unlock(unlocked);
+    pane.settle();
+    pane.before_web_restore = |_| {};
+    assert!(pane.open_web_mail());
+    assert_eq!(
+        pane.web_server.as_ref().unwrap().pending_action_id(),
+        Some(action_id)
+    );
+    assert!(mutations.lock().unwrap().is_empty());
+}
+
+#[test]
+fn failed_web_start_keeps_the_same_approval_for_retry() {
+    let (mut pane, action_id, mutations) = pane_with_locked_pending_web_server();
+    pane.fail_web_start = true;
+    assert!(!pane.open_web_mail());
+    assert_eq!(
+        pane.parked_web_agent
+            .as_ref()
+            .and_then(|agent| agent.pending_action())
+            .map(|action| action.id.as_str()),
+        Some(action_id.as_str())
+    );
+
+    pane.fail_web_start = false;
+    assert!(pane.open_web_mail());
+    assert_eq!(
+        pane.web_server.as_ref().unwrap().pending_action_id(),
+        Some(action_id)
+    );
+    assert!(mutations.lock().unwrap().is_empty());
+}
+
 #[test]
 fn unavailable_web_mail_keeps_the_tui_open() {
     let dir = tempfile::tempdir().unwrap();
@@ -2166,6 +2249,18 @@ fn agent_panel_split_toggle_and_focus() {
     assert!(!pane.open_mut().unwrap().agent.focused);
     pane.lock();
     assert!(!matches!(pane.state, State::Open(_)));
+}
+
+#[test]
+fn tui_search_shows_the_newest_partial_results_notice() {
+    let (mut pane, _) = marked_mail_pane();
+    let mailbox = &mut pane.open_mut().unwrap().boxes[0];
+    mailbox.search_active = true;
+    mailbox.search_truncated = true;
+    mailbox.total = mailbox.messages.len() as u32;
+    let rendered = text(&pane);
+    assert!(rendered.contains("showing newest"), "{rendered}");
+    assert!(rendered.contains("of more"), "{rendered}");
 }
 
 #[test]
