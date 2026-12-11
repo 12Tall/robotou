@@ -4,8 +4,9 @@
 //! The accounts and their passwords or tokens are kept in a sealed vault
 //! (`<data dir>/mail/accounts.json`, see `robotou_mail::vault`) with the 2FA tab's passphrase,
 //! asked once per run or remembered (see `crate::remember`); the tab locks again after
-//! [`AUTO_LOCK`] without genuine shared Mail/OTP/Web activity, or with `L`. Each account's network work runs on its own
-//! thread (`robotou_mail::Worker`).
+//! [`AUTO_LOCK`] without genuine shared Mail/OTP/Web activity (deferred while a Mail Agent task
+//! owns an activity lease), or with `L`. Each account's network work runs on its own thread
+//! (`robotou_mail::Worker`).
 //!
 //! Keys in the list: ↑↓ choose, Enter read, c write, r reply, R reply to all, f forward,
 //! d delete, u read/unread, s star, g refresh, M more, F folders, Tab next account,
@@ -161,6 +162,8 @@ pub fn texts() -> Vec<&'static str> {
         "next account",
         "add account",
         "save attachment",
+        "export message",
+        "Export message to:",
         "browser",
         "next field",
         "copy address",
@@ -543,8 +546,8 @@ struct Reading {
     has_page: bool,
     scroll: usize,
     layout: ReadingLayout,
-    /// Saving an attachment: its number and the path being typed.
-    save: Option<(usize, Field)>,
+    /// Saving an attachment (`Some(index)`) or exporting this raw message (`None`).
+    save: Option<(Option<usize>, Field)>,
 }
 
 #[derive(Default)]
@@ -641,6 +644,7 @@ enum Confirm {
     DeleteFolder {
         account: String,
         name: String,
+        count: u32,
     },
     EmptyFolder {
         account: String,
@@ -836,6 +840,13 @@ fn send_error(error: &MailError) -> String {
 }
 
 /// A file name that is safe to write: no folders, no leading dot.
+fn export_message_name(message: &Message) -> String {
+    format!(
+        "{}.eml",
+        safe_file_name(&format!("{}-{}", message.date, message.subject))
+    )
+}
+
 fn safe_file_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let clean: String = base
@@ -2215,28 +2226,34 @@ impl MailPane {
     }
 
     fn save_attachment(&mut self, reading: &mut Reading) {
-        let Some((n, field)) = reading.save.take() else {
+        let Some((attachment, field)) = reading.save.take() else {
             return;
         };
         let path = expand_home(field.text.trim());
-        let Some(bytes) = message::attachment(&reading.raw, n) else {
-            self.warn(t!("no attachment {n}", n = n + 1));
-            return;
+        let (bytes, default_name) = match attachment {
+            Some(n) => {
+                let Some(bytes) = message::attachment(&reading.raw, n) else {
+                    self.warn(t!("no attachment {n}", n = n + 1));
+                    return;
+                };
+                let name = reading
+                    .message
+                    .attachments
+                    .get(n)
+                    .map_or("attachment".into(), |a| safe_file_name(&a.name));
+                (bytes, name)
+            }
+            None => (reading.raw.clone(), export_message_name(&reading.message)),
         };
         let path = if path.is_dir() {
-            let name = reading
-                .message
-                .attachments
-                .get(n)
-                .map_or("attachment".into(), |a| safe_file_name(&a.name));
-            path.join(name)
+            path.join(default_name)
         } else {
             path
         };
         if path.exists() {
             let p = path.display().to_string();
             self.warn(t!("{p} exists; choose another name", p));
-            reading.save = Some((n, attachment_path_field(&p)));
+            reading.save = Some((attachment, attachment_path_field(&p)));
             return;
         }
         let p = path.display().to_string();
@@ -2287,7 +2304,7 @@ impl MailPane {
                     self.warn(t!("that account is no longer in the mail vault"));
                 }
             }
-            Confirm::DeleteFolder { account, name } if yes => {
+            Confirm::DeleteFolder { account, name, .. } if yes => {
                 let sent =
                     self.open_mut().is_some_and(|open| {
                         let Some(index) =
@@ -2701,6 +2718,17 @@ impl MailPane {
                 self.show_page(c == 'O');
                 return Handled::Yes;
             }
+            KeyCode::Char('v') => {
+                let dir = std::env::var_os("HOME")
+                    .map(|home| PathBuf::from(home).join("Downloads"))
+                    .filter(|path| path.is_dir())
+                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                let name = export_message_name(&reading.message);
+                reading.save = Some((
+                    None,
+                    attachment_path_field(&dir.join(name).display().to_string()),
+                ));
+            }
             KeyCode::Char('S') => {
                 if reading.message.attachments.is_empty() {
                     self.warn(t!("this message has no attachments"));
@@ -2712,7 +2740,7 @@ impl MailPane {
                         .unwrap_or_default();
                     let name = safe_file_name(&reading.message.attachments[0].name);
                     reading.save = Some((
-                        0,
+                        Some(0),
                         attachment_path_field(&dir.join(name).display().to_string()),
                     ));
                 }
@@ -2728,7 +2756,7 @@ impl MailPane {
                             .unwrap_or_default();
                         let path = dir.join(safe_file_name(&a.name));
                         reading.save =
-                            Some((n, attachment_path_field(&path.display().to_string())));
+                            Some((Some(n), attachment_path_field(&path.display().to_string())));
                     }
                     None => self.warn(t!("no attachment {n}", n = n + 1)),
                 }
@@ -2905,29 +2933,48 @@ impl MailPane {
                         }
                         self.region = MailRegion::List;
                     }
-                    KeyCode::Char('n') => {
-                        open.view = View::Folders(cursor, Some(FolderPrompt::New(String::new())));
+                    KeyCode::Char('n' | 'N') => {
+                        let prefix = if key.code == KeyCode::Char('N') {
+                            b.folders
+                                .get(cursor.selected)
+                                .map(|folder| format!("{}/", folder.name))
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        open.view = View::Folders(cursor, Some(FolderPrompt::New(prefix)));
                     }
                     KeyCode::Char('m') => {
                         if let Some(folder) = b.folders.get(cursor.selected) {
-                            open.view = View::Folders(
-                                cursor,
-                                Some(FolderPrompt::Rename {
-                                    from: folder.name.clone(),
-                                    to: folder.name.clone(),
-                                }),
-                            );
+                            if matches!(
+                                folder.role,
+                                Some(Role::Inbox | Role::Sent | Role::Drafts | Role::Trash)
+                            ) {
+                                self.warn(t!("special-use folders cannot be renamed"));
+                            } else {
+                                open.view = View::Folders(
+                                    cursor,
+                                    Some(FolderPrompt::Rename {
+                                        from: folder.name.clone(),
+                                        to: folder.name.clone(),
+                                    }),
+                                );
+                            }
                         }
                     }
                     KeyCode::Char('x') => {
                         if let Some(folder) = b.folders.get(cursor.selected) {
-                            if folder.name.eq_ignore_ascii_case("INBOX") {
-                                self.warn(t!("INBOX cannot be deleted"));
+                            if matches!(
+                                folder.role,
+                                Some(Role::Inbox | Role::Sent | Role::Drafts | Role::Trash)
+                            ) {
+                                self.warn(t!("special-use folders cannot be deleted"));
                             } else {
                                 if let Some(account) = open.vault.accounts.get(current) {
                                     open.confirm = Some(Confirm::DeleteFolder {
                                         account: account.address.clone(),
                                         name: folder.name.clone(),
+                                        count: if folder.name == b.folder { b.total } else { 0 },
                                     });
                                 }
                                 open.view = View::Folders(cursor, None);
@@ -4304,7 +4351,11 @@ fn confirm_line(confirm: &Confirm) -> Line<'static> {
             tr("Remove this account and its password from the vault? y removes it").to_string()
         }
         Confirm::Discard => tr("Discard this message? y discards it").to_string(),
-        Confirm::DeleteFolder { name, .. } => t!("Delete folder {name}? y deletes it", name),
+        Confirm::DeleteFolder { name, count, .. } => t!(
+            "Delete folder {name} with {count} messages? y deletes it",
+            name,
+            count
+        ),
         Confirm::EmptyFolder { folder, .. } => t!(
             "Empty folder {folder}? y permanently deletes its messages",
             folder
@@ -4357,10 +4408,11 @@ fn reading_headers(reading: &Reading) -> Vec<Line<'static>> {
 fn save_attachment_line(reading: &Reading) -> Option<Line<'static>> {
     let bold = Style::default().add_modifier(Modifier::BOLD);
     let (n, field) = reading.save.as_ref()?;
-    let mut spans = vec![Span::styled(
-        format!("{} ", t!("Save attachment {n} to:", n = n + 1)),
-        bold,
-    )];
+    let label = match n {
+        Some(n) => t!("Save attachment {n} to:", n = n + 1),
+        None => tr("Export message to:").to_string(),
+    };
+    let mut spans = vec![Span::styled(format!("{label} "), bold)];
     spans.extend(field.draw(true).remove(0).spans);
     Some(Line::from(spans))
 }
@@ -6205,7 +6257,10 @@ impl MailPane {
             }
             dirty = true;
         }
-        if composing && self.keyring.idle() >= AUTO_LOCK.saturating_sub(Duration::from_secs(60)) {
+        if composing
+            && !self.keyring.has_activity_lease()
+            && self.keyring.idle() >= AUTO_LOCK.saturating_sub(Duration::from_secs(60))
+        {
             self.warn(t!("Mail will lock soon; save the draft to the mailbox now. Unsaved changes have no durable backup."));
             dirty = true;
         }
@@ -6275,12 +6330,13 @@ impl MailPane {
                     ("f", "forward"),
                     ("d", "delete"),
                     ("o", "browser"),
+                    ("v", "export message"),
                     ("1-9", "save attachment"),
                     ("Esc", "back"),
                 ],
                 View::Folders(_, _) => &[
                     ("Enter", "open"),
-                    ("n", "new folder"),
+                    ("n/N", "new folder / inside selected"),
                     ("m", "rename folder"),
                     ("x", "delete folder"),
                     ("E", "empty folder"),

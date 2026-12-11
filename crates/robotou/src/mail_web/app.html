@@ -283,7 +283,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       <div class="search-box">
         <div class="search-row">
           <label for="searchInput" class="visually-hidden">Search the current folder</label>
-          <input id="searchInput" type="search" placeholder="Search the current folder...">
+          <input id="searchInput" type="search" placeholder="Search mail...">
+          <select id="searchScope" aria-label="Search scope"><option value="folder">Current folder</option><option value="all">All folders</option></select>
           <button id="searchBtn">Search</button>
         </div>
         <div class="filter-pills" aria-label="Message filters">
@@ -295,7 +296,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       </div>
       <div class="bulk-bar">
         <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="selectAllBox"> <span>All loaded</span></label>
-        <button id="bulkReadBtn">Read</button><button id="bulkUnreadBtn">Unread</button><button id="bulkStarBtn">Star</button><button id="bulkMoveBtn">Move</button><button id="bulkDeleteBtn" class="danger">Delete</button>
+        <button id="bulkReadBtn">Read</button><button id="bulkUnreadBtn">Unread</button><button id="bulkStarBtn">Star</button><button id="bulkMoveBtn">Move</button><button id="bulkExportBtn">Export</button><button id="bulkDeleteBtn" class="danger">Delete</button>
         <span id="pollInfo" style="margin-left:auto;color:var(--muted);font-size:11px;">Auto 60s</span>
       </div>
       <div class="msg-list" id="msgList" tabindex="-1"></div>
@@ -309,8 +310,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       <div class="split-handle" id="splitHandle" role="separator" tabindex="0" aria-orientation="horizontal" aria-label="Resize reader and Mail Agent" title="Drag or use arrow keys to resize"></div>
       <section class="center-bottom" id="centerBottom" aria-labelledby="agentHeading">
         <div class="agent-header">
-          <div class="agent-title"><span id="agentHeading">Mail Agent</span><span class="status-pill" id="agentModelPill">loading...</span><span class="status-pill" id="agentStatusPill">Idle</span></div>
-          <div style="display:flex;gap:6px;"><button id="openAgentDraftBtn" class="primary" style="display:none;">Open Agent Draft</button><button id="agentClearBtn">Clear</button></div>
+          <div class="agent-title"><span id="agentHeading">Mail Agent</span><span class="status-pill" id="agentModelPill">loading...</span><span class="status-pill" id="agentStatusPill">Idle</span><span class="status-pill" id="agentTargetPill">Target: not set</span></div>
+          <div style="display:flex;gap:6px;"><button id="agentTargetBtn">Use current folder</button><button id="openAgentDraftBtn" class="primary" style="display:none;">Open Agent Draft</button><button id="agentClearBtn">Clear</button></div>
         </div>
         <div class="agent-timeline" id="agentTimeline"></div>
         <div class="agent-input-bar">
@@ -392,6 +393,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     messages: [],
     threads: null,
     selectedUids: new Set(),
+    selectedMessageKeys: new Set(),
     activeMessage: null,
     currentThread: null,
     focusedMessageKey: null,
@@ -407,10 +409,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     draftSaveQueued: false,
     draftSaveQueuedAuto: true,
     draftStatus: '',
-    filters: { query: '', unread: false, starred: false, attach: false, threaded: true },
+    filters: { query: '', scope: 'folder', unread: false, starred: false, attach: false, threaded: true },
     agent: null,
     agentAvailable: false,
     agentError: null,
+    agentBusy: false,
     eventSeq: 0,
     sse: null,
     autoSaveTimer: null,
@@ -430,12 +433,15 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       deleteFolderBtn: 'Delete', emptyFolderBtn: 'Empty', listHeading: 'Messages', searchBtn: 'Search',
       pillUnread: 'Unread', pillStarred: 'Starred', pillAttach: 'Attachment',
       pillThreaded: 'Threaded', bulkReadBtn: 'Read', bulkUnreadBtn: 'Unread',
-      bulkStarBtn: 'Star', bulkMoveBtn: 'Move', bulkDeleteBtn: 'Delete',
-      agentHeading: 'Mail Agent', openAgentDraftBtn: 'Open Agent Draft', agentClearBtn: 'Clear',
+      bulkStarBtn: 'Star', bulkMoveBtn: 'Move', bulkExportBtn: 'Export', bulkDeleteBtn: 'Delete',
+      agentHeading: 'Mail Agent', agentTargetBtn: 'Use current folder', openAgentDraftBtn: 'Open Agent Draft', agentClearBtn: 'Clear',
       agentSendBtn: 'Send', agentStopBtn: 'Stop', lockedTitle: 'Mail Vault Locked',
     };
     for (const [id, key] of Object.entries(text)) if ($(id)) $(id).textContent = t(key);
-    $('searchInput').placeholder = t('Search the current folder...');
+    $('searchInput').placeholder = t('Search mail...');
+    $('searchScope').setAttribute('aria-label', t('Search scope'));
+    $('searchScope').options[0].textContent = t('Current folder');
+    $('searchScope').options[1].textContent = t('All folders');
     $('agentInput').placeholder = t('Ask Mail Agent to search, summarize, draft, or organize mail...');
     $('themeBtn').title = t('Toggle theme');
     $('lockBtn').title = t('Lock Mail and OTP');
@@ -550,6 +556,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     state.messages = [];
     state.threads = null;
     state.selectedUids.clear();
+    state.selectedMessageKeys.clear();
     state.activeMessage = null;
     state.currentThread = null;
     state.focusedMessageKey = null;
@@ -557,12 +564,13 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     state.agent = null;
     state.agentAvailable = false;
     state.agentError = null;
+    state.agentBusy = false;
     state.eventSeq = 0;
     state.draftDirty = false;
     state.draftSaving = false;
     state.draftSaveQueued = false;
     state.draftStatus = '';
-    state.filters = { query: '', unread: false, starred: false, attach: false, threaded: true };
+    state.filters = { query: '', scope: 'folder', unread: false, starred: false, attach: false, threaded: true };
     state.sessionGeneration = null;
     state.activityLastSentAt = 0;
     $('accountTree').textContent = '';
@@ -578,6 +586,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     $('listHeading').textContent = t('Messages');
     $('agentModelPill').textContent = t('unavailable');
     $('agentStatusPill').textContent = t('Offline');
+    $('agentTargetPill').textContent = t('Target: not set');
+    $('agentTargetBtn').disabled = true;
     $('toast').textContent = '';
     $('toast').classList.remove('show');
   }
@@ -768,6 +778,37 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     }
   }
 
+  async function exportMessages(messages) {
+    if (!messages || messages.length === 0) {
+      showToast(t('Select one or more messages to export.'));
+      return;
+    }
+    try {
+      const response = await fetch('/api/export', {
+        method: 'POST',
+        headers: { 'X-Robotou-Token': TOKEN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ account: state.activeAccount, messages }),
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.error || ('HTTP ' + response.status));
+      }
+      const disposition = response.headers.get('Content-Disposition') || '';
+      const match = disposition.match(/filename="([^"]+)"/i);
+      const filename = match ? match[1] : (messages.length === 1 ? 'message.eml' : 'robotou-mail.mbox');
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      showToast(t('Export failed: {detail}', { detail: error.message }));
+    }
+  }
+
   function fmtDate(ts) {
     if (!ts) return { short: t('Date unknown'), title: t('Date unknown') };
     try {
@@ -809,7 +850,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     clearTimeout(state.idleWarningTimer);
     clearTimeout(state.idleLockTimer);
     $('idleWarning').style.display = 'none';
-    if (state.locked || state.hidden || state.sessionGeneration === null) return;
+    if (state.locked || state.hidden || state.agentBusy || state.sessionGeneration === null) return;
     state.idleWarningTimer = setTimeout(() => {
       $('idleWarning').textContent = t('Mail will lock soon due to inactivity.');
       $('idleWarning').style.display = '';
@@ -864,7 +905,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     state.sessionGeneration = data.session_generation;
     hidePrivacyOverlay();
     if (data.idle_timeout_seconds) state.idleTimeoutMs = data.idle_timeout_seconds * 1000;
-    if (data.idle_seconds !== null && data.idle_seconds !== undefined) {
+    if (data.idle_deferred) {
+      clearTimeout(state.idleWarningTimer);
+      clearTimeout(state.idleLockTimer);
+      $('idleWarning').style.display = 'none';
+    } else if (data.idle_seconds !== null && data.idle_seconds !== undefined) {
       const remaining = Math.max(0, state.idleTimeoutMs - data.idle_seconds * 1000);
       clearTimeout(state.idleWarningTimer);
       clearTimeout(state.idleLockTimer);
@@ -949,6 +994,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     state.listStatus = 'loading';
     state.listError = '';
     state.selectedUids.clear();
+    state.selectedMessageKeys.clear();
     state.focusedMessageKey = null;
     renderAccountTree();
     renderMessages();
@@ -1067,6 +1113,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
           account: reqAccount,
           folder: reqFolder,
           query: state.filters.query,
+          scope: state.filters.scope,
           unread_only: state.filters.unread,
           starred_only: state.filters.starred,
           has_attachment: state.filters.attach,
@@ -1093,6 +1140,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         && data.uid_validity !== state.listUidValidity;
       if (validityChanged) {
         state.selectedUids.clear();
+        state.selectedMessageKeys.clear();
         state.currentThread = null;
         state.focusedMessageKey = null;
         if (state.activeMessage && state.activeMessage.account === reqAccount && state.activeMessage.folder === reqFolder) {
@@ -1112,6 +1160,13 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       state.threads = data.threads || null;
       const present = new Set(state.messages.map((message) => message.uid));
       for (const uid of [...state.selectedUids]) if (!present.has(uid)) state.selectedUids.delete(uid);
+      const presentKeys = new Set(state.messages.map((message) => [
+        reqAccount,
+        message.folder || reqFolder,
+        message.uid_validity ?? data.uid_validity,
+        message.uid,
+      ].join('\u0000')));
+      for (const key of [...state.selectedMessageKeys]) if (!presentKeys.has(key)) state.selectedMessageKeys.delete(key);
       if (isBackground && data.new_unread && data.new_unread.length > 0) {
         const first = data.new_unread[0];
         const extra = data.new_unread.length > 1 ? t(' (+{count} more)', { count: data.new_unread.length - 1 }) : '';
@@ -1174,26 +1229,30 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 
     const listTarget = { account: state.listAccount, folder: state.listFolder, uidValidity: state.listUidValidity };
     const appendRow = ({ messages, latest, participants, subject, unread, starred, timestamp, threaded }) => {
+      const rowTarget = latest.folder
+        ? { account: state.listAccount, folder: latest.folder, uidValidity: latest.uid_validity }
+        : listTarget;
       const uids = messages.map((message) => message.uid);
       const row = document.createElement('article');
-      const messageKey = [listTarget.account, listTarget.folder, listTarget.uidValidity, latest.uid].join('\u0000');
+      const messageKey = [rowTarget.account, rowTarget.folder, rowTarget.uidValidity, latest.uid].join('\u0000');
       row.dataset.messageKey = messageKey;
       row.className = 'msg-row'
         + (unread ? ' unread' : '')
         + (state.activeMessage
-          && state.activeMessage.account === listTarget.account
-          && state.activeMessage.folder === listTarget.folder
-          && state.activeMessage.uidValidity === listTarget.uidValidity
+          && state.activeMessage.account === rowTarget.account
+          && state.activeMessage.folder === rowTarget.folder
+          && state.activeMessage.uidValidity === rowTarget.uidValidity
           && uids.includes(state.activeMessage.uid) ? ' selected' : '');
 
       const cb = document.createElement('input');
       cb.type = 'checkbox';
       cb.dataset.focusKey = messageKey + ':select';
-      cb.checked = uids.every((uid) => state.selectedUids.has(uid));
+      cb.checked = uids.every((uid) => state.selectedUids.has(uid)) && state.selectedMessageKeys.has(messageKey);
       cb.setAttribute('aria-label', t('Mark this message for bulk actions'));
       cb.addEventListener('change', () => {
         if (state.listAccount !== listTarget.account || state.listFolder !== listTarget.folder || state.listUidValidity !== listTarget.uidValidity) return;
         for (const uid of uids) if (cb.checked) state.selectedUids.add(uid); else state.selectedUids.delete(uid);
+        if (cb.checked) state.selectedMessageKeys.add(messageKey); else state.selectedMessageKeys.delete(messageKey);
       });
       row.appendChild(cb);
 
@@ -1218,6 +1277,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       const subj = document.createElement('div');
       subj.className = 'msg-subj';
       subj.textContent = subject || t('(no subject)');
+      if (latest.folder_shown) subj.textContent += ' · ' + latest.folder_shown;
       const preview = document.createElement('div');
       preview.className = 'msg-preview';
       preview.textContent = previewText(latest);
@@ -1231,8 +1291,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       open.appendChild(meta);
       open.addEventListener('click', () => {
         state.currentThread = threaded ? { messages, latest_uid: latest.uid } : null;
-        state.focusedMessageKey = [listTarget.account, listTarget.folder, listTarget.uidValidity, latest.uid].join('\u0000');
-        openMessage(latest.uid, listTarget.account, listTarget.folder, listTarget.uidValidity);
+        state.focusedMessageKey = [rowTarget.account, rowTarget.folder, rowTarget.uidValidity, latest.uid].join('\u0000');
+        openMessage(latest.uid, rowTarget.account, rowTarget.folder, rowTarget.uidValidity);
       });
       row.appendChild(open);
 
@@ -1244,7 +1304,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       star.textContent = starred ? '\u2605' : '\u2606';
       star.title = t(starred ? 'Remove star' : 'Add star');
       star.setAttribute('aria-label', star.title);
-      star.addEventListener('click', () => setFlags([latest.uid], null, !starred, listTarget));
+      star.addEventListener('click', () => setFlags([latest.uid], null, !starred, rowTarget));
       controls.appendChild(star);
       if (threaded && messages.length > 1) {
         const count = document.createElement('span');
@@ -1358,6 +1418,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     addBtn(t('Mark Unread'), () => setFlags([msg.uid], false, null, msgTarget));
     addBtn(t('Star'), () => setFlags([msg.uid], null, true, msgTarget));
     addBtn(t('Move'), () => promptMove([msg.uid], msgTarget));
+    addBtn(t('Export'), () => exportMessages([{ folder: msg.folder, uid: msg.uid }]));
     addBtn(t('Delete'), () => deleteMessages([msg.uid], false, msgTarget), 'danger');
     if (msg.has_html) {
       addBtn(
@@ -2059,6 +2120,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         uid_validity: target && target.uidValidity !== undefined ? target.uidValidity : state.listUidValidity,
       }, t('Move'));
       state.selectedUids.clear();
+      state.selectedMessageKeys.clear();
       if (state.activeMessage
         && state.activeMessage.account === account
         && state.activeMessage.folder === fromFolder
@@ -2093,6 +2155,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         uid_validity: target && target.uidValidity !== undefined ? target.uidValidity : state.listUidValidity,
       }, t('Delete'));
       state.selectedUids.clear();
+      state.selectedMessageKeys.clear();
       if (state.activeMessage
         && state.activeMessage.account === account
         && state.activeMessage.folder === folder
@@ -2113,6 +2176,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     const statusPill = $('agentStatusPill');
     const draftBtn = $('openAgentDraftBtn');
     const stopBtn = $('agentStopBtn');
+    const targetPill = $('agentTargetPill');
+    const targetBtn = $('agentTargetBtn');
     const timeline = $('agentTimeline');
     const stayAtBottom = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 40;
     const previousScrollTop = timeline.scrollTop;
@@ -2125,6 +2190,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       statusPill.className = 'status-pill warn';
       draftBtn.style.display = 'none';
       stopBtn.style.display = 'none';
+      targetBtn.disabled = true;
+      targetPill.textContent = t('Target: not set');
       const err = document.createElement('div');
       err.className = 'notice-item';
       err.textContent = state.agentError ? t('Mail Agent is unavailable. Details: {detail}', { detail: state.agentError }) : t('Configure [agent] in robotou config.toml to enable Mail Agent.');
@@ -2136,7 +2203,21 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     modelPill.textContent = snap.provider + ' / ' + snap.model;
     const st = snap.status || { state: 'idle' };
     const busy = st.state !== 'idle' && st.state !== 'error';
+    const wasBusy = state.agentBusy;
+    state.agentBusy = busy;
+    if (busy) {
+      clearTimeout(state.idleWarningTimer);
+      clearTimeout(state.idleLockTimer);
+      $('idleWarning').style.display = 'none';
+    } else if (wasBusy) {
+      resetIdleWarning();
+    }
     stopBtn.style.display = busy ? '' : 'none';
+    targetBtn.disabled = busy;
+    const target = snap.target;
+    targetPill.textContent = target
+      ? t('Target: {account} / {folders}', { account: target.account, folders: (target.folders || []).join(', ') })
+      : t('Target: not set');
     draftBtn.style.display = snap.last_draft ? '' : 'none';
 
     if (st.state === 'streaming') {
@@ -2589,10 +2670,12 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   $('newFolderBtn').addEventListener('click', async () => {
     const targetEpoch = state.navigationEpoch;
     const targetAccount = state.activeAccount;
+    const inside = state.activeFolder && window.confirm(t('Create inside "{folder}"?', { folder: state.activeFolder }));
     const name = window.prompt(t('New folder name:'));
     if (!name || !name.trim()) return;
+    const fullName = inside ? state.activeFolder + '/' + name.trim() : name.trim();
     try {
-      await mutationApi('/api/folder/create', { account: targetAccount, name: name.trim() }, t('Create folder'));
+      await mutationApi('/api/folder/create', { account: targetAccount, name: fullName }, t('Create folder'));
       state.folderCache.delete(targetAccount);
       if (targetEpoch === state.navigationEpoch) await refreshState();
     } catch (e) { showToast(e.message); }
@@ -2601,6 +2684,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     const targetEpoch = state.navigationEpoch;
     const targetAccount = state.activeAccount;
     const targetFolder = state.activeFolder;
+    const folderInfo = state.folders.find((folder) => folder.name === targetFolder);
+    if (folderInfo && ['inbox', 'sent', 'drafts', 'trash'].includes(folderInfo.role)) {
+      showToast(t('Special-use folders cannot be removed or renamed.'));
+      return;
+    }
     const to = window.prompt(t('Rename "{folder}" to:', { folder: targetFolder }), targetFolder);
     if (!to || !to.trim() || to.trim() === targetFolder) return;
     try {
@@ -2617,7 +2705,13 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     const targetEpoch = state.navigationEpoch;
     const targetAccount = state.activeAccount;
     const targetFolder = state.activeFolder;
-    if (!window.confirm(t('Delete folder "{folder}"?', { folder: targetFolder }))) return;
+    const folderInfo = state.folders.find((folder) => folder.name === targetFolder);
+    if (folderInfo && ['inbox', 'sent', 'drafts', 'trash'].includes(folderInfo.role)) {
+      showToast(t('Special-use folders cannot be removed or renamed.'));
+      return;
+    }
+    const count = folderInfo && folderInfo.total !== null && folderInfo.total !== undefined ? folderInfo.total : state.listTotal;
+    if (!window.confirm(t('Delete folder "{folder}" with {count} message(s)?', { folder: targetFolder, count }))) return;
     try {
       await mutationApi('/api/folder/delete', { account: targetAccount, name: targetFolder }, t('Delete folder'));
       state.folderCache.delete(targetAccount);
@@ -2642,11 +2736,19 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 
   $('searchBtn').addEventListener('click', () => {
     state.filters.query = $('searchInput').value;
+    state.filters.scope = $('searchScope').value;
     loadMessages();
   });
   $('searchInput').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
       state.filters.query = $('searchInput').value;
+      state.filters.scope = $('searchScope').value;
+      loadMessages();
+    }
+  });
+  $('searchInput').addEventListener('input', () => {
+    if (!$('searchInput').value && state.filters.query) {
+      state.filters.query = '';
       loadMessages();
     }
   });
@@ -2680,12 +2782,21 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 
   $('selectAllBox').addEventListener('change', (e) => {
     state.selectedUids.clear();
+    state.selectedMessageKeys.clear();
     if (e.target.checked) {
-      for (const m of state.messages) state.selectedUids.add(m.uid);
+      for (const m of state.messages) {
+        state.selectedUids.add(m.uid);
+        state.selectedMessageKeys.add([
+          state.listAccount,
+          m.folder || state.listFolder,
+          m.uid_validity ?? state.listUidValidity,
+          m.uid,
+        ].join('\u0000'));
+      }
     }
     renderMessages();
   });
-  const bulkTarget = () => (state.listAccount && state.listFolder
+  const bulkTarget = () => (state.listAccount && state.listFolder && !(hasActiveSearch() && state.filters.scope === 'all')
     ? { account: state.listAccount, folder: state.listFolder, uidValidity: state.listUidValidity }
     : null);
   $('bulkReadBtn').addEventListener('click', () => {
@@ -2704,11 +2815,31 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     const t = bulkTarget();
     if (t) promptMove([...state.selectedUids], t);
   });
+  $('bulkExportBtn').addEventListener('click', () => {
+    const messages = state.messages
+      .filter((message) => state.selectedMessageKeys.has([
+        state.listAccount,
+        message.folder || state.listFolder,
+        message.uid_validity ?? state.listUidValidity,
+        message.uid,
+      ].join('\u0000')))
+      .map((message) => ({ folder: message.folder || state.listFolder, uid: message.uid }));
+    exportMessages(messages);
+  });
   $('bulkDeleteBtn').addEventListener('click', () => {
     const t = bulkTarget();
     if (t) deleteMessages([...state.selectedUids], false, t);
   });
 
+  $('agentTargetBtn').addEventListener('click', async () => {
+    try {
+      const res = await mutationApi('/api/agent/target', {}, t('Change Agent target'));
+      if (res.snapshot) state.agent = res.snapshot;
+      renderAgent();
+    } catch (e) {
+      showToast(t('Could not change Agent target: {detail}', { detail: e.message }));
+    }
+  });
   $('agentSendBtn').addEventListener('click', sendAgentMessage);
   $('agentInput').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {

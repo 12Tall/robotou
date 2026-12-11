@@ -2405,6 +2405,43 @@ impl crate::mail_agent::MailBackend for StalledAgentBackend {
 }
 
 #[test]
+fn unfocused_tui_mail_agent_keeps_running_and_results_remain_visible() {
+    use robotou_agent::testing::Reply as FakeReply;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut pane = opened(dir.path());
+    let provider = TestAgentProvider::new(vec![FakeReply::text(&[
+        "Finished while Mail was not focused.",
+    ])]);
+    let session = crate::mail_agent::MailAgentSession::with_provider(
+        crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+        provider,
+        Arc::new(std::sync::Mutex::new(TestAgentBackend {
+            mutations: Arc::new(std::sync::Mutex::new(Vec::new())),
+        })),
+    );
+    pane.set_agent_session_for_test(session);
+    ctrl(&mut pane, 'j');
+    typed(&mut pane, "Run in the background");
+    press(&mut pane, KeyCode::Enter);
+    pane.open_mut().unwrap().agent.focused = false;
+
+    wait(
+        &mut pane,
+        "background TUI Agent result",
+        |pane| matches!(&pane.state, State::Open(open) if !open.agent.session.is_busy()),
+    );
+    let result_visible = match &pane.state {
+        State::Open(open) => open.agent.session.items().iter().any(|item| {
+            matches!(item, crate::mail_agent::MailChatItem::Assistant { text, .. }
+                if text.contains("Finished while Mail was not focused"))
+        }),
+        _ => false,
+    };
+    assert!(result_visible);
+}
+
+#[test]
 fn rejecting_agent_action_never_holds_keyring_during_next_confirmation_preparation() {
     use robotou_agent::testing::{turn as make_turn, Reply as FakeReply};
     use robotou_agent::{Block, StopReason};
@@ -2415,8 +2452,8 @@ fn rejecting_agent_action_never_holds_keyring_during_next_confirmation_preparati
         vec![
             Block::ToolUse {
                 id: "first".into(),
-                name: "mail_create_folder".into(),
-                input: serde_json::json!({"name": "First"}),
+                name: "mail_set_flags".into(),
+                input: serde_json::json!({"folder": "INBOX", "uids": [1], "read": true}),
             },
             Block::ToolUse {
                 id: "second".into(),
@@ -2479,31 +2516,35 @@ fn agent_panel_chat_confirmation_approve_and_reject() {
         FakeReply::turn(make_turn(
             vec![Block::ToolUse {
                 id: "call_1".into(),
-                name: "mail_create_folder".into(),
-                input: serde_json::json!({ "name": "Archive2026" }),
+                name: "mail_set_flags".into(),
+                input: serde_json::json!({ "folder": "INBOX", "uids": [1], "read": true }),
             }],
             StopReason::ToolUse,
             None,
         )),
-        FakeReply::text(&["Created Archive2026."]),
+        FakeReply::text(&["Marked the message read."]),
         FakeReply::turn(make_turn(
             vec![Block::ToolUse {
                 id: "call_2".into(),
-                name: "mail_delete_folder".into(),
-                input: serde_json::json!({ "name": "Archive2026" }),
+                name: "mail_delete_messages".into(),
+                input: serde_json::json!({ "folder": "INBOX", "uids": [1], "permanent": true }),
             }],
             StopReason::ToolUse,
             None,
         )),
-        FakeReply::text(&["Okay, left Archive2026 intact."]),
+        FakeReply::text(&["Okay, left the message intact."]),
     ]);
-    let session = crate::mail_agent::MailAgentSession::with_provider(
+    let mut session = crate::mail_agent::MailAgentSession::with_provider(
         crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
         provider,
         Arc::new(std::sync::Mutex::new(TestAgentBackend {
             mutations: Arc::clone(&mutations),
         })),
     );
+    // This isolated Agent fixture has no real account worker, so seed the same current target a
+    // configured pane would synchronize before sending.
+    session.set_context_hint(Some("me@example.com".into()), Some("INBOX".into()));
+    session.use_current_context_as_target().unwrap();
     pane.set_agent_session_for_test(session);
 
     let draw_24 = |pane: &mut MailPane| {
@@ -2517,17 +2558,18 @@ fn agent_panel_chat_confirmation_approve_and_reject() {
     };
 
     ctrl(&mut pane, 'j');
-    typed(&mut pane, "Create Archive2026");
+    typed(&mut pane, "Mark this message read");
     press(&mut pane, KeyCode::Enter);
     wait(
         &mut pane,
-        "pending create confirmation",
+        "pending flag confirmation",
         |p| matches!(&p.state, State::Open(o) if o.agent.session.pending_action().is_some()),
     );
     assert!(mutations.lock().unwrap().is_empty());
     let rendered = draw_24(&mut pane);
     assert!(rendered.contains("Approve"), "{rendered}");
     assert!(rendered.contains("Reject"), "{rendered}");
+    assert!(rendered.contains("Target"), "{rendered}");
 
     press(&mut pane, KeyCode::Char('y'));
     wait(
@@ -2536,13 +2578,13 @@ fn agent_panel_chat_confirmation_approve_and_reject() {
         |p| matches!(&p.state, State::Open(o) if !o.agent.session.is_busy()),
     );
     assert_eq!(mutations.lock().unwrap().len(), 1);
-    assert!(draw_24(&mut pane).contains("Created Archive2026."));
+    assert!(draw_24(&mut pane).contains("Marked the message read."));
 
-    typed(&mut pane, "Delete Archive2026");
+    typed(&mut pane, "Delete this message");
     press(&mut pane, KeyCode::Enter);
     wait(
         &mut pane,
-        "pending delete confirmation",
+        "pending message delete confirmation",
         |p| matches!(&p.state, State::Open(o) if o.agent.session.pending_action().is_some()),
     );
     press(&mut pane, KeyCode::Char('n'));

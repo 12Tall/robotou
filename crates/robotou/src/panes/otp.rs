@@ -2897,6 +2897,12 @@ impl Pane for OtpPane {
                 self.lock_here();
                 return true;
             }
+            // A running Mail task may keep the shared key alive, but must never keep OTP codes
+            // visible past OTP's own idle deadline.
+            if self.keyring.has_activity_lease() && self.keyring.idle_expired(AUTO_LOCK) {
+                self.lock_here();
+                return true;
+            }
             // Codes and their seconds change every second.
             dirty |= (self.now)() != self.drawn_second;
         }
@@ -3348,6 +3354,42 @@ mod tests {
         assert!(matches!(pane.state, State::Locked(_)), "{}", text(&pane));
         assert_eq!(keyring.recall_state(), Recall::Idle);
         assert!(keyring.get().0.is_none());
+    }
+
+    #[test]
+    fn mail_activity_lease_never_keeps_otp_codes_visible_past_idle_deadline() {
+        #[derive(Default)]
+        struct IdleClock(std::sync::atomic::AtomicU64);
+        impl robotou_otp::keyring::KeyringClock for IdleClock {
+            fn now(&self) -> Duration {
+                Duration::from_millis(self.0.load(std::sync::atomic::Ordering::SeqCst))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("otp/codes.json");
+        std::fs::create_dir_all(vault.parent().unwrap()).unwrap();
+        robotou_otp::Vault::create(&vault, "long passphrase", Cost::MIN).unwrap();
+        let clock = std::sync::Arc::new(IdleClock::default());
+        let keyring = Keyring::new_with_clock(clock.clone());
+        let store = std::sync::Arc::new(Remembered::default());
+        robotou_otp::PassphraseStore::save(store.as_ref(), "long passphrase").unwrap();
+        keyring.set_store(store);
+        let mut pane = pane(dir.path()).sharing(keyring.clone(), None);
+        until(&mut pane, "startup recall", |p| {
+            matches!(p.state, State::Open(_))
+        });
+        let generation = keyring.generation();
+        let _lease = keyring.activity_lease(generation).unwrap();
+
+        clock.0.fetch_add(
+            AUTO_LOCK.as_millis() as u64,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        assert!(pane.tick());
+        assert!(matches!(pane.state, State::Locked(_)), "{}", text(&pane));
+        assert!(keyring.is_generation_unlocked(generation));
+        assert_ne!(keyring.recall_state(), Recall::Idle);
     }
 
     #[test]

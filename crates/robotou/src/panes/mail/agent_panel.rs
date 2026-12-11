@@ -172,8 +172,17 @@ impl MailAgentPanel {
             SessionStatus::WaitingConfirmation { .. } => tr("waiting confirmation"),
             SessionStatus::Idle | SessionStatus::Error { .. } => tr("ready"),
         };
-        let hint = tr("[Ctrl+G] hide");
+        let hint = tr("[Ctrl+T] use current folder");
         let mut header = format!("─ {} ─ [{}]", tr("Mail Agent"), status);
+        if let Some(target) = self.session.target() {
+            let folders = target.folders.join(", ");
+            header.push_str(&format!(
+                " [{}: {} / {}]",
+                tr("Target"),
+                target.account,
+                folders
+            ));
+        }
         let hint_width = robotou_core::cells::width(hint) as u16;
         if self.session.last_draft().is_some() {
             let chip = tr("[Ctrl+O] Load draft");
@@ -192,8 +201,9 @@ impl MailAgentPanel {
                 ));
             }
         }
+        let header_width = robotou_core::cells::width(&header) as u16;
         buf.set_line(area.x, area.y, &Line::styled(header, bold), area.width);
-        if hint_width < area.width {
+        if header_width.saturating_add(hint_width).saturating_add(1) <= area.width {
             buf.set_string(
                 area.right() - hint_width,
                 area.y,
@@ -403,6 +413,10 @@ impl MailAgentPanel {
             }
             self.focused = false;
             return AgentPanelAction::Unfocus;
+        }
+        if key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            let _ = self.session.use_current_context_as_target();
+            return AgentPanelAction::Handled;
         }
         if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return self

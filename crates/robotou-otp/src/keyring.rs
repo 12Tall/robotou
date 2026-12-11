@@ -1,11 +1,13 @@
 //! The one passphrase of robotou's vaults (2FA codes and mail accounts): unlocking either
-//! unlocks both, locking either locks both. Each vault keeps a file of its own, sealed with the
-//! same key, so one unlock derives the key once.
+//! unlocks both, and explicit locking of either locks both. Each vault keeps a file of its own,
+//! sealed with the same key, so one unlock derives the key once. A running Mail task may lease the
+//! shared key across Mail's idle deadline; OTP still hides its pane at its own deadline.
 //!
 //! With a [`PassphraseStore`] (the system's credential store), a typed passphrase is remembered
 //! and a vault can open by itself at startup ([`Keyring::recall`]). Explicit and idle locks both
 //! require fresh user interaction instead of render-time recall.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -74,6 +76,31 @@ struct State {
     generation: u64,
     used_at: Duration,
     recall: Recall,
+    activity_leases: HashMap<u64, usize>,
+}
+
+/// A generation-bound hold that defers the shared idle lock while background Mail work is active.
+/// Explicit locks ignore leases. Dropping the final lease starts a fresh idle interval, while an
+/// OTP pane may still hide its own secrets once its normal idle deadline is reached.
+pub struct ActivityLease {
+    keyring: Arc<Keyring>,
+    generation: u64,
+}
+
+impl Drop for ActivityLease {
+    fn drop(&mut self) {
+        let now = self.keyring.clock.now();
+        let mut inner = self.keyring.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = inner.activity_leases.get_mut(&self.generation) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                inner.activity_leases.remove(&self.generation);
+                if inner.generation == self.generation && inner.unlocked.is_some() {
+                    inner.used_at = now;
+                }
+            }
+        }
+    }
 }
 
 pub struct Keyring {
@@ -99,6 +126,7 @@ impl Keyring {
                 generation: 0,
                 used_at,
                 recall: Recall::Ready,
+                activity_leases: HashMap::new(),
             }),
             store: Mutex::default(),
             clock,
@@ -268,12 +296,44 @@ impl Keyring {
     pub fn lock_if_idle(&self, max_idle: Duration) -> Option<u64> {
         let now = self.clock.now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.unlocked.is_some() && now.saturating_sub(inner.used_at) >= max_idle {
+        let leased = inner
+            .activity_leases
+            .get(&inner.generation)
+            .is_some_and(|count| *count > 0);
+        if inner.unlocked.is_some() && !leased && now.saturating_sub(inner.used_at) >= max_idle {
             inner.recall = Recall::Idle;
             Some(Self::lock_inner(&mut inner))
         } else {
             None
         }
+    }
+
+    /// Holds the current unlocked generation against idle auto-lock until the returned lease is
+    /// dropped. Manual [`Self::hold`] and [`Self::lock`] remain immediate.
+    pub fn activity_lease(self: &Arc<Self>, generation: u64) -> Option<ActivityLease> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.generation != generation || inner.unlocked.is_none() {
+            return None;
+        }
+        *inner.activity_leases.entry(generation).or_default() += 1;
+        Some(ActivityLease {
+            keyring: Arc::clone(self),
+            generation,
+        })
+    }
+
+    /// Whether the ordinary idle deadline has elapsed, even if a background activity lease is
+    /// currently deferring the shared-key lock. OTP uses this to lock its own pane locally.
+    pub fn idle_expired(&self, max_idle: Duration) -> bool {
+        self.idle() >= max_idle
+    }
+
+    pub fn has_activity_lease(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .activity_leases
+            .get(&inner.generation)
+            .is_some_and(|count| *count > 0)
     }
 
     /// The key and the generation it belongs to; it changes on every unlock and lock, so a
@@ -491,6 +551,36 @@ mod tests {
         assert!(keyring.lock_if_idle(Duration::from_secs(10 * 60)).is_some());
         assert!(!keyring.touch_generation(generation));
         assert!(!keyring.is_generation_unlocked(generation));
+    }
+
+    #[test]
+    fn activity_lease_defers_idle_lock_but_not_manual_lock() {
+        let clock = Arc::new(ManualClock::default());
+        let keyring = Keyring::new_with_clock(clock.clone());
+        let generation = keyring.unlock(Unlocked {
+            key: SealKey::new("test passphrase", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("test passphrase".into()),
+        });
+        let lease = keyring.activity_lease(generation).unwrap();
+
+        clock.advance(Duration::from_secs(20 * 60));
+        assert_eq!(keyring.lock_if_idle(Duration::from_secs(10 * 60)), None);
+        assert!(keyring.idle_expired(Duration::from_secs(10 * 60)));
+
+        drop(lease);
+        assert_eq!(keyring.idle(), Duration::ZERO);
+        clock.advance(Duration::from_secs(9 * 60));
+        assert_eq!(keyring.lock_if_idle(Duration::from_secs(10 * 60)), None);
+        clock.advance(Duration::from_secs(60));
+        assert!(keyring.lock_if_idle(Duration::from_secs(10 * 60)).is_some());
+
+        let current = keyring.unlock(Unlocked {
+            key: SealKey::new("again", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("again".into()),
+        });
+        let _lease = keyring.activity_lease(current).unwrap();
+        assert!(keyring.hold_generation(current).is_some());
+        assert!(!keyring.is_generation_unlocked(current));
     }
 
     #[test]

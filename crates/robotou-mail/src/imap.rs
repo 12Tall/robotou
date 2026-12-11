@@ -164,7 +164,14 @@ impl Imap {
             .map_err(imap_err("LIST"))?;
         let mut out: Vec<Folder> = names
             .iter()
-            .filter(|n| !n.attributes().contains(&NameAttribute::NoSelect))
+            .filter(|n| {
+                !n.attributes().contains(&NameAttribute::NoSelect)
+                    && !n.attributes().iter().any(|attribute| {
+                        format!("{attribute:?}")
+                            .to_ascii_lowercase()
+                            .contains("nonexistent")
+                    })
+            })
             .map(|n| {
                 let delimiter = n.delimiter().unwrap_or("/");
                 let decoded = utf7_decode(n.name());
@@ -188,6 +195,22 @@ impl Imap {
                 }
             })
             .collect();
+        // Some servers keep deleted mailboxes in LIST as `\\NonExistent`. Others expose
+        // provider-internal mailboxes below Trash/Deleted Items. The former are filtered above;
+        // hide the latter while keeping the actual Trash mailbox visible and usable.
+        let trash_roots: Vec<String> = out
+            .iter()
+            .filter(|folder| folder.role == Some(Role::Trash))
+            .map(|folder| folder.shown.trim_end_matches('/').to_string())
+            .collect();
+        out.retain(|folder| {
+            let shown = folder.shown.to_lowercase();
+            !trash_roots.iter().any(|trash| {
+                shown
+                    .strip_prefix(&trash.to_lowercase())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+        });
         // One folder per role: a marked one over one named like it.
         let mut seen = Vec::new();
         for f in &mut out {
@@ -1040,6 +1063,8 @@ mod tests {
                     r#"* LIST (\HasNoChildren \Trash) "/" "Deleted Items""#.into(),
                     r#"* LIST (\HasNoChildren) "/" "Sent""#.into(),
                     r#"* LIST (\Noselect) "/" "[Gmail]""#.into(),
+                    r#"* LIST (\NonExistent) "/" "Old deleted folder""#.into(),
+                    r#"* LIST (\HasNoChildren) "/" "Deleted Items/Recovered""#.into(),
                     r#"* LIST (\HasNoChildren) "/" "&UXZO1mWHTvZZOQ-""#.into(),
                     r#"* LIST (\HasNoChildren) "." "Work.Projects""#.into(),
                 ]
