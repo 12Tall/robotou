@@ -1387,12 +1387,25 @@ imports it with the same passphrase (import, choosing an Ente Auth encrypted exp
 | --- | --- |
 | ↑↓, PgUp/PgDn | Choose |
 | Enter or `c` | Copy the code |
-| `/` | Filter by name (Esc clears) |
+| `t` | Edit the selected entry's groups |
+| Tab / Shift+Tab or `]` / `[` | Move among group filters |
+| `v` / `e` | View / edit the selected entry's password-gated note |
+| `/` | Filter by name or group (Esc clears) |
 | `a` | Add one `otpauth://` URI (paste it) |
 | `i` | Import a file |
 | `d` | Delete, after `y` |
 | `n` | Next code of a counter (HOTP) entry |
 | `L` | Lock |
+
+The selected-entry action row always shows **Edit groups (t)** and can be clicked, so group editing
+does not depend on the bottom hint bar. The editor keeps the entry's existing groups as structured
+values (including group names that contain commas). Space or Enter toggles an available group;
+`[-]` removes a current membership. In **New groups**, commas or fullwidth commas separate new
+names and a leading `#` is ignored; Enter adds them to the candidate list but does not save. Tab and
+Shift+Tab stay within the form. Use the visible **Save** action or Ctrl+S to persist, and **Cancel** or
+Esc to leave; changed candidates require explicit discard confirmation. An empty membership is
+valid and places the entry in **Untagged**. Editing groups never reveals a note or asks for another
+passphrase after the vault is already unlocked.
 
 `i` imports either of Ente Auth's exports (its data export, encrypted or plain): the encrypted one
 asks for its export password, the plain text one is a list of `otpauth://` URIs, which most
@@ -1406,9 +1419,16 @@ secret unencrypted.
 The **Mail box** reads and sends mail over IMAP and SMTP: **✉ Mail** in the top row, Alt+7 in the
 JetBrains keys, View → Mail box, or `mail` / `tab mail` in the palette. It opens over the screen
 with **the mail panel** on the left: your accounts and their folders. Enter on a folder shows it
-in the **mail pane** beside the panel. Everything happens in that pane: the list, the message
-read, the one being written, and adding an account. Esc goes back, and what you choose in the
-panel takes its place, except that a message being written stays until it is sent or discarded.
+in the **mail pane** beside the panel. At a wide enough modal size the pane keeps the message list
+visible beside a reader or composer, with Mail Agent below the reader/composer. F6 moves among the
+list, content and Agent regions; clicking a region focuses it. On a narrow or short terminal it
+shows one of those regions at a time, still reachable with F6, and returns to the simultaneous
+layout after resizing without discarding mail or a draft. Esc goes back within the focused region.
+Folder and move selectors switch to the content region in compact mode, keep the current choice
+highlighted, and scroll to choices beyond the first screen. Status, errors and destructive questions
+stay visible in the message-list region even when hints are off; an unseen question is never acted on.
+A dirty composer is not replaced by choosing another message, folder, account or Agent draft: save
+or explicitly discard it first.
 `focus left` and `focus right` move between the panel and the pane; closing the pane leaves the
 panel, and the launcher again (or a click around the box) closes the box. The pane and its folder
 are kept with the session; an older session's mail tab or panel opens in the box. Like the `otp` tab, mail belongs to you, not to a workspace: it is the same in a local
@@ -1428,8 +1448,60 @@ Accounts and their passwords or tokens are kept in one encrypted file,
 opened with the same passphrase (see [Remembered passphrase](#2fa-codes-otp-tab): it opens by
 itself once remembered). The first visit, when neither vault exists yet, asks for it (at least
 8 characters, typed twice); it cannot be recovered. The panel and the tabs unlock together, and
-lock again after 10 minutes without a key press in them (not while you are writing), or with
-`L`.
+lock again after 10 minutes without genuine Mail/OTP/Web interaction, or with `L`. Merely leaving
+a draft or Agent panel open does not keep the vault unlocked; Mail warns before an idle lock so the
+draft can be saved to the mailbox.
+
+### Web Mail window
+
+When a graphical desktop and Chromium, Edge, Chrome or Brave are available, the Mail launcher first
+opens a local app-mode browser window; otherwise it uses the system browser or keeps the terminal
+Mail box. This is a loopback Web application, not a native WebView2 host. It uses the language
+resolved from `[ui] language` (`en`, `zh-CN`, `ja` or `auto`), including controls, status and error
+text, Agent chrome and locale-specific dates. Message subjects and bodies, names, addresses,
+attachments and custom folder names remain unchanged.
+
+At desktop widths the Web window has three independently scrolling columns: an account → folder
+tree, message summaries, and a reader or composer above Mail Agent. Expanding an account only shows
+its folders; choosing a folder changes the active mailbox. Checkboxes and star buttons do not open a
+message. Summary rows show sender, localized date, subject, flags, thread count and the real bounded
+`BODY.PEEK` preview; a threaded preview is labelled as coming from its latest message. HTML mail
+stays sandboxed, and remote images load only after the explicit reader action.
+
+Below desktop width the account tree becomes a drawer. At phone-like widths, or when height is too
+small, the **Accounts / Messages / Message / Mail Agent** navigation shows one usable region at a
+time and preserves the composer and Agent input while resizing. The reader/Agent divider supports
+both dragging and the visible **Reader larger / Equal split / Agent larger** controls; when focused,
+its arrow keys also adjust the split. Skip links and native buttons expose every region to keyboard
+navigation. Up/Down/Home/End move through message rows. In the composer, Ctrl/Cmd+Enter sends,
+Ctrl/Cmd+S saves, and Escape focuses **Discard**; IME composition does not trigger submission.
+
+A dirty Web composer must be explicitly discarded before a folder, message or Agent draft replaces
+it, and refreshing or closing the page asks the browser to protect unsaved input. Draft autosave and
+**Save Draft** write to the mailbox Drafts folder; robotou does not claim a separate local encrypted
+Web-draft recovery store. After a lock, only a mailbox draft whose save was confirmed can be
+reopened, and the latest unconfirmed edits may be lost. A sent/moved/deleted/approved request whose
+response is lost or receives an unproven server failure is shown as **result unknown** and is never
+automatically replayed; check the mailbox before acknowledging that it may be submitted again.
+Background refresh, Agent output and programmatic scrolling do not extend the shared idle timer.
+Real keyboard, pointer, wheel, touch and input activity does, as does the explicit **Continue
+session** button. Activity admission is independent of a slow mailbox request, so genuine input can
+refresh the ten-minute timer without waiting behind IMAP I/O. Locking hides and clears mailbox,
+search, composer and Agent context before the window reports whether the shared lock was confirmed.
+The privacy surface makes the underlying shell inert, takes keyboard focus, distinguishes a confirmed
+lock from temporary connection loss, and keeps manual connection recovery visible.
+
+Each Web request and approved Agent mutation is bound to the vault generation current when it was
+admitted. Work still queued for the backend is rejected if that generation changes; a write already
+dispatched to IMAP/SMTP is instead recorded as `unknown` unless success is proven. Agent mutation
+state is exposed as the structured codes `pending`, `succeeded`, `definitively_rejected`, and
+`unknown`, and remains available after Stop, disconnect, or lock. The account, folder, and selected
+message (including no selected message) used by an Agent turn are frozen when the request is
+submitted; navigation during streaming affects only the next turn. Agent event-stream snapshots and
+batches receive the same final generation validation as ordinary private HTTP responses.
+
+Account credentials are still managed by robotou's existing Mail account form. The Web tree's
+**Manage in robotou** action is only a reminder and does not pretend to provide credential forms.
 
 ### Adding an account
 
@@ -1473,7 +1545,8 @@ In the mail pane:
 
 | Key | Action |
 | --- | --- |
-| ↑↓, PgUp/PgDn | Choose |
+| F6 | Focus the message list, reader/composer, or Mail Agent in turn |
+| ↑↓, PgUp/PgDn | Choose in the focused list; this does not open or mark the message read |
 | Space; Shift+↑/↓; Ctrl+A; Esc | Mark/unmark and move down; extend; mark all shown; clear |
 | Ctrl+click; Shift+click; click | Toggle; mark a range; clear marks |
 | Enter | Read (marks it read) |
@@ -1493,9 +1566,18 @@ Marked messages have `✓` and are counted in the tab title. Delete, move and re
 all marks; delete and move ask once and name the count. The server receives one UID set per
 folder rather than one request per message. Marks follow the folder's UIDVALIDITY and message UID
 through refreshes; rows that are gone lose their marks. A changed marked group is never used by
-an older question. Successful messages lose their marks, failures keep them, and the result says
-how many were and were not done. With no marks every existing action still targets the selected
-message.
+an older question. A delete asked from an already-open reader remains bound to that reader's
+original account, folder, UIDVALIDITY and UID even if the list switches accounts; the question names
+the account and does nothing if that account has disappeared. Successful messages lose their marks,
+failures keep them, and the result says how many were and were not done. With no marks every existing
+action still targets the selected message.
+
+Each list row includes sender, date, subject and a real preview extracted from a bounded read-only
+prefix of the message body. Preview fetching uses IMAP `BODY.PEEK`, does not mark the message read,
+does not load remote pictures, and does not invoke AI. Plain, encoded MIME and HTML-only bodies are
+decoded to text. If no preview can be obtained, the row says so instead of repeating the subject.
+A single click or the arrow keys only selects a row; Enter or a double click opens it and marks it
+read. An already opened reader remains visible while list selection changes.
 
 A message is shown as text; mail with only HTML is shown as its text. Its attachments are listed
 with numbers: `1` to `9` save one (the path is asked, `~/Downloads` by default; existing files
@@ -1512,8 +1594,11 @@ While writing, Tab moves between To, Cc, Bcc, Subject, Attachments and the messa
 separated with commas. In Attachments, type one local file and press Enter, or mark several files
 in its suggestion list with Insert or Ctrl+Space (Shift+↑/↓ extends) and press Enter. Enter adds
 only marked files, not an unmarked highlighted row. A file is added only once and folders cannot
-be marked. `Ctrl+S` (or `Ctrl+Enter`) sends, Esc asks before
-discarding. A sent message is kept in the Sent folder, except with Gmail and Outlook, whose servers
+be marked. Paste follows the active region: with Mail Agent focused it changes Agent input, not a
+composer or reader behind it. Agent mutation previews are prepared outside the shared vault lock;
+each mutation still waits for a fresh explicit approval and is never replayed automatically.
+`Ctrl+S` saves the current draft to the account's Drafts mailbox; `Ctrl+Enter` sends it.
+Esc asks before discarding. A sent message is kept in the Sent folder, except with Gmail and Outlook, whose servers
 keep it themselves. Bcc addresses are not written into the message.
 
 ## Browser

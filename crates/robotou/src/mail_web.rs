@@ -28,17 +28,25 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use robotou_core::i18n::{current as current_language, Lang};
 use robotou_mail::compose::{AttachmentData, Draft};
 use robotou_mail::message::{diff_new_unread, SearchFilter};
 use robotou_mail::oauth::random_text;
 use robotou_mail::{group_threads, page};
+use robotou_otp::Keyring;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use url::Url;
 
 use crate::mail_agent::{
     MailAgentEvent, MailAgentSession, MailAgentSnapshot, MailBackend, MailFolderInfo, MailMutation,
+    MailMutationError, MutationOutcomeTracker,
 };
+#[cfg(test)]
+use crate::mail_agent::{MailCopyOutcome, MailMutationSuccess};
+
+#[path = "mail_web/i18n.rs"]
+pub(crate) mod web_i18n;
 
 /// Maximum HTTP request header section size (64 KiB).
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -48,6 +56,34 @@ const MAX_BODY_BYTES: usize = 25 * 1024 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 32;
 /// Maximum buffered SSE agent events kept for incremental catch-up.
 const MAX_AGENT_EVENT_BUFFER: usize = 256;
+
+#[cfg(test)]
+struct ScopedTestHook {
+    token: String,
+    reached: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+static FOLDER_CREATE_DISPATCH_HOOK: Mutex<Option<ScopedTestHook>> = Mutex::new(None);
+#[cfg(test)]
+static SSE_SNAPSHOT_PREPARED_HOOK: Mutex<Option<ScopedTestHook>> = Mutex::new(None);
+
+#[cfg(test)]
+fn wait_on_test_hook(hook: &Mutex<Option<ScopedTestHook>>, token: &str) {
+    let pair = {
+        let mut slot = hook.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|hook| hook.token == token) {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    if let Some(hook) = pair {
+        let _ = hook.reached.send(());
+        let _ = hook.release.recv();
+    }
+}
 /// Default message list limit when omitted by the client.
 const DEFAULT_PAGE_LIMIT: u32 = 50;
 /// Maximum message list limit accepted by the API.
@@ -319,11 +355,59 @@ fn spawn_detached(binary: &str, args: &[String]) -> Result<(), String> {
     }
 }
 
+struct LockedMailBackend;
+
+impl MailBackend for LockedMailBackend {
+    fn list_accounts(&mut self) -> Result<Vec<crate::mail_agent::MailAccountInfo>, String> {
+        Err("mail vault is locked".into())
+    }
+
+    fn list_folders(&mut self, _account: &str) -> Result<Vec<MailFolderInfo>, String> {
+        Err("mail vault is locked".into())
+    }
+
+    fn list_messages(
+        &mut self,
+        _account: &str,
+        _folder: &str,
+        _limit: u32,
+    ) -> Result<crate::mail_agent::MailListPage, String> {
+        Err("mail vault is locked".into())
+    }
+
+    fn search_messages(
+        &mut self,
+        _account: &str,
+        _folder: &str,
+        _filter: &SearchFilter,
+        _limit: u32,
+    ) -> Result<crate::mail_agent::MailListPage, String> {
+        Err("mail vault is locked".into())
+    }
+
+    fn read_message(
+        &mut self,
+        _account: &str,
+        _folder: &str,
+        _uid: u32,
+    ) -> Result<crate::mail_agent::MailMessageDetail, String> {
+        Err("mail vault is locked".into())
+    }
+
+    fn execute_mutation(&mut self, _action: &MailMutation) -> Result<String, String> {
+        Err("mail vault is locked".into())
+    }
+}
+
 /// Shared state backing the local Web Mail + Mail Agent HTTP/SSE API.
 pub struct MailWebState {
     backend: Arc<Mutex<dyn MailBackend>>,
+    backend_released: bool,
     agent: Option<MailAgentSession>,
+    agent_outcomes: Option<MutationOutcomeTracker>,
     agent_error: Option<String>,
+    keyring: Option<Arc<Keyring>>,
+    session_generation: Option<u64>,
     locked: bool,
     locked_flag: Arc<AtomicBool>,
     active_account: Option<String>,
@@ -339,10 +423,41 @@ pub struct MailWebState {
 
 impl MailWebState {
     pub fn new(backend: Arc<Mutex<dyn MailBackend>>, agent: Option<MailAgentSession>) -> Self {
+        Self::new_inner(backend, agent, None, None)
+    }
+
+    /// Creates a Web session bound to one currently unlocked shared-keyring generation.
+    pub fn new_shared(
+        backend: Arc<Mutex<dyn MailBackend>>,
+        agent: Option<MailAgentSession>,
+        keyring: Arc<Keyring>,
+        session_generation: u64,
+    ) -> Self {
+        Self::new_inner(backend, agent, Some(keyring), Some(session_generation))
+    }
+
+    fn new_inner(
+        backend: Arc<Mutex<dyn MailBackend>>,
+        mut agent: Option<MailAgentSession>,
+        keyring: Option<Arc<Keyring>>,
+        session_generation: Option<u64>,
+    ) -> Self {
+        if let (Some(agent), Some(keyring), Some(generation)) =
+            (&mut agent, keyring.as_ref(), session_generation)
+        {
+            agent.bind_generation(Arc::clone(keyring), generation);
+        }
+        let agent_outcomes = agent
+            .as_ref()
+            .map(MailAgentSession::mutation_outcome_tracker);
         Self {
             backend,
+            backend_released: false,
             agent,
+            agent_outcomes,
             agent_error: None,
+            keyring,
+            session_generation,
             locked: false,
             locked_flag: Arc::new(AtomicBool::new(false)),
             active_account: None,
@@ -365,20 +480,38 @@ impl MailWebState {
         self.locked || self.locked_flag.load(Ordering::SeqCst)
     }
 
-    /// Locks the web session, clears in-memory Mail Agent chat history, and signals server
-    /// shutdown so the session cannot continue serving requests.
+    /// Locks this Web session and releases sensitive backend, account/cache, and Agent state.
+    /// The authenticated HTTP shell remains available so the client can confirm the lock.
     pub fn lock(&mut self) {
+        if self.locked {
+            return;
+        }
         self.locked = true;
         self.locked_flag.store(true, Ordering::SeqCst);
-        self.shutdown.store(true, Ordering::SeqCst);
+        self.active_account = None;
+        self.active_folder.clear();
         self.selected_uid = None;
         self.selected_subject = None;
         self.known_uids.clear();
         self.unread_counts.clear();
-        if let Some(agent) = &mut self.agent {
+        if let Some(mut agent) = self.agent.take() {
             agent.clear();
         }
+        self.agent_error = None;
         self.agent_events.clear();
+        self.backend = Arc::new(Mutex::new(LockedMailBackend));
+        self.backend_released = true;
+    }
+
+    fn sync_keyring(&mut self) -> bool {
+        let valid = match (&self.keyring, self.session_generation) {
+            (Some(keyring), Some(generation)) => keyring.is_generation_unlocked(generation),
+            _ => true,
+        };
+        if !valid {
+            self.lock();
+        }
+        valid
     }
 
     fn poll_agent(&mut self) -> Vec<(u64, MailAgentEvent)> {
@@ -432,8 +565,15 @@ impl MailWebState {
     }
 
     fn resolve_account(&mut self, requested: Option<&str>) -> Result<String, String> {
+        let generation_gate = self.keyring.clone().zip(self.session_generation);
         let accounts = {
             let mut backend = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+            if generation_gate
+                .as_ref()
+                .is_some_and(|(keyring, generation)| !keyring.is_generation_unlocked(*generation))
+            {
+                return Err("mail session generation changed before backend dispatch".into());
+            }
             backend.list_accounts()?
         };
         if accounts.is_empty() {
@@ -488,15 +628,36 @@ impl MailWebServer {
         Self::start_with_state(state)
     }
 
+    /// Starts a server bound to one currently unlocked shared-keyring generation.
+    pub fn start_shared(
+        backend: Arc<Mutex<dyn MailBackend>>,
+        agent: Option<MailAgentSession>,
+        keyring: Arc<Keyring>,
+        session_generation: u64,
+    ) -> std::io::Result<Self> {
+        let state = Arc::new(Mutex::new(MailWebState::new_shared(
+            backend,
+            agent,
+            keyring,
+            session_generation,
+        )));
+        Self::start_with_state(state)
+    }
+
     /// Starts the loopback HTTP server using a pre-constructed [`MailWebState`].
     pub fn start_with_state(state: Arc<Mutex<MailWebState>>) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
         let token = random_text(32);
-        let (locked, shutdown) = {
+        let (locked, shutdown, keyring, session_generation) = {
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            (Arc::clone(&guard.locked_flag), Arc::clone(&guard.shutdown))
+            (
+                Arc::clone(&guard.locked_flag),
+                Arc::clone(&guard.shutdown),
+                guard.keyring.clone(),
+                guard.session_generation,
+            )
         };
         let active_conns = Arc::new(AtomicUsize::new(0));
 
@@ -508,6 +669,9 @@ impl MailWebServer {
             state: Arc::clone(&state),
             locked: Arc::clone(&locked),
             shutdown: Arc::clone(&shutdown),
+            keyring,
+            session_generation,
+            language: current_language(),
             active_conns: Arc::clone(&active_conns),
         });
 
@@ -571,7 +735,25 @@ impl MailWebServer {
         WebLaunchResult { url, mode }
     }
 
-    /// Cleanly locks state (clearing Agent history), stops the accept loop, and joins its thread.
+    /// Publishes the lock immediately, then clears retained private state without making the TUI
+    /// wait for a request that currently owns the Web-state mutex.
+    pub fn lock_session(&self) {
+        self.locked.store(true, Ordering::SeqCst);
+        match self.state.try_lock() {
+            Ok(mut guard) => guard.lock(),
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner().lock(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let state = Arc::clone(&self.state);
+                let _ = thread::Builder::new()
+                    .name("mail-web-lock-cleanup".into())
+                    .spawn(move || {
+                        state.lock().unwrap_or_else(|e| e.into_inner()).lock();
+                    });
+            }
+        }
+    }
+
+    /// Cleanly locks local state, stops the accept loop, and joins its thread.
     pub fn shutdown(&mut self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.lock();
@@ -599,6 +781,9 @@ struct ServerContext {
     state: Arc<Mutex<MailWebState>>,
     locked: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    keyring: Option<Arc<Keyring>>,
+    session_generation: Option<u64>,
+    language: Lang,
     active_conns: Arc<AtomicUsize>,
 }
 
@@ -706,6 +891,21 @@ impl HttpResponse {
 
     fn error(status: u16, message: impl Into<String>) -> Self {
         Self::json(status, &json!({ "error": message.into() }))
+    }
+
+    fn mutation_error(error: MailMutationError) -> Self {
+        let message = error.to_string();
+        if error.is_unknown_outcome() {
+            Self::json(
+                500,
+                &json!({
+                    "code": "mutation_outcome_unknown",
+                    "error": message,
+                }),
+            )
+        } else {
+            Self::error(500, message)
+        }
     }
 
     fn html(status: u16, html: String, csp: String, frame_policy: FramePolicy) -> Self {
@@ -943,27 +1143,90 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> std::io::Res
         return resp.write_to(&mut stream);
     }
 
-    // Atomically refuse any request once the session has been locked or shut down.
-    if ctx.locked.load(Ordering::SeqCst) {
-        return HttpResponse::error(423, "mail vault is locked; reopen from robotou to unlock")
+    // Explicit lock invalidates the shared generation before waiting for any in-flight backend
+    // request that currently owns the Web state mutex.
+    if req.method == "POST" && req.path == "/api/lock" {
+        if ctx.shutdown.load(Ordering::SeqCst) {
+            return HttpResponse::error(503, "mail web server is shutting down")
+                .write_to(&mut stream);
+        }
+        if let (Some(keyring), Some(generation)) = (&ctx.keyring, ctx.session_generation) {
+            if keyring.hold_generation(generation).is_none() {
+                let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.lock();
+                return HttpResponse::error(423, "mail session is no longer current")
+                    .write_to(&mut stream);
+            }
+        }
+        let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.lock();
+        ctx.locked.store(true, Ordering::SeqCst);
+        return HttpResponse::json(200, &json!({ "ok": true, "locked": true }))
             .write_to(&mut stream);
     }
+
     if ctx.shutdown.load(Ordering::SeqCst) {
         return HttpResponse::error(503, "mail web server is shutting down").write_to(&mut stream);
+    }
+
+    // Genuine activity admission must never queue behind mailbox I/O holding the state mutex.
+    if req.method == "POST" && req.path == "/api/activity" {
+        return handle_activity(&req, ctx).write_to(&mut stream);
     }
 
     if req.method == "GET" && req.path == "/api/agent/events" {
         return handle_agent_sse(&mut stream, &req, ctx);
     }
 
-    let resp = dispatch_request(&req, ctx);
+    // Follow shared generation changes before routing. The old token remains useful only for the
+    // retained locked shell and its authenticated state response.
+    {
+        let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.sync_keyring();
+    }
+    let retained_locked_route = matches!(
+        (req.method.as_str(), req.path.as_str()),
+        ("GET", "/app") | ("GET", "/") | ("GET", "/api/state") | ("POST", "/api/lock")
+    );
+    if ctx.locked.load(Ordering::SeqCst) && !retained_locked_route {
+        return HttpResponse::error(423, "mail vault is locked; reopen from robotou to unlock")
+            .write_to(&mut stream);
+    }
+    let mut resp = dispatch_request(&req, ctx);
+    // A TUI/OTP lock may arrive while a backend call is running. Never return a late private
+    // result from the invalidated generation (a remote mutation may nevertheless have completed).
+    // `/api/state` is retained only so an already-locked shell can read a redacted snapshot; an
+    // unlocked state request that finishes after generation invalidation must be redacted too.
+    let generation_valid = match (&ctx.keyring, ctx.session_generation) {
+        (Some(keyring), Some(generation)) => keyring.is_generation_unlocked(generation),
+        _ => true,
+    };
+    if !generation_valid {
+        let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.lock();
+        resp = if req.method == "GET" && req.path == "/api/state" {
+            locked_state_response(&state)
+        } else if !matches!(req.path.as_str(), "/app" | "/") {
+            HttpResponse::json(
+                423,
+                &json!({
+                    "code": "mutation_outcome_unknown",
+                    "error": "mail vault locked while the request was running; mutation outcome may be unknown",
+                }),
+            )
+        } else {
+            resp
+        };
+    }
     resp.write_to(&mut stream)
 }
 
 fn dispatch_request(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/app") | ("GET", "/") => serve_app_page(),
+        ("GET", "/app") | ("GET", "/") => serve_app_page(ctx.language),
         ("GET", "/api/state") => handle_state(req, ctx),
+        ("GET", "/api/folders") => handle_folders(req, ctx),
+        ("POST", "/api/activity") => handle_activity(req, ctx),
         ("POST", "/api/account/select") => handle_select_account(req, ctx),
         ("POST", "/api/lock") => handle_lock(ctx),
         ("POST", "/api/shutdown") => handle_shutdown(ctx),
@@ -994,12 +1257,17 @@ fn dispatch_request(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
     }
 }
 
-fn serve_app_page() -> HttpResponse {
+fn serve_app_page(language: Lang) -> HttpResponse {
     let csp = "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
                img-src 'self' data:; connect-src 'self'; frame-src 'self'; \
                frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
         .to_string();
-    HttpResponse::html(200, SPA_HTML.to_string(), csp, FramePolicy::Deny)
+    HttpResponse::html(
+        200,
+        web_i18n::localized_page(SPA_HTML, language),
+        csp,
+        FramePolicy::Deny,
+    )
 }
 
 fn parse_json_body<T: for<'de> Deserialize<'de>>(req: &HttpRequest) -> Result<T, HttpResponse> {
@@ -1018,28 +1286,44 @@ fn require_unlocked(state: &MailWebState) -> Result<(), HttpResponse> {
     }
 }
 
+fn locked_state_response(state: &MailWebState) -> HttpResponse {
+    HttpResponse::json(
+        200,
+        &json!({
+            "locked": true,
+            "accounts": [],
+            "active_account": null,
+            "active_folder": null,
+            "folders": [],
+            "unread_total": 0,
+            "agent_available": false,
+            "agent_error": null,
+            "agent": null,
+            "mutation_outcomes": state.agent_outcomes.as_ref().map(MutationOutcomeTracker::snapshot).unwrap_or_default(),
+            "session_generation": state.session_generation,
+            "idle_seconds": null,
+            "idle_timeout_seconds": 600,
+            "backend_released": state.backend_released
+        }),
+    )
+}
+
 fn handle_state(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
     let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.sync_keyring();
     state.poll_agent();
     if state.locked {
-        return HttpResponse::json(
-            200,
-            &json!({
-                "locked": true,
-                "accounts": [],
-                "active_account": null,
-                "active_folder": state.active_folder,
-                "folders": [],
-                "unread_total": 0,
-                "agent_available": false,
-                "agent_error": "Mail vault is locked.",
-                "agent": null
-            }),
-        );
+        return locked_state_response(&state);
     }
 
     let accounts = {
         let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if !outbound_generation_valid(ctx) {
+            return HttpResponse::error(
+                423,
+                "mail session generation changed before backend dispatch",
+            );
+        }
         match backend.list_accounts() {
             Ok(a) => a,
             Err(err) => return HttpResponse::error(500, err),
@@ -1057,6 +1341,12 @@ fn handle_state(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
 
     let mut folders: Vec<MailFolderInfo> = if let Some(ref acct) = active_account {
         let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if !outbound_generation_valid(ctx) {
+            return HttpResponse::error(
+                423,
+                "mail session generation changed before backend dispatch",
+            );
+        }
         match backend.list_folders(acct) {
             Ok(f) => f,
             Err(err) => return HttpResponse::error(500, err),
@@ -1117,9 +1407,58 @@ fn handle_state(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
             "agent_available": state.agent.is_some(),
             "agent_error": state.agent_error,
             "agent": state.agent_snapshot(),
-            "event_seq": state.current_event_seq()
+            "event_seq": state.current_event_seq(),
+            "session_generation": state.session_generation,
+            "idle_seconds": state.keyring.as_ref().map(|keyring| keyring.idle().as_secs()),
+            "idle_timeout_seconds": 600,
+            "backend_released": state.backend_released
         }),
     )
+}
+
+fn handle_folders(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
+    let account = match req.query_param("account").map(str::trim) {
+        Some(account) if !account.is_empty() => account,
+        _ => return HttpResponse::error(400, "missing account"),
+    };
+    let state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(response) = require_unlocked(&state) {
+        return response;
+    }
+    let accounts = {
+        let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if !outbound_generation_valid(ctx) {
+            return HttpResponse::error(
+                423,
+                "mail session generation changed before backend dispatch",
+            );
+        }
+        match backend.list_accounts() {
+            Ok(accounts) => accounts,
+            Err(error) => return HttpResponse::error(500, error),
+        }
+    };
+    let Some(canonical) = accounts
+        .iter()
+        .find(|candidate| candidate.address.eq_ignore_ascii_case(account))
+        .map(|candidate| candidate.address.clone())
+    else {
+        return HttpResponse::error(400, "unknown mail account");
+    };
+    let folders = {
+        let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if !outbound_generation_valid(ctx) {
+            return HttpResponse::error(
+                423,
+                "mail session generation changed before backend dispatch",
+            );
+        }
+        match backend.list_folders(&canonical) {
+            Ok(folders) => folders,
+            Err(error) => return HttpResponse::error(500, error),
+        }
+    };
+    HttpResponse::json(200, &json!({ "account": canonical, "folders": folders }))
 }
 
 #[derive(Deserialize)]
@@ -1142,6 +1481,12 @@ fn handle_select_account(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse
     };
     {
         let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if !outbound_generation_valid(ctx) {
+            return HttpResponse::error(
+                423,
+                "mail session generation changed before backend dispatch",
+            );
+        }
         let _ = backend.set_active_account(&resolved);
     }
     state.active_folder = "INBOX".into();
@@ -1158,11 +1503,42 @@ fn handle_select_account(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse
     )
 }
 
+#[derive(Deserialize)]
+struct ActivityReq {
+    generation: u64,
+}
+
+fn handle_activity(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
+    let body: ActivityReq = match parse_json_body(req) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let accepted = ctx.session_generation == Some(body.generation)
+        && ctx
+            .keyring
+            .as_ref()
+            .is_some_and(|keyring| keyring.touch_generation(body.generation));
+    if !accepted {
+        ctx.locked.store(true, Ordering::SeqCst);
+        return HttpResponse::error(
+            423,
+            "mail session is locked or belongs to an old vault generation",
+        );
+    }
+    HttpResponse::json(
+        200,
+        &json!({
+            "ok": true,
+            "generation": body.generation,
+            "idle_seconds": ctx.keyring.as_ref().map(|keyring| keyring.idle().as_secs())
+        }),
+    )
+}
+
 fn handle_lock(ctx: &ServerContext) -> HttpResponse {
     let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     state.lock();
     ctx.locked.store(true, Ordering::SeqCst);
-    ctx.shutdown.store(true, Ordering::SeqCst);
     HttpResponse::json(200, &json!({ "ok": true, "locked": true }))
 }
 
@@ -1197,6 +1573,12 @@ fn handle_messages(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
 
     let page_res = {
         let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if !outbound_generation_valid(ctx) {
+            return HttpResponse::error(
+                423,
+                "mail session generation changed before backend dispatch",
+            );
+        }
         backend.list_messages(&account, &folder, limit)
     };
     let page = match page_res {
@@ -1309,6 +1691,12 @@ fn handle_search(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
 
     let page = {
         let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if !outbound_generation_valid(ctx) {
+            return HttpResponse::error(
+                423,
+                "mail session generation changed before backend dispatch",
+            );
+        }
         match backend.search_messages(&account, &folder, &filter, limit) {
             Ok(p) => p,
             Err(err) => return HttpResponse::error(500, err),
@@ -1334,6 +1722,45 @@ fn handle_search(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
     )
 }
 
+fn expected_uid_validity(req: &HttpRequest) -> Result<Option<u32>, HttpResponse> {
+    match req.query_param("uid_validity") {
+        None => Ok(None),
+        Some(value) => value
+            .parse::<u32>()
+            .ok()
+            .filter(|value| *value > 0)
+            .map(Some)
+            .ok_or_else(|| {
+                HttpResponse::error(
+                    400,
+                    "uid_validity query parameter must be a positive integer",
+                )
+            }),
+    }
+}
+
+fn check_uid_validity(
+    backend: &mut dyn MailBackend,
+    account: &str,
+    folder: &str,
+    expected: Option<u32>,
+) -> Result<(), HttpResponse> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let current = backend
+        .folder_uid_validity(account, folder)
+        .map_err(|err| HttpResponse::error(500, err))?;
+    if current == Some(expected) {
+        Ok(())
+    } else {
+        Err(HttpResponse::error(
+            409,
+            "mailbox identity changed; refresh before reading this message",
+        ))
+    }
+}
+
 fn handle_read_message(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
     let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     if let Err(resp) = require_unlocked(&state) {
@@ -1356,9 +1783,24 @@ fn handle_read_message(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
     else {
         return HttpResponse::error(400, "uid query parameter must be a positive integer");
     };
+    let expected_uid_validity = match expected_uid_validity(req) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
 
     let (detail, has_html) = {
         let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if !outbound_generation_valid(ctx) {
+            return HttpResponse::error(
+                423,
+                "mail session generation changed before backend dispatch",
+            );
+        }
+        if let Err(response) =
+            check_uid_validity(&mut *backend, &account, &folder, expected_uid_validity)
+        {
+            return response;
+        }
         let detail = match backend.read_message(&account, &folder, uid) {
             Ok(d) => d,
             Err(err) => return HttpResponse::error(500, err),
@@ -1372,11 +1814,11 @@ fn handle_read_message(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         (detail, has_html)
     };
 
-    state.active_account = Some(account);
-    state.active_folder = folder;
-    state.selected_uid = Some(uid);
-    state.selected_subject = Some(detail.subject.clone());
-    state.sync_agent_context();
+    if state.active_account.as_deref() == Some(account.as_str()) && state.active_folder == folder {
+        state.selected_uid = Some(uid);
+        state.selected_subject = Some(detail.subject.clone());
+        state.sync_agent_context();
+    }
 
     let mut payload = serde_json::to_value(&detail).unwrap_or_else(|_| json!({}));
     if let Some(obj) = payload.as_object_mut() {
@@ -1410,9 +1852,24 @@ fn handle_message_html(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
     let pictures = req
         .query_param("pictures")
         .is_some_and(|v| matches!(v, "1" | "true"));
+    let expected_uid_validity = match expected_uid_validity(req) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
 
     let raw_opt = {
         let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if !outbound_generation_valid(ctx) {
+            return HttpResponse::error(
+                423,
+                "mail session generation changed before backend dispatch",
+            );
+        }
+        if let Err(response) =
+            check_uid_validity(&mut *backend, &account, &folder, expected_uid_validity)
+        {
+            return response;
+        }
         match backend.read_raw_message(&account, &folder, uid) {
             Ok(raw) => raw,
             Err(err) => return HttpResponse::error(500, err),
@@ -1468,9 +1925,24 @@ fn handle_attachment(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
     else {
         return HttpResponse::error(400, "index query parameter must be a non-negative integer");
     };
+    let expected_uid_validity = match expected_uid_validity(req) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
 
     let raw_opt = {
         let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if !outbound_generation_valid(ctx) {
+            return HttpResponse::error(
+                423,
+                "mail session generation changed before backend dispatch",
+            );
+        }
+        if let Err(response) =
+            check_uid_validity(&mut *backend, &account, &folder, expected_uid_validity)
+        {
+            return response;
+        }
         match backend.read_raw_message(&account, &folder, uid) {
             Ok(raw) => raw,
             Err(err) => return HttpResponse::error(500, err),
@@ -1551,9 +2023,15 @@ fn handle_flags(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         uid_validity: body.uid_validity,
     };
     let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
-    match backend.execute_mutation(&action) {
+    if !outbound_generation_valid(ctx) {
+        return HttpResponse::error(
+            423,
+            "mail session generation changed before backend dispatch",
+        );
+    }
+    match backend.execute_mutation_outcome(&action) {
         Ok(message) => HttpResponse::json(200, &json!({ "ok": true, "message": message })),
-        Err(err) => HttpResponse::error(500, err),
+        Err(err) => HttpResponse::mutation_error(err),
     }
 }
 
@@ -1605,9 +2083,15 @@ fn handle_move(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         uid_validity: body.uid_validity,
     };
     let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
-    match backend.execute_mutation(&action) {
+    if !outbound_generation_valid(ctx) {
+        return HttpResponse::error(
+            423,
+            "mail session generation changed before backend dispatch",
+        );
+    }
+    match backend.execute_mutation_outcome(&action) {
         Ok(message) => HttpResponse::json(200, &json!({ "ok": true, "message": message })),
-        Err(err) => HttpResponse::error(500, err),
+        Err(err) => HttpResponse::mutation_error(err),
     }
 }
 
@@ -1656,9 +2140,15 @@ fn handle_delete(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         uid_validity: body.uid_validity,
     };
     let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
-    match backend.execute_mutation(&action) {
+    if !outbound_generation_valid(ctx) {
+        return HttpResponse::error(
+            423,
+            "mail session generation changed before backend dispatch",
+        );
+    }
+    match backend.execute_mutation_outcome(&action) {
         Ok(message) => HttpResponse::json(200, &json!({ "ok": true, "message": message })),
-        Err(err) => HttpResponse::error(500, err),
+        Err(err) => HttpResponse::mutation_error(err),
     }
 }
 
@@ -1773,7 +2263,13 @@ fn handle_save_draft(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         uid_validity: body.uid_validity,
     };
     let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
-    match backend.save_draft_with_attachments(&action, &prepared.paths, &prepared.inline) {
+    if !outbound_generation_valid(ctx) {
+        return HttpResponse::error(
+            423,
+            "mail session generation changed before backend dispatch",
+        );
+    }
+    match backend.save_draft_with_attachments_outcome(&action, &prepared.paths, &prepared.inline) {
         Ok(saved) => HttpResponse::json(
             200,
             &json!({
@@ -1784,7 +2280,7 @@ fn handle_save_draft(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
                 "uid": saved.uid
             }),
         ),
-        Err(err) => HttpResponse::error(500, err),
+        Err(err) => HttpResponse::mutation_error(err),
     }
 }
 
@@ -1855,10 +2351,26 @@ fn handle_send_mail(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         references: body.references,
     };
     let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
-    match backend.execute_mutation_with_all_attachments(&action, &prepared.paths, &prepared.inline)
-    {
-        Ok(message) => HttpResponse::json(200, &json!({ "ok": true, "message": message })),
-        Err(err) => HttpResponse::error(500, err),
+    if !outbound_generation_valid(ctx) {
+        return HttpResponse::error(
+            423,
+            "mail session generation changed before backend dispatch",
+        );
+    }
+    match backend.execute_mutation_with_all_attachments_result(
+        &action,
+        &prepared.paths,
+        &prepared.inline,
+    ) {
+        Ok(result) => HttpResponse::json(
+            200,
+            &json!({
+                "ok": true,
+                "message": result.message,
+                "copy_outcome": result.copy_outcome,
+            }),
+        ),
+        Err(err) => HttpResponse::mutation_error(err),
     }
 }
 
@@ -1887,9 +2399,17 @@ fn handle_folder_create(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse 
         Err(err) => return HttpResponse::error(400, err),
     };
     let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
-    match backend.execute_mutation(&MailMutation::CreateFolder { account, name }) {
+    #[cfg(test)]
+    wait_on_test_hook(&FOLDER_CREATE_DISPATCH_HOOK, &ctx.token);
+    if !outbound_generation_valid(ctx) {
+        return HttpResponse::error(
+            423,
+            "mail session generation changed before backend dispatch",
+        );
+    }
+    match backend.execute_mutation_outcome(&MailMutation::CreateFolder { account, name }) {
         Ok(message) => HttpResponse::json(200, &json!({ "ok": true, "message": message })),
-        Err(err) => HttpResponse::error(500, err),
+        Err(err) => HttpResponse::mutation_error(err),
     }
 }
 
@@ -1919,10 +2439,32 @@ fn handle_folder_rename(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse 
         Ok(a) => a,
         Err(err) => return HttpResponse::error(400, err),
     };
-    let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
-    match backend.execute_mutation(&MailMutation::RenameFolder { account, from, to }) {
-        Ok(message) => HttpResponse::json(200, &json!({ "ok": true, "message": message })),
-        Err(err) => HttpResponse::error(500, err),
+    let active_was_renamed = state.active_folder == from;
+    let result = {
+        let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if !outbound_generation_valid(ctx) {
+            return HttpResponse::error(
+                423,
+                "mail session generation changed before backend dispatch",
+            );
+        }
+        backend.execute_mutation_outcome(&MailMutation::RenameFolder {
+            account,
+            from,
+            to: to.clone(),
+        })
+    };
+    match result {
+        Ok(message) => {
+            if active_was_renamed {
+                state.active_folder = to;
+                state.selected_uid = None;
+                state.selected_subject = None;
+                state.sync_agent_context();
+            }
+            HttpResponse::json(200, &json!({ "ok": true, "message": message }))
+        }
+        Err(err) => HttpResponse::mutation_error(err),
     }
 }
 
@@ -1946,10 +2488,28 @@ fn handle_folder_delete(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse 
         Ok(a) => a,
         Err(err) => return HttpResponse::error(400, err),
     };
-    let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
-    match backend.execute_mutation(&MailMutation::DeleteFolder { account, name }) {
-        Ok(message) => HttpResponse::json(200, &json!({ "ok": true, "message": message })),
-        Err(err) => HttpResponse::error(500, err),
+    let active_was_deleted = state.active_folder == name;
+    let result = {
+        let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if !outbound_generation_valid(ctx) {
+            return HttpResponse::error(
+                423,
+                "mail session generation changed before backend dispatch",
+            );
+        }
+        backend.execute_mutation_outcome(&MailMutation::DeleteFolder { account, name })
+    };
+    match result {
+        Ok(message) => {
+            if active_was_deleted {
+                state.active_folder = "INBOX".into();
+                state.selected_uid = None;
+                state.selected_subject = None;
+                state.sync_agent_context();
+            }
+            HttpResponse::json(200, &json!({ "ok": true, "message": message }))
+        }
+        Err(err) => HttpResponse::mutation_error(err),
     }
 }
 
@@ -1978,9 +2538,15 @@ fn handle_folder_empty(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         Err(err) => return HttpResponse::error(400, err),
     };
     let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
-    match backend.execute_mutation(&MailMutation::EmptyFolder { account, folder }) {
+    if !outbound_generation_valid(ctx) {
+        return HttpResponse::error(
+            423,
+            "mail session generation changed before backend dispatch",
+        );
+    }
+    match backend.execute_mutation_outcome(&MailMutation::EmptyFolder { account, folder }) {
         Ok(message) => HttpResponse::json(200, &json!({ "ok": true, "message": message })),
-        Err(err) => HttpResponse::error(500, err),
+        Err(err) => HttpResponse::mutation_error(err),
     }
 }
 
@@ -2030,10 +2596,8 @@ fn handle_agent_send(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
     if let Some(folder) = body.folder.filter(|s| !s.trim().is_empty()) {
         state.active_folder = folder;
     }
-    if body.uid.is_some() {
-        state.selected_uid = body.uid;
-        state.selected_subject = body.subject;
-    }
+    state.selected_uid = body.uid;
+    state.selected_subject = body.subject;
     state.sync_agent_context();
 
     let Some(agent) = &mut state.agent else {
@@ -2173,6 +2737,19 @@ fn handle_agent_clear(ctx: &ServerContext) -> HttpResponse {
     )
 }
 
+fn outbound_generation_valid(ctx: &ServerContext) -> bool {
+    match (&ctx.keyring, ctx.session_generation) {
+        (Some(keyring), Some(generation)) => keyring.is_generation_unlocked(generation),
+        _ => true,
+    }
+}
+
+fn write_sse_locked(stream: &mut TcpStream) -> std::io::Result<()> {
+    stream
+        .write_all(b"event: locked\ndata: {\"locked\":true,\"reason\":\"session_invalid\"}\n\n")?;
+    stream.flush()
+}
+
 fn handle_agent_sse(
     stream: &mut TcpStream,
     req: &HttpRequest,
@@ -2198,6 +2775,7 @@ fn handle_agent_sse(
     // Send initial snapshot immediately.
     let init_payload = {
         let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.sync_keyring();
         state.poll_agent();
         let seq = state.current_event_seq();
         if cursor == 0 {
@@ -2211,6 +2789,11 @@ fn handle_agent_sse(
             "event_seq": seq
         })
     };
+    #[cfg(test)]
+    wait_on_test_hook(&SSE_SNAPSHOT_PREPARED_HOOK, &ctx.token);
+    if !outbound_generation_valid(ctx) {
+        return write_sse_locked(stream);
+    }
     write!(stream, "event: snapshot\ndata: {}\n\n", init_payload)?;
     stream.flush()?;
 
@@ -2219,9 +2802,13 @@ fn handle_agent_sse(
     }
 
     let mut last_ping = Instant::now();
-    while !ctx.shutdown.load(Ordering::SeqCst) && !ctx.locked.load(Ordering::SeqCst) {
+    loop {
+        if ctx.shutdown.load(Ordering::SeqCst) {
+            break;
+        }
         let (pending, snap_opt, locked) = {
             let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.sync_keyring();
             state.poll_agent();
             let pending = state.events_since(cursor);
             let snap = if pending.is_empty() {
@@ -2231,9 +2818,17 @@ fn handle_agent_sse(
             };
             (pending, snap, state.locked)
         };
+        if locked || !outbound_generation_valid(ctx) {
+            let _ = write_sse_locked(stream);
+            break;
+        }
 
         if !pending.is_empty() {
             for (seq, ev) in pending {
+                if !outbound_generation_valid(ctx) {
+                    let _ = write_sse_locked(stream);
+                    return Ok(());
+                }
                 cursor = seq;
                 let line = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
                 if write!(stream, "id: {seq}\nevent: agent\ndata: {line}\n\n").is_err() {
@@ -2246,6 +2841,10 @@ fn handle_agent_sse(
                     "snapshot": snap,
                     "event_seq": cursor
                 });
+                if !outbound_generation_valid(ctx) {
+                    let _ = write_sse_locked(stream);
+                    break;
+                }
                 if write!(stream, "event: snapshot\ndata: {payload}\n\n").is_err() {
                     return Ok(());
                 }
@@ -2355,1643 +2954,7 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Complete self-contained Single-Page Web Mail + Mail Agent UI (zero CDN / external assets).
-const SPA_HTML: &str = r##"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>robotou Mail</title>
-<style>
-:root {
-  color-scheme: light dark;
-  --bg: #0f1117;
-  --panel: #161922;
-  --panel-alt: #1c202c;
-  --border: #2a3040;
-  --text: #e6e9f2;
-  --muted: #939bb3;
-  --accent: #4f8cff;
-  --accent-hover: #3b78f0;
-  --danger: #e5534b;
-  --warn: #d29922;
-  --ok: #3fb950;
-  --unread-bg: rgba(79, 140, 255, 0.12);
-  --sel-bg: rgba(79, 140, 255, 0.22);
-  --shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
-}
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) {
-    --bg: #f4f6fa;
-    --panel: #ffffff;
-    --panel-alt: #f0f3f8;
-    --border: #d8dee9;
-    --text: #1b2230;
-    --muted: #5c677d;
-    --accent: #2563eb;
-    --accent-hover: #1d4ed8;
-    --danger: #dc2626;
-    --warn: #b45309;
-    --ok: #15803d;
-    --unread-bg: rgba(37, 99, 235, 0.08);
-    --sel-bg: rgba(37, 99, 235, 0.16);
-    --shadow: 0 6px 24px rgba(15, 23, 42, 0.12);
-  }
-}
-:root[data-theme="light"] {
-  --bg: #f4f6fa;
-  --panel: #ffffff;
-  --panel-alt: #f0f3f8;
-  --border: #d8dee9;
-  --text: #1b2230;
-  --muted: #5c677d;
-  --accent: #2563eb;
-  --accent-hover: #1d4ed8;
-  --danger: #dc2626;
-  --warn: #b45309;
-  --ok: #15803d;
-  --unread-bg: rgba(37, 99, 235, 0.08);
-  --sel-bg: rgba(37, 99, 235, 0.16);
-  --shadow: 0 6px 24px rgba(15, 23, 42, 0.12);
-}
-* { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text); font: 13.5px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
-button, input, select, textarea { font: inherit; color: inherit; }
-button { background: var(--panel-alt); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
-button:hover:not(:disabled) { border-color: var(--accent); }
-button:disabled { opacity: 0.45; cursor: not-allowed; }
-button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
-button.primary:hover:not(:disabled) { background: var(--accent-hover); }
-button.danger { background: rgba(229, 83, 75, 0.14); border-color: var(--danger); color: var(--danger); }
-button.ok { background: rgba(63, 185, 80, 0.14); border-color: var(--ok); color: var(--ok); font-weight: 600; }
-button.pill { border-radius: 999px; padding: 3px 9px; font-size: 12px; }
-button.pill.active { background: var(--accent); border-color: var(--accent); color: #fff; }
-input[type="text"], input[type="search"], select, textarea { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 9px; outline: none; }
-input:focus, select:focus, textarea:focus { border-color: var(--accent); }
-
-.app-shell { display: flex; height: 100vh; width: 100vw; overflow: hidden; }
-.sidebar { width: 350px; min-width: 260px; max-width: 520px; background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; }
-.sidebar-top { padding: 10px 12px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
-.brand-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.brand-title { font-weight: 700; font-size: 14.5px; letter-spacing: 0.01em; display: flex; align-items: center; gap: 6px; }
-.account-row { display: flex; gap: 6px; align-items: center; }
-.account-row select { flex: 1; min-width: 0; }
-
-.folders-box { max-height: 210px; overflow-y: auto; border-bottom: 1px solid var(--border); padding: 6px 8px; }
-.folders-head { display: flex; align-items: center; justify-content: space-between; padding: 2px 4px 6px; font-size: 11.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
-.folder-actions { display: flex; gap: 4px; flex-wrap: wrap; }
-.folder-actions button { padding: 2px 6px; font-size: 11px; }
-.folder-item { display: flex; align-items: center; justify-content: space-between; padding: 5px 8px; border-radius: 6px; cursor: pointer; user-select: none; }
-.folder-item:hover { background: var(--panel-alt); }
-.folder-item.active { background: var(--sel-bg); font-weight: 600; }
-.badge { background: var(--accent); color: #fff; border-radius: 999px; padding: 1px 7px; font-size: 11px; font-weight: 600; }
-.badge.muted { background: var(--panel-alt); color: var(--muted); border: 1px solid var(--border); }
-
-.search-box { padding: 8px 10px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
-.search-row { display: flex; gap: 6px; }
-.search-row input { flex: 1; min-width: 0; }
-.filter-pills { display: flex; gap: 5px; flex-wrap: wrap; }
-.bulk-bar { padding: 6px 10px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 5px; flex-wrap: wrap; background: var(--panel-alt); font-size: 12px; }
-.bulk-bar button { padding: 3px 7px; font-size: 11.5px; }
-.msg-list { flex: 1; overflow-y: auto; }
-.msg-row { display: flex; gap: 8px; padding: 9px 10px; border-bottom: 1px solid var(--border); cursor: pointer; align-items: flex-start; }
-.msg-row:hover { background: var(--panel-alt); }
-.msg-row.unread { background: var(--unread-bg); }
-.msg-row.selected { background: var(--sel-bg); }
-.msg-meta { flex: 1; min-width: 0; }
-.msg-line1 { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
-.msg-from { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.msg-row:not(.unread) .msg-from { font-weight: 500; color: var(--muted); }
-.msg-date { font-size: 11.5px; color: var(--muted); flex-shrink: 0; }
-.msg-subj { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
-.msg-row.unread .msg-subj { font-weight: 600; }
-.msg-icons { display: flex; gap: 5px; align-items: center; margin-top: 3px; font-size: 11.5px; color: var(--muted); }
-.star-btn { background: none; border: none; padding: 0 2px; cursor: pointer; font-size: 14px; color: var(--muted); }
-.star-btn.starred { color: #f5b301; }
-
-.center { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
-.center-top { flex: 1 1 60%; min-height: 180px; display: flex; flex-direction: column; overflow: hidden; background: var(--panel); }
-.split-handle { height: 6px; background: var(--border); cursor: row-resize; flex-shrink: 0; display: flex; align-items: center; justify-content: center; }
-.split-handle:hover { background: var(--accent); }
-.split-handle::after { content: ""; width: 42px; height: 2px; border-radius: 2px; background: var(--muted); opacity: 0.6; }
-.center-bottom { height: 38%; min-height: 180px; max-height: 75%; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); border-top: 1px solid var(--border); }
-
-.reader-toolbar { padding: 8px 12px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; background: var(--panel-alt); }
-.reader-content { flex: 1; overflow-y: auto; display: flex; flex-direction: column; padding: 14px 16px; gap: 10px; }
-.reader-headers { border-bottom: 1px solid var(--border); padding-bottom: 10px; }
-.reader-subject { font-size: 17px; font-weight: 700; margin: 0 0 6px; }
-.reader-kv { font-size: 12.5px; color: var(--muted); display: flex; flex-direction: column; gap: 2px; }
-.reader-kv strong { color: var(--text); }
-.thread-strip { border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; background: var(--panel-alt); display: flex; flex-direction: column; gap: 4px; }
-.thread-item { display: flex; justify-content: space-between; align-items: center; padding: 4px 6px; border-radius: 5px; cursor: pointer; font-size: 12.5px; }
-.thread-item:hover { background: var(--bg); }
-.thread-item.active { background: var(--sel-bg); font-weight: 600; }
-.attachments-bar { display: flex; flex-wrap: wrap; gap: 6px; }
-.att-chip { display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel-alt); text-decoration: none; color: var(--text); font-size: 12px; }
-.att-chip:hover { border-color: var(--accent); }
-.html-frame { width: 100%; flex: 1; min-height: 280px; border: 1px solid var(--border); border-radius: 8px; background: #fff; }
-.plain-body { margin: 0; white-space: pre-wrap; word-break: break-word; font: 13.5px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--bg); padding: 12px; border-radius: 8px; border: 1px solid var(--border); }
-.empty-state { margin: auto; text-align: center; color: var(--muted); padding: 24px; }
-
-.composer { flex: 1; display: flex; flex-direction: column; padding: 12px 16px; gap: 8px; overflow-y: auto; }
-.compose-row { display: flex; align-items: center; gap: 8px; }
-.compose-row label { width: 64px; font-size: 12.5px; color: var(--muted); flex-shrink: 0; }
-.compose-row input { flex: 1; }
-.compose-body { flex: 1; min-height: 140px; resize: vertical; font-family: inherit; }
-.compose-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-
-.agent-header { padding: 7px 12px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.agent-title { font-weight: 700; display: flex; align-items: center; gap: 8px; }
-.status-pill { font-size: 11.5px; padding: 2px 8px; border-radius: 999px; background: var(--panel-alt); border: 1px solid var(--border); color: var(--muted); }
-.status-pill.busy { border-color: var(--accent); color: var(--accent); }
-.status-pill.warn { border-color: var(--warn); color: var(--warn); }
-.agent-timeline { flex: 1; overflow-y: auto; padding: 10px 14px; display: flex; flex-direction: column; gap: 8px; }
-.chat-bubble { max-width: 88%; padding: 8px 11px; border-radius: 9px; white-space: pre-wrap; word-break: break-word; }
-.chat-user { align-self: flex-end; background: var(--accent); color: #fff; }
-.chat-assistant { align-self: flex-start; background: var(--panel); border: 1px solid var(--border); }
-.tool-pill { align-self: flex-start; font-size: 12px; padding: 4px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel); color: var(--muted); }
-.tool-pill.ok { border-color: var(--ok); color: var(--ok); }
-.tool-pill.fail { border-color: var(--danger); color: var(--danger); }
-.notice-item { align-self: center; font-size: 12px; color: var(--muted); }
-.error-item { align-self: flex-start; font-size: 12.5px; color: var(--danger); background: rgba(229, 83, 75, 0.1); border: 1px solid var(--danger); padding: 6px 10px; border-radius: 8px; }
-.confirm-card { align-self: flex-start; width: min(560px, 100%); background: var(--panel); border: 1px solid var(--warn); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 7px; }
-.confirm-card.high { border-color: var(--danger); }
-.confirm-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.risk-badge { font-size: 11px; font-weight: 700; text-transform: uppercase; padding: 2px 7px; border-radius: 999px; background: rgba(210, 153, 34, 0.16); color: var(--warn); }
-.risk-badge.high { background: rgba(229, 83, 75, 0.16); color: var(--danger); }
-.confirm-lines { margin: 0; padding: 7px 9px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
-.confirm-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.agent-input-bar { padding: 8px 12px; border-top: 1px solid var(--border); background: var(--panel); display: flex; gap: 8px; align-items: flex-end; }
-.agent-input-bar textarea { flex: 1; min-height: 36px; max-height: 110px; resize: none; }
-
-.toast { position: fixed; right: 16px; bottom: 16px; background: var(--panel); border: 1px solid var(--accent); box-shadow: var(--shadow); padding: 9px 14px; border-radius: 8px; z-index: 50; display: none; max-width: 360px; }
-.toast.show { display: block; }
-.locked-overlay { position: fixed; inset: 0; background: var(--bg); display: none; align-items: center; justify-content: center; flex-direction: column; gap: 10px; z-index: 100; }
-.locked-overlay.show { display: flex; }
-
-@media (max-width: 820px) {
-  .app-shell { flex-direction: column; }
-  .sidebar { width: 100%; max-width: none; height: 42vh; border-right: none; border-bottom: 1px solid var(--border); }
-}
-</style>
-</head>
-<body>
-<div class="app-shell" id="app">
-  <aside class="sidebar">
-    <div class="sidebar-top">
-      <div class="brand-row">
-        <div class="brand-title"><span>&#9993;</span><span>robotou Mail</span></div>
-        <div style="display:flex;gap:5px;">
-          <button id="themeBtn" title="Toggle theme">Theme</button>
-          <button id="lockBtn" class="danger" title="Lock vault">Lock</button>
-        </div>
-      </div>
-      <div class="account-row">
-        <select id="accountSelect" aria-label="Mail account"></select>
-        <button id="composeBtn" class="primary">Compose</button>
-      </div>
-    </div>
-
-    <div class="folders-box">
-      <div class="folders-head">
-        <span>Folders</span>
-        <div class="folder-actions">
-          <button id="newFolderBtn">+ New</button>
-          <button id="renameFolderBtn">Rename</button>
-          <button id="deleteFolderBtn">Del</button>
-          <button id="emptyFolderBtn" class="danger">Empty</button>
-        </div>
-      </div>
-      <div id="folderList"></div>
-    </div>
-
-    <div class="search-box">
-      <div class="search-row">
-        <input id="searchInput" type="search" placeholder="Search mail (from, subject, text)...">
-        <button id="searchBtn">Search</button>
-        <button id="refreshBtn" title="Refresh folder">&#8635;</button>
-      </div>
-      <div class="filter-pills">
-        <button class="pill" id="pillUnread">Unread</button>
-        <button class="pill" id="pillStarred">Starred</button>
-        <button class="pill" id="pillAttach">Attachment</button>
-        <button class="pill active" id="pillThreaded">Threaded</button>
-      </div>
-    </div>
-
-    <div class="bulk-bar">
-      <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
-        <input type="checkbox" id="selectAllBox"> All
-      </label>
-      <button id="bulkReadBtn">Read</button>
-      <button id="bulkUnreadBtn">Unread</button>
-      <button id="bulkStarBtn">Star</button>
-      <button id="bulkMoveBtn">Move</button>
-      <button id="bulkDeleteBtn" class="danger">Delete</button>
-      <span id="pollInfo" style="margin-left:auto;color:var(--muted);font-size:11px;">Auto 60s</span>
-    </div>
-
-    <div class="msg-list" id="msgList"></div>
-  </aside>
-
-  <main class="center">
-    <section class="center-top" id="centerTop">
-      <div class="empty-state">Select a message to read, or click <strong>Compose</strong>.</div>
-    </section>
-
-    <div class="split-handle" id="splitHandle" title="Drag to resize Mail Agent panel"></div>
-
-    <section class="center-bottom" id="centerBottom">
-      <div class="agent-header">
-        <div class="agent-title">
-          <span>Mail Agent</span>
-          <span class="status-pill" id="agentModelPill">loading...</span>
-          <span class="status-pill" id="agentStatusPill">Idle</span>
-        </div>
-        <div style="display:flex;gap:6px;">
-          <button id="openAgentDraftBtn" class="primary" style="display:none;">Open Agent Draft</button>
-          <button id="agentClearBtn">Clear</button>
-        </div>
-      </div>
-      <div class="agent-timeline" id="agentTimeline"></div>
-      <div class="agent-input-bar">
-        <textarea id="agentInput" rows="1" placeholder="Ask Mail Agent to search, summarize, draft, or organize mail..."></textarea>
-        <button id="agentSendBtn" class="primary">Send</button>
-        <button id="agentStopBtn" class="danger" style="display:none;">Stop</button>
-      </div>
-    </section>
-  </main>
-</div>
-
-<div class="toast" id="toast"></div>
-<div class="locked-overlay" id="lockedOverlay">
-  <h2>Mail Vault Locked</h2>
-  <p style="color:var(--muted);">Unlock the mail vault from robotou to resume reading email.</p>
-</div>
-
-<script>
-(() => {
-  'use strict';
-  const params = new URLSearchParams(window.location.search);
-  const TOKEN = params.get('token') || '';
-  if (TOKEN && window.history && window.history.replaceState) {
-    window.history.replaceState(null, '', '/app');
-  }
-
-  const state = {
-    locked: false,
-    accounts: [],
-    activeAccount: null,
-    activeFolder: 'INBOX',
-    listAccount: null,
-    listFolder: null,
-    folders: [],
-    messages: [],
-    threads: null,
-    selectedUids: new Set(),
-    activeMessage: null,
-    currentThread: null,
-    listSeq: 0,
-    msgSeq: 0,
-    composeSeq: 0,
-    loadRemotePictures: false,
-    forcePlainText: false,
-    mode: 'reader',
-    compose: null,
-    draftDirty: false,
-    draftSaving: false,
-    draftSaveQueued: false,
-    draftSaveQueuedAuto: true,
-    draftStatus: '',
-    filters: { query: '', unread: false, starred: false, attach: false, threaded: true },
-    agent: null,
-    agentAvailable: false,
-    agentError: null,
-    eventSeq: 0,
-    sse: null,
-    autoSaveTimer: null,
-  };
-
-  function isDraftsFolder(folderName) {
-    if (!folderName) return false;
-    const match = state.folders.find((f) => f.name === folderName);
-    if (match && match.role === 'drafts') return true;
-    return folderName.toLowerCase().includes('draft');
-  }
-
-  function isTrashFolder(folderName) {
-    if (!folderName) return false;
-    const match = state.folders.find((f) => f.name === folderName);
-    if (match && match.role === 'trash') return true;
-    const last = folderName.split('/').pop().trim().toLowerCase();
-    return ['trash', 'deleted items', 'deleted messages', 'bin', '已删除', 'ごみ箱', '削除済みアイテム'].includes(last);
-  }
-
-  const $ = (id) => document.getElementById(id);
-
-  function showToast(msg) {
-    const el = $('toast');
-    el.textContent = msg;
-    el.classList.add('show');
-    clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => el.classList.remove('show'), 4000);
-  }
-
-  async function api(method, path, body) {
-    const opts = {
-      method,
-      headers: { 'X-Robotou-Token': TOKEN },
-    };
-    if (body !== undefined) {
-      opts.headers['Content-Type'] = 'application/json';
-      opts.body = JSON.stringify(body);
-    }
-    const res = await fetch(path, opts);
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      if (res.status === 423) {
-        state.locked = true;
-        $('lockedOverlay').classList.add('show');
-      }
-      throw new Error(data.error || ('HTTP ' + res.status));
-    }
-    return data;
-  }
-
-  function fmtDate(ts) {
-    if (!ts) return '';
-    try {
-      const d = new Date(ts * 1000);
-      const now = new Date();
-      if (d.toDateString() === now.toDateString()) {
-        return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      }
-      return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
-    } catch { return ''; }
-  }
-
-  function buildUrl(path, queryObj) {
-    const q = new URLSearchParams(queryObj);
-    q.set('token', TOKEN);
-    return path + '?' + q.toString();
-  }
-
-  async function refreshState() {
-    const q = state.activeAccount ? ('?account=' + encodeURIComponent(state.activeAccount)) : '';
-    const data = await api('GET', '/api/state' + q);
-    state.locked = !!data.locked;
-    $('lockedOverlay').classList.toggle('show', state.locked);
-    if (state.locked) return;
-    state.accounts = data.accounts || [];
-    state.activeAccount = data.active_account;
-    state.folders = data.folders || [];
-    if (!state.activeFolder && data.active_folder) state.activeFolder = data.active_folder;
-    state.agentAvailable = !!data.agent_available;
-    state.agentError = data.agent_error || null;
-    if (data.agent) state.agent = data.agent;
-    if (data.event_seq) state.eventSeq = data.event_seq;
-    renderAccounts();
-    renderFolders();
-    renderAgent();
-  }
-
-  function renderAccounts() {
-    const sel = $('accountSelect');
-    sel.textContent = '';
-    for (const acc of state.accounts) {
-      const opt = document.createElement('option');
-      opt.value = acc.address;
-      const badge = acc.unread > 0 ? (' (' + acc.unread + ')') : '';
-      opt.textContent = (acc.display_name ? acc.display_name + ' <' + acc.address + '>' : acc.address) + badge;
-      if (acc.address === state.activeAccount) opt.selected = true;
-      sel.appendChild(opt);
-    }
-  }
-
-  function renderFolders() {
-    const box = $('folderList');
-    box.textContent = '';
-    for (const f of state.folders) {
-      const row = document.createElement('div');
-      row.className = 'folder-item' + (f.name === state.activeFolder ? ' active' : '');
-      const left = document.createElement('span');
-      left.textContent = f.shown || f.name;
-      row.appendChild(left);
-      if (f.unread && f.unread > 0) {
-        const b = document.createElement('span');
-        b.className = 'badge';
-        b.textContent = String(f.unread);
-        row.appendChild(b);
-      }
-      row.addEventListener('click', () => {
-        state.activeFolder = f.name;
-        state.listSeq += 1;
-        state.msgSeq += 1;
-        state.listAccount = null;
-        state.listFolder = null;
-        state.messages = [];
-        state.threads = null;
-        state.activeMessage = null;
-        state.selectedUids.clear();
-        state.currentThread = null;
-        renderFolders();
-        renderMessages();
-        if (state.mode === 'reader') renderCenterTop();
-        loadMessages();
-      });
-      box.appendChild(row);
-    }
-  }
-
-  function hasActiveSearch() {
-    return !!(state.filters.query.trim() || state.filters.unread || state.filters.starred || state.filters.attach);
-  }
-
-  async function loadMessages(isBackground = false) {
-    if (state.locked || !state.activeAccount) return;
-    const seq = ++state.listSeq;
-    const reqAccount = state.activeAccount;
-    const reqFolder = state.activeFolder;
-    try {
-      let data;
-      if (hasActiveSearch()) {
-        data = await api('POST', '/api/search', {
-          account: reqAccount,
-          folder: reqFolder,
-          query: state.filters.query,
-          unread_only: state.filters.unread,
-          starred_only: state.filters.starred,
-          has_attachment: state.filters.attach,
-          threaded: state.filters.threaded,
-          limit: 100,
-        });
-      } else {
-        const q = new URLSearchParams({
-          account: reqAccount,
-          folder: reqFolder,
-          limit: '100',
-          threaded: state.filters.threaded ? '1' : '0',
-        });
-        data = await api('GET', '/api/messages?' + q.toString());
-      }
-      if (seq !== state.listSeq || reqAccount !== state.activeAccount || reqFolder !== state.activeFolder) {
-        return;
-      }
-      state.listAccount = reqAccount;
-      state.listFolder = reqFolder;
-      state.messages = data.messages || [];
-      state.threads = data.threads || null;
-      if (isBackground && data.new_unread && data.new_unread.length > 0) {
-        const first = data.new_unread[0];
-        const extra = data.new_unread.length > 1 ? (' (+' + (data.new_unread.length - 1) + ' more)') : '';
-        showToast('New mail from ' + first.from + ': ' + first.subject + extra);
-      }
-      renderMessages();
-    } catch (e) {
-      if (seq !== state.listSeq) return;
-      if (!isBackground) showToast('Failed to load messages: ' + e.message);
-    }
-  }
-
-  function renderMessages() {
-    const list = $('msgList');
-    list.textContent = '';
-    const items = (state.filters.threaded && state.threads) ? state.threads : state.messages;
-    if (!items || items.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'empty-state';
-      empty.textContent = 'No messages in ' + state.activeFolder + '.';
-      list.appendChild(empty);
-      return;
-    }
-
-    const listTarget = { account: state.listAccount, folder: state.listFolder };
-    if (state.filters.threaded && state.threads) {
-      for (const th of state.threads) {
-        const uids = th.messages.map((m) => m.uid);
-        const latest = th.messages[th.messages.length - 1];
-        const row = document.createElement('div');
-        row.className = 'msg-row'
-          + (th.unread_count > 0 ? ' unread' : '')
-          + (state.activeMessage
-            && state.activeMessage.account === listTarget.account
-            && state.activeMessage.folder === listTarget.folder
-            && uids.includes(state.activeMessage.uid) ? ' selected' : '');
-
-        const cb = document.createElement('input');
-        cb.type = 'checkbox';
-        cb.checked = uids.every((u) => state.selectedUids.has(u));
-        cb.addEventListener('click', (e) => {
-          e.stopPropagation();
-          if (state.listAccount !== listTarget.account || state.listFolder !== listTarget.folder) return;
-          for (const u of uids) {
-            if (cb.checked) state.selectedUids.add(u); else state.selectedUids.delete(u);
-          }
-        });
-        row.appendChild(cb);
-
-        const meta = document.createElement('div');
-        meta.className = 'msg-meta';
-        const l1 = document.createElement('div');
-        l1.className = 'msg-line1';
-        const from = document.createElement('span');
-        from.className = 'msg-from';
-        from.textContent = (th.participants && th.participants.length ? th.participants.join(', ') : latest.from) || '(unknown)';
-        const dt = document.createElement('span');
-        dt.className = 'msg-date';
-        dt.textContent = fmtDate(th.latest_timestamp);
-        l1.append(from, dt);
-
-        const subj = document.createElement('div');
-        subj.className = 'msg-subj';
-        subj.textContent = th.subject || '(no subject)';
-
-        const icons = document.createElement('div');
-        icons.className = 'msg-icons';
-        const star = document.createElement('button');
-        star.className = 'star-btn' + (th.starred ? ' starred' : '');
-        star.textContent = th.starred ? '\u2605' : '\u2606';
-        star.title = 'Toggle star';
-        star.addEventListener('click', (e) => {
-          e.stopPropagation();
-          setFlags([latest.uid], null, !th.starred, listTarget);
-        });
-        icons.appendChild(star);
-        if (th.messages.length > 1) {
-          const cnt = document.createElement('span');
-          cnt.className = 'badge muted';
-          cnt.textContent = th.messages.length + ' msgs';
-          icons.appendChild(cnt);
-        }
-        if (th.messages.some((m) => m.has_attachments)) {
-          const att = document.createElement('span');
-          att.textContent = '\uD83D\uDCCE';
-          icons.appendChild(att);
-        }
-
-        meta.append(l1, subj, icons);
-        row.appendChild(meta);
-        row.addEventListener('click', () => {
-          state.currentThread = th;
-          openMessage(th.latest_uid, listTarget.account, listTarget.folder);
-        });
-        list.appendChild(row);
-      }
-    } else {
-      for (const m of state.messages) {
-        const row = document.createElement('div');
-        row.className = 'msg-row'
-          + (!m.seen ? ' unread' : '')
-          + (state.activeMessage
-            && state.activeMessage.account === listTarget.account
-            && state.activeMessage.folder === listTarget.folder
-            && state.activeMessage.uid === m.uid ? ' selected' : '');
-
-        const cb = document.createElement('input');
-        cb.type = 'checkbox';
-        cb.checked = state.selectedUids.has(m.uid);
-        cb.addEventListener('click', (e) => {
-          e.stopPropagation();
-          if (state.listAccount !== listTarget.account || state.listFolder !== listTarget.folder) return;
-          if (cb.checked) state.selectedUids.add(m.uid); else state.selectedUids.delete(m.uid);
-        });
-        row.appendChild(cb);
-
-        const meta = document.createElement('div');
-        meta.className = 'msg-meta';
-        const l1 = document.createElement('div');
-        l1.className = 'msg-line1';
-        const from = document.createElement('span');
-        from.className = 'msg-from';
-        from.textContent = m.from || '(unknown)';
-        const dt = document.createElement('span');
-        dt.className = 'msg-date';
-        dt.textContent = fmtDate(m.date);
-        l1.append(from, dt);
-
-        const subj = document.createElement('div');
-        subj.className = 'msg-subj';
-        subj.textContent = m.subject || '(no subject)';
-
-        const icons = document.createElement('div');
-        icons.className = 'msg-icons';
-        const star = document.createElement('button');
-        star.className = 'star-btn' + (m.flagged ? ' starred' : '');
-        star.textContent = m.flagged ? '\u2605' : '\u2606';
-        star.addEventListener('click', (e) => {
-          e.stopPropagation();
-          setFlags([m.uid], null, !m.flagged, listTarget);
-        });
-        icons.appendChild(star);
-        if (m.has_attachments) {
-          const att = document.createElement('span');
-          att.textContent = '\uD83D\uDCCE';
-          icons.appendChild(att);
-        }
-
-        meta.append(l1, subj, icons);
-        row.appendChild(meta);
-        row.addEventListener('click', () => {
-          state.currentThread = null;
-          openMessage(m.uid, listTarget.account, listTarget.folder);
-        });
-        list.appendChild(row);
-      }
-    }
-  }
-
-  async function openMessage(uid, account = state.activeAccount, folder = state.activeFolder) {
-    const seq = ++state.msgSeq;
-    try {
-      const q = new URLSearchParams({
-        account,
-        folder,
-        uid: String(uid),
-      });
-      const detail = await api('GET', '/api/message?' + q.toString());
-      if (seq !== state.msgSeq) return;
-      state.activeMessage = {
-        ...detail,
-        account: detail.account || account,
-        folder: detail.folder || folder,
-        uid: detail.uid || uid,
-      };
-      state.mode = 'reader';
-      state.loadRemotePictures = false;
-      state.forcePlainText = false;
-      renderMessages();
-      renderCenterTop();
-    } catch (e) {
-      if (seq !== state.msgSeq) return;
-      showToast('Failed to read message: ' + e.message);
-    }
-  }
-
-  function renderCenterTop() {
-    const top = $('centerTop');
-    top.textContent = '';
-    if (state.mode === 'composer' && state.compose) {
-      renderComposer(top);
-      return;
-    }
-    if (!state.activeMessage) {
-      const empty = document.createElement('div');
-      empty.className = 'empty-state';
-      empty.textContent = 'Select a message to read, or click Compose.';
-      top.appendChild(empty);
-      return;
-    }
-    const msg = state.activeMessage;
-    const msgTarget = { account: msg.account, folder: msg.folder };
-    const tb = document.createElement('div');
-    tb.className = 'reader-toolbar';
-
-    const addBtn = (label, fn, cls = '') => {
-      const b = document.createElement('button');
-      if (cls) b.className = cls;
-      b.textContent = label;
-      b.addEventListener('click', fn);
-      tb.appendChild(b);
-    };
-    addBtn('Reply', () => openReply(msg, false));
-    addBtn('Reply All', () => openReply(msg, true));
-    addBtn('Forward', () => openForward(msg));
-    if (isDraftsFolder(msg.folder)) {
-      addBtn('Edit Draft', () => openEditDraft(msg), 'primary');
-    }
-    addBtn('Mark Unread', () => setFlags([msg.uid], false, null, msgTarget));
-    addBtn('Star', () => setFlags([msg.uid], null, true, msgTarget));
-    addBtn('Move', () => promptMove([msg.uid], msgTarget));
-    addBtn('Delete', () => deleteMessages([msg.uid], false, msgTarget), 'danger');
-    if (msg.has_html) {
-      addBtn(
-        state.loadRemotePictures ? 'Hide remote images' : 'Load remote images',
-        () => { state.loadRemotePictures = !state.loadRemotePictures; renderCenterTop(); }
-      );
-      addBtn(
-        state.forcePlainText ? 'Show HTML' : 'Plain text',
-        () => { state.forcePlainText = !state.forcePlainText; renderCenterTop(); }
-      );
-    }
-    top.appendChild(tb);
-
-    const content = document.createElement('div');
-    content.className = 'reader-content';
-
-    if (state.currentThread && state.currentThread.messages.length > 1) {
-      const strip = document.createElement('div');
-      strip.className = 'thread-strip';
-      const title = document.createElement('div');
-      title.style.fontSize = '12px';
-      title.style.color = 'var(--muted)';
-      title.textContent = 'Conversation (' + state.currentThread.messages.length + ' messages)';
-      strip.appendChild(title);
-      for (const m of state.currentThread.messages) {
-        const ti = document.createElement('div');
-        ti.className = 'thread-item' + (m.uid === msg.uid ? ' active' : '');
-        const left = document.createElement('span');
-        left.textContent = (m.from || '(unknown)') + ' \u2014 ' + (m.subject || '(no subject)');
-        const right = document.createElement('span');
-        right.style.color = 'var(--muted)';
-        right.textContent = fmtDate(m.date);
-        ti.append(left, right);
-        ti.addEventListener('click', () => openMessage(m.uid, msg.account, msg.folder));
-        strip.appendChild(ti);
-      }
-      content.appendChild(strip);
-    }
-
-    const hdr = document.createElement('div');
-    hdr.className = 'reader-headers';
-    const h = document.createElement('h2');
-    h.className = 'reader-subject';
-    h.textContent = msg.subject || '(no subject)';
-    hdr.appendChild(h);
-    const kv = document.createElement('div');
-    kv.className = 'reader-kv';
-    const addKv = (k, v) => {
-      if (!v) return;
-      const line = document.createElement('div');
-      const strong = document.createElement('strong');
-      strong.textContent = k + ': ';
-      line.append(strong, document.createTextNode(v));
-      kv.appendChild(line);
-    };
-    addKv('From', (msg.from || []).join(', '));
-    addKv('To', (msg.to || []).join(', '));
-    addKv('Cc', (msg.cc || []).join(', '));
-    addKv('Bcc', (msg.bcc || []).join(', '));
-    addKv('Date', msg.date || '');
-    hdr.appendChild(kv);
-    content.appendChild(hdr);
-
-    if (msg.attachments && msg.attachments.length > 0) {
-      const ab = document.createElement('div');
-      ab.className = 'attachments-bar';
-      msg.attachments.forEach((att, idx) => {
-        const a = document.createElement('a');
-        a.className = 'att-chip';
-        a.href = buildUrl('/api/attachment', {
-          account: msg.account,
-          folder: msg.folder,
-          uid: String(msg.uid),
-          index: String(idx),
-        });
-        a.download = att.name;
-        a.textContent = '\uD83D\uDCCE ' + att.name + ' (' + att.size + ' B)';
-        ab.appendChild(a);
-      });
-      content.appendChild(ab);
-    }
-
-    if (msg.has_html && !state.forcePlainText) {
-      const iframe = document.createElement('iframe');
-      iframe.className = 'html-frame';
-      iframe.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox');
-      iframe.setAttribute('referrerpolicy', 'no-referrer');
-      iframe.src = buildUrl('/api/message/html', {
-        account: msg.account,
-        folder: msg.folder,
-        uid: String(msg.uid),
-        pictures: state.loadRemotePictures ? '1' : '0',
-      });
-      content.appendChild(iframe);
-    } else {
-      const pre = document.createElement('pre');
-      pre.className = 'plain-body';
-      pre.textContent = msg.text || '';
-      content.appendChild(pre);
-    }
-    top.appendChild(content);
-  }
-
-  function startCompose(initial) {
-    state.composeSeq += 1;
-    state.mode = 'composer';
-    state.compose = {
-      account: initial.account || state.activeAccount,
-      folder: initial.folder || null,
-      to: initial.to || '',
-      cc: initial.cc || '',
-      bcc: initial.bcc || '',
-      subject: initial.subject || '',
-      body: initial.body || '',
-      in_reply_to: initial.in_reply_to || null,
-      references: initial.references || [],
-      replace_uid: initial.replace_uid || null,
-      uid_validity: initial.uid_validity || null,
-      attachments: initial.attachments ? [...initial.attachments] : [],
-      attachmentsReady: initial.attachmentsReady || null,
-      attachmentLoadError: null,
-      editVersion: 0,
-    };
-    state.draftDirty = false;
-    state.draftSaveQueued = false;
-    state.draftStatus = '';
-    renderCenterTop();
-  }
-
-  function openReply(msg, all) {
-    const account = msg.account || state.activeAccount;
-    const to = (msg.reply_to && msg.reply_to.length ? msg.reply_to : msg.from).join(', ');
-    const cc = all ? [...(msg.to || []), ...(msg.cc || [])].filter((x) => !x.includes(account || '')).join(', ') : '';
-    const subj = /^re:/i.test(msg.subject || '') ? msg.subject : ('Re: ' + (msg.subject || ''));
-    const quoted = '\n\nOn ' + (msg.date || '') + ', ' + ((msg.from || [])[0] || '') + ' wrote:\n'
-      + (msg.text || '').split('\n').map((l) => '> ' + l).join('\n');
-    const refs = [...(msg.references || [])];
-    if (msg.message_id) refs.push(msg.message_id);
-    startCompose({ account, to, cc, subject: subj, body: quoted, in_reply_to: msg.message_id, references: refs });
-  }
-
-  function openForward(msg) {
-    const account = msg.account || state.activeAccount;
-    const subj = /^fwd?:/i.test(msg.subject || '') ? msg.subject : ('Fwd: ' + (msg.subject || ''));
-    const body = '\n\n---------- Forwarded message ----------\nFrom: ' + (msg.from || []).join(', ')
-      + '\nDate: ' + (msg.date || '') + '\nSubject: ' + (msg.subject || '') + '\n\n' + (msg.text || '');
-    startCompose({ account, subject: subj, body });
-  }
-
-  function openEditDraft(msg) {
-    startCompose({
-      account: msg.account,
-      folder: msg.folder,
-      to: (msg.to || []).join(', '),
-      cc: (msg.cc || []).join(', '),
-      bcc: (msg.bcc || []).join(', '),
-      subject: msg.subject || '',
-      body: msg.text || '',
-      in_reply_to: msg.in_reply_to,
-      references: msg.references || [],
-      replace_uid: msg.uid,
-    });
-    if (msg.attachments && msg.attachments.length > 0 && state.compose) {
-      const seq = state.composeSeq;
-      const targetCompose = state.compose;
-      targetCompose.attachmentsReady = (async () => {
-        for (let idx = 0; idx < msg.attachments.length; idx++) {
-          const att = msg.attachments[idx];
-          try {
-            const url = buildUrl('/api/attachment', {
-              account: msg.account,
-              folder: msg.folder,
-              uid: String(msg.uid),
-              index: String(idx),
-            });
-            const res = await fetch(url, { headers: { 'X-Robotou-Token': TOKEN } });
-            if (!res.ok) {
-              throw new Error('HTTP ' + res.status);
-            }
-            const blob = await res.blob();
-            const b64 = await fileToBase64(blob);
-            if (state.composeSeq !== seq || state.compose !== targetCompose) return;
-            targetCompose.attachments.push({
-              name: att.name,
-              mime: att.mime || 'application/octet-stream',
-              data_base64: b64,
-            });
-          } catch (err) {
-            if (state.composeSeq !== seq || state.compose !== targetCompose) return;
-            targetCompose.attachmentLoadError = 'Failed to load existing attachment "' + att.name + '": ' + (err && err.message ? err.message : String(err));
-            state.draftStatus = targetCompose.attachmentLoadError;
-            showToast(targetCompose.attachmentLoadError);
-            if (state.mode === 'composer') renderCenterTop();
-            return;
-          }
-        }
-        if (state.composeSeq === seq && state.compose === targetCompose && state.mode === 'composer') {
-          renderCenterTop();
-        }
-      })();
-    }
-  }
-
-  function renderComposer(container) {
-    const c = state.compose;
-    const form = document.createElement('div');
-    form.className = 'composer';
-
-    const makeField = (label, key, placeholder = '') => {
-      const row = document.createElement('div');
-      row.className = 'compose-row';
-      const lbl = document.createElement('label');
-      lbl.textContent = label;
-      const inp = document.createElement('input');
-      inp.type = 'text';
-      inp.value = c[key] || '';
-      inp.placeholder = placeholder;
-      inp.addEventListener('input', () => {
-        c[key] = inp.value;
-        markDraftDirty();
-      });
-      row.append(lbl, inp);
-      form.appendChild(row);
-    };
-
-    makeField('To', 'to', 'alice@example.com, Bob <bob@example.com>');
-    makeField('Cc', 'cc', 'Optional Cc');
-    makeField('Bcc', 'bcc', 'Optional Bcc');
-    makeField('Subject', 'subject', 'Subject');
-
-    const bodyTa = document.createElement('textarea');
-    bodyTa.className = 'compose-body';
-    bodyTa.value = c.body || '';
-    bodyTa.placeholder = 'Write your message...';
-    bodyTa.addEventListener('input', () => {
-      c.body = bodyTa.value;
-      markDraftDirty();
-    });
-    form.appendChild(bodyTa);
-
-    const attRow = document.createElement('div');
-    attRow.className = 'attachments-bar';
-    const fileInp = document.createElement('input');
-    fileInp.type = 'file';
-    fileInp.multiple = true;
-    fileInp.addEventListener('change', async () => {
-      const seq = state.composeSeq;
-      let added = false;
-      for (const file of fileInp.files || []) {
-        const b64 = await fileToBase64(file);
-        if (state.composeSeq !== seq || state.compose !== c) return;
-        c.attachments.push({ name: file.name, data_base64: b64 });
-        added = true;
-      }
-      if (added && state.composeSeq === seq && state.compose === c) {
-        markDraftDirty();
-        renderCenterTop();
-      }
-    });
-    attRow.appendChild(fileInp);
-    c.attachments.forEach((a, i) => {
-      const chip = document.createElement('span');
-      chip.className = 'att-chip';
-      chip.textContent = '\uD83D\uDCCE ' + a.name + ' ';
-      const rm = document.createElement('button');
-      rm.textContent = '\u00D7';
-      rm.style.padding = '0 4px';
-      rm.addEventListener('click', () => {
-        if (state.compose !== c) return;
-        c.attachments.splice(i, 1);
-        markDraftDirty();
-        renderCenterTop();
-      });
-      chip.appendChild(rm);
-      attRow.appendChild(chip);
-    });
-    form.appendChild(attRow);
-
-    const footer = document.createElement('div');
-    footer.className = 'compose-footer';
-    const leftBtns = document.createElement('div');
-    leftBtns.style.display = 'flex';
-    leftBtns.style.gap = '8px';
-    const sendBtn = document.createElement('button');
-    sendBtn.className = 'primary';
-    sendBtn.textContent = 'Send';
-    sendBtn.addEventListener('click', sendComposed);
-    const saveBtn = document.createElement('button');
-    saveBtn.textContent = 'Save Draft';
-    saveBtn.addEventListener('click', () => saveComposedDraft(false));
-    const discardBtn = document.createElement('button');
-    discardBtn.className = 'danger';
-    discardBtn.textContent = 'Discard';
-    discardBtn.addEventListener('click', () => {
-      clearTimeout(state.autoSaveTimer);
-      state.composeSeq += 1;
-      state.compose = null;
-      state.mode = 'reader';
-      renderCenterTop();
-    });
-    leftBtns.append(sendBtn, saveBtn, discardBtn);
-
-    const status = document.createElement('span');
-    status.id = 'draftStatusLabel';
-    status.style.fontSize = '12px';
-    status.style.color = 'var(--muted)';
-    status.textContent = state.draftStatus;
-    footer.append(leftBtns, status);
-    form.appendChild(footer);
-    container.appendChild(form);
-  }
-
-  function fileToBase64(file) {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const str = String(reader.result || '');
-        const idx = str.indexOf(',');
-        resolve(idx >= 0 ? str.slice(idx + 1) : str);
-      };
-      reader.onerror = () => reject(reader.error);
-      reader.readAsDataURL(file);
-    });
-  }
-
-  function markDraftDirty() {
-    if (state.compose) {
-      state.compose.editVersion = (state.compose.editVersion || 0) + 1;
-    }
-    state.draftDirty = true;
-    state.draftStatus = 'Unsaved changes';
-    const lbl = $('draftStatusLabel');
-    if (lbl) lbl.textContent = state.draftStatus;
-    clearTimeout(state.autoSaveTimer);
-    state.autoSaveTimer = setTimeout(() => {
-      if (state.mode === 'composer' && state.compose && state.draftDirty) {
-        saveComposedDraft(true);
-      }
-    }, 5000);
-  }
-
-  async function saveComposedDraft(isAuto) {
-    if (!state.compose) return;
-    if (state.draftSaving) {
-      state.draftSaveQueued = true;
-      state.draftSaveQueuedAuto = state.draftSaveQueuedAuto && isAuto;
-      return;
-    }
-    const seq = state.composeSeq;
-    const targetCompose = state.compose;
-    state.draftSaving = true;
-    state.draftStatus = 'Saving draft...';
-    const lbl = $('draftStatusLabel');
-    if (lbl) lbl.textContent = state.draftStatus;
-    try {
-      if (targetCompose.attachmentsReady) {
-        await targetCompose.attachmentsReady;
-      }
-      if (state.composeSeq !== seq || state.compose !== targetCompose) return;
-      if (targetCompose.attachmentLoadError) {
-        state.draftStatus = targetCompose.attachmentLoadError;
-        const lErr = $('draftStatusLabel');
-        if (lErr) lErr.textContent = state.draftStatus;
-        if (!isAuto) showToast(targetCompose.attachmentLoadError);
-        return;
-      }
-      const savedVersion = targetCompose.editVersion || 0;
-      const draftsFolder = targetCompose.folder
-        || (state.folders.find((f) => f.role === 'drafts') || {}).name
-        || 'Drafts';
-      const payload = {
-        account: targetCompose.account,
-        folder: draftsFolder,
-        to: targetCompose.to,
-        cc: targetCompose.cc,
-        bcc: targetCompose.bcc,
-        subject: targetCompose.subject,
-        body: targetCompose.body,
-        in_reply_to: targetCompose.in_reply_to,
-        references: targetCompose.references,
-        replace_uid: targetCompose.replace_uid,
-        uid_validity: targetCompose.uid_validity,
-        attachments: targetCompose.attachments,
-      };
-      const res = await api('POST', '/api/draft/save', payload);
-      if (state.composeSeq === seq && state.compose === targetCompose) {
-        if (res.uid) targetCompose.replace_uid = res.uid;
-        if (res.uid_validity) targetCompose.uid_validity = res.uid_validity;
-        if (res.folder) targetCompose.folder = res.folder;
-        if ((targetCompose.editVersion || 0) === savedVersion) {
-          state.draftDirty = false;
-          state.draftStatus = isAuto ? 'Draft auto-saved' : 'Draft saved';
-        } else {
-          state.draftDirty = true;
-          state.draftSaveQueued = true;
-          state.draftStatus = 'Unsaved changes';
-        }
-        const l2 = $('draftStatusLabel');
-        if (l2) l2.textContent = state.draftStatus;
-        if (!isAuto) showToast(res.message || 'Draft saved');
-      }
-    } catch (e) {
-      if (state.composeSeq === seq && state.compose === targetCompose) {
-        state.draftStatus = 'Save failed: ' + e.message;
-        const l2 = $('draftStatusLabel');
-        if (l2) l2.textContent = state.draftStatus;
-      }
-    } finally {
-      state.draftSaving = false;
-      if (state.draftSaveQueued && state.compose && state.mode === 'composer') {
-        const nextAuto = state.draftSaveQueuedAuto;
-        state.draftSaveQueued = false;
-        state.draftSaveQueuedAuto = true;
-        saveComposedDraft(nextAuto);
-      } else {
-        state.draftSaveQueued = false;
-        state.draftSaveQueuedAuto = true;
-      }
-    }
-  }
-
-  async function sendComposed() {
-    if (!state.compose) return;
-    const seq = state.composeSeq;
-    const targetCompose = state.compose;
-    try {
-      if (targetCompose.attachmentsReady) {
-        await targetCompose.attachmentsReady;
-      }
-      if (state.composeSeq !== seq || state.compose !== targetCompose) return;
-      if (targetCompose.attachmentLoadError) {
-        showToast(targetCompose.attachmentLoadError);
-        return;
-      }
-      const payload = {
-        account: targetCompose.account,
-        to: targetCompose.to,
-        cc: targetCompose.cc,
-        bcc: targetCompose.bcc,
-        subject: targetCompose.subject,
-        body: targetCompose.body,
-        in_reply_to: targetCompose.in_reply_to,
-        references: targetCompose.references,
-        attachments: targetCompose.attachments,
-      };
-      const res = await api('POST', '/api/send', payload);
-      showToast(res.message || 'Email sent');
-      if (state.composeSeq === seq && state.compose === targetCompose) {
-        clearTimeout(state.autoSaveTimer);
-        state.composeSeq += 1;
-        state.compose = null;
-        state.mode = 'reader';
-        renderCenterTop();
-      }
-      loadMessages();
-    } catch (e) {
-      showToast('Send failed: ' + e.message);
-    }
-  }
-
-  async function setFlags(uids, read, starred, target) {
-    if (!uids || uids.length === 0) return;
-    const account = (target && target.account) || state.activeAccount;
-    const folder = (target && target.folder) || state.activeFolder;
-    try {
-      await api('POST', '/api/message/flags', {
-        account,
-        folder,
-        uids,
-        read,
-        starred,
-      });
-      await loadMessages();
-    } catch (e) {
-      showToast('Update flags failed: ' + e.message);
-    }
-  }
-
-  async function promptMove(uids, target) {
-    if (!uids || uids.length === 0) return;
-    const account = (target && target.account) || state.activeAccount;
-    const fromFolder = (target && target.folder) || state.activeFolder;
-    const dest = window.prompt('Move ' + uids.length + ' message(s) to folder:', 'Archive');
-    if (!dest || !dest.trim()) return;
-    try {
-      const res = await api('POST', '/api/message/move', {
-        account,
-        from_folder: fromFolder,
-        to_folder: dest.trim(),
-        uids,
-      });
-      state.selectedUids.clear();
-      if (state.activeMessage
-        && state.activeMessage.account === account
-        && state.activeMessage.folder === fromFolder
-        && uids.includes(state.activeMessage.uid)) {
-        state.activeMessage = null;
-        renderCenterTop();
-      }
-      showToast(res.message || 'Moved');
-      await loadMessages();
-    } catch (e) {
-      showToast('Move failed: ' + e.message);
-    }
-  }
-
-  async function deleteMessages(uids, permanent, target) {
-    if (!uids || uids.length === 0) return;
-    const account = (target && target.account) || state.activeAccount;
-    const folder = (target && target.folder) || state.activeFolder;
-    let isPermanent = !!permanent;
-    if (!isPermanent && isTrashFolder(folder)) {
-      if (!window.confirm('Permanently delete ' + uids.length + ' message(s) from "' + folder + '"? This cannot be undone.')) {
-        return;
-      }
-      isPermanent = true;
-    }
-    try {
-      const res = await api('POST', '/api/message/delete', {
-        account,
-        folder,
-        uids,
-        permanent: isPermanent,
-      });
-      state.selectedUids.clear();
-      if (state.activeMessage
-        && state.activeMessage.account === account
-        && state.activeMessage.folder === folder
-        && uids.includes(state.activeMessage.uid)) {
-        state.activeMessage = null;
-        renderCenterTop();
-      }
-      showToast(res.message || 'Deleted');
-      await loadMessages();
-    } catch (e) {
-      showToast('Delete failed: ' + e.message);
-    }
-  }
-
-  // ---- Mail Agent UI ----
-  function renderAgent() {
-    const modelPill = $('agentModelPill');
-    const statusPill = $('agentStatusPill');
-    const draftBtn = $('openAgentDraftBtn');
-    const stopBtn = $('agentStopBtn');
-    const timeline = $('agentTimeline');
-    timeline.textContent = '';
-
-    if (!state.agentAvailable || !state.agent) {
-      modelPill.textContent = 'unavailable';
-      statusPill.textContent = 'Offline';
-      statusPill.className = 'status-pill warn';
-      draftBtn.style.display = 'none';
-      stopBtn.style.display = 'none';
-      const err = document.createElement('div');
-      err.className = 'notice-item';
-      err.textContent = state.agentError || 'Configure [agent] in robotou config.toml to enable Mail Agent.';
-      timeline.appendChild(err);
-      return;
-    }
-
-    const snap = state.agent;
-    modelPill.textContent = snap.provider + ' / ' + snap.model;
-    const st = snap.status || { state: 'idle' };
-    const busy = st.state !== 'idle' && st.state !== 'error';
-    stopBtn.style.display = busy ? '' : 'none';
-    draftBtn.style.display = snap.last_draft ? '' : 'none';
-
-    if (st.state === 'streaming') {
-      statusPill.textContent = snap.thinking ? 'Thinking...' : 'Streaming...';
-      statusPill.className = 'status-pill busy';
-    } else if (st.state === 'running_tool') {
-      statusPill.textContent = 'Running ' + (st.tool_name || 'tool') + '...';
-      statusPill.className = 'status-pill busy';
-    } else if (st.state === 'waiting_confirmation') {
-      statusPill.textContent = 'Awaiting confirmation';
-      statusPill.className = 'status-pill warn';
-    } else if (st.state === 'error') {
-      statusPill.textContent = 'Error';
-      statusPill.className = 'status-pill warn';
-    } else {
-      statusPill.textContent = 'Idle';
-      statusPill.className = 'status-pill';
-    }
-
-    const items = snap.items || [];
-    if (items.length === 0) {
-      const hint = document.createElement('div');
-      hint.className = 'notice-item';
-      hint.textContent = 'Ask Mail Agent anything about your inbox. Mutating actions always show a confirmation card first.';
-      timeline.appendChild(hint);
-    }
-
-    for (const item of items) {
-      if (item.kind === 'user') {
-        const b = document.createElement('div');
-        b.className = 'chat-bubble chat-user';
-        b.textContent = item.text;
-        timeline.appendChild(b);
-      } else if (item.kind === 'assistant') {
-        const b = document.createElement('div');
-        b.className = 'chat-bubble chat-assistant';
-        b.textContent = item.text + (item.streaming ? ' \u258C' : '');
-        timeline.appendChild(b);
-      } else if (item.kind === 'tool_activity') {
-        const p = document.createElement('div');
-        const cls = item.status === 'succeeded' ? ' ok' : (item.status === 'failed' ? ' fail' : '');
-        p.className = 'tool-pill' + cls;
-        p.textContent = '[' + item.tool_name + '] ' + item.summary + (item.detail ? (' \u2014 ' + item.detail) : '');
-        timeline.appendChild(p);
-      } else if (item.kind === 'confirmation') {
-        timeline.appendChild(buildConfirmationCard(item));
-      } else if (item.kind === 'notice') {
-        const n = document.createElement('div');
-        n.className = 'notice-item';
-        n.textContent = item.text;
-        timeline.appendChild(n);
-      } else if (item.kind === 'error') {
-        const e = document.createElement('div');
-        e.className = 'error-item';
-        e.textContent = item.message;
-        timeline.appendChild(e);
-      }
-    }
-    timeline.scrollTop = timeline.scrollHeight;
-  }
-
-  function buildConfirmationCard(item) {
-    const act = item.action;
-    const isHigh = act.risk === 'high';
-    const card = document.createElement('div');
-    card.className = 'confirm-card' + (isHigh ? ' high' : '');
-
-    const head = document.createElement('div');
-    head.className = 'confirm-head';
-    const title = document.createElement('strong');
-    title.textContent = act.title || act.tool_name;
-    const badge = document.createElement('span');
-    badge.className = 'risk-badge' + (isHigh ? ' high' : '');
-    badge.textContent = isHigh ? 'HIGH RISK' : 'MEDIUM RISK';
-    head.append(title, badge);
-    card.appendChild(head);
-
-    const pre = document.createElement('pre');
-    pre.className = 'confirm-lines';
-    pre.textContent = (act.preview_lines || []).join('\n');
-    card.appendChild(pre);
-
-    const actions = document.createElement('div');
-    actions.className = 'confirm-actions';
-    if (item.decision === 'pending') {
-      const approveBtn = document.createElement('button');
-      approveBtn.className = 'ok';
-      approveBtn.textContent = 'Approve';
-      approveBtn.addEventListener('click', () => approveAction(act.id));
-
-      const rejectBtn = document.createElement('button');
-      rejectBtn.className = 'danger';
-      rejectBtn.textContent = 'Reject';
-      rejectBtn.addEventListener('click', () => rejectAction(act.id));
-      actions.append(approveBtn, rejectBtn);
-    } else {
-      const st = document.createElement('span');
-      st.className = 'status-pill';
-      st.textContent = item.decision === 'approved' ? 'Approved' : 'Rejected';
-      actions.appendChild(st);
-      if (item.outcome && item.outcome.message) {
-        const out = document.createElement('span');
-        out.style.fontSize = '12px';
-        out.style.color = item.outcome.ok ? 'var(--ok)' : 'var(--danger)';
-        out.textContent = item.outcome.message;
-        actions.appendChild(out);
-      }
-    }
-    card.appendChild(actions);
-    return card;
-  }
-
-  async function sendAgentMessage() {
-    const inp = $('agentInput');
-    const text = inp.value.trim();
-    if (!text) return;
-    inp.value = '';
-    try {
-      const res = await api('POST', '/api/agent/send', {
-        text,
-        account: (state.activeMessage && state.activeMessage.account) || state.activeAccount,
-        folder: (state.activeMessage && state.activeMessage.folder) || state.activeFolder,
-        uid: state.activeMessage ? state.activeMessage.uid : null,
-        subject: state.activeMessage ? state.activeMessage.subject : null,
-      });
-      if (res.snapshot) state.agent = res.snapshot;
-      renderAgent();
-    } catch (e) {
-      showToast('Agent error: ' + e.message);
-    }
-  }
-
-  async function approveAction(actionId) {
-    try {
-      const res = await api('POST', '/api/agent/approve', { action_id: actionId });
-      if (res.snapshot) state.agent = res.snapshot;
-      renderAgent();
-      setTimeout(() => { refreshState().then(() => loadMessages(true)); }, 400);
-    } catch (e) {
-      showToast('Approve failed: ' + e.message);
-    }
-  }
-
-  async function rejectAction(actionId) {
-    try {
-      const res = await api('POST', '/api/agent/reject', { action_id: actionId });
-      if (res.snapshot) state.agent = res.snapshot;
-      renderAgent();
-    } catch (e) {
-      showToast('Reject failed: ' + e.message);
-    }
-  }
-
-  function connectAgentStream() {
-    if (state.sse) { state.sse.close(); state.sse = null; }
-    if (typeof EventSource === 'undefined') return;
-    const url = buildUrl('/api/agent/events', { after: String(state.eventSeq) });
-    const es = new EventSource(url);
-    state.sse = es;
-    es.addEventListener('snapshot', (ev) => {
-      try {
-        const data = JSON.parse(ev.data);
-        if (data.locked) {
-          state.locked = true;
-          $('lockedOverlay').classList.add('show');
-          return;
-        }
-        if (data.snapshot) state.agent = data.snapshot;
-        if (data.event_seq) state.eventSeq = data.event_seq;
-        renderAgent();
-      } catch {}
-    });
-    es.addEventListener('agent', (ev) => {
-      try {
-        const parsed = JSON.parse(ev.data);
-        if (parsed.type === 'tool_finished' || parsed.type === 'turn_finished') {
-          loadMessages(true);
-        }
-      } catch {}
-    });
-    es.onerror = () => {
-      es.close();
-      state.sse = null;
-      setTimeout(() => { if (!state.locked) connectAgentStream(); }, 3000);
-    };
-  }
-
-  // ---- Wire controls ----
-  $('themeBtn').addEventListener('click', () => {
-    const cur = document.documentElement.getAttribute('data-theme');
-    document.documentElement.setAttribute('data-theme', cur === 'light' ? 'dark' : 'light');
-  });
-  $('lockBtn').addEventListener('click', async () => {
-    await api('POST', '/api/lock', {});
-    state.locked = true;
-    $('lockedOverlay').classList.add('show');
-    if (state.sse) state.sse.close();
-  });
-  $('accountSelect').addEventListener('change', async (e) => {
-    try {
-      await api('POST', '/api/account/select', { account: e.target.value });
-      state.activeAccount = e.target.value;
-      state.activeFolder = 'INBOX';
-      state.listSeq += 1;
-      state.msgSeq += 1;
-      state.listAccount = null;
-      state.listFolder = null;
-      state.messages = [];
-      state.threads = null;
-      state.activeMessage = null;
-      state.currentThread = null;
-      state.selectedUids.clear();
-      renderMessages();
-      await refreshState();
-      await loadMessages();
-      renderCenterTop();
-    } catch (err) {
-      showToast('Switch account failed: ' + err.message);
-    }
-  });
-  $('composeBtn').addEventListener('click', () => startCompose({}));
-  $('newFolderBtn').addEventListener('click', async () => {
-    const name = window.prompt('New folder name:');
-    if (!name || !name.trim()) return;
-    try {
-      await api('POST', '/api/folder/create', { account: state.activeAccount, name: name.trim() });
-      await refreshState();
-    } catch (e) { showToast(e.message); }
-  });
-  $('renameFolderBtn').addEventListener('click', async () => {
-    const to = window.prompt('Rename "' + state.activeFolder + '" to:', state.activeFolder);
-    if (!to || !to.trim() || to.trim() === state.activeFolder) return;
-    try {
-      await api('POST', '/api/folder/rename', { account: state.activeAccount, from: state.activeFolder, to: to.trim() });
-      state.activeFolder = to.trim();
-      await refreshState();
-      await loadMessages();
-    } catch (e) { showToast(e.message); }
-  });
-  $('deleteFolderBtn').addEventListener('click', async () => {
-    if (!window.confirm('Delete folder "' + state.activeFolder + '"?')) return;
-    try {
-      await api('POST', '/api/folder/delete', { account: state.activeAccount, name: state.activeFolder });
-      state.activeFolder = 'INBOX';
-      await refreshState();
-      await loadMessages();
-    } catch (e) { showToast(e.message); }
-  });
-  $('emptyFolderBtn').addEventListener('click', async () => {
-    if (!window.confirm('Permanently delete EVERY message in "' + state.activeFolder + '"?')) return;
-    try {
-      const res = await api('POST', '/api/folder/empty', { account: state.activeAccount, folder: state.activeFolder });
-      showToast(res.message || 'Folder emptied');
-      await loadMessages();
-    } catch (e) { showToast(e.message); }
-  });
-
-  $('searchBtn').addEventListener('click', () => {
-    state.filters.query = $('searchInput').value;
-    loadMessages();
-  });
-  $('searchInput').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      state.filters.query = $('searchInput').value;
-      loadMessages();
-    }
-  });
-  $('refreshBtn').addEventListener('click', () => refreshState().then(() => loadMessages()));
-
-  const wirePill = (id, key) => {
-    $(id).addEventListener('click', () => {
-      state.filters[key] = !state.filters[key];
-      $(id).classList.toggle('active', state.filters[key]);
-      loadMessages();
-    });
-  };
-  wirePill('pillUnread', 'unread');
-  wirePill('pillStarred', 'starred');
-  wirePill('pillAttach', 'attach');
-  wirePill('pillThreaded', 'threaded');
-
-  $('selectAllBox').addEventListener('change', (e) => {
-    state.selectedUids.clear();
-    if (e.target.checked) {
-      for (const m of state.messages) state.selectedUids.add(m.uid);
-    }
-    renderMessages();
-  });
-  const bulkTarget = () => (state.listAccount && state.listFolder
-    ? { account: state.listAccount, folder: state.listFolder }
-    : null);
-  $('bulkReadBtn').addEventListener('click', () => {
-    const t = bulkTarget();
-    if (t) setFlags([...state.selectedUids], true, null, t);
-  });
-  $('bulkUnreadBtn').addEventListener('click', () => {
-    const t = bulkTarget();
-    if (t) setFlags([...state.selectedUids], false, null, t);
-  });
-  $('bulkStarBtn').addEventListener('click', () => {
-    const t = bulkTarget();
-    if (t) setFlags([...state.selectedUids], null, true, t);
-  });
-  $('bulkMoveBtn').addEventListener('click', () => {
-    const t = bulkTarget();
-    if (t) promptMove([...state.selectedUids], t);
-  });
-  $('bulkDeleteBtn').addEventListener('click', () => {
-    const t = bulkTarget();
-    if (t) deleteMessages([...state.selectedUids], false, t);
-  });
-
-  $('agentSendBtn').addEventListener('click', sendAgentMessage);
-  $('agentInput').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      sendAgentMessage();
-    }
-  });
-  $('agentStopBtn').addEventListener('click', async () => {
-    const res = await api('POST', '/api/agent/cancel', {});
-    if (res.snapshot) state.agent = res.snapshot;
-    renderAgent();
-  });
-  $('agentClearBtn').addEventListener('click', async () => {
-    const res = await api('POST', '/api/agent/clear', {});
-    if (res.snapshot) state.agent = res.snapshot;
-    renderAgent();
-  });
-  $('openAgentDraftBtn').addEventListener('click', () => {
-    if (state.agent && state.agent.last_draft) {
-      startCompose(state.agent.last_draft);
-      showToast('Loaded draft prepared by Mail Agent');
-    }
-  });
-
-  // Resizable split between Center Top (reader/composer) and Center Bottom (Mail Agent).
-  (() => {
-    const handle = $('splitHandle');
-    const bottom = $('centerBottom');
-    let dragging = false;
-    handle.addEventListener('mousedown', (e) => { dragging = true; e.preventDefault(); });
-    window.addEventListener('mousemove', (e) => {
-      if (!dragging) return;
-      const total = window.innerHeight;
-      const newH = Math.max(180, Math.min(total - 200, total - e.clientY));
-      bottom.style.height = newH + 'px';
-    });
-    window.addEventListener('mouseup', () => { dragging = false; });
-  })();
-
-  // Initial load + 60s background refresh + agent SSE stream.
-  refreshState()
-    .then(() => loadMessages())
-    .then(() => connectAgentStream())
-    .catch((e) => showToast('Startup error: ' + e.message));
-
-  setInterval(() => {
-    if (!state.locked) loadMessages(true);
-  }, 60000);
-})();
-</script>
-</body>
-</html>
-"##;
+const SPA_HTML: &str = include_str!("mail_web/app.html");
 
 #[cfg(test)]
 mod tests {
@@ -4002,11 +2965,49 @@ mod tests {
     use robotou_agent::testing::{turn as make_turn, Reply as FakeReply};
     use robotou_agent::types::{Block, ChatRequest, StopReason, StreamEvent, Turn};
     use robotou_mail::message::{matches_summary, Summary};
+    use robotou_otp::keyring::KeyringClock;
+    use robotou_otp::{Cost, PassphraseStore, SealKey, Unlocked};
+    use std::sync::atomic::AtomicU64;
+    use zeroize::Zeroizing;
 
     use crate::mail_agent::{
         MailAccountInfo, MailAgentConfig, MailAttachmentInfo, MailListPage, MailMessageDetail,
         SavedDraftResult,
     };
+
+    #[derive(Default)]
+    struct ManualClock(AtomicU64);
+
+    impl ManualClock {
+        fn advance(&self, duration: Duration) {
+            self.0.fetch_add(duration.as_secs(), Ordering::SeqCst);
+        }
+    }
+
+    impl KeyringClock for ManualClock {
+        fn now(&self) -> Duration {
+            Duration::from_secs(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    #[derive(Default)]
+    struct MemoryStore(Mutex<Option<String>>);
+
+    impl PassphraseStore for MemoryStore {
+        fn load(&self) -> Result<Option<Zeroizing<String>>, String> {
+            Ok(self.0.lock().unwrap().clone().map(Zeroizing::new))
+        }
+
+        fn save(&self, passphrase: &str) -> Result<(), String> {
+            *self.0.lock().unwrap() = Some(passphrase.to_string());
+            Ok(())
+        }
+
+        fn forget(&self) -> Result<(), String> {
+            *self.0.lock().unwrap() = None;
+            Ok(())
+        }
+    }
 
     // ---- Deterministic Mock MailBackend ----
 
@@ -4019,6 +3020,14 @@ mod tests {
         recorded_attachments: Vec<Vec<String>>,
         recorded_inline_attachments: Vec<Vec<AttachmentData>>,
         next_draft_uid: u32,
+        state_started: Option<std::sync::mpsc::Sender<()>>,
+        state_release: Option<std::sync::mpsc::Receiver<()>>,
+        read_started: Option<std::sync::mpsc::Sender<()>>,
+        read_release: Option<std::sync::mpsc::Receiver<()>>,
+        mutation_started: Option<std::sync::mpsc::Sender<()>>,
+        mutation_release: Option<std::sync::mpsc::Receiver<()>>,
+        mutation_error_after_release: bool,
+        sent_copy_unknown: bool,
     }
 
     impl MockBackend {
@@ -4040,6 +3049,13 @@ mod tests {
                         role: Some("drafts".into()),
                         unread: Some(0),
                         total: Some(0),
+                    },
+                    MailFolderInfo {
+                        name: "Archive".into(),
+                        shown: "Archive".into(),
+                        role: Some("archive".into()),
+                        unread: Some(0),
+                        total: Some(1),
                     },
                     MailFolderInfo {
                         name: "Trash".into(),
@@ -4068,6 +3084,9 @@ mod tests {
                         in_reply_to: None,
                         references: Vec::new(),
                         has_attachments: true,
+                        preview: robotou_mail::message::MessagePreview::available(
+                            "Real launch preview".into(),
+                        ),
                     },
                     Summary {
                         uid: 11,
@@ -4082,8 +3101,31 @@ mod tests {
                         in_reply_to: Some("<m10@example.com>".into()),
                         references: vec!["<m10@example.com>".into()],
                         has_attachments: false,
+                        preview: robotou_mail::message::MessagePreview::available(
+                            "Latest real launch preview".into(),
+                        ),
                     },
                 ],
+            );
+            messages.insert(
+                ("me@example.com".into(), "Archive".into()),
+                vec![Summary {
+                    uid: 10,
+                    from: "Archive Sender <archive@example.com>".into(),
+                    subject: "Archived identity".into(),
+                    date: 1_690_000_000,
+                    seen: true,
+                    flagged: false,
+                    answered: false,
+                    size: 256,
+                    message_id: Some("<archive-10@example.com>".into()),
+                    in_reply_to: None,
+                    references: Vec::new(),
+                    has_attachments: false,
+                    preview: robotou_mail::message::MessagePreview::available(
+                        "Archive preview for reused UID".into(),
+                    ),
+                }],
             );
 
             let raw_html_mail = b"From: Alice <alice@example.com>\r\n\
@@ -4113,6 +3155,17 @@ mod tests {
 
             let mut raw_messages = HashMap::new();
             raw_messages.insert(("me@example.com".into(), "INBOX".into(), 10), raw_html_mail);
+            raw_messages.insert(
+                ("me@example.com".into(), "Archive".into(), 10),
+                b"From: Archive Sender <archive@example.com>\r\n\
+                    To: Me <me@example.com>\r\n\
+                    Subject: Archived identity\r\n\
+                    Date: Tue, 19 Jul 2023 00:00:00 +0000\r\n\
+                    Message-ID: <archive-10@example.com>\r\n\
+                    Content-Type: text/plain; charset=utf-8\r\n\r\n\
+                    Archive body for reused UID\r\n"
+                    .to_vec(),
+            );
 
             Self {
                 accounts: vec![MailAccountInfo {
@@ -4127,12 +3180,26 @@ mod tests {
                 recorded_attachments: Vec::new(),
                 recorded_inline_attachments: Vec::new(),
                 next_draft_uid: 100,
+                state_started: None,
+                state_release: None,
+                read_started: None,
+                read_release: None,
+                mutation_started: None,
+                mutation_release: None,
+                mutation_error_after_release: false,
+                sent_copy_unknown: false,
             }
         }
     }
 
     impl MailBackend for MockBackend {
         fn list_accounts(&mut self) -> Result<Vec<MailAccountInfo>, String> {
+            if let Some(started) = self.state_started.take() {
+                let _ = started.send(());
+            }
+            if let Some(release) = self.state_release.take() {
+                let _ = release.recv_timeout(Duration::from_secs(5));
+            }
             Ok(self.accounts.clone())
         }
 
@@ -4191,12 +3258,34 @@ mod tests {
             })
         }
 
+        fn folder_uid_validity(
+            &mut self,
+            account: &str,
+            folder: &str,
+        ) -> Result<Option<u32>, String> {
+            let known = self
+                .folders
+                .get(account)
+                .is_some_and(|folders| folders.iter().any(|candidate| candidate.name == folder));
+            if known {
+                Ok(Some(1))
+            } else {
+                Err(format!("unknown folder: {account}/{folder}"))
+            }
+        }
+
         fn read_message(
             &mut self,
             account: &str,
             folder: &str,
             uid: u32,
         ) -> Result<MailMessageDetail, String> {
+            if let Some(started) = self.read_started.take() {
+                let _ = started.send(());
+            }
+            if let Some(release) = self.read_release.take() {
+                let _ = release.recv_timeout(Duration::from_secs(5));
+            }
             if let Some(raw) =
                 self.raw_messages
                     .get(&(account.to_string(), folder.to_string(), uid))
@@ -4237,8 +3326,39 @@ mod tests {
                 .cloned())
         }
 
+        fn execute_mutation_outcome(
+            &mut self,
+            action: &MailMutation,
+        ) -> Result<String, MailMutationError> {
+            let uncertain = self.mutation_error_after_release;
+            self.execute_mutation(action).map_err(|err| {
+                if uncertain {
+                    MailMutationError::UnknownOutcome(err)
+                } else {
+                    MailMutationError::Definite(err)
+                }
+            })
+        }
+
         fn execute_mutation(&mut self, action: &MailMutation) -> Result<String, String> {
+            if let Some(started) = self.mutation_started.take() {
+                let _ = started.send(());
+            }
+            if let Some(release) = self.mutation_release.take() {
+                let _ = release.recv_timeout(Duration::from_secs(5));
+            }
             self.mutations.push(action.clone());
+            if self.mutation_error_after_release {
+                return Err("synthetic uncertain result after dispatch".into());
+            }
+            if let MailMutation::SendMessage { subject, .. } = action {
+                if subject == "__browser_fail_500__" {
+                    return Err("synthetic backend failure after dispatch".into());
+                }
+                if subject == "__browser_delay_send__" {
+                    thread::sleep(Duration::from_millis(900));
+                }
+            }
             match action {
                 MailMutation::CreateFolder { account, name } => {
                     self.folders
@@ -4309,6 +3429,23 @@ mod tests {
                     .push(inline_attachments.to_vec());
             }
             self.execute_mutation_with_attachments(action, attachments)
+        }
+
+        fn execute_mutation_with_all_attachments_result(
+            &mut self,
+            action: &MailMutation,
+            attachments: &[PathBuf],
+            inline_attachments: &[AttachmentData],
+        ) -> Result<MailMutationSuccess, MailMutationError> {
+            let message = self
+                .execute_mutation_with_all_attachments(action, attachments, inline_attachments)
+                .map_err(MailMutationError::Definite)?;
+            Ok(MailMutationSuccess {
+                message,
+                copy_outcome: (self.sent_copy_unknown
+                    && matches!(action, MailMutation::SendMessage { .. }))
+                .then_some(MailCopyOutcome::Unknown),
+            })
         }
 
         fn save_draft_with_attachments(
@@ -4504,6 +3641,27 @@ mod tests {
         (server, mock)
     }
 
+    fn start_shared_test_server() -> (
+        MailWebServer,
+        Arc<Mutex<MockBackend>>,
+        Arc<Keyring>,
+        Arc<ManualClock>,
+        u64,
+    ) {
+        let mock = Arc::new(Mutex::new(MockBackend::sample()));
+        let backend_dyn: Arc<Mutex<dyn MailBackend>> = mock.clone();
+        let clock = Arc::new(ManualClock::default());
+        let keyring = Keyring::new_with_clock(clock.clone());
+        let generation = keyring.unlock(Unlocked {
+            key: SealKey::new("synthetic lifecycle passphrase", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("synthetic lifecycle passphrase".into()),
+        });
+        let server =
+            MailWebServer::start_shared(backend_dyn, None, Arc::clone(&keyring), generation)
+                .expect("start shared server");
+        (server, mock, keyring, clock, generation)
+    }
+
     fn wait_agent_state(server: &MailWebServer, predicate: impl Fn(&Value) -> bool) -> Value {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -4525,6 +3683,74 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(15));
         }
+    }
+
+    /// Manual development fixture for `target/mail-otp-remediation/web-development/browser-cdp.mjs`.
+    /// It is ignored by ordinary Cargo tests and serves only synthetic mail on a fresh loopback
+    /// port until the harness creates `stop` in `ROBOTOU_MAIL_WEB_FIXTURE_DIR`.
+    #[test]
+    #[ignore = "started explicitly by the Web Mail CDP development harness"]
+    fn browser_development_fixture_server() {
+        let fixture_dir = std::env::var("ROBOTOU_MAIL_WEB_FIXTURE_DIR")
+            .map(PathBuf::from)
+            .expect("ROBOTOU_MAIL_WEB_FIXTURE_DIR");
+        std::fs::create_dir_all(&fixture_dir).expect("create fixture directory");
+        let stop_path = fixture_dir.join("stop");
+        let _ = std::fs::remove_file(&stop_path);
+
+        let language = std::env::var("ROBOTOU_MAIL_WEB_FIXTURE_LANG")
+            .ok()
+            .and_then(|value| Lang::parse(&value))
+            .unwrap_or(Lang::En);
+        let mock = Arc::new(Mutex::new(MockBackend::sample()));
+        let backend_dyn: Arc<Mutex<dyn MailBackend>> = mock;
+        let provider = MockProvider::new(vec![
+            tool_turn(vec![(
+                "browser-confirmation",
+                "mail_create_folder",
+                json!({ "name": "BrowserFixtureFolder" }),
+            )]),
+            FakeReply::text(&["Synthetic action completed."]),
+        ]);
+        let session = MailAgentSession::with_provider(
+            test_agent_config(),
+            provider,
+            Arc::clone(&backend_dyn),
+        );
+        let keyring = Keyring::new();
+        let generation = keyring.unlock(Unlocked {
+            key: SealKey::new("synthetic browser fixture passphrase", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("synthetic browser fixture passphrase".into()),
+        });
+        let server = robotou_core::i18n::with_lang(language, || {
+            MailWebServer::start_shared(backend_dyn, Some(session), keyring, generation)
+                .expect("start browser fixture server")
+        });
+        let ready = json!({
+            "url": format!("{}/app?token={}", server.origin(), server.token()),
+            "origin": server.origin(),
+            "token": server.token(),
+            "locale": language.code(),
+        });
+        std::fs::write(
+            fixture_dir.join("ready.json"),
+            serde_json::to_vec_pretty(&ready).unwrap(),
+        )
+        .expect("write fixture readiness");
+        println!("ROBOTOU_MAIL_WEB_FIXTURE={ready}");
+
+        let timeout = std::env::var("ROBOTOU_MAIL_WEB_FIXTURE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(180);
+        let deadline = Instant::now() + Duration::from_secs(timeout);
+        while !stop_path.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            stop_path.exists(),
+            "browser fixture timed out before stop signal"
+        );
     }
 
     #[test]
@@ -4601,6 +3827,522 @@ mod tests {
     }
 
     #[test]
+    fn shared_activity_uses_server_time_and_background_reads_do_not_extend_idle() {
+        let (server, _mock, keyring, clock, generation) = start_shared_test_server();
+        let token = server.token();
+
+        clock.advance(Duration::from_secs(9 * 60 + 59));
+        let background = raw_request(
+            server.addr(),
+            "GET",
+            "/api/state",
+            &[("X-Robotou-Token", token)],
+            None,
+        );
+        assert_eq!(background.status, 200);
+        clock.advance(Duration::from_secs(2));
+        assert!(keyring.lock_if_idle(Duration::from_secs(10 * 60)).is_some());
+
+        let locked = raw_request(
+            server.addr(),
+            "GET",
+            "/api/state",
+            &[("X-Robotou-Token", token)],
+            None,
+        );
+        assert_eq!(locked.status, 200);
+        assert_eq!(locked.json()["locked"], true);
+        assert_eq!(locked.json()["backend_released"], true);
+
+        let stale_activity = serde_json::to_vec(&json!({ "generation": generation })).unwrap();
+        let rejected = raw_request(
+            server.addr(),
+            "POST",
+            "/api/activity",
+            &[("X-Robotou-Token", token)],
+            Some(&stale_activity),
+        );
+        assert_eq!(rejected.status, 423);
+    }
+
+    #[test]
+    fn genuine_web_activity_atomically_extends_only_its_current_generation() {
+        let (server, _mock, keyring, clock, generation) = start_shared_test_server();
+        let activity = serde_json::to_vec(&json!({ "generation": generation })).unwrap();
+
+        clock.advance(Duration::from_secs(9 * 60));
+        let accepted = raw_request(
+            server.addr(),
+            "POST",
+            "/api/activity",
+            &[("X-Robotou-Token", server.token())],
+            Some(&activity),
+        );
+        assert_eq!(accepted.status, 200);
+        clock.advance(Duration::from_secs(9 * 60));
+        assert_eq!(keyring.lock_if_idle(Duration::from_secs(10 * 60)), None);
+
+        keyring.lock();
+        let new_generation = keyring.unlock(Unlocked {
+            key: SealKey::new("fresh synthetic passphrase", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("fresh synthetic passphrase".into()),
+        });
+        assert_ne!(new_generation, generation);
+        let rejected = raw_request(
+            server.addr(),
+            "POST",
+            "/api/activity",
+            &[("X-Robotou-Token", server.token())],
+            Some(&activity),
+        );
+        assert_eq!(rejected.status, 423);
+        assert!(keyring.is_generation_unlocked(new_generation));
+    }
+
+    #[test]
+    fn activity_admission_does_not_wait_behind_stalled_mailbox_io() {
+        let (server, mock, keyring, clock, generation) = start_shared_test_server();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        {
+            let mut backend = mock.lock().unwrap();
+            backend.state_started = Some(started_tx);
+            backend.state_release = Some(release_rx);
+        }
+        clock.advance(Duration::from_secs(9 * 60));
+        let addr = server.addr();
+        let token = server.token().to_string();
+        let stalled = thread::spawn(move || {
+            raw_request(
+                addr,
+                "GET",
+                "/api/state",
+                &[("X-Robotou-Token", &token)],
+                None,
+            )
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let activity = serde_json::to_vec(&json!({ "generation": generation })).unwrap();
+        let accepted = raw_request(
+            server.addr(),
+            "POST",
+            "/api/activity",
+            &[("X-Robotou-Token", server.token())],
+            Some(&activity),
+        );
+        assert_eq!(accepted.status, 200);
+        clock.advance(Duration::from_secs(9 * 60));
+        assert_eq!(keyring.lock_if_idle(Duration::from_secs(10 * 60)), None);
+
+        release_tx.send(()).unwrap();
+        assert_eq!(stalled.join().unwrap().status, 200);
+    }
+
+    #[test]
+    fn queued_web_backend_work_is_rejected_before_dispatch_after_generation_change() {
+        let (server, mock, keyring, _clock, _generation) = start_shared_test_server();
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *FOLDER_CREATE_DISPATCH_HOOK.lock().unwrap() = Some(ScopedTestHook {
+            token: server.token().to_string(),
+            reached: reached_tx,
+            release: release_rx,
+        });
+        let addr = server.addr();
+        let token = server.token().to_string();
+        let body = serde_json::to_vec(&json!({
+            "account": "me@example.com",
+            "name": "NeverCreated"
+        }))
+        .unwrap();
+        let request = thread::spawn(move || {
+            raw_request(
+                addr,
+                "POST",
+                "/api/folder/create",
+                &[("X-Robotou-Token", &token)],
+                Some(&body),
+            )
+        });
+        reached_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("request reached the mutation-dispatch generation check");
+        keyring.lock();
+        release_tx.send(()).unwrap();
+
+        let response = request.join().unwrap();
+        assert_eq!(response.status, 423, "{}", response.text());
+        assert!(mock.lock().unwrap().mutations.is_empty());
+    }
+
+    #[test]
+    fn started_web_mutation_reports_unknown_after_generation_invalidation() {
+        let (server, mock, keyring, _clock, _generation) = start_shared_test_server();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        {
+            let mut backend = mock.lock().unwrap();
+            backend.mutation_started = Some(started_tx);
+            backend.mutation_release = Some(release_rx);
+        }
+        let addr = server.addr();
+        let token = server.token().to_string();
+        let body = serde_json::to_vec(&json!({
+            "account": "me@example.com",
+            "name": "MayExist"
+        }))
+        .unwrap();
+        let request = thread::spawn(move || {
+            raw_request(
+                addr,
+                "POST",
+                "/api/folder/create",
+                &[("X-Robotou-Token", &token)],
+                Some(&body),
+            )
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        keyring.lock();
+        release_tx.send(()).unwrap();
+
+        let response = request.join().unwrap();
+        assert_eq!(response.status, 423);
+        assert!(response.text().contains("outcome may be unknown"));
+        assert_eq!(response.json()["code"], "mutation_outcome_unknown");
+        assert_eq!(mock.lock().unwrap().mutations.len(), 1);
+    }
+
+    #[test]
+    fn agent_mutation_outcome_survives_web_lock_as_unknown() {
+        let backend = Arc::new(Mutex::new(MockBackend::sample()));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        {
+            let mut guard = backend.lock().unwrap();
+            guard.mutation_started = Some(started_tx);
+            guard.mutation_release = Some(release_rx);
+            guard.mutation_error_after_release = true;
+        }
+        let backend_dyn: Arc<Mutex<dyn MailBackend>> = backend;
+        let mut agent = MailAgentSession::new(test_agent_config(), Arc::clone(&backend_dyn));
+        agent.seed_controls_for_test();
+        let action_id = agent.pending_action().unwrap().id.clone();
+        let keyring = Keyring::new();
+        let generation = keyring.unlock(Unlocked {
+            key: SealKey::new("web agent lock outcome", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("web agent lock outcome".into()),
+        });
+        let server =
+            MailWebServer::start_shared(backend_dyn, Some(agent), Arc::clone(&keyring), generation)
+                .unwrap();
+        let approve = serde_json::to_vec(&json!({ "action_id": action_id })).unwrap();
+        assert_eq!(
+            raw_request(
+                server.addr(),
+                "POST",
+                "/api/agent/approve",
+                &[("X-Robotou-Token", server.token())],
+                Some(&approve),
+            )
+            .status,
+            200
+        );
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            raw_request(
+                server.addr(),
+                "POST",
+                "/api/lock",
+                &[("X-Robotou-Token", server.token())],
+                Some(b"{}"),
+            )
+            .status,
+            200
+        );
+        release_tx.send(()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let state = raw_request(
+                server.addr(),
+                "GET",
+                "/api/state",
+                &[("X-Robotou-Token", server.token())],
+                None,
+            );
+            if state.json()["mutation_outcomes"][0]["code"] == "unknown" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "mutation outcome remained pending after lock"
+            );
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn delayed_sse_snapshot_is_redacted_after_generation_invalidation() {
+        let backend = Arc::new(Mutex::new(MockBackend::sample()));
+        let backend_dyn: Arc<Mutex<dyn MailBackend>> = backend;
+        let mut agent = MailAgentSession::new(test_agent_config(), Arc::clone(&backend_dyn));
+        agent.seed_controls_for_test();
+        let keyring = Keyring::new();
+        let generation = keyring.unlock(Unlocked {
+            key: SealKey::new("private delayed SSE", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("private delayed SSE".into()),
+        });
+        let server =
+            MailWebServer::start_shared(backend_dyn, Some(agent), Arc::clone(&keyring), generation)
+                .unwrap();
+        assert!(
+            serde_json::to_string(&server.state().lock().unwrap().agent_snapshot())
+                .unwrap()
+                .contains("fixture@example.com")
+        );
+        let (prepared_tx, prepared_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *SSE_SNAPSHOT_PREPARED_HOOK.lock().unwrap() = Some(ScopedTestHook {
+            token: server.token().to_string(),
+            reached: prepared_tx,
+            release: release_rx,
+        });
+        let addr = server.addr();
+        let token = server.token().to_string();
+        let request = thread::spawn(move || {
+            raw_request(
+                addr,
+                "GET",
+                "/api/agent/events?once=1",
+                &[("X-Robotou-Token", &token)],
+                None,
+            )
+        });
+        prepared_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("private SSE snapshot was prepared");
+        keyring.lock();
+        release_tx.send(()).unwrap();
+
+        let response = request.join().unwrap();
+        assert_eq!(response.status, 200);
+        let body = response.text();
+        assert!(body.contains("event: locked"), "{body}");
+        assert!(!body.contains("event: snapshot"), "{body}");
+        assert!(!body.contains("fixture@example.com"), "{body}");
+        assert!(!body.contains("draft@example.com"), "{body}");
+    }
+
+    #[test]
+    fn tui_lock_publication_does_not_wait_for_stalled_web_state() {
+        let (server, mock, keyring, _clock, _generation) = start_shared_test_server();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        {
+            let mut backend = mock.lock().unwrap();
+            backend.state_started = Some(started_tx);
+            backend.state_release = Some(release_rx);
+        }
+        let addr = server.addr();
+        let token = server.token().to_string();
+        let request = thread::spawn(move || {
+            raw_request(
+                addr,
+                "GET",
+                "/api/state",
+                &[("X-Robotou-Token", &token)],
+                None,
+            )
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let state = server.state();
+        keyring.lock();
+        thread::scope(|scope| {
+            let (returned_tx, returned_rx) = std::sync::mpsc::channel();
+            let server_ref = &server;
+            scope.spawn(move || {
+                server_ref.lock_session();
+                returned_tx.send(()).unwrap();
+            });
+            let prompt = returned_rx.recv_timeout(Duration::from_millis(100));
+            release_tx.send(()).unwrap();
+            prompt.expect("lock_session must not wait for stalled backend I/O");
+        });
+        assert!(server.is_locked());
+        let response = request.join().unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.json()["locked"], true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if state.lock().unwrap().backend_released {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "async lock cleanup did not finish"
+            );
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn generation_invalidation_redacts_a_late_state_response() {
+        let (server, mock, keyring, _clock, _generation) = start_shared_test_server();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        {
+            let mut backend = mock.lock().unwrap();
+            backend.state_started = Some(started_tx);
+            backend.state_release = Some(release_rx);
+        }
+
+        let addr = server.addr();
+        let token = server.token().to_string();
+        let request = thread::spawn(move || {
+            raw_request(
+                addr,
+                "GET",
+                "/api/state",
+                &[("X-Robotou-Token", &token)],
+                None,
+            )
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        keyring.lock();
+        release_tx.send(()).unwrap();
+
+        let response = request.join().unwrap();
+        assert_eq!(
+            response.status, 200,
+            "the retained shell gets a redacted state"
+        );
+        let body = response.json();
+        assert_eq!(body["locked"], true);
+        assert_eq!(body["accounts"], json!([]));
+        assert_eq!(body["active_account"], Value::Null);
+        assert_eq!(body["active_folder"], Value::Null);
+        assert_eq!(body["agent"], Value::Null);
+        assert!(!response.text().contains("me@example.com"));
+    }
+
+    #[test]
+    fn generation_invalidation_rejects_a_late_private_read_and_releases_backend() {
+        let (server, mock, keyring, _clock, _generation) = start_shared_test_server();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        {
+            let mut backend = mock.lock().unwrap();
+            backend.read_started = Some(started_tx);
+            backend.read_release = Some(release_rx);
+        }
+
+        let addr = server.addr();
+        let token = server.token().to_string();
+        let request = thread::spawn(move || {
+            raw_request(
+                addr,
+                "GET",
+                "/api/message?account=me@example.com&folder=INBOX&uid=10",
+                &[("X-Robotou-Token", &token)],
+                None,
+            )
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        keyring.lock();
+        release_tx.send(()).unwrap();
+
+        let response = request.join().unwrap();
+        assert_eq!(response.status, 423);
+        assert!(!response.text().contains("Project Launch"));
+        let state = server.state();
+        let state = state.lock().unwrap();
+        assert!(state.is_locked());
+        assert!(state.backend_released);
+    }
+
+    #[test]
+    fn web_explicit_lock_invalidates_generation_before_a_blocked_read_finishes() {
+        let (server, mock, keyring, _clock, generation) = start_shared_test_server();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        {
+            let mut backend = mock.lock().unwrap();
+            backend.read_started = Some(started_tx);
+            backend.read_release = Some(release_rx);
+        }
+
+        let addr = server.addr();
+        let read_token = server.token().to_string();
+        let read = thread::spawn(move || {
+            raw_request(
+                addr,
+                "GET",
+                "/api/message?account=me@example.com&folder=INBOX&uid=10",
+                &[("X-Robotou-Token", &read_token)],
+                None,
+            )
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let lock_addr = server.addr();
+        let lock_token = server.token().to_string();
+        let lock = thread::spawn(move || {
+            raw_request(
+                lock_addr,
+                "POST",
+                "/api/lock",
+                &[("X-Robotou-Token", &lock_token)],
+                Some(b"{}"),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while keyring.is_generation_unlocked(generation) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !keyring.is_generation_unlocked(generation),
+            "Web lock must invalidate the shared generation without waiting for the read"
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(read.join().unwrap().status, 423);
+        assert_eq!(lock.join().unwrap().status, 200);
+    }
+
+    #[test]
+    fn web_explicit_lock_holds_remembered_credentials_and_retains_locked_shell() {
+        let (server, _mock, keyring, _clock, _generation) = start_shared_test_server();
+        let store = Arc::new(MemoryStore::default());
+        store.save("synthetic lifecycle passphrase").unwrap();
+        keyring.set_store(store);
+
+        let locked = raw_request(
+            server.addr(),
+            "POST",
+            "/api/lock",
+            &[("X-Robotou-Token", server.token())],
+            Some(b"{}"),
+        );
+        assert_eq!(locked.status, 200);
+        assert_eq!(keyring.recall_state(), robotou_otp::Recall::Held);
+        assert!(keyring.get().0.is_none());
+        assert!(server.is_running(), "locked shell stays reachable");
+
+        let state = raw_request(
+            server.addr(),
+            "GET",
+            "/api/state",
+            &[("X-Robotou-Token", server.token())],
+            None,
+        );
+        assert_eq!(state.status, 200);
+        assert_eq!(state.json()["locked"], true);
+        assert_eq!(state.json()["backend_released"], true);
+        assert!(!keyring.recall(Vec::new()), "hold forbids implicit recall");
+    }
+
+    #[test]
     fn app_page_serves_full_spa_with_security_headers_and_sandboxed_iframe() {
         let (server, _) = start_test_server(vec![]);
 
@@ -4608,7 +4350,7 @@ mod tests {
         let unauth = raw_request(server.addr(), "GET", "/app", &[], None);
         assert_eq!(unauth.status, 401);
 
-        // /app?token=... -> 200 with full Left + Center Top/Bottom SPA
+        // /app?token=... -> 200 with independent tree, list, reader/composer and Agent regions.
         let r = raw_request(
             server.addr(),
             "GET",
@@ -4627,9 +4369,47 @@ mod tests {
         assert!(html.contains("allow-popups allow-popups-to-escape-sandbox"));
         assert!(html.contains("/api/message/html"));
         assert!(html.contains("Open Agent Draft"));
+        assert!(html.contains("class=\"mail-grid\""));
+        assert!(html.contains("class=\"tree-pane\""));
+        assert!(html.contains("class=\"message-pane\""));
+        assert!(html.contains("class=\"center\""));
+        assert!(html.contains("/api/folders?account="));
+        assert!(!html.contains("__ROBOTOU_I18N_JSON__"));
+        assert!(!html.contains("__ROBOTOU_LOCALE_JSON__"));
+        assert!(!html.contains("__ROBOTOU_HTML_LANG__"));
         // Must not embed external CDN script/style links.
         assert!(!html.contains("https://cdn."));
         assert!(!html.contains("http://cdn."));
+    }
+
+    #[test]
+    fn app_page_captures_each_selected_locale_without_changing_global_language() {
+        use robotou_core::i18n::{current, with_lang, Lang};
+
+        let before = current();
+        for (lang, phrase) in [
+            (Lang::En, "Accounts and folders"),
+            (Lang::ZhCn, "账户与文件夹"),
+            (Lang::Ja, "アカウントとフォルダー"),
+        ] {
+            let (server, _) = with_lang(lang, || start_test_server(vec![]));
+            let page = raw_request(
+                server.addr(),
+                "GET",
+                &format!("/app?token={}", server.token()),
+                &[],
+                None,
+            );
+            assert_eq!(page.status, 200);
+            let html = page.text();
+            assert!(html.contains(&format!("const WEB_LOCALE = \"{}\"", lang.code())));
+            assert!(
+                html.contains(phrase),
+                "{} page dictionary: {html}",
+                lang.code()
+            );
+        }
+        assert_eq!(current(), before);
     }
 
     #[test]
@@ -4715,7 +4495,31 @@ mod tests {
         let st_json = st.json();
         assert_eq!(st_json["locked"], false);
         assert_eq!(st_json["active_account"], "me@example.com");
-        assert_eq!(st_json["folders"].as_array().unwrap().len(), 3);
+        assert_eq!(st_json["folders"].as_array().unwrap().len(), 4);
+
+        // GET /api/folders is read-only and can expand an account without switching the active
+        // reading target.
+        let folders = raw_request(
+            server.addr(),
+            "GET",
+            "/api/folders?account=me@example.com",
+            &[("X-Robotou-Token", tok)],
+            None,
+        );
+        assert_eq!(folders.status, 200);
+        assert_eq!(folders.json()["folders"].as_array().unwrap().len(), 4);
+        let state_after_folders = raw_request(
+            server.addr(),
+            "GET",
+            "/api/state",
+            &[("X-Robotou-Token", tok)],
+            None,
+        );
+        assert_eq!(
+            state_after_folders.json()["active_account"],
+            "me@example.com"
+        );
+        assert_eq!(state_after_folders.json()["active_folder"], "INBOX");
 
         // GET /api/messages (threaded=1)
         let list = raw_request(
@@ -4730,6 +4534,11 @@ mod tests {
         assert_eq!(list_json["messages"].as_array().unwrap().len(), 2);
         assert_eq!(list_json["threads"].as_array().unwrap().len(), 1);
         assert_eq!(list_json["unread_count"], 1);
+        assert_eq!(list_json["messages"][0]["preview"]["state"], "available");
+        assert_eq!(
+            list_json["messages"][0]["preview"]["text"],
+            "Real launch preview"
+        );
 
         // POST /api/search
         let search_body = serde_json::to_vec(&json!({
@@ -4771,6 +4580,40 @@ mod tests {
             .filter_map(|a| a["name"].as_str())
             .collect();
         assert!(att_names.contains(&"notes.txt"), "{att_names:?}");
+
+        // Reader resources are bound to the list's UIDVALIDITY, so a reused UID cannot read a
+        // different mailbox generation.
+        for path in [
+            "/api/message?account=me@example.com&folder=INBOX&uid=10&uid_validity=999",
+            "/api/message/html?account=me@example.com&folder=INBOX&uid=10&uid_validity=999&pictures=0",
+            "/api/attachment?account=me@example.com&folder=INBOX&uid=10&uid_validity=999&index=1",
+        ] {
+            let stale = raw_request(
+                server.addr(),
+                "GET",
+                path,
+                &[("X-Robotou-Token", tok)],
+                None,
+            );
+            assert_eq!(stale.status, 409, "stale reader resource: {path}");
+        }
+        let offscreen_read = raw_request(
+            server.addr(),
+            "GET",
+            "/api/message?account=me@example.com&folder=Archive&uid=10&uid_validity=1",
+            &[("X-Robotou-Token", tok)],
+            None,
+        );
+        assert_eq!(offscreen_read.status, 200);
+        assert_eq!(offscreen_read.json()["subject"], "Archived identity");
+        let after_offscreen = raw_request(
+            server.addr(),
+            "GET",
+            "/api/state",
+            &[("X-Robotou-Token", tok)],
+            None,
+        );
+        assert_eq!(after_offscreen.json()["active_folder"], "INBOX");
 
         // POST /api/draft/save (with base64 attachment)
         let draft_body = serde_json::to_vec(&json!({
@@ -4819,6 +4662,46 @@ mod tests {
             guard.recorded_attachments,
             vec![vec!["hello.txt".to_string()]]
         );
+    }
+
+    #[test]
+    fn web_send_returns_structured_sent_copy_unknown_success() {
+        let (server, mock) = start_test_server(Vec::new());
+        mock.lock().unwrap().sent_copy_unknown = true;
+        let body = serde_json::to_vec(&json!({
+            "to": "alice@example.com",
+            "subject": "Partial",
+            "body": "Sent"
+        }))
+        .unwrap();
+        let response = raw_request(
+            server.addr(),
+            "POST",
+            "/api/send",
+            &[("X-Robotou-Token", server.token())],
+            Some(&body),
+        );
+
+        assert_eq!(response.status, 200);
+        let json = response.json();
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["copy_outcome"], "unknown");
+    }
+
+    #[test]
+    fn unknown_mutation_response_has_stable_code_and_retry_blocking_status() {
+        let response = HttpResponse::mutation_error(MailMutationError::UnknownOutcome(
+            "the operation may have completed".into(),
+        ));
+        assert_eq!(response.status, 500);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["code"], "mutation_outcome_unknown");
+        assert_eq!(body["error"], "the operation may have completed");
+
+        let definite = HttpResponse::mutation_error(MailMutationError::Definite("refused".into()));
+        assert_eq!(definite.status, 500);
+        let body: Value = serde_json::from_slice(&definite.body).unwrap();
+        assert!(body.get("code").is_none());
     }
 
     #[test]
@@ -5175,7 +5058,7 @@ mod tests {
         );
         assert_eq!(mock.lock().unwrap().mutations.len(), 7);
 
-        // POST /api/lock locks vault, clears Agent state, and stops the web server cleanly.
+        // POST /api/lock locks vault, clears Agent/backend state, and retains a locked shell.
         assert_eq!(
             raw_request(
                 server.addr(),
@@ -5188,37 +5071,27 @@ mod tests {
             200
         );
         assert!(server.is_locked());
-        assert!(!server.is_running());
+        assert!(server.is_running());
         assert!(server.state().lock().unwrap().is_locked());
+        assert!(server.state().lock().unwrap().backend_released);
 
-        // Any subsequent request is either rejected with 423/503 or refused once accept loop exits.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            match TcpStream::connect_timeout(&server.addr(), Duration::from_millis(50)) {
-                Err(_) => break,
-                Ok(mut s) => {
-                    let req = format!(
-                        "GET /api/messages?folder=INBOX HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Robotou-Token: {tok}\r\nConnection: close\r\n\r\n",
-                        server.port()
-                    );
-                    let _ = s.write_all(req.as_bytes());
-                    let mut buf = Vec::new();
-                    let _ = s.read_to_end(&mut buf);
-                    if !buf.is_empty() {
-                        let text = String::from_utf8_lossy(&buf);
-                        assert!(
-                            text.contains("423 Locked") || text.contains("503 Service Unavailable"),
-                            "locked server must never serve 200: {text}"
-                        );
-                    }
-                    thread::sleep(Duration::from_millis(20));
-                }
-            }
-        }
-        assert!(
-            TcpStream::connect_timeout(&server.addr(), Duration::from_millis(100)).is_err(),
-            "locked server should stop listening"
+        let rejected = raw_request(
+            server.addr(),
+            "GET",
+            "/api/messages?folder=INBOX",
+            &[("X-Robotou-Token", tok)],
+            None,
         );
+        assert_eq!(rejected.status, 423);
+        let retained = raw_request(
+            server.addr(),
+            "GET",
+            "/api/state",
+            &[("X-Robotou-Token", tok)],
+            None,
+        );
+        assert_eq!(retained.status, 200);
+        assert_eq!(retained.json()["locked"], true);
     }
 
     #[test]
@@ -5243,8 +5116,24 @@ mod tests {
             state.lock().unwrap().is_locked(),
             "dropping server must lock state and clear Agent session"
         );
-        // After drop, accepting thread has joined and port is no longer listening.
-        assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err());
+        // After drop, accepting thread has joined and the address can be rebound. Parallel tests
+        // may briefly receive the same ephemeral port, so wait for that unrelated listener too.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match TcpListener::bind(addr) {
+                Ok(listener) => {
+                    drop(listener);
+                    break;
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AddrInUse
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("released Web Mail address did not become bindable: {error}"),
+            }
+        }
     }
 
     #[test]
@@ -5260,20 +5149,42 @@ mod tests {
 
         // Reader actions bind strictly to activeMessage's account/folder/uid, not activeFolder.
         assert!(SPA_HTML.contains("const msg = state.activeMessage;"));
-        assert!(
-            SPA_HTML.contains("const msgTarget = { account: msg.account, folder: msg.folder };")
-        );
+        assert!(SPA_HTML.contains(
+            "const msgTarget = { account: msg.account, folder: msg.folder, uidValidity: msg.uidValidity };"
+        ));
         assert!(SPA_HTML.contains("isDraftsFolder(msg.folder)"));
         assert!(SPA_HTML.contains("setFlags([msg.uid], false, null, msgTarget)"));
         assert!(SPA_HTML.contains("setFlags([msg.uid], null, true, msgTarget)"));
         assert!(SPA_HTML.contains("promptMove([msg.uid], msgTarget)"));
         assert!(SPA_HTML.contains("deleteMessages([msg.uid], false, msgTarget)"));
-        assert!(SPA_HTML.contains("openMessage(m.uid, msg.account, msg.folder)"));
+        assert!(SPA_HTML.contains("openMessage(m.uid, msg.account, msg.folder, msg.uidValidity)"));
+        let activate_folder = SPA_HTML
+            .split_once("async function activateFolder(account, folder) {")
+            .and_then(|(_, rest)| rest.split_once("function renderAccountTree()"))
+            .map(|(body, _)| body)
+            .expect("activateFolder source");
+        assert!(!activate_folder.contains("state.activeMessage = null;"));
+        assert!(!activate_folder.contains("state.currentThread = null;"));
+        assert!(SPA_HTML.contains("uid_validity: target && target.uidValidity"));
+        assert!(SPA_HTML.contains("validityChanged"));
+        assert!(SPA_HTML.contains("uid_validity: String(uidValidity)"));
+        assert!(SPA_HTML.contains("uid_validity: String(msg.uidValidity)"));
 
         // Editing drafts preserves Bcc and attachments, and repeated saves update replace_uid.
         assert!(SPA_HTML.contains("bcc: (msg.bcc || []).join(', ')"));
-        assert!(SPA_HTML.contains("if (res.uid) targetCompose.replace_uid = res.uid;"));
+        assert!(SPA_HTML.contains("targetCompose.replace_uid = res.uid;"));
+        assert!(SPA_HTML.contains("account: submittedAccount"));
         assert!(SPA_HTML.contains("if (state.draftSaving)"));
+        assert!(SPA_HTML.contains("beforeunload"));
+        assert!(SPA_HTML.contains("!e.isComposing && e.keyCode !== 229"));
+        assert!(SPA_HTML.contains("['keydown', 'input', 'paste', 'click', 'pointerdown', 'wheel', 'touchstart', 'touchmove']"));
+        assert!(!SPA_HTML.contains("'scroll']"));
+        assert!(SPA_HTML.contains(
+            "error.transport || error.stale || error.invalidResponse || error.status === 423 || error.status >= 500"
+        ));
+        assert!(SPA_HTML.contains(
+            "if (!state.mutationUnknown) setServiceStatus(t('Local service connected. Account status available.'), '');"
+        ));
     }
 
     #[test]

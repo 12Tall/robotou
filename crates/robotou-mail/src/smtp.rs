@@ -226,8 +226,11 @@ pub fn send(
     conn.stream()
         .write_all(&data_bytes(message))
         .and_then(|_| conn.stream().flush())
-        .map_err(|e| MailError::Smtp(format!("writing: {e}")))?;
-    let done = conn.read()?;
+        .map_err(|e| MailError::Smtp(format!("writing: {e}")))
+        .map_err(|error| MailError::unknown_outcome("send message", error))?;
+    let done = conn
+        .read()
+        .map_err(|error| MailError::unknown_outcome("send message", error))?;
     if done.code != 250 {
         return Err(MailError::Smtp(format!(
             "the message was refused: {} {}",

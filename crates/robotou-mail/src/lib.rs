@@ -22,7 +22,9 @@ use zeroize::Zeroizing;
 
 pub use account::{Account, Auth};
 pub use compose::{AttachmentData, ComposeError, Draft};
-pub use message::{diff_new_unread, matches_summary, Message, SearchFilter, Summary};
+pub use message::{
+    diff_new_unread, matches_summary, Message, MessagePreview, PreviewState, SearchFilter, Summary,
+};
 pub use thread::{group_threads, ThreadGroup};
 pub use vault::{Vault, VaultError};
 pub use worker::{Reply, Request, Worker};
@@ -37,10 +39,23 @@ pub enum MailError {
     SignIn(String),
     #[error("IMAP: {0}")]
     Imap(String),
+    /// A mutating IMAP command was dispatched, but no definitive completion or refusal arrived.
+    #[error("IMAP: {0}")]
+    ImapOutcomeUncertain(String),
+    /// An earlier step in a compound IMAP mutation was acknowledged before a later step failed.
+    #[error("IMAP mutation partially completed: {0}")]
+    ImapMutationPartiallyCompleted(String),
     #[error("the mailbox changed; refresh it and try again")]
     MailboxChanged,
     #[error("SMTP: {0}")]
     Smtp(String),
+    /// A mutation may have completed, but its acknowledgement was lost. It must not be retried
+    /// automatically because doing so could apply it twice.
+    #[error("the {operation} outcome is unknown: {detail}")]
+    UnknownOutcome {
+        operation: &'static str,
+        detail: String,
+    },
     #[error("{0}")]
     OAuth(String),
     #[error("{0}")]
@@ -48,18 +63,20 @@ pub enum MailError {
 }
 
 impl MailError {
+    pub(crate) fn unknown_outcome(operation: &'static str, error: impl std::fmt::Display) -> Self {
+        Self::UnknownOutcome {
+            operation,
+            detail: error.to_string(),
+        }
+    }
+
     /// Whether a new connection may help: the old one broke or timed out.
     pub fn is_connection(&self) -> bool {
-        match self {
-            MailError::Io(_) => true,
-            MailError::Imap(text) => {
-                let lower = text.to_ascii_lowercase();
-                ["connection", "broken pipe", "timed out", "eof", "bye"]
-                    .iter()
-                    .any(|w| lower.contains(w))
-            }
-            _ => false,
-        }
+        matches!(self, MailError::Io(_) | MailError::ImapOutcomeUncertain(_))
+    }
+
+    pub fn is_unknown_outcome(&self) -> bool {
+        matches!(self, MailError::UnknownOutcome { .. })
     }
 }
 

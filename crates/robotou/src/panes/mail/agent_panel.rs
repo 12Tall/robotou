@@ -11,8 +11,10 @@ use robotou_core::i18n::tr;
 
 use crate::mail_agent::{
     AccountRenewedCallback, ComposedDraft, MailAgentConfig, MailAgentSession, MailBackend,
-    MailChatItem, Risk, SessionStatus, WorkerMailBackend,
+    MailChatItem, MutationOutcomeCode, MutationOutcomeTracker, Risk, SessionStatus,
+    WorkerMailBackend,
 };
+use robotou_otp::Keyring;
 
 pub(super) enum AgentPanelAction {
     Handled,
@@ -36,6 +38,7 @@ pub(super) struct MailAgentPanel {
 }
 
 impl MailAgentPanel {
+    #[cfg(test)]
     pub(super) fn new(
         accounts: Vec<robotou_mail::account::Account>,
         on_account_renewed: Option<AccountRenewedCallback>,
@@ -50,8 +53,38 @@ impl MailAgentPanel {
         Self::with_session_inner(MailAgentSession::new(config, backend))
     }
 
+    pub(super) fn new_bound(
+        accounts: Vec<robotou_mail::account::Account>,
+        on_account_renewed: Option<AccountRenewedCallback>,
+        keyring: Arc<Keyring>,
+        generation: u64,
+        outcomes: MutationOutcomeTracker,
+    ) -> Self {
+        let config = MailAgentConfig::from_user_config()
+            .expect("mail agent configuration was validated at startup");
+        let mut worker_backend = WorkerMailBackend::new(accounts, None)
+            .with_generation(Arc::clone(&keyring), generation);
+        if let Some(cb) = on_account_renewed {
+            worker_backend = worker_backend.with_on_account_renewed(cb);
+        }
+        let backend: Arc<Mutex<dyn MailBackend>> = Arc::new(Mutex::new(worker_backend));
+        let session = MailAgentSession::new(config, backend);
+        Self::with_bound_session(session, keyring, generation, outcomes)
+    }
+
     #[cfg(test)]
     pub(super) fn with_session(session: MailAgentSession) -> Self {
+        Self::with_session_inner(session)
+    }
+
+    pub(super) fn with_bound_session(
+        mut session: MailAgentSession,
+        keyring: Arc<Keyring>,
+        generation: u64,
+        outcomes: MutationOutcomeTracker,
+    ) -> Self {
+        session.bind_generation(keyring, generation);
+        session.retain_mutation_outcomes_in(outcomes);
         Self::with_session_inner(session)
     }
 
@@ -116,8 +149,14 @@ impl MailAgentPanel {
         self.session.last_draft()
     }
 
-    pub(super) fn render(&mut self, area: Rect, buf: &mut Buffer, pane_focused: bool) {
-        self.last_area = area;
+    pub(super) fn render(
+        &mut self,
+        area: Rect,
+        origin: (u16, u16),
+        buf: &mut Buffer,
+        pane_focused: bool,
+    ) {
+        self.last_area = local_rect(area, origin);
         self.approve_rect = None;
         self.reject_rect = None;
         self.load_draft_rect = None;
@@ -135,16 +174,22 @@ impl MailAgentPanel {
         };
         let hint = tr("[Ctrl+G] hide");
         let mut header = format!("─ {} ─ [{}]", tr("Mail Agent"), status);
-        let hint_width = hint.chars().count() as u16;
+        let hint_width = robotou_core::cells::width(hint) as u16;
         if self.session.last_draft().is_some() {
             let chip = tr("[Ctrl+O] Load draft");
-            if header.chars().count() + chip.chars().count() + hint.chars().count() + 2
+            if robotou_core::cells::width(&header)
+                + robotou_core::cells::width(chip)
+                + robotou_core::cells::width(hint)
+                + 2
                 <= area.width as usize
             {
                 header.push(' ');
-                let x = area.x + header.chars().count() as u16;
+                let x = area.x + robotou_core::cells::width(&header) as u16;
                 header.push_str(chip);
-                self.load_draft_rect = Some(Rect::new(x, area.y, chip.chars().count() as u16, 1));
+                self.load_draft_rect = Some(local_rect(
+                    Rect::new(x, area.y, robotou_core::cells::width(chip) as u16, 1),
+                    origin,
+                ));
             }
         }
         buf.set_line(area.x, area.y, &Line::styled(header, bold), area.width);
@@ -216,12 +261,15 @@ impl MailAgentPanel {
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
             );
-            self.approve_rect = Some(Rect::new(area.x, bottom, approve.chars().count() as u16, 1));
-            self.reject_rect = Some(Rect::new(
-                area.x + approve.chars().count() as u16 + 3,
-                bottom,
-                reject.chars().count() as u16,
-                1,
+            let approve_width = robotou_core::cells::width(approve) as u16;
+            let reject_width = robotou_core::cells::width(reject) as u16;
+            self.approve_rect = Some(local_rect(
+                Rect::new(area.x, bottom, approve_width, 1),
+                origin,
+            ));
+            self.reject_rect = Some(local_rect(
+                Rect::new(area.x + approve_width + 3, bottom, reject_width, 1),
+                origin,
             ));
         } else {
             let available = area.width.saturating_sub(2) as usize;
@@ -244,6 +292,32 @@ impl MailAgentPanel {
 
     fn transcript_lines(&self, width: usize) -> Vec<Line<'static>> {
         let mut out = Vec::new();
+        for outcome in self.session.mutation_outcome_tracker().snapshot() {
+            let code = match outcome.code {
+                MutationOutcomeCode::Pending => tr("pending"),
+                MutationOutcomeCode::Succeeded => tr("succeeded"),
+                MutationOutcomeCode::DefinitivelyRejected => tr("not completed"),
+                MutationOutcomeCode::Unknown => tr("unknown"),
+            };
+            let action = outcome_action_label(&outcome.action_kind);
+            let copy = if outcome.copy_outcome == Some(crate::mail_agent::MailCopyOutcome::Unknown)
+            {
+                format!(" · {}", tr("Sent copy unknown"))
+            } else {
+                String::new()
+            };
+            let text = format!(
+                "{}{} · {} · {}{}",
+                tr("Outcome: "),
+                action,
+                outcome.account,
+                code,
+                copy
+            );
+            for chunk in wrap(&text, width.max(1)) {
+                out.push(Line::styled(chunk, Style::default().fg(Color::DarkGray)));
+            }
+        }
         for item in self.session.items() {
             let (prefix, text, style) = match item {
                 MailChatItem::User { text, .. } => {
@@ -277,6 +351,15 @@ impl MailAgentPanel {
             }
         }
         out
+    }
+
+    pub(super) fn paste(&mut self, text: &str) -> bool {
+        if self.session.pending_action().is_some() {
+            return false;
+        }
+        let text = text.replace("\r\n", "\n").replace(['\r', '\n'], " ");
+        self.input.push_str(&text);
+        true
     }
 
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> AgentPanelAction {
@@ -418,6 +501,30 @@ impl MailAgentPanel {
         }
         AgentPanelAction::PassThrough
     }
+}
+
+fn outcome_action_label(kind: &str) -> &str {
+    match kind {
+        "send message" => tr("send message"),
+        "save draft" => tr("save draft"),
+        "delete messages" => tr("delete messages"),
+        "move messages" => tr("move messages"),
+        "change message flags" => tr("change message flags"),
+        "create folder" => tr("create folder"),
+        "rename folder" => tr("rename folder"),
+        "delete folder" => tr("delete folder"),
+        "empty folder" => tr("empty folder"),
+        other => other,
+    }
+}
+
+fn local_rect(rect: Rect, origin: (u16, u16)) -> Rect {
+    Rect::new(
+        rect.x.saturating_sub(origin.0),
+        rect.y.saturating_sub(origin.1),
+        rect.width,
+        rect.height,
+    )
 }
 
 pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {

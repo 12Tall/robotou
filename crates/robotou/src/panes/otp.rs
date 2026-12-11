@@ -8,7 +8,7 @@
 //! with `L` (then it is asked until robotou restarts). Deriving the key takes about a second, so it runs on a thread.
 //!
 //! Keys: ↑↓ choose, Enter/c copy the code, v note (asks passphrase), e edit note, y copy
-//! revealed note, t edit tags, Tab/Shift+Tab or [/] switch tag group, / filter (name & tags),
+//! revealed note, t edit groups, Tab/Shift+Tab or [/] switch group filter, / filter (name & groups),
 //! a add (an otpauth:// URI), i import a file, d delete (asks), n next code of a counter (HOTP)
 //! entry, L lock.
 
@@ -32,7 +32,8 @@ use robotou_core::suggest::{Action as SuggestAction, SuggestionList};
 use robotou_core::t;
 use robotou_core::{Ctx, Handled, Pane, PaneKind};
 use robotou_otp::{
-    Cost, Entry, ImportFile, Keyring, Kind, Recall, Unlocked, UriError, Vault, VaultError,
+    normalize_tags, Cost, Entry, ImportFile, Keyring, Kind, Recall, Unlocked, UriError, Vault,
+    VaultError,
 };
 use zeroize::Zeroizing;
 
@@ -185,6 +186,97 @@ struct NoteHit {
     action: NoteActionHit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupFocus {
+    Available,
+    NewGroup,
+    Add,
+    Save,
+    Cancel,
+}
+
+impl GroupFocus {
+    const ALL: [Self; 5] = [
+        Self::Available,
+        Self::NewGroup,
+        Self::Add,
+        Self::Save,
+        Self::Cancel,
+    ];
+}
+
+enum GroupPersistConflict {
+    Missing,
+    Changed(usize),
+}
+
+struct GroupEditor {
+    entry_index: usize,
+    original_entry: Entry,
+    original: Vec<String>,
+    candidates: Vec<String>,
+    input: Input,
+    focus: GroupFocus,
+    groups: ListCursor,
+    confirm_cancel: bool,
+    error: Option<String>,
+    notice: Option<String>,
+}
+
+impl GroupEditor {
+    fn dirty(&self) -> bool {
+        self.candidates != self.original
+    }
+
+    fn has_unsaved_input(&self) -> bool {
+        self.dirty() || !self.input.text.is_empty()
+    }
+
+    fn move_focus(&mut self, forward: bool, has_groups: bool) {
+        let current = GroupFocus::ALL
+            .iter()
+            .position(|focus| *focus == self.focus)
+            .unwrap_or(0);
+        let mut next = current;
+        loop {
+            next = if forward {
+                (next + 1) % GroupFocus::ALL.len()
+            } else {
+                (next + GroupFocus::ALL.len() - 1) % GroupFocus::ALL.len()
+            };
+            let focus = GroupFocus::ALL[next];
+            if has_groups || focus != GroupFocus::Available {
+                self.focus = focus;
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+enum GroupAction {
+    OpenEditor,
+    CopyCode,
+    ViewNote,
+    EditNote,
+    Toggle(String),
+    Remove(String),
+    FocusInput,
+    Add,
+    Save,
+    Cancel,
+    Discard,
+    KeepEditing,
+}
+
+struct GroupHit {
+    header: bool,
+    row: usize,
+    col_start: u16,
+    col_end: u16,
+    action: GroupAction,
+}
+
 struct Layout {
     /// Pinned header lines drawn at the top of the pane (message, tag bar, active prompt).
     header: Vec<Line<'static>>,
@@ -200,6 +292,12 @@ struct Layout {
     revealed_end_line: Option<usize>,
     /// Clickable note controls inside `body` (`row` relative to `body` top before scrolling).
     note_hits: Vec<NoteHit>,
+    /// Entry actions and group editor controls, in the header or scrollable body.
+    group_hits: Vec<GroupHit>,
+    /// Selected available-group row while the group form has that list focused.
+    group_selected_line: Option<usize>,
+    /// Body rows occupied by available groups, in available-group order.
+    group_rows: Vec<usize>,
 }
 
 /// What the open vault is asking for.
@@ -222,11 +320,8 @@ enum Prompt {
         entry_index: usize,
         input: Input,
     },
-    /// Edit comma-separated tags of an entry.
-    EditTags {
-        entry_index: usize,
-        input: Input,
-    },
+    /// Edit one entry's group memberships without changing the official vault value until save.
+    EditGroups(GroupEditor),
 }
 
 struct Open {
@@ -391,7 +486,10 @@ impl OtpPane {
                         | Prompt::Filter
                         | Prompt::NotePassphrase { .. }
                         | Prompt::EditNote { .. }
-                        | Prompt::EditTags { .. }
+                        | Prompt::EditGroups(GroupEditor {
+                            focus: GroupFocus::NewGroup,
+                            ..
+                        })
                 )
             ),
             _ => false,
@@ -408,8 +506,10 @@ impl OtpPane {
                 | Some(Prompt::ImportPath(i, _))
                 | Some(Prompt::ImportPassword(_, i))
                 | Some(Prompt::NotePassphrase { input: i, .. })
-                | Some(Prompt::EditNote { input: i, .. })
-                | Some(Prompt::EditTags { input: i, .. }) => Some(i),
+                | Some(Prompt::EditNote { input: i, .. }) => Some(i),
+                Some(Prompt::EditGroups(editor)) if editor.focus == GroupFocus::NewGroup => {
+                    Some(&mut editor.input)
+                }
                 Some(Prompt::Filter) => {
                     open.filter.push_str(text.trim());
                     open.cursor.selected = 0;
@@ -434,6 +534,7 @@ impl OtpPane {
     }
 
     /// Forgets the vault and its key, the mail tab's too.
+    #[cfg(test)]
     pub fn lock(&mut self) {
         self.seen = self.keyring.lock();
         self.lock_here();
@@ -578,6 +679,229 @@ impl OtpPane {
         groups
     }
 
+    /// Official vault groups, plus any newly added candidates, without splitting structured names.
+    fn editor_groups(entries: &[Entry], candidates: &[String]) -> Vec<(String, usize)> {
+        let mut by_lower: BTreeMap<String, (String, usize)> = BTreeMap::new();
+        for entry in entries {
+            for tag in entry.tags() {
+                let key = tag.to_lowercase();
+                by_lower
+                    .entry(key)
+                    .and_modify(|(_, count)| *count += 1)
+                    .or_insert((tag, 1));
+            }
+        }
+        for tag in candidates {
+            by_lower
+                .entry(tag.to_lowercase())
+                .or_insert((tag.clone(), 0));
+        }
+        by_lower.into_values().collect()
+    }
+
+    fn toggle_candidate(editor: &mut GroupEditor, name: &str) {
+        let want = name.to_lowercase();
+        if editor
+            .candidates
+            .iter()
+            .any(|tag| tag.to_lowercase() == want)
+        {
+            editor.candidates.retain(|tag| tag.to_lowercase() != want);
+        } else {
+            editor.candidates.push(name.to_string());
+        }
+        editor.confirm_cancel = false;
+        editor.notice = None;
+    }
+
+    fn add_group_input(editor: &mut GroupEditor) {
+        let parsed = normalize_tags(
+            editor
+                .input
+                .text
+                .split([',', '，'])
+                .map(|raw| raw.trim().trim_start_matches('#').trim().to_string()),
+        );
+        if parsed.is_empty() {
+            editor.notice = Some(t!("Type a group name, then add it"));
+            editor.focus = GroupFocus::NewGroup;
+            return;
+        }
+        let before = editor.candidates.len();
+        for tag in parsed {
+            if !editor
+                .candidates
+                .iter()
+                .any(|current| current.to_lowercase() == tag.to_lowercase())
+            {
+                editor.candidates.push(tag);
+            }
+        }
+        editor.input.text.clear();
+        editor.confirm_cancel = false;
+        editor.notice = Some(if editor.candidates.len() == before {
+            t!("Those groups are already selected")
+        } else {
+            t!("Added to the candidate groups; save to persist")
+        });
+        editor.focus = GroupFocus::NewGroup;
+    }
+
+    fn cancel_group_editor(&mut self, force: bool) {
+        let Some(open) = self.open_mut() else { return };
+        let Some(Prompt::EditGroups(editor)) = &mut open.prompt else {
+            return;
+        };
+        if editor.has_unsaved_input() && !force {
+            editor.confirm_cancel = true;
+            editor.notice = None;
+            return;
+        }
+        open.prompt = None;
+        self.say(t!("Group editing cancelled; nothing was saved"));
+    }
+
+    fn save_group_editor(&mut self) {
+        // Admission is the generation ordering point. Filesystem work deliberately runs after the
+        // shared keyring guard is released; the vault's own cross-process lock covers read/modify/write.
+        let keyring = Arc::clone(&self.keyring);
+        let generation = self.seen;
+        let (unlocked, current_generation) = keyring.get();
+        if current_generation != generation || unlocked.is_none() {
+            self.follow_keyring();
+            return;
+        }
+        let unlocked = unlocked.expect("checked above");
+        let admitted = keyring.with_generation(generation, true, || {
+            let open = self.open_mut()?;
+            let Some(Prompt::EditGroups(mut editor)) = open.prompt.take() else {
+                return None;
+            };
+            if !editor.input.text.is_empty() {
+                editor.notice = Some(t!("Add the typed groups or clear the field before saving"));
+                editor.error = None;
+                editor.focus = GroupFocus::NewGroup;
+                open.prompt = Some(Prompt::EditGroups(editor));
+                return None;
+            }
+            if !editor.dirty() {
+                editor.notice = Some(t!("No group changes to save"));
+                editor.focus = GroupFocus::Save;
+                open.prompt = Some(Prompt::EditGroups(editor));
+                return None;
+            }
+            let Some(current) = open.vault.entries.get(editor.entry_index) else {
+                editor.error = Some(t!(
+                    "This entry is no longer available; cancel and try again"
+                ));
+                open.prompt = Some(Prompt::EditGroups(editor));
+                return None;
+            };
+            if current != &editor.original_entry {
+                editor.error = Some(t!("This entry changed while editing; cancel and try again"));
+                open.prompt = Some(Prompt::EditGroups(editor));
+                return None;
+            }
+            Some(editor)
+        });
+        let Some(admitted) = admitted else {
+            self.follow_keyring();
+            return;
+        };
+        let Some(mut editor) = admitted else { return };
+
+        let original = editor.original_entry.clone();
+        let candidates = editor.candidates.clone();
+        let save_result = match self.open_mut() {
+            Some(open) => open.vault.update_latest(&unlocked, |entries| {
+                let matches = entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| {
+                        entry.issuer == original.issuer
+                            && entry.account == original.account
+                            && entry.params.kind == original.params.kind
+                            && entry.params.secret == original.params.secret
+                    })
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>();
+                let [entry_index] = matches.as_slice() else {
+                    return Err(if matches.is_empty() {
+                        GroupPersistConflict::Missing
+                    } else {
+                        GroupPersistConflict::Changed(matches[0])
+                    });
+                };
+                if entries[*entry_index] != original {
+                    return Err(GroupPersistConflict::Changed(*entry_index));
+                }
+                entries[*entry_index].set_tags(candidates);
+                Ok(*entry_index)
+            }),
+            None => return,
+        };
+        let entry_index = match save_result {
+            Ok(Ok(entry_index)) => entry_index,
+            Ok(Err(conflict)) => {
+                editor.error = Some(match conflict {
+                    GroupPersistConflict::Missing => {
+                        t!("This entry is no longer available; cancel and try again")
+                    }
+                    GroupPersistConflict::Changed(entry_index) => {
+                        editor.entry_index = entry_index;
+                        t!("This entry changed while editing; cancel and try again")
+                    }
+                });
+                editor.focus = GroupFocus::Save;
+                if let Some(open) = self.open_mut() {
+                    open.prompt = Some(Prompt::EditGroups(editor));
+                }
+                return;
+            }
+            Err(error) => {
+                if !self.keyring.is_generation_unlocked(generation) {
+                    self.follow_keyring();
+                    return;
+                }
+                let message = t!("Changes are not saved. You can retry: {error}", error);
+                editor.error = Some(message.clone());
+                editor.focus = GroupFocus::Save;
+                if let Some(open) = self.open_mut() {
+                    open.prompt = Some(Prompt::EditGroups(editor));
+                }
+                self.warn(message);
+                return;
+            }
+        };
+        if !self.keyring.is_generation_unlocked(generation) {
+            // Persistence was admitted and may already be committed; a later lock invalidates the
+            // editor UI, not the completed atomic replacement.
+            self.follow_keyring();
+            return;
+        }
+
+        let Some(open) = self.open_mut() else { return };
+        let label = open.vault.entries[entry_index].label();
+        let old_filter = open.tag_filter.clone();
+        open.normalize_tag_filter();
+        let group_disappeared = old_filter != TagFilter::All && open.tag_filter == TagFilter::All;
+        let visible = Self::visible(open);
+        let still_visible = visible.iter().position(|&idx| idx == entry_index);
+        if let Some(position) = still_visible {
+            open.cursor.selected = position;
+        } else {
+            open.cursor.clamp(visible.len());
+        }
+        open.sync_revealed();
+        if group_disappeared {
+            self.say(t!("Groups saved; the empty group disappeared, showing All"));
+        } else if still_visible.is_none() {
+            self.say(t!("Groups saved; entry is outside the current filter"));
+        } else {
+            self.say(t!("Groups saved for {label}", label));
+        }
+    }
+
     fn cycle_tag_filter(open: &mut Open, forward: bool) {
         let groups = Self::tag_groups(&open.vault.entries);
         if groups.len() <= 1 {
@@ -719,17 +1043,45 @@ impl OtpPane {
         self.say(t!("copied the note of {label}", label));
     }
 
-    fn start_edit_tags(&mut self) {
-        let Some(open) = self.open_mut() else { return };
-        let Some(entry_index) = Self::selected(open) else {
-            return;
-        };
-        open.clear_revealed();
-        let current = open.vault.entries[entry_index].tags().join(", ");
-        open.prompt = Some(Prompt::EditTags {
-            entry_index,
-            input: Input::with_text(&current),
+    fn start_edit_groups(&mut self) {
+        let keyring = Arc::clone(&self.keyring);
+        let generation = self.seen;
+        let admitted = keyring.with_generation(generation, true, || {
+            let Some(open) = self.open_mut() else {
+                return false;
+            };
+            let Some(entry_index) = Self::selected(open) else {
+                return false;
+            };
+            open.clear_revealed();
+            let original_entry = open.vault.entries[entry_index].clone();
+            let current = original_entry.tags();
+            let focus = if Self::editor_groups(&open.vault.entries, &current).is_empty() {
+                GroupFocus::NewGroup
+            } else {
+                GroupFocus::Available
+            };
+            open.prompt = Some(Prompt::EditGroups(GroupEditor {
+                entry_index,
+                original_entry,
+                original: current.clone(),
+                candidates: current,
+                input: Input::default(),
+                focus,
+                groups: ListCursor::default(),
+                confirm_cancel: false,
+                error: None,
+                notice: None,
+            }));
+            true
         });
+        match admitted {
+            None => {
+                self.follow_keyring();
+            }
+            Some(false) => self.warn(t!("Select an entry first")),
+            Some(true) => self.message = None,
+        }
     }
 
     fn copy_selected(&mut self) {
@@ -1022,39 +1374,82 @@ impl OtpPane {
                     open.prompt = Some(Prompt::EditNote { entry_index, input });
                 }
             }
-            Prompt::EditTags {
-                entry_index,
-                mut input,
-            } => {
-                if enter {
-                    let raw = input.text.clone();
-                    let parsed: Vec<String> = raw
-                        .split([',', '，'])
-                        .map(|s| s.trim().trim_start_matches('#').trim().to_string())
-                        .collect();
-                    if let Some(entry) = open.vault.entries.get_mut(entry_index) {
-                        entry.set_tags(parsed);
-                        let has_tags = !entry.tags().is_empty();
-                        let label = entry.label();
-                        open.normalize_tag_filter();
-                        let visible = Self::visible(open);
-                        if let Some(pos) = visible.iter().position(|&idx| idx == entry_index) {
-                            open.cursor.selected = pos;
-                        } else {
-                            open.cursor.clamp(visible.len());
-                        }
-                        open.sync_revealed();
-                        if self.save() {
-                            if has_tags {
-                                self.say(t!("updated tags for {label}", label));
-                            } else {
-                                self.say(t!("cleared tags for {label}", label));
-                            }
-                        }
+            Prompt::EditGroups(mut editor) => {
+                let groups = Self::editor_groups(&open.vault.entries, &editor.candidates);
+                editor.groups.clamp(groups.len());
+                if editor.confirm_cancel {
+                    if esc {
+                        open.prompt = Some(Prompt::EditGroups(editor));
+                        self.cancel_group_editor(true);
+                    } else {
+                        editor.confirm_cancel = false;
+                        open.prompt = Some(Prompt::EditGroups(editor));
                     }
-                } else if !esc {
-                    input.key(key);
-                    open.prompt = Some(Prompt::EditTags { entry_index, input });
+                    return;
+                }
+                if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                    open.prompt = Some(Prompt::EditGroups(editor));
+                    self.save_group_editor();
+                    return;
+                }
+                match key.code {
+                    KeyCode::Esc => {
+                        open.prompt = Some(Prompt::EditGroups(editor));
+                        self.cancel_group_editor(false);
+                    }
+                    KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                        editor.move_focus(false, !groups.is_empty());
+                        open.prompt = Some(Prompt::EditGroups(editor));
+                    }
+                    KeyCode::Tab => {
+                        editor.move_focus(true, !groups.is_empty());
+                        open.prompt = Some(Prompt::EditGroups(editor));
+                    }
+                    KeyCode::BackTab => {
+                        editor.move_focus(false, !groups.is_empty());
+                        open.prompt = Some(Prompt::EditGroups(editor));
+                    }
+                    KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Home
+                    | KeyCode::End
+                        if editor.focus == GroupFocus::Available && !groups.is_empty() =>
+                    {
+                        editor.groups.handle_key(key, groups.len());
+                        open.prompt = Some(Prompt::EditGroups(editor));
+                    }
+                    KeyCode::Char(' ') | KeyCode::Enter
+                        if editor.focus == GroupFocus::Available && !groups.is_empty() =>
+                    {
+                        if let Some((name, _)) = groups.get(editor.groups.selected) {
+                            Self::toggle_candidate(&mut editor, name);
+                        }
+                        open.prompt = Some(Prompt::EditGroups(editor));
+                    }
+                    KeyCode::Enter if editor.focus == GroupFocus::NewGroup => {
+                        Self::add_group_input(&mut editor);
+                        open.prompt = Some(Prompt::EditGroups(editor));
+                    }
+                    KeyCode::Enter if editor.focus == GroupFocus::Add => {
+                        Self::add_group_input(&mut editor);
+                        open.prompt = Some(Prompt::EditGroups(editor));
+                    }
+                    KeyCode::Enter if editor.focus == GroupFocus::Save => {
+                        open.prompt = Some(Prompt::EditGroups(editor));
+                        self.save_group_editor();
+                    }
+                    KeyCode::Enter if editor.focus == GroupFocus::Cancel => {
+                        open.prompt = Some(Prompt::EditGroups(editor));
+                        self.cancel_group_editor(false);
+                    }
+                    _ if editor.focus == GroupFocus::NewGroup && editor.input.key(key) => {
+                        editor.confirm_cancel = false;
+                        editor.notice = None;
+                        open.prompt = Some(Prompt::EditGroups(editor));
+                    }
+                    _ => open.prompt = Some(Prompt::EditGroups(editor)),
                 }
             }
         }
@@ -1091,7 +1486,7 @@ impl OtpPane {
             KeyCode::Char('v') => self.toggle_or_ask_note(),
             KeyCode::Char('e') => self.start_edit_note(),
             KeyCode::Char('y') if open.revealed.is_some() => self.copy_revealed_note(),
-            KeyCode::Char('t') => self.start_edit_tags(),
+            KeyCode::Char('t') => self.start_edit_groups(),
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 Self::cycle_tag_filter(open, false);
             }
@@ -1136,6 +1531,72 @@ impl OtpPane {
         Handled::Yes
     }
 
+    fn activate_group_action(&mut self, action: GroupAction) {
+        match action {
+            GroupAction::OpenEditor => self.start_edit_groups(),
+            GroupAction::CopyCode => self.copy_selected(),
+            GroupAction::ViewNote => self.toggle_or_ask_note(),
+            GroupAction::EditNote => self.start_edit_note(),
+            GroupAction::Save => self.save_group_editor(),
+            GroupAction::Cancel => self.cancel_group_editor(false),
+            GroupAction::Discard => self.cancel_group_editor(true),
+            GroupAction::KeepEditing => {
+                if let Some(open) = self.open_mut() {
+                    if let Some(Prompt::EditGroups(editor)) = &mut open.prompt {
+                        editor.confirm_cancel = false;
+                    }
+                }
+            }
+            GroupAction::FocusInput => {
+                if let Some(open) = self.open_mut() {
+                    if let Some(Prompt::EditGroups(editor)) = &mut open.prompt {
+                        editor.focus = GroupFocus::NewGroup;
+                        editor.confirm_cancel = false;
+                    }
+                }
+            }
+            GroupAction::Add => {
+                if let Some(open) = self.open_mut() {
+                    if let Some(Prompt::EditGroups(editor)) = &mut open.prompt {
+                        editor.focus = GroupFocus::Add;
+                        Self::add_group_input(editor);
+                    }
+                }
+            }
+            GroupAction::Toggle(name) => {
+                if let Some(open) = self.open_mut() {
+                    let groups = match &open.prompt {
+                        Some(Prompt::EditGroups(editor)) => {
+                            Self::editor_groups(&open.vault.entries, &editor.candidates)
+                        }
+                        _ => return,
+                    };
+                    if let Some(Prompt::EditGroups(editor)) = &mut open.prompt {
+                        if let Some(index) = groups
+                            .iter()
+                            .position(|(group, _)| group.to_lowercase() == name.to_lowercase())
+                        {
+                            editor.groups.selected = index;
+                        }
+                        editor.focus = GroupFocus::Available;
+                        Self::toggle_candidate(editor, &name);
+                    }
+                }
+            }
+            GroupAction::Remove(name) => {
+                if let Some(open) = self.open_mut() {
+                    if let Some(Prompt::EditGroups(editor)) = &mut open.prompt {
+                        editor
+                            .candidates
+                            .retain(|tag| tag.to_lowercase() != name.to_lowercase());
+                        editor.confirm_cancel = false;
+                        editor.notice = None;
+                    }
+                }
+            }
+        }
+    }
+
     /// Computes the pinned header and scrollable body lines along with mouse hit regions.
     fn layout(&self) -> Layout {
         let dim = Style::default().fg(Color::DarkGray);
@@ -1147,6 +1608,9 @@ impl OtpPane {
         let mut revealed_end_line = None;
         let mut tag_chips = Vec::new();
         let mut note_hits = Vec::new();
+        let mut group_hits = Vec::new();
+        let mut group_selected_line = None;
+        let mut group_rows = Vec::new();
 
         let message_line = self.message.as_ref().map(|(text, problem)| {
             let style = if *problem {
@@ -1226,7 +1690,7 @@ impl OtpPane {
                     header.push(msg);
                 }
                 let groups = Self::tag_groups(&open.vault.entries);
-                if !groups.is_empty() {
+                if !groups.is_empty() && !matches!(open.prompt, Some(Prompt::EditGroups(_))) {
                     let row = header.len();
                     let mut spans = vec![Span::raw("  ")];
                     let mut col: u16 = 2;
@@ -1282,7 +1746,9 @@ impl OtpPane {
                         Some(Prompt::ImportPath(input, _)) => {
                             ask(
                                 &mut header,
-                                tr("Import file (Ente export, plain or encrypted; otpauth:// list):"),
+                                tr(
+                                    "Import file (Ente export, plain or encrypted; otpauth:// list):",
+                                ),
                                 input,
                             );
                         }
@@ -1321,11 +1787,51 @@ impl OtpPane {
                             }
                             ask(&mut header, tr("Note (empty clears):"), input);
                         }
-                        Some(Prompt::EditTags { entry_index, input }) => {
-                            if let Some(e) = open.vault.entries.get(*entry_index) {
-                                header.push(Line::styled(format!("  {}", e.label()), dim));
-                            }
-                            ask(&mut header, tr("Tags (comma-separated):"), input);
+                        Some(Prompt::EditGroups(editor)) => {
+                            let Some(entry) = open.vault.entries.get(editor.entry_index) else {
+                                header.push(Line::styled(
+                                    tr("This entry is no longer available; cancel and try again"),
+                                    Style::default().fg(Color::Red),
+                                ));
+                                continue_layout_group_editor(
+                                    &mut header,
+                                    &mut body,
+                                    &mut group_hits,
+                                    &mut group_selected_line,
+                                    &mut group_rows,
+                                    open,
+                                    editor,
+                                    dim,
+                                    bold,
+                                );
+                                return Layout {
+                                    header,
+                                    tag_chips,
+                                    body,
+                                    selected_line,
+                                    entry_rows,
+                                    revealed_end_line,
+                                    note_hits,
+                                    group_hits,
+                                    group_selected_line,
+                                    group_rows,
+                                };
+                            };
+                            header.push(Line::styled(
+                                format!("{} · {}", tr("Edit groups"), entry.label()),
+                                bold,
+                            ));
+                            continue_layout_group_editor(
+                                &mut header,
+                                &mut body,
+                                &mut group_hits,
+                                &mut group_selected_line,
+                                &mut group_rows,
+                                open,
+                                editor,
+                                dim,
+                                bold,
+                            );
                         }
                         None if !open.filter.is_empty() => {
                             header.push(Line::styled(
@@ -1336,108 +1842,161 @@ impl OtpPane {
                         None => {}
                     }
                 }
-                let visible = Self::visible(open);
-                if open.vault.entries.is_empty() {
-                    body.push(Line::styled(
+                if open.prompt.is_none() && open.verifying.is_none() {
+                    if let Some(entry_index) = Self::selected(open) {
+                        let label = open.vault.entries[entry_index].label();
+                        header.push(Line::styled(
+                            format!("{}: {label}", tr("Selected entry")),
+                            dim,
+                        ));
+                        let row = header.len();
+                        let buttons = [
+                            (
+                                format!("[t] {}", tr("Edit groups")),
+                                GroupAction::OpenEditor,
+                            ),
+                            (
+                                format!("[Enter/c] {}", tr("Copy code")),
+                                GroupAction::CopyCode,
+                            ),
+                            (format!("[v] {}", tr("View note")), GroupAction::ViewNote),
+                            (format!("[e] {}", tr("Edit note")), GroupAction::EditNote),
+                        ];
+                        let mut spans = vec![Span::raw("  ")];
+                        let mut col = 2u16;
+                        for (index, (text, action)) in buttons.into_iter().enumerate() {
+                            if index > 0 {
+                                spans.push(Span::raw("  "));
+                                col = col.saturating_add(2);
+                            }
+                            let width = robotou_core::cells::width(&text) as u16;
+                            group_hits.push(GroupHit {
+                                header: true,
+                                row,
+                                col_start: col,
+                                col_end: col.saturating_add(width),
+                                action,
+                            });
+                            spans.push(Span::styled(text, Style::default().fg(Color::Cyan)));
+                            col = col.saturating_add(width);
+                        }
+                        header.push(Line::from(spans));
+                    } else {
+                        header.push(Line::styled(
+                            format!(
+                                "[t] {} — {}",
+                                tr("Edit groups"),
+                                tr("Select an entry first")
+                            ),
+                            dim,
+                        ));
+                    }
+                }
+
+                if !matches!(open.prompt, Some(Prompt::EditGroups(_))) {
+                    let visible = Self::visible(open);
+                    if open.vault.entries.is_empty() {
+                        body.push(Line::styled(
                         tr("No codes yet: i imports an Ente export or otpauth:// list, a adds one URI."),
                         dim,
                     ));
-                } else if visible.is_empty() {
-                    body.push(Line::styled(tr("No code matches the filter."), dim));
-                }
-                let width = visible
-                    .iter()
-                    .map(|&i| robotou_core::cells::width(&open.vault.entries[i].label()))
-                    .max()
-                    .unwrap_or(0)
-                    .min(40);
-                for (row, &i) in visible.iter().enumerate() {
-                    let line_row = body.len();
-                    entry_rows.push(line_row);
-                    if row == open.cursor.selected {
-                        selected_line = Some(line_row);
+                    } else if visible.is_empty() {
+                        body.push(Line::styled(tr("No code matches the filter."), dim));
                     }
-                    let (line, badge_cols) = entry_line(&open.vault.entries[i], now, width);
-                    body.push(line);
-                    if let Some((col_start, col_end)) = badge_cols {
-                        note_hits.push(NoteHit {
-                            row: line_row,
-                            col_start,
-                            col_end,
-                            action: NoteActionHit::Badge {
-                                row_index: row,
-                                entry_index: i,
-                            },
-                        });
-                    }
-                    if let Some(rev) = open
-                        .revealed
-                        .as_ref()
-                        .filter(|rev| row == open.cursor.selected && rev.entry_index == i)
-                    {
-                        let accent = Style::default().fg(Color::Yellow);
-                        body.push(Line::from(vec![
-                            Span::raw("    "),
-                            Span::styled(format!("┌─ {} ─", tr("Note (unlocked)")), accent),
-                        ]));
-                        if rev.text.trim().is_empty() {
+                    let width = visible
+                        .iter()
+                        .map(|&i| robotou_core::cells::width(&open.vault.entries[i].label()))
+                        .max()
+                        .unwrap_or(0)
+                        .min(40);
+                    for (row, &i) in visible.iter().enumerate() {
+                        let line_row = body.len();
+                        entry_rows.push(line_row);
+                        if row == open.cursor.selected {
+                            selected_line = Some(line_row);
+                        }
+                        let (line, badge_cols) = entry_line(&open.vault.entries[i], now, width);
+                        body.push(line);
+                        if let Some((col_start, col_end)) = badge_cols {
+                            note_hits.push(NoteHit {
+                                row: line_row,
+                                col_start,
+                                col_end,
+                                action: NoteActionHit::Badge {
+                                    row_index: row,
+                                    entry_index: i,
+                                },
+                            });
+                        }
+                        if let Some(rev) = open
+                            .revealed
+                            .as_ref()
+                            .filter(|rev| row == open.cursor.selected && rev.entry_index == i)
+                        {
+                            let accent = Style::default().fg(Color::Yellow);
                             body.push(Line::from(vec![
                                 Span::raw("    "),
-                                Span::styled("│ ", accent),
-                                Span::styled(tr("(no note — press e to add)"), dim),
+                                Span::styled(format!("┌─ {} ─", tr("Note (unlocked)")), accent),
                             ]));
-                        } else {
-                            for note_line in rev.text.lines() {
-                                let safe: String = note_line
-                                    .chars()
-                                    .map(|c| if c.is_control() { ' ' } else { c })
-                                    .collect();
+                            if rev.text.trim().is_empty() {
                                 body.push(Line::from(vec![
                                     Span::raw("    "),
                                     Span::styled("│ ", accent),
-                                    Span::raw(safe),
+                                    Span::styled(tr("(no note — press e to add)"), dim),
                                 ]));
+                            } else {
+                                for note_line in rev.text.lines() {
+                                    let safe: String = note_line
+                                        .chars()
+                                        .map(|c| if c.is_control() { ' ' } else { c })
+                                        .collect();
+                                    body.push(Line::from(vec![
+                                        Span::raw("    "),
+                                        Span::styled("│ ", accent),
+                                        Span::raw(safe),
+                                    ]));
+                                }
                             }
+                            let action_row = body.len();
+                            let prefix = "    └─ ";
+                            let copy_btn = format!("[y] {}", tr("Copy note"));
+                            let edit_btn = format!("[e] {}", tr("Edit note"));
+                            let hide_btn = format!("[Esc] {}", tr("Hide"));
+                            let mut col = robotou_core::cells::width(prefix) as u16;
+                            let copy_w = robotou_core::cells::width(&copy_btn) as u16;
+                            note_hits.push(NoteHit {
+                                row: action_row,
+                                col_start: col,
+                                col_end: col.saturating_add(copy_w),
+                                action: NoteActionHit::Copy,
+                            });
+                            col = col.saturating_add(copy_w + 2);
+                            let edit_w = robotou_core::cells::width(&edit_btn) as u16;
+                            note_hits.push(NoteHit {
+                                row: action_row,
+                                col_start: col,
+                                col_end: col.saturating_add(edit_w),
+                                action: NoteActionHit::Edit,
+                            });
+                            col = col.saturating_add(edit_w + 2);
+                            let hide_w = robotou_core::cells::width(&hide_btn) as u16;
+                            note_hits.push(NoteHit {
+                                row: action_row,
+                                col_start: col,
+                                col_end: col.saturating_add(hide_w),
+                                action: NoteActionHit::Hide,
+                            });
+                            body.push(Line::from(vec![
+                                Span::raw("    "),
+                                Span::styled("└─ ", accent),
+                                Span::styled(copy_btn, Style::default().fg(Color::Cyan)),
+                                Span::raw("  "),
+                                Span::styled(edit_btn, Style::default().fg(Color::Cyan)),
+                                Span::raw("  "),
+                                Span::styled(hide_btn, dim),
+                            ]));
+                            revealed_end_line = Some(action_row);
                         }
-                        let action_row = body.len();
-                        let prefix = "    └─ ";
-                        let copy_btn = format!("[y] {}", tr("Copy note"));
-                        let edit_btn = format!("[e] {}", tr("Edit note"));
-                        let hide_btn = format!("[Esc] {}", tr("Hide"));
-                        let mut col = robotou_core::cells::width(prefix) as u16;
-                        let copy_w = robotou_core::cells::width(&copy_btn) as u16;
-                        note_hits.push(NoteHit {
-                            row: action_row,
-                            col_start: col,
-                            col_end: col.saturating_add(copy_w),
-                            action: NoteActionHit::Copy,
-                        });
-                        col = col.saturating_add(copy_w + 2);
-                        let edit_w = robotou_core::cells::width(&edit_btn) as u16;
-                        note_hits.push(NoteHit {
-                            row: action_row,
-                            col_start: col,
-                            col_end: col.saturating_add(edit_w),
-                            action: NoteActionHit::Edit,
-                        });
-                        col = col.saturating_add(edit_w + 2);
-                        let hide_w = robotou_core::cells::width(&hide_btn) as u16;
-                        note_hits.push(NoteHit {
-                            row: action_row,
-                            col_start: col,
-                            col_end: col.saturating_add(hide_w),
-                            action: NoteActionHit::Hide,
-                        });
-                        body.push(Line::from(vec![
-                            Span::raw("    "),
-                            Span::styled("└─ ", accent),
-                            Span::styled(copy_btn, Style::default().fg(Color::Cyan)),
-                            Span::raw("  "),
-                            Span::styled(edit_btn, Style::default().fg(Color::Cyan)),
-                            Span::raw("  "),
-                            Span::styled(hide_btn, dim),
-                        ]));
-                        revealed_end_line = Some(action_row);
                     }
                 }
             }
@@ -1450,6 +2009,9 @@ impl OtpPane {
             entry_rows,
             revealed_end_line,
             note_hits,
+            group_hits,
+            group_selected_line,
+            group_rows,
         }
     }
 
@@ -1484,6 +2046,228 @@ impl OtpPane {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("the OTP pane did not settle");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn continue_layout_group_editor(
+    header: &mut Vec<Line<'static>>,
+    body: &mut Vec<Line<'static>>,
+    hits: &mut Vec<GroupHit>,
+    selected_line: &mut Option<usize>,
+    group_rows: &mut Vec<usize>,
+    open: &Open,
+    editor: &GroupEditor,
+    dim: Style,
+    bold: Style,
+) {
+    let lower = |values: &[String]| {
+        values
+            .iter()
+            .map(|value| value.to_lowercase())
+            .collect::<std::collections::HashSet<_>>()
+    };
+    let original = lower(&editor.original);
+    let candidates = lower(&editor.candidates);
+    let added = candidates.difference(&original).count();
+    let removed = original.difference(&candidates).count();
+    header.push(Line::styled(
+        tr("One code can belong to multiple groups. This changes only this entry."),
+        dim,
+    ));
+    header.push(Line::styled(
+        if editor.dirty() {
+            t!("Candidate changes: +{added}, -{removed}", added, removed)
+        } else {
+            t!("No group changes yet")
+        },
+        if editor.dirty() { bold } else { dim },
+    ));
+
+    let action_row = header.len();
+    let save_text = if editor.dirty() {
+        format!("[Ctrl+S] {}", tr("Save"))
+    } else {
+        format!("[Ctrl+S] {} ({})", tr("Save"), tr("no changes"))
+    };
+    let cancel_text = format!("[Esc] {}", tr("Cancel"));
+    let mut action_spans = vec![Span::raw("  ")];
+    let mut col = 2u16;
+    for (text, action, focused, enabled) in [
+        (
+            save_text,
+            GroupAction::Save,
+            editor.focus == GroupFocus::Save,
+            editor.dirty(),
+        ),
+        (
+            cancel_text,
+            GroupAction::Cancel,
+            editor.focus == GroupFocus::Cancel,
+            true,
+        ),
+    ] {
+        let width = robotou_core::cells::width(&text) as u16;
+        hits.push(GroupHit {
+            header: true,
+            row: action_row,
+            col_start: col,
+            col_end: col.saturating_add(width),
+            action,
+        });
+        let style = if focused {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else if enabled {
+            Style::default().fg(Color::Cyan)
+        } else {
+            dim
+        };
+        action_spans.push(Span::styled(text, style));
+        action_spans.push(Span::raw("  "));
+        col = col.saturating_add(width + 2);
+    }
+    header.push(Line::from(action_spans));
+
+    let input_row = header.len();
+    let mut input_spans = vec![Span::styled(format!("{}: ", tr("New groups")), bold)];
+    let input_col = robotou_core::cells::width(&format!("{}: ", tr("New groups"))) as u16;
+    input_spans.push(Span::raw(editor.input.shown()));
+    if editor.focus == GroupFocus::NewGroup {
+        input_spans.push(robotou_core::caret::bar(dim));
+    }
+    input_spans.push(Span::raw("  "));
+    let add_text = format!("[Enter] {}", tr("Add to this entry"));
+    let add_col = input_col
+        .saturating_add(robotou_core::cells::width(&editor.input.shown()) as u16)
+        .saturating_add(if editor.focus == GroupFocus::NewGroup {
+            1
+        } else {
+            0
+        })
+        .saturating_add(2);
+    let add_width = robotou_core::cells::width(&add_text) as u16;
+    input_spans.push(Span::styled(
+        add_text,
+        if editor.focus == GroupFocus::Add {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Cyan)
+        },
+    ));
+    hits.push(GroupHit {
+        header: true,
+        row: input_row,
+        col_start: input_col,
+        col_end: add_col.saturating_sub(2).max(input_col + 1),
+        action: GroupAction::FocusInput,
+    });
+    hits.push(GroupHit {
+        header: true,
+        row: input_row,
+        col_start: add_col,
+        col_end: add_col.saturating_add(add_width),
+        action: GroupAction::Add,
+    });
+    header.push(Line::from(input_spans));
+    header.push(Line::styled(
+        tr("Comma, fullwidth comma, and a leading # are conveniences for new groups only. Enter adds; Ctrl+S saves."),
+        dim,
+    ));
+
+    if editor.confirm_cancel {
+        let row = header.len();
+        let warning = format!("{}  ", tr("Discard unsaved group changes?"));
+        let discard = format!("[Esc] {}", tr("Discard changes"));
+        let keep = format!("[Enter] {}", tr("Keep editing"));
+        let mut spans = vec![Span::styled(
+            warning.clone(),
+            Style::default().fg(Color::Yellow),
+        )];
+        let mut col = robotou_core::cells::width(&warning) as u16;
+        for (text, action) in [
+            (discard, GroupAction::Discard),
+            (keep, GroupAction::KeepEditing),
+        ] {
+            let width = robotou_core::cells::width(&text) as u16;
+            hits.push(GroupHit {
+                header: true,
+                row,
+                col_start: col,
+                col_end: col.saturating_add(width),
+                action,
+            });
+            spans.push(Span::styled(text, Style::default().fg(Color::Cyan)));
+            spans.push(Span::raw("  "));
+            col = col.saturating_add(width + 2);
+        }
+        header.push(Line::from(spans));
+    }
+    if let Some(error) = &editor.error {
+        header.push(Line::styled(error.clone(), Style::default().fg(Color::Red)));
+    }
+    if let Some(notice) = &editor.notice {
+        header.push(Line::styled(notice.clone(), dim));
+    }
+
+    body.push(Line::styled(
+        tr("Current groups (remove from this entry):"),
+        bold,
+    ));
+    if editor.candidates.is_empty() {
+        body.push(Line::styled(
+            tr("(none — saving puts this code in Untagged)"),
+            dim,
+        ));
+    } else {
+        for tag in &editor.candidates {
+            let row = body.len();
+            let text = format!("  [-] #{tag}");
+            let width = robotou_core::cells::width(&text) as u16;
+            hits.push(GroupHit {
+                header: false,
+                row,
+                col_start: 2,
+                col_end: width,
+                action: GroupAction::Remove(tag.clone()),
+            });
+            body.push(Line::styled(text, Style::default().fg(Color::Magenta)));
+        }
+    }
+    body.push(Line::raw(""));
+    body.push(Line::styled(
+        tr("Available groups (Space/Enter toggles):"),
+        bold,
+    ));
+    let groups = OtpPane::editor_groups(&open.vault.entries, &editor.candidates);
+    if groups.is_empty() {
+        body.push(Line::styled(tr("No groups yet. Add one above."), dim));
+    } else {
+        for (index, (name, count)) in groups.into_iter().enumerate() {
+            let row = body.len();
+            group_rows.push(row);
+            if editor.focus == GroupFocus::Available && index == editor.groups.selected {
+                *selected_line = Some(row);
+            }
+            let checked = editor
+                .candidates
+                .iter()
+                .any(|tag| tag.to_lowercase() == name.to_lowercase());
+            let marker = if checked { "[x]" } else { "[ ]" };
+            let text = format!("  {marker} #{name} ({count})");
+            let width = robotou_core::cells::width(&text) as u16;
+            hits.push(GroupHit {
+                header: false,
+                row,
+                col_start: 2,
+                col_end: width,
+                action: GroupAction::Toggle(name),
+            });
+            body.push(Line::raw(text));
+        }
     }
 }
 
@@ -1586,6 +2370,41 @@ fn entry_line(entry: &Entry, now: u64, width: usize) -> (Line<'static>, Option<(
     (Line::from(spans), badge_cols)
 }
 
+fn render_group_editor_rows(
+    area: Rect,
+    buf: &mut Buffer,
+    rows: Vec<Line<'static>>,
+    selected_row: Option<usize>,
+    cursor: &mut ListCursor,
+) {
+    let page = area.height.max(1) as usize;
+    cursor.page = page;
+    cursor.width = area.width;
+    cursor.total = rows.len();
+    if let Some(row) = selected_row {
+        if row < cursor.top {
+            cursor.top = row;
+        } else if row >= cursor.top.saturating_add(page) {
+            cursor.top = row + 1 - page;
+        }
+    }
+    cursor.top = cursor.top.min(rows.len().saturating_sub(page));
+    let visible = rows
+        .into_iter()
+        .enumerate()
+        .skip(cursor.top)
+        .take(page)
+        .map(|(index, line)| {
+            if selected_row == Some(index) {
+                line.style(Style::default().add_modifier(Modifier::REVERSED))
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>();
+    Paragraph::new(visible).render(area, buf);
+}
+
 impl Pane for OtpPane {
     fn kind(&self) -> PaneKind {
         PaneKind::Otp
@@ -1603,14 +2422,15 @@ impl Pane for OtpPane {
             return;
         }
         let layout = self.layout();
-        if layout.selected_line.is_none() {
-            return;
-        }
         let Some(open) = self.open_mut() else {
             return;
         };
-        set_first(&mut open.cursor, first, &layout.entry_rows);
-        open.sync_revealed();
+        if let Some(Prompt::EditGroups(editor)) = &mut open.prompt {
+            set_first(&mut editor.groups, first, &layout.group_rows);
+        } else if layout.selected_line.is_some() {
+            set_first(&mut open.cursor, first, &layout.entry_rows);
+            open.sync_revealed();
+        }
     }
 
     fn render(
@@ -1639,25 +2459,46 @@ impl Pane for OtpPane {
         }
         let total = layout.body.len();
         let first = match &self.state {
-            State::Open(open) => open.cursor.top,
+            State::Open(open) => match &open.prompt {
+                Some(Prompt::EditGroups(editor)) => editor.groups.top,
+                _ => open.cursor.top,
+            },
             _ => 0,
         };
         let position = robotou_core::ScrollPosition::new(total, body_area.height as usize, first);
         let list_content =
             robotou_core::scrollbar::content_area(body_area, position.total > position.shown);
+        let editing_groups = matches!(
+            &self.state,
+            State::Open(open) if matches!(open.prompt, Some(Prompt::EditGroups(_)))
+        );
         if body_area.height > 0 {
-            match (layout.selected_line, self.open_mut()) {
-                (Some(row), Some(open)) => {
-                    let page = list_content.height.max(1) as usize;
-                    if let Some(end) = layout
-                        .revealed_end_line
-                        .filter(|&end| end >= open.cursor.top + page)
-                    {
-                        open.cursor.top = (end + 1).saturating_sub(page).min(row);
+            if editing_groups {
+                if let Some(open) = self.open_mut() {
+                    if let Some(Prompt::EditGroups(editor)) = &mut open.prompt {
+                        render_group_editor_rows(
+                            list_content,
+                            buf,
+                            layout.body,
+                            layout.group_selected_line,
+                            &mut editor.groups,
+                        );
                     }
-                    render_rows(list_content, buf, layout.body, row, &mut open.cursor);
                 }
-                _ => render_text(list_content, buf, layout.body),
+            } else {
+                match (layout.selected_line, self.open_mut()) {
+                    (Some(row), Some(open)) => {
+                        let page = list_content.height.max(1) as usize;
+                        if let Some(end) = layout
+                            .revealed_end_line
+                            .filter(|&end| end >= open.cursor.top + page)
+                        {
+                            open.cursor.top = (end + 1).saturating_sub(page).min(row);
+                        }
+                        render_rows(list_content, buf, layout.body, row, &mut open.cursor);
+                    }
+                    _ => render_text(list_content, buf, layout.body),
+                }
             }
         }
         let cursor = robotou_core::caret::position(buf, area);
@@ -1671,9 +2512,12 @@ impl Pane for OtpPane {
                 );
             }
         }
-        if layout.selected_line.is_some() && body_area.height > 0 {
+        if (layout.selected_line.is_some() || editing_groups) && body_area.height > 0 {
             let first = match &self.state {
-                State::Open(open) => open.cursor.top,
+                State::Open(open) => match &open.prompt {
+                    Some(Prompt::EditGroups(editor)) => editor.groups.top,
+                    _ => open.cursor.top,
+                },
                 _ => 0,
             };
             if let Some(region) = robotou_core::scrollbar::draw(
@@ -1689,9 +2533,38 @@ impl Pane for OtpPane {
         }
     }
 
+    fn popup_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if matches!(
+            &self.state,
+            State::Open(open) if matches!(open.prompt, Some(Prompt::EditGroups(_)))
+        ) {
+            self.handle_key(key, ctx)
+        } else {
+            Handled::No
+        }
+    }
+
+    fn popup_paste(&mut self, text: &str, _ctx: &mut Ctx) -> Handled {
+        if matches!(self.state, State::Open(_)) && !self.keyring.touch_generation(self.seen) {
+            self.follow_keyring();
+            return Handled::Yes;
+        }
+        if self.takes_text() {
+            self.keyring.touch();
+            self.paste(text);
+            Handled::Yes
+        } else {
+            Handled::No
+        }
+    }
+
     fn handle_key(&mut self, key: KeyEvent, _ctx: &mut Ctx) -> Handled {
         self.content.changed();
         self.last_key = Instant::now();
+        if matches!(self.state, State::Open(_)) && !self.keyring.touch_generation(self.seen) {
+            self.follow_keyring();
+            return Handled::Yes;
+        }
         self.keyring.touch();
         // Ctrl+V or Ctrl+Shift+V that the terminal sends as a key, not as pasted text.
         if matches!(key.code, KeyCode::Char('v' | 'V'))
@@ -1755,6 +2628,16 @@ impl Pane for OtpPane {
     /// The codes, tag chips, and note controls take clicks while no prompt is open; a double
     /// click on an entry copies its code.
     fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        if matches!(self.state, State::Open(_)) && !self.keyring.is_generation_unlocked(self.seen) {
+            self.follow_keyring();
+            return Handled::Yes;
+        }
+        if matches!(
+            ev.kind,
+            MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) {
+            self.keyring.touch_generation(self.seen);
+        }
         if let Some(open) = self.open_mut() {
             if let Some(Prompt::ImportPath(input, suggestions)) = &mut open.prompt {
                 match suggestions.mouse(&ev) {
@@ -1769,15 +2652,43 @@ impl Pane for OtpPane {
             }
         }
         let layout = self.layout();
-        let top = match &self.state {
-            State::Open(open) if open.prompt.is_none() && open.verifying.is_none() => {
-                open.cursor.top
-            }
+        let (top, editing_groups) = match &self.state {
+            State::Open(open) if open.verifying.is_none() => match &open.prompt {
+                None => (open.cursor.top, false),
+                Some(Prompt::EditGroups(editor)) => (editor.groups.top, true),
+                _ => return Handled::No,
+            },
             _ => return Handled::No,
         };
         let header_rows = layout.header.len();
         let ev_row = usize::from(ev.row);
         if ev.kind == MouseEventKind::Down(MouseButton::Left) {
+            let group_hit = if ev_row < header_rows {
+                layout.group_hits.iter().find(|hit| {
+                    hit.header
+                        && hit.row == ev_row
+                        && ev.column >= hit.col_start
+                        && ev.column < hit.col_end
+                })
+            } else {
+                let logical = top + ev_row - header_rows;
+                layout.group_hits.iter().find(|hit| {
+                    !hit.header
+                        && hit.row == logical
+                        && ev.column >= hit.col_start
+                        && ev.column < hit.col_end
+                })
+            };
+            if let Some(hit) = group_hit {
+                let action = hit.action.clone();
+                self.last_key = Instant::now();
+                self.keyring.touch();
+                self.activate_group_action(action);
+                return Handled::Yes;
+            }
+            if editing_groups {
+                return Handled::Yes;
+            }
             if ev_row < header_rows {
                 if let Some(chip) = layout
                     .tag_chips
@@ -1835,6 +2746,21 @@ impl Pane for OtpPane {
                 }
                 return Handled::Yes;
             }
+        }
+        if editing_groups {
+            if matches!(
+                ev.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            ) {
+                if let Some(open) = self.open_mut() {
+                    if let Some(Prompt::EditGroups(editor)) = &mut open.prompt {
+                        let _ = editor.groups.mouse(&ev, false, &layout.group_rows);
+                    }
+                }
+                self.last_key = Instant::now();
+                self.keyring.touch();
+            }
+            return Handled::Yes;
         }
         if layout.selected_line.is_none() {
             return Handled::No;
@@ -1966,8 +2892,9 @@ impl Pane for OtpPane {
             dirty = true;
         }
         if matches!(self.state, State::Open(_)) {
-            if self.keyring.idle() >= AUTO_LOCK {
-                self.lock();
+            if let Some(generation) = self.keyring.lock_if_idle(AUTO_LOCK) {
+                self.seen = generation;
+                self.lock_here();
                 return true;
             }
             // Codes and their seconds change every second.
@@ -2009,22 +2936,29 @@ impl Pane for OtpPane {
                             ("Enter", "ok"),
                             ("Esc", "cancel"),
                         ],
+                        Some(Prompt::EditGroups(_)) => &[
+                            ("Tab", "next field"),
+                            ("Space", "toggle group"),
+                            ("Enter", "use focused action"),
+                            ("Ctrl+S", "save"),
+                            ("Esc", "cancel"),
+                        ],
                         Some(_) => &[("Enter", "ok"), ("Esc", "cancel")],
                         None if open.revealed.is_some() => &[
                             ("y", "copy note"),
                             ("e", "edit note"),
                             ("Esc", "hide note"),
                             ("Enter", "copy"),
-                            ("t", "tags"),
-                            ("Tab", "group"),
+                            ("t", "edit groups"),
+                            ("Tab", "group filter"),
                             ("L", "lock"),
                         ],
                         None => &[
                             ("Enter", "copy"),
                             ("v", "note"),
                             ("e", "edit note"),
-                            ("t", "tags"),
-                            ("Tab", "group"),
+                            ("t", "edit groups"),
+                            ("Tab", "group filter"),
                             ("/", "filter"),
                             ("a", "add"),
                             ("i", "import"),
@@ -2042,6 +2976,23 @@ impl Pane for OtpPane {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    fn request_leave(&mut self, _ctx: &mut Ctx) -> bool {
+        let Some(open) = self.open_mut() else {
+            return true;
+        };
+        let Some(Prompt::EditGroups(editor)) = &mut open.prompt else {
+            return true;
+        };
+        if editor.has_unsaved_input() {
+            editor.confirm_cancel = true;
+            editor.notice = None;
+        } else {
+            open.prompt = None;
+            self.say(t!("Group editing cancelled; nothing was saved"));
+        }
+        false
     }
 
     fn status(&self) -> Option<String> {
@@ -2362,6 +3313,44 @@ mod tests {
     }
 
     #[test]
+    fn idle_expiry_stays_locked_through_real_tick_and_render_with_remembered_credential() {
+        #[derive(Default)]
+        struct IdleClock(std::sync::atomic::AtomicU64);
+        impl robotou_otp::keyring::KeyringClock for IdleClock {
+            fn now(&self) -> Duration {
+                Duration::from_millis(self.0.load(std::sync::atomic::Ordering::SeqCst))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("otp/codes.json");
+        std::fs::create_dir_all(vault.parent().unwrap()).unwrap();
+        robotou_otp::Vault::create(&vault, "long passphrase", Cost::MIN).unwrap();
+        let clock = std::sync::Arc::new(IdleClock::default());
+        let keyring = Keyring::new_with_clock(clock.clone());
+        let store = std::sync::Arc::new(Remembered::default());
+        robotou_otp::PassphraseStore::save(store.as_ref(), "long passphrase").unwrap();
+        keyring.set_store(store);
+        let mut pane = pane(dir.path()).sharing(keyring.clone(), None);
+        until(&mut pane, "startup recall", |p| {
+            matches!(p.state, State::Open(_))
+        });
+
+        clock.0.fetch_add(
+            AUTO_LOCK.as_millis() as u64,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        assert!(pane.tick());
+        for _ in 0..20 {
+            shown(&mut pane);
+            pane.tick();
+        }
+        assert!(matches!(pane.state, State::Locked(_)), "{}", text(&pane));
+        assert_eq!(keyring.recall_state(), Recall::Idle);
+        assert!(keyring.get().0.is_none());
+    }
+
+    #[test]
     fn one_passphrase_unlocks_and_locks_both_tabs() {
         let dir = tempfile::tempdir().unwrap();
         let (codes, accounts) = (
@@ -2488,6 +3477,41 @@ mod tests {
             row,
             modifiers: KeyModifiers::NONE,
         }
+    }
+
+    fn ctrl_s(pane: &mut OtpPane) {
+        pane.handle_key(
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            &mut Ctx::new(),
+        );
+    }
+
+    fn group_index(pane: &OtpPane, wanted: &str) -> usize {
+        let State::Open(open) = &pane.state else {
+            panic!("vault is not open")
+        };
+        let Some(Prompt::EditGroups(editor)) = &open.prompt else {
+            panic!("group editor is not open")
+        };
+        OtpPane::editor_groups(&open.vault.entries, &editor.candidates)
+            .iter()
+            .position(|(name, _)| name.eq_ignore_ascii_case(wanted))
+            .unwrap_or_else(|| panic!("no group named {wanted}"))
+    }
+
+    fn choose_group(pane: &mut OtpPane, wanted: &str) {
+        let index = group_index(pane, wanted);
+        pane.handle_key(key(KeyCode::Home), &mut Ctx::new());
+        for _ in 0..index {
+            pane.handle_key(key(KeyCode::Down), &mut Ctx::new());
+        }
+    }
+
+    fn entry_tags(pane: &OtpPane, index: usize) -> Vec<String> {
+        let State::Open(open) = &pane.state else {
+            panic!("vault is not open")
+        };
+        open.vault.entries[index].tags()
     }
 
     #[test]
@@ -2846,54 +3870,470 @@ mod tests {
     }
 
     #[test]
-    fn in_tui_tag_editing_persists_to_vault_and_updates_groups() {
+    fn group_form_adds_toggles_removes_saves_cancels_and_reopens() {
         let dir = tempfile::tempdir().unwrap();
         let mut p = unlocked_rich(dir.path());
 
-        // Select Bank (dave) (untagged) and assign normalized tags via `t`.
+        // Select ungrouped Bank and open the real form. Tab moves from available groups to input.
         p.handle_key(key(KeyCode::Down), &mut Ctx::new());
         p.handle_key(key(KeyCode::Down), &mut Ctx::new());
         typed(&mut p, "t");
-        assert!(text(&p).contains("Tags (comma-separated):"));
-        typed(&mut p, " Finance, #ops , finance, ");
+        let form = text(&p);
+        assert!(form.contains("Edit groups · Bank (dave)"), "{form}");
+        assert!(form.contains("Available groups"), "{form}");
+        assert!(form.contains("Save") && form.contains("Cancel"), "{form}");
+        p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
+
+        // `t` is ordinary text in the input. New names accept comma/fullwidth comma/#,
+        // normalize duplicates, and Enter only adds candidates.
+        typed(&mut p, " Finance, #ops，中文, finance, team");
         enter(&mut p);
+        assert_eq!(entry_tags(&p, 2), Vec::<String>::new());
+        let candidates = text(&p);
+        assert!(candidates.contains("#Finance"), "{candidates}");
+        assert!(candidates.contains("#ops"), "{candidates}");
+        assert!(candidates.contains("#中文"), "{candidates}");
+        assert!(candidates.contains("#team"), "{candidates}");
+
+        // Ctrl+S is the only persistent keyboard save from the add field.
+        ctrl_s(&mut p);
+        assert_eq!(entry_tags(&p, 2), vec!["Finance", "ops", "中文", "team"]);
         let updated = text(&p);
         assert!(
-            updated.contains("updated tags for Bank (dave)"),
+            updated.contains("Groups saved for Bank (dave)"),
             "{updated}"
         );
-        assert!(updated.contains("#Finance #ops"), "{updated}");
-        assert!(updated.contains("#Finance (1)"), "{updated}");
-        assert!(updated.contains("#ops (1)"), "{updated}");
-        assert!(
-            !updated.contains("Untagged"),
-            "all entries now have tags: {updated}"
-        );
+        assert!(!updated.contains("Untagged"), "{updated}");
 
-        // Lock and reopen: tags persist in encrypted vault.
+        // Reopen from disk, then remove one membership through the available-group list.
         typed(&mut p, "L");
         typed(&mut p, "long passphrase");
         enter(&mut p);
         p.settle();
-        let reopened = text(&p);
-        assert!(reopened.contains("#Finance #ops"), "{reopened}");
-        assert!(reopened.contains("#Finance (1)"), "{reopened}");
-
-        // Clear tags on Bank (dave): moves back to Untagged.
+        assert_eq!(entry_tags(&p, 2), vec!["Finance", "ops", "中文", "team"]);
         p.handle_key(key(KeyCode::Down), &mut Ctx::new());
         p.handle_key(key(KeyCode::Down), &mut Ctx::new());
         typed(&mut p, "t");
+        choose_group(&mut p, "ops");
+        p.handle_key(key(KeyCode::Char(' ')), &mut Ctx::new());
+        ctrl_s(&mut p);
+        assert_eq!(entry_tags(&p, 2), vec!["Finance", "中文", "team"]);
+
+        // A dirty Esc asks explicitly; a second Esc discards candidates without changing disk.
+        typed(&mut p, "t");
+        p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
+        typed(&mut p, "cancelled");
+        enter(&mut p);
+        p.handle_key(key(KeyCode::Esc), &mut Ctx::new());
+        assert!(text(&p).contains("Discard unsaved group changes?"));
+        p.handle_key(key(KeyCode::Esc), &mut Ctx::new());
+        assert_eq!(entry_tags(&p, 2), vec!["Finance", "中文", "team"]);
+        assert!(text(&p).contains("nothing was saved"));
+    }
+
+    #[test]
+    fn group_save_requires_pending_text_to_be_added_or_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked_rich(dir.path());
+        typed(&mut p, "t");
+        choose_group(&mut p, "cloud");
+        p.handle_key(key(KeyCode::Char(' ')), &mut Ctx::new());
+        p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
+        typed(&mut p, "pending-team");
+
+        ctrl_s(&mut p);
+        assert_eq!(entry_tags(&p, 0), vec!["work", "cloud"]);
+        let blocked = text(&p);
+        assert!(
+            blocked.contains("pending-team"),
+            "pending input is preserved: {blocked}"
+        );
+        assert!(
+            blocked.contains("Add the typed groups or clear the field before saving"),
+            "save explains the required resolution: {blocked}"
+        );
+
         p.handle_key(
             KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
             &mut Ctx::new(),
         );
-        enter(&mut p);
-        let cleared = text(&p);
+        ctrl_s(&mut p);
+        assert_eq!(entry_tags(&p, 0), vec!["work"]);
+
+        typed(&mut p, "t");
+        p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
+        typed(&mut p, "clean-pending");
+        ctrl_s(&mut p);
+        assert!(text(&p).contains("clean-pending"));
+        p.handle_key(key(KeyCode::Esc), &mut Ctx::new());
+        assert!(text(&p).contains("Discard unsaved group changes?"));
+        p.handle_key(key(KeyCode::Enter), &mut Ctx::new());
         assert!(
-            cleared.contains("cleared tags for Bank (dave)"),
-            "{cleared}"
+            text(&p).contains("clean-pending"),
+            "cancel can keep editing"
         );
-        assert!(cleared.contains("Untagged (1)"), "{cleared}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_save_final_rename_failure_keeps_official_tags_and_retryable_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked_rich(dir.path());
+        p.handle_key(key(KeyCode::Down), &mut Ctx::new());
+        p.handle_key(key(KeyCode::Down), &mut Ctx::new());
+        typed(&mut p, "t");
+        p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
+        typed(&mut p, "retry-team");
+        enter(&mut p);
+        assert!(entry_tags(&p, 2).is_empty());
+
+        // Keep the existing lock and temporary files writable, but remove directory write
+        // permission. Reading/decrypting the vault and writing/syncing the temporary file then
+        // succeed; only the final atomic rename is refused.
+        use std::os::unix::fs::PermissionsExt as _;
+        let vault = dir.path().join("otp/codes.json");
+        let parent = vault.parent().unwrap();
+        let tmp = vault.with_extension("tmp");
+        std::fs::write(&tmp, "synthetic old temporary content").unwrap();
+        let original_mode = std::fs::metadata(parent).unwrap().permissions().mode();
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+        ctrl_s(&mut p);
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(original_mode)).unwrap();
+        assert!(entry_tags(&p, 2).is_empty(), "official memory stays old");
+        let failed = text(&p);
+        assert!(failed.contains("Changes are not saved"), "{failed}");
+        assert!(
+            failed.contains("#retry-team"),
+            "candidate remains: {failed}"
+        );
+        let State::Open(open) = &p.state else {
+            panic!()
+        };
+        let Some(Prompt::EditGroups(editor)) = &open.prompt else {
+            panic!("failure must remain in the editor")
+        };
+        assert_eq!(editor.focus, GroupFocus::Save);
+        assert!(editor.error.is_some());
+
+        // Retry the same candidate after restoring commit permission.
+        let _ = std::fs::remove_file(&tmp);
+        ctrl_s(&mut p);
+        assert_eq!(entry_tags(&p, 2), vec!["retry-team"]);
+        assert!(text(&p).contains("Groups saved for Bank (dave)"));
+    }
+
+    #[test]
+    fn group_save_refuses_to_overwrite_an_external_vault_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked_rich(dir.path());
+        typed(&mut p, "t");
+        p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
+        typed(&mut p, "local-candidate");
+        enter(&mut p);
+
+        let path = dir.path().join("otp/codes.json");
+        let (mut external, errors) = Vault::open(&path, "long passphrase").unwrap();
+        assert!(errors.is_empty());
+        external.entries[0].set_note(Some("EXTERNAL_NOTE_VERSION"));
+        external.save().unwrap();
+
+        ctrl_s(&mut p);
+        let view = text(&p);
+        let (persisted, errors) = Vault::open(&path, "long passphrase").unwrap();
+        assert!(errors.is_empty());
+        assert_eq!(
+            persisted.entries[0].note().map(|note| note.to_string()),
+            Some("EXTERNAL_NOTE_VERSION".to_string()),
+            "group save overwrote an independently persisted note; UI was: {view}"
+        );
+        assert_eq!(persisted.entries[0].tags(), vec!["work", "cloud"]);
+        assert!(
+            view.contains("changed while editing"),
+            "an external vault version change must be rejected: {view}"
+        );
+        assert!(
+            view.contains("#local-candidate"),
+            "candidate remains: {view}"
+        );
+    }
+
+    #[test]
+    fn group_save_preserves_external_changes_to_other_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked_rich(dir.path());
+        typed(&mut p, "t");
+        p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
+        typed(&mut p, "local-candidate");
+        enter(&mut p);
+
+        let path = dir.path().join("otp/codes.json");
+        let (mut external, errors) = Vault::open(&path, "long passphrase").unwrap();
+        assert!(errors.is_empty());
+        external.entries[1].set_note(Some("EXTERNAL_OTHER_ENTRY_NOTE"));
+        external.save().unwrap();
+
+        ctrl_s(&mut p);
+        let view = text(&p);
+        assert!(view.contains("Groups saved for Example"), "{view}");
+        let (persisted, errors) = Vault::open(&path, "long passphrase").unwrap();
+        assert!(errors.is_empty());
+        assert_eq!(
+            persisted.entries[1].note().map(|note| note.to_string()),
+            Some("EXTERNAL_OTHER_ENTRY_NOTE".to_string())
+        );
+        assert_eq!(
+            persisted.entries[0].tags(),
+            vec!["work", "cloud", "local-candidate"]
+        );
+    }
+
+    #[test]
+    fn structured_comma_group_and_unknown_codedisplay_fields_survive_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked_rich(dir.path());
+        let before = {
+            let State::Open(open) = &mut p.state else {
+                panic!()
+            };
+            let entry = &mut open.vault.entries[0];
+            entry.set_tags(["legacy,team", "work"]);
+            let raw = entry
+                .extra
+                .iter_mut()
+                .find(|(key, _)| key == "codeDisplay")
+                .unwrap();
+            let mut value: serde_json::Value = serde_json::from_str(&raw.1).unwrap();
+            value["pinned"] = serde_json::Value::Bool(true);
+            raw.1 = serde_json::to_string(&value).unwrap();
+            let before = entry.clone();
+            open.vault.save().unwrap();
+            before
+        };
+
+        typed(&mut p, "t");
+        let form = text(&p);
+        assert!(form.contains("#legacy,team"), "structured tag: {form}");
+        p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
+        typed(&mut p, "新規，WORK,#新規");
+        enter(&mut p);
+        ctrl_s(&mut p);
+
+        let State::Open(open) = &p.state else {
+            panic!()
+        };
+        let after = &open.vault.entries[0];
+        assert_eq!(after.tags(), vec!["legacy,team", "work", "新規"]);
+        assert_eq!(after.issuer, before.issuer);
+        assert_eq!(after.account, before.account);
+        assert_eq!(after.params, before.params);
+        assert_eq!(after.note(), before.note());
+        let raw = after
+            .extra
+            .iter()
+            .find(|(key, _)| key == "codeDisplay")
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw.1).unwrap();
+        assert_eq!(value["pinned"], serde_json::Value::Bool(true));
+    }
+
+    #[test]
+    fn group_saves_preserve_filters_and_report_when_entries_or_groups_leave() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked_rich(dir.path());
+        p.handle_key(key(KeyCode::Tab), &mut Ctx::new()); // cloud
+        p.handle_key(key(KeyCode::Tab), &mut Ctx::new()); // work
+        assert!(text(&p).contains("[#work 2]"));
+
+        // Removing Example from work keeps the filter and selects the remaining visible entry.
+        typed(&mut p, "t");
+        choose_group(&mut p, "work");
+        p.handle_key(key(KeyCode::Char(' ')), &mut Ctx::new());
+        ctrl_s(&mut p);
+        let one_left = text(&p);
+        assert!(one_left.contains("[#work 1]"), "{one_left}");
+        assert!(one_left.contains("GitHub (bob)"), "{one_left}");
+        assert!(
+            one_left.contains("outside the current filter"),
+            "{one_left}"
+        );
+        assert!(
+            p.clipboard.get().is_none(),
+            "selection changes never copy a code"
+        );
+
+        // Removing the last member makes the empty filter group disappear and returns to All.
+        typed(&mut p, "t");
+        choose_group(&mut p, "work");
+        p.handle_key(key(KeyCode::Char(' ')), &mut Ctx::new());
+        ctrl_s(&mut p);
+        let gone = text(&p);
+        assert!(gone.contains("[All 3]"), "{gone}");
+        assert!(!gone.contains("#work ("), "{gone}");
+        assert!(gone.contains("empty group disappeared"), "{gone}");
+    }
+
+    #[test]
+    fn shared_lock_drops_group_candidates_and_never_reveals_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked_rich(dir.path());
+        typed(&mut p, "t");
+        p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
+        typed(&mut p, "not-saved");
+        enter(&mut p);
+        assert!(text(&p).contains("#not-saved"));
+        p.lock();
+        assert!(text(&p).contains("locked"));
+        assert!(!text(&p).contains("not-saved"));
+        assert!(!text(&p).contains("ALICE_SECRET_RECOVERY"));
+
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        p.settle();
+        assert_eq!(entry_tags(&p, 0), vec!["work", "cloud"]);
+        assert!(!text(&p).contains("ALICE_SECRET_RECOVERY"));
+    }
+
+    #[test]
+    fn generation_lock_prevents_a_new_stale_group_editor_from_being_admitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked_rich(dir.path());
+        p.keyring.hold();
+        p.start_edit_groups();
+        assert!(text(&p).contains("locked"));
+        assert!(!text(&p).contains("Edit groups ·"));
+    }
+
+    #[test]
+    fn web_generation_lock_prevents_a_stale_group_editor_from_starting_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked_rich(dir.path());
+        typed(&mut p, "t");
+        p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
+        typed(&mut p, "stale-web-lock");
+        enter(&mut p);
+        assert!(text(&p).contains("#stale-web-lock"));
+
+        p.keyring.hold();
+        p.save_group_editor();
+        assert!(text(&p).contains("locked"));
+        assert!(!text(&p).contains("stale-web-lock"));
+
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        p.settle();
+        assert_eq!(entry_tags(&p, 0), vec!["work", "cloud"]);
+    }
+
+    #[test]
+    fn visible_group_action_and_editor_controls_have_mouse_hit_regions_at_small_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked_rich(dir.path());
+        let compact = render_screen(&mut p, 42, 9);
+        assert!(compact.contains("Edit groups"), "{compact}");
+
+        let layout = p.layout();
+        let edit = layout
+            .group_hits
+            .iter()
+            .find(|hit| matches!(hit.action, GroupAction::OpenEditor))
+            .expect("visible Edit groups mouse target");
+        assert_eq!(
+            p.handle_mouse(click(edit.row as u16, edit.col_start), &mut Ctx::new()),
+            Handled::Yes
+        );
+        let compact_form = render_screen(&mut p, 42, 9);
+        assert!(compact_form.contains("Save"), "{compact_form}");
+        assert!(compact_form.contains("Cancel"), "{compact_form}");
+
+        // Click the existing cloud checkbox, then click Save.
+        let layout = p.layout();
+        let cloud = layout
+            .group_hits
+            .iter()
+            .find(|hit| matches!(&hit.action, GroupAction::Toggle(name) if name == "cloud"))
+            .expect("cloud checkbox");
+        let top = match &p.state {
+            State::Open(open) => match &open.prompt {
+                Some(Prompt::EditGroups(editor)) => editor.groups.top,
+                _ => 0,
+            },
+            _ => 0,
+        };
+        p.handle_mouse(
+            click(
+                (layout.header.len() + cloud.row.saturating_sub(top)) as u16,
+                cloud.col_start,
+            ),
+            &mut Ctx::new(),
+        );
+        let layout = p.layout();
+        let save = layout
+            .group_hits
+            .iter()
+            .find(|hit| matches!(hit.action, GroupAction::Save))
+            .expect("Save button");
+        p.handle_mouse(click(save.row as u16, save.col_start), &mut Ctx::new());
+        assert_eq!(entry_tags(&p, 0), vec!["work"]);
+
+        // Remove chip, new-input/Add, Cancel, and explicit Discard are mouse reachable too.
+        let layout = p.layout();
+        let edit = layout
+            .group_hits
+            .iter()
+            .find(|hit| matches!(hit.action, GroupAction::OpenEditor))
+            .unwrap();
+        p.handle_mouse(click(edit.row as u16, edit.col_start), &mut Ctx::new());
+        let layout = p.layout();
+        let remove = layout
+            .group_hits
+            .iter()
+            .find(|hit| matches!(&hit.action, GroupAction::Remove(name) if name == "work"))
+            .unwrap();
+        p.handle_mouse(
+            click((layout.header.len() + remove.row) as u16, remove.col_start),
+            &mut Ctx::new(),
+        );
+        let layout = p.layout();
+        let input = layout
+            .group_hits
+            .iter()
+            .find(|hit| matches!(hit.action, GroupAction::FocusInput))
+            .unwrap();
+        p.handle_mouse(click(input.row as u16, input.col_start), &mut Ctx::new());
+        typed(&mut p, "mouse-new");
+        let layout = p.layout();
+        let add = layout
+            .group_hits
+            .iter()
+            .find(|hit| matches!(hit.action, GroupAction::Add))
+            .unwrap();
+        p.handle_mouse(click(add.row as u16, add.col_start), &mut Ctx::new());
+        let layout = p.layout();
+        let cancel = layout
+            .group_hits
+            .iter()
+            .find(|hit| matches!(hit.action, GroupAction::Cancel))
+            .unwrap();
+        p.handle_mouse(click(cancel.row as u16, cancel.col_start), &mut Ctx::new());
+        let layout = p.layout();
+        let discard = layout
+            .group_hits
+            .iter()
+            .find(|hit| matches!(hit.action, GroupAction::Discard))
+            .unwrap();
+        p.handle_mouse(
+            click(discard.row as u16, discard.col_start),
+            &mut Ctx::new(),
+        );
+        assert_eq!(entry_tags(&p, 0), vec!["work"]);
+
+        // With no match, the action stays visible but explains why it is disabled.
+        typed(&mut p, "/does-not-exist");
+        enter(&mut p);
+        let empty = text(&p);
+        assert!(empty.contains("Edit groups") && empty.contains("Select an entry first"));
+        typed(&mut p, "t");
+        assert!(text(&p).contains("Select an entry first"));
     }
 
     fn render_screen(p: &mut OtpPane, width: u16, height: u16) -> String {
@@ -2927,7 +4367,7 @@ mod tests {
         // Pressing `t` must immediately clear/hide the revealed note.
         typed(&mut p, "t");
         let view = text(&p);
-        assert!(view.contains("Tags (comma-separated):"), "{view}");
+        assert!(view.contains("Edit groups · Example"), "{view}");
         assert!(
             !view.contains("ALICE_SECRET_RECOVERY"),
             "t must immediately clear revealed note: {view}"
@@ -3006,12 +4446,12 @@ mod tests {
         );
         p.handle_key(key(KeyCode::Esc), &mut Ctx::new());
 
-        // Pressing `t` keeps the tag edit prompt visible.
+        // Pressing `t` keeps Save/Cancel and the group editor visible.
         typed(&mut p, "t");
         let prompt_t = render_screen(&mut p, 80, 10);
         assert!(
-            prompt_t.contains("Tags (comma-separated):"),
-            "t prompt must stay visible when scrolled: {prompt_t}"
+            prompt_t.contains("Edit groups") && prompt_t.contains("Save"),
+            "t form must stay visible when scrolled: {prompt_t}"
         );
         p.handle_key(key(KeyCode::Esc), &mut Ctx::new());
 

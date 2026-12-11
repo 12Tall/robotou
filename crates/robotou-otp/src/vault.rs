@@ -4,6 +4,7 @@
 //! unencrypted.
 
 use robotou_core::t;
+use sha2::{Digest as _, Sha256};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -24,6 +25,8 @@ pub enum VaultError {
     },
     #[error("{}", t!("a vault already exists at {path}", path = .0.display()))]
     Exists(PathBuf),
+    #[error("{}", t!("the vault changed in another window; reopen it and try again"))]
+    Changed,
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> VaultError + '_ {
@@ -33,10 +36,15 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> VaultError + '_ {
     }
 }
 
+fn fingerprint(text: &str) -> [u8; 32] {
+    Sha256::digest(text.as_bytes()).into()
+}
+
 /// An unlocked vault.
 pub struct Vault {
     path: PathBuf,
     seal: SealKey,
+    version: Option<[u8; 32]>,
     pub entries: Vec<Entry>,
 }
 
@@ -46,9 +54,10 @@ impl Vault {
         if path.exists() {
             return Err(VaultError::Exists(path.to_path_buf()));
         }
-        let vault = Self {
+        let mut vault = Self {
             path: path.to_path_buf(),
             seal: SealKey::new(passphrase, cost)?,
+            version: None,
             entries: Vec::new(),
         };
         vault.save()?;
@@ -68,6 +77,7 @@ impl Vault {
             Self {
                 path: path.to_path_buf(),
                 seal,
+                version: Some(fingerprint(&text)),
                 entries,
             },
             errors,
@@ -79,9 +89,10 @@ impl Vault {
         if path.exists() {
             return Err(VaultError::Exists(path.to_path_buf()));
         }
-        let vault = Self {
+        let mut vault = Self {
             path: path.to_path_buf(),
             seal,
+            version: None,
             entries: Vec::new(),
         };
         vault.save()?;
@@ -100,6 +111,7 @@ impl Vault {
                     Self {
                         path: path.to_path_buf(),
                         seal: unlocked.key.clone(),
+                        version: Some(fingerprint(&text)),
                         entries,
                     },
                     errors,
@@ -137,9 +149,70 @@ impl Vault {
 
     /// Encrypts the entries and replaces the file: written beside it, readable by the owner
     /// only, then renamed over it so a crash leaves the old or the new vault, never half.
-    pub fn save(&self) -> Result<(), VaultError> {
+    pub fn save(&mut self) -> Result<(), VaultError> {
+        let lock = self.lock_for_update()?;
+        if self.path.exists() {
+            let text = std::fs::read_to_string(&self.path).map_err(io(&self.path))?;
+            if self.version != Some(fingerprint(&text)) {
+                return Err(VaultError::Changed);
+            }
+        }
+        let entries = self.entries.clone();
+        self.version = Some(self.save_entries(&entries, self.version)?);
+        drop(lock);
+        Ok(())
+    }
+
+    /// Re-reads the persisted vault under its cross-process write lock, applies one mutation to
+    /// that latest value, and atomically replaces the file. An application-level refusal still
+    /// refreshes `self` to the persisted value, while an I/O/encryption failure leaves it alone.
+    pub fn update_latest<T, E>(
+        &mut self,
+        unlocked: &Unlocked,
+        update: impl FnOnce(&mut Vec<Entry>) -> Result<T, E>,
+    ) -> Result<Result<T, E>, VaultError> {
+        let lock = self.lock_for_update()?;
+        let text = Zeroizing::new(std::fs::read_to_string(&self.path).map_err(io(&self.path))?);
+        let version = fingerprint(&text);
+        let plain = match ente::open_with_key(&text, &unlocked.key) {
+            Ok(plain) => plain,
+            Err(ente::Error::OtherKey) => ente::open(&text, &unlocked.passphrase)?.0,
+            Err(error) => return Err(error.into()),
+        };
+        let (mut entries, _) = parse_lines(&plain);
+        let result = update(&mut entries);
+        self.version = Some(if result.is_ok() {
+            self.save_entries(&entries, Some(version))?
+        } else {
+            version
+        });
+        self.entries = entries;
+        drop(lock);
+        Ok(result)
+    }
+
+    fn lock_for_update(&self) -> Result<std::fs::File, VaultError> {
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir).map_err(io(dir))?;
+        let lock_path = self.path.with_extension("lock");
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(io(&lock_path))?;
+        lock.lock().map_err(io(&lock_path))?;
+        Ok(lock)
+    }
+
+    fn save_entries(
+        &self,
+        entries: &[Entry],
+        expected_version: Option<[u8; 32]>,
+    ) -> Result<[u8; 32], VaultError> {
         let mut plain = Zeroizing::new(String::new());
-        for e in &self.entries {
+        for e in entries {
             plain.push_str(&e.to_uri());
             plain.push('\n');
         }
@@ -159,8 +232,18 @@ impl Vault {
             f.write_all(file.as_bytes()).map_err(io(&tmp))?;
             f.sync_all().map_err(io(&tmp))?;
         }
+        let current_version = if self.path.exists() {
+            let current = std::fs::read_to_string(&self.path).map_err(io(&self.path))?;
+            Some(fingerprint(&current))
+        } else {
+            None
+        };
+        if current_version != expected_version {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(VaultError::Changed);
+        }
         std::fs::rename(&tmp, &self.path).map_err(io(&self.path))?;
-        Ok(())
+        Ok(fingerprint(&file))
     }
 
     /// Adds entries that are not there yet (same secret, kind, issuer and account) and returns
@@ -258,6 +341,31 @@ mod tests {
             Vault::open(&path, "wrong"),
             Err(VaultError::Ente(ente::Error::WrongPassword))
         ));
+    }
+
+    #[test]
+    fn stale_whole_vault_save_refuses_to_overwrite_a_newer_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codes.json");
+        let mut first = Vault::create(&path, "vault pass", Cost::MIN).unwrap();
+        first
+            .entries
+            .push(Entry::parse("otpauth://totp/A:x?secret=JBSWY3DPEHPK3PXP&issuer=A").unwrap());
+        first.save().unwrap();
+
+        let (mut newer, _) = Vault::open(&path, "vault pass").unwrap();
+        let (mut stale, _) = Vault::open(&path, "vault pass").unwrap();
+        newer.entries[0].set_note(Some("newer note"));
+        newer.save().unwrap();
+        stale.entries[0].set_tags(["stale group"]);
+        assert!(matches!(stale.save(), Err(VaultError::Changed)));
+
+        let (persisted, _) = Vault::open(&path, "vault pass").unwrap();
+        assert_eq!(
+            persisted.entries[0].note().map(|note| note.to_string()),
+            Some("newer note".to_string())
+        );
+        assert!(persisted.entries[0].tags().is_empty());
     }
 
     #[test]

@@ -5,6 +5,54 @@ use std::collections::HashSet;
 
 use mail_parser::{AddressList, MessageParser};
 use serde::{Deserialize, Serialize};
+use unicode_segmentation::UnicodeSegmentation;
+
+/// Availability of a real, non-AI body preview for a message list row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewState {
+    /// The preview was not requested or the server did not return one.
+    #[default]
+    Unavailable,
+    /// The message has no usable text body in the bounded prefix that was fetched.
+    Empty,
+    /// A real body preview is present in [`MessagePreview::text`].
+    Available,
+    /// The bounded read-only preview fetch failed; the message row itself is still usable.
+    Error,
+}
+
+/// A real message-body preview shared by terminal and web list clients.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessagePreview {
+    #[serde(default)]
+    pub state: PreviewState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+impl MessagePreview {
+    pub fn available(text: String) -> Self {
+        Self {
+            state: PreviewState::Available,
+            text: Some(text),
+        }
+    }
+
+    pub fn empty() -> Self {
+        Self {
+            state: PreviewState::Empty,
+            text: None,
+        }
+    }
+
+    pub fn error() -> Self {
+        Self {
+            state: PreviewState::Error,
+            text: None,
+        }
+    }
+}
 
 /// One line of a message list.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +75,10 @@ pub struct Summary {
     pub references: Vec<String>,
     #[serde(default)]
     pub has_attachments: bool,
+    /// Real text extracted from a bounded, read-only message prefix. Old serialized summaries
+    /// deserialize as [`PreviewState::Unavailable`].
+    #[serde(default)]
+    pub preview: MessagePreview,
 }
 
 /// Filter criteria for IMAP server-side search and local list filtering.
@@ -232,6 +284,45 @@ pub fn parse(raw: &[u8]) -> Message {
     }
 }
 
+/// Extracts a compact real-body preview from a bounded RFC 5322 prefix.
+///
+/// Whitespace is folded for list presentation and only extracted body text is used. The result
+/// is bounded at extended grapheme boundaries. HTML is decoded with the same parser as [`parse`]
+/// and no remote resources or AI are involved.
+pub fn preview(raw: &[u8], _subject: &str) -> MessagePreview {
+    let Some(parsed) = MessageParser::default().parse(raw) else {
+        return MessagePreview::error();
+    };
+    let body = match parsed.body_text(0) {
+        Some(text) => text.into_owned(),
+        None => parsed
+            .body_html(0)
+            .map(|html| html_text(&html))
+            .unwrap_or_default(),
+    };
+    let folded = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    const MAX_GRAPHEMES: usize = 320;
+    const MAX_BYTES: usize = 4096;
+    let mut preview = String::with_capacity(folded.len().min(MAX_BYTES));
+    let mut truncated = false;
+    for (index, grapheme) in folded.graphemes(true).enumerate() {
+        if index == MAX_GRAPHEMES || preview.len().saturating_add(grapheme.len()) > MAX_BYTES {
+            truncated = true;
+            break;
+        }
+        preview.push_str(grapheme);
+    }
+    if truncated {
+        preview.push('…');
+    }
+    let folded = preview;
+    if folded.is_empty() {
+        MessagePreview::empty()
+    } else {
+        MessagePreview::available(folded)
+    }
+}
+
 /// The bytes of attachment `index` (as [`Message::attachments`] lists them).
 pub fn attachment(raw: &[u8], index: usize) -> Option<Vec<u8>> {
     let m = MessageParser::default().parse(raw)?;
@@ -294,6 +385,7 @@ pub fn summary(uid: u32, header: &[u8], flags: &[&str], size: u32) -> Summary {
         in_reply_to,
         references,
         has_attachments,
+        preview: MessagePreview::default(),
     }
 }
 
@@ -425,6 +517,80 @@ mod tests {
         );
         assert_eq!(attachment(MAIL.as_bytes(), 0).unwrap(), b"%PDF-1.4\n");
         assert!(m.date.contains("2026"));
+    }
+
+    #[test]
+    fn real_previews_handle_plain_encoded_html_mime_empty_and_subject_only() {
+        let plain = b"From: a@example.com\r\nSubject: Status\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n  Hello,   \xe4\xb8\x96\xe7\x95\x8c!\r\n";
+        assert_eq!(
+            preview(plain, "Status"),
+            MessagePreview::available("Hello, 世界!".into())
+        );
+
+        let encoded = b"Subject: Encoded\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nCaf=C3=A9=20notes\r\n";
+        assert_eq!(
+            preview(encoded, "Encoded").text.as_deref(),
+            Some("Café notes")
+        );
+
+        let html = b"Subject: HTML\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><style>x{}</style><p>Hello <b>HTML</b></p><script>bad()</script></html>";
+        assert_eq!(preview(html, "HTML").text.as_deref(), Some("Hello HTML"));
+
+        let mime = b"Subject: MIME\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\nUmVhbCBNSU1FIGJvZHk=\r\n--x\r\nContent-Type: text/html\r\n\r\n<p>HTML fallback</p>\r\n--x--\r\n";
+        assert_eq!(
+            preview(mime, "MIME").text.as_deref(),
+            Some("Real MIME body")
+        );
+
+        assert_eq!(
+            preview(b"Subject: Empty\r\n\r\n", "Empty").state,
+            PreviewState::Empty
+        );
+        assert_eq!(
+            preview(b"Subject: Same\r\n\r\nSame\r\n", "Same"),
+            MessagePreview::available("Same".into())
+        );
+        assert_eq!(
+            preview(
+                b"Subject: Status\r\n\r\nStatus - genuine body details\r\n",
+                "Status"
+            ),
+            MessagePreview::available("Status - genuine body details".into())
+        );
+    }
+
+    #[test]
+    fn real_previews_truncate_only_at_extended_grapheme_boundaries() {
+        let combining = format!("{}e\u{301}tail", "a".repeat(319));
+        let raw = format!("Subject: S\r\n\r\n{combining}\r\n");
+        assert_eq!(
+            preview(raw.as_bytes(), "S").text.as_deref(),
+            Some(format!("{}e\u{301}…", "a".repeat(319)).as_str())
+        );
+
+        let family = "👩‍👩‍👧‍👦";
+        let emoji = format!("{}{family}tail", "a".repeat(319));
+        let raw = format!("Subject: S\r\n\r\n{emoji}\r\n");
+        assert_eq!(
+            preview(raw.as_bytes(), "S").text.as_deref(),
+            Some(format!("{}{family}…", "a".repeat(319)).as_str())
+        );
+
+        let pathological_cluster = format!("a{}", "\u{301}".repeat(10_000));
+        let raw = format!("Subject: S\r\n\r\n{pathological_cluster} tail\r\n");
+        let text = preview(raw.as_bytes(), "S").text.unwrap();
+        assert!(text.len() <= 4099, "preview must remain byte-bounded");
+        assert!(text.ends_with('…'));
+        assert!(!text.ends_with('\u{301}'), "a cluster must never be split");
+    }
+
+    #[test]
+    fn summary_preview_is_backward_compatible_in_serde() {
+        let old = r#"{"uid":7,"from":"A","subject":"S","date":0,"seen":false,"flagged":false,"answered":false,"size":1}"#;
+        let parsed: Summary = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.preview.state, PreviewState::Unavailable);
+        let json = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(json["preview"]["state"], "unavailable");
     }
 
     #[test]

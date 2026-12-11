@@ -15,7 +15,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -33,6 +33,7 @@ use robotou_mail::compose::{parse_addresses, AttachmentData, Draft};
 use robotou_mail::imap::{Folder, Role as FolderRole};
 use robotou_mail::message::{SearchFilter, Summary};
 use robotou_mail::{group_threads, Account, MailError, Reply, Request, Worker};
+use robotou_otp::Keyring;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -363,6 +364,65 @@ pub struct ComposedDraft {
     pub references: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailCopyOutcome {
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailMutationSuccess {
+    pub message: String,
+    pub copy_outcome: Option<MailCopyOutcome>,
+}
+
+impl MailMutationSuccess {
+    fn complete(message: String) -> Self {
+        Self {
+            message,
+            copy_outcome: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MailMutationError {
+    Definite(String),
+    UnknownOutcome(String),
+}
+
+impl MailMutationError {
+    pub fn is_unknown_outcome(&self) -> bool {
+        matches!(self, Self::UnknownOutcome(_))
+    }
+}
+
+impl std::fmt::Display for MailMutationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Definite(message) | Self::UnknownOutcome(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<String> for MailMutationError {
+    fn from(message: String) -> Self {
+        Self::Definite(message)
+    }
+}
+
+impl From<&str> for MailMutationError {
+    fn from(message: &str) -> Self {
+        Self::Definite(message.to_string())
+    }
+}
+
+impl From<MailMutationError> for String {
+    fn from(error: MailMutationError) -> Self {
+        error.to_string()
+    }
+}
+
 /// Backend interface between the mail agent and unlocked mail accounts/workers (or a mock in
 /// unit tests).
 pub trait MailBackend: Send {
@@ -388,6 +448,22 @@ pub trait MailBackend: Send {
         uid: u32,
     ) -> Result<MailMessageDetail, String>;
     fn execute_mutation(&mut self, action: &MailMutation) -> Result<String, String>;
+
+    fn execute_mutation_outcome(
+        &mut self,
+        action: &MailMutation,
+    ) -> Result<String, MailMutationError> {
+        self.execute_mutation(action)
+            .map_err(MailMutationError::Definite)
+    }
+
+    fn execute_mutation_result(
+        &mut self,
+        action: &MailMutation,
+    ) -> Result<MailMutationSuccess, MailMutationError> {
+        self.execute_mutation_outcome(action)
+            .map(MailMutationSuccess::complete)
+    }
 
     /// Reads raw RFC 5322 bytes for HTML rendering (`cid:` images) and attachment downloads.
     /// Returns `Ok(None)` when the backend does not retain raw message bytes.
@@ -417,6 +493,15 @@ pub trait MailBackend: Send {
         Err("attachments are not supported by this mail backend".into())
     }
 
+    fn execute_mutation_with_attachments_outcome(
+        &mut self,
+        action: &MailMutation,
+        attachments: &[std::path::PathBuf],
+    ) -> Result<String, MailMutationError> {
+        self.execute_mutation_with_attachments(action, attachments)
+            .map_err(MailMutationError::Definite)
+    }
+
     /// Executes a `SendMessage` or `SaveDraft` mutation with optional disk files AND in-memory
     /// attachments (e.g. preserved attachments when editing a draft).
     fn execute_mutation_with_all_attachments(
@@ -429,6 +514,26 @@ pub trait MailBackend: Send {
             return self.execute_mutation_with_attachments(action, attachments);
         }
         Err("inline attachments are not supported by this mail backend".into())
+    }
+
+    fn execute_mutation_with_all_attachments_outcome(
+        &mut self,
+        action: &MailMutation,
+        attachments: &[std::path::PathBuf],
+        inline_attachments: &[AttachmentData],
+    ) -> Result<String, MailMutationError> {
+        self.execute_mutation_with_all_attachments(action, attachments, inline_attachments)
+            .map_err(MailMutationError::Definite)
+    }
+
+    fn execute_mutation_with_all_attachments_result(
+        &mut self,
+        action: &MailMutation,
+        attachments: &[std::path::PathBuf],
+        inline_attachments: &[AttachmentData],
+    ) -> Result<MailMutationSuccess, MailMutationError> {
+        self.execute_mutation_with_all_attachments_outcome(action, attachments, inline_attachments)
+            .map(MailMutationSuccess::complete)
     }
 
     /// Saves a draft (with optional disk/inline attachments) and returns structured Drafts folder
@@ -454,6 +559,16 @@ pub trait MailBackend: Send {
         })
     }
 
+    fn save_draft_with_attachments_outcome(
+        &mut self,
+        action: &MailMutation,
+        attachments: &[std::path::PathBuf],
+        inline_attachments: &[AttachmentData],
+    ) -> Result<SavedDraftResult, MailMutationError> {
+        self.save_draft_with_attachments(action, attachments, inline_attachments)
+            .map_err(MailMutationError::Definite)
+    }
+
     /// Returns the folder's current `UIDVALIDITY` if known/available, used to bind pending
     /// UID-based mutations at proposal time so a mailbox reset is detected before execution.
     fn folder_uid_validity(
@@ -477,6 +592,7 @@ pub struct WorkerMailBackend {
     active_account: Option<String>,
     raw_cache: Vec<(RawCacheKey, Vec<u8>)>,
     on_account_renewed: Option<AccountRenewedCallback>,
+    generation_gate: Option<(Arc<Keyring>, u64)>,
 }
 
 struct WorkerAccount {
@@ -508,7 +624,14 @@ impl WorkerMailBackend {
             active_account: active,
             raw_cache: Vec::new(),
             on_account_renewed: None,
+            generation_gate: None,
         }
+    }
+
+    /// Binds every production worker mutation dispatch to one unlocked vault generation.
+    pub fn with_generation(mut self, keyring: Arc<Keyring>, generation: u64) -> Self {
+        self.generation_gate = Some((keyring, generation));
+        self
     }
 
     /// Registers a callback notified whenever any account's OAuth2 tokens are refreshed so the
@@ -519,6 +642,23 @@ impl WorkerMailBackend {
         }
         self.on_account_renewed = Some(callback);
         self
+    }
+
+    fn generation_gate(&self) -> Option<(Arc<Keyring>, u64)> {
+        self.generation_gate
+            .as_ref()
+            .map(|(keyring, generation)| (Arc::clone(keyring), *generation))
+    }
+
+    fn admit_mutation(gate: &Option<(Arc<Keyring>, u64)>) -> Result<(), String> {
+        if gate
+            .as_ref()
+            .is_some_and(|(keyring, generation)| !keyring.is_generation_unlocked(*generation))
+        {
+            Err("mail session generation changed before mutation dispatch".into())
+        } else {
+            Ok(())
+        }
     }
 
     fn record_uid_validity(&mut self, account: &str, folder: &str, uid_validity: u32) {
@@ -611,13 +751,33 @@ impl WorkerMailBackend {
             .ok_or_else(|| format!("unknown mail account: {address}"))
     }
 
-    fn request(entry: &mut WorkerAccount, req: Request) -> Result<Reply, String> {
+    fn worker_channel_closed(mutation_submitted: bool) -> MailMutationError {
+        if mutation_submitted {
+            MailMutationError::UnknownOutcome("mail worker closed after request submission".into())
+        } else {
+            MailMutationError::Definite("mail worker closed unexpectedly".into())
+        }
+    }
+
+    fn request(entry: &mut WorkerAccount, req: Request) -> Result<Reply, MailMutationError> {
+        let mutation_submitted = matches!(
+            &req,
+            Request::SetFlag { .. }
+                | Request::Delete { .. }
+                | Request::Move { .. }
+                | Request::Send { .. }
+                | Request::SaveDraft { .. }
+                | Request::CreateFolder { .. }
+                | Request::RenameFolder { .. }
+                | Request::DeleteFolder { .. }
+                | Request::EmptyFolder { .. }
+        );
         if !entry.worker.send(req) {
-            return Err("mail worker stopped".into());
+            return Err(MailMutationError::Definite("mail worker stopped".into()));
         }
         loop {
             let Some(reply) = entry.worker.recv() else {
-                return Err("mail worker closed unexpectedly".into());
+                return Err(Self::worker_channel_closed(mutation_submitted));
             };
             match reply {
                 Reply::Account(updated) => {
@@ -626,7 +786,14 @@ impl WorkerMailBackend {
                         cb(*updated);
                     }
                 }
-                Reply::Failed { error, .. } => return Err(error.to_string()),
+                Reply::Failed { error, .. } => {
+                    let message = error.to_string();
+                    return Err(if error.is_unknown_outcome() {
+                        MailMutationError::UnknownOutcome(message)
+                    } else {
+                        MailMutationError::Definite(message)
+                    });
+                }
                 other => return Ok(other),
             }
         }
@@ -903,7 +1070,16 @@ impl MailBackend for WorkerMailBackend {
         action: &MailMutation,
         attachments: &[std::path::PathBuf],
     ) -> Result<String, String> {
-        self.execute_mutation_with_all_attachments(action, attachments, &[])
+        self.execute_mutation_with_attachments_outcome(action, attachments)
+            .map_err(String::from)
+    }
+
+    fn execute_mutation_with_attachments_outcome(
+        &mut self,
+        action: &MailMutation,
+        attachments: &[std::path::PathBuf],
+    ) -> Result<String, MailMutationError> {
+        self.execute_mutation_with_all_attachments_outcome(action, attachments, &[])
     }
 
     fn execute_mutation_with_all_attachments(
@@ -912,6 +1088,26 @@ impl MailBackend for WorkerMailBackend {
         attachments: &[std::path::PathBuf],
         inline_attachments: &[AttachmentData],
     ) -> Result<String, String> {
+        self.execute_mutation_with_all_attachments_outcome(action, attachments, inline_attachments)
+            .map_err(String::from)
+    }
+
+    fn execute_mutation_with_all_attachments_outcome(
+        &mut self,
+        action: &MailMutation,
+        attachments: &[std::path::PathBuf],
+        inline_attachments: &[AttachmentData],
+    ) -> Result<String, MailMutationError> {
+        self.execute_mutation_with_all_attachments_result(action, attachments, inline_attachments)
+            .map(|result| result.message)
+    }
+
+    fn execute_mutation_with_all_attachments_result(
+        &mut self,
+        action: &MailMutation,
+        attachments: &[std::path::PathBuf],
+        inline_attachments: &[AttachmentData],
+    ) -> Result<MailMutationSuccess, MailMutationError> {
         match action {
             MailMutation::SendMessage {
                 account,
@@ -923,6 +1119,7 @@ impl MailBackend for WorkerMailBackend {
                 in_reply_to,
                 references,
             } => {
+                let gate = self.generation_gate();
                 let entry = self.find_mut(account)?;
                 let sent = Self::ensure_folders(entry).ok().and_then(|folders| {
                     folders
@@ -941,22 +1138,33 @@ impl MailBackend for WorkerMailBackend {
                     in_reply_to: in_reply_to.clone(),
                     references: references.clone(),
                 };
+                Self::admit_mutation(&gate)?;
                 match Self::request(entry, Request::Send { draft, sent })? {
-                    Reply::Sent { not_kept: None } => {
-                        Ok(format!("Sent email \"{subject}\" to {to}."))
-                    }
+                    Reply::Sent { not_kept: None } => Ok(MailMutationSuccess::complete(format!(
+                        "Sent email \"{subject}\" to {to}."
+                    ))),
                     Reply::Sent {
                         not_kept: Some(err),
-                    } => Ok(format!(
+                    } if err.is_unknown_outcome() => Ok(MailMutationSuccess {
+                        message: format!(
+                            "Sent email \"{subject}\" to {to} (note: whether the copy was saved to the Sent folder is unknown: {err})."
+                        ),
+                        copy_outcome: Some(MailCopyOutcome::Unknown),
+                    }),
+                    Reply::Sent {
+                        not_kept: Some(err),
+                    } => Ok(MailMutationSuccess::complete(format!(
                         "Sent email \"{subject}\" to {to} (note: copy not saved to Sent folder: {err})."
-                    )),
-                    other => Err(format!("unexpected worker reply: {other:?}")),
+                    ))),
+                    other => Err(format!("unexpected worker reply: {other:?}").into()),
                 }
             }
             MailMutation::SaveDraft { .. } => self
-                .save_draft_with_attachments(action, attachments, inline_attachments)
-                .map(|saved| saved.message),
-            _ => self.execute_mutation(action),
+                .save_draft_with_attachments_outcome(action, attachments, inline_attachments)
+                .map(|saved| MailMutationSuccess::complete(saved.message)),
+            _ => self
+                .execute_mutation_outcome(action)
+                .map(MailMutationSuccess::complete),
         }
     }
 
@@ -966,6 +1174,16 @@ impl MailBackend for WorkerMailBackend {
         attachments: &[std::path::PathBuf],
         inline_attachments: &[AttachmentData],
     ) -> Result<SavedDraftResult, String> {
+        self.save_draft_with_attachments_outcome(action, attachments, inline_attachments)
+            .map_err(String::from)
+    }
+
+    fn save_draft_with_attachments_outcome(
+        &mut self,
+        action: &MailMutation,
+        attachments: &[std::path::PathBuf],
+        inline_attachments: &[AttachmentData],
+    ) -> Result<SavedDraftResult, MailMutationError> {
         let MailMutation::SaveDraft {
             account,
             folder,
@@ -982,6 +1200,7 @@ impl MailBackend for WorkerMailBackend {
         else {
             return Err("expected SaveDraft mutation".into());
         };
+        let gate = self.generation_gate();
         let entry = self.find_mut(account)?;
         let addr = entry.account.address.clone();
         let replace = match replace_uid {
@@ -1002,6 +1221,7 @@ impl MailBackend for WorkerMailBackend {
             in_reply_to: in_reply_to.clone(),
             references: references.clone(),
         };
+        Self::admit_mutation(&gate)?;
         match Self::request(
             entry,
             Request::SaveDraft {
@@ -1029,14 +1249,35 @@ impl MailBackend for WorkerMailBackend {
                     uid,
                 })
             }
-            other => Err(format!("unexpected worker reply: {other:?}")),
+            other => Err(format!("unexpected worker reply: {other:?}").into()),
         }
     }
 
     fn execute_mutation(&mut self, action: &MailMutation) -> Result<String, String> {
+        self.execute_mutation_outcome(action).map_err(String::from)
+    }
+
+    fn execute_mutation_result(
+        &mut self,
+        action: &MailMutation,
+    ) -> Result<MailMutationSuccess, MailMutationError> {
         match action {
             MailMutation::SendMessage { .. } | MailMutation::SaveDraft { .. } => {
-                self.execute_mutation_with_all_attachments(action, &[], &[])
+                self.execute_mutation_with_all_attachments_result(action, &[], &[])
+            }
+            _ => self
+                .execute_mutation_outcome(action)
+                .map(MailMutationSuccess::complete),
+        }
+    }
+
+    fn execute_mutation_outcome(
+        &mut self,
+        action: &MailMutation,
+    ) -> Result<String, MailMutationError> {
+        match action {
+            MailMutation::SendMessage { .. } | MailMutation::SaveDraft { .. } => {
+                self.execute_mutation_with_all_attachments_outcome(action, &[], &[])
             }
             MailMutation::DeleteMessages {
                 account,
@@ -1045,6 +1286,7 @@ impl MailBackend for WorkerMailBackend {
                 permanent,
                 uid_validity,
             } => {
+                let gate = self.generation_gate();
                 let entry = self.find_mut(account)?;
                 let resolved_validity =
                     Self::resolve_mutation_uid_validity(entry, folder, *uid_validity)?;
@@ -1067,10 +1309,12 @@ impl MailBackend for WorkerMailBackend {
                     if folder_is_trash {
                         return Err(format!(
                             "folder '{folder}' is already Trash; deleting from Trash is permanent and requires permanent=true"
-                        ));
+                        )
+                        .into());
                     }
                     Some(trash_name)
                 };
+                Self::admit_mutation(&gate)?;
                 Self::request(
                     entry,
                     Request::Delete {
@@ -1100,9 +1344,11 @@ impl MailBackend for WorkerMailBackend {
                 uids,
                 uid_validity,
             } => {
+                let gate = self.generation_gate();
                 let entry = self.find_mut(account)?;
                 let resolved_validity =
                     Self::resolve_mutation_uid_validity(entry, from_folder, *uid_validity)?;
+                Self::admit_mutation(&gate)?;
                 Self::request(
                     entry,
                     Request::Move {
@@ -1126,11 +1372,13 @@ impl MailBackend for WorkerMailBackend {
                 starred,
                 uid_validity,
             } => {
+                let gate = self.generation_gate();
                 let entry = self.find_mut(account)?;
                 let resolved_validity =
                     Self::resolve_mutation_uid_validity(entry, folder, *uid_validity)?;
                 let mut changes = Vec::new();
                 if let Some(on) = read {
+                    Self::admit_mutation(&gate)?;
                     Self::request(
                         entry,
                         Request::SetFlag {
@@ -1145,6 +1393,18 @@ impl MailBackend for WorkerMailBackend {
                     changes.push(if *on { "read" } else { "unread" });
                 }
                 if let Some(on) = starred {
+                    let partial = |error: MailMutationError| {
+                        if changes.is_empty() {
+                            error
+                        } else {
+                            MailMutationError::UnknownOutcome(format!(
+                                "message flags were partially updated before a later step failed: {error}"
+                            ))
+                        }
+                    };
+                    Self::admit_mutation(&gate)
+                        .map_err(MailMutationError::Definite)
+                        .map_err(&partial)?;
                     Self::request(
                         entry,
                         Request::SetFlag {
@@ -1155,7 +1415,8 @@ impl MailBackend for WorkerMailBackend {
                             flag: "\\Flagged".into(),
                             on: *on,
                         },
-                    )?;
+                    )
+                    .map_err(partial)?;
                     changes.push(if *on { "starred" } else { "unstarred" });
                 }
                 Ok(format!(
@@ -1165,14 +1426,18 @@ impl MailBackend for WorkerMailBackend {
                 ))
             }
             MailMutation::CreateFolder { account, name } => {
+                let gate = self.generation_gate();
                 let entry = self.find_mut(account)?;
+                Self::admit_mutation(&gate)?;
                 Self::request(entry, Request::CreateFolder { name: name.clone() })?;
                 entry.folders.clear();
                 Ok(format!("Created folder '{name}'."))
             }
             MailMutation::RenameFolder { account, from, to } => {
+                let gate = self.generation_gate();
                 let addr = {
                     let entry = self.find_mut(account)?;
+                    Self::admit_mutation(&gate)?;
                     Self::request(
                         entry,
                         Request::RenameFolder {
@@ -1188,8 +1453,10 @@ impl MailBackend for WorkerMailBackend {
                 Ok(format!("Renamed folder '{from}' to '{to}'."))
             }
             MailMutation::DeleteFolder { account, name } => {
+                let gate = self.generation_gate();
                 let addr = {
                     let entry = self.find_mut(account)?;
+                    Self::admit_mutation(&gate)?;
                     Self::request(entry, Request::DeleteFolder { name: name.clone() })?;
                     entry.folders.clear();
                     entry.uid_validities.remove(name);
@@ -1199,8 +1466,10 @@ impl MailBackend for WorkerMailBackend {
                 Ok(format!("Deleted folder '{name}'."))
             }
             MailMutation::EmptyFolder { account, folder } => {
+                let gate = self.generation_gate();
                 let (addr, removed, folder_out) = {
                     let entry = self.find_mut(account)?;
+                    Self::admit_mutation(&gate)?;
                     match Self::request(
                         entry,
                         Request::EmptyFolder {
@@ -1210,7 +1479,7 @@ impl MailBackend for WorkerMailBackend {
                         Reply::FolderEmptied { folder, removed } => {
                             (entry.account.address.clone(), removed, folder)
                         }
-                        other => return Err(format!("unexpected worker reply: {other:?}")),
+                        other => return Err(format!("unexpected worker reply: {other:?}").into()),
                     }
                 };
                 self.invalidate_folder_cache(&addr, &folder_out);
@@ -1546,11 +1815,153 @@ pub enum ConfirmationDecision {
     Rejected,
 }
 
+/// Stable machine-readable outcome for an approved mail mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MutationOutcomeCode {
+    Pending,
+    Succeeded,
+    DefinitivelyRejected,
+    Unknown,
+}
+
+/// Non-sensitive mutation outcome retained even when the conversation is cleared or locked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationOutcomeRecord {
+    pub action_id: String,
+    pub tool_use_id: String,
+    pub action_kind: String,
+    pub account: String,
+    pub code: MutationOutcomeCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_outcome: Option<MailCopyOutcome>,
+}
+
+#[derive(Default)]
+struct MutationOutcomeState {
+    records: Vec<MutationOutcomeRecord>,
+}
+
+static NEXT_MUTATION_ACTION_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Default)]
+pub struct MutationOutcomeTracker(Arc<Mutex<MutationOutcomeState>>);
+
+impl MutationOutcomeTracker {
+    pub fn snapshot(&self) -> Vec<MutationOutcomeRecord> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .records
+            .clone()
+    }
+
+    fn alloc_action_id(&self) -> String {
+        let id = NEXT_MUTATION_ACTION_ID.fetch_add(1, Ordering::Relaxed);
+        format!("mail-act-{id}")
+    }
+
+    fn start(&self, pending: &PendingMailAction, code: MutationOutcomeCode) {
+        let (action_kind, account) = mutation_summary(&pending.action);
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .records
+            .iter()
+            .any(|record| record.action_id == pending.id)
+        {
+            return;
+        }
+        state.records.push(MutationOutcomeRecord {
+            action_id: pending.id.clone(),
+            tool_use_id: pending.tool_use_id.clone(),
+            action_kind: action_kind.to_string(),
+            account: account.to_string(),
+            code,
+            copy_outcome: None,
+        });
+    }
+
+    fn set(&self, action_id: &str, tool_use_id: &str, code: MutationOutcomeCode) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(record) = state
+            .records
+            .iter_mut()
+            .find(|record| record.action_id == action_id && record.tool_use_id == tool_use_id)
+        {
+            record.code = code;
+        }
+    }
+
+    fn set_copy_outcome(
+        &self,
+        action_id: &str,
+        tool_use_id: &str,
+        copy_outcome: Option<MailCopyOutcome>,
+    ) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(record) = state
+            .records
+            .iter_mut()
+            .find(|record| record.action_id == action_id && record.tool_use_id == tool_use_id)
+        {
+            record.copy_outcome = copy_outcome;
+        }
+    }
+
+    pub fn retain_external(
+        &self,
+        action_kind: impl Into<String>,
+        account: impl Into<String>,
+        code: MutationOutcomeCode,
+    ) {
+        self.retain_external_with_copy(action_kind, account, code, None);
+    }
+
+    pub fn retain_external_with_copy(
+        &self,
+        action_kind: impl Into<String>,
+        account: impl Into<String>,
+        code: MutationOutcomeCode,
+        copy_outcome: Option<MailCopyOutcome>,
+    ) {
+        let action_id = self.alloc_action_id();
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .records
+            .push(MutationOutcomeRecord {
+                tool_use_id: format!("tui-{action_id}"),
+                action_id,
+                action_kind: action_kind.into(),
+                account: account.into(),
+                code,
+                copy_outcome,
+            });
+    }
+}
+
+fn mutation_summary(action: &MailMutation) -> (&'static str, &str) {
+    match action {
+        MailMutation::SendMessage { account, .. } => ("send message", account),
+        MailMutation::SaveDraft { account, .. } => ("save draft", account),
+        MailMutation::DeleteMessages { account, .. } => ("delete messages", account),
+        MailMutation::MoveMessages { account, .. } => ("move messages", account),
+        MailMutation::SetFlags { account, .. } => ("change message flags", account),
+        MailMutation::CreateFolder { account, .. } => ("create folder", account),
+        MailMutation::RenameFolder { account, .. } => ("rename folder", account),
+        MailMutation::DeleteFolder { account, .. } => ("delete folder", account),
+        MailMutation::EmptyFolder { account, .. } => ("empty folder", account),
+    }
+}
+
 /// Outcome of a confirmation card after approval or rejection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolOutcome {
     pub ok: bool,
+    pub code: MutationOutcomeCode,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_outcome: Option<MailCopyOutcome>,
 }
 
 /// Serializable chat timeline entry shared by Web Mail UI and TUI Mail modal.
@@ -1644,10 +2055,30 @@ pub struct MailAgentSnapshot {
     pub status: SessionStatus,
     pub thinking: bool,
     pub items: Vec<MailChatItem>,
+    pub mutation_outcomes: Vec<MutationOutcomeRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_action: Option<PendingMailAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_draft: Option<ComposedDraft>,
+}
+
+#[cfg(test)]
+struct SeededControlProvider;
+
+#[cfg(test)]
+impl Provider for SeededControlProvider {
+    fn name(&self) -> &str {
+        "seeded-mail-controls"
+    }
+
+    fn stream(
+        &self,
+        _request: &ChatRequest,
+        _cancel: &AtomicBool,
+        _sink: &mut dyn FnMut(StreamEvent),
+    ) -> anyhow::Result<Turn> {
+        anyhow::bail!("seeded control fixture does not contact a provider")
+    }
 }
 
 enum ProviderSource {
@@ -1659,17 +2090,26 @@ enum ProviderSource {
 enum WorkerMsg {
     Stream(StreamEvent),
     StreamDone(Result<Turn, String>),
+    ConfirmationPrepared {
+        tool_use_id: String,
+        tool_name: String,
+        action_id: String,
+        result: Result<PendingMailAction, String>,
+    },
     ToolDone {
         tool_use_id: String,
+        action_id: Option<String>,
         ok: bool,
         content: String,
         draft: Option<ComposedDraft>,
+        copy_outcome: Option<MailCopyOutcome>,
     },
 }
 
 enum CallState {
     Queued,
-    Running,
+    PreparingConfirmation { action_id: String },
+    Running { action_id: Option<String> },
     AwaitingConfirmation(Box<PendingMailAction>),
     Completed { ok: bool, content: String },
 }
@@ -1679,6 +2119,13 @@ struct RoundCall {
     tool_name: String,
     input: Value,
     state: CallState,
+}
+
+#[derive(Clone, Default)]
+struct TurnContext {
+    account: Option<String>,
+    folder: Option<String>,
+    selected_message: Option<(u32, Option<String>)>,
 }
 
 /// Non-blocking mail-scoped agent controller.
@@ -1692,6 +2139,9 @@ pub struct MailAgentSession {
     active_account_hint: Option<String>,
     active_folder_hint: Option<String>,
     selected_message_hint: Option<(u32, Option<String>)>,
+    active_turn_context: Option<TurnContext>,
+    generation_gate: Option<(Arc<Keyring>, u64)>,
+    mutation_outcomes: MutationOutcomeTracker,
     messages: Vec<Message>,
     items: Vec<MailChatItem>,
     status: SessionStatus,
@@ -1700,7 +2150,6 @@ pub struct MailAgentSession {
     turn_start: usize,
     continuations: u32,
     next_item_id: u64,
-    next_action_id: u64,
     active_stream_item: Option<u64>,
     cancel: Arc<AtomicBool>,
     worker_rx: Option<Receiver<WorkerMsg>>,
@@ -1744,6 +2193,9 @@ impl MailAgentSession {
             active_account_hint: None,
             active_folder_hint: None,
             selected_message_hint: None,
+            active_turn_context: None,
+            generation_gate: None,
+            mutation_outcomes: MutationOutcomeTracker::default(),
             messages: Vec::new(),
             items: Vec::new(),
             status: SessionStatus::Idle,
@@ -1752,7 +2204,6 @@ impl MailAgentSession {
             turn_start: 0,
             continuations: 0,
             next_item_id: 1,
-            next_action_id: 1,
             active_stream_item: None,
             cancel: Arc::new(AtomicBool::new(false)),
             worker_rx: None,
@@ -1767,9 +2218,24 @@ impl MailAgentSession {
         self.active_folder_hint = folder;
     }
 
-    /// Updates the currently selected message UID/subject hint for the UI context block.
+    /// Updates the currently selected message UID/subject hint for the next turn.
     pub fn set_selected_message_hint(&mut self, uid: Option<u32>, subject: Option<String>) {
         self.selected_message_hint = uid.map(|u| (u, subject));
+    }
+
+    /// Binds queued backend dispatch to one unlocked keyring generation.
+    pub fn bind_generation(&mut self, keyring: Arc<Keyring>, generation: u64) {
+        self.generation_gate = Some((keyring, generation));
+    }
+
+    pub fn mutation_outcome_tracker(&self) -> MutationOutcomeTracker {
+        self.mutation_outcomes.clone()
+    }
+
+    /// Uses a pane/server-owned non-sensitive tracker that remains available after this session
+    /// and its private transcript are cleared.
+    pub fn retain_mutation_outcomes_in(&mut self, tracker: MutationOutcomeTracker) {
+        self.mutation_outcomes = tracker;
     }
 
     pub fn config(&self) -> &MailAgentConfig {
@@ -1802,6 +2268,50 @@ impl MailAgentSession {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn seed_controls_for_test(&mut self) {
+        self.provider_source = ProviderSource::Shared(Arc::new(SeededControlProvider));
+        let pending = PendingMailAction {
+            id: self.alloc_action_id(),
+            tool_use_id: "tool-test".into(),
+            tool_name: "mail_create_folder".into(),
+            title: "创建测试文件夹".into(),
+            preview_lines: vec!["Account: fixture@example.com".into()],
+            action: MailMutation::CreateFolder {
+                account: "fixture@example.com".into(),
+                name: "测试".into(),
+            },
+            risk: Risk::Medium,
+        };
+        self.pending_round = vec![RoundCall {
+            tool_use_id: pending.tool_use_id.clone(),
+            tool_name: pending.tool_name.clone(),
+            input: Value::Null,
+            state: CallState::AwaitingConfirmation(Box::new(pending.clone())),
+        }];
+        let id = self.alloc_item_id();
+        self.items.push(MailChatItem::Confirmation {
+            id,
+            action: Box::new(pending.clone()),
+            decision: ConfirmationDecision::Pending,
+            outcome: None,
+        });
+        self.status = SessionStatus::WaitingConfirmation {
+            action: Box::new(pending),
+        };
+        self.last_draft = Some(ComposedDraft {
+            account: "fixture@example.com".into(),
+            mode: "new".into(),
+            to: "draft@example.com".into(),
+            cc: String::new(),
+            bcc: String::new(),
+            subject: "代理草稿".into(),
+            body: "draft body".into(),
+            in_reply_to: None,
+            references: Vec::new(),
+        });
+    }
+
     pub fn snapshot(&self) -> MailAgentSnapshot {
         MailAgentSnapshot {
             provider: self.config.provider.name.clone(),
@@ -1809,6 +2319,7 @@ impl MailAgentSession {
             status: self.status.clone(),
             thinking: self.thinking,
             items: self.items.clone(),
+            mutation_outcomes: self.mutation_outcomes.snapshot(),
             pending_action: self.pending_action().cloned(),
             last_draft: self.last_draft.clone(),
         }
@@ -1827,6 +2338,11 @@ impl MailAgentSession {
         }
         self.turn_start = self.messages.len();
         self.continuations = 0;
+        self.active_turn_context = Some(TurnContext {
+            account: self.active_account_hint.clone(),
+            folder: self.active_folder_hint.clone(),
+            selected_message: self.selected_message_hint.clone(),
+        });
         self.messages.push(Message::user_text(text.clone()));
         let id = self.alloc_item_id();
         self.items.push(MailChatItem::User { id, text });
@@ -1846,7 +2362,11 @@ impl MailAgentSession {
             CallState::AwaitingConfirmation(p) => p.as_ref().clone(),
             _ => unreachable!("matched above"),
         };
-        self.pending_round[index].state = CallState::Running;
+        self.pending_round[index].state = CallState::Running {
+            action_id: Some(pending.id.clone()),
+        };
+        self.mutation_outcomes
+            .start(&pending, MutationOutcomeCode::Pending);
         self.update_confirmation_card(action_id, ConfirmationDecision::Approved, None);
 
         let mut events = vec![MailAgentEvent::ConfirmationResolved {
@@ -1876,6 +2396,10 @@ impl MailAgentSession {
         }) else {
             return Err(format!("no pending action matching '{action_id}'"));
         };
+        let pending = match &self.pending_round[index].state {
+            CallState::AwaitingConfirmation(pending) => pending.clone(),
+            _ => unreachable!("index matched an awaiting confirmation"),
+        };
         let cleaned_reason = reason
             .map(str::trim)
             .filter(|r| !r.is_empty())
@@ -1893,9 +2417,13 @@ impl MailAgentSession {
             ConfirmationDecision::Rejected,
             Some(ToolOutcome {
                 ok: false,
+                code: MutationOutcomeCode::DefinitivelyRejected,
                 message: content,
+                copy_outcome: None,
             }),
         );
+        self.mutation_outcomes
+            .start(&pending, MutationOutcomeCode::DefinitivelyRejected);
 
         let mut events = vec![MailAgentEvent::ConfirmationResolved {
             action_id: action_id.to_string(),
@@ -1913,17 +2441,29 @@ impl MailAgentSession {
         match &self.status {
             SessionStatus::WaitingConfirmation { action } => {
                 let action_id = action.id.clone();
+                self.mutation_outcomes
+                    .start(action, MutationOutcomeCode::DefinitivelyRejected);
                 self.update_confirmation_card(
                     &action_id,
                     ConfirmationDecision::Rejected,
                     Some(ToolOutcome {
                         ok: false,
-                        message: "Cancelled by user.".into(),
+                        code: MutationOutcomeCode::DefinitivelyRejected,
+                        message: "Cancelled by user before dispatch.".into(),
+                        copy_outcome: None,
                     }),
                 );
                 self.discard_incomplete_tool_turn();
                 self.push_notice("(cancelled)".into(), &mut events);
                 self.set_status(SessionStatus::Idle, &mut events);
+            }
+            SessionStatus::RunningTool { .. }
+                if self.pending_round.iter().any(|call| {
+                    matches!(call.state, CallState::Running { .. })
+                        && is_mutating_tool(&call.tool_name)
+                }) =>
+            {
+                self.push_notice("mutation_outcome_pending".into(), &mut events);
             }
             SessionStatus::RunningTool { .. } => {
                 self.worker_rx = None;
@@ -1966,8 +2506,40 @@ impl MailAgentSession {
                             &mut events,
                         );
                     } else if matches!(self.status, SessionStatus::RunningTool { .. }) {
-                        self.discard_incomplete_tool_turn();
-                        self.push_error("mail tool worker disconnected".into(), &mut events);
+                        let running_mutation = self.pending_round.iter().find(|call| {
+                            matches!(call.state, CallState::Running { .. })
+                                && is_mutating_tool(&call.tool_name)
+                        });
+                        if let Some(call) = running_mutation {
+                            let tool_use_id = call.tool_use_id.clone();
+                            let action_id = match &call.state {
+                                CallState::Running { action_id } => action_id.clone(),
+                                _ => None,
+                            };
+                            if let Some(action_id) = action_id {
+                                self.mutation_outcomes.set(
+                                    &action_id,
+                                    &tool_use_id,
+                                    MutationOutcomeCode::Unknown,
+                                );
+                                self.update_confirmation_card(
+                                    &action_id,
+                                    ConfirmationDecision::Approved,
+                                    Some(ToolOutcome {
+                                        ok: false,
+                                        code: MutationOutcomeCode::Unknown,
+                                        message: "mutation_outcome_unknown".into(),
+                                        copy_outcome: None,
+                                    }),
+                                );
+                            }
+                            self.discard_incomplete_tool_turn();
+                            self.push_notice("mutation_outcome_unknown".into(), &mut events);
+                            self.set_status(SessionStatus::Idle, &mut events);
+                        } else {
+                            self.discard_incomplete_tool_turn();
+                            self.push_error("mail tool worker disconnected".into(), &mut events);
+                        }
                     }
                     break;
                 }
@@ -1978,14 +2550,24 @@ impl MailAgentSession {
                     self.worker_rx = None;
                     self.handle_stream_done(result, &mut events);
                 }
-                WorkerMsg::ToolDone {
+                WorkerMsg::ConfirmationPrepared {
                     tool_use_id,
-                    ok,
-                    content,
-                    draft,
+                    tool_name,
+                    action_id,
+                    result,
                 } => {
                     self.worker_rx = None;
-                    self.handle_tool_done(tool_use_id, ok, content, draft, &mut events);
+                    self.handle_confirmation_prepared(
+                        tool_use_id,
+                        tool_name,
+                        action_id,
+                        result,
+                        &mut events,
+                    );
+                }
+                msg @ WorkerMsg::ToolDone { .. } => {
+                    self.worker_rx = None;
+                    self.handle_tool_done(msg, &mut events);
                 }
             }
         }
@@ -1998,10 +2580,8 @@ impl MailAgentSession {
         id
     }
 
-    fn alloc_action_id(&mut self) -> String {
-        let id = format!("mail-act-{}", self.next_action_id);
-        self.next_action_id += 1;
-        id
+    fn alloc_action_id(&self) -> String {
+        self.mutation_outcomes.alloc_action_id()
     }
 
     fn set_status(&mut self, status: SessionStatus, events: &mut Vec<MailAgentEvent>) {
@@ -2060,12 +2640,17 @@ impl MailAgentSession {
         self.active_stream_item = Some(stream_item_id);
         self.set_status(SessionStatus::Streaming, events);
 
-        let mut system = mail_system_prompt(
-            self.active_account_hint.as_deref(),
-            self.active_folder_hint.as_deref(),
-        );
-        if let Some((uid, subject)) = &self.selected_message_hint {
-            if self.active_account_hint.is_none() && self.active_folder_hint.is_none() {
+        let context = self
+            .active_turn_context
+            .clone()
+            .unwrap_or_else(|| TurnContext {
+                account: self.active_account_hint.clone(),
+                folder: self.active_folder_hint.clone(),
+                selected_message: self.selected_message_hint.clone(),
+            });
+        let mut system = mail_system_prompt(context.account.as_deref(), context.folder.as_deref());
+        if let Some((uid, subject)) = &context.selected_message {
+            if context.account.is_none() && context.folder.is_none() {
                 system.push_str("\n\nCurrent UI context:");
             }
             system.push_str(&format!("\n- Selected message UID: {uid}"));
@@ -2376,66 +2961,21 @@ impl MailAgentSession {
                 continue;
             }
 
-            // 2. Mutating tool: STRICTLY PAUSE for preview + explicit user confirmation!
+            // 2. Mutating tool: prepare its preview off the UI/keyring thread, then STRICTLY
+            // PAUSE for a fresh explicit confirmation. A late result is published only if the
+            // same call and preparation token are still current.
             if is_mutating_tool(&tool_name) {
                 let action_id = self.alloc_action_id();
-                let pending = {
-                    let mut backend = self.backend.lock().unwrap_or_else(|e| e.into_inner());
-                    build_pending_action(
-                        action_id,
-                        &tool_use_id,
-                        &tool_name,
-                        &input,
-                        &mut *backend,
-                        self.active_account_hint.as_deref(),
-                        self.active_folder_hint.as_deref(),
-                    )
+                self.pending_round[idx].state = CallState::PreparingConfirmation {
+                    action_id: action_id.clone(),
                 };
-                let pending = match pending {
-                    Ok(pending) => pending,
-                    Err(err) => {
-                        let msg = format!("INVALID_INPUT: {err}");
-                        let id = self.alloc_item_id();
-                        self.items.push(MailChatItem::ToolActivity {
-                            id,
-                            tool_use_id: tool_use_id.clone(),
-                            tool_name: tool_name.clone(),
-                            summary: format!("{tool_name}: invalid parameters"),
-                            status: ToolActivityStatus::Failed,
-                            detail: Some(msg.clone()),
-                        });
-                        events.push(MailAgentEvent::ToolFinished {
-                            tool_use_id,
-                            tool_name,
-                            ok: false,
-                            summary: msg.clone(),
-                        });
-                        self.pending_round[idx].state = CallState::Completed {
-                            ok: false,
-                            content: msg,
-                        };
-                        continue;
-                    }
-                };
-
-                let item_id = self.alloc_item_id();
-                self.items.push(MailChatItem::Confirmation {
-                    id: item_id,
-                    action: Box::new(pending.clone()),
-                    decision: ConfirmationDecision::Pending,
-                    outcome: None,
-                });
-                self.pending_round[idx].state =
-                    CallState::AwaitingConfirmation(Box::new(pending.clone()));
                 self.set_status(
-                    SessionStatus::WaitingConfirmation {
-                        action: Box::new(pending.clone()),
+                    SessionStatus::RunningTool {
+                        tool_name: tool_name.clone(),
                     },
                     events,
                 );
-                events.push(MailAgentEvent::ConfirmationRequired {
-                    action: Box::new(pending),
-                });
+                self.spawn_confirmation_preparation(tool_use_id, tool_name, input, action_id);
                 return;
             }
 
@@ -2455,7 +2995,7 @@ impl MailAgentSession {
                 tool_name: tool_name.clone(),
                 summary,
             });
-            self.pending_round[idx].state = CallState::Running;
+            self.pending_round[idx].state = CallState::Running { action_id: None };
             self.set_status(
                 SessionStatus::RunningTool {
                     tool_name: tool_name.clone(),
@@ -2467,10 +3007,112 @@ impl MailAgentSession {
         }
     }
 
+    fn spawn_confirmation_preparation(
+        &mut self,
+        tool_use_id: String,
+        tool_name: String,
+        input: Value,
+        action_id: String,
+    ) {
+        let backend = Arc::clone(&self.backend);
+        let context = self.active_turn_context.clone().unwrap_or_default();
+        let account_hint = context.account;
+        let folder_hint = context.folder;
+        let (tx, rx) = mpsc::channel();
+        self.worker_rx = Some(rx);
+        thread::Builder::new()
+            .name("mail-agent-confirmation".into())
+            .spawn(move || {
+                let result = {
+                    let mut guard = backend.lock().unwrap_or_else(|e| e.into_inner());
+                    build_pending_action(
+                        action_id.clone(),
+                        &tool_use_id,
+                        &tool_name,
+                        &input,
+                        &mut *guard,
+                        account_hint.as_deref(),
+                        folder_hint.as_deref(),
+                    )
+                };
+                let _ = tx.send(WorkerMsg::ConfirmationPrepared {
+                    tool_use_id,
+                    tool_name,
+                    action_id,
+                    result,
+                });
+            })
+            .expect("spawn mail-agent-confirmation thread");
+    }
+
+    fn handle_confirmation_prepared(
+        &mut self,
+        tool_use_id: String,
+        tool_name: String,
+        action_id: String,
+        result: Result<PendingMailAction, String>,
+        events: &mut Vec<MailAgentEvent>,
+    ) {
+        let Some(idx) = self.pending_round.iter().position(|call| {
+            call.tool_use_id == tool_use_id
+                && matches!(
+                    &call.state,
+                    CallState::PreparingConfirmation { action_id: current } if current == &action_id
+                )
+        }) else {
+            return;
+        };
+        let pending = match result {
+            Ok(pending) => pending,
+            Err(err) => {
+                let msg = format!("INVALID_INPUT: {err}");
+                let id = self.alloc_item_id();
+                self.items.push(MailChatItem::ToolActivity {
+                    id,
+                    tool_use_id: tool_use_id.clone(),
+                    tool_name: tool_name.clone(),
+                    summary: format!("{tool_name}: invalid parameters"),
+                    status: ToolActivityStatus::Failed,
+                    detail: Some(msg.clone()),
+                });
+                events.push(MailAgentEvent::ToolFinished {
+                    tool_use_id,
+                    tool_name,
+                    ok: false,
+                    summary: msg.clone(),
+                });
+                self.pending_round[idx].state = CallState::Completed {
+                    ok: false,
+                    content: msg,
+                };
+                self.advance_round(events);
+                return;
+            }
+        };
+        let item_id = self.alloc_item_id();
+        self.items.push(MailChatItem::Confirmation {
+            id: item_id,
+            action: Box::new(pending.clone()),
+            decision: ConfirmationDecision::Pending,
+            outcome: None,
+        });
+        self.pending_round[idx].state = CallState::AwaitingConfirmation(Box::new(pending.clone()));
+        self.set_status(
+            SessionStatus::WaitingConfirmation {
+                action: Box::new(pending.clone()),
+            },
+            events,
+        );
+        events.push(MailAgentEvent::ConfirmationRequired {
+            action: Box::new(pending),
+        });
+    }
+
     fn spawn_read_tool(&mut self, tool_use_id: String, tool_name: String, input: Value) {
         let backend = Arc::clone(&self.backend);
-        let account_hint = self.active_account_hint.clone();
-        let folder_hint = self.active_folder_hint.clone();
+        let context = self.active_turn_context.clone().unwrap_or_default();
+        let account_hint = context.account;
+        let folder_hint = context.folder;
         let (tx, rx) = mpsc::channel();
         self.worker_rx = Some(rx);
         thread::Builder::new()
@@ -2486,9 +3128,11 @@ impl MailAgentSession {
                 );
                 let _ = tx.send(WorkerMsg::ToolDone {
                     tool_use_id,
+                    action_id: None,
                     ok,
                     content,
                     draft,
+                    copy_outcome: None,
                 });
             })
             .expect("spawn mail-agent-tool thread");
@@ -2496,34 +3140,79 @@ impl MailAgentSession {
 
     fn spawn_mutation(&mut self, pending: PendingMailAction) {
         let backend = Arc::clone(&self.backend);
+        let generation_gate = self.generation_gate.clone();
+        let outcomes = self.mutation_outcomes.clone();
         let (tx, rx) = mpsc::channel();
         self.worker_rx = Some(rx);
         thread::Builder::new()
             .name("mail-agent-mutation".into())
             .spawn(move || {
-                let mut guard = backend.lock().unwrap_or_else(|e| e.into_inner());
-                let (ok, content) = match guard.execute_mutation(&pending.action) {
-                    Ok(msg) => (true, msg),
-                    Err(err) => (false, format!("Mutation failed: {err}")),
+                let action_id = pending.id.clone();
+                let tool_use_id = pending.tool_use_id.clone();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut guard = backend.lock().unwrap_or_else(|e| e.into_inner());
+                    if generation_gate
+                        .as_ref()
+                        .is_some_and(|(keyring, generation)| {
+                            !keyring.is_generation_unlocked(*generation)
+                        })
+                    {
+                        return Err(MailMutationError::Definite(
+                            "mutation_rejected_generation_changed".into(),
+                        ));
+                    }
+                    guard.execute_mutation_result(&pending.action)
+                }));
+                let (ok, code, content, copy_outcome) = match result {
+                    Ok(Ok(success)) => (
+                        true,
+                        MutationOutcomeCode::Succeeded,
+                        success.message,
+                        success.copy_outcome,
+                    ),
+                    Ok(Err(MailMutationError::UnknownOutcome(err))) => (
+                        false,
+                        MutationOutcomeCode::Unknown,
+                        format!("mutation_outcome_unknown: {err}"),
+                        None,
+                    ),
+                    Ok(Err(MailMutationError::Definite(err))) => {
+                        (false, MutationOutcomeCode::DefinitivelyRejected, err, None)
+                    }
+                    Err(_) => (
+                        false,
+                        MutationOutcomeCode::Unknown,
+                        "mutation_outcome_unknown: mail mutation worker stopped unexpectedly"
+                            .into(),
+                        None,
+                    ),
                 };
+                outcomes.set(&action_id, &tool_use_id, code);
+                outcomes.set_copy_outcome(&action_id, &tool_use_id, copy_outcome);
                 let _ = tx.send(WorkerMsg::ToolDone {
-                    tool_use_id: pending.tool_use_id,
+                    tool_use_id,
+                    action_id: Some(action_id),
                     ok,
                     content,
                     draft: None,
+                    copy_outcome,
                 });
             })
             .expect("spawn mail-agent-mutation thread");
     }
 
-    fn handle_tool_done(
-        &mut self,
-        tool_use_id: String,
-        ok: bool,
-        content: String,
-        draft: Option<ComposedDraft>,
-        events: &mut Vec<MailAgentEvent>,
-    ) {
+    fn handle_tool_done(&mut self, message: WorkerMsg, events: &mut Vec<MailAgentEvent>) {
+        let WorkerMsg::ToolDone {
+            tool_use_id,
+            action_id,
+            ok,
+            content,
+            draft,
+            copy_outcome,
+        } = message
+        else {
+            unreachable!("handle_tool_done only receives tool completions")
+        };
         if let Some(draft) = draft {
             self.last_draft = Some(draft.clone());
             events.push(MailAgentEvent::DraftPrepared {
@@ -2545,16 +3234,32 @@ impl MailAgentSession {
         };
 
         let short = first_line_summary(&content);
+        let mut mutation_unknown = false;
         if is_mutating_tool(&tool_name) {
+            let Some(action_id) = action_id else {
+                return;
+            };
             for item in self.items.iter_mut().rev() {
                 if let MailChatItem::Confirmation {
                     action, outcome, ..
                 } = item
                 {
-                    if action.tool_use_id == tool_use_id {
+                    if action.id == action_id && action.tool_use_id == tool_use_id {
+                        let code = self
+                            .mutation_outcomes
+                            .snapshot()
+                            .into_iter()
+                            .find(|record| {
+                                record.action_id == action_id && record.tool_use_id == tool_use_id
+                            })
+                            .map(|record| record.code)
+                            .unwrap_or(MutationOutcomeCode::Unknown);
+                        mutation_unknown = code == MutationOutcomeCode::Unknown;
                         *outcome = Some(ToolOutcome {
-                            ok,
+                            ok: code == MutationOutcomeCode::Succeeded,
+                            code,
                             message: short.clone(),
+                            copy_outcome,
                         });
                         break;
                     }
@@ -2588,6 +3293,12 @@ impl MailAgentSession {
             ok,
             summary: short,
         });
+        if mutation_unknown {
+            self.discard_incomplete_tool_turn();
+            self.push_notice("mutation_outcome_unknown".into(), events);
+            self.set_status(SessionStatus::Idle, events);
+            return;
+        }
         self.advance_round(events);
     }
 
@@ -3573,6 +4284,7 @@ mod tests {
         summaries: Vec<Summary>,
         details: HashMap<u32, MailMessageDetail>,
         mutations: Vec<MailMutation>,
+        sent_copy_unknown: bool,
     }
 
     impl MockMailBackend {
@@ -3670,6 +4382,7 @@ mod tests {
                         in_reply_to: None,
                         references: Vec::new(),
                         has_attachments: true,
+                        preview: Default::default(),
                     },
                     Summary {
                         uid: 102,
@@ -3684,10 +4397,12 @@ mod tests {
                         in_reply_to: None,
                         references: Vec::new(),
                         has_attachments: false,
+                        preview: Default::default(),
                     },
                 ],
                 details,
                 mutations: Vec::new(),
+                sent_copy_unknown: false,
             }
         }
     }
@@ -3760,6 +4475,21 @@ mod tests {
         fn execute_mutation(&mut self, action: &MailMutation) -> Result<String, String> {
             self.mutations.push(action.clone());
             Ok(format!("executed: {action:?}"))
+        }
+
+        fn execute_mutation_result(
+            &mut self,
+            action: &MailMutation,
+        ) -> Result<MailMutationSuccess, MailMutationError> {
+            let message = self
+                .execute_mutation(action)
+                .map_err(MailMutationError::Definite)?;
+            Ok(MailMutationSuccess {
+                message,
+                copy_outcome: (self.sent_copy_unknown
+                    && matches!(action, MailMutation::SendMessage { .. }))
+                .then_some(MailCopyOutcome::Unknown),
+            })
         }
     }
 
@@ -4119,6 +4849,51 @@ mod tests {
     }
 
     #[test]
+    fn sent_copy_unknown_is_structured_success_in_confirmation_and_snapshot() {
+        let provider = MockProvider::new(vec![
+            tool_turn(vec![(
+                "call_0",
+                "mail_send_message",
+                json!({"to": "you@example.com", "subject": "partial", "body": "sent"}),
+            )]),
+            FakeReply::text(&["Done."]),
+        ]);
+        let mut mock = MockMailBackend::sample();
+        mock.sent_copy_unknown = true;
+        let backend = Arc::new(Mutex::new(mock));
+        let mut session = MailAgentSession::with_provider(test_config(), provider, backend);
+        session.send_user_message("Send it").unwrap();
+        wait_settled(&mut session);
+        let action = session.pending_action().unwrap().clone();
+        session.approve(&action.id).unwrap();
+        wait_settled(&mut session);
+
+        let snapshot = session.snapshot();
+        let confirmation = snapshot
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MailChatItem::Confirmation {
+                    action: item_action,
+                    outcome,
+                    ..
+                } if item_action.id == action.id => outcome.as_ref(),
+                _ => None,
+            })
+            .expect("settled send confirmation");
+        assert!(confirmation.ok);
+        assert_eq!(confirmation.code, MutationOutcomeCode::Succeeded);
+        assert_eq!(confirmation.copy_outcome, Some(MailCopyOutcome::Unknown));
+        let record = snapshot
+            .mutation_outcomes
+            .iter()
+            .find(|record| record.action_id == action.id)
+            .unwrap();
+        assert_eq!(record.code, MutationOutcomeCode::Succeeded);
+        assert_eq!(record.copy_outcome, Some(MailCopyOutcome::Unknown));
+    }
+
+    #[test]
     fn reject_never_mutates_backend_and_informs_model() {
         let provider = MockProvider::new(vec![
             tool_turn(vec![(
@@ -4374,7 +5149,6 @@ mod tests {
         use robotou_mail::net::{Security, Server};
         use robotou_mail::testing::{stateful_imap, MockImapState};
         use robotou_mail::Auth;
-        use zeroize::Zeroizing;
 
         let mut initial = MockImapState::default();
         initial.folder_mut("INBOX").unwrap().push(
@@ -4389,7 +5163,7 @@ mod tests {
             imap,
             smtp: Server::new("127.0.0.1", 9, Security::Plain),
             auth: Auth::Password {
-                password: Zeroizing::new("pw".into()),
+                password: zeroize::Zeroizing::new("pw".into()),
             },
         };
 
@@ -4478,7 +5252,6 @@ mod tests {
         use robotou_mail::net::{Security, Server};
         use robotou_mail::testing::{stateful_imap, MockImapState};
         use robotou_mail::Auth;
-        use zeroize::Zeroizing;
 
         let mut initial = MockImapState::default();
         let uid = initial.folder_mut("INBOX").unwrap().push(
@@ -4494,7 +5267,7 @@ mod tests {
             imap,
             smtp: Server::new("127.0.0.1", 9, Security::Plain),
             auth: Auth::Password {
-                password: Zeroizing::new("pw".into()),
+                password: zeroize::Zeroizing::new("pw".into()),
             },
         };
         let backend: Arc<Mutex<dyn MailBackend>> =
@@ -4544,7 +5317,6 @@ mod tests {
         use robotou_mail::net::{Security, Server};
         use robotou_mail::testing::{stateful_imap, MockImapState};
         use robotou_mail::Auth;
-        use zeroize::Zeroizing;
 
         // 1. Proposal-time check in MailAgentSession rejects permanent=false on Trash.
         let provider = MockProvider::new(vec![
@@ -4591,7 +5363,7 @@ mod tests {
             imap,
             smtp: Server::new("127.0.0.1", 9, Security::Plain),
             auth: Auth::Password {
-                password: Zeroizing::new("pw".into()),
+                password: zeroize::Zeroizing::new("pw".into()),
             },
         };
         let mut worker_backend = WorkerMailBackend::new(vec![account], None);
@@ -4618,12 +5390,455 @@ mod tests {
         );
     }
 
+    struct StartedMutationBackend {
+        inner: MockMailBackend,
+        started: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+        panic_after_release: bool,
+    }
+
+    impl MailBackend for StartedMutationBackend {
+        fn list_accounts(&mut self) -> Result<Vec<MailAccountInfo>, String> {
+            self.inner.list_accounts()
+        }
+        fn list_folders(&mut self, account: &str) -> Result<Vec<MailFolderInfo>, String> {
+            self.inner.list_folders(account)
+        }
+        fn list_messages(
+            &mut self,
+            account: &str,
+            folder: &str,
+            limit: u32,
+        ) -> Result<MailListPage, String> {
+            self.inner.list_messages(account, folder, limit)
+        }
+        fn search_messages(
+            &mut self,
+            account: &str,
+            folder: &str,
+            filter: &SearchFilter,
+            limit: u32,
+        ) -> Result<MailListPage, String> {
+            self.inner.search_messages(account, folder, filter, limit)
+        }
+        fn read_message(
+            &mut self,
+            account: &str,
+            folder: &str,
+            uid: u32,
+        ) -> Result<MailMessageDetail, String> {
+            self.inner.read_message(account, folder, uid)
+        }
+        fn execute_mutation(&mut self, action: &MailMutation) -> Result<String, String> {
+            self.execute_mutation_outcome(action).map_err(String::from)
+        }
+
+        fn execute_mutation_outcome(
+            &mut self,
+            _action: &MailMutation,
+        ) -> Result<String, MailMutationError> {
+            self.started.send(()).unwrap();
+            self.release.recv().unwrap();
+            assert!(!self.panic_after_release, "synthetic worker disconnect");
+            Err(MailMutationError::UnknownOutcome(
+                "transport disconnected after dispatch".into(),
+            ))
+        }
+    }
+
+    fn generation_bound_session(
+        backend: Arc<Mutex<dyn MailBackend>>,
+    ) -> (MailAgentSession, Arc<Keyring>) {
+        use robotou_otp::{Cost, SealKey, Unlocked};
+
+        let keyring = Keyring::new();
+        let generation = keyring.unlock(Unlocked {
+            key: SealKey::new("agent generation test", Cost::MIN).unwrap(),
+            passphrase: zeroize::Zeroizing::new("agent generation test".into()),
+        });
+        let mut session = MailAgentSession::new(test_config(), backend);
+        session.bind_generation(Arc::clone(&keyring), generation);
+        session.seed_controls_for_test();
+        (session, keyring)
+    }
+
+    #[test]
+    fn worker_channel_closure_after_mutation_submission_is_unknown() {
+        assert!(matches!(
+            WorkerMailBackend::worker_channel_closed(true),
+            MailMutationError::UnknownOutcome(_)
+        ));
+        assert!(matches!(
+            WorkerMailBackend::worker_channel_closed(false),
+            MailMutationError::Definite(_)
+        ));
+    }
+
+    #[test]
+    fn production_worker_preserves_typed_mutation_outcomes() {
+        let (imap, _, _) = robotou_mail::testing::stateful_imap_losing_responses(
+            robotou_mail::testing::MockImapState::default(),
+            &["CREATE "],
+        );
+        let account = Account {
+            address: "me@example.com".into(),
+            display_name: String::new(),
+            login: "me@example.com".into(),
+            imap,
+            smtp: robotou_mail::net::Server::new(
+                "127.0.0.1",
+                9,
+                robotou_mail::net::Security::Plain,
+            ),
+            auth: robotou_mail::Auth::Password {
+                password: zeroize::Zeroizing::new("pw".into()),
+            },
+        };
+        let mut backend = WorkerMailBackend::new(vec![account], None);
+        assert!(matches!(
+            backend
+                .execute_mutation_outcome(&MailMutation::CreateFolder {
+                    account: "me@example.com".into(),
+                    name: "Maybe".into(),
+                })
+                .unwrap_err(),
+            MailMutationError::UnknownOutcome(_)
+        ));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let account = Account {
+            address: "closed@example.com".into(),
+            display_name: String::new(),
+            login: "closed@example.com".into(),
+            imap: robotou_mail::net::Server::new(
+                "127.0.0.1",
+                port,
+                robotou_mail::net::Security::Plain,
+            ),
+            smtp: robotou_mail::net::Server::new(
+                "127.0.0.1",
+                9,
+                robotou_mail::net::Security::Plain,
+            ),
+            auth: robotou_mail::Auth::Password {
+                password: zeroize::Zeroizing::new("pw".into()),
+            },
+        };
+        let mut backend = WorkerMailBackend::new(vec![account], None);
+        assert!(matches!(
+            backend
+                .execute_mutation_outcome(&MailMutation::CreateFolder {
+                    account: "closed@example.com".into(),
+                    name: "Never".into(),
+                })
+                .unwrap_err(),
+            MailMutationError::Definite(_)
+        ));
+    }
+
+    #[test]
+    fn production_worker_revalidates_generation_at_mutation_dispatch_boundary() {
+        use robotou_otp::{Cost, SealKey, Unlocked};
+
+        let keyring = Keyring::new();
+        let generation = keyring.unlock(Unlocked {
+            key: SealKey::new("worker dispatch generation", Cost::MIN).unwrap(),
+            passphrase: zeroize::Zeroizing::new("worker dispatch generation".into()),
+        });
+        let backend = WorkerMailBackend::new(Vec::new(), None)
+            .with_generation(Arc::clone(&keyring), generation);
+        let gate = backend.generation_gate();
+        WorkerMailBackend::admit_mutation(&gate).unwrap();
+
+        keyring.lock();
+        assert_eq!(
+            WorkerMailBackend::admit_mutation(&gate).unwrap_err(),
+            "mail session generation changed before mutation dispatch"
+        );
+    }
+
+    #[test]
+    fn generation_change_between_two_flag_requests_is_partial_unknown() {
+        use robotou_otp::{Cost, SealKey, Unlocked};
+
+        let keyring = Keyring::new();
+        let generation = keyring.unlock(Unlocked {
+            key: SealKey::new("two flag requests", Cost::MIN).unwrap(),
+            passphrase: zeroize::Zeroizing::new("two flag requests".into()),
+        });
+        let lock_after_seen = Arc::clone(&keyring);
+        let (imap, log) = robotou_mail::testing::fake_imap(move |command| {
+            let upper = command.to_ascii_uppercase();
+            if upper.starts_with("SELECT ") {
+                vec!["* 1 EXISTS".into(), "* OK [UIDVALIDITY 1] ok".into()]
+            } else {
+                if upper.starts_with("UID STORE ") && upper.contains("\\SEEN") {
+                    lock_after_seen.lock();
+                }
+                vec![]
+            }
+        });
+        let account = Account {
+            address: "me@example.com".into(),
+            display_name: String::new(),
+            login: "me@example.com".into(),
+            imap,
+            smtp: robotou_mail::net::Server::new(
+                "127.0.0.1",
+                9,
+                robotou_mail::net::Security::Plain,
+            ),
+            auth: robotou_mail::Auth::Password {
+                password: zeroize::Zeroizing::new("pw".into()),
+            },
+        };
+        let mut backend = WorkerMailBackend::new(vec![account], None)
+            .with_generation(Arc::clone(&keyring), generation);
+        let error = backend
+            .execute_mutation_outcome(&MailMutation::SetFlags {
+                account: "me@example.com".into(),
+                folder: "INBOX".into(),
+                uids: vec![1],
+                read: Some(true),
+                starred: Some(true),
+                uid_validity: Some(1),
+            })
+            .unwrap_err();
+
+        assert!(matches!(error, MailMutationError::UnknownOutcome(_)));
+        let stores = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|command| command.to_ascii_uppercase().starts_with("UID STORE "))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(stores.len(), 1);
+        assert!(stores[0].to_ascii_uppercase().contains("\\SEEN"));
+    }
+
+    #[test]
+    fn queued_agent_mutation_is_definitively_rejected_when_generation_changes() {
+        let backend = Arc::new(Mutex::new(MockMailBackend::sample()));
+        let backend_dyn: Arc<Mutex<dyn MailBackend>> = backend.clone();
+        let (mut session, keyring) = generation_bound_session(backend_dyn);
+        let action_id = session.pending_action().unwrap().id.clone();
+        let guard = backend.lock().unwrap();
+
+        session.approve(&action_id).unwrap();
+        keyring.lock();
+        drop(guard);
+        let events = wait_settled(&mut session);
+
+        assert!(backend.lock().unwrap().mutations.is_empty());
+        assert!(events.iter().any(|event| matches!(event,
+            MailAgentEvent::ToolFinished { summary, .. }
+                if summary.contains("mutation_rejected_generation_changed")
+        )));
+        assert_eq!(
+            session.mutation_outcome_tracker().snapshot()[0].code,
+            MutationOutcomeCode::DefinitivelyRejected
+        );
+    }
+
+    #[test]
+    fn started_agent_mutation_remains_unknown_after_stop_and_generation_change() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let backend: Arc<Mutex<dyn MailBackend>> = Arc::new(Mutex::new(StartedMutationBackend {
+            inner: MockMailBackend::sample(),
+            started: started_tx,
+            release: release_rx,
+            panic_after_release: false,
+        }));
+        let (mut session, keyring) = generation_bound_session(backend);
+        let tracker = session.mutation_outcome_tracker();
+        let action_id = session.pending_action().unwrap().id.clone();
+
+        session.approve(&action_id).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let stop_events = session.cancel();
+        assert!(stop_events.iter().any(|event| matches!(event,
+            MailAgentEvent::Notice { text } if text == "mutation_outcome_pending"
+        )));
+        assert_eq!(tracker.snapshot()[0].code, MutationOutcomeCode::Pending);
+        keyring.lock();
+        release_tx.send(()).unwrap();
+        wait_settled(&mut session);
+        assert_eq!(tracker.snapshot()[0].code, MutationOutcomeCode::Unknown);
+        let snapshot = session.snapshot();
+        assert_eq!(
+            snapshot.mutation_outcomes[0].code,
+            MutationOutcomeCode::Unknown
+        );
+    }
+
+    #[test]
+    fn replacement_session_keeps_unique_action_identity_when_old_worker_finishes_late() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let old_backend: Arc<Mutex<dyn MailBackend>> =
+            Arc::new(Mutex::new(StartedMutationBackend {
+                inner: MockMailBackend::sample(),
+                started: started_tx,
+                release: release_rx,
+                panic_after_release: true,
+            }));
+        let (mut old_session, _keyring) = generation_bound_session(old_backend);
+        let tracker = old_session.mutation_outcome_tracker();
+        let old_action = old_session.pending_action().unwrap().clone();
+        old_session.approve(&old_action.id).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let new_backend: Arc<Mutex<dyn MailBackend>> =
+            Arc::new(Mutex::new(MockMailBackend::sample()));
+        let mut new_session = MailAgentSession::new(test_config(), new_backend);
+        new_session.retain_mutation_outcomes_in(tracker.clone());
+        new_session.seed_controls_for_test();
+        let new_action = new_session.pending_action().unwrap().clone();
+        assert_ne!(old_action.id, new_action.id);
+        new_session.approve(&new_action.id).unwrap();
+        wait_settled(&mut new_session);
+        let new_confirmation = new_session
+            .snapshot()
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                MailChatItem::Confirmation {
+                    action, outcome, ..
+                } if action.id == new_action.id && action.tool_use_id == new_action.tool_use_id => {
+                    outcome
+                }
+                _ => None,
+            })
+            .expect("replacement confirmation has its own settled outcome");
+        assert_eq!(new_confirmation.code, MutationOutcomeCode::Succeeded);
+        assert!(new_confirmation.ok);
+
+        old_session.clear();
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while tracker
+            .snapshot()
+            .iter()
+            .find(|record| record.action_id == old_action.id)
+            .is_some_and(|record| record.code == MutationOutcomeCode::Pending)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "cleared old worker left its outcome Pending"
+            );
+            thread::yield_now();
+        }
+        let records = tracker.snapshot();
+        assert_eq!(records.len(), 2);
+        let old = records
+            .iter()
+            .find(|record| record.action_id == old_action.id)
+            .unwrap();
+        let new = records
+            .iter()
+            .find(|record| record.action_id == new_action.id)
+            .unwrap();
+        assert_eq!(old.tool_use_id, old_action.tool_use_id);
+        assert_eq!(old.code, MutationOutcomeCode::Unknown);
+        assert_eq!(new.tool_use_id, new_action.tool_use_id);
+        assert_eq!(new.code, MutationOutcomeCode::Succeeded);
+    }
+
+    #[test]
+    fn disconnected_started_mutation_is_unknown_not_failed() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let backend: Arc<Mutex<dyn MailBackend>> = Arc::new(Mutex::new(StartedMutationBackend {
+            inner: MockMailBackend::sample(),
+            started: started_tx,
+            release: release_rx,
+            panic_after_release: true,
+        }));
+        let (mut session, _keyring) = generation_bound_session(backend);
+        let tracker = session.mutation_outcome_tracker();
+        let action_id = session.pending_action().unwrap().id.clone();
+        session.approve(&action_id).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        release_tx.send(()).unwrap();
+        let events = wait_settled(&mut session);
+
+        assert_eq!(tracker.snapshot()[0].code, MutationOutcomeCode::Unknown);
+        assert!(events.iter().any(|event| matches!(event,
+            MailAgentEvent::Notice { text } if text == "mutation_outcome_unknown"
+        )));
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, MailAgentEvent::Error { .. })));
+    }
+
+    struct FrozenContextProvider {
+        request: std::sync::mpsc::Sender<ChatRequest>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Provider for FrozenContextProvider {
+        fn name(&self) -> &str {
+            "frozen-context"
+        }
+        fn stream(
+            &self,
+            request: &ChatRequest,
+            _cancel: &AtomicBool,
+            _sink: &mut dyn FnMut(StreamEvent),
+        ) -> anyhow::Result<Turn> {
+            self.request.send(request.clone()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+            Ok(make_turn(
+                vec![Block::ToolUse {
+                    id: "ctx-create".into(),
+                    name: "mail_create_folder".into(),
+                    input: json!({"name": "Frozen"}),
+                }],
+                StopReason::ToolUse,
+                None,
+            ))
+        }
+    }
+
+    #[test]
+    fn turn_context_is_frozen_across_streaming_and_confirmation_preparation() {
+        let (request_tx, request_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let provider = Arc::new(FrozenContextProvider {
+            request: request_tx,
+            release: Mutex::new(release_rx),
+        });
+        let backend: Arc<Mutex<dyn MailBackend>> = Arc::new(Mutex::new(MockMailBackend::sample()));
+        let mut session = MailAgentSession::with_provider(test_config(), provider, backend);
+        session.set_context_hint(Some("me@example.com".into()), Some("INBOX".into()));
+        session.set_selected_message_hint(Some(101), Some("old selection".into()));
+        session.set_selected_message_hint(None, None);
+        session.send_user_message("Create a folder").unwrap();
+
+        let request = request_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(request.system.contains("me@example.com"));
+        assert!(!request.system.contains("Selected message UID"));
+        session.set_context_hint(Some("other@example.com".into()), Some("Archive".into()));
+        session.set_selected_message_hint(Some(999), Some("new selection".into()));
+        release_tx.send(()).unwrap();
+        wait_settled(&mut session);
+
+        let pending = session.pending_action().unwrap();
+        assert!(matches!(&pending.action,
+            MailMutation::CreateFolder { account, name }
+                if account == "me@example.com" && name == "Frozen"
+        ));
+    }
+
     #[test]
     fn pending_mutation_binds_uid_validity_and_raw_cache_invalidates_on_reset() {
         use robotou_mail::net::{Security, Server};
         use robotou_mail::testing::{stateful_imap, MockImapState};
         use robotou_mail::Auth;
-        use zeroize::Zeroizing;
 
         let mut initial = MockImapState::default();
         let uid1 = initial.folder_mut("INBOX").unwrap().push(
@@ -4638,7 +5853,7 @@ mod tests {
             imap,
             smtp: Server::new("127.0.0.1", 9, Security::Plain),
             auth: Auth::Password {
-                password: Zeroizing::new("pw".into()),
+                password: zeroize::Zeroizing::new("pw".into()),
             },
         };
         let backend = Arc::new(Mutex::new(WorkerMailBackend::new(vec![account], None)));
