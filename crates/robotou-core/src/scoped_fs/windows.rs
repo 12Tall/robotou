@@ -44,13 +44,13 @@ const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const FILE_ATTRIBUTE_TAG_INFO_CLASS: u32 = 9;
 const FILE_DIRECTORY_INFORMATION_CLASS: u32 = 1;
 const FILE_NAME_INFORMATION_CLASS: u32 = 9;
-const FILE_RENAME_INFO_CLASS: u32 = 3;
+const FILE_RENAME_INFORMATION_CLASS: u32 = 10;
+const FILE_RENAME_INFORMATION_EX_CLASS: u32 = 65;
+const STATUS_INVALID_INFO_CLASS: NtStatus = 0xC000_0003u32 as i32;
+const STATUS_INVALID_PARAMETER: NtStatus = 0xC000_000Du32 as i32;
+const STATUS_NOT_SUPPORTED: NtStatus = 0xC000_00BBu32 as i32;
 const FILE_DISPOSITION_INFO_CLASS: u32 = 4;
-const FILE_RENAME_INFO_EX_CLASS: u32 = 22;
 const FILE_RENAME_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
-const ERROR_INVALID_FUNCTION: i32 = 1;
-const ERROR_NOT_SUPPORTED: i32 = 50;
-const ERROR_INVALID_PARAMETER: i32 = 87;
 const STATUS_NO_MORE_FILES: NtStatus = 0x8000_0006u32 as i32;
 
 #[repr(C)]
@@ -167,6 +167,13 @@ extern "system" {
         return_single_entry: u8,
         file_name: *mut UnicodeString,
         restart_scan: u8,
+    ) -> NtStatus;
+    fn NtSetInformationFile(
+        handle: Handle,
+        status: *mut IoStatusBlock,
+        information: *mut c_void,
+        length: u32,
+        information_class: u32,
     ) -> NtStatus;
     fn RtlNtStatusToDosError(status: NtStatus) -> u32;
 }
@@ -728,7 +735,7 @@ impl StagingFile {
     ) -> Result<ScopedFileVersion, CheckedCommitError> {
         self.file
             .sync_all()
-            .map_err(|error| ScopedFsError::io(&self.name, error))?;
+            .map_err(|error| ScopedFsError::io(&self.name, op_error("FlushFileBuffers", error)))?;
         let mut candidate_file = self
             .file
             .try_clone()
@@ -774,8 +781,8 @@ impl StagingFile {
     fn commit(&mut self, replace: bool) -> Result<(), ScopedFsError> {
         let name: Vec<u16> = OsStr::new(&self.destination).encode_wide().collect();
         let name_offset = std::mem::offset_of!(FileRenameInfo, file_name);
-        // SetFileInformationByHandle validates against sizeof(FILE_RENAME_INFO), including its
-        // one-WCHAR trailing member, rather than only FIELD_OFFSET(FileName).
+        // FILE_RENAME_INFORMATION is passed to NtSetInformationFile directly: the native call
+        // takes RootDirectory plus a relative name, which the Win32 wrapper does not reliably do.
         let mut buffer = vec![0u8; size_of::<FileRenameInfo>() + name.len() * 2];
         unsafe {
             let info = buffer.as_mut_ptr().cast::<FileRenameInfo>();
@@ -794,28 +801,47 @@ impl StagingFile {
                 name.len() * 2,
             );
         }
-        let mut rename = |class| unsafe {
-            SetFileInformationByHandle(
-                self.file.as_raw_handle() as Handle,
-                class,
-                buffer.as_mut_ptr().cast(),
-                buffer.len() as u32,
-            )
+        let mut rename = |class| {
+            let mut iosb = IoStatusBlock {
+                status: 0,
+                information: 0,
+            };
+            unsafe {
+                NtSetInformationFile(
+                    self.file.as_raw_handle() as Handle,
+                    &mut iosb,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len() as u32,
+                    class,
+                )
+            }
         };
-        if rename(FILE_RENAME_INFO_EX_CLASS) != 0 {
+        let status = rename(FILE_RENAME_INFORMATION_EX_CLASS);
+        if status >= 0 {
             return Ok(());
         }
-        let error = io::Error::last_os_error();
+        // Filesystems without the extended class get the classic one; its leading BOOLEAN
+        // ReplaceIfExists shares the low byte of the flags written above.
         if !matches!(
-            error.raw_os_error(),
-            Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER)
+            status,
+            STATUS_INVALID_INFO_CLASS | STATUS_INVALID_PARAMETER | STATUS_NOT_SUPPORTED
         ) {
-            return Err(ScopedFsError::io(&self.destination, error));
-        }
-        if rename(FILE_RENAME_INFO_CLASS) == 0 {
             return Err(ScopedFsError::io(
                 &self.destination,
-                io::Error::last_os_error(),
+                op_error("rename (FileRenameInformationEx)", nt_error(status)),
+            ));
+        }
+        let classic = rename(FILE_RENAME_INFORMATION_CLASS);
+        if classic < 0 {
+            return Err(ScopedFsError::io(
+                &self.destination,
+                op_error(
+                    &format!(
+                        "rename (FileRenameInformation; extended class gave {:#x})",
+                        status as u32
+                    ),
+                    nt_error(classic),
+                ),
             ));
         }
         Ok(())
@@ -897,7 +923,7 @@ fn open_relative_raw(
             0,
         )
     };
-    nt_result(status).map_err(|error| ScopedFsError::io(name, error))?;
+    nt_result(status).map_err(|error| ScopedFsError::io(name, op_error("NtCreateFile", error)))?;
     Ok(unsafe { File::from_raw_handle(handle as RawHandle) })
 }
 
@@ -921,7 +947,10 @@ fn metadata_value(file: &File, path: &str) -> Result<ScopedMetadata, ScopedFsErr
         )
     } == 0
     {
-        return Err(ScopedFsError::io(path, io::Error::last_os_error()));
+        return Err(ScopedFsError::io(
+            path,
+            op_error("GetFileInformationByHandleEx", io::Error::last_os_error()),
+        ));
     }
     if tag.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || tag.reparse_tag != 0 {
         return Ok(ScopedMetadata {
@@ -932,7 +961,10 @@ fn metadata_value(file: &File, path: &str) -> Result<ScopedMetadata, ScopedFsErr
     }
     let mut info: ByHandleFileInformation = unsafe { zeroed() };
     if unsafe { GetFileInformationByHandle(file.as_raw_handle() as Handle, &mut info) } == 0 {
-        return Err(ScopedFsError::io(path, io::Error::last_os_error()));
+        return Err(ScopedFsError::io(
+            path,
+            op_error("GetFileInformationByHandle", io::Error::last_os_error()),
+        ));
     }
     let kind = if info.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
         EntryKind::Directory
@@ -959,12 +991,12 @@ fn stable_read(file: &mut File, path: &str, limit: usize) -> Result<ScopedRead, 
         return Err(ScopedFsError::ReadLimit { limit });
     }
     file.seek(SeekFrom::Start(0))
-        .map_err(|error| ScopedFsError::io(path, error))?;
+        .map_err(|error| ScopedFsError::io(path, op_error("seek", error)))?;
     let mut bytes = Vec::with_capacity(limit.min(64 * 1024));
     file.by_ref()
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| ScopedFsError::io(path, error))?;
+        .map_err(|error| ScopedFsError::io(path, op_error("read", error)))?;
     if bytes.len() > limit {
         return Err(ScopedFsError::ReadLimit { limit });
     }
@@ -1028,7 +1060,10 @@ fn queried_file_name(file: &File) -> Option<String> {
 fn file_information(file: &File, path: &str) -> Result<ByHandleFileInformation, ScopedFsError> {
     let mut info: ByHandleFileInformation = unsafe { zeroed() };
     if unsafe { GetFileInformationByHandle(file.as_raw_handle() as Handle, &mut info) } == 0 {
-        return Err(ScopedFsError::io(path, io::Error::last_os_error()));
+        return Err(ScopedFsError::io(
+            path,
+            op_error("GetFileInformationByHandle", io::Error::last_os_error()),
+        ));
     }
     Ok(info)
 }
@@ -1051,10 +1086,18 @@ fn nt_result(status: NtStatus) -> io::Result<()> {
     if status >= 0 {
         Ok(())
     } else {
-        Err(io::Error::from_raw_os_error(unsafe {
-            RtlNtStatusToDosError(status) as i32
-        }))
+        Err(nt_error(status))
     }
+}
+
+fn nt_error(status: NtStatus) -> io::Error {
+    io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) as i32 })
+}
+
+/// Names the system call in an error, keeping its kind, so a failure report says which call
+/// failed rather than only "filesystem operation failed".
+fn op_error(operation: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{operation}: {error}"))
 }
 
 fn wide_nul(value: &OsStr) -> Vec<u16> {

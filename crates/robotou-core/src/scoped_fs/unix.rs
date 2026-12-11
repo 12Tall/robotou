@@ -13,76 +13,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod sys {
     use std::ffi::{c_char, c_int, c_uint};
 
+    // Flag and errno values differ by OS and by CPU architecture (for example O_NOFOLLOW and
+    // O_DIRECTORY on aarch64 Linux), so they come from libc rather than being written here.
+    pub use libc::{
+        AT_FDCWD, ELOOP, ENOTDIR, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDWR,
+    };
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub const AT_FDCWD: c_int = -100;
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    pub const AT_FDCWD: c_int = -2;
-    #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
-    pub const AT_FDCWD: c_int = -100;
-    #[cfg(target_os = "dragonfly")]
-    pub const AT_FDCWD: c_int = -328243;
+    pub const CAPABILITY_OPEN: c_int = libc::O_PATH;
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    pub const O_RDONLY: c_int = 0;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    pub const O_NONBLOCK: c_int = 0x0000_0004;
-    pub const O_RDWR: c_int = 2;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub const O_CREAT: c_int = 0o100;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    pub const O_CREAT: c_int = 0x0200;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub const O_EXCL: c_int = 0o200;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    pub const O_EXCL: c_int = 0x0800;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub const O_CLOEXEC: c_int = 0o2000000;
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    pub const O_CLOEXEC: c_int = 0x0100_0000;
-    #[cfg(target_os = "freebsd")]
-    pub const O_CLOEXEC: c_int = 0x0010_0000;
-    #[cfg(target_os = "openbsd")]
-    pub const O_CLOEXEC: c_int = 0x0001_0000;
-    #[cfg(target_os = "netbsd")]
-    pub const O_CLOEXEC: c_int = 0x0040_0000;
-    #[cfg(target_os = "dragonfly")]
-    pub const O_CLOEXEC: c_int = 0x0002_0000;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub const O_DIRECTORY: c_int = 0o200000;
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    pub const O_DIRECTORY: c_int = 0x0010_0000;
-    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
-    pub const O_DIRECTORY: c_int = 0x0002_0000;
-    #[cfg(target_os = "netbsd")]
-    pub const O_DIRECTORY: c_int = 0x0020_0000;
-    #[cfg(target_os = "dragonfly")]
-    pub const O_DIRECTORY: c_int = 0x0800_0000;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub const O_NOFOLLOW: c_int = 0o400000;
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    pub const O_NOFOLLOW: c_int = 0x0000_0100;
-    #[cfg(any(
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    pub const O_NOFOLLOW: c_int = 0x0000_0100;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub const CAPABILITY_OPEN: c_int = 0o10000000;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    pub const CAPABILITY_OPEN: c_int = O_RDONLY | O_NONBLOCK;
-    pub const ENOTDIR: i32 = 20;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub const ELOOP: i32 = 40;
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    pub const ELOOP: i32 = 62;
-    #[cfg(any(
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    pub const ELOOP: i32 = 62;
+    pub const CAPABILITY_OPEN: c_int = libc::O_RDONLY | libc::O_NONBLOCK;
 
     extern "C" {
         pub fn geteuid() -> c_uint;
@@ -995,17 +934,7 @@ fn unlink_at(parent: RawFd, component: &str) -> io::Result<()> {
 }
 
 fn remove_dir_at(parent: RawFd, component: &str) -> io::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const AT_REMOVEDIR: i32 = 0x200;
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    const AT_REMOVEDIR: i32 = 0x80;
-    #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
-    const AT_REMOVEDIR: i32 = 0x800;
-    #[cfg(target_os = "openbsd")]
-    const AT_REMOVEDIR: i32 = 0x08;
-    #[cfg(target_os = "dragonfly")]
-    const AT_REMOVEDIR: i32 = 2;
-    unlink_at_flags(parent, component, AT_REMOVEDIR)
+    unlink_at_flags(parent, component, libc::AT_REMOVEDIR)
 }
 
 fn unlink_at_flags(parent: RawFd, component: &str, flags: i32) -> io::Result<()> {
