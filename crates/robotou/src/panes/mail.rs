@@ -390,6 +390,7 @@ struct Mailbox {
     search_filter: SearchFilter,
     search_active: bool,
     search_truncated: bool,
+    search_approximate: bool,
     search_input: Option<String>,
     threaded: bool,
     last_bg_refresh: Instant,
@@ -417,6 +418,7 @@ impl Mailbox {
             search_filter: SearchFilter::default(),
             search_active: false,
             search_truncated: false,
+            search_approximate: false,
             search_input: None,
             threaded: false,
             last_bg_refresh: Instant::now(),
@@ -449,6 +451,7 @@ impl Mailbox {
         self.search_filter = SearchFilter::default();
         self.search_active = false;
         self.search_truncated = false;
+        self.search_approximate = false;
         self.search_input = None;
         self.seen_uids.clear();
         self.refresh();
@@ -505,6 +508,7 @@ impl Mailbox {
         self.loading = true;
         self.search_active = !self.search_filter.is_empty();
         self.search_truncated = false;
+        self.search_approximate = false;
         if self.search_active {
             self.worker.send(Request::Search {
                 folder: self.folder.clone(),
@@ -764,6 +768,8 @@ pub struct MailPane {
     #[cfg(test)]
     fail_web_start: bool,
     #[cfg(test)]
+    web_backend_drop_probe: Option<Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(test)]
     before_web_restore: fn(&Arc<Keyring>),
     /// GUI detector and browser launcher hooks, replaced by tests so they never spawn programs.
     detect_gui: fn() -> bool,
@@ -914,6 +920,8 @@ impl MailPane {
             parked_web_agent: None,
             #[cfg(test)]
             fail_web_start: false,
+            #[cfg(test)]
+            web_backend_drop_probe: None,
             #[cfg(test)]
             before_web_restore: |_| {},
             detect_gui: if cfg!(test) {
@@ -1167,11 +1175,16 @@ impl MailPane {
                 .get(open.current)
                 .map(|account| account.address.clone());
             let on_renewed = self.account_renewed_callback();
-            let backend: Arc<Mutex<dyn crate::mail_agent::MailBackend>> = Arc::new(Mutex::new(
-                crate::mail_agent::WorkerMailBackend::new(accounts, active)
-                    .with_generation(Arc::clone(&self.keyring), self.seen)
-                    .with_on_account_renewed(on_renewed),
-            ));
+            let worker_backend = crate::mail_agent::WorkerMailBackend::new(accounts, active)
+                .with_generation(Arc::clone(&self.keyring), self.seen)
+                .with_on_account_renewed(on_renewed);
+            #[cfg(test)]
+            let worker_backend = match &self.web_backend_drop_probe {
+                Some(probe) => worker_backend.with_drop_probe(Arc::clone(probe)),
+                None => worker_backend,
+            };
+            let backend: Arc<Mutex<dyn crate::mail_agent::MailBackend>> =
+                Arc::new(Mutex::new(worker_backend));
             #[cfg(test)]
             (self.before_web_restore)(&self.keyring);
             if !self.keyring.is_generation_unlocked(self.seen) {
@@ -1194,12 +1207,7 @@ impl MailPane {
             };
             #[cfg(test)]
             if self.fail_web_start {
-                self.parked_web_agent = agent;
-                self.warn(t!(
-                    "could not start Web Mail: {error}",
-                    error = "test failure"
-                ));
-                return false;
+                crate::mail_web::MailWebServer::fail_next_recovering_start();
             }
             match crate::mail_web::MailWebServer::start_shared_recovering_agent(
                 backend,
@@ -1210,11 +1218,10 @@ impl MailPane {
                 Ok(server) => self.web_server = Some(server),
                 Err(error) => {
                     let (error, agent) = *error;
-                    if agent
-                        .as_ref()
-                        .is_some_and(|session| session.pending_action().is_some())
-                    {
-                        self.parked_web_agent = agent;
+                    if let Some(mut session) = agent {
+                        if session.suspend_pending_for_lock() {
+                            self.parked_web_agent = Some(session);
+                        }
                     }
                     self.warn(t!("could not start Web Mail: {error}", error));
                     return false;
@@ -1351,6 +1358,11 @@ impl MailPane {
                 self.warn(t!("locked; unsaved draft changes were not saved"));
             } else {
                 self.say(t!("locked"));
+            }
+        }
+        if let Some(mut session) = self.parked_web_agent.take() {
+            if session.suspend_pending_for_lock() {
+                self.parked_web_agent = Some(session);
             }
         }
         if let Some(server) = &self.web_server {
@@ -2602,6 +2614,7 @@ impl MailPane {
                 b.search_filter = SearchFilter::default();
                 b.search_active = false;
                 b.search_truncated = false;
+                b.search_approximate = false;
                 b.refresh();
             }
             KeyCode::Esc if open.boxes.iter().any(|b| !b.marks.is_empty()) => {
@@ -3677,7 +3690,8 @@ impl MailPane {
                     b.uid_validity = uid_validity;
                     b.loading = false;
                     b.search_active = !filter.is_empty();
-                    b.search_truncated = truncated || total as usize > b.messages.len();
+                    b.search_approximate = truncated;
+                    b.search_truncated = total as usize > b.messages.len();
                     b.cursor = ListCursor::default();
                 }
             }
@@ -4102,6 +4116,12 @@ impl MailPane {
                             "  {}",
                             if b.loading {
                                 tr("loading…").to_string()
+                            } else if b.search_approximate {
+                                t!(
+                                    "{account} · showing {count} recent matches; more may exist",
+                                    account = me,
+                                    count = b.messages.len()
+                                )
                             } else if b.search_truncated {
                                 t!(
                                     "{account} · showing newest {count} of more",
@@ -4772,6 +4792,12 @@ fn render_message_cards(
     let mut path = format!("{} ▸ {}", account, mailbox.shown_folder());
     if let Some(input) = &mailbox.search_input {
         path.push_str(&format!("  {} {input}", tr("Search:")));
+    } else if mailbox.search_approximate {
+        path = t!(
+            "{account} · showing {count} recent matches; more may exist",
+            account,
+            count = mailbox.messages.len()
+        );
     } else if mailbox.search_truncated {
         path = t!(
             "{account} · showing newest {count} of more",

@@ -407,6 +407,56 @@ fn dispatch_stateful(
         };
         return (vec![], status, false);
     }
+    if upper.starts_with("UID SORT ") {
+        let Some(sel) = selected.as_deref() else {
+            return (vec![], "NO no mailbox selected".into(), false);
+        };
+        let Some(folder) = state.folder(sel) else {
+            return (vec![], "NO no such mailbox".into(), false);
+        };
+        let Some((sort, rest)) = command[9..].trim().split_once(") ") else {
+            return (vec![], "BAD malformed SORT".into(), false);
+        };
+        let criteria = rest
+            .split_once(' ')
+            .map(|(_, value)| value)
+            .unwrap_or("ALL");
+        let tokens = tokenize_search(criteria);
+        let mut pos = 0;
+        let mut exprs = Vec::new();
+        while pos < tokens.len() {
+            match parse_search_key(&tokens, &mut pos) {
+                Ok(expr) => exprs.push(expr),
+                Err(msg) => return (vec![], format!("BAD {msg}"), false),
+            }
+        }
+        let mut matched: Vec<(i64, u32)> = folder
+            .messages
+            .iter()
+            .filter(|m| exprs.iter().all(|e| eval_search_key(e, m)))
+            .map(|m| {
+                let header = split_header(&m.raw);
+                (
+                    message::summary(m.uid, header, &[], m.raw.len() as u32).date,
+                    m.uid,
+                )
+            })
+            .collect();
+        matched.sort_by_key(|&(date, uid)| (date, uid));
+        if sort.to_ascii_uppercase().contains("REVERSE DATE") {
+            matched.reverse();
+        }
+        let ids: Vec<String> = matched
+            .into_iter()
+            .map(|(_, uid)| uid.to_string())
+            .collect();
+        let line = if ids.is_empty() {
+            b"* SORT".to_vec()
+        } else {
+            format!("* SORT {}", ids.join(" ")).into_bytes()
+        };
+        return (vec![line], "OK SORT completed".into(), false);
+    }
     if upper.starts_with("UID SEARCH ") {
         let Some(sel) = selected.as_deref() else {
             return (vec![], "NO no mailbox selected".into(), false);

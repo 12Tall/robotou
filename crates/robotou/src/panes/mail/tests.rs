@@ -141,6 +141,7 @@ fn pane_with_locked_pending_web_server() -> (
     MailPane,
     String,
     Arc<Mutex<Vec<crate::mail_agent::MailMutation>>>,
+    tempfile::TempDir,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let mut pane = opened(dir.path());
@@ -166,12 +167,12 @@ fn pane_with_locked_pending_web_server() -> (
     .unwrap();
     server.lock_session();
     pane.web_server = Some(server);
-    (pane, action_id, mutations)
+    (pane, action_id, mutations, dir)
 }
 
 #[test]
 fn web_restore_interrupted_by_lock_keeps_the_same_approval_for_retry() {
-    let (mut pane, action_id, mutations) = pane_with_locked_pending_web_server();
+    let (mut pane, action_id, mutations, _dir) = pane_with_locked_pending_web_server();
     let unlocked = pane.keyring.get().0.unwrap();
     pane.before_web_restore = lock_keyring_for_web_restore;
     assert!(!pane.open_web_mail());
@@ -195,10 +196,27 @@ fn web_restore_interrupted_by_lock_keeps_the_same_approval_for_retry() {
 }
 
 #[test]
-fn failed_web_start_keeps_the_same_approval_for_retry() {
-    let (mut pane, action_id, mutations) = pane_with_locked_pending_web_server();
+fn failed_web_start_then_lock_drops_workers_and_keeps_approval_for_retry() {
+    let (mut pane, action_id, mutations, _dir) = pane_with_locked_pending_web_server();
+    let (imap, _) = fake_imap(|_| Vec::new());
+    let (smtp, _) = fake_smtp("PLAIN", true);
+    pane.open_mut().unwrap().vault.accounts.push(Account {
+        address: "worker@example.com".into(),
+        display_name: String::new(),
+        login: "worker@example.com".into(),
+        imap,
+        smtp,
+        auth: Auth::Password {
+            password: Zeroizing::new("secret".into()),
+        },
+    });
+    let backend_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    pane.web_backend_drop_probe = Some(Arc::clone(&backend_dropped));
+    let unlocked = pane.keyring.get().0.unwrap();
+
     pane.fail_web_start = true;
     assert!(!pane.open_web_mail());
+    assert!(backend_dropped.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(
         pane.parked_web_agent
             .as_ref()
@@ -207,7 +225,19 @@ fn failed_web_start_keeps_the_same_approval_for_retry() {
         Some(action_id.as_str())
     );
 
+    pane.lock();
+    assert!(!matches!(pane.state, State::Open(_)));
+    assert_eq!(
+        pane.parked_web_agent
+            .as_ref()
+            .and_then(|agent| agent.pending_action())
+            .map(|action| action.id.as_str()),
+        Some(action_id.as_str())
+    );
+    pane.keyring.unlock(unlocked);
+    pane.settle();
     pane.fail_web_start = false;
+    pane.web_backend_drop_probe = None;
     assert!(pane.open_web_mail());
     assert_eq!(
         pane.web_server.as_ref().unwrap().pending_action_id(),
@@ -2261,6 +2291,19 @@ fn tui_search_shows_the_newest_partial_results_notice() {
     let rendered = text(&pane);
     assert!(rendered.contains("showing newest"), "{rendered}");
     assert!(rendered.contains("of more"), "{rendered}");
+}
+
+#[test]
+fn tui_approximate_search_does_not_claim_the_newest_matches() {
+    let (mut pane, _) = marked_mail_pane();
+    let mailbox = &mut pane.open_mut().unwrap().boxes[0];
+    mailbox.search_active = true;
+    mailbox.search_truncated = true;
+    mailbox.search_approximate = true;
+    let rendered = text(&pane);
+    assert!(rendered.contains("recent matches"), "{rendered}");
+    assert!(rendered.contains("more may exist"), "{rendered}");
+    assert!(!rendered.contains("showing newest"), "{rendered}");
 }
 
 #[test]

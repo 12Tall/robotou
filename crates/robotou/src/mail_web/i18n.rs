@@ -82,6 +82,7 @@ pub(crate) const KEYS: &[&str] = &[
     "Messages",
     "{account} · {count} messages · newest first",
     "{account} · showing newest {count} of more",
+    "{account} · showing {count} recent matches; more may exist",
     "Choose an account and folder",
     "No messages match the current filters.",
     "This folder has no messages.",

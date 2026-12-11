@@ -388,6 +388,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     listUidValidity: null,
     listTotal: 0,
     listTruncated: false,
+    listApproximate: false,
     folders: [],
     folderCache: new Map(),
     expandedAccounts: new Set(),
@@ -555,6 +556,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     state.listUidValidity = null;
     state.listTotal = 0;
     state.listTruncated = false;
+    state.listApproximate = false;
     state.folders = [];
     state.folderCache.clear();
     state.expandedAccounts.clear();
@@ -1206,6 +1208,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       state.listUidValidity = data.uid_validity;
       state.listTotal = data.total || 0;
       state.listTruncated = !!data.truncated;
+      state.listApproximate = !!data.approximate;
       state.listStatus = 'ready';
       state.listError = '';
       state.messages = data.messages || [];
@@ -1267,9 +1270,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     list.textContent = '';
     $('listHeading').textContent = state.activeFolder || t('Messages');
     $('listContext').textContent = state.activeAccount
-      ? (state.listTruncated
-        ? t('{account} · showing newest {count} of more', { account: state.activeAccount, count: state.messages.length })
-        : t('{account} · {count} messages · newest first', { account: state.activeAccount, count: state.listTotal }))
+      ? (state.listApproximate
+        ? t('{account} · showing {count} recent matches; more may exist', { account: state.activeAccount, count: state.messages.length })
+        : state.listTruncated
+          ? t('{account} · showing newest {count} of more', { account: state.activeAccount, count: state.messages.length })
+          : t('{account} · {count} messages · newest first', { account: state.activeAccount, count: state.listTotal }))
       : t('Choose an account and folder');
     if (state.listStatus === 'loading') {
       const loading = document.createElement('div');

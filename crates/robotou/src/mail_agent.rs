@@ -728,6 +728,17 @@ pub struct WorkerMailBackend {
     raw_cache: Vec<(RawCacheKey, Vec<u8>)>,
     on_account_renewed: Option<AccountRenewedCallback>,
     generation_gate: Option<(Arc<Keyring>, u64)>,
+    #[cfg(test)]
+    drop_probe: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+#[cfg(test)]
+impl Drop for WorkerMailBackend {
+    fn drop(&mut self) {
+        if let Some(probe) = &self.drop_probe {
+            probe.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 struct WorkerAccount {
@@ -760,10 +771,18 @@ impl WorkerMailBackend {
             raw_cache: Vec::new(),
             on_account_renewed: None,
             generation_gate: None,
+            #[cfg(test)]
+            drop_probe: None,
         }
     }
 
     /// Binds every production worker mutation dispatch to one unlocked vault generation.
+    #[cfg(test)]
+    pub fn with_drop_probe(mut self, probe: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.drop_probe = Some(probe);
+        self
+    }
+
     pub fn with_generation(mut self, keyring: Arc<Keyring>, generation: u64) -> Self {
         self.generation_gate = Some((keyring, generation));
         self

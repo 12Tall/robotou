@@ -614,6 +614,11 @@ impl MailWebState {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_RECOVERING_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Local token-authenticated loopback HTTP server hosting the Web Mail + Agent UI.
 pub struct MailWebServer {
     addr: SocketAddr,
@@ -660,7 +665,15 @@ impl MailWebServer {
             keyring,
             session_generation,
         )));
-        match Self::start_with_state(Arc::clone(&state)) {
+        #[cfg(test)]
+        let started = if FAIL_NEXT_RECOVERING_START.with(|fail| fail.replace(false)) {
+            Err(std::io::Error::other("test Web Mail startup failure"))
+        } else {
+            Self::start_with_state(Arc::clone(&state))
+        };
+        #[cfg(not(test))]
+        let started = Self::start_with_state(Arc::clone(&state));
+        match started {
             Ok(server) => Ok(server),
             Err(error) => {
                 let agent = state
@@ -671,6 +684,11 @@ impl MailWebServer {
                 Err(Box::new((error, agent)))
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_recovering_start() {
+        FAIL_NEXT_RECOVERING_START.with(|fail| fail.set(true));
     }
 
     /// Starts the loopback HTTP server using a pre-constructed [`MailWebState`].
@@ -1778,10 +1796,12 @@ fn handle_search(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         let mut total = 0u32;
         let mut messages = Vec::new();
         let mut truncated = folder_count > 50;
+        let mut approximate = folder_count > 50;
         let deadline = Instant::now() + Duration::from_secs(10);
         for candidate in folders.into_iter().take(50) {
             if Instant::now() >= deadline {
                 truncated = true;
+                approximate = true;
                 break;
             }
             if !outbound_generation_valid(ctx) {
@@ -1792,6 +1812,7 @@ fn handle_search(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
                 Err(error) => return HttpResponse::error(500, error),
             };
             total = total.saturating_add(page.total);
+            approximate |= page.truncated;
             truncated |= page.truncated || page.total as usize > page.messages.len();
             for message in page.messages {
                 let mut value = serde_json::to_value(message).unwrap_or_else(|_| json!({}));
@@ -1816,7 +1837,8 @@ fn handle_search(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
                 "uid_validity": null,
                 "messages": messages,
                 "threads": null,
-                "truncated": truncated
+                "truncated": truncated,
+                "approximate": approximate
             }),
         );
     }
@@ -1835,6 +1857,7 @@ fn handle_search(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
             "total": page.total,
             "uid_validity": page.uid_validity,
             "truncated": page.truncated || page.total as usize > page.messages.len(),
+            "approximate": page.truncated,
             "messages": page.messages,
             "threads": threads
         }),
