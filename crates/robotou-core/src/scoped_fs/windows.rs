@@ -44,9 +44,13 @@ const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const FILE_ATTRIBUTE_TAG_INFO_CLASS: u32 = 9;
 const FILE_DIRECTORY_INFORMATION_CLASS: u32 = 1;
 const FILE_NAME_INFORMATION_CLASS: u32 = 9;
+const FILE_RENAME_INFO_CLASS: u32 = 3;
 const FILE_DISPOSITION_INFO_CLASS: u32 = 4;
 const FILE_RENAME_INFO_EX_CLASS: u32 = 22;
 const FILE_RENAME_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
+const ERROR_INVALID_FUNCTION: i32 = 1;
+const ERROR_NOT_SUPPORTED: i32 = 50;
+const ERROR_INVALID_PARAMETER: i32 = 87;
 const STATUS_NO_MORE_FILES: NtStatus = 0x8000_0006u32 as i32;
 
 #[repr(C)]
@@ -98,6 +102,14 @@ struct ByHandleFileInformation {
 #[repr(C)]
 struct FileDispositionInfo {
     delete_file: i32,
+}
+
+#[repr(C)]
+struct FileRenameInfo {
+    flags: u32,
+    root_directory: Handle,
+    file_name_length: u32,
+    file_name: [u16; 1],
 }
 
 #[link(name = "kernel32")]
@@ -761,42 +773,46 @@ impl StagingFile {
 
     fn commit(&mut self, replace: bool) -> Result<(), ScopedFsError> {
         let name: Vec<u16> = OsStr::new(&self.destination).encode_wide().collect();
-        let header = 20usize;
-        let mut buffer = vec![0u8; header + name.len() * 2];
+        let name_offset = std::mem::offset_of!(FileRenameInfo, file_name);
+        // SetFileInformationByHandle validates against sizeof(FILE_RENAME_INFO), including its
+        // one-WCHAR trailing member, rather than only FIELD_OFFSET(FileName).
+        let mut buffer = vec![0u8; size_of::<FileRenameInfo>() + name.len() * 2];
         unsafe {
-            buffer
-                .as_mut_ptr()
-                .cast::<u32>()
-                .write_unaligned(if replace {
-                    FILE_RENAME_REPLACE_IF_EXISTS
-                } else {
-                    0
-                });
-            buffer
-                .as_mut_ptr()
-                .add(8)
-                .cast::<Handle>()
+            let info = buffer.as_mut_ptr().cast::<FileRenameInfo>();
+            std::ptr::addr_of_mut!((*info).flags).write_unaligned(if replace {
+                FILE_RENAME_REPLACE_IF_EXISTS
+            } else {
+                0
+            });
+            std::ptr::addr_of_mut!((*info).root_directory)
                 .write_unaligned(self.parent.as_raw_handle() as Handle);
-            buffer
-                .as_mut_ptr()
-                .add(16)
-                .cast::<u32>()
+            std::ptr::addr_of_mut!((*info).file_name_length)
                 .write_unaligned((name.len() * 2) as u32);
             std::ptr::copy_nonoverlapping(
                 name.as_ptr().cast::<u8>(),
-                buffer.as_mut_ptr().add(header),
+                buffer.as_mut_ptr().add(name_offset),
                 name.len() * 2,
             );
         }
-        if unsafe {
+        let mut rename = |class| unsafe {
             SetFileInformationByHandle(
                 self.file.as_raw_handle() as Handle,
-                FILE_RENAME_INFO_EX_CLASS,
+                class,
                 buffer.as_mut_ptr().cast(),
                 buffer.len() as u32,
             )
-        } == 0
-        {
+        };
+        if rename(FILE_RENAME_INFO_EX_CLASS) != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if !matches!(
+            error.raw_os_error(),
+            Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER)
+        ) {
+            return Err(ScopedFsError::io(&self.destination, error));
+        }
+        if rename(FILE_RENAME_INFO_CLASS) == 0 {
             return Err(ScopedFsError::io(
                 &self.destination,
                 io::Error::last_os_error(),

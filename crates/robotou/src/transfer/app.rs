@@ -26,6 +26,8 @@ use robotou_remote::{
     Fetched, ScopedEntryKind, ScopedError, ScopedIssueKind, ScopedListItem, ScopedMetadata,
 };
 use std::path::{Component, Path, PathBuf};
+#[cfg(windows)]
+use std::path::{Prefix, PrefixComponent};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, RwLock};
@@ -62,9 +64,10 @@ struct LocalReservation {
 
 impl LocalReservation {
     fn overlaps(&self, path: &Path) -> bool {
-        self.path == path
-            || (self.subtree && path.starts_with(&self.path))
-            || self.path.starts_with(path)
+        let path = normalize_local_reservation(path);
+        local_paths_equal(&self.path, &path)
+            || (self.subtree && local_path_starts_with(&path, &self.path))
+            || local_path_starts_with(&self.path, &path)
     }
 }
 
@@ -1446,7 +1449,62 @@ fn local_destination_is_private(app: &App, destination: &Path) -> bool {
     let destination = normalize_local_reservation(destination);
     local_private_roots(app)
         .into_iter()
-        .any(|root| destination.starts_with(&root))
+        .any(|root| local_path_starts_with(&destination, &root))
+}
+
+fn local_paths_equal(left: &Path, right: &Path) -> bool {
+    local_path_starts_with(left, right) && local_path_starts_with(right, left)
+}
+
+#[cfg(not(windows))]
+fn local_path_starts_with(path: &Path, base: &Path) -> bool {
+    path.starts_with(base)
+}
+
+#[cfg(windows)]
+fn local_path_starts_with(path: &Path, base: &Path) -> bool {
+    let mut path = path.components();
+    base.components().all(|base_component| {
+        path.next()
+            .is_some_and(|path_component| windows_component_eq(path_component, base_component))
+    })
+}
+
+#[cfg(windows)]
+fn windows_component_eq(left: Component<'_>, right: Component<'_>) -> bool {
+    match (left, right) {
+        (Component::Prefix(left), Component::Prefix(right)) => windows_prefix_eq(left, right),
+        _ => left
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy()),
+    }
+}
+
+#[cfg(windows)]
+fn windows_prefix_eq(left: PrefixComponent<'_>, right: PrefixComponent<'_>) -> bool {
+    let names_equal = |left: &std::ffi::OsStr, right: &std::ffi::OsStr| {
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    };
+    match (left.kind(), right.kind()) {
+        (Prefix::Disk(left), Prefix::Disk(right))
+        | (Prefix::Disk(left), Prefix::VerbatimDisk(right))
+        | (Prefix::VerbatimDisk(left), Prefix::Disk(right))
+        | (Prefix::VerbatimDisk(left), Prefix::VerbatimDisk(right)) => {
+            left.eq_ignore_ascii_case(&right)
+        }
+        (Prefix::UNC(left_server, left_share), Prefix::UNC(right_server, right_share))
+        | (Prefix::UNC(left_server, left_share), Prefix::VerbatimUNC(right_server, right_share))
+        | (Prefix::VerbatimUNC(left_server, left_share), Prefix::UNC(right_server, right_share))
+        | (
+            Prefix::VerbatimUNC(left_server, left_share),
+            Prefix::VerbatimUNC(right_server, right_share),
+        ) => names_equal(left_server, right_server) && names_equal(left_share, right_share),
+        (Prefix::DeviceNS(left), Prefix::DeviceNS(right))
+        | (Prefix::Verbatim(left), Prefix::Verbatim(right)) => names_equal(left, right),
+        _ => false,
+    }
 }
 
 fn normalize_local_reservation(path: &Path) -> PathBuf {
@@ -1782,7 +1840,8 @@ fn validate_local_admission(
         .collect();
     if source_paths.iter().any(|source_path| {
         destination_paths.iter().any(|destination_path| {
-            source_path.starts_with(destination_path) || destination_path.starts_with(source_path)
+            local_path_starts_with(source_path, destination_path)
+                || local_path_starts_with(destination_path, source_path)
         })
     }) {
         return Err(TransferError::UnsafePath(
@@ -1791,7 +1850,8 @@ fn validate_local_admission(
     }
     if destination_paths.iter().any(|destination_path| {
         private_roots.iter().any(|private| {
-            destination_path.starts_with(private) || private.starts_with(destination_path)
+            local_path_starts_with(destination_path, private)
+                || local_path_starts_with(private, destination_path)
         })
     }) {
         return Err(TransferError::UnsafePath(
@@ -1857,6 +1917,17 @@ mod tests {
 
     #[test]
     fn local_workspace_reservations_cover_both_sides_and_ancestors() {
+        #[cfg(windows)]
+        {
+            assert!(local_path_starts_with(
+                Path::new(r"\\?\C:\Work\Nested\file.txt"),
+                Path::new(r"c:/work/nested"),
+            ));
+            assert!(local_paths_equal(
+                Path::new(r"\\Server\Share\Folder"),
+                Path::new(r"\\?\UNC\server\share\folder"),
+            ));
+        }
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("outside/source.txt");
         let workspace = temp.path().join("workspace");

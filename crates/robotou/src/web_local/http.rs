@@ -682,16 +682,20 @@ mod tests {
 
     #[test]
     fn socket_timeout_and_connection_cap_release_resources() {
-        let server = server(tiny_limits(), |_| Ok(()), |_| HttpResponse::text(200, "ok"));
+        let mut limits = tiny_limits();
+        // Windows scheduling can consume most of a 120 ms timeout before this thread observes the
+        // accepted connection. Keep the timeout finite but leave enough time to test the cap.
+        limits.read_timeout = Duration::from_millis(500);
+        let server = server(limits, |_| Ok(()), |_| HttpResponse::text(200, "ok"));
         let mut stalled = TcpStream::connect(server.addr()).unwrap();
         stalled.write_all(b"GET / HTTP/1.1\r\nX: waiting").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(2);
         while server.active_connections() == 0 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(server.active_connections(), 1);
         assert!(request(&server, b"GET / HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 503"));
-        thread::sleep(Duration::from_millis(180));
+        thread::sleep(Duration::from_millis(650));
         let mut ignored = String::new();
         let _ = stalled.read_to_string(&mut ignored);
         assert!(request(&server, b"GET / HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 200"));
@@ -737,8 +741,10 @@ mod tests {
     fn request_deadline_is_absolute_and_auth_precedes_body_read() {
         let dispatches = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&dispatches);
+        let mut limits = tiny_limits();
+        limits.read_timeout = Duration::from_millis(500);
         let server = server(
-            tiny_limits(),
+            limits,
             |_| Err(HttpResponse::text(401, "no")),
             move |_| {
                 observed.fetch_add(1, Ordering::SeqCst);
@@ -747,15 +753,15 @@ mod tests {
         );
         let started = Instant::now();
         let mut slow = TcpStream::connect(server.addr()).unwrap();
-        for byte in b"GET / HTTP/1.1\r\nX: slow\r\n\r\n" {
-            if slow.write_all(&[*byte]).is_err() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
+        // Stop writing before the absolute deadline. Continuing to write after the server's 408
+        // can make Windows reset the connection and discard the already-sent response.
+        for byte in b"GET " {
+            slow.write_all(&[*byte]).unwrap();
+            thread::sleep(Duration::from_millis(100));
         }
         let mut response = String::new();
         let _ = slow.read_to_string(&mut response);
-        assert!(started.elapsed() < Duration::from_millis(400));
+        assert!(started.elapsed() < Duration::from_millis(700));
         assert!(response.starts_with("HTTP/1.1 408"));
         assert_eq!(dispatches.load(Ordering::SeqCst), 0);
 

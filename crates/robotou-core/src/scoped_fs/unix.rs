@@ -97,7 +97,7 @@ mod sys {
         ) -> c_int;
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "android")]
     extern "C" {
         pub fn renameat2(
             olddirfd: c_int,
@@ -1037,7 +1037,20 @@ fn commit_at(
             )
         }
     } else {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
+        {
+            unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    source_parent,
+                    source.as_ptr(),
+                    destination_parent,
+                    destination.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                ) as i32
+            }
+        }
+        #[cfg(target_os = "android")]
         {
             unsafe {
                 sys::renameat2(
