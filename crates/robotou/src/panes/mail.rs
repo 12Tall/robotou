@@ -4,8 +4,9 @@
 //! The accounts and their passwords or tokens are kept in a sealed vault
 //! (`<data dir>/mail/accounts.json`, see `robotou_mail::vault`) with the 2FA tab's passphrase,
 //! asked once per run or remembered (see `crate::remember`); the tab locks again after
-//! [`AUTO_LOCK`] without genuine shared Mail/OTP/Web activity, or with `L`. Each account's network work runs on its own
-//! thread (`robotou_mail::Worker`).
+//! [`AUTO_LOCK`] without genuine shared Mail/OTP/Web activity (deferred while a Mail Agent task
+//! owns an activity lease), or with `L`. Each account's network work runs on its own thread
+//! (`robotou_mail::Worker`).
 //!
 //! Keys in the list: ↑↓ choose, Enter read, c write, r reply, R reply to all, f forward,
 //! d delete, u read/unread, s star, g refresh, M more, F folders, Tab next account,
@@ -161,6 +162,8 @@ pub fn texts() -> Vec<&'static str> {
         "next account",
         "add account",
         "save attachment",
+        "export message",
+        "Export message to:",
         "browser",
         "next field",
         "copy address",
@@ -386,6 +389,8 @@ struct Mailbox {
     opening: Option<(u32, Then)>,
     search_filter: SearchFilter,
     search_active: bool,
+    search_truncated: bool,
+    search_approximate: bool,
     search_input: Option<String>,
     threaded: bool,
     last_bg_refresh: Instant,
@@ -412,6 +417,8 @@ impl Mailbox {
             opening: None,
             search_filter: SearchFilter::default(),
             search_active: false,
+            search_truncated: false,
+            search_approximate: false,
             search_input: None,
             threaded: false,
             last_bg_refresh: Instant::now(),
@@ -443,6 +450,8 @@ impl Mailbox {
         self.follow_selection = true;
         self.search_filter = SearchFilter::default();
         self.search_active = false;
+        self.search_truncated = false;
+        self.search_approximate = false;
         self.search_input = None;
         self.seen_uids.clear();
         self.refresh();
@@ -498,6 +507,8 @@ impl Mailbox {
     fn run_search(&mut self) {
         self.loading = true;
         self.search_active = !self.search_filter.is_empty();
+        self.search_truncated = false;
+        self.search_approximate = false;
         if self.search_active {
             self.worker.send(Request::Search {
                 folder: self.folder.clone(),
@@ -543,8 +554,8 @@ struct Reading {
     has_page: bool,
     scroll: usize,
     layout: ReadingLayout,
-    /// Saving an attachment: its number and the path being typed.
-    save: Option<(usize, Field)>,
+    /// Saving an attachment (`Some(index)`) or exporting this raw message (`None`).
+    save: Option<(Option<usize>, Field)>,
 }
 
 #[derive(Default)]
@@ -641,6 +652,7 @@ enum Confirm {
     DeleteFolder {
         account: String,
         name: String,
+        count: Option<u32>,
     },
     EmptyFolder {
         account: String,
@@ -751,6 +763,14 @@ pub struct MailPane {
     endpoints: fn(Provider) -> oauth::Endpoints,
     /// Loopback Web Mail server, kept alive while the vault remains unlocked.
     web_server: Option<crate::mail_web::MailWebServer>,
+    /// Suspended Web Agent approval retained until replacement server startup succeeds.
+    parked_web_agent: Option<crate::mail_agent::MailAgentSession>,
+    #[cfg(test)]
+    fail_web_start: bool,
+    #[cfg(test)]
+    web_backend_drop_probe: Option<Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(test)]
+    before_web_restore: fn(&Arc<Keyring>),
     /// GUI detector and browser launcher hooks, replaced by tests so they never spawn programs.
     detect_gui: fn() -> bool,
     launch_web: fn(&str) -> crate::mail_web::LaunchMode,
@@ -763,6 +783,8 @@ pub struct MailPane {
     whole_layout: WholeLayout,
     /// Non-sensitive Agent mutation outcomes retained when private open state is discarded.
     agent_outcomes: crate::mail_agent::MutationOutcomeTracker,
+    /// A waiting confirmation survives locking without retaining unlocked mailbox workers.
+    parked_agent: Option<MailAgentPanel>,
 }
 
 impl Drop for MailPane {
@@ -836,6 +858,13 @@ fn send_error(error: &MailError) -> String {
 }
 
 /// A file name that is safe to write: no folders, no leading dot.
+fn export_message_name(message: &Message) -> String {
+    format!(
+        "{}.eml",
+        safe_file_name(&format!("{}-{}", message.date, message.subject))
+    )
+}
+
 fn safe_file_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let clean: String = base
@@ -888,6 +917,13 @@ impl MailPane {
             open_url: open_in_system_browser,
             endpoints: Provider::endpoints,
             web_server: None,
+            parked_web_agent: None,
+            #[cfg(test)]
+            fail_web_start: false,
+            #[cfg(test)]
+            web_backend_drop_probe: None,
+            #[cfg(test)]
+            before_web_restore: |_| {},
             detect_gui: if cfg!(test) {
                 || false
             } else {
@@ -903,6 +939,7 @@ impl MailPane {
             region: MailRegion::List,
             whole_layout: WholeLayout::default(),
             agent_outcomes: crate::mail_agent::MutationOutcomeTracker::default(),
+            parked_agent: None,
         };
         pane.state = pane.start();
         pane
@@ -1123,6 +1160,9 @@ impl MailPane {
             .is_some_and(|server| server.is_running() && !server.is_locked());
         if !reuse {
             if let Some(mut old) = self.web_server.take() {
+                if let Some(agent) = old.take_suspended_agent() {
+                    self.parked_web_agent = Some(agent);
+                }
                 old.shutdown();
             }
             let State::Open(open) = &self.state else {
@@ -1135,21 +1175,41 @@ impl MailPane {
                 .get(open.current)
                 .map(|account| account.address.clone());
             let on_renewed = self.account_renewed_callback();
-            let backend: Arc<Mutex<dyn crate::mail_agent::MailBackend>> = Arc::new(Mutex::new(
-                crate::mail_agent::WorkerMailBackend::new(accounts, active)
-                    .with_generation(Arc::clone(&self.keyring), self.seen)
-                    .with_on_account_renewed(on_renewed),
-            ));
-            let agent = crate::mail_agent::MailAgentConfig::from_user_config()
-                .ok()
-                .map(|config| {
-                    crate::mail_agent::MailAgentSession::new(config, Arc::clone(&backend))
-                });
+            let worker_backend = crate::mail_agent::WorkerMailBackend::new(accounts, active)
+                .with_generation(Arc::clone(&self.keyring), self.seen)
+                .with_on_account_renewed(on_renewed);
+            #[cfg(test)]
+            let worker_backend = match &self.web_backend_drop_probe {
+                Some(probe) => worker_backend.with_drop_probe(Arc::clone(probe)),
+                None => worker_backend,
+            };
+            let backend: Arc<Mutex<dyn crate::mail_agent::MailBackend>> =
+                Arc::new(Mutex::new(worker_backend));
+            #[cfg(test)]
+            (self.before_web_restore)(&self.keyring);
             if !self.keyring.is_generation_unlocked(self.seen) {
                 self.follow_keyring();
                 return false;
             }
-            match crate::mail_web::MailWebServer::start_shared(
+            let agent = if let Some(mut pending) = self.parked_web_agent.take() {
+                pending.resume_pending_after_unlock(
+                    Arc::clone(&backend),
+                    Arc::clone(&self.keyring),
+                    self.seen,
+                );
+                Some(pending)
+            } else {
+                crate::mail_agent::MailAgentConfig::from_user_config()
+                    .ok()
+                    .map(|config| {
+                        crate::mail_agent::MailAgentSession::new(config, Arc::clone(&backend))
+                    })
+            };
+            #[cfg(test)]
+            if self.fail_web_start {
+                crate::mail_web::MailWebServer::fail_next_recovering_start();
+            }
+            match crate::mail_web::MailWebServer::start_shared_recovering_agent(
                 backend,
                 agent,
                 Arc::clone(&self.keyring),
@@ -1157,6 +1217,12 @@ impl MailPane {
             ) {
                 Ok(server) => self.web_server = Some(server),
                 Err(error) => {
+                    let (error, agent) = *error;
+                    if let Some(mut session) = agent {
+                        if session.suspend_pending_for_lock() {
+                            self.parked_web_agent = Some(session);
+                        }
+                    }
                     self.warn(t!("could not start Web Mail: {error}", error));
                     return false;
                 }
@@ -1235,6 +1301,9 @@ impl MailPane {
     fn lock_here(&mut self) {
         self.drain_renewed_accounts();
         let outcomes = self.agent_outcomes.clone();
+        let keyring = Arc::clone(&self.keyring);
+        let generation = self.seen;
+        let on_renewed = self.account_renewed_callback();
         if let State::Open(open) = &mut self.state {
             for bulk in open.bulks.values() {
                 for (_, action_kind, account) in &bulk.pending_actions {
@@ -1252,7 +1321,21 @@ impl MailPane {
                     crate::mail_agent::MutationOutcomeCode::Unknown,
                 );
             }
-            open.agent.clear();
+            if open.agent.session.pending_action().is_some() {
+                let replacement = MailAgentPanel::new_bound(
+                    Vec::new(),
+                    Some(on_renewed),
+                    keyring,
+                    generation,
+                    outcomes.clone(),
+                );
+                let mut pending = std::mem::replace(&mut open.agent, replacement);
+                if pending.suspend_pending_for_lock() {
+                    self.parked_agent = Some(pending);
+                }
+            } else {
+                open.agent.clear();
+            }
         }
         if matches!(self.state, State::Open(_) | State::Unlocking(..)) {
             let unsaved_compose = matches!(
@@ -1275,6 +1358,11 @@ impl MailPane {
                 self.warn(t!("locked; unsaved draft changes were not saved"));
             } else {
                 self.say(t!("locked"));
+            }
+        }
+        if let Some(mut session) = self.parked_web_agent.take() {
+            if session.suspend_pending_for_lock() {
+                self.parked_web_agent = Some(session);
             }
         }
         if let Some(server) = &self.web_server {
@@ -2215,28 +2303,34 @@ impl MailPane {
     }
 
     fn save_attachment(&mut self, reading: &mut Reading) {
-        let Some((n, field)) = reading.save.take() else {
+        let Some((attachment, field)) = reading.save.take() else {
             return;
         };
         let path = expand_home(field.text.trim());
-        let Some(bytes) = message::attachment(&reading.raw, n) else {
-            self.warn(t!("no attachment {n}", n = n + 1));
-            return;
+        let (bytes, default_name) = match attachment {
+            Some(n) => {
+                let Some(bytes) = message::attachment(&reading.raw, n) else {
+                    self.warn(t!("no attachment {n}", n = n + 1));
+                    return;
+                };
+                let name = reading
+                    .message
+                    .attachments
+                    .get(n)
+                    .map_or("attachment".into(), |a| safe_file_name(&a.name));
+                (bytes, name)
+            }
+            None => (reading.raw.clone(), export_message_name(&reading.message)),
         };
         let path = if path.is_dir() {
-            let name = reading
-                .message
-                .attachments
-                .get(n)
-                .map_or("attachment".into(), |a| safe_file_name(&a.name));
-            path.join(name)
+            path.join(default_name)
         } else {
             path
         };
         if path.exists() {
             let p = path.display().to_string();
             self.warn(t!("{p} exists; choose another name", p));
-            reading.save = Some((n, attachment_path_field(&p)));
+            reading.save = Some((attachment, attachment_path_field(&p)));
             return;
         }
         let p = path.display().to_string();
@@ -2287,7 +2381,7 @@ impl MailPane {
                     self.warn(t!("that account is no longer in the mail vault"));
                 }
             }
-            Confirm::DeleteFolder { account, name } if yes => {
+            Confirm::DeleteFolder { account, name, .. } if yes => {
                 let sent =
                     self.open_mut().is_some_and(|open| {
                         let Some(index) =
@@ -2519,6 +2613,8 @@ impl MailPane {
                 let b = &mut open.boxes[current];
                 b.search_filter = SearchFilter::default();
                 b.search_active = false;
+                b.search_truncated = false;
+                b.search_approximate = false;
                 b.refresh();
             }
             KeyCode::Esc if open.boxes.iter().any(|b| !b.marks.is_empty()) => {
@@ -2701,6 +2797,17 @@ impl MailPane {
                 self.show_page(c == 'O');
                 return Handled::Yes;
             }
+            KeyCode::Char('v') => {
+                let dir = std::env::var_os("HOME")
+                    .map(|home| PathBuf::from(home).join("Downloads"))
+                    .filter(|path| path.is_dir())
+                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                let name = export_message_name(&reading.message);
+                reading.save = Some((
+                    None,
+                    attachment_path_field(&dir.join(name).display().to_string()),
+                ));
+            }
             KeyCode::Char('S') => {
                 if reading.message.attachments.is_empty() {
                     self.warn(t!("this message has no attachments"));
@@ -2712,7 +2819,7 @@ impl MailPane {
                         .unwrap_or_default();
                     let name = safe_file_name(&reading.message.attachments[0].name);
                     reading.save = Some((
-                        0,
+                        Some(0),
                         attachment_path_field(&dir.join(name).display().to_string()),
                     ));
                 }
@@ -2728,7 +2835,7 @@ impl MailPane {
                             .unwrap_or_default();
                         let path = dir.join(safe_file_name(&a.name));
                         reading.save =
-                            Some((n, attachment_path_field(&path.display().to_string())));
+                            Some((Some(n), attachment_path_field(&path.display().to_string())));
                     }
                     None => self.warn(t!("no attachment {n}", n = n + 1)),
                 }
@@ -2905,29 +3012,58 @@ impl MailPane {
                         }
                         self.region = MailRegion::List;
                     }
-                    KeyCode::Char('n') => {
-                        open.view = View::Folders(cursor, Some(FolderPrompt::New(String::new())));
+                    KeyCode::Char('n' | 'N') => {
+                        let prefix = if key.code == KeyCode::Char('N') {
+                            let Some(folder) = b.folders.get(cursor.selected) else {
+                                return Handled::Yes;
+                            };
+                            let Some(delimiter) = folder.delimiter.as_deref() else {
+                                self.warn(t!("this server does not support nested folders here"));
+                                return Handled::Yes;
+                            };
+                            format!("{}{delimiter}", folder.name)
+                        } else {
+                            String::new()
+                        };
+                        open.view = View::Folders(cursor, Some(FolderPrompt::New(prefix)));
                     }
                     KeyCode::Char('m') => {
                         if let Some(folder) = b.folders.get(cursor.selected) {
-                            open.view = View::Folders(
-                                cursor,
-                                Some(FolderPrompt::Rename {
-                                    from: folder.name.clone(),
-                                    to: folder.name.clone(),
-                                }),
-                            );
+                            if folder.role == Some(Role::Inbox)
+                                || (folder.special_use
+                                    && matches!(
+                                        folder.role,
+                                        Some(Role::Sent | Role::Drafts | Role::Trash)
+                                    ))
+                            {
+                                self.warn(t!("special-use folders cannot be renamed"));
+                            } else {
+                                open.view = View::Folders(
+                                    cursor,
+                                    Some(FolderPrompt::Rename {
+                                        from: folder.name.clone(),
+                                        to: folder.name.clone(),
+                                    }),
+                                );
+                            }
                         }
                     }
                     KeyCode::Char('x') => {
                         if let Some(folder) = b.folders.get(cursor.selected) {
-                            if folder.name.eq_ignore_ascii_case("INBOX") {
-                                self.warn(t!("INBOX cannot be deleted"));
+                            if folder.role == Some(Role::Inbox)
+                                || (folder.special_use
+                                    && matches!(
+                                        folder.role,
+                                        Some(Role::Sent | Role::Drafts | Role::Trash)
+                                    ))
+                            {
+                                self.warn(t!("special-use folders cannot be deleted"));
                             } else {
                                 if let Some(account) = open.vault.accounts.get(current) {
                                     open.confirm = Some(Confirm::DeleteFolder {
                                         account: account.address.clone(),
                                         name: folder.name.clone(),
+                                        count: (folder.name == b.folder).then_some(b.total),
                                     });
                                 }
                                 open.view = View::Folders(cursor, None);
@@ -3543,6 +3679,8 @@ impl MailPane {
                 messages,
                 total,
                 uid_validity,
+                truncated,
+                ..
             } => {
                 if b.is_drafts_folder(&folder) && uid_validity != 0 {
                     b.drafts_uid_validity = Some(uid_validity);
@@ -3553,6 +3691,8 @@ impl MailPane {
                     b.uid_validity = uid_validity;
                     b.loading = false;
                     b.search_active = !filter.is_empty();
+                    b.search_approximate = truncated;
+                    b.search_truncated = total as usize > b.messages.len();
                     b.cursor = ListCursor::default();
                 }
             }
@@ -3969,7 +4109,7 @@ impl MailPane {
                     .map(|a| a.address.clone())
                     .unwrap_or_default();
                 let mut head = vec![
-                    Span::styled(me, bold),
+                    Span::styled(me.clone(), bold),
                     Span::styled(" ▸ ", dim),
                     Span::styled(b.shown_folder(), bold),
                     Span::styled(
@@ -3977,6 +4117,18 @@ impl MailPane {
                             "  {}",
                             if b.loading {
                                 tr("loading…").to_string()
+                            } else if b.search_approximate {
+                                t!(
+                                    "{account} · showing {count} recent matches; more may exist",
+                                    account = me,
+                                    count = b.messages.len()
+                                )
+                            } else if b.search_truncated {
+                                t!(
+                                    "{account} · showing newest {count} of more",
+                                    account = me,
+                                    count = b.messages.len()
+                                )
                             } else {
                                 t!(
                                     "{shown} of {total}",
@@ -4103,6 +4255,8 @@ impl MailPane {
                 } else {
                     format!("Folder {index:02}")
                 },
+                delimiter: Some("/".into()),
+                special_use: index == 0,
                 role: (index == 0).then_some(Role::Inbox),
             })
             .collect();
@@ -4304,7 +4458,18 @@ fn confirm_line(confirm: &Confirm) -> Line<'static> {
             tr("Remove this account and its password from the vault? y removes it").to_string()
         }
         Confirm::Discard => tr("Discard this message? y discards it").to_string(),
-        Confirm::DeleteFolder { name, .. } => t!("Delete folder {name}? y deletes it", name),
+        Confirm::DeleteFolder {
+            name,
+            count: Some(count),
+            ..
+        } => t!(
+            "Delete folder {name} with {count} messages? y deletes it",
+            name,
+            count
+        ),
+        Confirm::DeleteFolder {
+            name, count: None, ..
+        } => t!("Delete folder {name}? y deletes it", name),
         Confirm::EmptyFolder { folder, .. } => t!(
             "Empty folder {folder}? y permanently deletes its messages",
             folder
@@ -4357,10 +4522,11 @@ fn reading_headers(reading: &Reading) -> Vec<Line<'static>> {
 fn save_attachment_line(reading: &Reading) -> Option<Line<'static>> {
     let bold = Style::default().add_modifier(Modifier::BOLD);
     let (n, field) = reading.save.as_ref()?;
-    let mut spans = vec![Span::styled(
-        format!("{} ", t!("Save attachment {n} to:", n = n + 1)),
-        bold,
-    )];
+    let label = match n {
+        Some(n) => t!("Save attachment {n} to:", n = n + 1),
+        None => tr("Export message to:").to_string(),
+    };
+    let mut spans = vec![Span::styled(format!("{label} "), bold)];
     spans.extend(field.draw(true).remove(0).spans);
     Some(Line::from(spans))
 }
@@ -4627,6 +4793,18 @@ fn render_message_cards(
     let mut path = format!("{} ▸ {}", account, mailbox.shown_folder());
     if let Some(input) = &mailbox.search_input {
         path.push_str(&format!("  {} {input}", tr("Search:")));
+    } else if mailbox.search_approximate {
+        path = t!(
+            "{account} · showing {count} recent matches; more may exist",
+            account,
+            count = mailbox.messages.len()
+        );
+    } else if mailbox.search_truncated {
+        path = t!(
+            "{account} · showing newest {count} of more",
+            account,
+            count = mailbox.messages.len()
+        );
     } else if mailbox.search_active {
         path.push_str(&format!("  {}", tr("Filtered:")));
     } else if mailbox.loading {
@@ -5484,16 +5662,14 @@ impl Pane for MailPane {
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         self.content.changed();
         if matches!(self.state, State::Open(_)) {
-            let keyring = Arc::clone(&self.keyring);
-            match keyring.with_generation(self.seen, true, || {
-                self.part == Part::Whole && self.agent_key(key)
-            }) {
-                None => {
-                    self.follow_keyring();
-                    return Handled::Yes;
-                }
-                Some(true) => return Handled::Yes,
-                Some(false) => {}
+            // Admission is deliberately short: Agent transitions may re-check the generation or
+            // acquire an activity lease from the same non-reentrant keyring.
+            if !self.keyring.touch_generation(self.seen) {
+                self.follow_keyring();
+                return Handled::Yes;
+            }
+            if self.part == Part::Whole && self.agent_key(key) {
+                return Handled::Yes;
             }
         }
         let handled = self.take_key(key);
@@ -5537,15 +5713,15 @@ impl Pane for MailPane {
             let at = Position::new(ev.column, ev.row);
             if self.whole_layout.agent.contains(at) {
                 self.region = MailRegion::Agent;
-                let keyring = Arc::clone(&self.keyring);
-                let guarded = if let State::Open(open) = &mut self.state {
-                    keyring.with_generation(self.seen, false, || open.agent.handle_mouse(ev))
-                } else {
-                    Some(AgentPanelAction::PassThrough)
-                };
-                let Some(action) = guarded else {
+                if !self.keyring.is_generation_unlocked(self.seen) {
                     self.follow_keyring();
                     return Handled::Yes;
+                }
+                // Do not retain the keyring mutex while Agent approval/rejection reacquires it.
+                let action = if let State::Open(open) = &mut self.state {
+                    open.agent.handle_mouse(ev)
+                } else {
+                    AgentPanelAction::PassThrough
                 };
                 match action {
                     AgentPanelAction::Handled | AgentPanelAction::Unfocus => {
@@ -5845,7 +6021,12 @@ impl MailPane {
         session: crate::mail_agent::MailAgentSession,
     ) {
         if let State::Open(open) = &mut self.state {
-            open.agent = MailAgentPanel::with_session(session);
+            open.agent = MailAgentPanel::with_bound_session(
+                session,
+                Arc::clone(&self.keyring),
+                self.seen,
+                self.agent_outcomes.clone(),
+            );
         }
     }
 
@@ -6110,6 +6291,24 @@ impl MailPane {
                     let n = vault.accounts.len();
                     let agent_accounts = vault.accounts.clone();
                     let on_renewed = self.account_renewed_callback();
+                    let agent = if let Some(mut pending) = self.parked_agent.take() {
+                        pending.resume_pending_after_unlock(
+                            agent_accounts.clone(),
+                            Some(on_renewed.clone()),
+                            Arc::clone(&self.keyring),
+                            self.seen,
+                            self.agent_outcomes.clone(),
+                        );
+                        pending
+                    } else {
+                        MailAgentPanel::new_bound(
+                            agent_accounts,
+                            Some(on_renewed),
+                            Arc::clone(&self.keyring),
+                            self.seen,
+                            self.agent_outcomes.clone(),
+                        )
+                    };
                     self.state = State::Open(Box::new(Open {
                         vault,
                         boxes,
@@ -6121,13 +6320,7 @@ impl MailPane {
                         next_compose_id: 1,
                         pending_draft_saves: std::collections::VecDeque::new(),
                         pending_mutations: Vec::new(),
-                        agent: MailAgentPanel::new_bound(
-                            agent_accounts,
-                            Some(on_renewed),
-                            Arc::clone(&self.keyring),
-                            self.seen,
-                            self.agent_outcomes.clone(),
-                        ),
+                        agent,
                     }));
                     self.last_key = Instant::now();
                     self.saves_seen = VAULT_SAVES.load(std::sync::atomic::Ordering::SeqCst);
@@ -6205,7 +6398,10 @@ impl MailPane {
             }
             dirty = true;
         }
-        if composing && self.keyring.idle() >= AUTO_LOCK.saturating_sub(Duration::from_secs(60)) {
+        if composing
+            && !self.keyring.has_activity_lease()
+            && self.keyring.idle() >= AUTO_LOCK.saturating_sub(Duration::from_secs(60))
+        {
             self.warn(t!("Mail will lock soon; save the draft to the mailbox now. Unsaved changes have no durable backup."));
             dirty = true;
         }
@@ -6275,12 +6471,13 @@ impl MailPane {
                     ("f", "forward"),
                     ("d", "delete"),
                     ("o", "browser"),
+                    ("v", "export message"),
                     ("1-9", "save attachment"),
                     ("Esc", "back"),
                 ],
                 View::Folders(_, _) => &[
                     ("Enter", "open"),
-                    ("n", "new folder"),
+                    ("n/N", "new folder / inside selected"),
                     ("m", "rename folder"),
                     ("x", "delete folder"),
                     ("E", "empty folder"),

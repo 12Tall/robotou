@@ -112,6 +112,8 @@ pub enum Reply {
         messages: Vec<Summary>,
         total: u32,
         uid_validity: u32,
+        truncated: bool,
+        examined: u32,
     },
     Read {
         folder: String,
@@ -360,12 +362,14 @@ impl State {
                 filter,
                 limit,
             } => self.with_imap(|i| i.search(folder, filter, *limit)).map(
-                |(messages, total, uid_validity)| Reply::Search {
+                |(messages, total, uid_validity, truncated, examined)| Reply::Search {
                     folder: folder.clone(),
                     filter: filter.clone(),
                     messages,
                     total,
                     uid_validity,
+                    truncated,
+                    examined,
                 },
             ),
             Request::SaveDraft {
@@ -630,6 +634,7 @@ mod tests {
                 messages,
                 total,
                 uid_validity,
+                ..
             } => {
                 assert_eq!(folder, "INBOX");
                 assert_eq!(got, filter);

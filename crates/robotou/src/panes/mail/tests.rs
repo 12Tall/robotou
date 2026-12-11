@@ -133,6 +133,119 @@ fn web_explicit_lock_invalidates_the_shared_tui_generation() {
     assert!(!pane.web_server.as_ref().unwrap().is_locked());
 }
 
+fn lock_keyring_for_web_restore(keyring: &Arc<Keyring>) {
+    keyring.lock();
+}
+
+fn pane_with_locked_pending_web_server() -> (
+    MailPane,
+    String,
+    Arc<Mutex<Vec<crate::mail_agent::MailMutation>>>,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pane = opened(dir.path());
+    pane.detect_gui = gui_available;
+    pane.launch_web = web_app_window;
+    let mutations = Arc::new(Mutex::new(Vec::new()));
+    let backend: Arc<Mutex<dyn crate::mail_agent::MailBackend>> =
+        Arc::new(Mutex::new(TestAgentBackend {
+            mutations: Arc::clone(&mutations),
+        }));
+    let mut session = crate::mail_agent::MailAgentSession::new(
+        crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+        Arc::clone(&backend),
+    );
+    session.seed_controls_for_test();
+    let action_id = session.pending_action().unwrap().id.clone();
+    let server = crate::mail_web::MailWebServer::start_shared(
+        backend,
+        Some(session),
+        Arc::clone(&pane.keyring),
+        pane.seen,
+    )
+    .unwrap();
+    server.lock_session();
+    pane.web_server = Some(server);
+    (pane, action_id, mutations, dir)
+}
+
+#[test]
+fn web_restore_interrupted_by_lock_keeps_the_same_approval_for_retry() {
+    let (mut pane, action_id, mutations, _dir) = pane_with_locked_pending_web_server();
+    let unlocked = pane.keyring.get().0.unwrap();
+    pane.before_web_restore = lock_keyring_for_web_restore;
+    assert!(!pane.open_web_mail());
+    assert_eq!(
+        pane.parked_web_agent
+            .as_ref()
+            .and_then(|agent| agent.pending_action())
+            .map(|action| action.id.as_str()),
+        Some(action_id.as_str())
+    );
+
+    pane.keyring.unlock(unlocked);
+    pane.settle();
+    pane.before_web_restore = |_| {};
+    assert!(pane.open_web_mail());
+    assert_eq!(
+        pane.web_server.as_ref().unwrap().pending_action_id(),
+        Some(action_id)
+    );
+    assert!(mutations.lock().unwrap().is_empty());
+}
+
+#[test]
+fn failed_web_start_then_lock_drops_workers_and_keeps_approval_for_retry() {
+    let (mut pane, action_id, mutations, _dir) = pane_with_locked_pending_web_server();
+    let (imap, _) = fake_imap(|_| Vec::new());
+    let (smtp, _) = fake_smtp("PLAIN", true);
+    pane.open_mut().unwrap().vault.accounts.push(Account {
+        address: "worker@example.com".into(),
+        display_name: String::new(),
+        login: "worker@example.com".into(),
+        imap,
+        smtp,
+        auth: Auth::Password {
+            password: Zeroizing::new("secret".into()),
+        },
+    });
+    let backend_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    pane.web_backend_drop_probe = Some(Arc::clone(&backend_dropped));
+    let unlocked = pane.keyring.get().0.unwrap();
+
+    pane.fail_web_start = true;
+    assert!(!pane.open_web_mail());
+    assert!(backend_dropped.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        pane.parked_web_agent
+            .as_ref()
+            .and_then(|agent| agent.pending_action())
+            .map(|action| action.id.as_str()),
+        Some(action_id.as_str())
+    );
+
+    pane.lock();
+    assert!(!matches!(pane.state, State::Open(_)));
+    assert_eq!(
+        pane.parked_web_agent
+            .as_ref()
+            .and_then(|agent| agent.pending_action())
+            .map(|action| action.id.as_str()),
+        Some(action_id.as_str())
+    );
+    pane.keyring.unlock(unlocked);
+    pane.settle();
+    pane.fail_web_start = false;
+    pane.web_backend_drop_probe = None;
+    assert!(pane.open_web_mail());
+    assert_eq!(
+        pane.web_server.as_ref().unwrap().pending_action_id(),
+        Some(action_id)
+    );
+    assert!(mutations.lock().unwrap().is_empty());
+}
+
 #[test]
 fn unavailable_web_mail_keeps_the_tui_open() {
     let dir = tempfile::tempdir().unwrap();
@@ -192,16 +305,22 @@ fn marked_mail_pane_server(
         Folder {
             name: "INBOX".into(),
             shown: "INBOX".into(),
+            delimiter: Some("/".into()),
+            special_use: false,
             role: Some(Role::Inbox),
         },
         Folder {
             name: "Archive".into(),
             shown: "Archive".into(),
+            delimiter: Some("/".into()),
+            special_use: false,
             role: Some(Role::Archive),
         },
         Folder {
             name: "Trash".into(),
             shown: "Trash".into(),
+            delimiter: Some("/".into()),
+            special_use: false,
             role: Some(Role::Trash),
         },
     ];
@@ -2163,6 +2282,31 @@ fn agent_panel_split_toggle_and_focus() {
 }
 
 #[test]
+fn tui_search_shows_the_newest_partial_results_notice() {
+    let (mut pane, _) = marked_mail_pane();
+    let mailbox = &mut pane.open_mut().unwrap().boxes[0];
+    mailbox.search_active = true;
+    mailbox.search_truncated = true;
+    mailbox.total = mailbox.messages.len() as u32;
+    let rendered = text(&pane);
+    assert!(rendered.contains("showing newest"), "{rendered}");
+    assert!(rendered.contains("of more"), "{rendered}");
+}
+
+#[test]
+fn tui_approximate_search_does_not_claim_the_newest_matches() {
+    let (mut pane, _) = marked_mail_pane();
+    let mailbox = &mut pane.open_mut().unwrap().boxes[0];
+    mailbox.search_active = true;
+    mailbox.search_truncated = true;
+    mailbox.search_approximate = true;
+    let rendered = text(&pane);
+    assert!(rendered.contains("recent matches"), "{rendered}");
+    assert!(rendered.contains("more may exist"), "{rendered}");
+    assert!(!rendered.contains("showing newest"), "{rendered}");
+}
+
+#[test]
 fn tui_search_threading_drafts_and_folder_management() {
     let (mut pane, log) = marked_mail_pane();
     {
@@ -2170,6 +2314,8 @@ fn tui_search_threading_drafts_and_folder_management() {
         mailbox.folders.push(Folder {
             name: "Drafts".into(),
             shown: "Drafts".into(),
+            delimiter: Some("/".into()),
+            special_use: false,
             role: Some(Role::Drafts),
         });
         mailbox.messages[0].subject = "Re: conversation".into();
@@ -2280,6 +2426,8 @@ impl crate::mail_agent::MailBackend for TestAgentBackend {
         Ok(vec![crate::mail_agent::MailFolderInfo {
             name: "INBOX".into(),
             shown: "INBOX".into(),
+            delimiter: Some("/".into()),
+            special_use: false,
             role: Some("inbox".into()),
             unread: Some(0),
             total: Some(0),
@@ -2298,6 +2446,8 @@ impl crate::mail_agent::MailBackend for TestAgentBackend {
             uid_validity: 1,
             total: 0,
             messages: Vec::new(),
+            truncated: false,
+            examined: 0,
         })
     }
 
@@ -2314,6 +2464,8 @@ impl crate::mail_agent::MailBackend for TestAgentBackend {
             uid_validity: 1,
             total: 0,
             messages: Vec::new(),
+            truncated: false,
+            examined: 0,
         })
     }
 
@@ -2405,6 +2557,43 @@ impl crate::mail_agent::MailBackend for StalledAgentBackend {
 }
 
 #[test]
+fn unfocused_tui_mail_agent_keeps_running_and_results_remain_visible() {
+    use robotou_agent::testing::Reply as FakeReply;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut pane = opened(dir.path());
+    let provider = TestAgentProvider::new(vec![FakeReply::text(&[
+        "Finished while Mail was not focused.",
+    ])]);
+    let session = crate::mail_agent::MailAgentSession::with_provider(
+        crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+        provider,
+        Arc::new(std::sync::Mutex::new(TestAgentBackend {
+            mutations: Arc::new(std::sync::Mutex::new(Vec::new())),
+        })),
+    );
+    pane.set_agent_session_for_test(session);
+    ctrl(&mut pane, 'j');
+    typed(&mut pane, "Run in the background");
+    press(&mut pane, KeyCode::Enter);
+    pane.open_mut().unwrap().agent.focused = false;
+
+    wait(
+        &mut pane,
+        "background TUI Agent result",
+        |pane| matches!(&pane.state, State::Open(open) if !open.agent.session.is_busy()),
+    );
+    let result_visible = match &pane.state {
+        State::Open(open) => open.agent.session.items().iter().any(|item| {
+            matches!(item, crate::mail_agent::MailChatItem::Assistant { text, .. }
+                if text.contains("Finished while Mail was not focused"))
+        }),
+        _ => false,
+    };
+    assert!(result_visible);
+}
+
+#[test]
 fn rejecting_agent_action_never_holds_keyring_during_next_confirmation_preparation() {
     use robotou_agent::testing::{turn as make_turn, Reply as FakeReply};
     use robotou_agent::{Block, StopReason};
@@ -2415,8 +2604,8 @@ fn rejecting_agent_action_never_holds_keyring_during_next_confirmation_preparati
         vec![
             Block::ToolUse {
                 id: "first".into(),
-                name: "mail_create_folder".into(),
-                input: serde_json::json!({"name": "First"}),
+                name: "mail_set_flags".into(),
+                input: serde_json::json!({"folder": "INBOX", "uids": [1], "read": true}),
             },
             Block::ToolUse {
                 id: "second".into(),
@@ -2468,6 +2657,121 @@ fn rejecting_agent_action_never_holds_keyring_during_next_confirmation_preparati
 }
 
 #[test]
+fn real_mail_pane_agent_handlers_finish_without_keyring_reentry_deadlock() {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use robotou_agent::testing::Reply as FakeReply;
+
+        let make_pane = || {
+            let dir = tempfile::tempdir().unwrap();
+            opened(dir.path())
+        };
+        let backend = || -> Arc<Mutex<dyn crate::mail_agent::MailBackend>> {
+            Arc::new(Mutex::new(TestAgentBackend {
+                mutations: Arc::new(Mutex::new(Vec::new())),
+            }))
+        };
+
+        // Submit through MailPane::handle_key with a session bound to the pane's keyring.
+        let mut submit = make_pane();
+        let provider = TestAgentProvider::new(vec![FakeReply::text(&["done"])]);
+        let session = crate::mail_agent::MailAgentSession::with_provider(
+            crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+            provider,
+            backend(),
+        );
+        submit.set_agent_session_for_test(session);
+        ctrl(&mut submit, 'j');
+        typed(&mut submit, "hello");
+        press(&mut submit, KeyCode::Enter);
+        submit.lock_on_purpose();
+
+        // Approve and reject through the real keyboard handler, then lock afterwards.
+        for decision in ['y', 'n'] {
+            let mut pane = make_pane();
+            let mut session = crate::mail_agent::MailAgentSession::new(
+                crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+                backend(),
+            );
+            session.seed_controls_for_test();
+            pane.set_agent_session_for_test(session);
+            pane.open_mut().unwrap().agent.focused = true;
+            pane.region = MailRegion::Agent;
+            press(&mut pane, KeyCode::Char(decision));
+            pane.lock_on_purpose();
+        }
+
+        // Mouse approval and rejection use the same production routing and rendered hit boxes.
+        for approve in [true, false] {
+            let mut pane = make_pane();
+            let mut session = crate::mail_agent::MailAgentSession::new(
+                crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+                backend(),
+            );
+            session.seed_controls_for_test();
+            pane.set_agent_session_for_test(session);
+            let area = Rect::new(0, 0, 80, 24);
+            let mut buf = Buffer::empty(area);
+            pane.render(area, &mut buf, true, &mut Vec::new());
+            let rect = if approve {
+                pane.open_mut().unwrap().agent.approve_rect.unwrap()
+            } else {
+                pane.open_mut().unwrap().agent.reject_rect.unwrap()
+            };
+            pane.handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: rect.x,
+                    row: rect.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &mut Ctx::new(),
+            );
+            pane.lock_on_purpose();
+        }
+        done_tx.send(()).unwrap();
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("MailPane Agent keyboard/mouse handler deadlocked on the shared keyring");
+}
+
+#[test]
+fn pending_agent_approval_survives_tui_lock_and_can_be_approved_after_unlock() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pane = opened(dir.path());
+    let mut session = crate::mail_agent::MailAgentSession::new(
+        crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+        Arc::new(Mutex::new(TestAgentBackend {
+            mutations: Arc::new(Mutex::new(Vec::new())),
+        })),
+    );
+    session.seed_controls_for_test();
+    pane.set_agent_session_for_test(session);
+    let unlocked = pane.keyring.get().0.unwrap();
+
+    pane.lock();
+    assert!(matches!(pane.state, State::Locked(_)));
+    assert!(pane
+        .parked_agent
+        .as_ref()
+        .is_some_and(|agent| agent.session.pending_action().is_some()));
+
+    pane.keyring.unlock(unlocked);
+    wait(
+        &mut pane,
+        "mail reopened with pending approval",
+        |pane| matches!(&pane.state, State::Open(open) if open.agent.session.pending_action().is_some()),
+    );
+    pane.open_mut().unwrap().agent.focused = true;
+    pane.region = MailRegion::Agent;
+    press(&mut pane, KeyCode::Char('y'));
+    assert!(
+        matches!(&pane.state, State::Open(open) if open.agent.session.pending_action().is_none())
+    );
+}
+
+#[test]
 fn agent_panel_chat_confirmation_approve_and_reject() {
     use robotou_agent::testing::{turn as make_turn, Reply as FakeReply};
     use robotou_agent::{Block, StopReason};
@@ -2479,31 +2783,35 @@ fn agent_panel_chat_confirmation_approve_and_reject() {
         FakeReply::turn(make_turn(
             vec![Block::ToolUse {
                 id: "call_1".into(),
-                name: "mail_create_folder".into(),
-                input: serde_json::json!({ "name": "Archive2026" }),
+                name: "mail_set_flags".into(),
+                input: serde_json::json!({ "folder": "INBOX", "uids": [1], "read": true }),
             }],
             StopReason::ToolUse,
             None,
         )),
-        FakeReply::text(&["Created Archive2026."]),
+        FakeReply::text(&["Marked the message read."]),
         FakeReply::turn(make_turn(
             vec![Block::ToolUse {
                 id: "call_2".into(),
-                name: "mail_delete_folder".into(),
-                input: serde_json::json!({ "name": "Archive2026" }),
+                name: "mail_delete_messages".into(),
+                input: serde_json::json!({ "folder": "INBOX", "uids": [1], "permanent": true }),
             }],
             StopReason::ToolUse,
             None,
         )),
-        FakeReply::text(&["Okay, left Archive2026 intact."]),
+        FakeReply::text(&["Okay, left the message intact."]),
     ]);
-    let session = crate::mail_agent::MailAgentSession::with_provider(
+    let mut session = crate::mail_agent::MailAgentSession::with_provider(
         crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
         provider,
         Arc::new(std::sync::Mutex::new(TestAgentBackend {
             mutations: Arc::clone(&mutations),
         })),
     );
+    // This isolated Agent fixture has no real account worker, so seed the same current target a
+    // configured pane would synchronize before sending.
+    session.set_context_hint(Some("me@example.com".into()), Some("INBOX".into()));
+    session.use_current_context_as_target().unwrap();
     pane.set_agent_session_for_test(session);
 
     let draw_24 = |pane: &mut MailPane| {
@@ -2517,17 +2825,18 @@ fn agent_panel_chat_confirmation_approve_and_reject() {
     };
 
     ctrl(&mut pane, 'j');
-    typed(&mut pane, "Create Archive2026");
+    typed(&mut pane, "Mark this message read");
     press(&mut pane, KeyCode::Enter);
     wait(
         &mut pane,
-        "pending create confirmation",
+        "pending flag confirmation",
         |p| matches!(&p.state, State::Open(o) if o.agent.session.pending_action().is_some()),
     );
     assert!(mutations.lock().unwrap().is_empty());
     let rendered = draw_24(&mut pane);
     assert!(rendered.contains("Approve"), "{rendered}");
     assert!(rendered.contains("Reject"), "{rendered}");
+    assert!(rendered.contains("Target"), "{rendered}");
 
     press(&mut pane, KeyCode::Char('y'));
     wait(
@@ -2536,13 +2845,13 @@ fn agent_panel_chat_confirmation_approve_and_reject() {
         |p| matches!(&p.state, State::Open(o) if !o.agent.session.is_busy()),
     );
     assert_eq!(mutations.lock().unwrap().len(), 1);
-    assert!(draw_24(&mut pane).contains("Created Archive2026."));
+    assert!(draw_24(&mut pane).contains("Marked the message read."));
 
-    typed(&mut pane, "Delete Archive2026");
+    typed(&mut pane, "Delete this message");
     press(&mut pane, KeyCode::Enter);
     wait(
         &mut pane,
-        "pending delete confirmation",
+        "pending message delete confirmation",
         |p| matches!(&p.state, State::Open(o) if o.agent.session.pending_action().is_some()),
     );
     press(&mut pane, KeyCode::Char('n'));

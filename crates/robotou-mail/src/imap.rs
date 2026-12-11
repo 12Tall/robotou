@@ -8,7 +8,9 @@ use std::net::TcpStream;
 use imap::types::Flag;
 use imap_proto::{BodyStructure, NameAttribute, UidSetMember};
 
-use crate::message::{matches_summary, preview, summary, MessagePreview, SearchFilter, Summary};
+use crate::message::{
+    matches_summary, preview, summary_with_date_fallback, MessagePreview, SearchFilter, Summary,
+};
 use crate::net::{self, Security, Server, Stream};
 use crate::{Credentials, MailError};
 
@@ -16,6 +18,9 @@ use crate::{Credentials, MailError};
 /// This is deliberately small and uses `BODY.PEEK` so list rendering neither marks mail read nor
 /// downloads whole large messages or attachments.
 const PREVIEW_PREFIX_BYTES: usize = 24 * 1024;
+const SEARCH_FETCH_BATCH: usize = 100;
+const SEARCH_MAX_BATCHES: usize = 3;
+const SEARCH_CANDIDATE_FACTOR: usize = 4;
 
 /// What a folder is for, from the server's SPECIAL-USE marks or its name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -35,6 +40,10 @@ pub struct Folder {
     pub name: String,
     /// The name shown: decoded, with `/` between levels.
     pub shown: String,
+    /// The server hierarchy delimiter, or `None` when hierarchy is unsupported.
+    pub delimiter: Option<String>,
+    /// Whether `role` came from an authoritative SPECIAL-USE attribute.
+    pub special_use: bool,
     pub role: Option<Role>,
 }
 
@@ -164,14 +173,20 @@ impl Imap {
             .map_err(imap_err("LIST"))?;
         let mut out: Vec<Folder> = names
             .iter()
-            .filter(|n| !n.attributes().contains(&NameAttribute::NoSelect))
+            .filter(|n| {
+                !n.attributes().contains(&NameAttribute::NoSelect)
+                    && !n.attributes().iter().any(|attribute| {
+                        format!("{attribute:?}")
+                            .to_ascii_lowercase()
+                            .contains("nonexistent")
+                    })
+            })
             .map(|n| {
-                let delimiter = n.delimiter().unwrap_or("/");
+                let delimiter = n.delimiter();
                 let decoded = utf7_decode(n.name());
-                let shown = if delimiter == "/" {
-                    decoded
-                } else {
-                    decoded.replace(delimiter, "/")
+                let shown = match delimiter {
+                    Some("/") | None => decoded,
+                    Some(delimiter) => decoded.replace(delimiter, "/"),
                 };
                 let marked = n.attributes().iter().find_map(|a| match a {
                     NameAttribute::Sent => Some(Role::Sent),
@@ -185,14 +200,33 @@ impl Imap {
                     role: marked.or_else(|| role_by_name(n.name(), &shown)),
                     name: n.name().to_string(),
                     shown,
+                    delimiter: delimiter.map(str::to_string),
+                    special_use: marked.is_some(),
                 }
             })
             .collect();
+        // Some servers keep deleted mailboxes in LIST as `\\NonExistent`. Others expose
+        // provider-internal mailboxes below Trash/Deleted Items. The former are filtered above;
+        // hide the latter while keeping the actual Trash mailbox visible and usable.
+        let trash_roots: Vec<(String, String)> = out
+            .iter()
+            .filter(|folder| folder.special_use && folder.role == Some(Role::Trash))
+            .filter_map(|folder| Some((folder.name.clone(), folder.delimiter.clone()?)))
+            .collect();
+        out.retain(|folder| {
+            !trash_roots.iter().any(|(trash, delimiter)| {
+                folder.name != *trash
+                    && folder
+                        .name
+                        .strip_prefix(trash)
+                        .is_some_and(|rest| rest.starts_with(delimiter))
+            })
+        });
         // One folder per role: a marked one over one named like it.
         let mut seen = Vec::new();
         for f in &mut out {
             if let Some(role) = f.role {
-                if seen.contains(&role) {
+                if seen.contains(&role) && !f.special_use {
                     f.role = None;
                 } else {
                     seen.push(role);
@@ -257,7 +291,7 @@ impl Imap {
             .session
             .fetch(
                 format!("{first}:{exists}"),
-                "(UID FLAGS RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])",
+                "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])",
             )
             .map_err(imap_err("FETCH"))?;
         let mut out = summaries_from_fetches(&fetches);
@@ -266,19 +300,22 @@ impl Imap {
     }
 
     /// Searches `folder` with `filter`, returning up to `limit` newest matching summaries,
-    /// total matches, and the folder's `UIDVALIDITY`.
+    /// total matches, the folder's `UIDVALIDITY`, and whether bounded local filtering stopped
+    /// before the complete candidate set was examined.
     pub fn search(
         &mut self,
         folder: &str,
         filter: &SearchFilter,
         limit: u32,
-    ) -> Result<(Vec<Summary>, u32, u32), MailError> {
+    ) -> Result<(Vec<Summary>, u32, u32, bool, u32), MailError> {
         if filter.is_empty() {
-            return self.list(folder, limit);
+            return self
+                .list(folder, limit)
+                .map(|(messages, total, validity)| (messages, total, validity, false, total));
         }
         let (exists, uid_validity) = self.select(folder)?;
         if exists == 0 {
-            return Ok((Vec::new(), 0, uid_validity));
+            return Ok((Vec::new(), 0, uid_validity, false, 0));
         }
 
         let query_text = non_empty_trimmed(&filter.query);
@@ -289,15 +326,19 @@ impl Imap {
             .flatten()
             .any(|s| !s.is_ascii());
 
+        let capabilities = self.session.capabilities().ok();
         let literal_limit = if has_non_ascii {
-            match self.session.capabilities() {
-                Ok(caps) if caps.has_str("LITERAL+") => Some(usize::MAX),
-                Ok(caps) if caps.has_str("LITERAL-") => Some(4096),
+            match capabilities.as_ref() {
+                Some(caps) if caps.has_str("LITERAL+") => Some(usize::MAX),
+                Some(caps) if caps.has_str("LITERAL-") => Some(4096),
                 _ => None,
             }
         } else {
             None
         };
+        let supports_sort = capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.has_str("SORT"));
 
         let (primary_criteria, used_charset, used_text) = build_search_criteria(
             filter,
@@ -310,7 +351,36 @@ impl Imap {
         );
 
         let mut needs_local_filter = false;
-        let mut uids: Vec<u32> = match self.session.uid_search(&primary_criteria) {
+        let mut server_date_ordered = false;
+        let primary_result: Result<Vec<u32>, imap::Error> =
+            if supports_sort && !filter.has_attachment {
+                use imap::extensions::sort::{SortCharset, SortCriterion};
+                let date = SortCriterion::Date;
+                let criteria = [SortCriterion::Reverse(&date)];
+                let query = primary_criteria
+                    .strip_prefix("CHARSET UTF-8 ")
+                    .unwrap_or(&primary_criteria);
+                let charset = if used_charset {
+                    SortCharset::Utf8
+                } else {
+                    SortCharset::UsAscii
+                };
+                match self.session.uid_sort(&criteria, charset, query) {
+                    Ok(uids) => {
+                        server_date_ordered = true;
+                        Ok(uids.into_iter().collect())
+                    }
+                    Err(_) => self
+                        .session
+                        .uid_search(&primary_criteria)
+                        .map(|set| set.into_iter().collect()),
+                }
+            } else {
+                self.session
+                    .uid_search(&primary_criteria)
+                    .map(|set| set.into_iter().collect())
+            };
+        let mut uids: Vec<u32> = match primary_result {
             Ok(set) => set.into_iter().collect(),
             Err(err) => {
                 let mail_err = imap_err("SEARCH")(err);
@@ -362,60 +432,70 @@ impl Imap {
             }
         };
 
-        uids.sort_unstable_by(|a, b| b.cmp(a));
+        if !server_date_ordered {
+            uids.sort_unstable_by(|a, b| b.cmp(a));
+        }
         if uids.is_empty() {
-            return Ok((Vec::new(), 0, uid_validity));
+            return Ok((Vec::new(), 0, uid_validity, false, 0));
         }
 
-        if !filter.has_attachment && !needs_local_filter {
-            let total = uids.len() as u32;
-            if limit == 0 {
-                return Ok((Vec::new(), total, uid_validity));
-            }
-            let take = uids.len().min(limit as usize);
-            let fetches = self
-                .session
-                .uid_fetch(
-                    uid_set(&uids[..take]),
-                    "(UID FLAGS RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])",
-                )
-                .map_err(imap_err("FETCH"))?;
-            let mut summaries = summaries_from_fetches(&fetches);
-            self.populate_previews(&mut summaries);
-            return Ok((summaries, total, uid_validity));
+        let total = uids.len() as u32;
+        if limit == 0 {
+            return Ok((Vec::new(), total, uid_validity, false, 0));
         }
-
+        let mut candidate_limit = (limit as usize)
+            .saturating_mul(SEARCH_CANDIDATE_FACTOR)
+            .max(SEARCH_FETCH_BATCH.min(uids.len()))
+            .min(SEARCH_FETCH_BATCH * SEARCH_MAX_BATCHES)
+            .min(uids.len());
+        if server_date_ordered && !filter.has_attachment && !needs_local_filter {
+            candidate_limit = (limit as usize).min(uids.len());
+        }
+        let candidates = &uids[..candidate_limit];
         let mut results = Vec::new();
-        let mut total_matches: u32 = 0;
-        let mut scanned: usize = 0;
-        for chunk in uids.chunks(100) {
+        let mut total_matches = if needs_local_filter || filter.has_attachment {
+            0
+        } else {
+            total
+        };
+        for chunk in candidates
+            .chunks(SEARCH_FETCH_BATCH)
+            .take(SEARCH_MAX_BATCHES)
+        {
             let fetches = self
                 .session
                 .uid_fetch(
                     uid_set(chunk),
-                    "(UID FLAGS RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])",
+                    "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])",
                 )
                 .map_err(imap_err("FETCH"))?;
-            scanned += chunk.len();
             for item in summaries_from_fetches(&fetches) {
                 let keep = if needs_local_filter {
                     matches_summary(&item, filter)
-                } else {
+                } else if filter.has_attachment {
                     item.has_attachments
+                } else {
+                    true
                 };
                 if keep {
-                    total_matches += 1;
-                    if results.len() < limit as usize {
-                        results.push(item);
+                    if needs_local_filter || filter.has_attachment {
+                        total_matches = total_matches.saturating_add(1);
                     }
+                    results.push(item);
                 }
             }
-            if results.len() >= limit as usize && scanned >= 500 {
-                break;
-            }
+            results.sort_by_key(|message| std::cmp::Reverse((message.date, message.uid)));
+            results.truncate(limit as usize);
         }
+        let approximate = !server_date_ordered && candidate_limit < uids.len();
         self.populate_previews(&mut results);
-        Ok((results, total_matches, uid_validity))
+        Ok((
+            results,
+            total_matches,
+            uid_validity,
+            approximate,
+            candidate_limit as u32,
+        ))
     }
 
     /// Adds real previews to only the summaries already selected for the requested page.
@@ -897,11 +977,12 @@ fn summaries_from_fetches(fetches: &imap::types::Fetches) -> Vec<Summary> {
                     _ => None,
                 })
                 .collect();
-            let mut item = summary(
+            let mut item = summary_with_date_fallback(
                 f.uid?,
                 f.header().unwrap_or_default(),
                 &flags,
                 f.size.unwrap_or(0),
+                f.internal_date().map(|date| date.timestamp()).unwrap_or(0),
             );
             if !item.has_attachments && f.bodystructure().is_some_and(bodystructure_has_attachments)
             {
@@ -1040,8 +1121,12 @@ mod tests {
                     r#"* LIST (\HasNoChildren \Trash) "/" "Deleted Items""#.into(),
                     r#"* LIST (\HasNoChildren) "/" "Sent""#.into(),
                     r#"* LIST (\Noselect) "/" "[Gmail]""#.into(),
+                    r#"* LIST (\NonExistent) "/" "Old deleted folder""#.into(),
+                    r#"* LIST (\HasNoChildren) "/" "Deleted Items/Recovered""#.into(),
+                    r#"* LIST (\HasNoChildren) "/" "deleted items/Kept""#.into(),
                     r#"* LIST (\HasNoChildren) "/" "&UXZO1mWHTvZZOQ-""#.into(),
                     r#"* LIST (\HasNoChildren) "." "Work.Projects""#.into(),
+                    r#"* LIST (\HasNoChildren) NIL "Flat""#.into(),
                 ]
             } else if upper.starts_with("SELECT") {
                 vec!["* 3 EXISTS".into(), "* OK [UIDVALIDITY 1] ok".into()]
@@ -1074,12 +1159,27 @@ mod tests {
                 "INBOX",
                 "Sent",
                 "Deleted Items",
+                "deleted items/Kept",
+                "Flat",
                 "Work/Projects",
                 "其他文件夹"
             ]
         );
         assert_eq!(folders[2].role, Some(Role::Trash));
         assert_eq!(folders[1].role, Some(Role::Sent));
+        assert_eq!(
+            folders
+                .iter()
+                .find(|f| f.name == "Work.Projects")
+                .unwrap()
+                .delimiter
+                .as_deref(),
+            Some(".")
+        );
+        assert_eq!(
+            folders.iter().find(|f| f.name == "Flat").unwrap().delimiter,
+            None
+        );
 
         let (list, exists, uid_validity) = imap.list("INBOX", 2).unwrap();
         assert_eq!((exists, uid_validity), (3, 1));
@@ -1099,7 +1199,9 @@ mod tests {
         let log = log.lock().unwrap().join("\n");
         assert!(log.contains("LOGIN \"me@example.com\" \"pw\""), "{log}");
         assert!(
-            log.contains("FETCH 2:3 (UID FLAGS RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])"),
+            log.contains(
+                "FETCH 2:3 (UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])"
+            ),
             "{log}"
         );
         assert!(
@@ -1166,13 +1268,14 @@ mod tests {
         use crate::testing::{stateful_imap, MockImapState};
 
         let mut initial = MockImapState::default();
+        initial.capabilities.push_str(" SORT");
         let inbox = initial.folder_mut("INBOX").unwrap();
         inbox.push(
             &["\\Seen"],
             b"From: Alice <alice@example.com>\r\n\
               To: me@example.com\r\n\
               Subject: Release \"v1\"\r\n\
-              Date: Thu, 03 Dec 2026 09:00:00 +0000\r\n\
+              Date: Thu, 03 Dec 2026 12:00:00 +0000\r\n\
               Message-ID: <m1@example.com>\r\n\
               Content-Type: text/plain; charset=utf-8\r\n\r\n\
               Body mentions secret-token here.\r\n"
@@ -1216,7 +1319,7 @@ mod tests {
             has_attachment: true,
             ..SearchFilter::default()
         };
-        let (found, total, validity) = imap.search("INBOX", &utf8_filter, 10).unwrap();
+        let (found, total, validity, _, _) = imap.search("INBOX", &utf8_filter, 10).unwrap();
         assert_eq!((total, validity), (1, 1));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].uid, 2);
@@ -1232,17 +1335,17 @@ mod tests {
             subject: Some("Release \"v1\"".into()),
             ..SearchFilter::default()
         };
-        let (found, total, _) = imap.search("INBOX", &quote_filter, 1).unwrap();
+        let (found, total, _, _, _) = imap.search("INBOX", &quote_filter, 1).unwrap();
         assert_eq!(total, 2);
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].uid, 3); // newest matching message
+        assert_eq!(found[0].uid, 1); // newest by Date, despite its lower UID
 
         // 3. Body-only text match via `query`.
         let body_filter = SearchFilter {
             query: "secret-token".into(),
             ..SearchFilter::default()
         };
-        let (found, total, _) = imap.search("INBOX", &body_filter, 10).unwrap();
+        let (found, total, _, _, _) = imap.search("INBOX", &body_filter, 10).unwrap();
         assert_eq!(total, 1);
         assert_eq!(found[0].uid, 1);
 
@@ -1251,13 +1354,61 @@ mod tests {
             from: Some("bob@example.com".into()),
             ..SearchFilter::default()
         };
-        let (found, total, _) = imap.search("INBOX", &from_filter, 10).unwrap();
+        let (found, total, _, _, _) = imap.search("INBOX", &from_filter, 10).unwrap();
         assert_eq!(total, 1);
         assert_eq!(found[0].uid, 3);
 
         imap.logout();
         let joined = log.lock().unwrap().join("\n");
+        assert!(joined.contains("UID SORT (REVERSE DATE)"), "{joined}");
         assert!(joined.contains("CHARSET UTF-8"), "{joined}");
+    }
+
+    #[test]
+    fn sort_and_local_ranking_use_internal_date_for_an_undated_recent_message() {
+        use crate::testing::{stateful_imap, MockImapState};
+
+        let mut initial = MockImapState::default();
+        initial.capabilities.push_str(" SORT");
+        let inbox = initial.folder_mut("INBOX").unwrap();
+        inbox.push_with_internal_date(
+            &[],
+            b"Subject: dated newest\r\nDate: Thu, 03 Dec 2026 12:00:00 +0000\r\n\r\nbody\r\n"
+                .to_vec(),
+            1_700_000_001,
+        );
+        inbox.push_with_internal_date(
+            &[],
+            b"Subject: undated recent\r\n\r\nbody\r\n".to_vec(),
+            1_796_299_200,
+        );
+        inbox.push_with_internal_date(
+            &[],
+            b"Subject: dated older\r\nDate: Thu, 03 Dec 2026 10:00:00 +0000\r\n\r\nbody\r\n"
+                .to_vec(),
+            1_700_000_003,
+        );
+
+        let (server, _, log) = stateful_imap(initial);
+        let mut imap = Imap::connect(&server, &password()).unwrap();
+        let filter = SearchFilter {
+            subject: Some("dated".into()),
+            ..SearchFilter::default()
+        };
+        let (found, total, _, approximate, examined) = imap.search("INBOX", &filter, 2).unwrap();
+
+        assert_eq!(total, 3);
+        assert!(!approximate);
+        assert_eq!(examined, 2);
+        assert_eq!(
+            found.iter().map(|message| message.uid).collect::<Vec<_>>(),
+            [2, 1]
+        );
+        assert_eq!(found[0].date, 1_796_299_200);
+        imap.logout();
+        assert!(log.lock().unwrap().iter().any(|command| {
+            command.starts_with("UID FETCH") && command.contains("INTERNALDATE")
+        }));
     }
 
     #[test]
@@ -1299,7 +1450,7 @@ mod tests {
             unread_only: true,
             ..SearchFilter::default()
         };
-        let (found, total, validity) = imap.search("INBOX", &filter, 10).unwrap();
+        let (found, total, validity, _, _) = imap.search("INBOX", &filter, 10).unwrap();
         assert_eq!((total, validity), (1, 5));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].uid, 11);
@@ -1475,7 +1626,7 @@ mod tests {
             has_attachment: true,
             ..SearchFilter::default()
         };
-        let (found, total, _) = imap.search("INBOX", &filter, 10).unwrap();
+        let (found, total, _, _, _) = imap.search("INBOX", &filter, 10).unwrap();
         assert_eq!(total, 1);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].uid, 42);
@@ -1484,7 +1635,7 @@ mod tests {
         imap.logout();
         let joined = log.lock().unwrap().join("\n");
         assert!(
-            joined.contains("(UID FLAGS RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])"),
+            joined.contains("(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])"),
             "{joined}"
         );
     }
@@ -1529,7 +1680,7 @@ mod tests {
             subject: Some("HTML subject".into()),
             ..SearchFilter::default()
         };
-        let (found, total, _) = imap.search("INBOX", &filter, 1).unwrap();
+        let (found, total, _, _, _) = imap.search("INBOX", &filter, 1).unwrap();
         assert_eq!(total, 1);
         assert_eq!(found[0].preview.text.as_deref(), Some("HTML-only preview"));
         assert!(state
@@ -1545,6 +1696,72 @@ mod tests {
         let joined = log.lock().unwrap().join("\n");
         assert!(joined.contains("BODY.PEEK[]<0.24576>"), "{joined}");
         assert!(!joined.contains(" STORE "), "{joined}");
+    }
+
+    #[test]
+    fn broad_search_without_sort_has_a_bounded_fetch_budget() {
+        use crate::testing::{stateful_imap, MockImapState};
+
+        let mut initial = MockImapState::default();
+        let inbox = initial.folder_mut("INBOX").unwrap();
+        for index in 0..2_000 {
+            inbox.push(
+                &[],
+                format!(
+                    "Subject: match {index}\r\nDate: Thu, 03 Dec 2026 10:{:02}:00 +0000\r\n\r\nbody\r\n",
+                    index % 60
+                )
+                .into_bytes(),
+            );
+        }
+        let (server, _, log) = stateful_imap(initial);
+        let mut imap = Imap::connect(&server, &password()).unwrap();
+        let filter = SearchFilter {
+            subject: Some("match".into()),
+            ..SearchFilter::default()
+        };
+        let (found, total, _, approximate, _) = imap.search("INBOX", &filter, 10).unwrap();
+        assert_eq!(total, 2_000);
+        assert_eq!(found.len(), 10);
+        assert!(approximate);
+        imap.logout();
+
+        let log = log.lock().unwrap();
+        let header_fetches = log
+            .iter()
+            .filter(|command| command.starts_with("UID FETCH") && command.contains("HEADER"))
+            .count();
+        assert!(header_fetches <= SEARCH_MAX_BATCHES, "{log:?}");
+        assert!(
+            header_fetches < 20,
+            "search must not scan the whole mailbox"
+        );
+    }
+
+    #[test]
+    fn local_filter_search_reports_when_the_candidate_scan_is_truncated() {
+        use crate::testing::{stateful_imap, MockImapState};
+
+        let mut initial = MockImapState::default();
+        let inbox = initial.folder_mut("INBOX").unwrap();
+        for index in 0..501 {
+            inbox.push(
+                &[],
+                format!("Subject: message {index}\r\n\r\nplain body\r\n").into_bytes(),
+            );
+        }
+        let (server, _, _) = stateful_imap(initial);
+        let mut imap = Imap::connect(&server, &password()).unwrap();
+        let filter = SearchFilter {
+            has_attachment: true,
+            ..SearchFilter::default()
+        };
+        let (found, total, _, truncated, examined) = imap.search("INBOX", &filter, 10).unwrap();
+        assert!(found.is_empty());
+        assert_eq!(total, 0);
+        assert!(truncated);
+        assert_eq!(examined, 100);
+        imap.logout();
     }
 
     #[test]

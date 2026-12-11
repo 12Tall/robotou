@@ -547,6 +547,11 @@ impl OtpPane {
         }
     }
 
+    fn expire_otp_here(&mut self) {
+        self.keyring.require_otp_reauthentication();
+        self.lock_here();
+    }
+
     /// Locked on the user's word (`L`, the lock command): the remembered passphrase does not
     /// open it again in this run.
     fn lock_on_purpose(&mut self) {
@@ -568,6 +573,8 @@ impl OtpPane {
         self.seen = generation;
         match unlocked {
             None => self.lock_here(),
+            Some(_) if self.keyring.idle_expired(AUTO_LOCK) => self.expire_otp_here(),
+            Some(_) if self.keyring.otp_reauthentication_required() => self.lock_here(),
             Some(u) if matches!(self.state, State::Locked(_) | State::Create { .. }) => {
                 self.open_by_key(u)
             }
@@ -2806,7 +2813,8 @@ impl Pane for OtpPane {
         if let State::Unlocking(rx, typed) = &self.state {
             match rx.try_recv() {
                 Ok(Ok((mut vault, errors))) => {
-                    if let Some(typed) = typed.clone() {
+                    let typed_authentication = typed.clone();
+                    if let Some(typed) = typed_authentication {
                         // The mail tab unlocked meanwhile, or this vault had a passphrase of
                         // its own: from now on it is sealed with the shared key.
                         let (shared, generation) = self.keyring.join(vault.key(), typed);
@@ -2816,8 +2824,16 @@ impl Pane for OtpPane {
                                 self.warn(e.to_string());
                             }
                         }
+                        self.keyring.otp_authenticated();
+                        self.keyring.touch();
+                        self.last_key = Instant::now();
+                    } else if !self.keyring.is_generation_unlocked(self.seen)
+                        || self.keyring.idle_expired(AUTO_LOCK)
+                        || self.keyring.otp_reauthentication_required()
+                    {
+                        self.expire_otp_here();
+                        return true;
                     }
-                    self.keyring.touch();
                     let count = vault.entries.len();
                     self.state = State::Open(Box::new(Open {
                         vault,
@@ -2829,7 +2845,6 @@ impl Pane for OtpPane {
                         verifying: None,
                         revealed: None,
                     }));
-                    self.last_key = Instant::now();
                     match errors.first() {
                         Some((line, e)) => self.warn(t!("{count} codes; {errors} unreadable lines dropped at the next save (line {line}: {e})", count, errors = errors.len(), line, e)),
                         None => self.say(t!("unlocked: {count} codes", count)),
@@ -2894,7 +2909,13 @@ impl Pane for OtpPane {
         if matches!(self.state, State::Open(_)) {
             if let Some(generation) = self.keyring.lock_if_idle(AUTO_LOCK) {
                 self.seen = generation;
-                self.lock_here();
+                self.expire_otp_here();
+                return true;
+            }
+            // A running Mail task may keep the shared key alive, but must never keep OTP codes
+            // visible past OTP's own idle deadline.
+            if self.keyring.has_activity_lease() && self.keyring.idle_expired(AUTO_LOCK) {
+                self.expire_otp_here();
                 return true;
             }
             // Codes and their seconds change every second.
@@ -3348,6 +3369,97 @@ mod tests {
         assert!(matches!(pane.state, State::Locked(_)), "{}", text(&pane));
         assert_eq!(keyring.recall_state(), Recall::Idle);
         assert!(keyring.get().0.is_none());
+    }
+
+    #[test]
+    fn automatic_shared_key_open_completing_at_idle_deadline_stays_locked() {
+        #[derive(Default)]
+        struct IdleClock(std::sync::atomic::AtomicU64);
+        impl robotou_otp::keyring::KeyringClock for IdleClock {
+            fn now(&self) -> Duration {
+                Duration::from_millis(self.0.load(std::sync::atomic::Ordering::SeqCst))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("otp/codes.json");
+        std::fs::create_dir_all(vault_path.parent().unwrap()).unwrap();
+        robotou_otp::Vault::create(&vault_path, "long passphrase", Cost::MIN).unwrap();
+        let clock = std::sync::Arc::new(IdleClock::default());
+        let keyring = Keyring::new_with_clock(clock.clone());
+        let unlocked = Unlocked {
+            key: robotou_otp::SealKey::new("long passphrase", Cost::MIN).unwrap(),
+            passphrase: zeroize::Zeroizing::new("long passphrase".into()),
+        };
+        let generation = keyring.unlock(unlocked.clone());
+        let result = Vault::open_unlocked(&vault_path, &unlocked);
+        let (tx, rx) = channel();
+        tx.send(result).unwrap();
+        let mut pane = pane(dir.path()).sharing(keyring.clone(), None);
+        pane.seen = generation;
+        pane.state = State::Unlocking(rx, None);
+
+        clock.0.fetch_add(
+            AUTO_LOCK.as_millis() as u64,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        assert!(pane.tick());
+        assert!(matches!(pane.state, State::Locked(_)), "{}", text(&pane));
+        assert!(keyring.otp_reauthentication_required());
+        assert!(keyring.idle_expired(AUTO_LOCK));
+    }
+
+    #[test]
+    fn mail_activity_lease_never_keeps_otp_codes_visible_past_idle_deadline() {
+        #[derive(Default)]
+        struct IdleClock(std::sync::atomic::AtomicU64);
+        impl robotou_otp::keyring::KeyringClock for IdleClock {
+            fn now(&self) -> Duration {
+                Duration::from_millis(self.0.load(std::sync::atomic::Ordering::SeqCst))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("otp/codes.json");
+        std::fs::create_dir_all(vault.parent().unwrap()).unwrap();
+        robotou_otp::Vault::create(&vault, "long passphrase", Cost::MIN).unwrap();
+        let clock = std::sync::Arc::new(IdleClock::default());
+        let keyring = Keyring::new_with_clock(clock.clone());
+        let store = std::sync::Arc::new(Remembered::default());
+        robotou_otp::PassphraseStore::save(store.as_ref(), "long passphrase").unwrap();
+        keyring.set_store(store);
+        let mut otp = pane(dir.path()).sharing(keyring.clone(), None);
+        until(&mut otp, "startup recall", |p| {
+            matches!(p.state, State::Open(_))
+        });
+        let generation = keyring.generation();
+        let lease = keyring.activity_lease(generation).unwrap();
+
+        clock.0.fetch_add(
+            AUTO_LOCK.as_millis() as u64,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        assert!(otp.tick());
+        assert!(matches!(otp.state, State::Locked(_)), "{}", text(&otp));
+        assert!(keyring.is_generation_unlocked(generation));
+        assert_ne!(keyring.recall_state(), Recall::Idle);
+
+        drop(lease);
+        assert!(keyring.idle_expired(AUTO_LOCK));
+
+        // Later Mail activity and even a shared-key unlock are not OTP authentication.
+        keyring.touch();
+        assert!(!keyring.idle_expired(AUTO_LOCK));
+        let unlocked = keyring.get().0.unwrap();
+        keyring.lock();
+        keyring.unlock(unlocked);
+        let mut reopened = pane(dir.path()).sharing(keyring.clone(), None);
+        reopened.tick();
+        assert!(
+            matches!(reopened.state, State::Locked(_)),
+            "{}",
+            text(&reopened)
+        );
     }
 
     #[test]

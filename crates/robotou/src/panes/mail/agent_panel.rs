@@ -32,8 +32,8 @@ pub(super) struct MailAgentPanel {
     last_middle_height: usize,
     last_max_scroll: usize,
     last_area: Rect,
-    approve_rect: Option<Rect>,
-    reject_rect: Option<Rect>,
+    pub(super) approve_rect: Option<Rect>,
+    pub(super) reject_rect: Option<Rect>,
     load_draft_rect: Option<Rect>,
 }
 
@@ -70,11 +70,6 @@ impl MailAgentPanel {
         let backend: Arc<Mutex<dyn MailBackend>> = Arc::new(Mutex::new(worker_backend));
         let session = MailAgentSession::new(config, backend);
         Self::with_bound_session(session, keyring, generation, outcomes)
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_session(session: MailAgentSession) -> Self {
-        Self::with_session_inner(session)
     }
 
     pub(super) fn with_bound_session(
@@ -145,6 +140,30 @@ impl MailAgentPanel {
         self.scroll = 0;
     }
 
+    pub(super) fn suspend_pending_for_lock(&mut self) -> bool {
+        self.focused = false;
+        self.session.suspend_pending_for_lock()
+    }
+
+    pub(super) fn resume_pending_after_unlock(
+        &mut self,
+        accounts: Vec<robotou_mail::account::Account>,
+        on_account_renewed: Option<AccountRenewedCallback>,
+        keyring: Arc<Keyring>,
+        generation: u64,
+        outcomes: MutationOutcomeTracker,
+    ) {
+        let mut backend = WorkerMailBackend::new(accounts, None)
+            .with_generation(Arc::clone(&keyring), generation);
+        if let Some(callback) = on_account_renewed {
+            backend = backend.with_on_account_renewed(callback);
+        }
+        let backend: Arc<Mutex<dyn MailBackend>> = Arc::new(Mutex::new(backend));
+        self.session
+            .resume_pending_after_unlock(backend, keyring, generation);
+        self.session.retain_mutation_outcomes_in(outcomes);
+    }
+
     pub(super) fn last_draft(&self) -> Option<&ComposedDraft> {
         self.session.last_draft()
     }
@@ -172,8 +191,17 @@ impl MailAgentPanel {
             SessionStatus::WaitingConfirmation { .. } => tr("waiting confirmation"),
             SessionStatus::Idle | SessionStatus::Error { .. } => tr("ready"),
         };
-        let hint = tr("[Ctrl+G] hide");
+        let hint = tr("[Ctrl+T] use current folder");
         let mut header = format!("─ {} ─ [{}]", tr("Mail Agent"), status);
+        if let Some(target) = self.session.target() {
+            let folders = target.folders.join(", ");
+            header.push_str(&format!(
+                " [{}: {} / {}]",
+                tr("Target"),
+                target.account,
+                folders
+            ));
+        }
         let hint_width = robotou_core::cells::width(hint) as u16;
         if self.session.last_draft().is_some() {
             let chip = tr("[Ctrl+O] Load draft");
@@ -192,8 +220,9 @@ impl MailAgentPanel {
                 ));
             }
         }
+        let header_width = robotou_core::cells::width(&header) as u16;
         buf.set_line(area.x, area.y, &Line::styled(header, bold), area.width);
-        if hint_width < area.width {
+        if header_width.saturating_add(hint_width).saturating_add(1) <= area.width {
             buf.set_string(
                 area.right() - hint_width,
                 area.y,
@@ -403,6 +432,10 @@ impl MailAgentPanel {
             }
             self.focused = false;
             return AgentPanelAction::Unfocus;
+        }
+        if key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            let _ = self.session.use_current_context_as_target();
+            return AgentPanelAction::Handled;
         }
         if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return self
