@@ -354,6 +354,8 @@ pub struct MailListPage {
     pub messages: Vec<Summary>,
     #[serde(default)]
     pub truncated: bool,
+    #[serde(default)]
+    pub examined: u32,
 }
 
 /// A draft prepared in memory by `mail_compose_draft` (never sent or saved automatically).
@@ -1066,6 +1068,7 @@ impl MailBackend for WorkerMailBackend {
                     uid_validity,
                     messages,
                     truncated: false,
+                    examined: total,
                 })
             }
             other => Err(format!("unexpected worker reply: {other:?}")),
@@ -1095,6 +1098,7 @@ impl MailBackend for WorkerMailBackend {
                 total,
                 uid_validity,
                 truncated,
+                examined,
                 ..
             } => {
                 self.record_uid_validity(&addr, &folder, uid_validity);
@@ -1105,6 +1109,7 @@ impl MailBackend for WorkerMailBackend {
                     uid_validity,
                     messages,
                     truncated,
+                    examined,
                 })
             }
             other => Err(format!("unexpected worker reply: {other:?}")),
@@ -4665,15 +4670,30 @@ fn execute_direct_tool(
 }
 
 fn format_message_list(page: &MailListPage, grouped: bool) -> String {
+    let count = if page.truncated {
+        format!(
+            "Observed matching: {} or more (showing {})\npartial search: {} messages examined, more may match",
+            page.total,
+            page.messages.len(),
+            page.examined
+        )
+    } else {
+        format!(
+            "Total matching: {} (showing {})",
+            page.total,
+            page.messages.len()
+        )
+    };
     let header = format!(
-        "Account: {}\nFolder: {}\nTotal matching: {} (showing {})",
-        page.account,
-        page.folder,
-        page.total,
-        page.messages.len()
+        "Account: {}\nFolder: {}\n{}",
+        page.account, page.folder, count
     );
     if page.messages.is_empty() {
-        return format!("{header}\n(no messages)");
+        return if page.truncated {
+            format!("{header}\n(no messages found in examined portion)")
+        } else {
+            format!("{header}\n(no messages)")
+        };
     }
     let body = if grouped {
         let threads = group_threads(&page.messages);
@@ -4837,6 +4857,7 @@ mod tests {
         details: HashMap<u32, MailMessageDetail>,
         mutations: Vec<MailMutation>,
         sent_copy_unknown: bool,
+        search_candidate_limit: Option<usize>,
     }
 
     impl MockMailBackend {
@@ -4970,6 +4991,7 @@ mod tests {
                 details,
                 mutations: Vec::new(),
                 sent_copy_unknown: false,
+                search_candidate_limit: None,
             }
         }
     }
@@ -5002,6 +5024,7 @@ mod tests {
                 uid_validity: 1,
                 messages,
                 truncated: false,
+                examined: self.summaries.len() as u32,
             })
         }
 
@@ -5012,9 +5035,14 @@ mod tests {
             filter: &SearchFilter,
             limit: u32,
         ) -> Result<MailListPage, String> {
+            let candidate_limit = self
+                .search_candidate_limit
+                .unwrap_or(self.summaries.len())
+                .min(self.summaries.len());
             let messages: Vec<Summary> = self
                 .summaries
                 .iter()
+                .take(candidate_limit)
                 .filter(|s| robotou_mail::matches_summary(s, filter))
                 .take(limit as usize)
                 .cloned()
@@ -5024,8 +5052,9 @@ mod tests {
                 folder: folder.into(),
                 total: messages.len() as u32,
                 uid_validity: 1,
+                examined: candidate_limit as u32,
                 messages,
-                truncated: false,
+                truncated: candidate_limit < self.summaries.len(),
             })
         }
 
@@ -5392,6 +5421,41 @@ mod tests {
             .unwrap();
         assert!(!inner.contains("<<<"));
         assert!(!inner.contains(">>>"));
+    }
+
+    #[test]
+    fn agent_search_reports_partial_empty_results_when_match_is_outside_candidate_window() {
+        let mut backend = MockMailBackend::sample();
+        backend.summaries = (0..101)
+            .map(|index| Summary {
+                uid: 101 - index,
+                subject: if index == 100 {
+                    "outside candidate window".into()
+                } else {
+                    format!("ordinary message {index}")
+                },
+                ..Summary::default()
+            })
+            .collect();
+        backend.search_candidate_limit = Some(100);
+
+        let (ok, output, draft) = execute_direct_tool(
+            &mut backend,
+            "mail_search_messages",
+            &json!({"subject": "outside candidate window", "limit": 10}),
+            None,
+            None,
+        );
+
+        assert!(ok);
+        assert!(draft.is_none());
+        assert!(output.contains("Observed matching: 0 or more"), "{output}");
+        assert!(
+            output.contains("partial search: 100 messages examined, more may match"),
+            "{output}"
+        );
+        assert!(!output.contains("Total matching: 0"), "{output}");
+        assert!(!output.contains("\n(no messages)"), "{output}");
     }
 
     #[test]

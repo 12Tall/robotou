@@ -2447,6 +2447,7 @@ impl crate::mail_agent::MailBackend for TestAgentBackend {
             total: 0,
             messages: Vec::new(),
             truncated: false,
+            examined: 0,
         })
     }
 
@@ -2464,6 +2465,7 @@ impl crate::mail_agent::MailBackend for TestAgentBackend {
             total: 0,
             messages: Vec::new(),
             truncated: false,
+            examined: 0,
         })
     }
 

@@ -61,7 +61,7 @@ pub struct Summary {
     /// The sender's name, else address.
     pub from: String,
     pub subject: String,
-    /// Unix seconds from the Date header; 0 when it has none.
+    /// Unix seconds from the Date header, falling back to IMAP INTERNALDATE when available.
     pub date: i64,
     pub seen: bool,
     pub flagged: bool,
@@ -351,6 +351,16 @@ fn header_has_attachments(message: &mail_parser::Message<'_>) -> bool {
 
 /// The list line of a message from its header bytes and flags.
 pub fn summary(uid: u32, header: &[u8], flags: &[&str], size: u32) -> Summary {
+    summary_with_date_fallback(uid, header, flags, size, 0)
+}
+
+pub(crate) fn summary_with_date_fallback(
+    uid: u32,
+    header: &[u8],
+    flags: &[&str],
+    size: u32,
+    date_fallback: i64,
+) -> Summary {
     let m = MessageParser::default().parse_headers(header);
     let (from, subject, date, message_id, in_reply_to, references, has_attachments) = match &m {
         Some(m) => (
@@ -359,7 +369,7 @@ pub fn summary(uid: u32, header: &[u8], flags: &[&str], size: u32) -> Summary {
                 .map(|b| b.short().to_string())
                 .unwrap_or_default(),
             m.subject().unwrap_or_default().to_string(),
-            m.date().map(|d| d.to_timestamp()).unwrap_or(0),
+            m.date().map(|d| d.to_timestamp()).unwrap_or(date_fallback),
             m.message_id().map(str::to_string),
             m.in_reply_to()
                 .and_then(|l| l.iter().next())
@@ -369,7 +379,15 @@ pub fn summary(uid: u32, header: &[u8], flags: &[&str], size: u32) -> Summary {
                 .unwrap_or_default(),
             header_has_attachments(m),
         ),
-        None => Default::default(),
+        None => (
+            String::new(),
+            String::new(),
+            date_fallback,
+            None,
+            None,
+            Vec::new(),
+            false,
+        ),
     };
     let has = |flag: &str| flags.iter().any(|f| f.eq_ignore_ascii_case(flag));
     Summary {

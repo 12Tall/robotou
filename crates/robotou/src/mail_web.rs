@@ -1824,7 +1824,12 @@ fn handle_search(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
                 messages.push(value);
             }
         }
-        messages.sort_by_key(|message| std::cmp::Reverse(message["date"].as_i64().unwrap_or(0)));
+        messages.sort_by_key(|message| {
+            std::cmp::Reverse((
+                message["date"].as_i64().unwrap_or(0),
+                message["uid"].as_u64().unwrap_or(0),
+            ))
+        });
         truncated |= messages.len() > limit as usize;
         messages.truncate(limit as usize);
         return HttpResponse::json(
@@ -3557,6 +3562,7 @@ mod tests {
                 uid_validity: 1,
                 messages: limited,
                 truncated: false,
+                examined: total,
             })
         }
 
@@ -3584,6 +3590,7 @@ mod tests {
                 uid_validity: 1,
                 messages: msgs,
                 truncated: total > limit,
+                examined: total,
             })
         }
 

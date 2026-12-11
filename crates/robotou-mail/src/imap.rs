@@ -8,7 +8,9 @@ use std::net::TcpStream;
 use imap::types::Flag;
 use imap_proto::{BodyStructure, NameAttribute, UidSetMember};
 
-use crate::message::{matches_summary, preview, summary, MessagePreview, SearchFilter, Summary};
+use crate::message::{
+    matches_summary, preview, summary_with_date_fallback, MessagePreview, SearchFilter, Summary,
+};
 use crate::net::{self, Security, Server, Stream};
 use crate::{Credentials, MailError};
 
@@ -289,7 +291,7 @@ impl Imap {
             .session
             .fetch(
                 format!("{first}:{exists}"),
-                "(UID FLAGS RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])",
+                "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])",
             )
             .map_err(imap_err("FETCH"))?;
         let mut out = summaries_from_fetches(&fetches);
@@ -305,15 +307,15 @@ impl Imap {
         folder: &str,
         filter: &SearchFilter,
         limit: u32,
-    ) -> Result<(Vec<Summary>, u32, u32, bool), MailError> {
+    ) -> Result<(Vec<Summary>, u32, u32, bool, u32), MailError> {
         if filter.is_empty() {
             return self
                 .list(folder, limit)
-                .map(|(messages, total, validity)| (messages, total, validity, false));
+                .map(|(messages, total, validity)| (messages, total, validity, false, total));
         }
         let (exists, uid_validity) = self.select(folder)?;
         if exists == 0 {
-            return Ok((Vec::new(), 0, uid_validity, false));
+            return Ok((Vec::new(), 0, uid_validity, false, 0));
         }
 
         let query_text = non_empty_trimmed(&filter.query);
@@ -434,12 +436,12 @@ impl Imap {
             uids.sort_unstable_by(|a, b| b.cmp(a));
         }
         if uids.is_empty() {
-            return Ok((Vec::new(), 0, uid_validity, false));
+            return Ok((Vec::new(), 0, uid_validity, false, 0));
         }
 
         let total = uids.len() as u32;
         if limit == 0 {
-            return Ok((Vec::new(), total, uid_validity, false));
+            return Ok((Vec::new(), total, uid_validity, false, 0));
         }
         let mut candidate_limit = (limit as usize)
             .saturating_mul(SEARCH_CANDIDATE_FACTOR)
@@ -464,7 +466,7 @@ impl Imap {
                 .session
                 .uid_fetch(
                     uid_set(chunk),
-                    "(UID FLAGS RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])",
+                    "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])",
                 )
                 .map_err(imap_err("FETCH"))?;
             for item in summaries_from_fetches(&fetches) {
@@ -487,7 +489,13 @@ impl Imap {
         }
         let approximate = !server_date_ordered && candidate_limit < uids.len();
         self.populate_previews(&mut results);
-        Ok((results, total_matches, uid_validity, approximate))
+        Ok((
+            results,
+            total_matches,
+            uid_validity,
+            approximate,
+            candidate_limit as u32,
+        ))
     }
 
     /// Adds real previews to only the summaries already selected for the requested page.
@@ -969,11 +977,12 @@ fn summaries_from_fetches(fetches: &imap::types::Fetches) -> Vec<Summary> {
                     _ => None,
                 })
                 .collect();
-            let mut item = summary(
+            let mut item = summary_with_date_fallback(
                 f.uid?,
                 f.header().unwrap_or_default(),
                 &flags,
                 f.size.unwrap_or(0),
+                f.internal_date().map(|date| date.timestamp()).unwrap_or(0),
             );
             if !item.has_attachments && f.bodystructure().is_some_and(bodystructure_has_attachments)
             {
@@ -1190,7 +1199,9 @@ mod tests {
         let log = log.lock().unwrap().join("\n");
         assert!(log.contains("LOGIN \"me@example.com\" \"pw\""), "{log}");
         assert!(
-            log.contains("FETCH 2:3 (UID FLAGS RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])"),
+            log.contains(
+                "FETCH 2:3 (UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])"
+            ),
             "{log}"
         );
         assert!(
@@ -1308,7 +1319,7 @@ mod tests {
             has_attachment: true,
             ..SearchFilter::default()
         };
-        let (found, total, validity, _) = imap.search("INBOX", &utf8_filter, 10).unwrap();
+        let (found, total, validity, _, _) = imap.search("INBOX", &utf8_filter, 10).unwrap();
         assert_eq!((total, validity), (1, 1));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].uid, 2);
@@ -1324,7 +1335,7 @@ mod tests {
             subject: Some("Release \"v1\"".into()),
             ..SearchFilter::default()
         };
-        let (found, total, _, _) = imap.search("INBOX", &quote_filter, 1).unwrap();
+        let (found, total, _, _, _) = imap.search("INBOX", &quote_filter, 1).unwrap();
         assert_eq!(total, 2);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].uid, 1); // newest by Date, despite its lower UID
@@ -1334,7 +1345,7 @@ mod tests {
             query: "secret-token".into(),
             ..SearchFilter::default()
         };
-        let (found, total, _, _) = imap.search("INBOX", &body_filter, 10).unwrap();
+        let (found, total, _, _, _) = imap.search("INBOX", &body_filter, 10).unwrap();
         assert_eq!(total, 1);
         assert_eq!(found[0].uid, 1);
 
@@ -1343,7 +1354,7 @@ mod tests {
             from: Some("bob@example.com".into()),
             ..SearchFilter::default()
         };
-        let (found, total, _, _) = imap.search("INBOX", &from_filter, 10).unwrap();
+        let (found, total, _, _, _) = imap.search("INBOX", &from_filter, 10).unwrap();
         assert_eq!(total, 1);
         assert_eq!(found[0].uid, 3);
 
@@ -1351,6 +1362,53 @@ mod tests {
         let joined = log.lock().unwrap().join("\n");
         assert!(joined.contains("UID SORT (REVERSE DATE)"), "{joined}");
         assert!(joined.contains("CHARSET UTF-8"), "{joined}");
+    }
+
+    #[test]
+    fn sort_and_local_ranking_use_internal_date_for_an_undated_recent_message() {
+        use crate::testing::{stateful_imap, MockImapState};
+
+        let mut initial = MockImapState::default();
+        initial.capabilities.push_str(" SORT");
+        let inbox = initial.folder_mut("INBOX").unwrap();
+        inbox.push_with_internal_date(
+            &[],
+            b"Subject: dated newest\r\nDate: Thu, 03 Dec 2026 12:00:00 +0000\r\n\r\nbody\r\n"
+                .to_vec(),
+            1_700_000_001,
+        );
+        inbox.push_with_internal_date(
+            &[],
+            b"Subject: undated recent\r\n\r\nbody\r\n".to_vec(),
+            1_796_299_200,
+        );
+        inbox.push_with_internal_date(
+            &[],
+            b"Subject: dated older\r\nDate: Thu, 03 Dec 2026 10:00:00 +0000\r\n\r\nbody\r\n"
+                .to_vec(),
+            1_700_000_003,
+        );
+
+        let (server, _, log) = stateful_imap(initial);
+        let mut imap = Imap::connect(&server, &password()).unwrap();
+        let filter = SearchFilter {
+            subject: Some("dated".into()),
+            ..SearchFilter::default()
+        };
+        let (found, total, _, approximate, examined) = imap.search("INBOX", &filter, 2).unwrap();
+
+        assert_eq!(total, 3);
+        assert!(!approximate);
+        assert_eq!(examined, 2);
+        assert_eq!(
+            found.iter().map(|message| message.uid).collect::<Vec<_>>(),
+            [2, 1]
+        );
+        assert_eq!(found[0].date, 1_796_299_200);
+        imap.logout();
+        assert!(log.lock().unwrap().iter().any(|command| {
+            command.starts_with("UID FETCH") && command.contains("INTERNALDATE")
+        }));
     }
 
     #[test]
@@ -1392,7 +1450,7 @@ mod tests {
             unread_only: true,
             ..SearchFilter::default()
         };
-        let (found, total, validity, _) = imap.search("INBOX", &filter, 10).unwrap();
+        let (found, total, validity, _, _) = imap.search("INBOX", &filter, 10).unwrap();
         assert_eq!((total, validity), (1, 5));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].uid, 11);
@@ -1568,7 +1626,7 @@ mod tests {
             has_attachment: true,
             ..SearchFilter::default()
         };
-        let (found, total, _, _) = imap.search("INBOX", &filter, 10).unwrap();
+        let (found, total, _, _, _) = imap.search("INBOX", &filter, 10).unwrap();
         assert_eq!(total, 1);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].uid, 42);
@@ -1577,7 +1635,7 @@ mod tests {
         imap.logout();
         let joined = log.lock().unwrap().join("\n");
         assert!(
-            joined.contains("(UID FLAGS RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])"),
+            joined.contains("(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])"),
             "{joined}"
         );
     }
@@ -1622,7 +1680,7 @@ mod tests {
             subject: Some("HTML subject".into()),
             ..SearchFilter::default()
         };
-        let (found, total, _, _) = imap.search("INBOX", &filter, 1).unwrap();
+        let (found, total, _, _, _) = imap.search("INBOX", &filter, 1).unwrap();
         assert_eq!(total, 1);
         assert_eq!(found[0].preview.text.as_deref(), Some("HTML-only preview"));
         assert!(state
@@ -1662,7 +1720,7 @@ mod tests {
             subject: Some("match".into()),
             ..SearchFilter::default()
         };
-        let (found, total, _, approximate) = imap.search("INBOX", &filter, 10).unwrap();
+        let (found, total, _, approximate, _) = imap.search("INBOX", &filter, 10).unwrap();
         assert_eq!(total, 2_000);
         assert_eq!(found.len(), 10);
         assert!(approximate);
@@ -1698,10 +1756,11 @@ mod tests {
             has_attachment: true,
             ..SearchFilter::default()
         };
-        let (found, total, _, truncated) = imap.search("INBOX", &filter, 10).unwrap();
+        let (found, total, _, truncated, examined) = imap.search("INBOX", &filter, 10).unwrap();
         assert!(found.is_empty());
         assert_eq!(total, 0);
         assert!(truncated);
+        assert_eq!(examined, 100);
         imap.logout();
     }
 

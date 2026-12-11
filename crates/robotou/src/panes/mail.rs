@@ -3680,6 +3680,7 @@ impl MailPane {
                 total,
                 uid_validity,
                 truncated,
+                ..
             } => {
                 if b.is_drafts_folder(&folder) && uid_validity != 0 {
                     b.drafts_uid_validity = Some(uid_validity);

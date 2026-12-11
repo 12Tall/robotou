@@ -124,6 +124,7 @@ pub struct MockMessage {
     pub uid: u32,
     pub flags: Vec<String>,
     pub raw: Vec<u8>,
+    pub internal_date: i64,
 }
 
 /// One mailbox inside [`MockImapState`].
@@ -148,12 +149,22 @@ impl MockFolder {
     }
 
     pub fn push(&mut self, flags: &[&str], raw: impl Into<Vec<u8>>) -> u32 {
+        self.push_with_internal_date(flags, raw, 1_700_000_000 + i64::from(self.next_uid))
+    }
+
+    pub fn push_with_internal_date(
+        &mut self,
+        flags: &[&str],
+        raw: impl Into<Vec<u8>>,
+        internal_date: i64,
+    ) -> u32 {
         let uid = self.next_uid;
         self.next_uid += 1;
         self.messages.push(MockMessage {
             uid,
             flags: flags.iter().map(|s| (*s).to_string()).collect(),
             raw: raw.into(),
+            internal_date,
         });
         uid
     }
@@ -399,6 +410,7 @@ fn dispatch_stateful(
             uid,
             flags,
             raw: append_body.unwrap_or_default(),
+            internal_date: 1_700_000_000 + i64::from(uid),
         });
         let status = if state.return_appenduid {
             format!("OK [APPENDUID {validity} {uid}] APPEND completed")
@@ -436,8 +448,13 @@ fn dispatch_stateful(
             .filter(|m| exprs.iter().all(|e| eval_search_key(e, m)))
             .map(|m| {
                 let header = split_header(&m.raw);
+                let sent_date = message::summary(m.uid, header, &[], m.raw.len() as u32).date;
                 (
-                    message::summary(m.uid, header, &[], m.raw.len() as u32).date,
+                    if sent_date == 0 {
+                        m.internal_date
+                    } else {
+                        sent_date
+                    },
                     m.uid,
                 )
             })
@@ -514,6 +531,7 @@ fn dispatch_stateful(
         };
         let items_upper = items.to_ascii_uppercase();
         let want_header = items_upper.contains("HEADER");
+        let want_internal_date = items_upper.contains("INTERNALDATE");
         let want_body = items_upper.contains("BODY.PEEK[]") || items_upper.contains("BODY[]");
         let partial = items_upper
             .split_once("BODY.PEEK[]<0.")
@@ -534,6 +552,15 @@ fn dispatch_stateful(
                 msg.raw.len()
             )
             .into_bytes();
+            if want_internal_date {
+                use chrono::{DateTime, Utc};
+                if let Some(date) = DateTime::<Utc>::from_timestamp(msg.internal_date, 0) {
+                    resp.extend_from_slice(
+                        format!(" INTERNALDATE \"{}\"", date.format("%d-%b-%Y %H:%M:%S %z"))
+                            .as_bytes(),
+                    );
+                }
+            }
             if want_header {
                 let header = split_header(&msg.raw);
                 resp.extend_from_slice(
