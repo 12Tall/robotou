@@ -431,6 +431,12 @@ fn accept_loop(
                 if shutdown.load(Ordering::SeqCst) {
                     break;
                 }
+                // On Windows an accepted socket inherits the listener's non-blocking mode, which
+                // would turn the first read into an immediate WouldBlock (a false 408); reads
+                // are bounded by their own timeouts instead.
+                if stream.set_nonblocking(false).is_err() {
+                    continue;
+                }
                 let admitted = active_connections
                     .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
                         (count < limits.max_connections).then_some(count + 1)
