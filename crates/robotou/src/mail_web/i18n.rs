@@ -334,7 +334,9 @@ mod tests {
         ));
         assert!(html.contains("account: submittedAccount"));
         assert!(html.contains("await draftsFolderForAccount(submittedAccount)"));
-        assert!(html.contains("state.msgSeq += 1;\n    state.composeSeq += 1;"));
+        // Windows checkouts may give the page CRLF line endings.
+        let html_lf = html.replace("\r\n", "\n");
+        assert!(html_lf.contains("state.msgSeq += 1;\n    state.composeSeq += 1;"));
         assert!(html.contains("targetCompose.sending = true"));
         assert!(html.contains("await awaitStableAttachments(targetCompose)"));
     }
