@@ -1095,8 +1095,10 @@ mod tests {
         else {
             panic!("apply failed");
         };
-        fs::remove_dir_all(&folder).unwrap();
-        fs::write(&folder, "not a directory").unwrap();
+        // A folder now stands where the file was: writing it fails with an I/O error on every
+        // platform (a vanished parent reads as "deleted elsewhere" on Windows instead).
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
         assert!(matches!(
             pane.save_web_text(
                 DocumentSave {

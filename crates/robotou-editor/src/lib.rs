@@ -3398,8 +3398,10 @@ mod find_tests {
 
         // A transfer snapshot now observes this path as clean, then publication starts.
         gate.synchronize_dirty(std::iter::empty::<&Path>());
+        // The hook above keys paths as given, so admission uses the same key (`admit` would
+        // canonicalize, which adds a verbatim prefix on Windows).
         let publication = gate
-            .admit(&path)
+            .admit_normalized(path.clone())
             .expect("the clean snapshot is publishable");
         let before = pane.active_buffer().unwrap().snapshot();
         let undo = pane.active_buffer().unwrap().undo.len();
