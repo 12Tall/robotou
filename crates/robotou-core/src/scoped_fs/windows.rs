@@ -304,6 +304,14 @@ impl ScopedRoot {
             ScopedPath::DEFAULT_MAX_BYTES,
         )?;
         let listed = self.list_detailed_interruptible(&parent_path, 100_000, cancelled)?;
+        // A listing stopped by cancellation is incomplete too; report the cancellation rather
+        // than falling back to the requested spelling as if recovery had finished.
+        if !listed.complete && cancelled() {
+            return Err(ScopedFsError::io(
+                path.to_string(),
+                io::Error::new(io::ErrorKind::Interrupted, "name recovery cancelled"),
+            ));
+        }
         if !listed.complete
             || listed
                 .items
