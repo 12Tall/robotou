@@ -1,9 +1,12 @@
 //! Text of one open file: a rope with cursor, selection, scroll position, dirty flag and undo
 //! history. Nothing here knows about the screen, so it is unit tested directly.
 
+use std::cell::Cell;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -49,6 +52,7 @@ pub const MAX_CURSORS: usize = 10_000;
 pub const FLASH_FOR: Duration = Duration::from_secs(2);
 
 static FILES: RwLock<Option<Arc<dyn TextFiles>>> = RwLock::new(None);
+static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Sets how files are read and written: through the robotou server on this machine.
 pub fn use_files(files: Arc<dyn TextFiles>) {
@@ -91,6 +95,22 @@ pub(crate) fn read_file(path: &Path) -> Result<(String, FileVersion), OpenError>
     let text = read_text(path, MAX_FILE_BYTES)?;
     let version = version_of(text.as_bytes());
     Ok((text, version))
+}
+
+/// The target version shown by a checked overwrite prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObservedTarget {
+    Missing,
+    Present(FileVersion),
+}
+
+/// Reads only the destination identity needed to bind an overwrite decision.
+pub(crate) fn observe_target(path: &Path) -> io::Result<ObservedTarget> {
+    match files().read(path, MAX_FILE_BYTES) {
+        Ok(data) => Ok(ObservedTarget::Present(version_of(&data))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(ObservedTarget::Missing),
+        Err(err) => Err(err),
+    }
 }
 
 /// Why a file was not saved.
@@ -210,18 +230,45 @@ pub struct ExtraCursor {
 /// The state before an edit, kept on the undo or redo stack.
 #[derive(Debug, Clone)]
 pub struct Edit {
-    text: Rope,
-    cursor: Pos,
-    anchor: Option<Pos>,
-    extra_cursors: Vec<ExtraCursor>,
+    pub(crate) text: Rope,
+    pub(crate) cursor: Pos,
+    pub(crate) anchor: Option<Pos>,
+    pub(crate) extra_cursors: Vec<ExtraCursor>,
     cursor_serial: u64,
     add_col: Option<usize>,
-    version: u64,
+    pub(crate) version: u64,
+}
+
+/// A text-changing editor operation was refused before it changed any buffer state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EditRefused;
+
+/// One operation's clean-to-dirty publication admission. Dropping an unused admission restores
+/// the clean notification, so no command, key, error, or no-op exit can lend it to a later edit.
+pub(crate) struct DirtyTransition {
+    active: Rc<Cell<u64>>,
+    id: u64,
+    hook: Option<robotou_core::DirtyPathHook>,
+    path: Option<PathBuf>,
+    owner: bool,
+}
+
+impl Drop for DirtyTransition {
+    fn drop(&mut self) {
+        if self.owner && self.active.get() == self.id {
+            if let (Some(hook), Some(path)) = (&self.hook, &self.path) {
+                hook.notify(path, false);
+            }
+            self.active.set(0);
+        }
+    }
 }
 
 /// One open file and its editing state.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Buffer {
+    /// Stable identity of this in-memory buffer, independent of its path or tab position.
+    identity: u64,
     /// File on disk; `None` for an untitled buffer.
     pub path: Option<PathBuf>,
     /// The text.
@@ -245,6 +292,9 @@ pub struct Buffer {
     /// A local copy of a remote host's file: it is not reopened from a session, since the copy
     /// means nothing without its host. (Its language server runs on the host.)
     pub remote_copy: bool,
+    dirty_path_hook: Option<robotou_core::DirtyPathHook>,
+    dirty_path_key: Option<PathBuf>,
+    active_dirty_transition: Rc<Cell<u64>>,
     pub(crate) scroll_content: robotou_core::scrollbar::ScrollContent,
     /// Identifies the current text. Every edit gives a new value, and undo or redo gives back the
     /// value of the state it restores, so equal values always mean equal text.
@@ -353,11 +403,15 @@ impl Buffer {
     /// A buffer holding `text`, not dirty, cursor at the start.
     pub fn from_text(path: Option<PathBuf>, text: &str) -> Buffer {
         Buffer {
+            identity: NEXT_BUFFER_ID.fetch_add(1, Ordering::Relaxed),
             language: path.as_deref().and_then(Language::from_path),
             path,
             title: None,
             read_only: false,
             remote_copy: false,
+            dirty_path_hook: None,
+            dirty_path_key: None,
+            active_dirty_transition: Rc::new(Cell::new(0)),
             rope: Rope::from_str(text),
             cursor: (0, 0),
             anchor: None,
@@ -418,13 +472,6 @@ impl Buffer {
     /// or made by another program since it was opened or last saved; with `over`, whatever is
     /// there. Untitled buffers cannot be saved.
     pub fn save(&mut self, over: bool) -> Result<(), SaveError> {
-        let refused = |why| Err(SaveError::Io(io::Error::other(why)));
-        if self.read_only {
-            return refused(t!("read-only buffer cannot be saved"));
-        }
-        let Some(path) = &self.path else {
-            return refused(t!("untitled buffer has no file name"));
-        };
         let base = match self.on_disk {
             // The copy of a host's file is only robotou's: the text is kept in it whatever
             // happens, and then checked against the host's file.
@@ -432,12 +479,36 @@ impl Buffer {
             Some(version) => WriteBase::Version(version),
             None => WriteBase::New,
         };
+        self.save_with_base(base)
+    }
+
+    /// Saves only if the destination is still the exact version shown to the user.
+    pub(crate) fn save_over_observed(&mut self, observed: ObservedTarget) -> Result<(), SaveError> {
+        let base = match observed {
+            ObservedTarget::Missing => WriteBase::New,
+            ObservedTarget::Present(version) => WriteBase::Version(version),
+        };
+        self.save_with_base(base)
+    }
+
+    fn save_with_base(&mut self, base: WriteBase) -> Result<(), SaveError> {
+        let refused = |why| Err(SaveError::Io(io::Error::other(why)));
+        if self.read_only {
+            return refused(t!("read-only buffer cannot be saved"));
+        }
+        let Some(path) = &self.path else {
+            return refused(t!("untitled buffer has no file name"));
+        };
         let data = self.rope.to_string().into_bytes();
         let version = version_of(&data);
         match files().write(path, base, data) {
             Ok(Ok(_)) => {
+                let was_dirty = self.dirty();
                 self.saved_version = self.version;
                 self.on_disk = Some(version);
+                if was_dirty {
+                    self.notify_dirty(false);
+                }
                 Ok(())
             }
             Ok(Err(why)) => Err(SaveError::Conflict(why)),
@@ -451,20 +522,42 @@ impl Buffer {
     }
 
     /// Takes `text`, the file as it is on disk, as an edit: undo brings back what was here.
-    pub(crate) fn take_from_disk(&mut self, text: &str, version: FileVersion) {
+    pub(crate) fn take_from_disk(
+        &mut self,
+        text: &str,
+        version: FileVersion,
+    ) -> Result<(), EditRefused> {
         if self.rope != text {
             let cursor = self.cursor;
-            self.replace_char_ranges(&[(0..self.rope.len_chars(), text.to_string())]);
+            self.replace_char_ranges(&[(0..self.rope.len_chars(), text.to_string())])?;
             self.cursor = self.clamp(cursor);
         }
+        let was_dirty = self.dirty();
         self.saved_version = self.version;
         self.on_disk = Some(version);
+        if was_dirty {
+            self.notify_dirty(false);
+        }
+        Ok(())
     }
 
     /// True when the text differs from what was loaded or last saved. Undoing back to the saved
     /// text makes the buffer clean again.
     pub fn dirty(&self) -> bool {
         self.version != self.saved_version
+    }
+
+    /// Stable identity of this open buffer, independent of its current path or tab position.
+    pub(crate) fn identity(&self) -> u64 {
+        self.identity
+    }
+
+    /// Carries the logical document identity across a clean disk reload and advances its epoch.
+    pub(crate) fn inherit_reload_identity(&mut self, old: &Buffer) {
+        self.identity = old.identity;
+        self.next_version = old.next_version.saturating_add(1);
+        self.version = self.next_version;
+        self.saved_version = self.version;
     }
 
     /// Identifier of the current text; changes with every edit.
@@ -477,10 +570,69 @@ impl Buffer {
         self.next_version
     }
 
-    /// Marks the text as changed: gives it a new version.
+    /// Installs the app-owned dirty-state hook and synchronizes this buffer's current state.
+    pub(crate) fn set_dirty_path_hook(&mut self, hook: Option<robotou_core::DirtyPathHook>) {
+        self.dirty_path_key = hook
+            .as_ref()
+            .zip(self.path.as_deref())
+            .map(|(hook, path)| hook.normalize(path));
+        self.dirty_path_hook = hook;
+        self.notify_dirty(self.dirty());
+    }
+
+    fn notify_dirty(&self, dirty: bool) -> bool {
+        match (&self.dirty_path_hook, &self.dirty_path_key) {
+            (Some(hook), Some(path)) => hook.notify(path, dirty),
+            _ => true,
+        }
+    }
+
+    /// Starts one editor operation's publication admission. Nested buffer mutation helpers reuse
+    /// this operation only while its guard is alive.
+    pub(crate) fn request_dirty_transition(&mut self) -> Result<DirtyTransition, EditRefused> {
+        if self.dirty() {
+            return Ok(DirtyTransition {
+                active: self.active_dirty_transition.clone(),
+                id: 0,
+                hook: None,
+                path: None,
+                owner: false,
+            });
+        }
+        let active = self.active_dirty_transition.get();
+        if active != 0 {
+            return Ok(DirtyTransition {
+                active: self.active_dirty_transition.clone(),
+                id: active,
+                hook: None,
+                path: None,
+                owner: false,
+            });
+        }
+        if !self.notify_dirty(true) {
+            return Err(EditRefused);
+        }
+        let id = NEXT_BUFFER_ID.fetch_add(1, Ordering::Relaxed).max(1);
+        self.active_dirty_transition.set(id);
+        Ok(DirtyTransition {
+            active: self.active_dirty_transition.clone(),
+            id,
+            hook: self.dirty_path_hook.clone(),
+            path: self.dirty_path_key.clone(),
+            owner: true,
+        })
+    }
+
+    /// Makes the admission decision for a directly invoked buffer mutation.
+    fn admit_mutation(&mut self) -> Result<DirtyTransition, EditRefused> {
+        self.request_dirty_transition()
+    }
+
+    /// Marks the text as changed: gives it a new version and consumes this operation's admission.
     fn touch(&mut self) {
         self.next_version += 1;
         self.version = self.next_version;
+        self.active_dirty_transition.set(0);
         self.scroll_content.changed();
     }
 
@@ -490,8 +642,18 @@ impl Buffer {
     /// The file moved to `path`: its language follows the new name, and the next
     /// [`Buffer::lsp_next`] opens it anew (the version keeps counting up).
     pub fn set_path(&mut self, path: PathBuf) {
+        if self.dirty() {
+            self.notify_dirty(false);
+        }
         self.language = Language::from_path(&path);
+        self.dirty_path_key = self
+            .dirty_path_hook
+            .as_ref()
+            .map(|hook| hook.normalize(&path));
         self.path = Some(path);
+        if self.dirty() {
+            self.notify_dirty(true);
+        }
         self.lsp.opened = false;
         self.lsp.pending.clear();
         self.lsp.full = false;
@@ -949,7 +1111,7 @@ impl Buffer {
         }
     }
 
-    fn snapshot(&self) -> Edit {
+    pub(crate) fn snapshot(&self) -> Edit {
         Edit {
             text: self.rope.clone(),
             cursor: self.cursor,
@@ -980,6 +1142,8 @@ impl Buffer {
     }
 
     fn restore(&mut self, edit: Edit) {
+        let was_dirty = self.dirty();
+        let will_be_dirty = edit.version != self.saved_version;
         self.lsp.pending.clear();
         self.lsp.full = true;
         self.rope = edit.text;
@@ -989,6 +1153,10 @@ impl Buffer {
         self.cursor_serial = edit.cursor_serial;
         self.add_col = edit.add_col;
         self.version = edit.version;
+        self.active_dirty_transition.set(0);
+        if was_dirty && !will_be_dirty {
+            self.notify_dirty(false);
+        }
         self.scroll_content.changed();
         self.goal_col = None;
         self.last_group = None;
@@ -996,26 +1164,38 @@ impl Buffer {
         self.normalize_cursors();
     }
 
-    /// Undoes the last step. Returns false when there is nothing to undo.
-    pub fn undo(&mut self) -> bool {
-        let Some(edit) = self.undo.pop() else {
-            return false;
+    /// Undoes the last step. The boolean is false when there is nothing to undo.
+    pub fn undo(&mut self) -> Result<bool, EditRefused> {
+        let Some(edit) = self.undo.last() else {
+            return Ok(false);
         };
+        let _admission = if edit.version != self.version {
+            Some(self.admit_mutation()?)
+        } else {
+            None
+        };
+        let edit = self.undo.pop().expect("the undo entry was inspected above");
         let now = self.snapshot();
         self.redo.push(now);
         self.restore(edit);
-        true
+        Ok(true)
     }
 
-    /// Redoes the last undone step. Returns false when there is nothing to redo.
-    pub fn redo(&mut self) -> bool {
-        let Some(edit) = self.redo.pop() else {
-            return false;
+    /// Redoes the last undone step. The boolean is false when there is nothing to redo.
+    pub fn redo(&mut self) -> Result<bool, EditRefused> {
+        let Some(edit) = self.redo.last() else {
+            return Ok(false);
         };
+        let _admission = if edit.version != self.version {
+            Some(self.admit_mutation()?)
+        } else {
+            None
+        };
+        let edit = self.redo.pop().expect("the redo entry was inspected above");
         let now = self.snapshot();
         self.undo.push(now);
         self.restore(edit);
-        true
+        Ok(true)
     }
 
     /// The position of a char index as a language-server position.
@@ -1051,15 +1231,20 @@ impl Buffer {
 
     /// Applies replacements computed against the unchanged text. Overlapping deletions are one
     /// edit, and every cursor is moved by the same transform.
-    fn apply_cursor_edits(&mut self, mut edits: Vec<CursorEdit>, group: Option<Group>) {
+    fn apply_cursor_edits(
+        &mut self,
+        mut edits: Vec<CursorEdit>,
+        group: Option<Group>,
+    ) -> Result<(), EditRefused> {
         edits.retain(|edit| {
             !edit.range.is_empty() || !edit.text.is_empty() || !edit.owners.is_empty()
         });
         if edits.is_empty() {
             self.last_group = None;
             self.normalize_cursors();
-            return;
+            return Ok(());
         }
+        let _admission = self.admit_mutation()?;
         edits.sort_by_key(|edit| (edit.range.start, edit.range.end));
         let mut joined: Vec<CursorEdit> = Vec::with_capacity(edits.len());
         for edit in edits {
@@ -1140,6 +1325,7 @@ impl Buffer {
         self.touch();
         self.set_cursor_states(next);
         self.normalize_cursors();
+        Ok(())
     }
 
     fn insert_texts_grouped(&mut self, texts: &[String], group: Option<Group>) -> bool {
@@ -1161,8 +1347,7 @@ impl Buffer {
                 text: text.clone(),
             })
             .collect();
-        self.apply_cursor_edits(edits, group);
-        true
+        self.apply_cursor_edits(edits, group).is_ok()
     }
 
     fn insert_grouped(&mut self, text: &str, group: Option<Group>) {
@@ -1241,8 +1426,7 @@ impl Buffer {
                 });
             }
         }
-        self.apply_cursor_edits(edits, None);
-        true
+        self.apply_cursor_edits(edits, None).is_ok()
     }
 
     /// The Tab key: four spaces.
@@ -1308,7 +1492,7 @@ impl Buffer {
                 })
             })
             .collect();
-        self.apply_cursor_edits(edits, (!selected).then_some(Group::Deleting));
+        let _ = self.apply_cursor_edits(edits, (!selected).then_some(Group::Deleting));
     }
 
     /// Delete: deletes every selection, or the char under each cursor.
@@ -1343,7 +1527,7 @@ impl Buffer {
                 })
             })
             .collect();
-        self.apply_cursor_edits(edits, (!selected).then_some(Group::Deleting));
+        let _ = self.apply_cursor_edits(edits, (!selected).then_some(Group::Deleting));
     }
 
     fn moved_state(&self, mut state: CursorState, target: Pos, extend: bool) -> CursorState {
@@ -1764,12 +1948,32 @@ impl Buffer {
         self.cursor = self.pos_at(range.end);
     }
 
+    /// Replaces the whole text as one ordinary editor change and one undo step.
+    pub(crate) fn replace_text(&mut self, text: &str) -> Result<bool, EditRefused> {
+        if self.rope == text {
+            return Ok(false);
+        }
+        let old: Vec<char> = self.rope.to_string().chars().collect();
+        let new: Vec<char> = text.chars().collect();
+        let shortest = old.len().min(new.len());
+        let prefix = (0..shortest).take_while(|&i| old[i] == new[i]).count();
+        let suffix = (0..shortest - prefix)
+            .take_while(|&i| old[old.len() - 1 - i] == new[new.len() - 1 - i])
+            .count();
+        let replacement = new[prefix..new.len() - suffix].iter().collect();
+        self.replace_char_ranges(&[(prefix..old.len() - suffix, replacement)])
+    }
+
     /// Replaces char ranges in one undo step. `edits` are sorted by start and do not overlap.
     /// The cursor goes to the end of the first replacement.
-    pub fn replace_char_ranges(&mut self, edits: &[(Range<usize>, String)]) {
+    pub fn replace_char_ranges(
+        &mut self,
+        edits: &[(Range<usize>, String)],
+    ) -> Result<bool, EditRefused> {
         let Some((first, first_text)) = edits.first() else {
-            return;
+            return Ok(false);
         };
+        let _admission = self.admit_mutation()?;
         self.checkpoint(None);
         self.clear_extra_cursors();
         for (range, text) in edits.iter().rev() {
@@ -1780,6 +1984,7 @@ impl Buffer {
         self.anchor = None;
         self.cursor = self.pos_at(end);
         self.goal_col = None;
+        Ok(true)
     }
 
     /// Applies edits from a language server as one undo step. The ranges refer to the text as it
@@ -1787,9 +1992,9 @@ impl Buffer {
     /// valid when its edit runs; an edit that overlaps an earlier one is dropped. The cursor moves
     /// with the text: an edit that ends before it shifts it, one that contains it puts it after
     /// the new text.
-    pub fn apply_edits(&mut self, edits: &[TextEditC]) {
+    pub fn apply_edits(&mut self, edits: &[TextEditC]) -> Result<bool, EditRefused> {
         if edits.is_empty() || self.read_only {
-            return;
+            return Ok(false);
         }
         let mut ranges: Vec<(Range<usize>, &str)> = edits
             .iter()
@@ -1826,6 +2031,7 @@ impl Buffer {
         }
         let new_cursor = inside.unwrap_or(cursor + delta).max(0) as usize;
 
+        let _admission = self.admit_mutation()?;
         self.checkpoint(None);
         self.clear_extra_cursors();
         for (range, text) in kept.iter().rev() {
@@ -1835,6 +2041,7 @@ impl Buffer {
         self.anchor = None;
         self.cursor = self.pos_at(new_cursor);
         self.goal_col = None;
+        Ok(true)
     }
 
     fn state_line_range(state: CursorState) -> (usize, usize) {
@@ -1920,7 +2127,7 @@ impl Buffer {
                 }
             })
             .collect();
-        self.apply_cursor_edits(edits, None);
+        let _ = self.apply_cursor_edits(edits, None);
     }
 
     /// Ctrl+Y: deletes selected lines (or cursor lines), once each, with their line breaks.
@@ -1975,7 +2182,7 @@ impl Buffer {
                 }
             })
             .collect();
-        self.apply_cursor_edits(edits, None);
+        let _ = self.apply_cursor_edits(edits, None);
     }
 
     /// The pieces Ctrl+C copies, in text order. With selections there is one per cursor; without
@@ -2043,7 +2250,7 @@ impl Buffer {
                     })
                 })
                 .collect();
-            self.apply_cursor_edits(edits, None);
+            let _ = self.apply_cursor_edits(edits, None);
         } else {
             self.delete_lines();
         }
@@ -2098,7 +2305,7 @@ impl Buffer {
                 }
             })
             .collect();
-        self.apply_cursor_edits(edits, None);
+        let _ = self.apply_cursor_edits(edits, None);
     }
 }
 
@@ -2183,11 +2390,11 @@ mod tests {
             b.insert_char(c);
         }
         assert_eq!(b.undo.len(), 1, "consecutive typing is one step");
-        assert!(b.undo());
+        assert!(b.undo().unwrap());
         assert_eq!(b.rope.to_string(), "");
-        assert!(b.redo());
+        assert!(b.redo().unwrap());
         assert_eq!(b.rope.to_string(), "abcdef");
-        assert!(!b.redo());
+        assert!(!b.redo().unwrap());
     }
 
     #[test]
@@ -2198,11 +2405,11 @@ mod tests {
         b.move_to((0, 0), false);
         b.insert_char('c');
         assert_eq!(b.rope.to_string(), "cab");
-        assert!(b.undo());
+        assert!(b.undo().unwrap());
         assert_eq!(b.rope.to_string(), "ab");
-        assert!(b.undo());
+        assert!(b.undo().unwrap());
         assert_eq!(b.rope.to_string(), "");
-        assert!(b.redo());
+        assert!(b.redo().unwrap());
         assert_eq!(b.redo.len(), 1);
         b.insert_char('z');
         assert!(b.redo.is_empty(), "a new edit drops the redo steps");
@@ -2281,7 +2488,7 @@ mod tests {
         assert_eq!(b.rope.to_string(), "");
         assert_eq!(b.cursor, (0, 0));
         assert_eq!(b.anchor, None);
-        assert!(b.undo());
+        assert!(b.undo().unwrap());
         assert_eq!(b.anchor, Some((0, 0)));
     }
 
@@ -2371,6 +2578,153 @@ mod tests {
         assert_eq!(b.copy_text(), "on");
         b.insert_text("a\r\nb");
         assert_eq!(b.rope.to_string(), "a\nbe");
+    }
+
+    #[test]
+    fn a_multi_range_dirty_transition_reuses_its_cached_path_key() {
+        let file = TempFile::new("multi.txt");
+        let normalizations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dirty_notifications = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut buffer = Buffer::from_text(Some(file.0.clone()), "abcd");
+        buffer.set_dirty_path_hook(Some(robotou_core::DirtyPathHook::new_normalized(
+            {
+                let normalizations = Arc::clone(&normalizations);
+                move |path| {
+                    normalizations.fetch_add(1, Ordering::SeqCst);
+                    path.to_path_buf()
+                }
+            },
+            {
+                let dirty_notifications = Arc::clone(&dirty_notifications);
+                move |_, dirty| {
+                    if dirty {
+                        dirty_notifications.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            },
+        )));
+        buffer
+            .replace_char_ranges(&[(0..1, "x".into()), (2..3, "y".into())])
+            .unwrap();
+        assert_eq!(normalizations.load(Ordering::SeqCst), 1);
+        assert_eq!(dirty_notifications.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_refused_dirty_transition_does_not_mutate_the_buffer() {
+        let file = TempFile::new("busy.txt");
+        let mut buffer = Buffer::from_text(Some(file.0.clone()), "kept");
+        buffer.set_dirty_path_hook(Some(robotou_core::DirtyPathHook::new_checked_normalized(
+            Path::to_path_buf,
+            |_, dirty| !dirty,
+        )));
+        buffer.insert_char('x');
+        assert_eq!(buffer.rope.to_string(), "kept");
+        assert!(!buffer.dirty());
+    }
+
+    #[test]
+    fn refused_multi_range_replacements_are_one_transaction() {
+        let file = TempFile::new("busy-multi.txt");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut buffer = Buffer::from_text(Some(file.0.clone()), "abcdef");
+        buffer.move_to((0, 5), false);
+        buffer.anchor = Some((0, 4));
+        buffer.lsp.opened = true;
+        buffer.lsp.pending.push((None, "older".into()));
+        buffer.set_dirty_path_hook(Some(robotou_core::DirtyPathHook::new_checked_normalized(
+            Path::to_path_buf,
+            {
+                let calls = Arc::clone(&calls);
+                move |_, dirty| !dirty || calls.fetch_add(1, Ordering::SeqCst) > 0
+            },
+        )));
+
+        let before = buffer.snapshot();
+        let lsp = buffer.lsp.clone();
+        let next_version = buffer.next_version;
+        assert_eq!(
+            buffer.replace_char_ranges(&[(4..6, "lengthening".into()), (0..1, "X".into())]),
+            Err(EditRefused)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one admission decision");
+        assert_eq!(buffer.rope, before.text);
+        assert_eq!(buffer.version, before.version);
+        assert_eq!(buffer.next_version, next_version);
+        assert_eq!(buffer.cursor, before.cursor);
+        assert_eq!(buffer.anchor, before.anchor);
+        assert_eq!(buffer.extra_cursors, before.extra_cursors);
+        assert!(buffer.undo.is_empty());
+        assert!(buffer.redo.is_empty());
+        assert_eq!(buffer.lsp.opened, lsp.opened);
+        assert_eq!(buffer.lsp.seq, lsp.seq);
+        assert_eq!(buffer.lsp.pending, lsp.pending);
+        assert_eq!(buffer.lsp.full, lsp.full);
+        assert!(!buffer.dirty());
+    }
+
+    #[test]
+    fn refused_multi_edit_and_undo_redo_leave_all_history_untouched() {
+        let file = TempFile::new("busy-history.txt");
+        let mut buffer = Buffer::from_text(Some(file.0.clone()), "abc\ndef");
+        buffer.insert_text("!");
+        buffer.saved_version = buffer.version;
+        let undo_before = buffer.undo.clone();
+        let redo_before = buffer.redo.clone();
+        let before = buffer.snapshot();
+        buffer.set_dirty_path_hook(Some(robotou_core::DirtyPathHook::new_checked_normalized(
+            Path::to_path_buf,
+            |_, dirty| !dirty,
+        )));
+        assert_eq!(buffer.undo(), Err(EditRefused));
+        assert_eq!(buffer.rope, before.text);
+        assert_eq!(buffer.cursor, before.cursor);
+        assert_eq!(buffer.anchor, before.anchor);
+        assert_eq!(buffer.undo.len(), undo_before.len());
+        assert_eq!(buffer.redo.len(), redo_before.len());
+
+        buffer.set_dirty_path_hook(None);
+        assert!(buffer.undo().unwrap());
+        buffer.saved_version = buffer.version;
+        let before_redo = buffer.snapshot();
+        let undo_len = buffer.undo.len();
+        let redo_len = buffer.redo.len();
+        buffer.set_dirty_path_hook(Some(robotou_core::DirtyPathHook::new_checked_normalized(
+            Path::to_path_buf,
+            |_, dirty| !dirty,
+        )));
+        assert_eq!(buffer.redo(), Err(EditRefused));
+        assert_eq!(buffer.rope, before_redo.text);
+        assert_eq!(buffer.cursor, before_redo.cursor);
+        assert_eq!(buffer.anchor, before_redo.anchor);
+        assert_eq!(buffer.undo.len(), undo_len);
+        assert_eq!(buffer.redo.len(), redo_len);
+
+        let edit_before = buffer.snapshot();
+        assert_eq!(
+            buffer.apply_edits(&[edit((0, 0), (0, 1), "longer"), edit((1, 0), (1, 1), "D"),]),
+            Err(EditRefused)
+        );
+        assert_eq!(buffer.rope, edit_before.text);
+        assert_eq!(buffer.cursor, edit_before.cursor);
+        assert_eq!(buffer.anchor, edit_before.anchor);
+        assert_eq!(buffer.undo.len(), undo_len);
+        assert_eq!(buffer.redo.len(), redo_len);
+    }
+
+    #[test]
+    fn clean_to_dirty_transition_notifies_publication_gate_synchronously() {
+        let file = TempFile::new("dirty.txt");
+        let path = file.0.clone();
+        let gate = Arc::new(robotou_core::LocalPublicationGate::default());
+        let mut buffer = Buffer::from_text(Some(path.clone()), "");
+        buffer.set_dirty_path_hook(Some(robotou_core::DirtyPathHook::new({
+            let gate = Arc::clone(&gate);
+            move |path, dirty| gate.set_dirty(path, dirty)
+        })));
+        buffer.insert_char('x');
+        assert!(buffer.dirty());
+        assert!(gate.admit(&path).is_none());
     }
 
     #[test]
@@ -2465,7 +2819,7 @@ mod tests {
         b.lsp_next();
         b.insert_text("one");
         b.lsp_next();
-        b.undo();
+        b.undo().unwrap();
         assert_eq!(
             b.lsp_next(),
             Some(LspNext::Change {
@@ -2473,7 +2827,7 @@ mod tests {
                 changes: vec![(None, String::new())],
             })
         );
-        b.redo();
+        b.redo().unwrap();
         match b.lsp_next() {
             Some(LspNext::Change { version, changes }) => {
                 assert_eq!(version, 3, "undo does not reuse a version");
@@ -2518,13 +2872,14 @@ end
             edit((1, 8), (1, 9), "first"),
             edit((0, 0), (0, 0), "// header\n"),
             edit((2, 0), (2, 3), "stop\nnow"),
-        ]);
+        ])
+        .unwrap();
         assert_eq!(
             b.rope.to_string(),
             "// header\nlet first = 1;\nlet b = first;\nstop\nnow\n"
         );
         assert_eq!(b.undo.len(), before + 1, "all edits are one undo step");
-        assert!(b.undo());
+        assert!(b.undo().unwrap());
         assert_eq!(b.rope.to_string(), "let a = 1;\nlet b = a;\nend\n");
     }
 
@@ -2533,12 +2888,13 @@ end
         // Insert before the cursor on another line: the cursor line shifts down.
         let mut b = buf("x\nabc");
         b.move_to((1, 2), false);
-        b.apply_edits(&[edit((0, 0), (0, 0), "import os\n")]);
+        b.apply_edits(&[edit((0, 0), (0, 0), "import os\n")])
+            .unwrap();
         assert_eq!(b.cursor, (2, 2));
         // The edit that ends at the cursor (a completion) leaves the cursor after its text.
         let mut b = buf("os.pa");
         b.move_to((0, 5), false);
-        b.apply_edits(&[edit((0, 3), (0, 5), "path")]);
+        b.apply_edits(&[edit((0, 3), (0, 5), "path")]).unwrap();
         assert_eq!(b.rope.to_string(), "os.path");
         assert_eq!(b.cursor, (0, 7));
     }
@@ -2546,13 +2902,14 @@ end
     #[test]
     fn apply_edits_drops_overlaps_and_clamps_out_of_range_positions() {
         let mut b = buf("abcdef");
-        b.apply_edits(&[edit((0, 1), (0, 4), "X"), edit((0, 2), (0, 3), "Y")]);
+        b.apply_edits(&[edit((0, 1), (0, 4), "X"), edit((0, 2), (0, 3), "Y")])
+            .unwrap();
         assert_eq!(
             b.rope.to_string(),
             "aXef",
             "the later overlapping edit is dropped"
         );
-        b.apply_edits(&[edit((0, 0), (9, 99), "")]);
+        b.apply_edits(&[edit((0, 0), (9, 99), "")]).unwrap();
         assert_eq!(b.rope.to_string(), "", "an end past the text clamps to it");
     }
 
@@ -2560,7 +2917,8 @@ end
     fn apply_edits_sends_each_splice_to_the_servers_in_order() {
         let mut b = Buffer::from_text(Some(PathBuf::from("/x/a.rs")), "ab\ncd");
         let _ = b.lsp_next();
-        b.apply_edits(&[edit((0, 0), (0, 1), "A"), edit((1, 1), (1, 2), "D")]);
+        b.apply_edits(&[edit((0, 0), (0, 1), "A"), edit((1, 1), (1, 2), "D")])
+            .unwrap();
         assert_eq!(
             b.lsp_next(),
             Some(LspNext::Change {
@@ -2578,7 +2936,7 @@ end
     fn apply_edits_is_refused_on_read_only_buffers() {
         let mut b = buf("abc");
         b.read_only = true;
-        b.apply_edits(&[edit((0, 0), (0, 1), "")]);
+        b.apply_edits(&[edit((0, 0), (0, 1), "")]).unwrap();
         assert_eq!(b.rope.to_string(), "abc");
         assert!(b.undo.is_empty());
     }
@@ -2636,9 +2994,9 @@ end
         b.backspace();
         b.delete();
         assert_eq!(b.cursor_count(), 3);
-        assert!(b.undo());
-        assert!(b.undo());
-        assert!(b.undo());
+        assert!(b.undo().unwrap());
+        assert!(b.undo().unwrap());
+        assert!(b.undo().unwrap());
         assert_eq!(b.rope.to_string(), "  a!\n  b!\n  c!");
     }
 
@@ -2675,12 +3033,12 @@ end
         b.insert_text("X");
         assert_eq!(b.rope.to_string(), "X X three");
         assert_eq!(b.cursor_count(), 2);
-        assert!(b.undo());
+        assert!(b.undo().unwrap());
         assert_eq!(b.rope, before.text);
         assert_eq!(b.cursor, before.cursor);
         assert_eq!(b.anchor, before.anchor);
         assert_eq!(b.extra_cursors, before.extra_cursors);
-        assert!(b.redo());
+        assert!(b.redo().unwrap());
         assert_eq!(b.rope.to_string(), "X X three");
     }
 
@@ -2694,7 +3052,7 @@ end
         assert_eq!(b.copy_text(), "aa\nbb");
         assert_eq!(b.cut_text(), "aa\nbb");
         assert_eq!(b.rope.to_string(), " \ncc");
-        assert!(b.undo());
+        assert!(b.undo().unwrap());
         assert_eq!(b.rope.to_string(), "aa bb\ncc");
 
         b.move_to((0, 0), false);
@@ -2810,7 +3168,7 @@ end
         let mut sent = Buffer::from_text(None, &original);
         for (range, text) in changes {
             let range = range.expect("incremental range");
-            sent.apply_edits(&[TextEditC { range, text }]);
+            sent.apply_edits(&[TextEditC { range, text }]).unwrap();
         }
         assert_eq!(sent.rope.to_string(), final_text);
     }
@@ -3196,19 +3554,23 @@ end
                             vec![(start..end, insert.to_string())],
                         );
                         if next() & 1 == 0 {
-                            buffer.replace_char_ranges(&[(start..end, insert.to_string())]);
+                            buffer
+                                .replace_char_ranges(&[(start..end, insert.to_string())])
+                                .unwrap();
                         } else {
                             let start_pos = buffer.pos_at(start);
                             let end_pos = buffer.pos_at(end);
-                            buffer.apply_edits(&[edit(
-                                (start_pos.0 as u32, start_pos.1 as u32),
-                                (end_pos.0 as u32, end_pos.1 as u32),
-                                insert,
-                            )]);
+                            buffer
+                                .apply_edits(&[edit(
+                                    (start_pos.0 as u32, start_pos.1 as u32),
+                                    (end_pos.0 as u32, end_pos.1 as u32),
+                                    insert,
+                                )])
+                                .unwrap();
                         }
                     }
                     18 => {
-                        let changed = buffer.undo();
+                        let changed = buffer.undo().unwrap();
                         let model = undo.pop();
                         assert_eq!(changed, model.is_some());
                         if let Some(text) = model {
@@ -3217,7 +3579,7 @@ end
                         }
                     }
                     _ => {
-                        let changed = buffer.redo();
+                        let changed = buffer.redo().unwrap();
                         let model = redo.pop();
                         assert_eq!(changed, model.is_some());
                         if let Some(text) = model {
@@ -3278,7 +3640,7 @@ end
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted, original);
-        assert!(b.undo());
+        assert!(b.undo().unwrap());
         assert_eq!(
             b.rope.to_string(),
             (0..400)
@@ -3325,7 +3687,7 @@ end
         b.insert_char('!');
         assert_eq!(b.cursor_count(), MAX_CURSORS);
         assert!(started.elapsed() < Duration::from_secs(20));
-        assert!(b.undo());
+        assert!(b.undo().unwrap());
         assert_eq!(b.rope.len_chars(), text.len());
     }
 
@@ -3336,10 +3698,10 @@ end
         b.move_to((0, 2), false);
         assert_eq!(b.cursor_count(), 1);
         add_cursor(&mut b, (1, 1));
-        b.apply_edits(&[edit((0, 0), (0, 1), "A")]);
+        b.apply_edits(&[edit((0, 0), (0, 1), "A")]).unwrap();
         assert_eq!(b.cursor_count(), 1);
         add_cursor(&mut b, (1, 1));
-        b.replace_char_ranges(&[(0..1, "z".into())]);
+        b.replace_char_ranges(&[(0..1, "z".into())]).unwrap();
         assert_eq!(b.cursor_count(), 1);
     }
 

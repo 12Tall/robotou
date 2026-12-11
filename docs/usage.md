@@ -300,11 +300,10 @@ With marks, Delete, `m`, `d`, dragging and the right-click menu act only on the 
 right-clicking an unmarked entry clears the marks and acts on that entry. A marked folder takes
 everything below it, so marked children are not operated on twice. Delete is still pressed twice,
 but asks once for the whole set and checks every entry for unsaved or unsent text before deleting
-any. Move asks for one destination folder. Download asks for one folder on this machine, skips
-folders and does not replace files already there. These operations run one entry at a time;
-ordinary failures do not stop later entries, while a lost connection or Esc stops after the entry
-in progress. The final message counts successes and failures, and failed or unstarted entries stay
-marked.
+any. Move and download ask for one destination folder. Transfers run one file at a time; ordinary
+failures do not stop later entries, while a lost connection or Esc stops before the next file. The
+final message separately counts copied, skipped, failed and not-started files, and unsuccessful
+marked roots stay marked.
 
 The tree follows what changes on disk by itself: a file made, removed or renamed in a
 folder it has read shows within a second or so, here and in a remote workspace (where the host's
@@ -322,17 +321,38 @@ show, `.git` never does. It works on a host too; a local workspace keeps the cho
 to a host starts with them hidden. Two keys copy files between this machine and the workspace, which matters most in a remote
 workspace (the copy then goes through the host's robotou server):
 
-- `u` (`files upload [--overwrite] <local file>`) copies files of this machine into the selected
-  folder, or the selected file's folder, and selects the last one. In its palette path list,
-  mark several files with Insert or Ctrl+Space and Enter queues only those files as one operation;
-  the highlighted unmarked row is not added, and the final message counts done and not done. With
-  no marks, a typed path still uploads one file;
-- `d` (`files download [--overwrite] [local path]`) copies the selected file to this machine: the
-  palette is filled in with `~/Downloads/<name>` (your home folder when there is no
-  Downloads); a folder given as the path takes the file's name.
+- `u` (`files upload [--overwrite] <local file-or-folder>`) copies a file or whole folder from
+  this machine into the selected folder, or the selected file's folder. In the palette path list,
+  mark files and folders with Insert or Ctrl+Space; Enter transfers only the marked roots, not an
+  unmarked highlighted row. Tab or Right enters a folder instead of selecting it;
+- `d` (`files download [--overwrite] [local path]`) downloads the selected file or folder. With
+  marks it downloads the deduplicated marked roots, including folded folders, into one local
+  destination container. Only an unmarked single file keeps the existing explicit target-path
+  syntax. Even one marked file uses container semantics and keeps its basename.
 
-A file that is already there is not replaced unless `--overwrite` is given. One copy runs at a
-time, in the background, up to 256 MB; the status bar says when it is done.
+Folder structure and empty folders are preserved, including hidden and ignored files. An existing
+destination directory is merged: unrelated entries remain, missing subdirectories are created, and
+ordinary file conflicts are decided individually. `.git` subtrees, selected symbolic links,
+junctions and special files are not followed or copied; the result reports them separately. A
+normal file or folder selected through a linked parent is resolved once at the selected path, but
+links found inside that tree are still excluded.
+
+A transfer inventories before writing, with limits of 100,000 entries, 256 levels and 32 KiB for a
+relative path, then copies one file at a time (up to 256 MiB per file). Hitting an inventory limit
+fails or reports the unscanned remainder rather than silently treating a partial listing as the
+whole tree.
+
+When an ordinary destination file exists, a conflict box shows the source and destination and
+offers **Overwrite**, **Skip** and **Cancel**. Cancel has the initial focus and “apply to all
+remaining file conflicts in this job” starts unticked. Applying Overwrite or Skip to all affects
+only this transfer's later ordinary file conflicts; type mismatches and protected or changed
+targets are still checked. Cancel stops before the next file and keeps copies already completed.
+`--overwrite` starts the same job-local overwrite policy, with the same safety checks.
+
+If a connection drops after a write may already have committed, the result says **outcome
+unknown** and stops; inspect the destination before retrying instead of assuming either success or
+failure. A host whose robotou server does not support folder transfers is refused before copying;
+run `remote server install` to update it and start the transfer again.
 
 New entries, renaming and moving work the same way, locally and on a host, and never replace
 anything already there:
@@ -365,16 +385,44 @@ menu; without a path, the command previews the file shown by the editor. The tab
 finds, `n`/`N` move between matches, `y` copies, `r` converts again, and Esc stops a conversion.
 Preview tabs are left out of saved sessions.
 
-HTML is laid out by robotou without loading scripts, network resources or other local files. PDF
-uses `pdftotext -layout`, then `mutool`; Office files use LibreOffice with a private temporary
-profile, then `pandoc` or the `catdoc` family; archives
+`file preview_web [path]` (also **Preview in web view** in the menus, or `P` in the Files
+panel) opens supported local or SSH-host Markdown, HTML, images, audio/video, and PDF documents in a
+separate browser window. Markdown and HTML start from the editor's current buffer, including unsaved
+text. Accepted browser edits update that buffer and regenerate the preview; **Refresh** reads the
+current editor text again. Only an explicit save writes the text file, using the same editor
+admission and conflict handling as a TUI save. PDF uses the browser's native viewer.
+
+Only local resources discovered from the document are copied into its content service and rewritten
+to opaque URLs. The scanner is intentionally bounded and fails closed on syntax it cannot map back
+to exact source bytes. Inline CSS uses complete HTML5 attribute-context character-reference decoding with exact source-span mapping, including longest named matches, legacy names, multi-character values, and normalized numeric references. Literal ampersands that are not references retain their spelling. Review the bounded resource report when a composed HTML/Markdown/CSS document is incomplete. CSS inside `<style>` follows CSS rules rather
+than HTML character-reference decoding, and HTML raw-text end tags must be syntactically complete. Web content has a
+different loopback origin and capability from the trusted robotou controls. HTML scripts and internet
+requests are allowed there. robotou does not forward its API token, credentials, or cookies and does
+not grant arbitrary local-file access, but the user's browser can still apply its own ordinary
+internet-site state. Closing, expiry, or a workspace switch revokes the preview authority; accepted
+unsaved text remains in the editor.
+
+Desktop-app editing and Office web preview are not available yet.
+
+Remote binary web preview and its explicitly discovered assets use a bounded, versioned host-read
+permit; the browser never receives or trusts the local cache path, and closing or switching the
+workspace revokes the permit. Editable remote Markdown/HTML is opened in the editor automatically;
+its current buffer supplies the root text while explicitly referenced assets are fetched through the
+same scoped host authority on every regeneration. If that host authority is unavailable or denied,
+the previous preview stays in place; robotou does not silently substitute cache files as asset
+authority. A first request waits for an uncached host text file to finish opening in the editor before creating
+the web session. Remote preview permits are read-only and bounded. Closing a session cancels further asset reads and rejects late publication; a read already inside the host transport may finish before its result is discarded. They are not copy-back authority. Remote save conflicts remain owned by the editor workflow: use `remote overwrite` or `remote revert` in robotou rather than granting host-write authority to the browser.
+
+The following converter behavior describes **`file preview`**, not the script-enabled web preview:
+HTML is laid out by robotou without loading scripts, network resources or other local files. PDF uses
+`pdftotext -layout`, then `mutool`; Office text extraction uses `pandoc` or the `catdoc` family; archives
 are listed with `unzip`, `tar` or `bsdtar`; image headers show the kind, pixel size and byte size.
 Other binary files show what `file` says and a short hex dump. Output is cleaned of terminal control
 characters and limited to 8 MiB and 60 seconds for the whole conversion. Conversion runs on a
 remote workspace's host first; a configured converter is retried here before the built-ins. When
 the host has no suitable tool, robotou fetches the file (up to the normal 16 MiB open limit), tries
-this machine and says that it used a copy. Office files on Windows hosts are fetched for LibreOffice
-conversion here. Missing-tool messages name the useful packages and robotou never installs one.
+this machine and says that it used a copy. Missing-tool messages name the useful packages and robotou
+never installs one.
 
 User-only `config.toml` can put a converter before the built-ins. The key is the extension, the
 command is a list of words (not a shell line), and `{file}` is replaced inside each word:

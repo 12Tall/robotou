@@ -165,32 +165,72 @@ impl App {
             ));
             return;
         }
-        if let Some(target) = self.origin_editor() {
-            for path in &files {
-                let open = self
-                    .panes
-                    .values()
-                    .any(|pane| pane.open_text_line(path, 0).is_some());
-                if open {
-                    continue;
-                }
-                let mut ctx = Ctx::new();
-                if let Some(pane) = self.panes.get_mut(&target) {
-                    let arg = path.to_string_lossy().into_owned();
-                    pane.run_command("editor.open_path", &[arg], &mut ctx);
-                }
-                self.process_requests(ctx.take_requests());
-            }
-        }
+        let origin = self.origin_editor();
         let count = files.len();
         let renamed = std::mem::take(&mut self.lsp_rename);
-        let event = PaneEvent::Lsp(Arc::new(LspReply::WorkspaceEdit { edits }));
-        self.broadcast(&event);
+        if let Err(message) = self.apply_prepared_workspace_edit(&edits, origin) {
+            self.notify(message);
+            return;
+        }
         if renamed {
             self.notify(t!("renamed in {count} files — Ctrl+S to save each", count));
         } else {
             self.notify(t!("edited {count} files — Ctrl+S to save each", count));
         }
+    }
+
+    /// Admits every participating editor before any pane changes, then commits the prepared edit.
+    pub(crate) fn apply_prepared_workspace_edit(
+        &mut self,
+        edits: &robotou_core::FileEdits,
+        open_missing_in: Option<PaneId>,
+    ) -> Result<bool, String> {
+        let missing: Vec<PathBuf> = edits
+            .iter()
+            .filter(|(path, list)| {
+                !list.is_empty()
+                    && !self
+                        .panes
+                        .values()
+                        .any(|pane| pane.open_file_text(path).is_some())
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        let mut prepared = Vec::new();
+        for (id, pane) in &mut self.panes {
+            let open_missing = if Some(*id) == open_missing_in {
+                missing.as_slice()
+            } else {
+                &[]
+            };
+            if let Some(result) = pane.prepare_workspace_edit(edits, open_missing) {
+                match result {
+                    Ok(admission) => prepared.push((*id, admission)),
+                    Err(message) => {
+                        drop(prepared);
+                        let dirty = self.unsaved_paths();
+                        self.local_publication_gate
+                            .synchronize_dirty(dirty.iter().map(PathBuf::as_path));
+                        return Err(message);
+                    }
+                }
+            }
+        }
+        let mut changed = false;
+        let mut requests = Vec::new();
+        for (id, admission) in prepared {
+            let mut ctx = Ctx::new();
+            if let Some(result) = self
+                .panes
+                .get_mut(&id)
+                .and_then(|pane| pane.apply_prepared_workspace_edit(edits, admission, &mut ctx))
+            {
+                changed |= result?;
+            }
+            requests.extend(ctx.take_requests());
+        }
+        self.process_requests(requests);
+        Ok(changed)
     }
 
     /// Definitions: one jumps, several are listed. Usages are always listed.

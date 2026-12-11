@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="__ROBOTOU_LANGUAGE__">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <meta name="referrer" content="no-referrer">
+  <title data-i18n="robotou Preview">robotou Preview</title>
+  <link rel="stylesheet" href="/ui.css">
+  <script id="file-web-i18n" type="application/json" nonce="__ROBOTOU_SCRIPT_NONCE__">__ROBOTOU_I18N_JSON__</script>
+  <script nonce="__ROBOTOU_SCRIPT_NONCE__" src="/ui.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#document-main" data-i18n="Skip to document">Skip to document</a>
+  <div id="app" class="app" data-mode="split" data-document-kind="loading">
+    <header class="document-header" aria-labelledby="app-title">
+      <div class="brand-block">
+        <p class="eyebrow" data-i18n="robotou Preview">robotou Preview</p>
+        <h1 id="app-title" data-i18n="Document preview">Document preview</h1>
+      </div>
+      <div class="document-identity" aria-label="Document identity" data-i18n-aria-label="Document identity">
+        <span id="format-label" class="format-badge" data-i18n="Loading">Loading</span>
+        <span id="location-label" data-i18n="This machine">This machine</span>
+        <span aria-hidden="true">/</span>
+        <span id="workspace-label" data-i18n="Workspace">Workspace</span>
+        <span aria-hidden="true">/</span>
+        <span id="path-label" class="path-text">Opening document…</span>
+      </div>
+    </header>
+
+    <section class="toolbar" aria-label="Document controls" data-i18n-aria-label="Document controls">
+      <div id="view-tabs" class="view-tabs" role="tablist" aria-label="Document view">
+        <button id="source-tab" type="button" role="tab" aria-selected="false" aria-controls="source-panel" data-mode="source" data-i18n="Source code">Source</button>
+        <button id="split-tab" type="button" role="tab" aria-selected="true" aria-controls="document-main" data-mode="split" data-i18n="Split view">Split</button>
+        <button id="preview-tab" type="button" role="tab" aria-selected="false" aria-controls="preview-panel" data-mode="preview" data-i18n="Live preview">Preview</button>
+      </div>
+      <div class="toolbar-actions">
+        <button id="save-button" class="primary" type="button" disabled data-i18n="Save">Save</button>
+        <button id="refresh-button" type="button" disabled data-i18n="Refresh preview">Refresh preview</button>
+      </div>
+    </section>
+
+    <aside id="trust-banner" class="trust-banner" aria-label="Preview security notice" hidden>
+      <strong>Active content:</strong>
+      <span data-i18n="Content scripts can run and access the internet; they cannot control robotou.">Content scripts can run and access the internet; they cannot control robotou.</span>
+      <button id="resource-details-button" class="link-button" type="button" aria-expanded="false" aria-controls="resource-details" data-i18n="Resource details">Resource details</button>
+      <div id="resource-details" class="resource-details" hidden></div>
+    </aside>
+
+    <main id="document-main" class="document-main" tabindex="-1">
+      <section id="source-panel" class="source-panel" role="tabpanel" aria-labelledby="source-tab">
+        <div class="panel-heading">
+          <div>
+            <h2 data-i18n="Source code">Source code</h2>
+            <p id="source-description" data-i18n="Trusted text editor. Preview updates do not save the file.">Trusted text editor. Preview updates do not save the file.</p>
+          </div>
+          <span id="encoding-label" class="muted">UTF-8</span>
+        </div>
+        <label class="visually-hidden" for="source-editor" data-i18n="Document source">Document source</label>
+        <textarea id="source-editor" aria-describedby="source-description draft-status" spellcheck="false" autocomplete="off" disabled></textarea>
+      </section>
+
+      <section id="preview-panel" class="preview-panel" role="tabpanel" aria-labelledby="preview-tab" tabindex="-1">
+        <div class="panel-heading preview-heading">
+          <div>
+            <h2 id="preview-heading" data-i18n="Live preview">Live preview</h2>
+            <p id="preview-description" data-i18n="The preview runs in a separate, untrusted origin.">The preview runs in a separate, untrusted origin.</p>
+          </div>
+          <span id="preview-generation" class="muted"></span>
+        </div>
+        <div id="preview-stage" class="preview-stage" aria-busy="true">
+          <div id="preview-placeholder" class="placeholder" role="status" data-i18n="Loading preview…">Loading preview…</div>
+          <iframe id="preview-frame" title="Isolated document preview" data-i18n-title="Isolated document preview" referrerpolicy="no-referrer" hidden></iframe>
+        </div>
+      </section>
+
+    </main>
+
+    <footer class="status-bar" aria-label="Document status" data-i18n-aria-label="Document status">
+      <div class="status-copy">
+        <span id="save-status" class="status-badge" data-state="loading">Opening…</span>
+        <span id="draft-status" class="status-message" role="status" aria-live="polite">Connecting to the local preview service.</span>
+      </div>
+      <div class="footer-actions">
+        <button id="status-details-button" type="button" aria-expanded="false" aria-controls="status-details" data-i18n="Details">Details</button>
+        <button id="reconnect-button" type="button" hidden data-i18n="Reconnect and check status">Reconnect and check status</button>
+        <button id="close-button" type="button" data-i18n="Close">Close</button>
+      </div>
+      <div id="status-details" class="status-details" hidden></div>
+      <div id="epoch-conflict-actions" class="epoch-conflict-actions" hidden>
+        <button id="epoch-reload-button" type="button" data-i18n="Reload editor text">Reload editor text</button>
+        <button id="epoch-reapply-button" class="danger" type="button" data-i18n="Reapply browser draft">Reapply browser draft</button>
+      </div>
+    </footer>
+  </div>
+
+  <div id="conflict-backdrop" class="dialog-backdrop" hidden>
+    <section id="conflict-dialog" class="dialog" role="dialog" aria-modal="true" aria-labelledby="conflict-title" aria-describedby="conflict-description" data-conflict-kind="document-save">
+      <p class="eyebrow" data-i18n="Single-document save">Single-document save</p>
+      <h2 id="conflict-title" data-i18n="The destination changed">The destination changed</h2>
+      <p id="conflict-description" data-i18n="Your draft is kept. Overwrite applies only to the displayed document version.">Your draft is kept. Overwrite applies only to the displayed document version.</p>
+      <dl class="conflict-details">
+        <dt data-i18n="Document">Document</dt><dd id="conflict-path" class="path-text"></dd>
+        <dt data-i18n="Current destination">Current destination</dt><dd id="conflict-version"></dd>
+      </dl>
+      <p class="warning-text" data-i18n="Transfer apply-to-all choices never authorize this overwrite.">Transfer “apply to all” choices never authorize this overwrite.</p>
+      <div class="dialog-actions">
+        <button id="conflict-overwrite-button" class="danger" type="button" data-i18n="Overwrite this version">Overwrite this version</button>
+        <button id="conflict-skip-button" type="button" data-i18n="Skip">Skip</button>
+        <button id="conflict-cancel-button" type="button" autofocus data-i18n="Cancel">Cancel</button>
+      </div>
+    </section>
+  </div>
+
+  <div id="fatal-overlay" class="fatal-overlay" role="dialog" aria-modal="true" aria-labelledby="fatal-title" hidden>
+    <div class="fatal-card">
+      <h2 id="fatal-title" data-i18n="Preview session unavailable">Preview session unavailable</h2>
+      <p id="fatal-message" data-i18n="Reopen this document from robotou. Copy any unreceived draft first.">Reopen this document from robotou. Copy any unreceived draft first.</p>
+      <label for="fatal-draft" data-i18n="Preserved browser draft">Preserved browser draft</label>
+      <textarea id="fatal-draft" readonly></textarea>
+      <button id="fatal-copy-button" type="button" data-i18n="Copy preserved draft">Copy preserved draft</button>
+    </div>
+  </div>
+</body>
+</html>

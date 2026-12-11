@@ -158,7 +158,22 @@ impl App {
         let Some(pane) = self.panes.get(&self.focused_id()) else {
             return;
         };
+        let files = pane.kind() == robotou_core::PaneKind::Files;
         let mut items = pane.context_menu();
+        if files
+            && !items.iter().any(|item| {
+                matches!(
+                    item.command.0.as_str(),
+                    "file.preview_web" | "files.preview_web"
+                )
+            })
+        {
+            items.push(MenuItem {
+                key: "w".into(),
+                label: "Preview in web view".into(),
+                command: "files.preview_web".into(),
+            });
+        }
         let mut dimmed = Vec::new();
         if items.is_empty() {
             for tool in pane.toolbar() {

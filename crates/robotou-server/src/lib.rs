@@ -18,13 +18,17 @@ pub mod metrics;
 pub mod place;
 pub mod process;
 pub mod proto;
+pub mod scoped_files;
 pub mod stdio;
 pub mod window;
 
 pub use client::{Attached, Channel, ChannelEvent, Client, Incoming, KeptProcess, Process, Ran};
 pub use daemon::{default_shell, take_queries};
 pub use place::Place;
-pub use proto::{HostInfo, HostMetrics, SessionInfo, CAN_METRICS};
+pub use proto::{
+    HostInfo, HostMetrics, ScopedFileKind, ScopedIssueCode, ScopedListItem, ScopedListReply,
+    ScopedMetadata, ScopedMkdirReply, SessionInfo, CAN_METRICS, CAN_SCOPED_FILES,
+};
 
 #[cfg(test)]
 mod tests;

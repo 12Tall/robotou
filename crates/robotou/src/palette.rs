@@ -160,11 +160,8 @@ impl PaletteState {
 
     fn mark_value(&self, index: usize) -> Option<String> {
         let row = self.rows.get(index)?;
-        if row.path_folder {
-            return None;
-        }
         match (self.marking.kind, &row.action) {
-            (Some(MarkKind::PaletteFiles), Action::File(path)) => {
+            (Some(MarkKind::PaletteFiles), Action::File(path)) if !row.path_folder => {
                 Some(path.to_string_lossy().into_owned())
             }
             (Some(MarkKind::Uploads), _) if row.group == Group::Values => Some(row.label.clone()),
@@ -230,6 +227,25 @@ impl PaletteState {
             }
         }
         marked
+    }
+
+    fn marked_upload_args(&self) -> Option<Vec<String>> {
+        (self.marking.kind == Some(MarkKind::Uploads) && !self.marking.files.is_empty()).then(
+            || {
+                let overwrite = self.path_context.as_ref().is_some_and(|context| {
+                    fragment_words(&context.before)
+                        .iter()
+                        .any(|word| word.value == "--overwrite")
+                });
+                let mut args =
+                    Vec::with_capacity(self.marking.files.len() + usize::from(overwrite));
+                if overwrite {
+                    args.push("--overwrite".to_string());
+                }
+                args.extend(self.marked_with_active_last());
+                args
+            },
+        )
     }
 }
 
@@ -1035,15 +1051,9 @@ impl App {
                     return;
                 }
                 Some(MarkKind::Uploads) => {
-                    let overwrite = st
-                        .path_context
-                        .as_ref()
-                        .is_some_and(|context| context.before.contains("--overwrite"));
-                    let mut args = Vec::with_capacity(marked.len() + usize::from(overwrite));
-                    if overwrite {
-                        args.push("--overwrite".to_string());
-                    }
-                    args.extend(marked);
+                    let args = st
+                        .marked_upload_args()
+                        .expect("upload marks were checked above");
                     self.mode = Mode::Normal;
                     self.run_command("files.upload_many", args);
                     return;
@@ -1196,6 +1206,9 @@ impl App {
                 return;
             }
             KeyCode::Tab => self.fill_palette_row(&mut st),
+            KeyCode::Right if st.rows.get(st.selected).is_some_and(|row| row.path_folder) => {
+                self.fill_palette_row(&mut st);
+            }
             KeyCode::Up | KeyCode::BackTab if count > 0 => {
                 let from = st.selected;
                 st.selected = if st.path_unhighlighted {
@@ -1568,7 +1581,7 @@ fn path_argument(id: &str, rest: &str) -> Option<PathArgument> {
         source,
     };
     match id {
-        "editor.open" | "file.preview" | "file.open_outside" => {
+        "editor.open" | "file.preview" | "file.preview_web" | "file.open_outside" => {
             let typed = decoded(rest);
             let path_like = Path::new(&typed).is_absolute()
                 || typed.starts_with('~')
@@ -1847,12 +1860,115 @@ mod path_tests {
     #[test]
     fn preview_paths_complete_like_open_paths() {
         let open = path_argument("editor.open", "./docs/report.pdf");
-        assert_eq!(path_argument("file.preview", "./docs/report.pdf"), open);
-        assert_eq!(
-            path_argument("file.open_outside", "./docs/report.pdf"),
-            open
-        );
+        for id in ["file.preview", "file.preview_web", "file.open_outside"] {
+            assert_eq!(path_argument(id, "./docs/report.pdf"), open, "{id}");
+        }
         assert!(path_argument("file.preview", "report.pdf").is_none());
+        assert!(path_argument("file.preview_web", "report.pdf").is_none());
+    }
+
+    fn path_row(value: &str, folder: bool) -> Row {
+        Row {
+            group: Group::Values,
+            label: value.to_string(),
+            detail: String::new(),
+            key: String::new(),
+            path_folder: folder,
+            action: if folder {
+                Action::Fill(format!(">files upload {value}"))
+            } else {
+                Action::Line(format!("files upload {}", quote_arg(value)))
+            },
+        }
+    }
+
+    #[test]
+    fn upload_marks_accept_folder_file_spaced_and_option_like_values_only() {
+        let mut app = App::new_default();
+        let mut state = PaletteState::with_text(">files upload ");
+        state.marking.kind = Some(MarkKind::Uploads);
+        state.path_context = Some(PathContext {
+            head: "files upload ".into(),
+            before: "--overwrite ".into(),
+            typed: String::new(),
+            mark_files: true,
+        });
+        state.rows = vec![
+            path_row("folder/", true),
+            path_row("name with spaces.txt", false),
+            path_row("--option-like", false),
+            path_row("highlighted-but-unmarked.txt", false),
+        ];
+        app.mode = Mode::Palette(state);
+
+        app.handle_palette_key(KeyEvent::new(KeyCode::Insert, KeyModifiers::NONE));
+        app.handle_palette_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+        app.handle_palette_key(KeyEvent::new(KeyCode::Insert, KeyModifiers::NONE));
+
+        let Mode::Palette(state) = &app.mode else {
+            panic!("palette closed");
+        };
+        assert_eq!(state.marked_len(), 3);
+        assert_eq!(
+            state.marked_upload_args().unwrap(),
+            [
+                "--overwrite",
+                "folder/",
+                "name with spaces.txt",
+                "--option-like",
+            ]
+        );
+    }
+
+    #[test]
+    fn ordinary_file_palette_does_not_mark_folder_rows() {
+        let mut state = PaletteState::default();
+        state.marking.kind = Some(MarkKind::PaletteFiles);
+        state.rows = vec![Row {
+            group: Group::Files,
+            label: "folder".into(),
+            detail: String::new(),
+            key: String::new(),
+            path_folder: true,
+            action: Action::File(PathBuf::from("folder")),
+        }];
+
+        state.toggle_selected_mark();
+
+        assert_eq!(state.marked_len(), 0);
+        assert!(!state.row_is_marked(0));
+    }
+
+    #[test]
+    fn tab_and_right_enter_upload_folders_instead_of_marking_them() {
+        for key in [KeyCode::Tab, KeyCode::Right] {
+            let mut app = App::new_default();
+            let mut state = PaletteState::with_text(">files upload ");
+            state.rows = vec![path_row("folder/", true)];
+            state.marking.kind = Some(MarkKind::Uploads);
+            app.mode = Mode::Palette(state);
+
+            app.handle_palette_key(KeyEvent::new(key, KeyModifiers::NONE));
+
+            let Mode::Palette(state) = &app.mode else {
+                panic!("palette closed for {key:?}");
+            };
+            assert_eq!(state.text(), ">files upload folder/", "{key:?}");
+            assert_eq!(state.marked_len(), 0, "{key:?}");
+            assert!(state.path_unhighlighted, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn overwrite_path_parsing_keeps_quoted_and_option_like_names() {
+        let spaced = path_argument("files.upload", "--overwrite \"name with spaces\"").unwrap();
+        assert_eq!(spaced.before, "--overwrite ");
+        assert_eq!(spaced.typed, "name with spaces");
+        assert_eq!(spaced.source, PathSource::LocalCwd);
+
+        let option_like = path_argument("files.upload", "--not-a-flag").unwrap();
+        assert_eq!(option_like.before, "");
+        assert_eq!(option_like.typed, "--not-a-flag");
     }
 
     #[test]

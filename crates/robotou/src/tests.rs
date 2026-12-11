@@ -4770,7 +4770,7 @@ fn u_in_the_files_panel_uploads_the_file_typed_on_the_command_line() {
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     let uploaded = project.path().join("data.csv");
     let start = Instant::now();
-    while !status_text(&app).is_some_and(|s| s.starts_with("uploaded")) {
+    while !status_text(&app).is_some_and(|s| s.contains("1 copied, 0 skipped")) {
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "{:?}",
@@ -5593,4 +5593,634 @@ fn inputs_have_the_terminals_cursor() {
     press(&mut app, KeyCode::Char('f'), KeyModifiers::ALT);
     assert!(matches!(app.mode, Mode::Context(_)));
     assert_eq!(cursor(&mut app, 30), None, "a menu");
+}
+
+#[test]
+fn newly_split_editor_is_attached_to_the_app_publication_gate() {
+    let project = Fixture::new();
+    let file = project.root().join("new-pane.txt");
+    std::fs::write(&file, "saved\n").unwrap();
+    let mut app = App::new_with_root(&project.root());
+    app.split_focused(robotou_core::SplitDir::Right).unwrap();
+    app.open_file(file.clone());
+    app.execute("editor.insert_text", vec!["dirty ".into()])
+        .unwrap();
+    assert!(app.local_publication_gate.is_dirty(&file));
+    assert!(app.local_publication_gate.admit(&file).is_none());
+}
+
+#[test]
+fn workspace_edit_across_panes_is_admitted_before_either_pane_changes() {
+    let project = Fixture::new();
+    let first = project.root().join("first.txt");
+    let second = project.root().join("second.txt");
+    std::fs::write(&first, "first\n").unwrap();
+    std::fs::write(&second, "second\n").unwrap();
+    let mut app = App::new_with_root(&project.root());
+    app.open_file(first.clone());
+    app.split_focused(robotou_core::SplitDir::Right).unwrap();
+    app.open_file(second.clone());
+    let edit = |path: &std::path::Path, text: &str| {
+        (
+            path.to_path_buf(),
+            vec![robotou_core::TextEditC {
+                range: robotou_core::LspRange::new(
+                    robotou_core::LspPos::new(0, 0),
+                    robotou_core::LspPos::new(0, 0),
+                ),
+                text: text.into(),
+            }],
+        )
+    };
+    let first_epoch = app
+        .panes
+        .values()
+        .find_map(|pane| pane.open_file_edit_epoch(&first))
+        .unwrap();
+    let second_epoch = app
+        .panes
+        .values()
+        .find_map(|pane| pane.open_file_edit_epoch(&second))
+        .unwrap();
+    let locations: Vec<_> = app
+        .panes
+        .iter()
+        .filter(|(_, pane)| pane.kind() == PaneKind::Editor)
+        .map(|(id, pane)| (*id, pane.location()))
+        .collect();
+    let publication = app
+        .local_publication_gate
+        .admit(&second)
+        .expect("the clean second file can be published");
+    app.apply_workspace_edit(vec![edit(&first, "A "), edit(&second, "B ")]);
+    assert_eq!(
+        app.panes
+            .values()
+            .find_map(|pane| pane.open_file_text(&first)),
+        Some("first\n".into())
+    );
+    assert_eq!(
+        app.panes
+            .values()
+            .find_map(|pane| pane.open_file_text(&second)),
+        Some("second\n".into())
+    );
+    assert_eq!(
+        app.panes
+            .values()
+            .find_map(|pane| pane.open_file_edit_epoch(&first)),
+        Some(first_epoch)
+    );
+    assert_eq!(
+        app.panes
+            .values()
+            .find_map(|pane| pane.open_file_edit_epoch(&second)),
+        Some(second_epoch)
+    );
+    for (id, location) in locations {
+        assert_eq!(app.panes[&id].location(), location);
+    }
+    assert!(!app.local_publication_gate.is_dirty(&first));
+    assert!(!app.local_publication_gate.is_dirty(&second));
+
+    drop(publication);
+    app.apply_workspace_edit(vec![edit(&first, "A "), edit(&second, "B ")]);
+    assert_eq!(
+        app.panes
+            .values()
+            .find_map(|pane| pane.open_file_text(&first)),
+        Some("A first\n".into())
+    );
+    assert_eq!(
+        app.panes
+            .values()
+            .find_map(|pane| pane.open_file_text(&second)),
+        Some("B second\n".into())
+    );
+    assert_eq!(
+        app.panes
+            .values()
+            .filter(|pane| pane.open_file_text(&first).is_some())
+            .count(),
+        1
+    );
+    assert_eq!(
+        app.panes
+            .values()
+            .filter(|pane| pane.open_file_text(&second).is_some())
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn workspace_edit_drops_earlier_admission_when_a_later_target_is_refused() {
+    let project = Fixture::new();
+    let first = project.root().join("first.txt");
+    let second = project.root().join("second.txt");
+    std::fs::write(&first, "first\n").unwrap();
+    std::fs::write(&second, "second\n").unwrap();
+    let mut app = App::new_with_root(&project.root());
+    app.open_file(first.clone());
+    app.open_file(second.clone());
+    let edit = |path: &std::path::Path, text: &str| {
+        (
+            path.to_path_buf(),
+            vec![robotou_core::TextEditC {
+                range: robotou_core::LspRange::new(
+                    robotou_core::LspPos::new(0, 0),
+                    robotou_core::LspPos::new(0, 0),
+                ),
+                text: text.into(),
+            }],
+        )
+    };
+    let first_epoch = app
+        .panes
+        .values()
+        .find_map(|pane| pane.open_file_edit_epoch(&first))
+        .unwrap();
+    let publication = app.local_publication_gate.admit(&second).unwrap();
+    app.apply_workspace_edit(vec![edit(&first, "A "), edit(&second, "B ")]);
+    assert_eq!(
+        app.panes
+            .values()
+            .find_map(|pane| pane.open_file_text(&first)),
+        Some("first\n".into())
+    );
+    assert_eq!(
+        app.panes
+            .values()
+            .find_map(|pane| pane.open_file_edit_epoch(&first)),
+        Some(first_epoch)
+    );
+    assert!(!app.local_publication_gate.is_dirty(&first));
+    drop(publication);
+    app.apply_workspace_edit(vec![edit(&first, "A "), edit(&second, "B ")]);
+    assert_eq!(
+        app.panes
+            .values()
+            .find_map(|pane| pane.open_file_text(&first)),
+        Some("A first\n".into())
+    );
+}
+
+#[test]
+fn workspace_edit_staging_failure_changes_nothing_and_can_retry() {
+    let project = Fixture::new();
+    let open = project.root().join("open.txt");
+    let staged = project.root().join("staged.txt");
+    let missing = project.root().join("missing.txt");
+    std::fs::write(&open, "open\n").unwrap();
+    std::fs::write(&staged, "staged\n").unwrap();
+    let mut app = App::new_with_root(&project.root());
+    app.open_file(open.clone());
+    let origin = app
+        .panes
+        .iter()
+        .find_map(|(id, pane)| pane.open_file_text(&open).is_some().then_some(*id))
+        .unwrap();
+    let location = app.panes[&origin].location();
+    let epoch = app.panes[&origin].open_file_edit_epoch(&open).unwrap();
+    let edit = |path: &std::path::Path, text: &str| {
+        (
+            path.to_path_buf(),
+            vec![robotou_core::TextEditC {
+                range: robotou_core::LspRange::new(
+                    robotou_core::LspPos::new(0, 0),
+                    robotou_core::LspPos::new(0, 0),
+                ),
+                text: text.into(),
+            }],
+        )
+    };
+    let edits = vec![edit(&open, "A "), edit(&staged, "B "), edit(&missing, "C ")];
+    app.apply_workspace_edit(edits.clone());
+    assert_eq!(app.panes[&origin].location(), location);
+    assert_eq!(app.panes[&origin].open_file_edit_epoch(&open), Some(epoch));
+    assert_eq!(
+        app.panes[&origin].open_file_text(&open),
+        Some("open\n".into())
+    );
+    assert!(app.panes[&origin].open_file_text(&staged).is_none());
+    assert!(app.panes[&origin].open_file_text(&missing).is_none());
+    assert!(!app.local_publication_gate.is_dirty(&open));
+    assert!(!app.local_publication_gate.is_dirty(&staged));
+    assert!(!app.local_publication_gate.is_dirty(&missing));
+    let message = status_text(&app).unwrap();
+    assert!(
+        message.contains(&missing.display().to_string()),
+        "{message}"
+    );
+    assert!(!message.contains("edited 3 files"), "{message}");
+
+    std::fs::write(&missing, "missing\n").unwrap();
+    app.apply_workspace_edit(edits);
+    assert_eq!(
+        status_text(&app),
+        Some("edited 3 files — Ctrl+S to save each")
+    );
+    assert_eq!(
+        app.panes[&origin].open_file_text(&open),
+        Some("A open\n".into())
+    );
+    assert_eq!(
+        app.panes[&origin].open_file_text(&staged),
+        Some("B staged\n".into())
+    );
+    assert_eq!(
+        app.panes[&origin].open_file_text(&missing),
+        Some("C missing\n".into())
+    );
+}
+
+#[test]
+fn editor_opened_into_a_stack_is_attached_to_the_app_publication_gate() {
+    let project = Fixture::new();
+    let file = project.root().join("stack-pane.txt");
+    std::fs::write(&file, "saved\n").unwrap();
+    let mut app = App::new_with_root(&project.root());
+    app.open_in_stack(crate::panes::make_pane(
+        &PaneKind::Editor,
+        &serde_json::Value::Null,
+    ));
+    app.open_file(file.clone());
+    app.execute("editor.insert_text", vec!["dirty ".into()])
+        .unwrap();
+    assert!(app.local_publication_gate.is_dirty(&file));
+    assert!(app.local_publication_gate.admit(&file).is_none());
+}
+
+#[test]
+fn restored_session_editor_refuses_a_clean_edit_during_publication_before_poll() {
+    let project = Fixture::new();
+    let file = project.root().join("restored.txt");
+    std::fs::write(&file, "saved\n").unwrap();
+    let mut saved = App::new_with_root(&project.root());
+    saved.open_file(file.clone());
+    let session = saved.capture();
+
+    let mut app = App::new_with_root(&project.root());
+    app.apply_session(session);
+    let publication = app
+        .local_publication_gate
+        .admit(&file)
+        .expect("clean restored file can be published");
+    let started = Instant::now();
+    app.execute("editor.insert_text", vec!["blocked ".into()])
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        status_text(&app),
+        Some("file publication is finishing; try editing again")
+    );
+    assert!(!app.local_publication_gate.is_dirty(&file));
+
+    drop(publication);
+    app.execute("editor.insert_text", vec!["dirty ".into()])
+        .unwrap();
+    assert!(app.local_publication_gate.is_dirty(&file));
+}
+
+#[test]
+fn fallback_editor_refuses_a_clean_edit_during_publication_before_poll() {
+    let project = Fixture::new();
+    let file = project.root().join("fallback.txt");
+    std::fs::write(&file, "saved\n").unwrap();
+    let mut app = App::new_with_root(&project.root());
+    let old = app.focused_id();
+    app.panes.insert(
+        old,
+        crate::panes::make_pane(&PaneKind::GitHistory, &serde_json::Value::Null),
+    );
+    app.execute("pane.close", Vec::new()).unwrap();
+    assert_eq!(app.focused_kind(), PaneKind::Editor);
+    app.open_file(file.clone());
+
+    let publication = app
+        .local_publication_gate
+        .admit(&file)
+        .expect("clean fallback file can be published");
+    let started = Instant::now();
+    app.execute("editor.insert_text", vec!["blocked ".into()])
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        status_text(&app),
+        Some("file publication is finishing; try editing again")
+    );
+    assert!(!app.local_publication_gate.is_dirty(&file));
+
+    drop(publication);
+    app.execute("editor.insert_text", vec!["dirty ".into()])
+        .unwrap();
+    assert!(app.local_publication_gate.is_dirty(&file));
+}
+
+#[test]
+fn transfer_reservation_blocks_other_pane_save_and_unmarked_subtree_move_delete() {
+    use robotou_core::workspace_fs::RelPath;
+    use robotou_core::{
+        Request, TransferCollisionPolicy, TransferDestinationIntent, TransferOperation,
+        TransferRequest, TransferRequestId,
+    };
+
+    let project = Fixture::new();
+    let root = project.root();
+    let main = root.join("src/main.rs");
+    let original = std::fs::read_to_string(&main).unwrap();
+    let mut app = App::new_with_root(&root);
+    app.open_file(main.clone());
+    app.execute("editor.insert_text", vec!["// blocked save\n".into()])
+        .unwrap();
+    app.process_requests(vec![Request::StartTransfer(TransferRequest {
+        id: TransferRequestId(90),
+        workspace_generation: app.workspace_generation,
+        mark_generation: None,
+        collision_policy: TransferCollisionPolicy::Ask,
+        operation: TransferOperation::Download {
+            sources: vec![RelPath::parse("README.md").unwrap()],
+            destination: main.clone(),
+            intent: TransferDestinationIntent::ExactFile,
+        },
+    })]);
+    let started = Instant::now();
+    while !matches!(app.mode, Mode::TransferConfirm(_)) {
+        app.tick();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let Mode::TransferConfirm(conflict) = &app.mode else {
+        unreachable!()
+    };
+    assert!(
+        !conflict.overwrite_allowed(),
+        "the typed nested editor path must disable overwrite of that exact destination"
+    );
+    assert!(app.transfer_reserves_local_path(&main));
+    assert!(app.transfer_reserves_local_path(&root.join("src")));
+
+    app.execute("editor.save", Vec::new()).unwrap();
+    assert_eq!(status_text(&app), Some("wait for the transfer to finish"));
+    assert_eq!(std::fs::read_to_string(&main).unwrap(), original);
+
+    app.execute(
+        "files.move",
+        vec!["src".into(), "--into".into(), "target".into()],
+    )
+    .unwrap();
+    assert_eq!(status_text(&app), Some("wait for the transfer to finish"));
+    assert!(root.join("src").is_dir());
+    assert!(!root.join("target/src").exists());
+
+    app.execute(
+        "files.delete_now",
+        vec![root.join("src").display().to_string()],
+    )
+    .unwrap();
+    assert_eq!(status_text(&app), Some("wait for the transfer to finish"));
+    assert!(main.is_file());
+
+    let mut files = robotou_files::FilesPane::new(&root);
+    assert!(files.wait_idle(Duration::from_secs(10)));
+    files.reveal(root.join("src"));
+    assert!(files.wait_idle(Duration::from_secs(10)));
+    let mut ctx = robotou_core::Ctx::new();
+    robotou_core::Pane::handle_key(
+        &mut files,
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        &mut ctx,
+    );
+    app.process_requests(ctx.take_requests());
+    app.panes.insert(app.docks.files, Box::new(files));
+    app.execute("files.move_prompt", Vec::new()).unwrap();
+    app.execute("files.move_marked", vec!["target".into()])
+        .unwrap();
+    assert_eq!(status_text(&app), Some("wait for the transfer to finish"));
+    assert!(root.join("src").is_dir());
+    assert!(!root.join("target/src").exists());
+
+    app.stop_active_transfer();
+    let started = Instant::now();
+    while app.transfer_running() {
+        app.tick();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn app_folder_transfer_conflicts_apply_all_cancel_and_summary_are_exact() {
+    use robotou_core::workspace_fs::RelPath;
+    use robotou_core::{
+        Request, TransferCollisionPolicy, TransferOperation, TransferRequest, TransferRequestId,
+    };
+    use std::os::unix::fs::symlink;
+
+    fn start(app: &mut App, source: PathBuf) {
+        app.process_requests(vec![Request::StartTransfer(TransferRequest {
+            id: TransferRequestId(1),
+            workspace_generation: app.workspace_generation,
+            mark_generation: None,
+            collision_policy: TransferCollisionPolicy::Ask,
+            operation: TransferOperation::Upload {
+                sources: vec![source],
+                destination: RelPath::root(),
+            },
+        })]);
+    }
+
+    fn wait_for_conflict(app: &mut App) {
+        let start = Instant::now();
+        while !matches!(app.mode, Mode::TransferConfirm(_)) {
+            app.tick();
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "conflict did not appear"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let Mode::TransferConfirm(state) = &app.mode else {
+            unreachable!()
+        };
+        assert_eq!(
+            state.focus(),
+            crate::transfer_confirm::TransferConfirmFocus::Cancel
+        );
+        assert!(!state.apply_to_all());
+    }
+
+    fn wait_done(app: &mut App) -> Arc<robotou_core::TransferStatus> {
+        let start = Instant::now();
+        loop {
+            app.tick();
+            if let Some(status) = app.last_transfer_status() {
+                return status;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "transfer did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn fixture(two_conflicts: bool) -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
+        let source_parent = tempfile::tempdir().unwrap();
+        let source = source_parent.path().join("tree");
+        std::fs::create_dir_all(source.join("nested")).unwrap();
+        std::fs::create_dir_all(source.join(".git")).unwrap();
+        std::fs::write(source.join("a.txt"), "new-a").unwrap();
+        if two_conflicts {
+            std::fs::write(source.join("b.txt"), "new-b").unwrap();
+        }
+        std::fs::write(source.join("nested/z.txt"), "nested").unwrap();
+        std::fs::write(source.join(".git/config"), "secret").unwrap();
+        symlink("a.txt", source.join("link.txt")).unwrap();
+
+        let destination = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(destination.path().join("tree")).unwrap();
+        std::fs::write(destination.path().join("tree/a.txt"), "old-a").unwrap();
+        if two_conflicts {
+            std::fs::write(destination.path().join("tree/b.txt"), "old-b").unwrap();
+        }
+        (source_parent, destination, source)
+    }
+
+    // Skip leaves the conflict untouched and copies the independent nested file.
+    {
+        let (_source_parent, destination, source) = fixture(false);
+        let mut app = App::new_with_root(destination.path());
+        start(&mut app, source);
+        wait_for_conflict(&mut app);
+        press(&mut app, KeyCode::BackTab, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let status = wait_done(&mut app);
+        assert_eq!((status.counts.copied, status.counts.skipped), (1, 1));
+        assert_eq!(
+            std::fs::read_to_string(destination.path().join("tree/a.txt")).unwrap(),
+            "old-a"
+        );
+        assert_eq!(
+            std::fs::read_to_string(destination.path().join("tree/nested/z.txt")).unwrap(),
+            "nested"
+        );
+        assert!(!destination.path().join("tree/.git").exists());
+        assert!(!destination.path().join("tree/link.txt").exists());
+        let details = status.message.as_deref().unwrap_or_default();
+        assert!(
+            details.contains("1 .git") && details.contains("1 link/junction"),
+            "{details}"
+        );
+    }
+
+    // Overwrite once replaces the shown version.
+    {
+        let (_source_parent, destination, source) = fixture(false);
+        let mut app = App::new_with_root(destination.path());
+        start(&mut app, source);
+        wait_for_conflict(&mut app);
+        press(&mut app, KeyCode::BackTab, KeyModifiers::NONE);
+        press(&mut app, KeyCode::BackTab, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let status = wait_done(&mut app);
+        assert_eq!((status.counts.copied, status.counts.skipped), (2, 0));
+        assert_eq!(
+            std::fs::read_to_string(destination.path().join("tree/a.txt")).unwrap(),
+            "new-a"
+        );
+    }
+
+    // Apply-to-all overwrite resolves both conflicts without opening a second box.
+    {
+        let (_source_parent, destination, source) = fixture(true);
+        let mut app = App::new_with_root(destination.path());
+        start(&mut app, source);
+        wait_for_conflict(&mut app);
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let status = wait_done(&mut app);
+        assert_eq!((status.counts.copied, status.counts.skipped), (3, 0));
+        assert_eq!(
+            std::fs::read_to_string(destination.path().join("tree/a.txt")).unwrap(),
+            "new-a"
+        );
+        assert_eq!(
+            std::fs::read_to_string(destination.path().join("tree/b.txt")).unwrap(),
+            "new-b"
+        );
+    }
+
+    // Cancel is initially focused, starts no conflicting file, and accounts all files.
+    {
+        let (_source_parent, destination, source) = fixture(false);
+        let mut app = App::new_with_root(destination.path());
+        start(&mut app, source);
+        wait_for_conflict(&mut app);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let status = wait_done(&mut app);
+        assert_eq!(
+            (
+                status.counts.total,
+                status.counts.copied,
+                status.counts.skipped,
+                status.counts.failed,
+                status.counts.not_started,
+            ),
+            (2, 0, 0, 0, 2)
+        );
+        assert!(status.counts.is_complete());
+        assert_eq!(
+            std::fs::read_to_string(destination.path().join("tree/a.txt")).unwrap(),
+            "old-a"
+        );
+        assert!(!destination.path().join("tree/nested/z.txt").exists());
+    }
+
+    // The same App path also downloads a whole workspace folder into a local container.
+    {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(workspace.path().join("from/nested")).unwrap();
+        std::fs::write(workspace.path().join("from/nested/file.txt"), "downloaded").unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let mut app = App::new_with_root(workspace.path());
+        app.process_requests(vec![Request::StartTransfer(TransferRequest {
+            id: TransferRequestId(2),
+            workspace_generation: app.workspace_generation,
+            mark_generation: None,
+            collision_policy: TransferCollisionPolicy::Ask,
+            operation: TransferOperation::Download {
+                sources: vec![RelPath::parse("from").unwrap()],
+                destination: destination.path().to_path_buf(),
+                intent: robotou_core::TransferDestinationIntent::Container,
+            },
+        })]);
+        let status = wait_done(&mut app);
+        assert_eq!((status.counts.copied, status.counts.failed), (1, 0));
+        assert_eq!(
+            std::fs::read_to_string(destination.path().join("from/nested/file.txt")).unwrap(),
+            "downloaded"
+        );
+    }
+
+    // Quitting while a conflict is open asks first, requests a boundary stop, and does not exit
+    // until the transfer has settled.
+    {
+        let (_source_parent, destination, source) = fixture(false);
+        let mut app = App::new_with_root(destination.path());
+        start(&mut app, source);
+        wait_for_conflict(&mut app);
+        app.execute("app.quit", Vec::new()).unwrap();
+        assert!(matches!(app.mode, Mode::Confirm(_)));
+        assert!(!app.quit);
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(!app.quit);
+        let status = wait_done(&mut app);
+        assert_eq!(status.counts.not_started, 2);
+        app.execute("app.quit", Vec::new()).unwrap();
+        assert!(app.quit);
+    }
 }

@@ -232,44 +232,47 @@ impl EditorPane {
     }
 
     /// Replaces the current match and moves on to the next one. One undo step.
-    fn replace_current(&mut self) {
+    fn replace_current(&mut self) -> Result<bool, crate::buffer::EditRefused> {
         if self.active_read_only() {
-            return;
+            return Ok(false);
         }
         self.refresh_matches();
         let Some(index) = self.current_match() else {
-            return;
+            return Ok(false);
         };
         let Some(range) = self.find.matches.get(index).cloned() else {
-            return;
+            return Ok(false);
         };
         let Ok(Some(matcher)) = Matcher::new(&self.find.query, self.find.regex) else {
-            return;
+            return Ok(false);
         };
         let Some(buf) = self.buffers.get_mut(self.active) else {
-            return;
+            return Ok(false);
         };
         let text = buf.rope.to_string();
         let replacements = matcher.replacements(&text, &self.find.replacement);
         if replacements.len() != self.find.matches.len() {
-            return;
+            return Ok(false);
         }
         let new = replacements[index].1.clone();
-        buf.replace_char_ranges(&[(range, new)]);
-        self.find_step(true);
+        let changed = buf.replace_char_ranges(&[(range, new)])?;
+        if changed {
+            self.find_step(true);
+        }
+        Ok(changed)
     }
 
     /// Replaces every match in one undo step. Returns how many were replaced.
-    fn replace_all(&mut self) -> usize {
+    fn replace_all(&mut self) -> Result<usize, crate::buffer::EditRefused> {
         if self.active_read_only() {
-            return 0;
+            return Ok(0);
         }
         self.refresh_matches();
         let Ok(Some(matcher)) = Matcher::new(&self.find.query, self.find.regex) else {
-            return 0;
+            return Ok(0);
         };
         let Some(buf) = self.buffers.get_mut(self.active) else {
-            return 0;
+            return Ok(0);
         };
         let text = buf.rope.to_string();
         let edits: Vec<(Range<usize>, String)> = matcher
@@ -282,8 +285,8 @@ impl EditorPane {
                 )
             })
             .collect();
-        buf.replace_char_ranges(&edits);
-        edits.len()
+        buf.replace_char_ranges(&edits)?;
+        Ok(edits.len())
     }
 
     /// Changes the query or the replacement after a typed char or backspace.
@@ -317,15 +320,21 @@ impl EditorPane {
             }
             KeyCode::Enter if ctrl && alt => {
                 if self.find.replace_mode {
-                    let count = self.replace_all();
-                    ctx.notify(t!("replaced {count} occurrence(s)", count));
+                    match self.replace_all() {
+                        Ok(count) => ctx.notify(t!("replaced {count} occurrence(s)", count)),
+                        Err(_) => {
+                            ctx.notify(t!("file publication is finishing; try editing again"))
+                        }
+                    }
                 }
                 Handled::Yes
             }
             KeyCode::Enter
                 if self.find.replace_mode && self.find.field == Field::Replace && !shift =>
             {
-                self.replace_current();
+                if self.replace_current().is_err() {
+                    ctx.notify(t!("file publication is finishing; try editing again"));
+                }
                 Handled::Yes
             }
             KeyCode::Enter => {

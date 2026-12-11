@@ -1201,6 +1201,7 @@ impl App {
             "agent.remote_mode",
             vec![format!("{destination}:{root}"), os.to_string()],
         );
+        self.file_web.retire_workspace();
         self.workspace_changed();
         self.remote.workspace = Some(RemoteWorkspace {
             destination: destination.to_string(),
@@ -1670,6 +1671,7 @@ impl App {
         }
         match self.remote.workspace.take() {
             Some(mut ws) => {
+                self.file_web.retire_workspace();
                 self.workspace_changed();
                 self.tell_sql_panes(false);
                 let _ = self.run_agent_command("agent.remote_mode", Vec::new());

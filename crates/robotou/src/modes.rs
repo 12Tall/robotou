@@ -35,6 +35,8 @@ pub enum Mode {
     HostKey(crate::ssh_password::HostKeyState),
     /// The confirm box asks before a risky action.
     Confirm(crate::confirm::ConfirmState),
+    /// A recursive transfer is waiting for an overwrite/skip/cancel decision.
+    TransferConfirm(crate::transfer_confirm::TransferConfirmState),
     /// The list of running jobs.
     Jobs(crate::jobs::JobsState),
     /// The upward host monitor telemetry detail card.
@@ -54,7 +56,7 @@ impl Mode {
             Mode::Workspaces(_) => "WORKSPACES",
             Mode::Password(_) => "PASSWORD",
             Mode::HostKey(_) => "HOST KEY",
-            Mode::Confirm(_) => "CONFIRM",
+            Mode::Confirm(_) | Mode::TransferConfirm(_) => "CONFIRM",
             Mode::Jobs(_) => "JOBS",
             Mode::Metrics(_) => "MONITOR",
         }
@@ -106,6 +108,14 @@ impl Mode {
                     ("←→", "choose"),
                     ("Enter", "press the chosen button"),
                     ("Esc", "cancel"),
+                ]
+            }
+            Mode::TransferConfirm(_) => {
+                return vec![
+                    ("Tab", "choose"),
+                    ("Space", "toggle / press"),
+                    ("Enter", "press the chosen button"),
+                    ("Esc", "cancel transfer"),
                 ]
             }
             Mode::HostPicker(st) if st.open_workspace => vec![("Enter", "choose its folder")],

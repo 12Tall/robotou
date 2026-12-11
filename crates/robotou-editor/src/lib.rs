@@ -10,6 +10,7 @@ pub mod search;
 mod snippet;
 mod tabs;
 mod view;
+pub mod web_edit;
 
 pub use view::WELCOME_ACTIONS;
 
@@ -70,11 +71,17 @@ fn cursor_position(buf: &Buffer) -> String {
     text
 }
 
+pub(crate) struct PreparedWorkspaceEdit {
+    admissions: Vec<buffer::DirtyTransition>,
+    unopened: Vec<Buffer>,
+}
+
 /// The editor pane: a list of open buffers, one of them active.
 pub struct EditorPane {
     /// An embedding pane owns a single draft, so no file-tab controls are shown.
     embedded: bool,
     buffers: Vec<Buffer>,
+    dirty_path_hook: Option<robotou_core::DirtyPathHook>,
     active: usize,
     clipboard: Clipboard,
     /// The find and replace bar and its matches.
@@ -127,6 +134,8 @@ pub struct EditorPane {
     /// Files of the session that could not be asked for, since no server answered: kept for the
     /// next start.
     unopened: Vec<SavedFile>,
+    /// Opaque document bindings and version-bound save decisions for web previews.
+    web_edit: web_edit::WebEditState,
 }
 
 /// Gives the completion candidates of a draft: called with its text and the cursor's byte
@@ -159,6 +168,7 @@ impl EditorPane {
         EditorPane {
             embedded: false,
             buffers: Vec::new(),
+            dirty_path_hook: None,
             active: 0,
             clipboard,
             find: FindState::default(),
@@ -188,6 +198,7 @@ impl EditorPane {
             actions_content: robotou_core::scrollbar::ScrollContent::new(),
             rename: None,
             completer: None,
+            web_edit: web_edit::WebEditState::default(),
         }
     }
 
@@ -263,9 +274,30 @@ impl EditorPane {
         self.active_buffer().is_some_and(|b| b.read_only)
     }
 
-    /// Refuses an edit on a read-only buffer. The first refusal says so in the status line.
-    /// Returns true when the edit must not happen.
-    fn refuse_edit(&mut self, ctx: &mut Ctx) -> bool {
+    /// Starts one operation-scoped edit admission, or reports why the edit must not happen.
+    fn edit_admission(&mut self, ctx: &mut Ctx) -> Option<buffer::DirtyTransition> {
+        if self.active_read_only() {
+            if !self.read_only_warned {
+                self.read_only_warned = true;
+                ctx.notify(t!("read-only"));
+            }
+            return None;
+        }
+        match self
+            .buffers
+            .get_mut(self.active)
+            .map(Buffer::request_dirty_transition)
+        {
+            Some(Ok(admission)) => Some(admission),
+            Some(Err(_)) => {
+                ctx.notify(t!("file publication is finishing; try editing again"));
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn refuse_read_only(&mut self, ctx: &mut Ctx) -> bool {
         if !self.active_read_only() {
             return false;
         }
@@ -371,6 +403,8 @@ impl EditorPane {
         let old = &self.buffers[index];
         fresh.remote_copy = old.remote_copy;
         fresh.read_only = old.read_only;
+        fresh.inherit_reload_identity(old);
+        fresh.set_dirty_path_hook(self.dirty_path_hook.clone());
         let last = fresh.line_count().saturating_sub(1);
         fresh.cursor = (old.cursor.0.min(last), 0);
         fresh.scroll = (old.scroll.0.min(last), 0);
@@ -396,7 +430,7 @@ impl EditorPane {
         };
         let buffer = &mut self.buffers[index];
         if buffer.rope == on_disk.as_str() {
-            buffer.take_from_disk(&on_disk, version);
+            let _ = buffer.take_from_disk(&on_disk, version);
             self.disk_warned.remove(path);
             return;
         }
@@ -424,32 +458,44 @@ impl EditorPane {
         }
     }
 
-    /// The writable buffer for an agent change, opening or creating it when needed.
-    fn agent_buffer(&mut self, path: &Path) -> Result<usize, String> {
-        let index = match self.buffers.iter().position(|b| {
-            b.path
+    /// A writable buffer candidate for an agent change, without changing pane state.
+    fn agent_buffer_candidate(&self, path: &Path) -> Result<(Option<usize>, Buffer), String> {
+        if let Some(index) = self.buffers.iter().position(|buffer| {
+            buffer
+                .path
                 .as_deref()
-                .is_some_and(|p| robotou_core::same_file(p, path))
+                .is_some_and(|open| robotou_core::same_file(open, path))
         }) {
-            Some(index) => index,
-            None => {
-                let buffer = match Buffer::open(path) {
-                    Ok(buffer) => buffer,
-                    Err(buffer::OpenError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                        Buffer::from_text(Some(path.to_path_buf()), "")
-                    }
-                    Err(err) => {
-                        return Err(t!("cannot open {name}: {err}", name = path.display(), err))
-                    }
-                };
-                self.insert_after_active(buffer);
-                self.active
+            if self.buffers[index].read_only {
+                return Err(t!("{path} is read-only", path = path.display()));
+            }
+            return Ok((Some(index), Buffer::untitled()));
+        }
+        let buffer = match Buffer::open(path) {
+            Ok(buffer) => buffer,
+            Err(buffer::OpenError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                Buffer::from_text(Some(path.to_path_buf()), "")
+            }
+            Err(error) => {
+                return Err(t!(
+                    "cannot open {name}: {err}",
+                    name = path.display(),
+                    err = error
+                ))
             }
         };
-        if self.buffers[index].read_only {
-            return Err(t!("{path} is read-only", path = path.display()));
-        }
-        Ok(index)
+        Ok((None, buffer))
+    }
+
+    fn insert_agent_buffer(&mut self, buffer: Buffer) -> usize {
+        let at = if self.buffers.is_empty() {
+            0
+        } else {
+            self.active + 1
+        };
+        self.buffers.insert(at, buffer);
+        self.active = at;
+        at
     }
 
     /// Applies an agent's exact edit to the text that is current when the editor opens the file.
@@ -461,8 +507,11 @@ impl EditorPane {
         changed: &[usize],
         ctx: &mut Ctx,
     ) -> Result<(String, String), String> {
-        let index = self.agent_buffer(path)?;
-        let old = self.buffers[index].rope.to_string();
+        let (index, candidate) = self.agent_buffer_candidate(path)?;
+        let old = index.map_or_else(
+            || candidate.rope.to_string(),
+            |index| self.buffers[index].rope.to_string(),
+        );
         let count = old.matches(old_text).count();
         if count != 1 {
             return Err(format!(
@@ -485,31 +534,57 @@ impl EditorPane {
         changed: &[usize],
         ctx: &mut Ctx,
     ) -> Result<(), String> {
-        let index = self.agent_buffer(path)?;
-        // The servers must see the text that is written, so the pending edits go first.
+        let (existing, mut candidate) = self.agent_buffer_candidate(path)?;
+        let old: Vec<char> = existing.map_or_else(
+            || candidate.rope.to_string().chars().collect(),
+            |index| self.buffers[index].rope.to_string().chars().collect(),
+        );
+        let new: Vec<char> = text.chars().collect();
+        if old == new {
+            let index = existing.unwrap_or_else(|| {
+                candidate.set_dirty_path_hook(self.dirty_path_hook.clone());
+                self.insert_agent_buffer(candidate)
+            });
+            self.buffers[index].flash_lines(changed.to_vec());
+            return Ok(());
+        }
+        let shortest = old.len().min(new.len());
+        let prefix = (0..shortest).take_while(|&i| old[i] == new[i]).count();
+        let suffix = (0..shortest - prefix)
+            .take_while(|&i| old[old.len() - 1 - i] == new[new.len() - 1 - i])
+            .count();
+        let old_end = old.len() - suffix;
+        let new_end = new.len() - suffix;
+        let piece: String = new[prefix..new_end].iter().collect();
+        let (index, _admission) = match existing {
+            Some(index) => {
+                let admission = self.buffers[index]
+                    .request_dirty_transition()
+                    .map_err(|_| t!("file publication is finishing; try editing again"))?;
+                (index, admission)
+            }
+            None => {
+                candidate.set_dirty_path_hook(self.dirty_path_hook.clone());
+                let admission = candidate
+                    .request_dirty_transition()
+                    .map_err(|_| t!("file publication is finishing; try editing again"))?;
+                (self.insert_agent_buffer(candidate), admission)
+            }
+        };
+        // Admission precedes flushing too: a refused agent operation leaves pending LSP changes
+        // untouched. The successful replacement itself reuses this admission.
         self.flush_lsp(ctx);
         let buf = &mut self.buffers[index];
-        let old: Vec<char> = buf.rope.to_string().chars().collect();
-        let new: Vec<char> = text.chars().collect();
-        if old != new {
-            let shortest = old.len().min(new.len());
-            let prefix = (0..shortest).take_while(|&i| old[i] == new[i]).count();
-            let suffix = (0..shortest - prefix)
-                .take_while(|&i| old[old.len() - 1 - i] == new[new.len() - 1 - i])
-                .count();
-            let old_end = old.len() - suffix;
-            let new_end = new.len() - suffix;
-            let piece: String = new[prefix..new_end].iter().collect();
-            buf.replace_char_ranges(&[(prefix..old_end, piece)]);
-            buf.save(false)
-                .map_err(|err| t!("save failed: {err}", err))?;
-            if buf.lsp_opened() {
-                ctx.lsp_sync(DocSync::Save {
-                    path: path.to_path_buf(),
-                });
-            }
-            self.request_marks(path);
+        buf.replace_char_ranges(&[(prefix..old_end, piece)])
+            .map_err(|_| t!("file publication is finishing; try editing again"))?;
+        buf.save(false)
+            .map_err(|err| t!("save failed: {err}", err))?;
+        if buf.lsp_opened() {
+            ctx.lsp_sync(DocSync::Save {
+                path: path.to_path_buf(),
+            });
         }
+        self.request_marks(path);
         self.buffers[index].flash_lines(changed.to_vec());
         Ok(())
     }
@@ -547,7 +622,8 @@ impl EditorPane {
 
     /// Adds a new buffer as the tab to the right of the active one (or first, when none is open)
     /// and makes it active.
-    fn insert_after_active(&mut self, buf: Buffer) {
+    fn insert_after_active(&mut self, mut buf: Buffer) {
+        buf.set_dirty_path_hook(self.dirty_path_hook.clone());
         let at = if self.buffers.is_empty() {
             0
         } else {
@@ -584,16 +660,20 @@ impl EditorPane {
     /// `editor.revert`: takes the active file as it is on disk instead of the text here, which undo
     /// brings back.
     fn revert(&mut self, ctx: &mut Ctx) {
-        if self.refuse_edit(ctx) {
+        let Some(_admission) = self.edit_admission(ctx) else {
             return;
-        }
+        };
         let Some(path) = self.active_buffer().and_then(|b| b.path.clone()) else {
             return ctx.notify(t!("untitled file: nothing on disk to take"));
         };
         let name = file_name(&path);
         match buffer::read_file(&path) {
             Ok((text, version)) => {
-                self.with_buf(|b| b.take_from_disk(&text, version));
+                let mut applied = Ok(());
+                self.with_buf(|b| applied = b.take_from_disk(&text, version));
+                if applied.is_err() {
+                    return ctx.notify(t!("file publication is finishing; try editing again"));
+                }
                 self.disk_warned.remove(&path);
                 self.request_marks(&path);
                 ctx.notify(t!("{name}: as on disk; undo brings yours back", name));
@@ -699,14 +779,14 @@ impl EditorPane {
     }
 
     fn undo(&mut self) {
-        self.with_buf(|b| {
-            b.undo();
+        self.with_buf(|buffer| {
+            let _ = buffer.undo();
         });
     }
 
     fn redo(&mut self) {
-        self.with_buf(|b| {
-            b.redo();
+        self.with_buf(|buffer| {
+            let _ = buffer.redo();
         });
     }
 
@@ -804,9 +884,17 @@ impl EditorPane {
 
     /// The keys that edit or move in the text, after the bars and popups had their turn.
     fn edit_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
-        if is_edit_key(&key) && self.refuse_edit(ctx) {
+        if is_edit_key(&key) && self.refuse_read_only(ctx) {
             return Handled::Yes;
         }
+        let _admission = if is_text_edit_key(&key) {
+            let Some(admission) = self.edit_admission(ctx) else {
+                return Handled::Yes;
+            };
+            Some(admission)
+        } else {
+            None
+        };
         let mods = key.modifiers;
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
@@ -892,6 +980,20 @@ fn text_marks<'a>(
 
 /// Keys that change text: typing, Enter, Tab, deletes, and the editing shortcuts. Movement,
 /// copy, find and go-to keep working on read-only buffers.
+fn is_text_edit_key(key: &KeyEvent) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Char(c) if ctrl => matches!(
+            c.to_ascii_lowercase(),
+            'v' | 'x' | 'y' | 'd' | '/' | '_' | 'z'
+        ),
+        KeyCode::Char(_) => !ctrl || alt,
+        KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace | KeyCode::Delete => true,
+        _ => false,
+    }
+}
+
 fn is_edit_key(key: &KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -1605,6 +1707,82 @@ impl Pane for EditorPane {
             .map(Buffer::edit_epoch)
     }
 
+    fn bind_web_document(
+        &mut self,
+        document: robotou_core::web_edit::DocumentRef,
+        path: &Path,
+    ) -> Option<Result<robotou_core::web_edit::DocumentSnapshot, String>> {
+        Some(
+            EditorPane::bind_web_document(self, document, path)
+                .map_err(|error| format!("{error:?}")),
+        )
+    }
+
+    fn has_web_document(&self, document: robotou_core::web_edit::DocumentRef) -> bool {
+        self.web_document_is_open(document)
+    }
+
+    fn web_document_snapshot(
+        &self,
+        document: robotou_core::web_edit::DocumentRef,
+    ) -> Option<robotou_core::web_edit::DocumentSnapshot> {
+        self.web_snapshot(document)
+    }
+
+    fn apply_web_document(
+        &mut self,
+        apply: robotou_core::web_edit::DocumentApply,
+        ctx: &mut Ctx,
+    ) -> Option<robotou_core::web_edit::DocumentApplyResult> {
+        Some(web_edit::apply_from_contract(self, apply, ctx))
+    }
+
+    fn save_web_document(
+        &mut self,
+        save: robotou_core::web_edit::DocumentSave,
+        ctx: &mut Ctx,
+    ) -> Option<robotou_core::web_edit::DocumentSaveResult> {
+        Some(web_edit::core_save_result(self.save_web_text(save, ctx)))
+    }
+
+    fn overwrite_web_document(
+        &mut self,
+        overwrite: robotou_core::web_edit::DocumentOverwrite,
+        ctx: &mut Ctx,
+    ) -> Option<robotou_core::web_edit::DocumentSaveResult> {
+        Some(web_edit::overwrite_from_contract(self, overwrite, ctx))
+    }
+
+    fn revoke_web_document(&mut self, document: robotou_core::web_edit::DocumentRef) {
+        EditorPane::revoke_web_document(self, document);
+    }
+
+    fn prepare_workspace_edit(
+        &mut self,
+        edits: &robotou_core::FileEdits,
+        open_missing: &[PathBuf],
+    ) -> Option<Result<Box<dyn std::any::Any>, String>> {
+        Some(
+            self.prepare_files(edits, open_missing)
+                .map(|prepared| Box::new(prepared) as Box<dyn std::any::Any>),
+        )
+    }
+
+    fn apply_prepared_workspace_edit(
+        &mut self,
+        edits: &robotou_core::FileEdits,
+        admission: Box<dyn std::any::Any>,
+        _ctx: &mut Ctx,
+    ) -> Option<Result<bool, String>> {
+        let Ok(prepared) = admission.downcast::<PreparedWorkspaceEdit>() else {
+            return Some(Err(t!("file publication is finishing; try editing again")));
+        };
+        Some(
+            self.apply_prepared_files(edits, *prepared)
+                .map_err(|_| t!("file publication is finishing; try editing again")),
+        )
+    }
+
     fn agent_write(
         &mut self,
         path: &Path,
@@ -1679,6 +1857,21 @@ impl Pane for EditorPane {
             .collect()
     }
 
+    fn set_dirty_path_hook(&mut self, hook: Option<robotou_core::DirtyPathHook>) {
+        self.dirty_path_hook = hook.clone();
+        for buffer in &mut self.buffers {
+            buffer.set_dirty_path_hook(hook.clone());
+        }
+    }
+
+    fn unsaved_paths(&self) -> Vec<PathBuf> {
+        self.buffers
+            .iter()
+            .filter(|b| b.dirty())
+            .filter_map(|b| b.path.clone())
+            .collect()
+    }
+
     fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
         if find::run_find_command(self, id, args, ctx) {
             return true;
@@ -1701,10 +1894,17 @@ impl Pane for EditorPane {
                 self.close_popups();
                 self.close_at(index, ctx, confirmed);
             }
-            "editor.cut" | "editor.paste" if self.refuse_edit(ctx) => {}
-            "editor.cut" => self.cut(),
+            "editor.cut" => {
+                if let Some(_admission) = self.edit_admission(ctx) {
+                    self.cut();
+                }
+            }
             "editor.copy" => self.copy(),
-            "editor.paste" => self.paste(),
+            "editor.paste" => {
+                if let Some(_admission) = self.edit_admission(ctx) {
+                    self.paste();
+                }
+            }
             "editor.select_all" => self.with_buf(Buffer::select_all),
             "editor.cursor_next_match" => self.cursor_command(Buffer::select_next_match, ctx),
             "editor.cursor_remove_last" => {
@@ -1721,11 +1921,26 @@ impl Pane for EditorPane {
             "editor.cursor_below" => {
                 self.cursor_command(|buffer| buffer.add_cursors_vertical(1), ctx)
             }
-            "editor.undo" => self.undo(),
-            "editor.redo" => self.redo(),
-            "editor.duplicate_line" | "editor.toggle_comment" if self.refuse_edit(ctx) => {}
-            "editor.duplicate_line" => self.with_buf(Buffer::duplicate_line),
-            "editor.toggle_comment" => self.with_buf(Buffer::toggle_comment),
+            "editor.undo" => {
+                if let Some(_admission) = self.edit_admission(ctx) {
+                    self.undo();
+                }
+            }
+            "editor.redo" => {
+                if let Some(_admission) = self.edit_admission(ctx) {
+                    self.redo();
+                }
+            }
+            "editor.duplicate_line" => {
+                if let Some(_admission) = self.edit_admission(ctx) {
+                    self.with_buf(Buffer::duplicate_line);
+                }
+            }
+            "editor.toggle_comment" => {
+                if let Some(_admission) = self.edit_admission(ctx) {
+                    self.with_buf(Buffer::toggle_comment);
+                }
+            }
             "editor.open_path" => {
                 if let Some(path) = args.first() {
                     if let Err(message) = self.open(Path::new(path)) {
@@ -1765,11 +1980,10 @@ impl Pane for EditorPane {
                 }
             }
             "editor.insert_text" => {
-                if self.refuse_edit(ctx) {
-                    return true;
-                }
-                if let Some(text) = args.first() {
-                    self.insert_text(text);
+                if let Some(_admission) = self.edit_admission(ctx) {
+                    if let Some(text) = args.first() {
+                        self.insert_text(text);
+                    }
                 }
             }
             "editor.hover" => self.request_hover(ctx),
@@ -1819,6 +2033,59 @@ mod tests {
         pane.active_buffer()
             .map(|b| b.rope.to_string())
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn clean_reload_reinstalls_the_dirty_publication_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reload.txt");
+        std::fs::write(&path, "one").unwrap();
+        let gate = std::sync::Arc::new(robotou_core::LocalPublicationGate::default());
+        let hook = robotou_core::DirtyPathHook::new_normalized(
+            |path| std::fs::canonicalize(path).unwrap(),
+            {
+                let gate = std::sync::Arc::clone(&gate);
+                move |key, dirty| gate.set_dirty_normalized(key.to_path_buf(), dirty)
+            },
+        );
+        let mut pane = EditorPane::new();
+        pane.set_dirty_path_hook(Some(hook));
+        pane.open(&path).unwrap();
+        std::fs::write(&path, "two").unwrap();
+        pane.reload(&path).unwrap();
+        pane.insert_text("x");
+        assert!(gate.admit(&path).is_none());
+    }
+
+    #[test]
+    fn clean_reload_preserves_web_binding_and_advances_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.md");
+        std::fs::write(&path, "one").unwrap();
+        let mut pane = EditorPane::new();
+        pane.open(&path).unwrap();
+        let before = pane.open_web_document(&path).unwrap();
+        std::fs::write(&path, "two").unwrap();
+        pane.reload(&path).unwrap();
+        let after = pane
+            .web_snapshot(before.document)
+            .expect("binding remains open");
+        assert_eq!(after.text, "two");
+        assert!(after.epoch > before.epoch);
+        assert!(matches!(
+            pane.apply_web_text(
+                before.document,
+                before.epoch,
+                robotou_core::web_edit::EditOperationId(99),
+                b"stale",
+                &mut Ctx::new(),
+            ),
+            crate::web_edit::WebApplyResult::Stale { .. }
+        ));
+        assert_eq!(
+            pane.bind_web_document(before.document, &path).unwrap(),
+            after
+        );
     }
 
     #[test]
@@ -3068,6 +3335,179 @@ mod find_tests {
         );
         press(&mut pane, KeyCode::Char('z'), KeyModifiers::CONTROL);
         assert_eq!(text_of(&pane), "cat cat cat\n");
+    }
+
+    #[test]
+    fn replace_all_refusal_preserves_the_complete_buffer_state() {
+        let file = Scratch::file("replace_refused.txt", "a-a-a\n");
+        let mut pane = pane_on(&file.0);
+        command(&mut pane, "editor.replace", &[]);
+        type_into(&mut pane, "a");
+        press(&mut pane, KeyCode::Tab, KeyModifiers::NONE);
+        type_into(&mut pane, "longer");
+        let before = pane.active_buffer().unwrap().snapshot();
+        let undo = pane.active_buffer().unwrap().undo.len();
+        let redo = pane.active_buffer().unwrap().redo.len();
+        pane.set_dirty_path_hook(Some(robotou_core::DirtyPathHook::new_checked_normalized(
+            Path::to_path_buf,
+            |_, dirty| !dirty,
+        )));
+        press(
+            &mut pane,
+            KeyCode::Enter,
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        let buffer = pane.active_buffer().unwrap();
+        assert_eq!(buffer.rope, before.text);
+        assert_eq!(buffer.version(), before.version);
+        assert_eq!(buffer.cursor, before.cursor);
+        assert_eq!(buffer.anchor, before.anchor);
+        assert_eq!(buffer.extra_cursors, before.extra_cursors);
+        assert_eq!(buffer.undo.len(), undo);
+        assert_eq!(buffer.redo.len(), redo);
+        assert!(!buffer.dirty());
+    }
+
+    fn assert_noop_admission_is_operation_scoped(
+        mut pane: EditorPane,
+        noop: impl FnOnce(&mut EditorPane),
+    ) {
+        let path = pane.active_buffer().unwrap().path.clone().unwrap();
+        let gate = Arc::new(robotou_core::LocalPublicationGate::default());
+        let dirty_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        pane.set_dirty_path_hook(Some(robotou_core::DirtyPathHook::new_checked_normalized(
+            Path::to_path_buf,
+            {
+                let gate = Arc::clone(&gate);
+                let dirty_calls = Arc::clone(&dirty_calls);
+                move |path, dirty| {
+                    if dirty {
+                        dirty_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        gate.try_set_dirty_normalized(
+                            path.to_path_buf(),
+                            std::time::Duration::from_millis(1),
+                        )
+                    } else {
+                        true
+                    }
+                }
+            },
+        )));
+        noop(&mut pane);
+        assert!(!pane.active_buffer().unwrap().dirty());
+
+        // A transfer snapshot now observes this path as clean, then publication starts.
+        gate.synchronize_dirty(std::iter::empty::<&Path>());
+        let publication = gate
+            .admit(&path)
+            .expect("the clean snapshot is publishable");
+        let before = pane.active_buffer().unwrap().snapshot();
+        let undo = pane.active_buffer().unwrap().undo.len();
+        let redo = pane.active_buffer().unwrap().redo.len();
+        command(&mut pane, "editor.insert_text", &["x"]);
+        let buffer = pane.active_buffer().unwrap();
+        assert_eq!(buffer.rope, before.text);
+        assert_eq!(buffer.version(), before.version);
+        assert_eq!(buffer.cursor, before.cursor);
+        assert_eq!(buffer.anchor, before.anchor);
+        assert_eq!(buffer.extra_cursors, before.extra_cursors);
+        assert_eq!(buffer.undo.len(), undo);
+        assert_eq!(buffer.redo.len(), redo);
+
+        drop(publication);
+        command(&mut pane, "editor.insert_text", &["y"]);
+        assert!(pane.active_buffer().unwrap().dirty());
+        assert!(gate.is_dirty(&path));
+        assert_eq!(
+            dirty_calls.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "the no-op, refused edit, and later admitted edit each notify freshly"
+        );
+    }
+
+    #[test]
+    fn no_op_command_key_revert_and_batch_routes_do_not_lend_admission() {
+        let unchanged = Scratch::file("revert_unchanged.txt", "same\n");
+        assert_noop_admission_is_operation_scoped(pane_on(&unchanged.0), |pane| {
+            command(pane, "editor.revert", &[]);
+        });
+
+        let failed = Scratch::file("revert_failed.txt", "same\n");
+        let failed_path = failed.0.clone();
+        assert_noop_admission_is_operation_scoped(pane_on(&failed.0), move |pane| {
+            std::fs::remove_file(&failed_path).unwrap();
+            command(pane, "editor.revert", &[]);
+        });
+
+        let blank = Scratch::file("toggle_blank.txt", "\n");
+        assert_noop_admission_is_operation_scoped(pane_on(&blank.0), |pane| {
+            command(pane, "editor.toggle_comment", &[]);
+        });
+
+        let empty = Scratch::file("insert_empty.txt", "same\n");
+        assert_noop_admission_is_operation_scoped(pane_on(&empty.0), |pane| {
+            command(pane, "editor.insert_text", &[""]);
+        });
+
+        let key = Scratch::file("key_noop.txt", "same\n");
+        assert_noop_admission_is_operation_scoped(pane_on(&key.0), |pane| {
+            press(pane, KeyCode::Backspace, KeyModifiers::NONE);
+        });
+
+        let batch = Scratch::file("batch_noop.txt", "same\n");
+        let batch_path = batch.0.clone();
+        assert_noop_admission_is_operation_scoped(pane_on(&batch.0), move |pane| {
+            let edits = vec![(
+                batch_path,
+                vec![robotou_core::TextEditC {
+                    range: robotou_core::LspRange::new(LspPos::new(0, 0), LspPos::new(0, 4)),
+                    text: "same".into(),
+                }],
+            )];
+            pane.buffers[pane.active].read_only = true;
+            assert!(!pane.apply_files(&edits).unwrap());
+            pane.buffers[pane.active].read_only = false;
+        });
+    }
+
+    #[test]
+    fn agent_write_refusal_does_not_save_or_report_success() {
+        let file = Scratch::file("agent_refused.txt", "kept\n");
+        let mut pane = pane_on(&file.0);
+        pane.set_dirty_path_hook(Some(robotou_core::DirtyPathHook::new_checked_normalized(
+            Path::to_path_buf,
+            |_, dirty| !dirty,
+        )));
+        let before = pane.active_buffer().unwrap().snapshot();
+        let result = pane.write_text(&file.0, "changed and longer\n", &[0], &mut Ctx::new());
+        assert!(result.is_err());
+        let buffer = pane.active_buffer().unwrap();
+        assert_eq!(buffer.rope, before.text);
+        assert_eq!(buffer.version(), before.version);
+        assert_eq!(buffer.cursor, before.cursor);
+        assert_eq!(buffer.undo.len(), 0);
+        assert_eq!(std::fs::read_to_string(&file.0).unwrap(), "kept\n");
+
+        let mut unopened = EditorPane::new();
+        unopened.set_dirty_path_hook(Some(robotou_core::DirtyPathHook::new_checked_normalized(
+            Path::to_path_buf,
+            |_, dirty| !dirty,
+        )));
+        assert!(unopened
+            .write_text(&file.0, "new text\n", &[0], &mut Ctx::new())
+            .is_err());
+        assert!(
+            unopened.buffers.is_empty(),
+            "refusal must not open a buffer"
+        );
+        assert!(unopened
+            .edit_text(&file.0, "kept", "edited", &[0], &mut Ctx::new())
+            .is_err());
+        assert!(
+            unopened.buffers.is_empty(),
+            "edit refusal must not open a buffer"
+        );
+        assert_eq!(std::fs::read_to_string(&file.0).unwrap(), "kept\n");
     }
 
     #[test]

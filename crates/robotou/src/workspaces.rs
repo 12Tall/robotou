@@ -623,7 +623,8 @@ impl App {
             return;
         }
         let unsaved = self.unsaved_files();
-        let ask = !unsaved.is_empty() && !self.workspace_switch_armed;
+        let transfer_running = self.transfer_running();
+        let ask = (!unsaved.is_empty() || transfer_running) && !self.workspace_switch_armed;
         if let Err(message) = self.remote_workspace_ready_to_replace() {
             self.notify(message);
             return;
@@ -632,9 +633,11 @@ impl App {
             self.workspace_switch_armed = true;
             let confirm = robotou_core::Confirm {
                 title: t!("Leave this workspace?"),
-                message: t!(
-                    "These files have unsaved changes; opening another workspace loses them."
-                ),
+                message: if transfer_running {
+                    t!("A file transfer is running. It will stop before the next file; completed copies will remain.")
+                } else {
+                    t!("These files have unsaved changes; opening another workspace loses them.")
+                },
                 items: unsaved,
                 yes: t!("Leave without saving"),
                 command: "workspace.pick".into(),
@@ -643,6 +646,13 @@ impl App {
             return self.ask_then(confirm, Then::Switch(to));
         }
         self.close_confirm();
+        if self.transfer_running() {
+            self.stop_active_transfer();
+            self.notify(t!(
+                "stopping transfer before switching workspaces; choose the workspace again when it finishes"
+            ));
+            return;
+        }
         let deadline = Instant::now() + crate::remote::QUIT_WAIT;
         self.remote.cancel_opening();
         self.cancel_debug_start_before(deadline);
@@ -659,6 +669,9 @@ impl App {
             pane.wait_host_terminals(deadline);
         }
         self.lsp.shutdown_all();
+        // Revoke FileWeb publication before the App retires this workspace generation. Any
+        // already-dispatched worker keeps its durable resources and retires asynchronously.
+        self.file_web.retire_workspace();
         self.workspace_changed();
         self.switch_to = Some(to);
         self.quit = true;

@@ -6,7 +6,7 @@
 use robotou_core::cells;
 use robotou_core::i18n::pad;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -512,23 +512,94 @@ impl EditorPane {
             return;
         }
         let (line, col) = buf.cursor;
-        buf.apply_edits(edits);
-        buf.move_to((line, col), false);
-        ctx.notify(t!("formatted"));
+        match buf.apply_edits(edits) {
+            Ok(true) => {
+                buf.move_to((line, col), false);
+                ctx.notify(t!("formatted"));
+            }
+            Ok(false) => ctx.notify(t!("nothing to format")),
+            Err(_) => ctx.notify(t!("file publication is finishing; try editing again")),
+        }
     }
 
     /// Edits to files from a rename, a code action or the server: each file's buffer in this
     /// pane takes its own edits. Files not open here are ignored.
-    pub(crate) fn apply_files(&mut self, edits: &FileEdits) {
-        for (path, list) in edits {
-            if let Some(buf) = self.buffers.iter_mut().find(|b| {
-                b.path
+    pub(crate) fn prepare_files(
+        &mut self,
+        edits: &FileEdits,
+        open_missing: &[PathBuf],
+    ) -> Result<crate::PreparedWorkspaceEdit, String> {
+        let mut admissions = Vec::new();
+        let mut unopened = Vec::new();
+        for (path, _) in edits.iter().filter(|(_, list)| !list.is_empty()) {
+            if let Some(index) = self.buffers.iter().position(|buffer| {
+                buffer
+                    .path
                     .as_deref()
-                    .is_some_and(|p| robotou_core::same_file(p, path.as_path()))
+                    .is_some_and(|open| robotou_core::same_file(open, path.as_path()))
             }) {
-                buf.apply_edits(list);
+                admissions.push(
+                    self.buffers[index]
+                        .request_dirty_transition()
+                        .map_err(|_| t!("file publication is finishing; try editing again"))?,
+                );
+            } else if open_missing
+                .iter()
+                .any(|missing| robotou_core::same_file(missing, path))
+            {
+                let mut buffer = crate::buffer::Buffer::open(path).map_err(|error| {
+                    t!(
+                        "could not prepare workspace edit for {path}: {error}",
+                        path = path.display(),
+                        error = error
+                    )
+                })?;
+                buffer.set_dirty_path_hook(self.dirty_path_hook.clone());
+                admissions.push(
+                    buffer
+                        .request_dirty_transition()
+                        .map_err(|_| t!("file publication is finishing; try editing again"))?,
+                );
+                unopened.push(buffer);
             }
         }
+        Ok(crate::PreparedWorkspaceEdit {
+            admissions,
+            unopened,
+        })
+    }
+
+    pub(crate) fn apply_prepared_files(
+        &mut self,
+        edits: &FileEdits,
+        mut prepared: crate::PreparedWorkspaceEdit,
+    ) -> Result<bool, crate::buffer::EditRefused> {
+        for buffer in prepared.unopened.drain(..) {
+            self.insert_after_active(buffer);
+        }
+        let mut changed = false;
+        for (path, list) in edits.iter().filter(|(_, list)| !list.is_empty()) {
+            if let Some(index) = self.buffers.iter().position(|buffer| {
+                buffer
+                    .path
+                    .as_deref()
+                    .is_some_and(|open| robotou_core::same_file(open, path.as_path()))
+            }) {
+                changed |= self.buffers[index].apply_edits(list)?;
+            }
+        }
+        drop(prepared.admissions);
+        Ok(changed)
+    }
+
+    pub(crate) fn apply_files(
+        &mut self,
+        edits: &FileEdits,
+    ) -> Result<bool, crate::buffer::EditRefused> {
+        let prepared = self
+            .prepare_files(edits, &[])
+            .map_err(|_| crate::buffer::EditRefused)?;
+        self.apply_prepared_files(edits, prepared)
     }
 
     /// Code-action answer: the list pops up, or the status says there is none.
@@ -657,7 +728,7 @@ impl EditorPane {
             return self.actions_key(key, ctx);
         }
         if self.completion.is_some() {
-            if let Some(handled) = self.completion_key(key) {
+            if let Some(handled) = self.completion_key(key, ctx) {
                 return Some(handled);
             }
         }
@@ -668,7 +739,7 @@ impl EditorPane {
         None
     }
 
-    fn completion_key(&mut self, key: KeyEvent) -> Option<Handled> {
+    fn completion_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Option<Handled> {
         let popup = self.completion.as_mut()?;
         match key.code {
             KeyCode::Up => popup.move_by(-1),
@@ -676,22 +747,26 @@ impl EditorPane {
             KeyCode::PageUp => popup.move_by(-(MAX_ROWS as isize)),
             KeyCode::PageDown => popup.move_by(MAX_ROWS as isize),
             KeyCode::Esc => self.completion = None,
-            KeyCode::Enter | KeyCode::Tab if !popup.shown.is_empty() => self.accept_completion(),
+            KeyCode::Enter | KeyCode::Tab if !popup.shown.is_empty() => {
+                if self.accept_completion().is_err() {
+                    ctx.notify(t!("file publication is finishing; try editing again"));
+                }
+            }
             _ => return None,
         }
         Some(Handled::Yes)
     }
 
     /// Inserts the selected candidate: its `insert` edit and `extra_edits`, as one undo step.
-    fn accept_completion(&mut self) {
+    fn accept_completion(&mut self) -> Result<bool, crate::buffer::EditRefused> {
         let Some(popup) = self.completion.take() else {
-            return;
+            return Ok(false);
         };
         let Some(item) = popup.selected_item().cloned() else {
-            return;
+            return Ok(false);
         };
         let Some(buf) = self.buffers.get_mut(self.active) else {
-            return;
+            return Ok(false);
         };
         let cursor = lsp_of(buf.cursor);
         // Only a snippet is parsed: plain text (a `$var` included) goes in as sent.
@@ -707,10 +782,13 @@ impl EditorPane {
             text,
         }];
         edits.extend(item.extra_edits.iter().cloned());
-        buf.apply_edits(&edits);
-        if let Some(snippet) = snippet {
-            self.start_snippet(&snippet);
+        let changed = buf.apply_edits(&edits)?;
+        if changed {
+            if let Some(snippet) = snippet {
+                self.start_snippet(&snippet);
+            }
         }
+        Ok(changed)
     }
 
     fn actions_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Option<Handled> {
@@ -1118,6 +1196,60 @@ mod tests {
         pane.handle_event(&reply, &mut Ctx::new());
         assert!(pane.wants_esc(), "the list is open");
         pane
+    }
+
+    #[test]
+    fn publication_refuses_format_completion_and_workspace_edits_transactionally() {
+        let path = scratch("busy_edits.rs", "ma\nkeep\n");
+        let mut pane = pane_with(&path);
+        pane.buffers[pane.active].move_to((0, 2), false);
+        pane.set_dirty_path_hook(Some(robotou_core::DirtyPathHook::new_checked_normalized(
+            Path::to_path_buf,
+            |_, dirty| !dirty,
+        )));
+        let before = pane.active_buffer().unwrap().snapshot();
+        let edits = vec![
+            TextEditC {
+                range: LspRange::new(LspPos::new(0, 0), LspPos::new(0, 2)),
+                text: "make_value".into(),
+            },
+            TextEditC {
+                range: LspRange::new(LspPos::new(1, 0), LspPos::new(1, 0)),
+                text: "use value;\n".into(),
+            },
+        ];
+
+        let mut ctx = Ctx::new();
+        pane.lsp_format(&path, 0, &edits, &mut ctx);
+        assert_eq!(pane.active_buffer().unwrap().rope, before.text);
+        assert_eq!(pane.active_buffer().unwrap().cursor, before.cursor);
+        assert!(pane.active_buffer().unwrap().undo.is_empty());
+
+        pane.completion = Some(Completion {
+            line: 0,
+            start: 0,
+            items: vec![CompletionItem {
+                label: "make_value".into(),
+                kind: "function".into(),
+                detail: String::new(),
+                insert: edits[0].clone(),
+                extra_edits: vec![edits[1].clone()],
+                snippet: false,
+            }],
+            shown: vec![0],
+            selected: 0,
+            top: 0,
+        });
+        assert_eq!(pane.accept_completion(), Err(crate::buffer::EditRefused));
+        assert_eq!(pane.active_buffer().unwrap().rope, before.text);
+        assert_eq!(pane.active_buffer().unwrap().cursor, before.cursor);
+        assert!(pane.active_buffer().unwrap().undo.is_empty());
+
+        let files = vec![(path.clone(), edits)];
+        assert_eq!(pane.apply_files(&files), Err(crate::buffer::EditRefused));
+        assert_eq!(pane.active_buffer().unwrap().rope, before.text);
+        assert_eq!(pane.active_buffer().unwrap().cursor, before.cursor);
+        assert!(pane.active_buffer().unwrap().undo.is_empty());
     }
 
     fn snippet_item(text: &str) -> CompletionItem {

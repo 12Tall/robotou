@@ -202,7 +202,7 @@ pub fn make_folders(path: &Path, mkdir: &dyn Fn(&Path) -> io::Result<()>) -> io:
 /// The most an [`Upload::in_place`] holds in memory.
 const MAX_IN_PLACE: usize = 256 * 1024 * 1024;
 
-fn commit_guard() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn commit_guard() -> std::sync::MutexGuard<'static, ()> {
     static COMMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
     COMMIT
         .lock()

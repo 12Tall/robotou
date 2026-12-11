@@ -880,6 +880,8 @@ struct DirFiles {
     remove_started: AtomicBool,
     /// The host's robotou server, when the test has one.
     link: Mutex<Option<Arc<robotou_remote::HostLink>>>,
+    /// Whether this fake advertises the confined folder-transfer protocol.
+    scoped_available: AtomicBool,
 }
 
 impl robotou_core::workspace_fs::FileSystemBackend for DirFiles {
@@ -981,6 +983,174 @@ impl robotou_remote::RemoteFiles for DirFiles {
 
     fn host_link(&self) -> Option<Arc<robotou_remote::HostLink>> {
         self.link.lock().unwrap().clone()
+    }
+
+    fn scoped_capabilities(
+        &self,
+    ) -> Result<robotou_remote::ScopedCapabilities, robotou_remote::ScopedError> {
+        if !self.scoped_available.load(Ordering::SeqCst) {
+            return Err(fake_host_too_old());
+        }
+        Ok(robotou_remote::ScopedCapabilities {
+            platform: if cfg!(windows) {
+                robotou_core::scoped_fs::EndpointPlatform::Windows
+            } else {
+                robotou_core::scoped_fs::EndpointPlatform::Unix
+            },
+            available: true,
+        })
+    }
+
+    fn scoped_list(
+        &self,
+        dir: &robotou_core::scoped_fs::ScopedPath,
+        cap: usize,
+    ) -> Result<robotou_remote::ScopedListing, robotou_remote::ScopedError> {
+        let listed = fake_scoped_root(self)?
+            .list_detailed(dir, cap)
+            .map_err(fake_scoped_error)?;
+        let items = listed
+            .items
+            .into_iter()
+            .map(|item| match item {
+                robotou_core::scoped_fs::ScopedListItem::Entry(entry)
+                    if entry.name.eq_ignore_ascii_case(".git") =>
+                {
+                    robotou_remote::ScopedListItem::Issue {
+                        name: Some(entry.name),
+                        kind: robotou_remote::ScopedIssueKind::Excluded,
+                        message: ".git is excluded from transfers".into(),
+                    }
+                }
+                robotou_core::scoped_fs::ScopedListItem::Entry(entry) => {
+                    robotou_remote::ScopedListItem::Entry {
+                        name: entry.name,
+                        metadata: fake_scoped_metadata(entry.metadata),
+                    }
+                }
+                robotou_core::scoped_fs::ScopedListItem::Error {
+                    name,
+                    kind,
+                    message,
+                } => robotou_remote::ScopedListItem::Issue {
+                    name,
+                    kind: match kind {
+                        robotou_core::scoped_fs::ScopedEntryErrorKind::InvalidName => {
+                            robotou_remote::ScopedIssueKind::InvalidName
+                        }
+                        robotou_core::scoped_fs::ScopedEntryErrorKind::PermissionDenied => {
+                            robotou_remote::ScopedIssueKind::PermissionDenied
+                        }
+                        robotou_core::scoped_fs::ScopedEntryErrorKind::Io => {
+                            robotou_remote::ScopedIssueKind::Io
+                        }
+                    },
+                    message,
+                },
+            })
+            .collect();
+        Ok(robotou_remote::ScopedListing {
+            items,
+            complete: listed.complete,
+        })
+    }
+
+    fn scoped_stat(
+        &self,
+        path: &robotou_core::scoped_fs::ScopedPath,
+    ) -> Result<Option<robotou_remote::ScopedMetadata>, robotou_remote::ScopedError> {
+        let root = fake_scoped_root(self)?;
+        match root.metadata_no_follow(path) {
+            Ok(metadata) => {
+                let mut metadata = fake_scoped_metadata(metadata);
+                metadata.actual_name = root.existing_name(path).ok();
+                Ok(Some(metadata))
+            }
+            Err(robotou_core::scoped_fs::ScopedFsError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(fake_scoped_error(error)),
+        }
+    }
+
+    fn scoped_fetch(
+        &self,
+        path: &robotou_core::scoped_fs::ScopedPath,
+        limit: u64,
+    ) -> Result<robotou_remote::Fetched, robotou_remote::ScopedError> {
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let read = fake_scoped_root(self)?
+            .read_stable(path, limit)
+            .map_err(fake_scoped_error)?;
+        Ok(robotou_remote::Fetched {
+            data: read.bytes,
+            version: robotou_remote::Version {
+                size: read.version.size,
+                mtime: read.version.modified,
+                hash: read.version.hash,
+            },
+        })
+    }
+
+    fn scoped_create_dir(
+        &self,
+        path: &robotou_core::scoped_fs::ScopedPath,
+    ) -> Result<robotou_remote::ScopedMkdir, robotou_remote::ScopedError> {
+        let created = fake_scoped_root(self)?
+            .create_dir(path)
+            .map_err(fake_scoped_error)?;
+        Ok(robotou_remote::ScopedMkdir { created })
+    }
+
+    fn scoped_store(
+        &self,
+        path: &robotou_core::scoped_fs::ScopedPath,
+        data: &[u8],
+        base: robotou_remote::Base,
+    ) -> Result<robotou_remote::Version, robotou_remote::ScopedError> {
+        use robotou_core::scoped_fs::{CheckedCommitBase, CheckedCommitError, ScopedFileVersion};
+        use std::io::Write as _;
+
+        let root = fake_scoped_root(self)?;
+        let mut staging = root.open_sibling_staging(path).map_err(fake_scoped_error)?;
+        staging
+            .file_mut()
+            .write_all(data)
+            .map_err(robotou_remote::ScopedError::Io)?;
+        staging
+            .file()
+            .sync_all()
+            .map_err(robotou_remote::ScopedError::Io)?;
+        let base = match base {
+            robotou_remote::Base::New => CheckedCommitBase::New,
+            robotou_remote::Base::Any => CheckedCommitBase::Any,
+            robotou_remote::Base::Version(version) => {
+                CheckedCommitBase::Version(ScopedFileVersion {
+                    size: version.size,
+                    modified: version.mtime,
+                    hash: version.hash,
+                })
+            }
+        };
+        match staging.commit_checked(base, robotou_server::scoped_files::MAX_SCOPED_FILE as usize) {
+            Ok(version) => Ok(robotou_remote::Version {
+                size: version.size,
+                mtime: version.modified,
+                hash: version.hash,
+            }),
+            Err(CheckedCommitError::Conflict) => Err(robotou_remote::ScopedError::Conflict(
+                "destination changed".into(),
+            )),
+            Err(CheckedCommitError::AdmissionDenied) => {
+                Err(robotou_remote::ScopedError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "publication admission was denied",
+                )))
+            }
+            Err(CheckedCommitError::Fs(error)) => Err(fake_scoped_error(error)),
+        }
     }
 
     fn fetch(
@@ -1162,6 +1332,60 @@ fn dir_files(root: PathBuf) -> DirFiles {
         lose_removes: AtomicBool::new(false),
         remove_started: AtomicBool::new(false),
         link: Mutex::new(None),
+        scoped_available: AtomicBool::new(true),
+    }
+}
+
+fn fake_host_too_old() -> robotou_remote::ScopedError {
+    robotou_remote::ScopedError::HostTooOld(
+        "host robotou is too old for scoped file previews or folder transfers; on a host, remote server install upgrades it"
+            .into(),
+    )
+}
+
+fn fake_scoped_root(
+    files: &DirFiles,
+) -> Result<robotou_core::scoped_fs::ScopedRoot, robotou_remote::ScopedError> {
+    if !files.scoped_available.load(Ordering::SeqCst) {
+        return Err(fake_host_too_old());
+    }
+    robotou_core::scoped_fs::ScopedRoot::open(&files.root).map_err(fake_scoped_error)
+}
+
+fn fake_scoped_metadata(
+    metadata: robotou_core::scoped_fs::ScopedMetadata,
+) -> robotou_remote::ScopedMetadata {
+    robotou_remote::ScopedMetadata {
+        kind: match metadata.kind {
+            robotou_core::scoped_fs::EntryKind::File => robotou_remote::ScopedEntryKind::File,
+            robotou_core::scoped_fs::EntryKind::Directory => {
+                robotou_remote::ScopedEntryKind::Directory
+            }
+            robotou_core::scoped_fs::EntryKind::Link => robotou_remote::ScopedEntryKind::Link,
+            robotou_core::scoped_fs::EntryKind::Other => robotou_remote::ScopedEntryKind::Other,
+        },
+        size: metadata.len,
+        mtime: metadata.modified,
+        actual_name: None,
+    }
+}
+
+fn fake_scoped_error(error: robotou_core::scoped_fs::ScopedFsError) -> robotou_remote::ScopedError {
+    use robotou_core::scoped_fs::ScopedFsError;
+    match error {
+        ScopedFsError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound => {
+            robotou_remote::ScopedError::NotFound(source.to_string())
+        }
+        ScopedFsError::Io { source, .. }
+            if source.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            robotou_remote::ScopedError::PermissionDenied(source.to_string())
+        }
+        ScopedFsError::Link { path } | ScopedFsError::Special { path } => {
+            robotou_remote::ScopedError::PermissionDenied(path)
+        }
+        ScopedFsError::Unsupported => fake_host_too_old(),
+        other => robotou_remote::ScopedError::Io(std::io::Error::other(other.to_string())),
     }
 }
 
@@ -1625,6 +1849,73 @@ fn settle_files(app: &mut App) {
 fn state_of(app: &App, rel: &str) -> Option<crate::remote_files::CopyState> {
     let ws = app.remote.workspace.as_ref()?;
     ws.copies.entries.get(rel).map(|e| e.state.clone())
+}
+
+#[test]
+fn queued_save_failure_and_remote_push_use_a_fresh_upload_identity() {
+    let (host, mut app) = test_workspace("queued-save-push-identity");
+    let copy = open_main(&mut app);
+    host.hold_saves.store(true, Ordering::SeqCst);
+    host.hold_save_replies.store(true, Ordering::SeqCst);
+
+    insert_and_save(&mut app, "// save two\n");
+    wait_until(&mut app, "the first save did not start", |_| {
+        host.store_started.load(Ordering::SeqCst)
+    });
+    insert_and_save(&mut app, "// save three\n");
+    assert_eq!(
+        app.remote
+            .workspace
+            .as_ref()
+            .unwrap()
+            .file_ops
+            .pending_generation(&copy),
+        Some(2)
+    );
+
+    host.hold_saves.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "the first save did not reach the host", |_| {
+        host_text(&host, "src/main.rs").starts_with("// save two")
+    });
+    host.offline.store(true, Ordering::SeqCst);
+    host.hold_save_replies.store(false, Ordering::SeqCst);
+    settle_files(&mut app);
+    assert!(matches!(
+        state_of(&app, "src/main.rs"),
+        Some(crate::remote_files::CopyState::Unsent { .. })
+    ));
+    assert_eq!(
+        app.remote
+            .workspace
+            .as_ref()
+            .unwrap()
+            .file_ops
+            .pending_generation(&copy),
+        None
+    );
+
+    host.offline.store(false, Ordering::SeqCst);
+    host.store_started.store(false, Ordering::SeqCst);
+    host.hold_saves.store(true, Ordering::SeqCst);
+    app.execute("remote.push", Vec::new()).unwrap();
+    wait_until(&mut app, "remote push did not start", |_| {
+        host.store_started.load(Ordering::SeqCst)
+    });
+    assert_eq!(
+        app.remote
+            .workspace
+            .as_ref()
+            .unwrap()
+            .file_ops
+            .pending_generation(&copy),
+        Some(3)
+    );
+    host.hold_saves.store(false, Ordering::SeqCst);
+    settle_files(&mut app);
+    assert_eq!(
+        host_text(&host, "src/main.rs"),
+        std::fs::read_to_string(copy).unwrap()
+    );
 }
 
 #[test]
@@ -3779,14 +4070,222 @@ fn awkward_marked_names_are_the_only_fake_host_delete_move_and_download_targets(
     wait_until(
         &mut app,
         "the awkward host download did not finish",
-        |app| files_idle(app),
+        |app| files_idle(app) && !app.transfer_running(),
     );
     let said = status_line(&mut app);
-    assert!(said.contains("9 done, 0 not done"), "{said}");
+    assert!(
+        said.contains("9 copied, 0 skipped, 0 failed, 0 not started"),
+        "{said}"
+    );
     for (marked, unmarked) in awkward_names() {
         assert!(download.join(marked).is_file(), "{marked}");
         assert!(!download.join(unmarked).exists(), "{unmarked}");
         assert!(host.root.join(unmarked).is_file(), "{unmarked}");
+    }
+}
+
+#[test]
+fn legacy_only_host_refuses_folder_transfer_without_legacy_copying() {
+    use robotou_core::{
+        Request, TransferCollisionPolicy, TransferOperation, TransferRequest, TransferRequestId,
+    };
+
+    let host = new_host("legacy-folder-transfer");
+    host.scoped_available.store(false, Ordering::SeqCst);
+    let mut app = remote_workspace_app(
+        &scratch("legacy-folder-transfer-local"),
+        &scratch("legacy-folder-transfer-cache"),
+    );
+    let parent = scratch("legacy-folder-transfer-source");
+    let source = parent.join("folder");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("new.txt"), "must not use legacy store").unwrap();
+    app.process_requests(vec![Request::StartTransfer(TransferRequest {
+        id: TransferRequestId(501),
+        workspace_generation: app.workspace_generation,
+        mark_generation: None,
+        collision_policy: TransferCollisionPolicy::Ask,
+        operation: TransferOperation::Upload {
+            sources: vec![source],
+            destination: robotou_core::workspace_fs::RelPath::root(),
+        },
+    })]);
+    wait_until(&mut app, "the old-host refusal did not finish", |app| {
+        !app.transfer_running()
+            && app.last_transfer_status().is_some_and(|status| {
+                status
+                    .message
+                    .as_deref()
+                    .is_some_and(|message| message.contains("host robotou is too old"))
+            })
+    });
+    assert!(!host.root.join("folder").exists());
+    assert_eq!(host.stores.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn fake_scoped_host_folder_upload_download_and_cancel_are_end_to_end() {
+    use robotou_core::{
+        Request, TransferCollisionPolicy, TransferOperation, TransferRequest, TransferRequestId,
+    };
+    use std::os::unix::fs::symlink;
+
+    fn wait_transfer_after(
+        app: &mut App,
+        previous: Option<robotou_core::TransferJobRef>,
+    ) -> Arc<robotou_core::TransferStatus> {
+        let start = Instant::now();
+        loop {
+            app.tick();
+            if !app.transfer_running() {
+                if let Some(status) = app.last_transfer_status() {
+                    if Some(status.job) != previous {
+                        return status;
+                    }
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "transfer did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn wait_conflict(app: &mut App) {
+        let start = Instant::now();
+        while !matches!(app.mode, Mode::TransferConfirm(_)) {
+            app.tick();
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "conflict did not appear"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    let host = new_host("scoped-folder-e2e");
+    let mut app = remote_workspace_app(
+        &scratch("scoped-folder-e2e-local"),
+        &scratch("scoped-folder-e2e-cache"),
+    );
+    let source_parent = scratch("scoped-folder-e2e-source");
+    let real = source_parent.join("real");
+    std::fs::create_dir_all(real.join("nested")).unwrap();
+    std::fs::write(real.join("a.txt"), "uploaded-a").unwrap();
+    std::fs::write(real.join("nested/z.txt"), "uploaded-z").unwrap();
+    symlink("a.txt", real.join("inside-link")).unwrap();
+    let selected = source_parent.join("selected");
+    symlink(&real, &selected).unwrap();
+
+    let previous = app.last_transfer_status().map(|status| status.job);
+    app.process_requests(vec![Request::StartTransfer(TransferRequest {
+        id: TransferRequestId(502),
+        workspace_generation: app.workspace_generation,
+        mark_generation: None,
+        collision_policy: TransferCollisionPolicy::OverwriteExisting,
+        operation: TransferOperation::Upload {
+            sources: vec![selected],
+            destination: robotou_core::workspace_fs::RelPath::root(),
+        },
+    })]);
+    let uploaded = wait_transfer_after(&mut app, previous);
+    assert_eq!((uploaded.counts.copied, uploaded.counts.failed), (2, 0));
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("selected/a.txt")).unwrap(),
+        "uploaded-a"
+    );
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("selected/nested/z.txt")).unwrap(),
+        "uploaded-z"
+    );
+    assert!(!host.root.join("selected/inside-link").exists());
+    assert!(uploaded
+        .message
+        .as_deref()
+        .is_some_and(|message| message.contains("1 link/junction")));
+
+    let download = scratch("scoped-folder-e2e-download");
+    let previous = Some(uploaded.job);
+    app.process_requests(vec![Request::StartTransfer(TransferRequest {
+        id: TransferRequestId(503),
+        workspace_generation: app.workspace_generation,
+        mark_generation: None,
+        collision_policy: TransferCollisionPolicy::Ask,
+        operation: TransferOperation::Download {
+            sources: vec![robotou_core::workspace_fs::RelPath::parse("selected").unwrap()],
+            destination: download.clone(),
+            intent: robotou_core::TransferDestinationIntent::Container,
+        },
+    })]);
+    let downloaded = wait_transfer_after(&mut app, previous);
+    assert_eq!((downloaded.counts.copied, downloaded.counts.failed), (2, 0));
+    assert_eq!(
+        std::fs::read_to_string(download.join("selected/nested/z.txt")).unwrap(),
+        "uploaded-z"
+    );
+
+    std::fs::write(download.join("selected/a.txt"), "keep-local").unwrap();
+    let previous = Some(downloaded.job);
+    app.process_requests(vec![Request::StartTransfer(TransferRequest {
+        id: TransferRequestId(504),
+        workspace_generation: app.workspace_generation,
+        mark_generation: None,
+        collision_policy: TransferCollisionPolicy::Ask,
+        operation: TransferOperation::Download {
+            sources: vec![robotou_core::workspace_fs::RelPath::parse("selected").unwrap()],
+            destination: download.clone(),
+            intent: robotou_core::TransferDestinationIntent::Container,
+        },
+    })]);
+    wait_conflict(&mut app);
+    assert!(app.transfer_reserves_local_path(&download.join("selected/a.txt")));
+    assert!(!app.transfer_reserves_local_path(&download.with_extension("unrelated")));
+    assert!(app.jobs.last().unwrap().cancel());
+    let cancelled = wait_transfer_after(&mut app, previous);
+    assert!(matches!(app.mode, Mode::Normal));
+    assert_eq!(cancelled.counts.not_started, 2);
+    assert_eq!(
+        std::fs::read_to_string(download.join("selected/a.txt")).unwrap(),
+        "keep-local"
+    );
+}
+
+#[test]
+fn fake_checked_writes_accept_shorter_empty_and_longer_overwrites() {
+    let host = new_host("fake-checked-write-limits");
+    let path = robotou_core::scoped_fs::ScopedPath::from_names(
+        ["overwrite.bin"],
+        robotou_core::scoped_fs::EndpointPlatform::Unix,
+        robotou_core::scoped_fs::ScopedPath::DEFAULT_MAX_BYTES,
+    )
+    .unwrap();
+    std::fs::write(host.root.join("overwrite.bin"), b"a longer original").unwrap();
+
+    for replacement in [
+        b"x".as_slice(),
+        b"".as_slice(),
+        b"a longer replacement value".as_slice(),
+    ] {
+        let observed = robotou_remote::RemoteFiles::scoped_fetch(
+            &*host,
+            &path,
+            robotou_server::scoped_files::MAX_SCOPED_FILE,
+        )
+        .unwrap()
+        .version;
+        robotou_remote::RemoteFiles::scoped_store(
+            &*host,
+            &path,
+            replacement,
+            robotou_remote::Base::Version(observed),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(host.root.join("overwrite.bin")).unwrap(),
+            replacement
+        );
     }
 }
 
@@ -11561,15 +12060,111 @@ fn upload_reads_the_file_the_typed_path_names_through_a_link() {
     std::fs::write(real.join("README.md"), "THE CHOSEN SOURCE\r\n").unwrap();
     std::fs::write(outside.join("README.md"), "UNRELATED\n").unwrap();
     let source = outside.join("link/../README.md");
+    app.execute("panel.toggle_files", Vec::new()).unwrap();
+    wait_until(&mut app, "the host tree did not appear", |app| {
+        crate::tests::screen(app).contains("README.md")
+    });
     app.execute(
         "files.upload",
         vec!["--overwrite".into(), source.to_string_lossy().into_owned()],
     )
     .unwrap();
-    wait_until(&mut app, "the upload did not finish", |app| files_idle(app));
+    wait_until(&mut app, "the upload did not finish", |app| {
+        files_idle(app) && !app.transfer_running()
+    });
     assert_eq!(
         std::fs::read_to_string(host.root.join("README.md")).unwrap(),
         "THE CHOSEN SOURCE\r\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn download_never_writes_through_a_symlinked_destination_parent() {
+    let (host, mut app) = test_workspace("review-download-any-symlink");
+    let destination = scratch("review-download-any-symlink-destination");
+    let real = destination.join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, destination.join("alias")).unwrap();
+    app.remote_workspace_file_operation(robotou_core::WorkspaceFileOperation::Download {
+        source: app.files_root().join("README.md"),
+        target: destination.join("alias/child/README.md"),
+        overwrite: true,
+    });
+    wait_until(
+        &mut app,
+        "the linked-destination refusal did not finish",
+        |app| !app.transfer_running(),
+    );
+    assert!(!real.join("child/README.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("README.md")).unwrap(),
+        "remote readme\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn coordinator_download_resolves_a_typed_linked_parent_once() {
+    use robotou_core::{
+        Request, TransferCollisionPolicy, TransferDestinationIntent, TransferOperation,
+        TransferRequest, TransferRequestId,
+    };
+
+    let (_host, mut app) = test_workspace("review-download-linked-parent-coordinator");
+    let destination = scratch("review-download-linked-parent-coordinator-destination");
+    let real = destination.join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, destination.join("alias")).unwrap();
+    app.process_requests(vec![Request::StartTransfer(TransferRequest {
+        id: TransferRequestId(9001),
+        workspace_generation: app.workspace_generation,
+        mark_generation: None,
+        collision_policy: TransferCollisionPolicy::Ask,
+        operation: TransferOperation::Download {
+            sources: vec![robotou_core::workspace_fs::RelPath::parse("README.md").unwrap()],
+            destination: destination.join("alias/child"),
+            intent: TransferDestinationIntent::Container,
+        },
+    })]);
+    wait_until(
+        &mut app,
+        "the linked-parent download did not finish",
+        |app| !app.transfer_running(),
+    );
+    assert_eq!(
+        std::fs::read_to_string(real.join("child/README.md")).unwrap(),
+        "remote readme\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn upload_follows_a_typed_root_file_link_once() {
+    let (host, mut app) = test_workspace("review-upload-root-link");
+    let source = scratch("review-upload-root-link-source");
+    let real = source.join("real.txt");
+    std::fs::write(&real, "THE LINK TARGET\n").unwrap();
+    let selected = source.join("README.md");
+    std::os::unix::fs::symlink(&real, &selected).unwrap();
+    app.execute("panel.toggle_files", Vec::new()).unwrap();
+    wait_until(&mut app, "the host tree did not appear", |app| {
+        crate::tests::screen(app).contains("README.md")
+    });
+    app.execute(
+        "files.upload",
+        vec![
+            "--overwrite".into(),
+            selected.to_string_lossy().into_owned(),
+        ],
+    )
+    .unwrap();
+    wait_until(&mut app, "the linked-root upload did not finish", |app| {
+        files_idle(app) && !app.transfer_running()
+    });
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("README.md")).unwrap(),
+        "THE LINK TARGET\n"
     );
 }
 

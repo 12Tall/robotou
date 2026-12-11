@@ -3,7 +3,12 @@
 
 use std::io;
 
+use robotou_core::scoped_fs::ScopedPath;
 use robotou_core::workspace_fs::{DirEntry, FileSystemBackend, RelPath};
+
+use crate::scoped_files::{
+    ScopedCapabilities, ScopedError, ScopedListing, ScopedMetadata, ScopedMkdir,
+};
 
 /// Which version of a remote file a local copy was made from: enough to tell, before saving
 /// over it, whether the host's file changed since.
@@ -24,6 +29,38 @@ impl Version {
             mtime,
             hash: fnv1a(data),
         }
+    }
+
+    /// This host version in the transfer engine's display/conflict shape.
+    pub fn transfer_target(self) -> robotou_core::TransferTargetVersion {
+        robotou_core::TransferTargetVersion {
+            size: self.size,
+            modified_ns: self
+                .mtime
+                .map(|seconds| i128::from(seconds) * 1_000_000_000),
+            content_hash: Some(self.hash),
+        }
+    }
+
+    /// Recovers a host checked-write version from the transfer engine's conflict shape.
+    /// Versions made by another backend, or with finer timestamps, are not silently weakened.
+    pub fn from_transfer_target(target: robotou_core::TransferTargetVersion) -> Option<Self> {
+        let hash = target.content_hash?;
+        let mtime = match target.modified_ns {
+            Some(nanos) => {
+                let seconds = nanos.checked_div(1_000_000_000)?;
+                if seconds * 1_000_000_000 != nanos {
+                    return None;
+                }
+                Some(u32::try_from(seconds).ok()?)
+            }
+            None => None,
+        };
+        Some(Self {
+            size: target.size,
+            mtime,
+            hash,
+        })
     }
 }
 
@@ -72,6 +109,13 @@ impl std::fmt::Display for StoreError {
     }
 }
 
+fn scoped_host_too_old() -> ScopedError {
+    ScopedError::HostTooOld(
+        "host robotou is too old for scoped file previews or folder transfers; on a host, remote server install upgrades it"
+            .into(),
+    )
+}
+
 /// The files of a remote workspace: listings, plus fetching a file to edit a local copy and
 /// saving it back.
 pub trait RemoteFiles: FileSystemBackend {
@@ -92,6 +136,42 @@ pub trait RemoteFiles: FileSystemBackend {
     /// Whether the agent or a plugin may use `path`: it stays in the workspace where the host's
     /// links lead and, with `writing`, outside `.git`. `PermissionDenied` when not.
     fn check_inside(&self, path: &RelPath, writing: bool) -> io::Result<()>;
+
+    /// Whether this backend has confined no-follow operations, and which host path rules apply.
+    fn scoped_capabilities(&self) -> Result<ScopedCapabilities, ScopedError> {
+        Err(scoped_host_too_old())
+    }
+
+    /// Unfiltered, no-follow entries below the workspace root. This is intentionally not the
+    /// ordinary tree listing, which remains filtered and read-only.
+    fn scoped_list(&self, _dir: &ScopedPath, _cap: usize) -> Result<ScopedListing, ScopedError> {
+        Err(scoped_host_too_old())
+    }
+
+    /// No-follow metadata below the workspace root.
+    fn scoped_stat(&self, _path: &ScopedPath) -> Result<Option<ScopedMetadata>, ScopedError> {
+        Err(scoped_host_too_old())
+    }
+
+    /// A stable bounded confined read, with the version of exactly the returned bytes.
+    fn scoped_fetch(&self, _path: &ScopedPath, _limit: u64) -> Result<Fetched, ScopedError> {
+        Err(scoped_host_too_old())
+    }
+
+    /// Makes one confined directory, distinguishing an existing directory from a new one.
+    fn scoped_create_dir(&self, _path: &ScopedPath) -> Result<ScopedMkdir, ScopedError> {
+        Err(scoped_host_too_old())
+    }
+
+    /// Performs one checked confined write. It must not be replayed after a lost answer.
+    fn scoped_store(
+        &self,
+        _path: &ScopedPath,
+        _data: &[u8],
+        _base: Base,
+    ) -> Result<Version, ScopedError> {
+        Err(scoped_host_too_old())
+    }
 
     /// The agent's `search_text` in `dir`, run on the host by its robotou server; `None` when
     /// these files have no server behind them (tests' fakes).

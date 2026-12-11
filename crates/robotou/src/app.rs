@@ -13,7 +13,7 @@ use robotou_core::t;
 use robotou_core::{
     neighbor_in, CommandRegistry, CommandSpec, Ctx, Diagnostic, Direction, DividerId, Handled,
     HitMap, Layout, LspPos, Pane, PaneEvent, PaneId, PaneKind, Request, Scrollbar, ScrollbarRegion,
-    SplitDir, Tab, Workspace,
+    SplitDir, Tab, Workspace, WorkspaceFileOperation,
 };
 use robotou_lsp::LspManager;
 use serde_json::Value;
@@ -318,6 +318,10 @@ pub struct App {
     pub quit_armed: bool,
     /// Long jobs running, oldest first (see [`crate::jobs`]).
     pub(crate) jobs: Vec<robotou_core::jobs::JobWatch>,
+    /// The app-owned recursive file transfer, if any.
+    pub(crate) transfers: crate::transfer::app::TransferCoordinator,
+    /// Synchronizes editor dirty transitions with every local publication.
+    pub(crate) local_publication_gate: crate::publication_gate::PublicationGate,
     /// The spinner's frame last drawn.
     pub(crate) jobs_frame: u128,
     /// Choosing another workspace with unsaved files was shown; choosing one again switches.
@@ -430,6 +434,10 @@ pub struct App {
     pub(crate) browser_config: String,
     /// Validated file-preview commands from the user's `config.toml`.
     pub(crate) preview_settings: crate::preview::Settings,
+    /// App-thread bridge for isolated web preview/editor sessions.
+    pub(crate) file_web: crate::file_web::wiring::FileWebCoordinator,
+    /// Remote text previews waiting for their first host fetch to open editor buffers.
+    pub(crate) pending_web_previews: HashMap<PathBuf, u64>,
     /// A desktop open that is fetching or starting outside the UI thread.
     pub(crate) outside_job: Option<crate::preview::OutsideJob>,
     /// Read-only copies opened by desktop programs, kept until this workspace closes.
@@ -465,11 +473,13 @@ impl App {
     /// Builds an app from its parts. Focus starts on the centre and nothing is persisted.
     pub fn assemble(
         ws: Workspace,
-        panes: HashMap<PaneId, Box<dyn Pane>>,
+        mut panes: HashMap<PaneId, Box<dyn Pane>>,
         docks: DockPanes,
         keymap: Keymap,
         session_name: String,
     ) -> App {
+        let local_publication_gate = crate::publication_gate::PublicationGate::default();
+        Self::attach_publication_hooks(&local_publication_gate, panes.values_mut());
         App {
             ws,
             panes,
@@ -501,6 +511,8 @@ impl App {
             last_sql: None,
             quit_armed: false,
             jobs: Vec::new(),
+            transfers: crate::transfer::app::TransferCoordinator::default(),
+            local_publication_gate,
             jobs_frame: 0,
             workspace_switch_armed: false,
             workspace_parent_armed: false,
@@ -553,6 +565,8 @@ impl App {
             told_on_a_thread: false,
             browser_config: String::new(),
             preview_settings: crate::preview::Settings::default(),
+            file_web: crate::file_web::wiring::FileWebCoordinator::default(),
+            pending_web_previews: HashMap::new(),
             outside_job: None,
             outside_copies: Vec::new(),
             show_pages: true,
@@ -1044,6 +1058,14 @@ impl App {
         dirty |= self.poll_host_metrics();
         dirty |= self.poll_plugins();
         dirty |= self.hover_tick(Instant::now());
+        if let Some(pane) = self.panes.get_mut(&self.docks.files) {
+            let mut ctx = Ctx::new();
+            pane.run_command(
+                "files.workspace_generation",
+                &[self.workspace_generation.to_string()],
+                &mut ctx,
+            );
+        }
         let mut requests = Vec::new();
         for pane in self.panes.values_mut() {
             let mut ctx = Ctx::new();
@@ -1073,6 +1095,7 @@ impl App {
         dirty |= self.tell_on_a_thread(robotou_server::local::why_on_a_thread());
         dirty |= self.poll_palette();
         dirty |= self.poll_remote();
+        dirty |= self.poll_transfers();
         dirty |= self.poll_changes();
         dirty |= self.poll_finding();
         dirty |= self.poll_replacing();
@@ -1081,6 +1104,29 @@ impl App {
         dirty |= self.poll_debug();
         dirty |= self.poll_sessions();
         dirty |= self.poll_agent_jobs();
+        {
+            let workspace =
+                crate::file_web::session::WorkspaceGeneration(self.workspace_generation);
+            if self.file_web.workspace() != workspace {
+                self.pending_web_previews.clear();
+                for document in self.file_web.document_refs() {
+                    for pane in self.panes.values_mut() {
+                        pane.revoke_web_document(document);
+                    }
+                }
+                self.file_web.switch_workspace(workspace);
+            }
+            let (file_web, panes, remote) = (&mut self.file_web, &mut self.panes, &mut self.remote);
+            let mut bridge = crate::file_web::wiring::PaneBridge {
+                panes,
+                remote,
+                workspace_generation: self.workspace_generation,
+                publication_gate: self.local_publication_gate.shared_for_file_web(),
+            };
+            let mut ctx = Ctx::new();
+            dirty |= file_web.poll(&mut bridge, &mut ctx);
+            self.process_requests(ctx.take_requests());
+        }
         dirty |= self.poll_outside_open();
         dirty |= self.poll_jobs();
         if self
@@ -1128,6 +1174,7 @@ impl App {
             Mode::Password(_) => self.handle_password_key(key),
             Mode::HostKey(_) => self.handle_host_key_key(key),
             Mode::Confirm(_) => self.handle_confirm_key(key),
+            Mode::TransferConfirm(_) => self.handle_transfer_confirm_key(key),
             Mode::Jobs(_) => self.handle_jobs_key(key),
             Mode::Metrics(_) => self.handle_metrics_card_key(key),
         }
@@ -1356,11 +1403,30 @@ impl App {
         self.focus_pane(next);
     }
 
+    pub(crate) fn attach_publication_hooks<'a>(
+        gate: &crate::publication_gate::PublicationGate,
+        panes: impl IntoIterator<Item = &'a mut Box<dyn Pane>>,
+    ) {
+        let hook = gate.editor_hook();
+        for pane in panes {
+            pane.set_dirty_path_hook(Some(hook.clone()));
+        }
+    }
+
+    pub(crate) fn insert_pane(
+        &mut self,
+        id: PaneId,
+        mut pane: Box<dyn Pane>,
+    ) -> Option<Box<dyn Pane>> {
+        pane.set_dirty_path_hook(Some(self.local_publication_gate.editor_hook()));
+        self.panes.insert(id, pane)
+    }
+
     /// Opens `pane` as a new tab of the focused stack of the main area (making one if that
     /// pane stands alone), shows and focuses it. Returns its id.
     pub(crate) fn open_in_stack(&mut self, pane: Box<dyn Pane>) -> PaneId {
         let id = self.ws.alloc_pane_id();
-        self.panes.insert(id, pane);
+        self.insert_pane(id, pane);
         let tab = self.ws.active_tab_mut();
         let target = tab.focus;
         if !tab.layout.stack_onto(target, id) {
@@ -1389,20 +1455,43 @@ impl App {
                 Request::Confirm(confirm) => self.ask(confirm),
                 Request::Job(job) => self.add_job(job),
                 Request::Notify(message) => self.notify(message),
+                Request::StartTransfer(request) => self.start_transfer(request),
+                Request::CancelTransfer(job) => self.cancel_transfer(job),
+                Request::TransferConflictReply(reply) => self.answer_transfer_conflict(reply),
                 Request::OpenFile(path) => self.open_file(path),
                 Request::FileSaved(path) => {
                     self.remote_file_saved(&path);
                     self.plugin_file_saved(&path);
                 }
                 Request::WorkspaceFileOperation(operation) => {
-                    self.remote_workspace_file_operation(operation)
+                    self.start_workspace_file_operation(operation)
                 }
-                Request::CheckDeleteGroup { id, paths } => self.check_delete_group(id, &paths),
+                Request::CheckDeleteGroup { id, paths } => {
+                    if let Some(refused) = self.transfer_path_refusal(&paths) {
+                        self.broadcast(&PaneEvent::DeleteGroupChecked {
+                            id,
+                            refused: Some(refused),
+                        });
+                    } else {
+                        self.check_delete_group(id, &paths);
+                    }
+                }
                 Request::CheckDeleteEntry {
                     queue,
                     operation_id,
                     path,
-                } => self.check_delete_entry(queue, operation_id, path),
+                } => {
+                    if let Some(refused) = self.transfer_path_refusal(std::slice::from_ref(&path)) {
+                        self.broadcast(&PaneEvent::DeleteEntryChecked {
+                            queue,
+                            operation_id,
+                            path,
+                            refused: Some(refused),
+                        });
+                    } else {
+                        self.check_delete_entry(queue, operation_id, path);
+                    }
+                }
                 Request::Moved { from, to } => self.moved(from, to),
                 Request::Removed(path) => self.removed(&path),
                 Request::OpenAt { path, line, col } => {
@@ -1616,6 +1705,101 @@ impl App {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
     }
 
+    fn transfer_path_refusal(&self, paths: &[PathBuf]) -> Option<String> {
+        paths
+            .iter()
+            .any(|path| self.transfer_reserves_local_path(path))
+            .then(|| t!("wait for the transfer to finish"))
+    }
+
+    fn relocation_paths(&self, id: &str, args: &[String]) -> Option<Vec<PathBuf>> {
+        let words: Vec<&str> = args.iter().map(String::as_str).collect();
+        let at = words
+            .iter()
+            .position(|word| *word == "--to" || *word == "--into")?;
+        let from = robotou_core::workspace_fs::RelPath::parse(&words[..at].join(" ")).ok()?;
+        if from.as_str().is_empty() {
+            return None;
+        }
+        let root = self.files_root();
+        let source = from.to_local(&root);
+        let rest = words[at + 1..].join(" ");
+        let target = if id == "files.rename" {
+            if rest.trim().is_empty() || rest.contains('/') {
+                return None;
+            }
+            source.parent()?.join(rest.trim())
+        } else {
+            let into = if rest.trim().is_empty() || rest.trim() == "." {
+                root
+            } else {
+                robotou_core::workspace_fs::RelPath::parse(rest.trim())
+                    .ok()?
+                    .to_local(&root)
+            };
+            into.join(source.file_name()?)
+        };
+        Some(vec![source, target])
+    }
+
+    fn marked_move_paths(&self, args: &[String]) -> Option<Vec<PathBuf>> {
+        let state = self.panes.get(&self.docks.files)?.save_state();
+        let root = state.get("root")?.as_str().map(PathBuf::from)?;
+        let text = args.join(" ");
+        let into = if text.trim().is_empty() || text.trim() == "." {
+            root
+        } else {
+            robotou_core::workspace_fs::RelPath::parse(text.trim())
+                .ok()?
+                .to_local(&root)
+        };
+        let mut paths = Vec::new();
+        for source in state.get("marked")?.as_array()? {
+            let source = PathBuf::from(source.as_str()?);
+            paths.push(source.clone());
+            paths.push(into.join(source.file_name()?));
+        }
+        (!paths.is_empty()).then_some(paths)
+    }
+
+    fn start_workspace_file_operation(&mut self, operation: WorkspaceFileOperation) {
+        let (queued, paths) = match &operation {
+            WorkspaceFileOperation::Queued {
+                queue,
+                operation_id,
+                operation,
+            } => {
+                let (path, paths) = match operation.as_ref() {
+                    WorkspaceFileOperation::Move { from, to } => {
+                        (Some(from.clone()), vec![from.clone(), to.clone()])
+                    }
+                    WorkspaceFileOperation::Delete(path) => {
+                        (Some(path.clone()), vec![path.clone()])
+                    }
+                    _ => (None, Vec::new()),
+                };
+                (path.map(|path| (*queue, *operation_id, path)), paths)
+            }
+            WorkspaceFileOperation::Move { from, to } => (None, vec![from.clone(), to.clone()]),
+            WorkspaceFileOperation::Delete(path) => (None, vec![path.clone()]),
+            _ => (None, Vec::new()),
+        };
+        let Some(message) = self.transfer_path_refusal(&paths) else {
+            self.remote_workspace_file_operation(operation);
+            return;
+        };
+        if let Some((queue, operation_id, path)) = queued {
+            self.broadcast(&PaneEvent::WorkspaceFileOperationFinished {
+                queue,
+                operation_id,
+                path,
+                error: Some(message),
+            });
+        } else {
+            self.notify(message);
+        }
+    }
+
     /// Names of unsaved buffers in every pane, sorted.
     pub(crate) fn unsaved_files(&self) -> Vec<String> {
         let mut names: Vec<String> = self
@@ -1625,6 +1809,14 @@ impl App {
             .collect();
         names.sort();
         names
+    }
+
+    /// Typed paths of dirty file-backed buffers in every pane.
+    pub(crate) fn unsaved_paths(&self) -> Vec<PathBuf> {
+        self.panes
+            .values()
+            .flat_map(|pane| pane.unsaved_paths())
+            .collect()
     }
 
     /// Offers a command the app does not know to the focused pane, then to the code tab's
@@ -1638,6 +1830,16 @@ impl App {
             targets.push(self.docks.files);
         }
         for target in targets {
+            if matches!(id, "editor.save" | "editor.overwrite")
+                && self
+                    .panes
+                    .get(&target)
+                    .and_then(|pane| pane.active_file())
+                    .is_some_and(|(path, _)| self.transfer_reserves_local_path(&path))
+            {
+                self.notify(t!("wait for the transfer to finish"));
+                return true;
+            }
             let mut ctx = Ctx::new();
             let handled = self
                 .panes
@@ -2150,12 +2352,53 @@ impl App {
             "file.preview" => self
                 .preview_file_command(&args)
                 .map_err(anyhow::Error::msg)?,
+            "file.preview_web" => self
+                .preview_web_command(&args)
+                .map_err(anyhow::Error::msg)?,
             "file.open_outside" => self
                 .open_outside_command(&args)
                 .map_err(anyhow::Error::msg)?,
             "cmdline.prefill" => self.prefill_cmdline(&args),
-            "files.delete_now" => self.delete_entry(&args),
-            "files.rename" | "files.move" => self.relocate_entry(id, &args),
+            "files.delete_now" => {
+                let paths = args
+                    .first()
+                    .map(PathBuf::from)
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                if let Some(message) = self.transfer_path_refusal(&paths) {
+                    self.notify(message);
+                } else {
+                    self.delete_entry(&args);
+                }
+            }
+            "files.rename" | "files.move" => {
+                if self.relocation_paths(id, &args).is_some_and(|paths| {
+                    if let Some(message) = self.transfer_path_refusal(&paths) {
+                        self.notify(message);
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    return Ok(());
+                }
+                self.relocate_entry(id, &args);
+            }
+            "files.move_marked" => {
+                if self.marked_move_paths(&args).is_some_and(|paths| {
+                    if let Some(message) = self.transfer_path_refusal(&paths) {
+                        self.notify(message);
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    return Ok(());
+                }
+                if !self.offer_to_panes("files.move_marked", &args) {
+                    bail!(t!("unknown command: {other}", other = "files.move_marked"));
+                }
+            }
             id if id.starts_with("term.") => self.run_terminal_command(id, args)?,
             // The history box is the app's; the rest of git is the panel's.
             "git.history" => self.open_git_history(&args),
@@ -2350,7 +2593,11 @@ impl App {
                 let confirmed = robotou_core::take_confirmed(&mut args);
                 let unsaved = self.unsaved_files();
                 let unanswered = self.unanswered_move();
-                if !confirmed && !self.quit_armed && (!unsaved.is_empty() || unanswered.is_some()) {
+                let transfer_running = self.transfer_running();
+                if !confirmed
+                    && !self.quit_armed
+                    && (!unsaved.is_empty() || unanswered.is_some() || transfer_running)
+                {
                     self.quit_armed = true;
                     let quit = id == "app.quit";
                     let mut message = Vec::new();
@@ -2366,6 +2613,11 @@ impl App {
                         } else {
                             t!("These files have unsaved changes; detaching loses them.")
                         });
+                    }
+                    if transfer_running {
+                        message.push(t!(
+                            "A file transfer is running. It will stop before the next file; completed copies will remain."
+                        ));
                     }
                     self.ask(robotou_core::Confirm {
                         title: if quit {
@@ -2386,6 +2638,20 @@ impl App {
                     return Ok(());
                 }
                 self.close_confirm();
+                for document in self.file_web.document_refs() {
+                    for pane in self.panes.values_mut() {
+                        pane.revoke_web_document(document);
+                    }
+                }
+                self.file_web.close_all_sessions();
+                self.pending_web_previews.clear();
+                if self.transfer_running() {
+                    self.stop_active_transfer();
+                    self.notify(t!(
+                        "stopping transfer before quitting; run quit again when it finishes"
+                    ));
+                    return Ok(());
+                }
                 // Only now: this stops running SQL.
                 self.prepare_panes_to_close();
                 if let Err(message) = self.remote_file_ops_ready_to_leave() {
@@ -2636,8 +2902,8 @@ impl App {
             bail!(t!("cannot split here"));
         }
         tab.focus = new;
-        self.panes
-            .insert(new, make_pane(&PaneKind::Editor, &Value::Null));
+        let pane = make_pane(&PaneKind::Editor, &Value::Null);
+        self.insert_pane(new, pane);
         self.note_editor_focus();
         Ok(())
     }
@@ -2830,8 +3096,7 @@ impl App {
                 }
                 if self.ws.active_tab().layout.pane_ids().len() == 1 {
                     let editor = self.ws.alloc_pane_id();
-                    self.panes
-                        .insert(editor, make_pane(&PaneKind::Editor, &Value::Null));
+                    self.insert_pane(editor, make_pane(&PaneKind::Editor, &Value::Null));
                     self.ws.active_tab_mut().layout.stack_onto(id, editor);
                 }
                 let tab = self.ws.active_tab_mut();
@@ -3112,6 +3377,9 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("file.preview", "Preview file as text")
             .slash("file preview")
             .args("[path]"),
+        CommandSpec::new("file.preview_web", "Preview in web view")
+            .slash("file preview_web")
+            .args("[path]"),
         CommandSpec::new("file.open_outside", "Open file in the desktop program")
             .slash("file open_outside")
             .args("[path]"),
@@ -3153,10 +3421,10 @@ fn build_registry() -> CommandRegistry {
         .slash("files hidden"),
         CommandSpec::new(
             "files.upload",
-            "Files: upload a local file into the selected folder",
+            "Files: upload a local file or folder into the selected folder",
         )
         .slash("files upload")
-        .args("[--overwrite] <local file>"),
+        .args("[--overwrite] <local file-or-folder>"),
         CommandSpec::new("files.new_file", "Files: new file")
             .slash("files new_file")
             .args("<path>"),
@@ -3178,9 +3446,12 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("files.move_prompt", "Files: move the selected entry…"),
         CommandSpec::new("files.delete", "Files: delete the selected entry (twice)")
             .slash("files delete"),
-        CommandSpec::new("files.download", "Files: download the selected file")
-            .slash("files download")
-            .args("[--overwrite] [local path]"),
+        CommandSpec::new(
+            "files.download",
+            "Files: download the selected file or folder",
+        )
+        .slash("files download")
+        .args("[--overwrite] [local path]"),
         CommandSpec::new("palette.open", "Actions"),
         CommandSpec::new("context.open", "Right-click menu of the focused pane"),
         CommandSpec::new(

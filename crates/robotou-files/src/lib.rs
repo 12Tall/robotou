@@ -1,7 +1,7 @@
 //! The project file tree pane. The root is the working directory at first start and is kept
 //! in the session. Keys move the selection, expand and collapse directories, and open files
-//! through [`Ctx::open_file`]. Files are copied in from this machine (upload) and out to it
-//! (download) through the tree's backend, so the same keys work on a remote workspace.
+//! through [`Ctx::open_file`]. Upload and download submit immutable file-or-folder requests to the
+//! app-owned transfer coordinator, so the same keys work on local and remote workspaces.
 
 pub mod icons;
 pub mod tree;
@@ -21,11 +21,11 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use robotou_core::cmdline::expand_home;
 use robotou_core::t;
-use robotou_core::workspace_fs::{
-    read_local, write_local, FileSystemBackend, LocalBackend, RelPath,
-};
+use robotou_core::workspace_fs::{FileSystemBackend, LocalBackend, RelPath};
 use robotou_core::{
-    CommandId, Ctx, Handled, Marking, MenuItem, Pane, PaneEvent, PaneKind, WorkspaceFileOperation,
+    CommandId, Ctx, Handled, Marking, MenuItem, Pane, PaneEvent, PaneKind, TransferCollisionPolicy,
+    TransferDestinationIntent, TransferJobRef, TransferOperation, TransferPaneEvent, TransferPhase,
+    TransferRequest, TransferRequestId, TransferStatus, WorkspaceFileOperation,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -49,28 +49,13 @@ struct SavedState {
     show_hidden: bool,
 }
 
-/// The largest file copied in or out: it is held in memory on the way.
-const MAX_TRANSFER: u64 = 256 << 20;
-
 /// What a finished copy says, and the row to select (an uploaded file).
 type Copied = Result<(String, Option<PathBuf>), String>;
 
 #[derive(Debug, Clone)]
 enum QueueAction {
     Delete(PathBuf),
-    Move {
-        from: PathBuf,
-        into: PathBuf,
-    },
-    Upload {
-        source: PathBuf,
-        target: PathBuf,
-        overwrite: bool,
-    },
-    Download {
-        source: PathBuf,
-        target: PathBuf,
-    },
+    Move { from: PathBuf, into: PathBuf },
 }
 
 impl QueueAction {
@@ -78,7 +63,6 @@ impl QueueAction {
         match self {
             QueueAction::Delete(path) => path,
             QueueAction::Move { from, .. } => from,
-            QueueAction::Upload { source, .. } | QueueAction::Download { source, .. } => source,
         }
     }
 }
@@ -106,7 +90,6 @@ struct WorkQueue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingGroupKind {
     Move,
-    Download,
 }
 
 #[derive(Debug)]
@@ -114,6 +97,28 @@ struct PendingGroup {
     id: u64,
     paths: Vec<PathBuf>,
     kind: PendingGroupKind,
+}
+
+#[derive(Debug)]
+struct PendingDownload {
+    paths: Vec<PathBuf>,
+    mark_generation: Option<u64>,
+    selected: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+struct PendingTransfer {
+    request: TransferRequestId,
+    marked_paths: Vec<PathBuf>,
+    mark_generation: Option<u64>,
+}
+
+#[derive(Debug)]
+struct ActiveTransfer {
+    job: TransferJobRef,
+    marked_paths: Vec<PathBuf>,
+    mark_generation: Option<u64>,
+    status: Option<Arc<TransferStatus>>,
 }
 
 #[derive(Debug)]
@@ -157,8 +162,16 @@ pub struct FilesPane {
     queue: Option<WorkQueue>,
     /// A marked delete waiting for the app's all-at-once safety check.
     delete_check: Option<(u64, Vec<PathBuf>)>,
-    /// The exact marked group named by the command-line prompt that is open.
+    /// The exact marked group named by a move command-line prompt that is open.
     pending_group: Option<PendingGroup>,
+    /// The exact selected or marked roots named by a download prompt that is open.
+    pending_download: Option<PendingDownload>,
+    /// The workspace identity supplied by the app for immutable transfer requests.
+    workspace_generation: u64,
+    /// A request submitted before the app assigns it a job.
+    pending_transfer: Option<PendingTransfer>,
+    /// The app-owned transfer currently represented by this pane.
+    active_transfer: Option<ActiveTransfer>,
     /// More than twenty marked files need Enter again with unchanged marks.
     open_armed: Option<(u64, Instant)>,
     /// A new file to open once the copy that makes it is done.
@@ -268,6 +281,10 @@ impl FilesPane {
             queue: None,
             delete_check: None,
             pending_group: None,
+            pending_download: None,
+            workspace_generation: 0,
+            pending_transfer: None,
+            active_transfer: None,
             open_armed: None,
             open_when_made: None,
             moving: None,
@@ -275,6 +292,12 @@ impl FilesPane {
             delete_group_armed: None,
             deleting: None,
         }
+    }
+
+    /// Sets the current workspace generation used to invalidate stale transfer submissions.
+    /// The app integration layer must update this whenever it replaces the workspace.
+    pub fn set_workspace_generation(&mut self, generation: u64) {
+        self.workspace_generation = generation;
     }
 
     /// Replaces the git status shown on the tree: status letter by full path. Files are coloured
@@ -545,6 +568,97 @@ impl FilesPane {
         pending
     }
 
+    fn remember_download_selection(&mut self) -> Option<Vec<PathBuf>> {
+        let (paths, mark_generation, selected) = if self.marks.is_empty() {
+            if self.parent_selected() || self.selected == self.root() {
+                return None;
+            }
+            (
+                vec![self.selected.clone()],
+                None,
+                Some(self.selected.clone()),
+            )
+        } else {
+            (self.work_paths(), Some(self.marks.generation()), None)
+        };
+        if paths.is_empty() {
+            return None;
+        }
+        self.pending_download = Some(PendingDownload {
+            paths: paths.clone(),
+            mark_generation,
+            selected,
+        });
+        Some(paths)
+    }
+
+    fn take_download_selection(&mut self, ctx: &mut Ctx) -> Option<PendingDownload> {
+        let pending = self.pending_download.take()?;
+        let unchanged = match pending.mark_generation {
+            Some(generation) => {
+                generation == self.marks.generation() && pending.paths == self.work_paths()
+            }
+            None => {
+                self.marks.is_empty()
+                    && pending.selected.as_ref() == Some(&self.selected)
+                    && pending.paths.as_slice() == [self.selected.clone()]
+            }
+        };
+        if !unchanged {
+            ctx.notify(t!("the selected entries changed; open the prompt again"));
+            return None;
+        }
+        Some(pending)
+    }
+
+    fn submit_transfer(
+        &mut self,
+        operation: TransferOperation,
+        collision_policy: TransferCollisionPolicy,
+        marked_paths: Vec<PathBuf>,
+        mark_generation: Option<u64>,
+        ctx: &mut Ctx,
+    ) {
+        if self.pending_transfer.is_some()
+            || self.active_transfer.is_some()
+            || self.queue.is_some()
+            || self.transfer.is_some()
+        {
+            ctx.notify(t!("another transfer is still running"));
+            return;
+        }
+        static NEXT_TRANSFER_REQUEST_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let request_id = TransferRequestId(
+            NEXT_TRANSFER_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        );
+        ctx.start_transfer(TransferRequest {
+            id: request_id,
+            workspace_generation: self.workspace_generation,
+            mark_generation,
+            collision_policy,
+            operation,
+        });
+        self.pending_transfer = Some(PendingTransfer {
+            request: request_id,
+            marked_paths,
+            mark_generation,
+        });
+    }
+
+    fn transfer_selection_is_current(
+        &self,
+        marked_paths: &[PathBuf],
+        mark_generation: Option<u64>,
+    ) -> bool {
+        match mark_generation {
+            Some(generation) => {
+                self.marks.generation() == generation && self.work_paths() == marked_paths
+            }
+            None => true,
+        }
+    }
+
     /// Rows the wheel moves the view by.
     const WHEEL_ROWS: isize = 3;
 
@@ -699,6 +813,11 @@ impl FilesPane {
         let page = self.page_height.max(1) as isize;
         let here = index as isize;
         match key.code {
+            KeyCode::Esc if self.active_transfer.is_some() => {
+                if let Some(active) = &self.active_transfer {
+                    ctx.cancel_transfer(active.job);
+                }
+            }
             KeyCode::Esc if self.queue.is_some() => {
                 if let Some(queue) = &mut self.queue {
                     queue.stop = true;
@@ -801,6 +920,14 @@ impl FilesPane {
                 if !current.is_dir {
                     ctx.run(
                         "file.preview",
+                        vec![current.path.to_string_lossy().into_owned()],
+                    );
+                }
+            }
+            KeyCode::Char('P') => {
+                if !current.is_dir {
+                    ctx.run(
+                        "file.preview_web",
                         vec![current.path.to_string_lossy().into_owned()],
                     );
                 }
@@ -1267,226 +1394,160 @@ impl FilesPane {
     }
 
     fn download_prompt(&mut self, ctx: &mut Ctx) {
-        if self.parent_selected() {
-            return ctx.notify(t!("select a file to download"));
-        }
-        if !self.marks.is_empty() {
-            self.set_pending_group(PendingGroupKind::Download);
-            ctx.run(
-                "cmdline.prefill",
-                vec![format!(
-                    "files download_marked {}",
-                    default_download_dir().display()
-                )],
-            );
-            return;
-        }
-        let Some(file) = self.selected_file() else {
-            ctx.notify(t!("select a file to download"));
-            return;
+        let Some(paths) = self.remember_download_selection() else {
+            return ctx.notify(t!("select a file or a folder to download"));
         };
-        let name = file.file_name().unwrap_or_default();
-        let to = default_download_dir().join(name);
+        let marked_or_folder = !self.marks.is_empty()
+            || paths.len() > 1
+            || paths
+                .first()
+                .and_then(|path| self.row_for(path))
+                .is_some_and(|row| row.is_dir);
+        let destination = if marked_or_folder {
+            default_download_dir()
+        } else {
+            default_download_dir().join(paths[0].file_name().unwrap_or_default())
+        };
+        let command = if self.marks.is_empty() {
+            "files download"
+        } else {
+            "files download_marked"
+        };
         ctx.run(
             "cmdline.prefill",
-            vec![format!("files download {}", to.display())],
+            vec![format!("{command} {}", destination.display())],
         );
     }
 
-    /// Copies the local file `args` names into the upload folder.
+    /// Submits the local file or folder `args` names into the selected workspace folder.
     fn upload(&mut self, args: &[String], ctx: &mut Ctx) {
         let (overwrite, text) = overwrite_and_path(args);
         if text.is_empty() {
-            ctx.notify(t!("usage: files upload [--overwrite] <local file>"));
+            ctx.notify(t!(
+                "usage: files upload [--overwrite] <local file-or-folder>"
+            ));
             return;
         }
-        let source = expand_home(&text);
-        let Some(name) = source.file_name().map(|name| name.to_os_string()) else {
-            ctx.notify(t!("not a file: {path}", path = source.display()));
-            return;
-        };
-        let Some(dir) = self.upload_dir() else {
-            return ctx.notify(t!("select a file or a folder"));
-        };
-        self.upload_file(source, dir.join(name), overwrite, None, ctx);
+        self.upload_sources(overwrite, vec![expand_home(&text)], ctx);
     }
 
     fn upload_many(&mut self, args: &[String], ctx: &mut Ctx) {
         let overwrite = args.first().is_some_and(|arg| arg == "--overwrite");
         let paths = if overwrite { &args[1..] } else { args };
         if paths.is_empty() {
-            ctx.notify(t!("usage: files upload [--overwrite] <local file>"));
+            ctx.notify(t!(
+                "usage: files upload [--overwrite] <local file-or-folder>"
+            ));
             return;
+        }
+        let sources = paths.iter().map(|path| expand_home(path)).collect();
+        self.upload_sources(overwrite, sources, ctx);
+    }
+
+    fn upload_sources(&mut self, overwrite: bool, sources: Vec<PathBuf>, ctx: &mut Ctx) {
+        if sources.iter().any(|source| source.file_name().is_none()) {
+            return ctx.notify(t!("select a file or a folder to upload"));
         }
         let Some(dir) = self.upload_dir() else {
             return ctx.notify(t!("select a file or a folder"));
         };
-        let mut actions = VecDeque::new();
-        let mut failed = Vec::new();
-        for text in paths {
-            let source = expand_home(text);
-            let Some(name) = source.file_name() else {
-                failed.push((
-                    source.clone(),
-                    t!("not a file: {path}", path = source.display()),
-                ));
-                continue;
-            };
-            actions.push_back(QueueAction::Upload {
-                target: dir.join(name),
-                source,
-                overwrite,
-            });
-        }
-        self.start_queue(self.marks.generation(), actions, failed, ctx);
-    }
-
-    fn upload_file(
-        &mut self,
-        source: PathBuf,
-        target: PathBuf,
-        overwrite: bool,
-        queued: Option<(u64, u64)>,
-        ctx: &mut Ctx,
-    ) {
-        let rel = match RelPath::from_local(self.root(), &target) {
-            Ok(rel) => rel,
-            Err(e) => return ctx.notify(e.to_string()),
+        let destination = match RelPath::from_local(self.root(), &dir) {
+            Ok(destination) => destination,
+            Err(error) => return ctx.notify(error.to_string()),
         };
-        let name = source
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let dir = target.parent().unwrap_or_else(|| self.root());
-        let shown_dir = RelPath::from_local(self.root(), dir)
-            .map_or_else(|_| dir.display().to_string(), |dir| dir.to_string());
-        if self.app_file_operations {
-            let operation = WorkspaceFileOperation::Upload {
-                source,
-                target,
-                overwrite,
-            };
-            ctx.workspace_file_operation(match queued {
-                Some((queue, operation_id)) => WorkspaceFileOperation::Queued {
-                    queue,
-                    operation_id,
-                    operation: Box::new(operation),
-                },
-                None => operation,
-            });
-            return;
-        }
-        let backend = self.backend.clone();
-        let say = name.clone();
-        self.start(ctx, t!("uploading {name}…", name), move || {
-            let data = read_local(&source, MAX_TRANSFER).map_err(|e| t!("not uploaded: {e}", e))?;
-            match backend.write_file(&rel, &data, overwrite) {
-                Ok(()) => Ok((
-                    t!("uploaded {name} to {dir}", name = say, dir = shown_dir),
-                    Some(target),
-                )),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(t!(
-                    "{name} is already in {dir}: files upload --overwrite replaces it",
-                    name = say,
-                    dir = shown_dir
-                )),
-                Err(e) => Err(t!("not uploaded: {e}", e)),
-            }
-        });
+        self.submit_transfer(
+            TransferOperation::Upload {
+                sources,
+                destination,
+            },
+            if overwrite {
+                TransferCollisionPolicy::OverwriteExisting
+            } else {
+                TransferCollisionPolicy::Ask
+            },
+            Vec::new(),
+            None,
+            ctx,
+        );
     }
 
-    /// Copies the selected file to the local path `args` names (a folder takes the file's name),
-    /// or to the downloads folder.
+    /// Submits the selected file or folder. A single file keeps the existing explicit-target
+    /// syntax; folders and marked roots map into the named local container.
     fn download(&mut self, args: &[String], ctx: &mut Ctx) {
-        let Some(file) = self.selected_file() else {
-            ctx.notify(t!("select a file to download"));
-            return;
-        };
-        let name = file.file_name().unwrap_or_default().to_os_string();
-        let (overwrite, text) = overwrite_and_path(args);
-        let mut to = if text.is_empty() {
-            default_download_dir()
+        let had_prompt = self.pending_download.is_some();
+        let pending = if had_prompt {
+            let Some(pending) = self.take_download_selection(ctx) else {
+                return;
+            };
+            pending
         } else {
-            expand_home(&text)
+            if self.remember_download_selection().is_none() {
+                return ctx.notify(t!("select a file or a folder to download"));
+            }
+            self.pending_download.take().expect("remembered selection")
         };
-        if to.is_dir() {
-            to.push(&name);
-        }
-        self.download_file(file, to, overwrite, None, ctx);
+        self.submit_download(pending, args, ctx);
     }
 
     fn download_marked(&mut self, args: &[String], ctx: &mut Ctx) {
-        let Some(pending) = self.take_pending_group(PendingGroupKind::Download, ctx) else {
+        if self.pending_download.is_none() {
+            return ctx.notify(t!("the marked entries changed; open the prompt again"));
+        }
+        let Some(pending) = self.take_download_selection(ctx) else {
             return;
         };
-        let (_, text) = overwrite_and_path(args);
-        let dir = if text.is_empty() {
+        if pending.mark_generation.is_none() {
+            return ctx.notify(t!("select marked files or folders"));
+        }
+        self.submit_download(pending, args, ctx);
+    }
+
+    fn submit_download(&mut self, pending: PendingDownload, args: &[String], ctx: &mut Ctx) {
+        let (overwrite, text) = overwrite_and_path(args);
+        let one_file = pending.paths.len() == 1
+            && self
+                .row_for(&pending.paths[0])
+                .is_some_and(|row| !row.is_dir);
+        let mut destination = if text.is_empty() {
             default_download_dir()
         } else {
             expand_home(&text)
         };
-        let mut actions = VecDeque::new();
-        let mut failed = Vec::new();
-        for source in pending.paths {
-            if self.row_for(&source).is_some_and(|row| row.is_dir) {
-                failed.push((source, t!("folders are not downloaded")));
-                continue;
-            }
-            let target = dir.join(source.file_name().unwrap_or_default());
-            actions.push_back(QueueAction::Download { source, target });
+        if one_file && pending.mark_generation.is_none() && destination.is_dir() {
+            destination.push(pending.paths[0].file_name().unwrap_or_default());
         }
-        self.start_queue(pending.id, actions, failed, ctx);
-    }
-
-    fn download_file(
-        &mut self,
-        file: PathBuf,
-        to: PathBuf,
-        overwrite: bool,
-        queued: Option<(u64, u64)>,
-        ctx: &mut Ctx,
-    ) {
-        let rel = match RelPath::from_local(self.root(), &file) {
-            Ok(rel) => rel,
-            Err(e) => return ctx.notify(e.to_string()),
-        };
-        let name = file
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        if self.app_file_operations {
-            let operation = WorkspaceFileOperation::Download {
-                source: file,
-                target: to,
-                overwrite,
+        let mut sources = Vec::with_capacity(pending.paths.len());
+        for source in &pending.paths {
+            let rel = match RelPath::from_local(self.root(), source) {
+                Ok(rel) if !rel.as_str().is_empty() => rel,
+                _ => return ctx.notify(t!("select a file or a folder to download")),
             };
-            ctx.workspace_file_operation(match queued {
-                Some((queue, operation_id)) => WorkspaceFileOperation::Queued {
-                    queue,
-                    operation_id,
-                    operation: Box::new(operation),
-                },
-                None => operation,
-            });
-            return;
+            sources.push(rel);
         }
-        let backend = self.backend.clone();
-        self.start(ctx, t!("downloading {name}…", name), move || {
-            let data = backend
-                .read_file(&rel, MAX_TRANSFER)
-                .map_err(|e| t!("not downloaded: {e}", e))?;
-            let shown = to.display();
-            match write_local(&to, &data, overwrite) {
-                Ok(()) => Ok((t!("downloaded {name} to {path}", name, path = shown), None)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(t!(
-                    "{path} exists: files download --overwrite replaces it",
-                    path = shown
-                )),
-                Err(e) => Err(t!("not downloaded: {e}", e)),
-            }
-        });
+        let marked_paths = if pending.mark_generation.is_some() {
+            pending.paths
+        } else {
+            Vec::new()
+        };
+        self.submit_transfer(
+            TransferOperation::Download {
+                sources,
+                destination,
+                intent: if one_file && pending.mark_generation.is_none() {
+                    TransferDestinationIntent::ExactFile
+                } else {
+                    TransferDestinationIntent::Container
+                },
+            },
+            if overwrite {
+                TransferCollisionPolicy::OverwriteExisting
+            } else {
+                TransferCollisionPolicy::Ask
+            },
+            marked_paths,
+            pending.mark_generation,
+            ctx,
+        );
     }
 
     fn start_queue(
@@ -1496,17 +1557,18 @@ impl FilesPane {
         failed: Vec<(PathBuf, String)>,
         ctx: &mut Ctx,
     ) {
-        if self.queue.is_some() || self.transfer.is_some() {
+        if self.queue.is_some()
+            || self.transfer.is_some()
+            || self.pending_transfer.is_some()
+            || self.active_transfer.is_some()
+        {
             ctx.notify(t!("another file operation is still running"));
             return;
         }
         let title = match pending.front() {
             Some(QueueAction::Delete(_)) => t!("deleting {count} entries", count = pending.len()),
             Some(QueueAction::Move { .. }) => t!("moving {count} entries", count = pending.len()),
-            Some(QueueAction::Upload { .. }) => {
-                t!("uploading {count} files", count = pending.len())
-            }
-            _ => t!("downloading {count} files", count = pending.len()),
+            None => t!("file operation"),
         };
         let job = robotou_core::jobs::Job::cancellable(title);
         ctx.job(&job);
@@ -1569,14 +1631,6 @@ impl FilesPane {
                 }
                 let target = into.join(from.file_name().unwrap_or_default());
                 self.relocate_path(from, target, queued, ctx);
-            }
-            QueueAction::Upload {
-                source,
-                target,
-                overwrite,
-            } => self.upload_file(source, target, overwrite, queued, ctx),
-            QueueAction::Download { source, target } => {
-                self.download_file(source, target, false, queued, ctx)
             }
         }
     }
@@ -1753,8 +1807,17 @@ fn overwrite_and_path(args: &[String]) -> (bool, String) {
     (overwrite, rest.join(" ").trim().to_string())
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_DOWNLOAD_DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
 /// Where downloads go when no path is given: `~/Downloads`, or home when there is none.
 fn default_download_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = TEST_DOWNLOAD_DIR.with(|path| path.borrow().clone()) {
+        return path;
+    }
     let downloads = expand_home("~/Downloads");
     if downloads.is_dir() {
         downloads
@@ -1801,11 +1864,24 @@ impl Pane for FilesPane {
     }
 
     fn title(&self) -> String {
-        if self.marks.is_empty() {
+        let base = if self.marks.is_empty() {
             t!("files")
         } else {
             t!("files ({count} marked)", count = self.marks.len())
-        }
+        };
+        let Some(active) = &self.active_transfer else {
+            return base;
+        };
+        let phase = match active.status.as_ref().map(|status| status.phase) {
+            None | Some(TransferPhase::Requested) => t!("transfer requested"),
+            Some(TransferPhase::Scanning) => t!("scanning transfer"),
+            Some(TransferPhase::Ready) => t!("transfer ready"),
+            Some(TransferPhase::Copying) => t!("copying files"),
+            Some(TransferPhase::AwaitingConflict) => t!("waiting for conflict decision"),
+            Some(TransferPhase::Stopping) => t!("stopping transfer"),
+            Some(TransferPhase::Completed) => t!("transfer completed"),
+        };
+        format!("{base} — {phase}")
     }
 
     fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
@@ -2021,6 +2097,84 @@ impl Pane for FilesPane {
         }
     }
 
+    fn handle_transfer_event(&mut self, ev: &TransferPaneEvent, ctx: &mut Ctx) {
+        match ev {
+            TransferPaneEvent::Started { request, job } => {
+                let Some(pending) = self
+                    .pending_transfer
+                    .take_if(|pending| pending.request == *request)
+                else {
+                    return;
+                };
+                if !self
+                    .transfer_selection_is_current(&pending.marked_paths, pending.mark_generation)
+                {
+                    ctx.cancel_transfer(*job);
+                    ctx.notify(t!("the selected entries changed; transfer cancelled"));
+                    return;
+                }
+                self.active_transfer = Some(ActiveTransfer {
+                    job: *job,
+                    marked_paths: pending.marked_paths,
+                    mark_generation: pending.mark_generation,
+                    status: None,
+                });
+            }
+            TransferPaneEvent::Rejected { request, message } => {
+                if self
+                    .pending_transfer
+                    .as_ref()
+                    .is_some_and(|pending| pending.request == *request)
+                {
+                    self.pending_transfer = None;
+                    ctx.notify(message.clone());
+                }
+            }
+            TransferPaneEvent::Status(status) => {
+                if let Some(active) = self
+                    .active_transfer
+                    .as_mut()
+                    .filter(|active| active.job == status.job)
+                {
+                    active.status = Some(Arc::clone(status));
+                }
+            }
+            TransferPaneEvent::Conflict(conflict) => {
+                if self
+                    .active_transfer
+                    .as_ref()
+                    .is_some_and(|active| active.job == conflict.job)
+                {
+                    ctx.notify(t!("file transfer is waiting for a conflict decision"));
+                }
+            }
+            TransferPaneEvent::Finished(status) => {
+                if !self
+                    .active_transfer
+                    .as_ref()
+                    .is_some_and(|active| active.job == status.job)
+                {
+                    return;
+                }
+                let active = self.active_transfer.take().expect("matching transfer");
+                let counts = status.counts;
+                let all_succeeded = status.phase == TransferPhase::Completed
+                    && status.unscanned_roots == 0
+                    && counts.is_complete()
+                    && counts.copied == counts.total;
+                if all_succeeded
+                    && self
+                        .transfer_selection_is_current(&active.marked_paths, active.mark_generation)
+                {
+                    for root in &active.marked_paths {
+                        self.marks.retain(|marked| !marked.starts_with(root));
+                    }
+                }
+                self.refresh();
+            }
+        }
+    }
+
     /// The entry's path from the root, and its git state or what a click does.
     fn tooltip(&self, _column: u16, row: u16) -> Option<Vec<String>> {
         let rows = self.rows();
@@ -2060,9 +2214,10 @@ impl Pane for FilesPane {
             ("m", "move to…", "files.move_prompt"),
             ("x", "delete… (Delete twice)", "files.delete"),
             ("r", "refresh", "files.refresh"),
-            ("u", "upload a file here", "files.upload_prompt"),
-            ("d", "download the file", "files.download_prompt"),
+            ("u", "upload a file or folder here", "files.upload_prompt"),
+            ("d", "download the file or folder", "files.download_prompt"),
             ("p", "preview as text", "files.preview"),
+            ("P", "preview in web view", "files.preview_web"),
             (
                 "h",
                 if self.tree.show_ignored() {
@@ -2097,6 +2252,7 @@ impl Pane for FilesPane {
             &[
                 ("Space", "mark"),
                 ("Enter", "expand/collapse"),
+                ("d", "download folder"),
                 ("u", "upload here"),
                 ("F5", "refresh"),
                 ("h", "hidden files"),
@@ -2118,11 +2274,13 @@ impl Pane for FilesPane {
     }
 
     fn wants_esc(&self) -> bool {
-        !self.marks.is_empty() || self.queue.is_some()
+        !self.marks.is_empty() || self.queue.is_some() || self.active_transfer.is_some()
     }
 
     fn esc_hint(&self) -> String {
-        if self.queue.is_some() {
+        if self.active_transfer.is_some() {
+            t!("stop before the next file")
+        } else if self.queue.is_some() {
             t!("stop after this entry")
         } else {
             t!("clear marks")
@@ -2152,13 +2310,32 @@ impl Pane for FilesPane {
             },
             show_hidden: self.tree.show_ignored(),
         };
-        serde_json::to_value(saved).unwrap_or(Value::Null)
+        let mut value = serde_json::to_value(saved).unwrap_or(Value::Null);
+        if let Value::Object(state) = &mut value {
+            let mut marked: Vec<String> = self
+                .marks
+                .keys()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+            marked.sort();
+            state.insert(
+                "marked".into(),
+                Value::Array(marked.into_iter().map(Value::String).collect()),
+            );
+        }
+        value
     }
 
     fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
         match id {
             "files.refresh" => self.refresh(),
             "files.connection_ready" => self.tree.connection_ready(),
+            "files.workspace_generation" => {
+                let Some(generation) = args.first().and_then(|value| value.parse().ok()) else {
+                    return false;
+                };
+                self.set_workspace_generation(generation);
+            }
             "files.upload" => self.upload(args, ctx),
             "files.upload_many" => self.upload_many(args, ctx),
             "files.download" => self.download(args, ctx),
@@ -2168,6 +2345,16 @@ impl Pane for FilesPane {
             "files.preview" => {
                 if let Some(path) = self.selected_file() {
                     ctx.run("file.preview", vec![path.to_string_lossy().into_owned()]);
+                } else {
+                    ctx.notify(t!("select a file"));
+                }
+            }
+            "files.preview_web" => {
+                if let Some(path) = self.selected_file() {
+                    ctx.run(
+                        "file.preview_web",
+                        vec![path.to_string_lossy().into_owned()],
+                    );
                 } else {
                     ctx.notify(t!("select a file"));
                 }
@@ -2430,6 +2617,7 @@ mod tests {
             KeyCode::Char('N'),
             KeyCode::F(4),
             KeyCode::Char('p'),
+            KeyCode::Char('P'),
         ] {
             let requests = press(&mut pane, code);
             assert!(
@@ -2929,6 +3117,16 @@ mod tests {
             .collect()
     }
 
+    fn transfer_request(requests: &[Request]) -> TransferRequest {
+        requests
+            .iter()
+            .find_map(|request| match request {
+                Request::StartTransfer(request) => Some(request.clone()),
+                _ => None,
+            })
+            .expect("transfer request")
+    }
+
     /// Runs a files command and waits for its copy; returns what it said.
     fn copy(pane: &mut FilesPane, id: &str, args: &[&str]) -> Vec<String> {
         let mut ctx = Ctx::new();
@@ -3126,9 +3324,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn awkward_marked_names_are_the_only_local_delete_move_and_download_targets() {
+    fn awkward_marked_names_are_the_only_local_delete_and_move_targets() {
         let project = Project::new("awkward-local");
-        let download = Project::new("awkward-local-download");
         let moved = project.0.join("moved");
         std::fs::create_dir(&moved).unwrap();
         let (mut marked, unmarked) = make_awkward_files(&project.0);
@@ -3156,24 +3353,6 @@ mod tests {
             .iter()
             .all(|path| moved.join(path.file_name().unwrap()).is_file()));
         assert!(unmarked.iter().all(|path| path.is_file()));
-
-        let marked: Vec<PathBuf> = marked
-            .iter()
-            .map(|path| moved.join(path.file_name().unwrap()))
-            .collect();
-        pane.refresh();
-        settle(&mut pane);
-        pane.marks.set(marked.clone(), None);
-        pane.set_pending_group(PendingGroupKind::Download);
-        pane.download_marked(&[download.0.display().to_string()], &mut ctx);
-        drive_queue(&mut pane, &mut ctx);
-        assert!(marked.iter().all(|path| path.is_file()));
-        assert!(marked
-            .iter()
-            .all(|path| download.0.join(path.file_name().unwrap()).is_file()));
-        assert!(unmarked
-            .iter()
-            .all(|path| !download.0.join(path.file_name().unwrap()).exists()));
     }
 
     #[test]
@@ -3377,133 +3556,203 @@ mod tests {
     }
 
     #[test]
-    fn upload_copies_a_local_file_into_the_selected_folder_and_selects_it() {
+    fn upload_file_and_folder_submit_one_immutable_recursive_request() {
         let project = Project::new("upload");
         let outside = Project::new("upload-src");
-        let source = outside.0.join("notes.txt");
-        std::fs::write(&source, "hello").unwrap();
+        let sources = [outside.0.join("notes.txt"), outside.0.join("src")];
+        std::fs::write(&sources[0], "hello").unwrap();
         let mut pane = ready(FilesPane::new(&project.0));
-        press(&mut pane, KeyCode::Down);
-        assert_eq!(selected_name(&pane), "src");
-        let said = copy(&mut pane, "files.upload", &[source.to_str().unwrap()]);
-        let uploaded = project.0.join("src").join("notes.txt");
-        assert_eq!(std::fs::read_to_string(&uploaded).unwrap(), "hello");
-        assert_eq!(said.last().unwrap(), "uploaded notes.txt to src");
-        assert_eq!(
-            pane.selected, uploaded,
-            "the new file is shown and selected"
-        );
-        // With a file selected, its folder; an existing file is kept unless asked.
-        std::fs::write(&source, "changed").unwrap();
-        let said = copy(&mut pane, "files.upload", &[source.to_str().unwrap()]);
-        assert!(said.last().unwrap().contains("--overwrite"), "{said:?}");
-        assert_eq!(std::fs::read_to_string(&uploaded).unwrap(), "hello");
-        copy(
-            &mut pane,
-            "files.upload",
-            &["--overwrite", source.to_str().unwrap()],
-        );
-        assert_eq!(std::fs::read_to_string(&uploaded).unwrap(), "changed");
-        // A folder or a missing file is not uploaded.
-        let said = copy(&mut pane, "files.upload", &[outside.0.to_str().unwrap()]);
-        assert!(said.last().unwrap().starts_with("not uploaded"), "{said:?}");
-        let said = copy(&mut pane, "files.upload", &[]);
-        assert!(said[0].starts_with("usage"), "{said:?}");
-    }
-
-    #[test]
-    fn several_upload_paths_run_in_one_queue() {
-        let project = Project::new("upload-many");
-        let outside = Project::new("upload-many-src");
-        let sources = [outside.0.join("one.txt"), outside.0.join("two.txt")];
-        std::fs::write(&sources[0], "one").unwrap();
-        std::fs::write(&sources[1], "two").unwrap();
-        let mut pane = ready(FilesPane::new(&project.0));
+        pane.set_workspace_generation(41);
         press(&mut pane, KeyCode::Down);
         assert_eq!(selected_name(&pane), "src");
         let mut ctx = Ctx::new();
-        let args = sources
-            .iter()
-            .map(|path| path.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        assert!(pane.run_command("files.upload_many", &args, &mut ctx));
-        drive_queue(&mut pane, &mut ctx);
+        let args = [
+            "--overwrite".to_string(),
+            sources[0].display().to_string(),
+            sources[1].display().to_string(),
+        ];
+        pane.run_command("files.upload_many", &args, &mut ctx);
+        let request = transfer_request(&ctx.take_requests());
+        assert_eq!(request.workspace_generation, 41);
+        assert_eq!(request.mark_generation, None);
         assert_eq!(
-            std::fs::read_to_string(project.0.join("src/one.txt")).unwrap(),
-            "one"
+            request.collision_policy,
+            TransferCollisionPolicy::OverwriteExisting
         );
         assert_eq!(
-            std::fs::read_to_string(project.0.join("src/two.txt")).unwrap(),
-            "two"
+            request.operation,
+            TransferOperation::Upload {
+                sources: sources.to_vec(),
+                destination: RelPath::parse("src").unwrap(),
+            }
         );
-        assert!(notes(&ctx.take_requests())
-            .last()
-            .is_some_and(|message| message.contains("2 done, 0 not done")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_upload_source_link_is_submitted_without_pane_dereference() {
+        use std::os::unix::fs::symlink;
+
+        let project = Project::new("upload-link");
+        let outside = Project::new("upload-link-src");
+        let link = outside.0.join("notes-link");
+        symlink(outside.0.join("README.md"), &link).unwrap();
+        let mut pane = ready(FilesPane::new(&project.0));
+        let mut ctx = Ctx::new();
+        pane.run_command("files.upload", &[link.display().to_string()], &mut ctx);
+        let request = transfer_request(&ctx.take_requests());
+        assert!(matches!(
+            request.operation,
+            TransferOperation::Upload { sources, .. } if sources == vec![link]
+        ));
     }
 
     #[test]
-    fn download_copies_the_selected_file_to_a_local_path_or_folder() {
+    fn single_file_download_keeps_explicit_target_syntax() {
         let project = Project::new("download");
         let outside = Project::new("download-dst");
-        let outside = Project(outside.0.join("empty"));
-        std::fs::create_dir(&outside.0).unwrap();
-        std::fs::write(project.0.join("README.md"), "read me").unwrap();
+        let target = outside.0.join("my copy.md");
         let mut pane = ready(FilesPane::new(&project.0));
-        let said = copy(&mut pane, "files.download", &[outside.0.to_str().unwrap()]);
-        assert_eq!(said, ["select a file to download"], "the root is selected");
-        pane.selected = project.0.join("README.md");
-        // A folder takes the file's name.
-        copy(&mut pane, "files.download", &[outside.0.to_str().unwrap()]);
-        let copied = outside.0.join("README.md");
-        assert_eq!(std::fs::read_to_string(&copied).unwrap(), "read me");
-        std::fs::write(project.0.join("README.md"), "newer").unwrap();
-        let said = copy(&mut pane, "files.download", &[copied.to_str().unwrap()]);
-        assert!(said.last().unwrap().contains("--overwrite"), "{said:?}");
-        assert_eq!(std::fs::read_to_string(&copied).unwrap(), "read me");
-        let said = copy(
-            &mut pane,
-            "files.download",
-            &["--overwrite", copied.to_str().unwrap()],
+        let mut ctx = Ctx::new();
+        pane.run_command("files.download", &[target.display().to_string()], &mut ctx);
+        assert_eq!(
+            notes(&ctx.take_requests()),
+            ["select a file or a folder to download"]
         );
-        assert!(said.last().unwrap().starts_with("downloaded README.md"));
-        assert_eq!(std::fs::read_to_string(&copied).unwrap(), "newer");
-        // A path with a space, as the command line splits it.
-        let spaced = outside.0.join("my copy.md");
-        let text = spaced.to_str().unwrap();
-        let (head, tail) = text.rsplit_once(' ').unwrap();
-        copy(&mut pane, "files.download", &[head, tail]);
-        assert_eq!(std::fs::read_to_string(&spaced).unwrap(), "newer");
+
+        pane.selected = project.0.join("README.md");
+        pane.run_command(
+            "files.download",
+            &["--overwrite".into(), target.display().to_string()],
+            &mut ctx,
+        );
+        let request = transfer_request(&ctx.take_requests());
+        assert_eq!(
+            request.collision_policy,
+            TransferCollisionPolicy::OverwriteExisting
+        );
+        assert_eq!(
+            request.operation,
+            TransferOperation::Download {
+                sources: vec![RelPath::parse("README.md").unwrap()],
+                destination: target,
+                intent: TransferDestinationIntent::ExactFile,
+            }
+        );
     }
 
     #[test]
-    fn marked_download_skips_folders_and_does_not_replace_a_file() {
-        let project = Project::new("download-marked");
-        let outside = Project::new("download-marked-dst");
-        let target = outside.0.join("README.md");
-        std::fs::write(&target, "keep").unwrap();
-        std::fs::write(project.0.join("README.md"), "new").unwrap();
+    fn one_marked_file_prompt_maps_once_for_absent_and_existing_targets() {
+        let project = Project::new("download-one-marked");
+        let outside = Project::new("download-one-marked-dst");
+        let downloads = outside.0.join("Downloads");
+        std::fs::create_dir(&downloads).unwrap();
+        TEST_DOWNLOAD_DIR.with(|path| *path.borrow_mut() = Some(downloads.clone()));
+
         let mut pane = ready(FilesPane::new(&project.0));
-        pane.marks
-            .set([project.0.join("src"), project.0.join("README.md")], None);
-        pane.set_pending_group(PendingGroupKind::Download);
+        pane.marks.set([project.0.join("README.md")], None);
+        for existing in [false, true] {
+            let final_path = downloads.join("README.md");
+            if existing {
+                std::fs::write(&final_path, "old").unwrap();
+            } else {
+                let _ = std::fs::remove_file(&final_path);
+            }
+            let mut ctx = Ctx::new();
+            pane.handle_key(
+                KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+                &mut ctx,
+            );
+            let prefill = prefilled(&ctx.take_requests());
+            assert_eq!(
+                prefill,
+                format!("files download_marked {}", downloads.display())
+            );
+            let destination = prefill
+                .strip_prefix("files download_marked ")
+                .expect("marked download prompt");
+            pane.run_command(
+                "files.download_marked",
+                &[destination.to_string()],
+                &mut ctx,
+            );
+            let request = transfer_request(&ctx.take_requests());
+            let TransferOperation::Download {
+                sources,
+                destination,
+                intent,
+            } = request.operation
+            else {
+                panic!("not a download")
+            };
+            assert_eq!(sources, [RelPath::parse("README.md").unwrap()]);
+            assert_eq!(intent, TransferDestinationIntent::Container);
+            assert_eq!(destination.join("README.md"), final_path);
+            assert_ne!(destination.join("README.md/README.md"), final_path);
+            pane.pending_transfer = None;
+        }
+        TEST_DOWNLOAD_DIR.with(|path| *path.borrow_mut() = None);
+    }
+
+    #[test]
+    fn selected_folder_download_uses_the_typed_container() {
+        let project = Project::new("download-folder");
+        let outside = Project::new("download-folder-dst");
+        let mut pane = ready(FilesPane::new(&project.0));
+        pane.selected = project.0.join("src");
         let mut ctx = Ctx::new();
-        assert!(pane.run_command(
+        pane.run_command(
+            "files.download",
+            &[outside.0.display().to_string()],
+            &mut ctx,
+        );
+        assert_eq!(
+            transfer_request(&ctx.take_requests()).operation,
+            TransferOperation::Download {
+                sources: vec![RelPath::parse("src").unwrap()],
+                destination: outside.0.clone(),
+                intent: TransferDestinationIntent::Container,
+            }
+        );
+    }
+
+    #[test]
+    fn folder_and_folded_marked_roots_download_to_a_container_with_parent_dedup() {
+        let project = Project::new("download-folded");
+        let outside = Project::new("download-folded-dst");
+        let mut pane = ready(FilesPane::new(&project.0));
+        pane.tree.set_expanded(&project.0.join("src"), true);
+        settle(&mut pane);
+        pane.marks.set(
+            [
+                project.0.join("src"),
+                project.0.join("src/main.rs"),
+                project.0.join("README.md"),
+            ],
+            None,
+        );
+        pane.tree.set_expanded(&project.0.join("src"), false);
+        pane.selected = project.0.join(".gitignore");
+        pane.download_prompt(&mut Ctx::new());
+        let mut ctx = Ctx::new();
+        pane.run_command(
             "files.download_marked",
             &[outside.0.display().to_string()],
             &mut ctx,
-        ));
-        pane.wait_transfer(&mut ctx);
-        assert_eq!(std::fs::read_to_string(target).unwrap(), "keep");
-        assert_eq!(pane.marks.len(), 2, "both skipped entries stay marked");
-        let said = notes(&ctx.take_requests());
-        assert!(
-            said.last().is_some_and(|message| {
-                message.contains("0 done, 2 not done")
-                    && message.contains("folders are not downloaded")
-                    && message.contains("exists")
-            }),
-            "{said:?}"
         );
+        let request = transfer_request(&ctx.take_requests());
+        assert_eq!(
+            request.operation,
+            TransferOperation::Download {
+                sources: vec![
+                    RelPath::parse("src").unwrap(),
+                    RelPath::parse("README.md").unwrap(),
+                ],
+                destination: outside.0.clone(),
+                intent: TransferDestinationIntent::Container,
+            }
+        );
+        assert!(request.mark_generation.is_some());
     }
 
     #[test]
@@ -3522,10 +3771,7 @@ mod tests {
 
         pane.run_command("files.download_prompt", &[], &mut ctx);
         assert!(prefilled(&ctx.take_requests()).starts_with("files download_marked "));
-        assert!(pane
-            .pending_group
-            .as_ref()
-            .is_some_and(|group| group.kind == PendingGroupKind::Download));
+        assert!(pane.pending_download.is_some());
     }
 
     #[test]
@@ -3560,6 +3806,178 @@ mod tests {
     }
 
     #[test]
+    fn changed_download_selection_rejects_the_prompt_generation() {
+        let project = Project::new("download-generation");
+        let outside = Project::new("download-generation-dst");
+        let mut pane = ready(FilesPane::new(&project.0));
+        pane.marks.set([project.0.join("README.md")], None);
+        pane.download_prompt(&mut Ctx::new());
+        pane.marks.toggle(project.0.join(".gitignore"));
+        let mut ctx = Ctx::new();
+        pane.run_command(
+            "files.download_marked",
+            &[outside.0.display().to_string()],
+            &mut ctx,
+        );
+        let requests = ctx.take_requests();
+        assert!(requests
+            .iter()
+            .all(|request| !matches!(request, Request::StartTransfer(_))));
+        assert!(notes(&requests)[0].contains("changed"));
+    }
+
+    fn job(id: u64) -> TransferJobRef {
+        TransferJobRef {
+            id: robotou_core::TransferJobId(id),
+            generation: robotou_core::TransferJobGeneration(1),
+        }
+    }
+
+    fn finished_status(job: TransferJobRef, copied: u64, failed: u64) -> Arc<TransferStatus> {
+        Arc::new(TransferStatus {
+            job,
+            phase: TransferPhase::Completed,
+            current: None,
+            counts: robotou_core::TransferCounts {
+                total: copied + failed,
+                copied,
+                failed,
+                ..robotou_core::TransferCounts::default()
+            },
+            completed_bytes: 0,
+            total_bytes: Some(0),
+            unscanned_roots: 0,
+            message: None,
+        })
+    }
+
+    #[test]
+    fn rejected_transfer_clears_only_the_matching_pending_request() {
+        let project = Project::new("download-rejected");
+        let outside = Project::new("download-rejected-dst");
+        let mut pane = ready(FilesPane::new(&project.0));
+        pane.selected = project.0.join("README.md");
+        let mut ctx = Ctx::new();
+        pane.run_command(
+            "files.download",
+            &[outside.0.join("copy").display().to_string()],
+            &mut ctx,
+        );
+        let first = transfer_request(&ctx.take_requests());
+        pane.handle_transfer_event(
+            &TransferPaneEvent::Rejected {
+                request: first.id,
+                message: "rejected".into(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(notes(&ctx.take_requests()), ["rejected"]);
+        pane.run_command(
+            "files.download",
+            &[outside.0.join("copy-again").display().to_string()],
+            &mut ctx,
+        );
+        assert!(ctx
+            .take_requests()
+            .iter()
+            .any(|request| matches!(request, Request::StartTransfer(_))));
+    }
+
+    #[test]
+    fn unsuccessful_marked_transfer_keeps_roots_and_esc_requests_stop() {
+        let project = Project::new("download-status");
+        let outside = Project::new("download-status-dst");
+        let root = project.0.join("src");
+        let mut pane = ready(FilesPane::new(&project.0));
+        pane.marks.set([root.clone()], None);
+        pane.download_prompt(&mut Ctx::new());
+        let mut ctx = Ctx::new();
+        pane.run_command(
+            "files.download_marked",
+            &[outside.0.display().to_string()],
+            &mut ctx,
+        );
+        let request = transfer_request(&ctx.take_requests());
+        assert_eq!(request.mark_generation, Some(pane.marks.generation()));
+
+        let transfer = job(8);
+        pane.handle_transfer_event(
+            &TransferPaneEvent::Started {
+                request: request.id,
+                job: transfer,
+            },
+            &mut ctx,
+        );
+        pane.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut ctx);
+        assert_eq!(ctx.take_requests(), [Request::CancelTransfer(transfer)]);
+
+        pane.handle_transfer_event(
+            &TransferPaneEvent::Finished(finished_status(transfer, 0, 1)),
+            &mut ctx,
+        );
+        assert!(pane.marks.contains(&root));
+        assert!(ctx.take_requests().is_empty());
+    }
+
+    #[test]
+    fn successful_marked_transfer_clears_unchanged_roots() {
+        let project = Project::new("download-success-status");
+        let outside = Project::new("download-success-status-dst");
+        let root = project.0.join("README.md");
+        let mut pane = ready(FilesPane::new(&project.0));
+        pane.marks.set([root.clone()], None);
+        pane.download_prompt(&mut Ctx::new());
+        let mut ctx = Ctx::new();
+        pane.run_command(
+            "files.download_marked",
+            &[outside.0.display().to_string()],
+            &mut ctx,
+        );
+        let request = transfer_request(&ctx.take_requests());
+        let transfer = job(10);
+        pane.handle_transfer_event(
+            &TransferPaneEvent::Started {
+                request: request.id,
+                job: transfer,
+            },
+            &mut ctx,
+        );
+        pane.handle_transfer_event(
+            &TransferPaneEvent::Finished(finished_status(transfer, 1, 0)),
+            &mut ctx,
+        );
+        assert!(!pane.marks.contains(&root));
+    }
+
+    #[test]
+    fn started_transfer_rejects_marks_changed_after_submission() {
+        let project = Project::new("download-start-generation");
+        let outside = Project::new("download-start-generation-dst");
+        let mut pane = ready(FilesPane::new(&project.0));
+        pane.marks.set([project.0.join("README.md")], None);
+        pane.download_prompt(&mut Ctx::new());
+        let mut ctx = Ctx::new();
+        pane.run_command(
+            "files.download_marked",
+            &[outside.0.display().to_string()],
+            &mut ctx,
+        );
+        let request = transfer_request(&ctx.take_requests());
+        pane.marks.toggle(project.0.join(".gitignore"));
+        let transfer = job(9);
+        pane.handle_transfer_event(
+            &TransferPaneEvent::Started {
+                request: request.id,
+                job: transfer,
+            },
+            &mut ctx,
+        );
+        let requests = ctx.take_requests();
+        assert!(requests.contains(&Request::CancelTransfer(transfer)));
+        assert!(pane.active_transfer.is_none());
+    }
+
+    #[test]
     fn u_and_d_prefill_the_command_line() {
         let project = Project::new("prompts");
         let mut pane = ready(FilesPane::new(&project.0));
@@ -3575,7 +3993,7 @@ mod tests {
         );
         assert_eq!(
             notes(&press(&mut pane, KeyCode::Char('d'))),
-            ["select a file to download"]
+            ["select a file or a folder to download"]
         );
         pane.selected = project.0.join("README.md");
         let line = prefill(press(&mut pane, KeyCode::Char('d')));

@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use regex::Regex;
 use robotou_core::workspace_fs::RelPath;
 use robotou_core::{t, FileEdits};
-use robotou_core::{LspReply, PaneEvent, PaneId, PaneKind, TextEditC};
+use robotou_core::{PaneEvent, PaneId, PaneKind, TextEditC};
 use robotou_remote::{Base, RemoteFiles, StoreError, Version};
 
 use crate::app::App;
@@ -1419,6 +1419,7 @@ impl App {
         let mut local_writes = Vec::new();
         let mut remote_writes = Vec::new();
         let mut edits: FileEdits = Vec::new();
+        let mut edit_indices = Vec::new();
         let mut writing = HashMap::new();
         for (index, lines) in selected {
             let file = &preview.files[index];
@@ -1478,7 +1479,7 @@ impl App {
                     continue;
                 }
                 edits.push((file.path.clone(), text_edits(file, &lines)));
-                outcomes.insert(index, FileOutcome::Edited(t!("edited but unsaved")));
+                edit_indices.push(index);
                 continue;
             }
             if file.source == PreviewSource::Open {
@@ -1520,7 +1521,26 @@ impl App {
             }
         }
         if !edits.is_empty() {
-            self.broadcast(&PaneEvent::Lsp(Arc::new(LspReply::WorkspaceEdit { edits })));
+            match self.apply_prepared_workspace_edit(&edits, None) {
+                Ok(_) => {
+                    for index in edit_indices {
+                        outcomes.insert(index, FileOutcome::Edited(t!("edited but unsaved")));
+                    }
+                }
+                Err(message) => {
+                    let why = message;
+                    let refused = t!("skipped: {why}", why);
+                    for index in edit_indices {
+                        outcomes.insert(index, FileOutcome::Skipped(refused.clone()));
+                    }
+                    for index in writing.keys().copied().collect::<Vec<_>>() {
+                        outcomes.insert(index, FileOutcome::Skipped(refused.clone()));
+                    }
+                    local_writes.clear();
+                    remote_writes.clear();
+                    writing.clear();
+                }
+            }
         }
 
         let mut pending: BTreeSet<usize> = local_writes
@@ -2539,6 +2559,33 @@ mod tests {
                 .as_deref(),
             Some("needle plain\n")
         );
+    }
+
+    #[test]
+    fn publication_refusal_keeps_project_replace_open_buffers_and_outcomes_truthful() {
+        let project = tempfile::tempdir().unwrap();
+        let file = project.path().join("a.txt");
+        std::fs::write(&file, "needle\n").unwrap();
+        let (mut app, _server) = app(project.path());
+        app.open_file(file.clone());
+        replace(&mut app, "needle", "pin");
+        let publication = app
+            .local_publication_gate
+            .admit(&file)
+            .expect("the clean open file can be published");
+        apply(&mut app);
+        assert_eq!(
+            app.panes
+                .values()
+                .find_map(|pane| pane.open_file_text(&file))
+                .as_deref(),
+            Some("needle\n")
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "needle\n");
+        let status = pane_status(&app);
+        assert!(status.contains("0 edited but unsaved"), "{status}");
+        assert!(status.contains("1 skipped"), "{status}");
+        drop(publication);
     }
 
     #[test]

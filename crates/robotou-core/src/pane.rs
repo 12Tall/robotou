@@ -1,7 +1,8 @@
 //! The pane API: identifiers, the `Pane` trait and the request context panes use.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ratatui::buffer::Buffer;
@@ -112,6 +113,56 @@ impl PaneKind {
             | PaneKind::GitHistory
             | PaneKind::Placeholder(_) => return None,
         })
+    }
+}
+
+type DirtyPathNormalizer = dyn Fn(&Path) -> PathBuf + Send + Sync;
+type DirtyPathCallback = dyn Fn(&Path, bool) -> bool + Send + Sync;
+
+/// Synchronous notification that a file-backed editor buffer changed dirty state.
+#[derive(Clone)]
+pub struct DirtyPathHook {
+    normalize: Arc<DirtyPathNormalizer>,
+    notify: Arc<DirtyPathCallback>,
+}
+
+impl DirtyPathHook {
+    pub fn new(callback: impl Fn(&Path, bool) + Send + Sync + 'static) -> Self {
+        Self::new_normalized(Path::to_path_buf, callback)
+    }
+
+    pub fn new_normalized(
+        normalize: impl Fn(&Path) -> PathBuf + Send + Sync + 'static,
+        callback: impl Fn(&Path, bool) + Send + Sync + 'static,
+    ) -> Self {
+        Self::new_checked_normalized(normalize, move |path, dirty| {
+            callback(path, dirty);
+            true
+        })
+    }
+
+    pub fn new_checked_normalized(
+        normalize: impl Fn(&Path) -> PathBuf + Send + Sync + 'static,
+        callback: impl Fn(&Path, bool) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            normalize: Arc::new(normalize),
+            notify: Arc::new(callback),
+        }
+    }
+
+    pub fn normalize(&self, path: &Path) -> PathBuf {
+        (self.normalize)(path)
+    }
+
+    pub fn notify(&self, path: &Path, dirty: bool) -> bool {
+        (self.notify)(path, dirty)
+    }
+}
+
+impl fmt::Debug for DirtyPathHook {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("DirtyPathHook(..)")
     }
 }
 
@@ -341,6 +392,12 @@ pub enum Request {
     },
     /// A remote workspace operation parsed by the files pane and run by the app.
     WorkspaceFileOperation(WorkspaceFileOperation),
+    /// Start an app-owned local/workspace file or folder transfer.
+    StartTransfer(crate::transfer::TransferRequest),
+    /// Stop before the transfer selects its next file. An active bounded file attempt may finish.
+    CancelTransfer(crate::transfer::TransferJobRef),
+    /// Answer the currently displayed transfer conflict. Both generations must still match.
+    TransferConflictReply(crate::transfer::TransferConflictReply),
     /// Check all marked delete targets before the first one is allowed to start.
     CheckDeleteGroup { id: u64, paths: Vec<PathBuf> },
     /// Repeat the single-delete safety check just before a queued entry starts.
@@ -451,6 +508,21 @@ impl Ctx {
     pub fn workspace_file_operation(&mut self, operation: WorkspaceFileOperation) {
         self.requests
             .push(Request::WorkspaceFileOperation(operation));
+    }
+
+    /// Starts an app-owned file or folder transfer.
+    pub fn start_transfer(&mut self, request: crate::transfer::TransferRequest) {
+        self.requests.push(Request::StartTransfer(request));
+    }
+
+    /// Stops a transfer before it selects its next file.
+    pub fn cancel_transfer(&mut self, job: crate::transfer::TransferJobRef) {
+        self.requests.push(Request::CancelTransfer(job));
+    }
+
+    /// Answers a generation-qualified transfer conflict.
+    pub fn transfer_conflict_reply(&mut self, reply: crate::transfer::TransferConflictReply) {
+        self.requests.push(Request::TransferConflictReply(reply));
     }
 
     /// Asks the app to check every marked delete target together.
@@ -705,6 +777,8 @@ pub trait Pane {
     }
     /// Handles a non-key event such as a sub-tab change.
     fn handle_event(&mut self, _ev: &PaneEvent, _ctx: &mut Ctx) {}
+    /// Handles app-owned transfer progress and conflict events. Existing panes opt out.
+    fn handle_transfer_event(&mut self, _ev: &crate::transfer::TransferPaneEvent, _ctx: &mut Ctx) {}
     /// Buttons for the right of the pane's title row: a click runs the command with the pane
     /// focused.
     fn toolbar(&self) -> Vec<Tool> {
@@ -794,6 +868,13 @@ pub trait Pane {
     fn unsaved_files(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Installs the app-owned synchronous dirty-state hook used by local publication admission.
+    fn set_dirty_path_hook(&mut self, _hook: Option<DirtyPathHook>) {}
+    /// Typed paths of dirty file-backed buffers. UI labels must not be used for filesystem
+    /// admission decisions.
+    fn unsaved_paths(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
     /// The files of unsaved buffers, with their text: what `changes` shows as unsaved edits.
     fn unsaved_texts(&self) -> Vec<(PathBuf, String)> {
         Vec::new()
@@ -850,6 +931,51 @@ pub trait Pane {
     fn open_file_edit_epoch(&self, _path: &std::path::Path) -> Option<u64> {
         None
     }
+    /// Binds an app-issued identity to the unique editor buffer. Existing panes opt out.
+    fn bind_web_document(
+        &mut self,
+        _document: crate::web_edit::DocumentRef,
+        _path: &std::path::Path,
+    ) -> Option<Result<crate::web_edit::DocumentSnapshot, String>> {
+        None
+    }
+    /// Whether an app-issued web-edit document is still bound, without copying its text.
+    fn has_web_document(&self, _document: crate::web_edit::DocumentRef) -> bool {
+        false
+    }
+    /// The authoritative snapshot of an app-issued web-edit document. Existing panes opt out.
+    fn web_document_snapshot(
+        &self,
+        _document: crate::web_edit::DocumentRef,
+    ) -> Option<crate::web_edit::DocumentSnapshot> {
+        None
+    }
+    /// Applies staged web text at an expected epoch without saving it. Existing panes opt out.
+    fn apply_web_document(
+        &mut self,
+        _apply: crate::web_edit::DocumentApply,
+        _ctx: &mut Ctx,
+    ) -> Option<crate::web_edit::DocumentApplyResult> {
+        None
+    }
+    /// Saves a specific accepted web-edit epoch, independent of which sub-tab is focused.
+    fn save_web_document(
+        &mut self,
+        _save: crate::web_edit::DocumentSave,
+        _ctx: &mut Ctx,
+    ) -> Option<crate::web_edit::DocumentSaveResult> {
+        None
+    }
+    /// Applies a separately acknowledged overwrite only to its observed destination version.
+    fn overwrite_web_document(
+        &mut self,
+        _overwrite: crate::web_edit::DocumentOverwrite,
+        _ctx: &mut Ctx,
+    ) -> Option<crate::web_edit::DocumentSaveResult> {
+        None
+    }
+    /// Releases web-edit replay/decision ownership while preserving the editor buffer text.
+    fn revoke_web_document(&mut self, _document: crate::web_edit::DocumentRef) {}
     /// The page the active page tab shows, once it is loaded. `None` for panes that are not
     /// browsers, or while the page loads.
     fn page(&self) -> Option<PageSnapshot> {
@@ -863,6 +989,25 @@ pub trait Pane {
     /// false for panes that are not browsers.
     fn show_page_in_background(&mut self, _page: PageLoad) -> bool {
         false
+    }
+    /// Prepares one all-or-nothing workspace edit. The opaque admission token releases every
+    /// unused clean-buffer admission when dropped. `open_missing` is nonempty only for the origin
+    /// editor and names files it may stage without changing its tabs yet.
+    fn prepare_workspace_edit(
+        &mut self,
+        _edits: &crate::FileEdits,
+        _open_missing: &[PathBuf],
+    ) -> Option<Result<Box<dyn std::any::Any>, String>> {
+        None
+    }
+    /// Commits a workspace edit previously prepared by this pane.
+    fn apply_prepared_workspace_edit(
+        &mut self,
+        _edits: &crate::FileEdits,
+        _admission: Box<dyn std::any::Any>,
+        _ctx: &mut Ctx,
+    ) -> Option<Result<bool, String>> {
+        None
     }
     /// Replaces the whole text of a file through the editor: opens it (or creates its buffer), makes
     /// the change one undo step, saves it and flashes `changed_lines` (zero based). `None` for panes
@@ -965,6 +1110,44 @@ mod tests {
         assert!(pane.commands().is_empty());
         assert!(!pane.wants_esc());
         assert!(!pane.tick());
+        let document = crate::web_edit::DocumentRef {
+            id: crate::web_edit::DocumentId(1),
+            generation: crate::web_edit::DocumentGeneration(1),
+        };
+        assert_eq!(pane.web_document_snapshot(document), None);
+        assert_eq!(
+            pane.apply_web_document(
+                crate::web_edit::DocumentApply {
+                    document,
+                    expected_epoch: crate::web_edit::EditEpoch(0),
+                    operation: crate::web_edit::EditOperationId(1),
+                    text: String::new(),
+                },
+                &mut ctx,
+            ),
+            None
+        );
+        assert_eq!(
+            pane.save_web_document(
+                crate::web_edit::DocumentSave {
+                    document,
+                    expected_epoch: crate::web_edit::EditEpoch(0),
+                    operation: crate::web_edit::EditOperationId(2),
+                },
+                &mut ctx,
+            ),
+            None
+        );
+        pane.handle_transfer_event(
+            &crate::transfer::TransferPaneEvent::Started {
+                request: crate::transfer::TransferRequestId(1),
+                job: crate::transfer::TransferJobRef {
+                    id: crate::transfer::TransferJobId(1),
+                    generation: crate::transfer::TransferJobGeneration(1),
+                },
+            },
+            &mut ctx,
+        );
     }
 
     #[test]
@@ -984,6 +1167,41 @@ mod tests {
             }
         );
         assert!(ctx.is_empty());
+    }
+
+    #[test]
+    fn ctx_records_typed_transfer_requests() {
+        let mut ctx = Ctx::new();
+        let job = crate::transfer::TransferJobRef {
+            id: crate::transfer::TransferJobId(3),
+            generation: crate::transfer::TransferJobGeneration(4),
+        };
+        ctx.start_transfer(crate::transfer::TransferRequest {
+            id: crate::transfer::TransferRequestId(2),
+            workspace_generation: 8,
+            mark_generation: Some(5),
+            collision_policy: crate::transfer::TransferCollisionPolicy::Ask,
+            operation: crate::transfer::TransferOperation::Download {
+                sources: vec![crate::workspace_fs::RelPath::parse("docs").unwrap()],
+                destination: PathBuf::from("backup"),
+                intent: crate::transfer::TransferDestinationIntent::Container,
+            },
+        });
+        ctx.cancel_transfer(job);
+        ctx.transfer_conflict_reply(crate::transfer::TransferConflictReply {
+            job,
+            conflict: crate::transfer::TransferConflictRef {
+                id: crate::transfer::TransferConflictId(6),
+                generation: crate::transfer::TransferConflictGeneration(7),
+            },
+            decision: crate::transfer::TransferConflictDecision::Skip,
+            apply_to_all: false,
+        });
+
+        let requests = ctx.take_requests();
+        assert!(matches!(requests[0], Request::StartTransfer(_)));
+        assert_eq!(requests[1], Request::CancelTransfer(job));
+        assert!(matches!(requests[2], Request::TransferConflictReply(_)));
     }
 
     #[test]
