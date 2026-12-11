@@ -199,10 +199,25 @@ pub type StatefulImapHandle = (Server, Arc<Mutex<MockImapState>>, Arc<Mutex<Vec<
 /// `UID FETCH`, `UID SEARCH`, `APPEND` (with optional `APPENDUID`), `STORE`/`UID STORE`,
 /// `EXPUNGE`/`UID EXPUNGE`, `UID COPY`, `UID MOVE`, `CREATE`, `RENAME`, and `DELETE`.
 pub fn stateful_imap(initial: MockImapState) -> StatefulImapHandle {
+    stateful_imap_losing_responses(initial, &[])
+}
+
+/// A [`stateful_imap`] server that applies a matching command, then closes the connection before
+/// sending its response. Each prefix is consumed once across all connections.
+pub fn stateful_imap_losing_responses(
+    initial: MockImapState,
+    command_prefixes: &[&str],
+) -> StatefulImapHandle {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let state = Arc::new(Mutex::new(initial));
     let log = Arc::new(Mutex::new(Vec::new()));
+    let lost = Arc::new(Mutex::new(
+        command_prefixes
+            .iter()
+            .map(|prefix| prefix.to_ascii_uppercase())
+            .collect::<Vec<_>>(),
+    ));
     let state_all = state.clone();
     let log_all = log.clone();
     std::thread::spawn(move || {
@@ -210,7 +225,8 @@ pub fn stateful_imap(initial: MockImapState) -> StatefulImapHandle {
             let Ok(s) = s else { return };
             let state = state_all.clone();
             let log = log_all.clone();
-            std::thread::spawn(move || serve_stateful_imap(s, &state, &log));
+            let lost = lost.clone();
+            std::thread::spawn(move || serve_stateful_imap(s, &state, &log, &lost));
         }
     });
     (Server::new("127.0.0.1", port, Security::Plain), state, log)
@@ -220,6 +236,7 @@ fn serve_stateful_imap(
     s: std::net::TcpStream,
     state: &Mutex<MockImapState>,
     seen: &Mutex<Vec<String>>,
+    lost_responses: &Mutex<Vec<String>>,
 ) {
     let mut w = s.try_clone().unwrap();
     let mut r = BufReader::new(s);
@@ -232,6 +249,18 @@ fn serve_stateful_imap(
         let (untagged, status, quit) =
             dispatch_stateful(&mut st, &mut selected, &command, append_body);
         drop(st);
+        let upper = command.to_ascii_uppercase();
+        let lose_response = {
+            let mut prefixes = lost_responses.lock().unwrap();
+            prefixes
+                .iter()
+                .position(|prefix| upper.starts_with(prefix.as_str()))
+                .map(|at| prefixes.remove(at))
+                .is_some()
+        };
+        if lose_response {
+            return;
+        }
         for line in untagged {
             if w.write_all(&line).is_err() || w.write_all(b"\r\n").is_err() {
                 return;
@@ -436,6 +465,11 @@ fn dispatch_stateful(
         let items_upper = items.to_ascii_uppercase();
         let want_header = items_upper.contains("HEADER");
         let want_body = items_upper.contains("BODY.PEEK[]") || items_upper.contains("BODY[]");
+        let partial = items_upper
+            .split_once("BODY.PEEK[]<0.")
+            .or_else(|| items_upper.split_once("BODY[]<0."))
+            .and_then(|(_, rest)| rest.split_once('>'))
+            .and_then(|(count, _)| count.parse::<usize>().ok());
         let mut lines = Vec::new();
         for (idx, msg) in folder.messages.iter().enumerate() {
             let seq = (idx + 1) as u32;
@@ -457,8 +491,13 @@ fn dispatch_stateful(
                 );
                 resp.extend_from_slice(header);
             } else if want_body {
-                resp.extend_from_slice(format!(" BODY[] {{{}}}\r\n", msg.raw.len()).as_bytes());
-                resp.extend_from_slice(&msg.raw);
+                let count = partial.unwrap_or(msg.raw.len()).min(msg.raw.len());
+                if partial.is_some() {
+                    resp.extend_from_slice(format!(" BODY[]<0> {{{count}}}\r\n").as_bytes());
+                } else {
+                    resp.extend_from_slice(format!(" BODY[] {{{count}}}\r\n").as_bytes());
+                }
+                resp.extend_from_slice(&msg.raw[..count]);
             }
             resp.push(b')');
             lines.push(resp);
@@ -793,70 +832,94 @@ fn eval_search_key(expr: &SearchExpr, msg: &MockMessage) -> bool {
 
 /// A scripted SMTP server on loopback offering `auth` (e.g. `PLAIN LOGIN`); logs what it is sent.
 pub fn fake_smtp(auth: &'static str, accept: bool) -> (Server, Arc<Mutex<Vec<String>>>) {
+    fake_smtp_with_data_ack(auth, accept, true)
+}
+
+/// A [`fake_smtp`] server that can accept DATA and close before acknowledging the message.
+pub fn fake_smtp_with_data_ack(
+    auth: &'static str,
+    accept: bool,
+    acknowledge_data: bool,
+) -> (Server, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let log = Arc::new(Mutex::new(Vec::new()));
     let seen = log.clone();
     std::thread::spawn(move || {
-        let (s, _) = listener.accept().unwrap();
-        let mut w = s.try_clone().unwrap();
-        let mut r = BufReader::new(s);
-        let mut say = |text: &str| w.write_all(format!("{text}\r\n").as_bytes()).unwrap();
-        say("220 fake ESMTP");
-        let mut in_data = false;
-        let mut login_step = 0;
-        loop {
-            let mut line = String::new();
-            if r.read_line(&mut line).unwrap_or(0) == 0 {
-                return;
-            }
-            let line = line.trim_end_matches(['\r', '\n']).to_string();
-            seen.lock().unwrap().push(line.clone());
-            if in_data {
-                if line == "." {
-                    in_data = false;
-                    say("250 queued");
-                }
-                continue;
-            }
-            if login_step > 0 {
-                login_step += 1;
-                say(if login_step == 2 {
-                    "334 UGFzc3dvcmQ6"
-                } else {
-                    "235 ok"
-                });
-                if login_step == 3 {
-                    login_step = 0;
-                }
-                continue;
-            }
-            let upper = line.to_ascii_uppercase();
-            if upper.starts_with("EHLO") {
-                say("250-fake");
-                say("250-SIZE 1000000");
-                say(&format!("250 AUTH {auth}"));
-            } else if upper.starts_with("AUTH LOGIN") {
-                login_step = 1;
-                say("334 VXNlcm5hbWU6");
-            } else if upper.starts_with("AUTH") {
-                say(if accept {
-                    "235 ok"
-                } else {
-                    "535 5.7.8 bad credentials"
-                });
-            } else if upper.starts_with("DATA") {
-                in_data = true;
-                say("354 go");
-            } else if upper.starts_with("QUIT") {
-                say("221 bye");
-                return;
-            } else {
-                say("250 ok");
-            }
+        for accepted_stream in listener.incoming() {
+            let Ok(s) = accepted_stream else { return };
+            serve_fake_smtp_connection(s, &seen, auth, accept, acknowledge_data);
         }
     });
     (Server::new("127.0.0.1", port, Security::Plain), log)
+}
+
+fn serve_fake_smtp_connection(
+    s: std::net::TcpStream,
+    seen: &Mutex<Vec<String>>,
+    auth: &str,
+    accept: bool,
+    acknowledge_data: bool,
+) {
+    let mut w = s.try_clone().unwrap();
+    let mut r = BufReader::new(s);
+    let mut say = |text: &str| w.write_all(format!("{text}\r\n").as_bytes()).unwrap();
+    say("220 fake ESMTP");
+    let mut in_data = false;
+    let mut login_step = 0;
+    loop {
+        let mut line = String::new();
+        if r.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let line = line.trim_end_matches(['\r', '\n']).to_string();
+        seen.lock().unwrap().push(line.clone());
+        if in_data {
+            if line == "." {
+                if !acknowledge_data {
+                    return;
+                }
+                in_data = false;
+                say("250 queued");
+            }
+            continue;
+        }
+        if login_step > 0 {
+            login_step += 1;
+            say(if login_step == 2 {
+                "334 UGFzc3dvcmQ6"
+            } else {
+                "235 ok"
+            });
+            if login_step == 3 {
+                login_step = 0;
+            }
+            continue;
+        }
+        let upper = line.to_ascii_uppercase();
+        if upper.starts_with("EHLO") {
+            say("250-fake");
+            say("250-SIZE 1000000");
+            say(&format!("250 AUTH {auth}"));
+        } else if upper.starts_with("AUTH LOGIN") {
+            login_step = 1;
+            say("334 VXNlcm5hbWU6");
+        } else if upper.starts_with("AUTH") {
+            say(if accept {
+                "235 ok"
+            } else {
+                "535 5.7.8 bad credentials"
+            });
+        } else if upper.starts_with("DATA") {
+            in_data = true;
+            say("354 go");
+        } else if upper.starts_with("QUIT") {
+            say("221 bye");
+            return;
+        } else {
+            say("250 ok");
+        }
+    }
 }
 
 /// A token endpoint on loopback that answers every request with `body` (JSON); its URL.

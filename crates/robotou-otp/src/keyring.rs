@@ -3,8 +3,8 @@
 //! same key, so one unlock derives the key once.
 //!
 //! With a [`PassphraseStore`] (the system's credential store), a typed passphrase is remembered
-//! and a locked vault opens by itself ([`Keyring::recall`]), until the user locks on purpose
-//! ([`Keyring::hold`]) or forgets it ([`Keyring::forget`]).
+//! and a vault can open by itself at startup ([`Keyring::recall`]). Explicit and idle locks both
+//! require fresh user interaction instead of render-time recall.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -42,33 +42,77 @@ pub enum Recall {
     Running,
     /// Tried; nothing remembered, or no store to ask.
     Done,
+    /// Idle expiry locked the vault: rendering must not silently reopen it.
+    Idle,
     /// The user locked: not tried again in this run.
     Held,
 }
 
+/// Monotonic time used by the shared activity/idle-lock coordinator.
+///
+/// The public hook keeps lifecycle tests deterministic without sleeping for the idle interval.
+pub trait KeyringClock: Send + Sync {
+    fn now(&self) -> Duration;
+}
+
+struct SystemClock(Instant);
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl KeyringClock for SystemClock {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+}
+
+struct State {
+    unlocked: Option<Unlocked>,
+    generation: u64,
+    used_at: Duration,
+    recall: Recall,
+}
+
 pub struct Keyring {
-    inner: Mutex<(Option<Unlocked>, u64)>,
-    /// The last key press in a tab that uses the key: the vaults lock after a while without.
-    used: Mutex<Instant>,
+    /// The key, generation, activity timestamp, and recall state share one mutex. In particular,
+    /// accepting activity and deciding an idle lock are one atomic ordering point.
+    inner: Mutex<State>,
     store: Mutex<Option<Arc<dyn PassphraseStore>>>,
-    recall: Mutex<Recall>,
+    clock: Arc<dyn KeyringClock>,
 }
 
 impl Default for Keyring {
     fn default() -> Self {
-        Self {
-            inner: Mutex::default(),
-            used: Mutex::new(Instant::now()),
-            store: Mutex::default(),
-            recall: Mutex::default(),
-        }
+        Self::with_clock(Arc::new(SystemClock::default()))
     }
 }
 
 impl Keyring {
+    fn with_clock(clock: Arc<dyn KeyringClock>) -> Self {
+        let used_at = clock.now();
+        Self {
+            inner: Mutex::new(State {
+                unlocked: None,
+                generation: 0,
+                used_at,
+                recall: Recall::Ready,
+            }),
+            store: Mutex::default(),
+            clock,
+        }
+    }
+
     /// A keyring of its own (tests use one per pane).
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// A keyring with controllable monotonic time for deterministic lifecycle tests.
+    pub fn new_with_clock(clock: Arc<dyn KeyringClock>) -> Arc<Self> {
+        Arc::new(Self::with_clock(clock))
     }
 
     /// The process's keyring, shared by every pane.
@@ -88,7 +132,7 @@ impl Keyring {
 
     /// Where opening with the remembered passphrase stands.
     pub fn recall_state(&self) -> Recall {
-        *self.recall.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).recall
     }
 
     /// While locked, opens with the remembered passphrase, on a thread of its own: the key is
@@ -96,35 +140,39 @@ impl Keyring {
     /// whether that is under way (now or already). A remembered passphrase that no longer
     /// opens the vault is forgotten.
     pub fn recall(self: &Arc<Self>, vaults: Vec<PathBuf>) -> bool {
-        if self.get().0.is_some() {
-            return false;
-        }
         {
-            let mut recall = self.recall.lock().unwrap_or_else(|e| e.into_inner());
-            match *recall {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.unlocked.is_some() {
+                return false;
+            }
+            match inner.recall {
                 Recall::Running => return true,
-                Recall::Done | Recall::Held => return false,
+                Recall::Done | Recall::Idle | Recall::Held => return false,
                 Recall::Ready => {}
             }
             let Some(store) = self.store() else {
-                *recall = Recall::Done;
+                inner.recall = Recall::Done;
                 return false;
             };
-            *recall = Recall::Running;
+            inner.recall = Recall::Running;
+            let generation = inner.generation;
             let keyring = Arc::clone(self);
             std::thread::spawn(move || {
-                let generation = keyring.generation();
-                if let Some(unlocked) = recalled(store.as_ref(), &vaults) {
-                    let mut inner = keyring.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    // Unless a passphrase was typed, or the user locked, meanwhile.
-                    if inner.1 == generation && inner.0.is_none() {
-                        inner.0 = Some(unlocked);
-                        inner.1 += 1;
+                let recalled = recalled(store.as_ref(), &vaults);
+                let mut inner = keyring.inner.lock().unwrap_or_else(|e| e.into_inner());
+                // Unless a passphrase was typed, or the user locked, meanwhile.
+                if let Some(unlocked) = recalled {
+                    if inner.generation == generation
+                        && inner.unlocked.is_none()
+                        && inner.recall == Recall::Running
+                    {
+                        inner.unlocked = Some(unlocked);
+                        inner.generation += 1;
+                        inner.used_at = keyring.clock.now();
                     }
                 }
-                let mut recall = keyring.recall.lock().unwrap_or_else(|e| e.into_inner());
-                if *recall == Recall::Running {
-                    *recall = Recall::Done;
+                if inner.recall == Recall::Running {
+                    inner.recall = Recall::Done;
                 }
             });
         }
@@ -133,8 +181,21 @@ impl Keyring {
 
     /// Locks on the user's word: the remembered passphrase is not used again in this run.
     pub fn hold(&self) -> u64 {
-        *self.recall.lock().unwrap_or_else(|e| e.into_inner()) = Recall::Held;
-        self.lock()
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.recall = Recall::Held;
+        Self::lock_inner(&mut inner)
+    }
+
+    /// Atomically holds and locks only when `generation` is still the current unlocked session.
+    /// An old Web window therefore cannot lock a newer generation between a separate authority
+    /// check and [`Keyring::hold`].
+    pub fn hold_generation(&self, generation: u64) -> Option<u64> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.generation != generation || inner.unlocked.is_none() {
+            return None;
+        }
+        inner.recall = Recall::Held;
+        Some(Self::lock_inner(&mut inner))
     }
 
     /// Forgets the remembered passphrase (the vaults stay as they are).
@@ -160,9 +221,10 @@ impl Keyring {
     /// Keeps the key; returns the new generation.
     pub fn unlock(&self, unlocked: Unlocked) -> u64 {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.0 = Some(unlocked);
-        inner.1 += 1;
-        inner.1
+        inner.unlocked = Some(unlocked);
+        inner.generation += 1;
+        inner.used_at = self.clock.now();
+        inner.generation
     }
 
     /// After a vault opened with a typed passphrase: when another vault already unlocked a key,
@@ -172,53 +234,107 @@ impl Keyring {
     pub fn join(&self, key: &SealKey, passphrase: Zeroizing<String>) -> (Option<SealKey>, u64) {
         self.remember(&passphrase);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(shared) = &inner.0 {
-            return (Some(shared.key.clone()), inner.1);
+        if let Some(shared) = &inner.unlocked {
+            return (Some(shared.key.clone()), inner.generation);
         }
-        inner.0 = Some(Unlocked {
+        inner.unlocked = Some(Unlocked {
             key: key.clone(),
             passphrase,
         });
-        inner.1 += 1;
-        (None, inner.1)
+        inner.generation += 1;
+        inner.used_at = self.clock.now();
+        (None, inner.generation)
     }
 
-    /// Forgets the key; returns the new generation (unchanged when it was locked). The
-    /// remembered passphrase may open it again ([`Keyring::recall`]) unless the user locked.
+    fn lock_inner(inner: &mut State) -> u64 {
+        if inner.unlocked.take().is_some() {
+            inner.generation += 1;
+        }
+        if inner.recall == Recall::Done {
+            inner.recall = Recall::Ready;
+        }
+        inner.generation
+    }
+
+    /// Forgets the key; returns the new generation (unchanged when it was locked). Ordinary
+    /// lifecycle locks may permit recall; explicit and idle locks suppress it.
     pub fn lock(&self) -> u64 {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.0.take().is_some() {
-            inner.1 += 1;
+        Self::lock_inner(&mut inner)
+    }
+
+    /// Atomically locks when the current unlocked generation has reached `max_idle`.
+    /// Genuine activity accepted first wins the race; an activity report after this loses.
+    pub fn lock_if_idle(&self, max_idle: Duration) -> Option<u64> {
+        let now = self.clock.now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.unlocked.is_some() && now.saturating_sub(inner.used_at) >= max_idle {
+            inner.recall = Recall::Idle;
+            Some(Self::lock_inner(&mut inner))
+        } else {
+            None
         }
-        let mut recall = self.recall.lock().unwrap_or_else(|e| e.into_inner());
-        if *recall == Recall::Done {
-            *recall = Recall::Ready;
-        }
-        inner.1
     }
 
     /// The key and the generation it belongs to; it changes on every unlock and lock, so a
     /// vault that saw an older one follows.
     pub fn get(&self) -> (Option<Unlocked>, u64) {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        (inner.0.clone(), inner.1)
+        (inner.unlocked.clone(), inner.generation)
     }
 
     pub fn generation(&self) -> u64 {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).1
-    }
-
-    /// Notes that a vault is in use now.
-    pub fn touch(&self) {
-        *self.used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-    }
-
-    /// How long since a vault was last in use.
-    pub fn idle(&self) -> Duration {
-        self.used
+        self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .elapsed()
+            .generation
+    }
+
+    /// Whether `generation` is still the currently unlocked session.
+    pub fn is_generation_unlocked(&self, generation: u64) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.generation == generation && inner.unlocked.is_some()
+    }
+
+    /// Notes that an unlocked vault is in use now.
+    pub fn touch(&self) {
+        let now = self.clock.now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.unlocked.is_some() {
+            inner.used_at = now;
+        }
+    }
+
+    /// Notes activity only if it belongs to the still-current unlocked generation.
+    pub fn touch_generation(&self, generation: u64) -> bool {
+        self.with_generation(generation, true, || ()).is_some()
+    }
+
+    /// Runs one short synchronous interaction only while `generation` remains current. A lock
+    /// linearizes either before the closure (which then does not run) or after it. Callers must not
+    /// call back into this keyring or perform blocking work from `action`.
+    pub fn with_generation<T>(
+        &self,
+        generation: u64,
+        activity: bool,
+        action: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let now = self.clock.now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.generation != generation || inner.unlocked.is_none() {
+            return None;
+        }
+        if activity {
+            inner.used_at = now;
+        }
+        Some(action())
+    }
+
+    /// How long since an unlocked vault was last in use.
+    pub fn idle(&self) -> Duration {
+        let now = self.clock.now();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        now.saturating_sub(inner.used_at)
     }
 }
 
@@ -254,6 +370,7 @@ fn recalled(store: &dyn PassphraseStore, vaults: &[PathBuf]) -> Option<Unlocked>
 mod tests {
     use super::*;
     use crate::{Cost, Vault};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     /// A store in memory.
     #[derive(Default)]
@@ -270,6 +387,22 @@ mod tests {
         fn forget(&self) -> Result<(), String> {
             *self.0.lock().unwrap() = None;
             Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct ManualClock(AtomicU64);
+
+    impl ManualClock {
+        fn advance(&self, duration: Duration) {
+            self.0
+                .fetch_add(duration.as_millis() as u64, Ordering::SeqCst);
+        }
+    }
+
+    impl KeyringClock for ManualClock {
+        fn now(&self) -> Duration {
+            Duration::from_millis(self.0.load(Ordering::SeqCst))
         }
     }
 
@@ -338,5 +471,47 @@ mod tests {
         let keyring = Keyring::new();
         assert!(!keyring.recall(vec![dir.path().join("x")]));
         assert_eq!(keyring.recall_state(), Recall::Done);
+    }
+
+    #[test]
+    fn activity_and_idle_lock_share_one_atomic_generation_guard() {
+        let clock = Arc::new(ManualClock::default());
+        let keyring = Keyring::new_with_clock(clock.clone());
+        let generation = keyring.unlock(Unlocked {
+            key: SealKey::new("test passphrase", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("test passphrase".into()),
+        });
+
+        clock.advance(Duration::from_secs(9 * 60));
+        assert!(keyring.touch_generation(generation));
+        clock.advance(Duration::from_secs(2 * 60));
+        assert_eq!(keyring.lock_if_idle(Duration::from_secs(10 * 60)), None);
+
+        clock.advance(Duration::from_secs(8 * 60));
+        assert!(keyring.lock_if_idle(Duration::from_secs(10 * 60)).is_some());
+        assert!(!keyring.touch_generation(generation));
+        assert!(!keyring.is_generation_unlocked(generation));
+    }
+
+    #[test]
+    fn conditional_hold_cannot_lock_a_newer_generation() {
+        let keyring = Keyring::new();
+        let old = keyring.unlock(Unlocked {
+            key: SealKey::new("old passphrase", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("old passphrase".into()),
+        });
+        keyring.lock();
+        let current = keyring.unlock(Unlocked {
+            key: SealKey::new("new passphrase", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("new passphrase".into()),
+        });
+
+        assert_eq!(keyring.hold_generation(old), None);
+        assert!(keyring.is_generation_unlocked(current));
+        assert_ne!(keyring.recall_state(), Recall::Held);
+
+        assert!(keyring.hold_generation(current).is_some());
+        assert!(!keyring.is_generation_unlocked(current));
+        assert_eq!(keyring.recall_state(), Recall::Held);
     }
 }

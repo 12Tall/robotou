@@ -8,9 +8,14 @@ use std::net::TcpStream;
 use imap::types::Flag;
 use imap_proto::{BodyStructure, NameAttribute, UidSetMember};
 
-use crate::message::{matches_summary, summary, SearchFilter, Summary};
+use crate::message::{matches_summary, preview, summary, MessagePreview, SearchFilter, Summary};
 use crate::net::{self, Security, Server, Stream};
 use crate::{Credentials, MailError};
+
+/// Maximum RFC 5322 prefix fetched per visible/search-result message for its real body preview.
+/// This is deliberately small and uses `BODY.PEEK` so list rendering neither marks mail read nor
+/// downloads whole large messages or attachments.
+const PREVIEW_PREFIX_BYTES: usize = 24 * 1024;
 
 /// What a folder is for, from the server's SPECIAL-USE marks or its name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -58,7 +63,28 @@ pub struct Imap {
 }
 
 fn imap_err(what: &str) -> impl FnOnce(imap::Error) -> MailError + '_ {
-    move |e| MailError::Imap(format!("{what}: {e}"))
+    move |e| match e {
+        imap::Error::Io(error) => MailError::Io(format!("IMAP {what}: {error}")),
+        imap::Error::ConnectionLost | imap::Error::Bye(_) => {
+            MailError::Io(format!("IMAP {what}: {e}"))
+        }
+        _ => MailError::Imap(format!("{what}: {e}")),
+    }
+}
+
+/// Maps errors after a mutating command may have reached the server. A NO/BAD response or local
+/// validation error is definitive; missing, malformed, and transport-level completions are not.
+fn imap_mutation_err(what: &str) -> impl FnOnce(imap::Error) -> MailError + '_ {
+    move |e| match e {
+        imap::Error::No(_) | imap::Error::Bad(_) | imap::Error::Validate(_) => {
+            MailError::Imap(format!("{what}: {e}"))
+        }
+        _ => MailError::ImapOutcomeUncertain(format!("{what}: {e}")),
+    }
+}
+
+fn partial_mutation_err(step: &str, error: MailError) -> MailError {
+    MailError::ImapMutationPartiallyCompleted(format!("{step}: {error}"))
 }
 
 /// Reads one line, a byte at a time, so nothing past it is taken from the socket (the TLS
@@ -234,7 +260,8 @@ impl Imap {
                 "(UID FLAGS RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])",
             )
             .map_err(imap_err("FETCH"))?;
-        let out = summaries_from_fetches(&fetches);
+        let mut out = summaries_from_fetches(&fetches);
+        self.populate_previews(&mut out);
         Ok((out, exists, uid_validity))
     }
 
@@ -353,7 +380,8 @@ impl Imap {
                     "(UID FLAGS RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])",
                 )
                 .map_err(imap_err("FETCH"))?;
-            let summaries = summaries_from_fetches(&fetches);
+            let mut summaries = summaries_from_fetches(&fetches);
+            self.populate_previews(&mut summaries);
             return Ok((summaries, total, uid_validity));
         }
 
@@ -386,7 +414,35 @@ impl Imap {
                 break;
             }
         }
+        self.populate_previews(&mut results);
         Ok((results, total_matches, uid_validity))
+    }
+
+    /// Adds real previews to only the summaries already selected for the requested page.
+    /// Preview failure is row-local state and never turns a successful mailbox list into an error.
+    fn populate_previews(&mut self, summaries: &mut [Summary]) {
+        if summaries.is_empty() {
+            return;
+        }
+        let uids: Vec<u32> = summaries.iter().map(|item| item.uid).collect();
+        let query = format!("(UID BODY.PEEK[]<0.{PREVIEW_PREFIX_BYTES}>)");
+        let fetches = match self.session.uid_fetch(uid_set(&uids), query) {
+            Ok(fetches) => fetches,
+            Err(_) => {
+                for item in summaries {
+                    item.preview = MessagePreview::error();
+                }
+                return;
+            }
+        };
+        for item in summaries {
+            item.preview = fetches
+                .iter()
+                .find(|fetch| fetch.uid == Some(item.uid))
+                .and_then(|fetch| fetch.body())
+                .map(|raw| preview(raw, &item.subject))
+                .unwrap_or_default();
+        }
     }
 
     /// The whole message `uid` of `folder`, without marking it read (`BODY.PEEK[]`).
@@ -438,7 +494,7 @@ impl Imap {
         let sign = if on { '+' } else { '-' };
         self.session
             .uid_store(uid_set(uids), format!("{sign}FLAGS.SILENT ({flag})"))
-            .map_err(imap_err("STORE"))?;
+            .map_err(imap_mutation_err("STORE"))?;
         Ok(())
     }
 
@@ -469,29 +525,47 @@ impl Imap {
             .capabilities()
             .map_err(imap_err("CAPABILITY"))?;
         let uid_set = uid_set(uids);
+        let mut copied = false;
         match trash {
             Some(trash) if trash != folder => {
                 if caps.has_str("MOVE") {
                     return self
                         .session
                         .uid_mv(&uid_set, trash)
-                        .map_err(imap_err("MOVE"));
+                        .map_err(imap_mutation_err("MOVE"));
                 }
                 self.session
                     .uid_copy(&uid_set, quoted(trash)?)
-                    .map_err(imap_err("COPY"))?;
+                    .map_err(imap_mutation_err("COPY"))?;
+                copied = true;
             }
             _ => {}
         }
-        self.session
+        let store = self
+            .session
             .uid_store(&uid_set, "+FLAGS.SILENT (\\Deleted)")
-            .map_err(imap_err("STORE"))?;
+            .map_err(imap_mutation_err("STORE"));
+        if copied {
+            store.map_err(|error| {
+                partial_mutation_err("COPY completed before STORE failed", error)
+            })?;
+        } else {
+            store?;
+        }
         if caps.has_str("UIDPLUS") {
             self.session
                 .uid_expunge(&uid_set)
-                .map_err(imap_err("EXPUNGE"))?;
+                .map_err(imap_mutation_err("EXPUNGE"))
+                .map_err(|error| {
+                    partial_mutation_err("STORE completed before EXPUNGE failed", error)
+                })?;
         } else {
-            self.session.expunge().map_err(imap_err("EXPUNGE"))?;
+            self.session
+                .expunge()
+                .map_err(imap_mutation_err("EXPUNGE"))
+                .map_err(|error| {
+                    partial_mutation_err("STORE completed before EXPUNGE failed", error)
+                })?;
         }
         Ok(())
     }
@@ -517,20 +591,32 @@ impl Imap {
             .map_err(imap_err("CAPABILITY"))?;
         let uid_set = uid_set(uids);
         if caps.has_str("MOVE") {
-            return self.session.uid_mv(&uid_set, to).map_err(imap_err("MOVE"));
+            return self
+                .session
+                .uid_mv(&uid_set, to)
+                .map_err(imap_mutation_err("MOVE"));
         }
         self.session
             .uid_copy(&uid_set, quoted(to)?)
-            .map_err(imap_err("COPY"))?;
+            .map_err(imap_mutation_err("COPY"))?;
         self.session
             .uid_store(&uid_set, "+FLAGS.SILENT (\\Deleted)")
-            .map_err(imap_err("STORE"))?;
+            .map_err(imap_mutation_err("STORE"))
+            .map_err(|error| partial_mutation_err("COPY completed before STORE failed", error))?;
         if caps.has_str("UIDPLUS") {
             self.session
                 .uid_expunge(&uid_set)
-                .map_err(imap_err("EXPUNGE"))?;
+                .map_err(imap_mutation_err("EXPUNGE"))
+                .map_err(|error| {
+                    partial_mutation_err("COPY/STORE completed before EXPUNGE failed", error)
+                })?;
         } else {
-            self.session.expunge().map_err(imap_err("EXPUNGE"))?;
+            self.session
+                .expunge()
+                .map_err(imap_mutation_err("EXPUNGE"))
+                .map_err(|error| {
+                    partial_mutation_err("COPY/STORE completed before EXPUNGE failed", error)
+                })?;
         }
         Ok(())
     }
@@ -543,7 +629,7 @@ impl Imap {
             .append(&escaped, message)
             .flag(Flag::Seen)
             .finish()
-            .map_err(imap_err("APPEND"))?;
+            .map_err(imap_mutation_err("APPEND"))?;
         Ok(())
     }
 
@@ -573,7 +659,7 @@ impl Imap {
             .append(&escaped, raw_rfc822)
             .flags([Flag::Draft, Flag::Seen])
             .finish()
-            .map_err(imap_err("APPEND"))?;
+            .map_err(imap_mutation_err("APPEND"))?;
         if let Some(v) = appended.uid_validity.filter(|&v| v != 0) {
             drafts_uid_validity = Some(v);
         }
@@ -585,12 +671,20 @@ impl Imap {
         });
         if let Some((expected_validity, old_uid)) = replace_uid {
             if new_uid != Some(old_uid) {
-                let (_, current_validity) = self.select(drafts_folder)?;
+                let (_, current_validity) = self.select(drafts_folder).map_err(|error| {
+                    partial_mutation_err("APPEND completed before SELECT failed", error)
+                })?;
                 if current_validity != 0 {
                     drafts_uid_validity = Some(current_validity);
                 }
                 if expected_validity == 0 || current_validity == expected_validity {
-                    self.delete_many(drafts_folder, &[old_uid], None)?;
+                    self.delete_many(drafts_folder, &[old_uid], None)
+                        .map_err(|error| {
+                            partial_mutation_err(
+                                "APPEND completed before draft cleanup failed",
+                                error,
+                            )
+                        })?;
                 }
             }
         }
@@ -600,7 +694,9 @@ impl Imap {
     /// Creates a new mailbox folder.
     pub fn create_folder(&mut self, name: &str) -> Result<(), MailError> {
         validate_folder_name(name)?;
-        self.session.create(name).map_err(imap_err("CREATE"))
+        self.session
+            .create(name)
+            .map_err(imap_mutation_err("CREATE"))
     }
 
     /// Renames an existing mailbox folder from `from` to `to`.
@@ -610,7 +706,9 @@ impl Imap {
         if from == to {
             return Err(MailError::Imap("folder name is unchanged".into()));
         }
-        self.session.rename(from, to).map_err(imap_err("RENAME"))?;
+        self.session
+            .rename(from, to)
+            .map_err(imap_mutation_err("RENAME"))?;
         if self.selected.as_ref().map(|(f, _)| f.as_str()) == Some(from) {
             self.selected = None;
         }
@@ -623,7 +721,9 @@ impl Imap {
         if name.trim().eq_ignore_ascii_case("INBOX") {
             return Err(MailError::Imap("cannot delete INBOX".into()));
         }
-        self.session.delete(name).map_err(imap_err("DELETE"))?;
+        self.session
+            .delete(name)
+            .map_err(imap_mutation_err("DELETE"))?;
         if self.selected.as_ref().map(|(f, _)| f.as_str()) == Some(name) {
             self.selected = None;
         }
@@ -640,8 +740,11 @@ impl Imap {
         }
         self.session
             .store("1:*", "+FLAGS.SILENT (\\Deleted)")
-            .map_err(imap_err("STORE"))?;
-        let deleted = self.session.expunge().map_err(imap_err("EXPUNGE"))?;
+            .map_err(imap_mutation_err("STORE"))?;
+        let deleted = self
+            .session
+            .expunge()
+            .map_err(imap_mutation_err("EXPUNGE"))?;
         let expunged = (&deleted).into_iter().count() as u32;
         Ok(if expunged > 0 { expunged } else { exists })
     }
@@ -915,6 +1018,19 @@ mod tests {
                           Date: Thu, 03 Dec 2026 10:00:00 +0000\r\n\r\n";
 
     #[test]
+    fn mutation_would_block_and_malformed_completion_are_structurally_uncertain() {
+        let would_block = imap_mutation_err("STORE")(imap::Error::Io(std::io::Error::from(
+            std::io::ErrorKind::WouldBlock,
+        )));
+        assert!(matches!(would_block, MailError::ImapOutcomeUncertain(_)));
+
+        let malformed = imap_mutation_err("STORE")(imap::Error::Parse(
+            imap::error::ParseError::Invalid(b"not a tagged completion".to_vec()),
+        ));
+        assert!(matches!(malformed, MailError::ImapOutcomeUncertain(_)));
+    }
+
+    #[test]
     fn folders_list_read_flag_delete_and_append() {
         let (server, log) = fake_server(|c| {
             let upper = c.to_ascii_uppercase();
@@ -984,6 +1100,10 @@ mod tests {
         assert!(log.contains("LOGIN \"me@example.com\" \"pw\""), "{log}");
         assert!(
             log.contains("FETCH 2:3 (UID FLAGS RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])"),
+            "{log}"
+        );
+        assert!(
+            log.contains("UID FETCH 12,11 (UID BODY.PEEK[]<0.24576>)"),
             "{log}"
         );
         assert!(log.contains("UID STORE 12 +FLAGS.SILENT (\\Seen)"), "{log}");
@@ -1367,6 +1487,91 @@ mod tests {
             joined.contains("(UID FLAGS RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])"),
             "{joined}"
         );
+    }
+
+    #[test]
+    fn list_and_search_fetch_real_bounded_previews_without_setting_seen() {
+        use crate::message::PreviewState;
+        use crate::testing::{stateful_imap, MockImapState};
+
+        let mut initial = MockImapState::default();
+        let inbox = initial.folder_mut("INBOX").unwrap();
+        inbox.push(
+            &[],
+            b"From: Plain <plain@example.com>\r\nSubject: Plain subject\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nPlain preview body\r\n".to_vec(),
+        );
+        inbox.push(
+            &[],
+            b"From: Html <html@example.com>\r\nSubject: HTML subject\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>HTML-only <b>preview</b></p>\r\n".to_vec(),
+        );
+        inbox.push(
+            &[],
+            b"From: Mime <mime@example.com>\r\nSubject: MIME subject\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\nRW5jb2RlZCBNSU1FIHByZXZpZXc=\r\n--x--\r\n".to_vec(),
+        );
+        let (server, state, log) = stateful_imap(initial);
+        let mut imap = Imap::connect(&server, &password()).unwrap();
+
+        let (listed, _, _) = imap.list("INBOX", 3).unwrap();
+        assert_eq!(
+            listed[0].preview.text.as_deref(),
+            Some("Encoded MIME preview")
+        );
+        assert_eq!(listed[1].preview.text.as_deref(), Some("HTML-only preview"));
+        assert_eq!(
+            listed[2].preview.text.as_deref(),
+            Some("Plain preview body")
+        );
+        assert!(listed
+            .iter()
+            .all(|item| item.preview.state == PreviewState::Available));
+
+        let filter = SearchFilter {
+            subject: Some("HTML subject".into()),
+            ..SearchFilter::default()
+        };
+        let (found, total, _) = imap.search("INBOX", &filter, 1).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(found[0].preview.text.as_deref(), Some("HTML-only preview"));
+        assert!(state
+            .lock()
+            .unwrap()
+            .folder("INBOX")
+            .unwrap()
+            .messages
+            .iter()
+            .all(|message| !message.flags.iter().any(|flag| flag == "\\Seen")));
+
+        imap.logout();
+        let joined = log.lock().unwrap().join("\n");
+        assert!(joined.contains("BODY.PEEK[]<0.24576>"), "{joined}");
+        assert!(!joined.contains(" STORE "), "{joined}");
+    }
+
+    #[test]
+    fn preview_fetch_failure_keeps_the_list_and_marks_preview_error() {
+        use crate::message::PreviewState;
+
+        let header = "From: Ann <ann@example.com>\r\nSubject: Still listed\r\n\r\n";
+        let (server, _) = fake_server(move |command| {
+            let upper = command.to_ascii_uppercase();
+            if upper.starts_with("SELECT") {
+                vec!["* 1 EXISTS".into(), "* OK [UIDVALIDITY 3] ok".into()]
+            } else if upper.starts_with("FETCH") {
+                vec![format!(
+                    "* 1 FETCH (UID 9 FLAGS () RFC822.SIZE 999 BODY[HEADER] {{{}}}\r\n{header})",
+                    header.len()
+                )]
+            } else if upper.starts_with("UID FETCH") && upper.contains("<0.24576>") {
+                vec!["!NO partial fetch unavailable".into()]
+            } else {
+                vec![]
+            }
+        });
+        let mut imap = Imap::connect(&server, &password()).unwrap();
+        let (listed, total, validity) = imap.list("INBOX", 1).unwrap();
+        assert_eq!((listed.len(), total, validity), (1, 1, 3));
+        assert_eq!(listed[0].preview.state, PreviewState::Error);
+        imap.logout();
     }
 
     #[test]

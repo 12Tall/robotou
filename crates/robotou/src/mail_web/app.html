@@ -1,0 +1,2820 @@
+<!DOCTYPE html>
+<html lang="__ROBOTOU_HTML_LANG__">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>robotou Mail</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #0f1117;
+  --panel: #161922;
+  --panel-alt: #1c202c;
+  --border: #2a3040;
+  --text: #e6e9f2;
+  --muted: #939bb3;
+  --accent: #4f8cff;
+  --accent-hover: #3b78f0;
+  --danger: #e5534b;
+  --warn: #d29922;
+  --ok: #3fb950;
+  --unread-bg: rgba(79, 140, 255, 0.12);
+  --sel-bg: rgba(79, 140, 255, 0.22);
+  --shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    --bg: #f4f6fa;
+    --panel: #ffffff;
+    --panel-alt: #f0f3f8;
+    --border: #d8dee9;
+    --text: #1b2230;
+    --muted: #5c677d;
+    --accent: #2563eb;
+    --accent-hover: #1d4ed8;
+    --danger: #dc2626;
+    --warn: #b45309;
+    --ok: #15803d;
+    --unread-bg: rgba(37, 99, 235, 0.08);
+    --sel-bg: rgba(37, 99, 235, 0.16);
+    --shadow: 0 6px 24px rgba(15, 23, 42, 0.12);
+  }
+}
+:root[data-theme="light"] {
+  --bg: #f4f6fa;
+  --panel: #ffffff;
+  --panel-alt: #f0f3f8;
+  --border: #d8dee9;
+  --text: #1b2230;
+  --muted: #5c677d;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --danger: #dc2626;
+  --warn: #b45309;
+  --ok: #15803d;
+  --unread-bg: rgba(37, 99, 235, 0.08);
+  --sel-bg: rgba(37, 99, 235, 0.16);
+  --shadow: 0 6px 24px rgba(15, 23, 42, 0.12);
+}
+* { box-sizing: border-box; }
+.visually-hidden { position: absolute !important; width: 1px !important; height: 1px !important; padding: 0 !important; margin: -1px !important; overflow: hidden !important; clip: rect(0, 0, 0, 0) !important; white-space: nowrap !important; border: 0 !important; }
+html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text); font: 13.5px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { background: var(--panel-alt); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+button.danger { background: rgba(229, 83, 75, 0.14); border-color: var(--danger); color: var(--danger); }
+button.ok { background: rgba(63, 185, 80, 0.14); border-color: var(--ok); color: var(--ok); font-weight: 600; }
+button.pill { border-radius: 999px; padding: 3px 9px; font-size: 12px; }
+button.pill.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+input[type="text"], input[type="search"], select, textarea { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 9px; outline: none; }
+input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.skip-links { position: fixed; z-index: 200; top: 4px; left: 4px; display: flex; gap: 6px; transform: translateY(-150%); }
+.skip-links:focus-within { transform: none; }
+.skip-links a { background: var(--panel); color: var(--text); border: 2px solid var(--accent); border-radius: 6px; padding: 6px 9px; }
+.app-shell { height: 100vh; width: 100vw; overflow: hidden; display: grid; grid-template-rows: auto auto auto minmax(0, 1fr); }
+.topbar { padding: 9px 12px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.brand-title { font-weight: 700; font-size: 14.5px; letter-spacing: 0.01em; display: flex; align-items: center; gap: 6px; }
+.top-actions, .layout-actions { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
+.lifecycle-bar { padding: 7px 10px; border-bottom: 1px solid var(--border); background: var(--panel-alt); display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 11.5px; }
+.lifecycle-status { flex: 1; min-width: 150px; color: var(--muted); }
+.lifecycle-status.warn { color: var(--warn); }
+.lifecycle-status.danger { color: var(--danger); }
+.lifecycle-bar button, .compact-nav button { padding: 3px 8px; font-size: 11.5px; }
+.compact-nav { display: none; padding: 5px 8px; border-bottom: 1px solid var(--border); background: var(--panel); gap: 5px; }
+.compact-nav button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.mail-grid { min-height: 0; display: grid; grid-template-columns: minmax(210px, 240px) minmax(310px, 360px) minmax(480px, 1fr); }
+.tree-pane, .message-pane, .center { min-width: 0; min-height: 0; overflow: hidden; }
+.tree-pane { background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; }
+.region-head { padding: 10px 11px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.region-head h2 { margin: 0; font-size: 13.5px; }
+.account-tree { flex: 1; overflow-y: auto; padding: 7px; }
+.account-tree ul { list-style: none; padding: 0; margin: 0; }
+.account-node { margin-bottom: 5px; }
+.account-toggle { width: 100%; justify-content: flex-start; text-align: left; background: transparent; border-color: transparent; }
+.account-toggle .account-name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+.folder-list { margin: 3px 0 8px 15px !important; padding-left: 7px !important; border-left: 1px solid var(--border); }
+.folder-item { width: 100%; display: flex; align-items: center; justify-content: space-between; padding: 5px 7px; border: 1px solid transparent; border-radius: 6px; background: transparent; text-align: left; }
+.folder-item:hover { background: var(--panel-alt); }
+.folder-item.active { background: var(--sel-bg); border-color: var(--accent); font-weight: 600; }
+.tree-help { padding: 8px 10px; color: var(--muted); font-size: 11.5px; border-top: 1px solid var(--border); }
+.folder-actions { display: flex; gap: 4px; flex-wrap: wrap; padding: 7px; border-top: 1px solid var(--border); }
+.folder-actions button { padding: 2px 6px; font-size: 11px; }
+.badge { background: var(--accent); color: #fff; border-radius: 999px; padding: 1px 7px; font-size: 11px; font-weight: 600; }
+.badge.muted { background: var(--panel-alt); color: var(--muted); border: 1px solid var(--border); }
+.message-pane { background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; }
+.list-heading { min-width: 0; }
+.list-heading small { display: block; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.search-box { padding: 8px 10px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
+.search-row { display: flex; gap: 6px; }
+.search-row input { flex: 1; min-width: 0; }
+.filter-pills { display: flex; gap: 5px; flex-wrap: wrap; }
+.bulk-bar { padding: 6px 10px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 5px; flex-wrap: wrap; background: var(--panel-alt); font-size: 12px; }
+.bulk-bar button { padding: 3px 7px; font-size: 11.5px; }
+.msg-list { flex: 1; overflow-y: auto; }
+.msg-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 7px; padding: 9px 10px; border-bottom: 1px solid var(--border); align-items: start; }
+.msg-row:hover { background: var(--panel-alt); }
+.msg-row.unread { background: var(--unread-bg); }
+.msg-row.selected { background: var(--sel-bg); box-shadow: inset 3px 0 var(--accent); }
+.msg-open { min-width: 0; display: block; padding: 0; border: 0; border-radius: 3px; background: transparent; text-align: left; color: inherit; }
+.msg-open:hover { border: 0; }
+.msg-meta { min-width: 0; }
+.msg-line1 { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+.msg-from { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.msg-row:not(.unread) .msg-from { font-weight: 500; color: var(--muted); }
+.msg-date { font-size: 11.5px; color: var(--muted); flex-shrink: 0; }
+.msg-subj { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
+.msg-preview { color: var(--muted); font-size: 12px; line-height: 1.35; margin-top: 4px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.preview-source { color: var(--muted); font-size: 10.5px; margin-top: 2px; }
+.msg-row.unread .msg-subj { font-weight: 600; }
+.msg-icons { display: flex; gap: 5px; align-items: center; margin-top: 3px; font-size: 11.5px; color: var(--muted); }
+.star-btn { background: none; border: none; padding: 2px 4px; cursor: pointer; font-size: 15px; color: var(--muted); }
+.star-btn.starred { color: #f5b301; }
+.center { display: flex; flex-direction: column; background: var(--panel); }
+.center-top { flex: 1 1 60%; min-height: 180px; display: flex; flex-direction: column; overflow: hidden; background: var(--panel); }
+.split-handle { height: 6px; background: var(--border); cursor: row-resize; flex-shrink: 0; display: flex; align-items: center; justify-content: center; }
+.split-handle:hover { background: var(--accent); }
+.split-handle::after { content: ""; width: 42px; height: 2px; border-radius: 2px; background: var(--muted); opacity: 0.6; }
+.center-bottom { height: 38%; min-height: 180px; max-height: 75%; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); border-top: 1px solid var(--border); }
+
+.reader-toolbar { padding: 8px 12px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; background: var(--panel-alt); }
+.reader-content { flex: 1; overflow-y: auto; display: flex; flex-direction: column; padding: 14px 16px; gap: 10px; }
+.reader-headers { border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+.reader-subject { font-size: 17px; font-weight: 700; margin: 0 0 6px; }
+.reader-kv { font-size: 12.5px; color: var(--muted); display: flex; flex-direction: column; gap: 2px; }
+.reader-kv strong { color: var(--text); }
+.thread-strip { border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; background: var(--panel-alt); display: flex; flex-direction: column; gap: 4px; }
+.thread-item { width: 100%; display: flex; justify-content: space-between; align-items: center; padding: 4px 6px; border: 0; border-radius: 5px; background: transparent; color: inherit; text-align: left; cursor: pointer; font-size: 12.5px; }
+.thread-item:hover { background: var(--bg); }
+.thread-item.active { background: var(--sel-bg); font-weight: 600; }
+.attachments-bar { display: flex; flex-wrap: wrap; gap: 6px; }
+.att-chip { display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel-alt); text-decoration: none; color: var(--text); font-size: 12px; }
+.att-chip:hover { border-color: var(--accent); }
+.html-frame { width: 100%; flex: 1; min-height: 280px; border: 1px solid var(--border); border-radius: 8px; background: #fff; }
+.plain-body { margin: 0; white-space: pre-wrap; word-break: break-word; font: 13.5px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--bg); padding: 12px; border-radius: 8px; border: 1px solid var(--border); }
+.empty-state { margin: auto; text-align: center; color: var(--muted); padding: 24px; }
+
+.composer { flex: 1; display: flex; flex-direction: column; padding: 12px 16px; gap: 8px; overflow-y: auto; }
+.compose-row { display: flex; align-items: center; gap: 8px; }
+.compose-row label { width: 64px; font-size: 12.5px; color: var(--muted); flex-shrink: 0; }
+.compose-row input { flex: 1; }
+.compose-body { flex: 1; min-height: 140px; resize: vertical; font-family: inherit; }
+.compose-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+
+.agent-header { padding: 7px 12px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.agent-title { font-weight: 700; display: flex; align-items: center; gap: 8px; }
+.status-pill { font-size: 11.5px; padding: 2px 8px; border-radius: 999px; background: var(--panel-alt); border: 1px solid var(--border); color: var(--muted); }
+.status-pill.busy { border-color: var(--accent); color: var(--accent); }
+.status-pill.warn { border-color: var(--warn); color: var(--warn); }
+.agent-timeline { flex: 1; overflow-y: auto; padding: 10px 14px; display: flex; flex-direction: column; gap: 8px; }
+.chat-bubble { max-width: 88%; padding: 8px 11px; border-radius: 9px; white-space: pre-wrap; word-break: break-word; }
+.chat-user { align-self: flex-end; background: var(--accent); color: #fff; }
+.chat-assistant { align-self: flex-start; background: var(--panel); border: 1px solid var(--border); }
+.tool-pill { align-self: flex-start; font-size: 12px; padding: 4px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel); color: var(--muted); }
+.tool-pill.ok { border-color: var(--ok); color: var(--ok); }
+.tool-pill.fail { border-color: var(--danger); color: var(--danger); }
+.notice-item { align-self: center; font-size: 12px; color: var(--muted); }
+.error-item { align-self: flex-start; font-size: 12.5px; color: var(--danger); background: rgba(229, 83, 75, 0.1); border: 1px solid var(--danger); padding: 6px 10px; border-radius: 8px; }
+.confirm-card { align-self: flex-start; width: min(560px, 100%); background: var(--panel); border: 1px solid var(--warn); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 7px; }
+.confirm-card.high { border-color: var(--danger); }
+.confirm-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.risk-badge { font-size: 11px; font-weight: 700; text-transform: uppercase; padding: 2px 7px; border-radius: 999px; background: rgba(210, 153, 34, 0.16); color: var(--warn); }
+.risk-badge.high { background: rgba(229, 83, 75, 0.16); color: var(--danger); }
+.confirm-lines { margin: 0; padding: 7px 9px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
+.confirm-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.agent-input-bar { padding: 8px 12px; border-top: 1px solid var(--border); background: var(--panel); display: flex; gap: 8px; align-items: flex-end; }
+.agent-input-bar textarea { flex: 1; min-height: 36px; max-height: 110px; resize: none; }
+
+.toast { position: fixed; right: 16px; bottom: 16px; background: var(--panel); border: 1px solid var(--accent); box-shadow: var(--shadow); padding: 9px 14px; border-radius: 8px; z-index: 50; display: none; max-width: 360px; }
+.toast.show { display: block; }
+.locked-overlay { position: fixed; inset: 0; background: var(--bg); display: none; align-items: center; justify-content: center; flex-direction: column; gap: 10px; z-index: 100; padding: 24px; text-align: center; }
+.locked-overlay.show { display: flex; }
+.locked-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+.idle-warning { color: var(--warn); font-size: 12px; }
+
+@media (max-width: 1199px) {
+  .mail-grid { grid-template-columns: minmax(300px, 360px) minmax(430px, 1fr); position: relative; }
+  .tree-pane { position: absolute; inset: 0 auto 0 0; width: min(320px, 86vw); z-index: 40; box-shadow: var(--shadow); transform: translateX(-105%); transition: transform .15s ease; visibility: hidden; }
+  .app-shell.tree-open .tree-pane { transform: none; visibility: visible; }
+  .message-pane { grid-column: 1; }
+  .center { grid-column: 2; }
+  .compact-nav { display: flex; }
+}
+@media (max-width: 760px) {
+  .topbar { align-items: flex-start; }
+  .layout-actions { display: none; }
+  .mail-grid { display: block; position: relative; }
+  .tree-pane, .message-pane, .center { position: absolute; inset: 0; width: 100%; border: 0; transform: none; box-shadow: none; display: none; visibility: visible; }
+  .app-shell[data-compact-view="tree"] .tree-pane,
+  .app-shell[data-compact-view="list"] .message-pane,
+  .app-shell[data-compact-view="content"] .center,
+  .app-shell[data-compact-view="agent"] .center { display: flex; }
+  .app-shell[data-compact-view="agent"] .center-top,
+  .app-shell[data-compact-view="agent"] .split-handle { display: none; }
+  .app-shell[data-compact-view="agent"] .center-bottom { height: 100% !important; max-height: none; border: 0; }
+  .app-shell[data-compact-view="content"] .center-bottom { display: none; }
+  .app-shell[data-compact-view="content"] .center-top { min-height: 0; }
+  .compact-nav { overflow-x: auto; }
+}
+@media (min-width: 761px) and (max-height: 620px) {
+  .compact-nav { display: flex; overflow-x: auto; }
+  .center.compact-agent-only .center-top, .center.compact-agent-only .split-handle { display: none; }
+  .center.compact-agent-only .center-bottom { height: 100% !important; max-height: none; }
+  .center.compact-content-only .center-bottom, .center.compact-content-only .split-handle { display: none; }
+  .center.compact-content-only .center-top { min-height: 0; }
+}
+</style>
+</head>
+<body>
+<nav class="skip-links" aria-label="Skip links">
+  <a href="#accountTree">Skip to accounts and folders</a>
+  <a href="#msgList">Skip to message list</a>
+  <a href="#centerTop">Skip to message content</a>
+  <a href="#agentInput">Skip to Mail Agent</a>
+</nav>
+<div class="app-shell" id="app" data-compact-view="list">
+  <header class="topbar">
+    <div class="brand-title"><span aria-hidden="true">&#9993;</span><span>robotou Mail</span><span class="status-pill" id="localePill"></span></div>
+    <div class="top-actions">
+      <button id="treeToggleBtn" aria-controls="accountTree" aria-expanded="false">Accounts</button>
+      <button id="composeBtn" class="primary">Compose</button>
+      <div class="layout-actions" aria-label="Reader and Agent layout">
+        <button id="readerLargerBtn">Reader larger</button>
+        <button id="equalSplitBtn">Equal split</button>
+        <button id="agentLargerBtn">Agent larger</button>
+      </div>
+      <button id="themeBtn" title="Toggle theme">Theme</button>
+      <button id="lockBtn" class="danger" title="Lock Mail and OTP">Lock</button>
+    </div>
+  </header>
+
+  <div class="lifecycle-bar" role="status" aria-live="polite">
+    <span class="lifecycle-status" id="serviceStatus">Connecting to local mail service...</span>
+    <span class="status-pill" id="agentStreamStatus">Agent stream: connecting</span>
+    <button id="continueSessionBtn" title="Activity inside the isolated HTML message cannot be observed. Click here periodically while reading it.">Continue session</button>
+    <span id="idleWarning" class="idle-warning" style="display:none;"></span>
+    <button id="retryServiceBtn" style="display:none;">Retry connection</button>
+    <button id="retryAgentBtn" style="display:none;">Retry Agent stream</button>
+    <button id="resolveUnknownBtn" style="display:none;">I checked the mailbox</button>
+  </div>
+
+  <nav class="compact-nav" aria-label="Compact Mail regions">
+    <button data-view="tree">Accounts</button><button data-view="list" class="active">Messages</button><button data-view="content">Message</button><button data-view="agent">Mail Agent</button>
+  </nav>
+
+  <div class="mail-grid">
+    <nav class="tree-pane" id="treePane" aria-labelledby="treeHeading">
+      <div class="region-head"><h2 id="treeHeading">Accounts and folders</h2><button id="manageAccountsBtn">Manage in robotou</button></div>
+      <div class="account-tree" id="accountTree"></div>
+      <p class="tree-help">Expanding an account does not change the active folder. Choose a folder to switch.</p>
+      <div class="folder-actions">
+        <button id="newFolderBtn">+ New</button>
+        <button id="renameFolderBtn">Rename</button>
+        <button id="deleteFolderBtn">Delete</button>
+        <button id="emptyFolderBtn" class="danger">Empty</button>
+      </div>
+    </nav>
+
+    <section class="message-pane" id="messagePane" aria-labelledby="listHeading">
+      <div class="region-head"><div class="list-heading"><h2 id="listHeading">Messages</h2><small id="listContext"></small></div><button id="refreshBtn" title="Refresh folder">&#8635;</button></div>
+      <div class="search-box">
+        <div class="search-row">
+          <label for="searchInput" class="visually-hidden">Search the current folder</label>
+          <input id="searchInput" type="search" placeholder="Search the current folder...">
+          <button id="searchBtn">Search</button>
+        </div>
+        <div class="filter-pills" aria-label="Message filters">
+          <button class="pill" id="pillUnread">Unread</button>
+          <button class="pill" id="pillStarred">Starred</button>
+          <button class="pill" id="pillAttach">Attachment</button>
+          <button class="pill active" id="pillThreaded">Threaded</button>
+        </div>
+      </div>
+      <div class="bulk-bar">
+        <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="selectAllBox"> <span>All loaded</span></label>
+        <button id="bulkReadBtn">Read</button><button id="bulkUnreadBtn">Unread</button><button id="bulkStarBtn">Star</button><button id="bulkMoveBtn">Move</button><button id="bulkDeleteBtn" class="danger">Delete</button>
+        <span id="pollInfo" style="margin-left:auto;color:var(--muted);font-size:11px;">Auto 60s</span>
+      </div>
+      <div class="msg-list" id="msgList" tabindex="-1"></div>
+    </section>
+
+    <main class="center" id="contentPane">
+      <section class="center-top" id="centerTop" aria-labelledby="contentHeading">
+        <h2 id="contentHeading" class="visually-hidden">Message content</h2>
+        <div class="empty-state">Select a message to read, or choose Compose.</div>
+      </section>
+      <div class="split-handle" id="splitHandle" role="separator" tabindex="0" aria-orientation="horizontal" aria-label="Resize reader and Mail Agent" title="Drag or use arrow keys to resize"></div>
+      <section class="center-bottom" id="centerBottom" aria-labelledby="agentHeading">
+        <div class="agent-header">
+          <div class="agent-title"><span id="agentHeading">Mail Agent</span><span class="status-pill" id="agentModelPill">loading...</span><span class="status-pill" id="agentStatusPill">Idle</span></div>
+          <div style="display:flex;gap:6px;"><button id="openAgentDraftBtn" class="primary" style="display:none;">Open Agent Draft</button><button id="agentClearBtn">Clear</button></div>
+        </div>
+        <div class="agent-timeline" id="agentTimeline"></div>
+        <div class="agent-input-bar">
+          <label for="agentInput" class="visually-hidden">Mail Agent request</label>
+          <textarea id="agentInput" rows="1" placeholder="Ask Mail Agent to search, summarize, draft, or organize mail..."></textarea>
+          <button id="agentSendBtn" class="primary">Send</button><button id="agentStopBtn" class="danger" style="display:none;">Stop</button>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<div class="locked-overlay" id="lockedOverlay" role="dialog" aria-modal="true" aria-labelledby="lockedTitle" tabindex="-1">
+  <h2 id="lockedTitle">Mail Vault Locked</h2>
+  <p id="lockedText" style="color:var(--muted);">Unlock the mail vault from robotou to resume reading email.</p>
+  <p id="lockedRecoveryText" style="color:var(--muted);"></p>
+  <div class="locked-actions">
+    <button id="overlayRetryBtn" style="display:none;">Retry connection</button>
+    <button id="overlayReopenBtn">How to reopen Mail</button>
+  </div>
+</div>
+
+<script>
+(() => {
+  'use strict';
+  const WEB_LOCALE = __ROBOTOU_LOCALE_JSON__;
+  const I18N = __ROBOTOU_I18N_JSON__;
+  const t = (key, vars = {}) => {
+    let value = Object.prototype.hasOwnProperty.call(I18N, key) ? I18N[key] : key;
+    for (const [name, replacement] of Object.entries(vars)) value = value.split('{' + name + '}').join(String(replacement));
+    return value;
+  };
+  document.documentElement.lang = WEB_LOCALE;
+  const params = new URLSearchParams(window.location.search);
+  const TOKEN = params.get('token') || '';
+  if (TOKEN && window.history && window.history.replaceState) {
+    window.history.replaceState(null, '', '/app');
+  }
+
+  const state = {
+    locked: false,
+    hidden: false,
+    sessionEpoch: 1,
+    sessionGeneration: null,
+    transportStatus: 'connecting',
+    readRetryAttempt: 0,
+    readRetryTimer: null,
+    sseRetryAttempt: 0,
+    sseRetryTimer: null,
+    sseHealthyTimer: null,
+    pollTimer: null,
+    idleWarningTimer: null,
+    idleLockTimer: null,
+    idleTimeoutMs: 600000,
+    idleWarningMs: 60000,
+    activityTimer: null,
+    activityLastSentAt: 0,
+    mutationInFlight: null,
+    mutationUnknown: null,
+    lockedMutationOutcomes: [],
+    mutationSerial: 0,
+    navigationEpoch: 0,
+    stateRefreshSeq: 0,
+    listStatus: 'idle',
+    listError: '',
+    draftOutcomeUnknown: false,
+    accounts: [],
+    activeAccount: null,
+    activeFolder: 'INBOX',
+    listAccount: null,
+    listFolder: null,
+    listUidValidity: null,
+    listTotal: 0,
+    folders: [],
+    folderCache: new Map(),
+    expandedAccounts: new Set(),
+    folderLoadSeq: new Map(),
+    messages: [],
+    threads: null,
+    selectedUids: new Set(),
+    activeMessage: null,
+    currentThread: null,
+    focusedMessageKey: null,
+    listSeq: 0,
+    msgSeq: 0,
+    composeSeq: 0,
+    loadRemotePictures: false,
+    forcePlainText: false,
+    mode: 'reader',
+    compose: null,
+    draftDirty: false,
+    draftSaving: false,
+    draftSaveQueued: false,
+    draftSaveQueuedAuto: true,
+    draftStatus: '',
+    filters: { query: '', unread: false, starred: false, attach: false, threaded: true },
+    agent: null,
+    agentAvailable: false,
+    agentError: null,
+    eventSeq: 0,
+    sse: null,
+    autoSaveTimer: null,
+    compactView: 'list',
+  };
+
+  function localizeStatic() {
+    document.title = t('robotou Mail');
+    $('localePill').textContent = WEB_LOCALE;
+    const text = {
+      treeToggleBtn: 'Accounts', composeBtn: 'Compose', readerLargerBtn: 'Reader larger',
+      equalSplitBtn: 'Equal split', agentLargerBtn: 'Agent larger', themeBtn: 'Theme',
+      lockBtn: 'Lock', continueSessionBtn: 'Continue session', retryServiceBtn: 'Retry connection',
+      retryAgentBtn: 'Retry Agent stream', overlayRetryBtn: 'Retry connection', overlayReopenBtn: 'How to reopen Mail',
+      resolveUnknownBtn: 'I checked the mailbox', treeHeading: 'Accounts and folders',
+      manageAccountsBtn: 'Manage in robotou', newFolderBtn: '+ New', renameFolderBtn: 'Rename',
+      deleteFolderBtn: 'Delete', emptyFolderBtn: 'Empty', listHeading: 'Messages', searchBtn: 'Search',
+      pillUnread: 'Unread', pillStarred: 'Starred', pillAttach: 'Attachment',
+      pillThreaded: 'Threaded', bulkReadBtn: 'Read', bulkUnreadBtn: 'Unread',
+      bulkStarBtn: 'Star', bulkMoveBtn: 'Move', bulkDeleteBtn: 'Delete',
+      agentHeading: 'Mail Agent', openAgentDraftBtn: 'Open Agent Draft', agentClearBtn: 'Clear',
+      agentSendBtn: 'Send', agentStopBtn: 'Stop', lockedTitle: 'Mail Vault Locked',
+    };
+    for (const [id, key] of Object.entries(text)) if ($(id)) $(id).textContent = t(key);
+    $('searchInput').placeholder = t('Search the current folder...');
+    $('agentInput').placeholder = t('Ask Mail Agent to search, summarize, draft, or organize mail...');
+    $('themeBtn').title = t('Toggle theme');
+    $('lockBtn').title = t('Lock Mail and OTP');
+    $('refreshBtn').title = t('Refresh folder');
+    $('splitHandle').title = t('Drag or use arrow keys to resize');
+    $('splitHandle').setAttribute('aria-label', t('Resize reader and Mail Agent'));
+    $('searchInput').setAttribute('aria-label', t('Search the current folder'));
+    $('agentInput').setAttribute('aria-label', t('Mail Agent request'));
+    document.querySelector('.skip-links').setAttribute('aria-label', t('Skip links'));
+    document.querySelector('.layout-actions').setAttribute('aria-label', t('Reader and Agent layout'));
+    document.querySelector('.compact-nav').setAttribute('aria-label', t('Compact Mail regions'));
+    document.querySelector('.filter-pills').setAttribute('aria-label', t('Message filters'));
+    $('contentHeading').textContent = t('Message content');
+    const initialReader = document.querySelector('#centerTop .empty-state');
+    if (initialReader) initialReader.textContent = t('Select a message to read, or choose Compose.');
+    $('agentModelPill').textContent = t('loading...');
+    $('serviceStatus').textContent = t('Connecting to local mail service...');
+    $('agentStreamStatus').textContent = t('Agent stream: connecting');
+    $('lockedText').textContent = t('Reopen Mail from robotou. This old session cannot be resumed.');
+    $('lockedRecoveryText').textContent = t('Confirmed drafts remain in Drafts after reopening. Unconfirmed edits may be lost. Any unresolved mailbox change may already have happened; check the mailbox before deciding whether to repeat it.');
+    $('continueSessionBtn').title = t('Activity inside the isolated HTML message cannot be observed. Click here periodically while reading it.');
+    document.querySelector('.tree-help').textContent = t('Expanding an account does not change the active folder. Choose a folder to switch.');
+    document.querySelector('.bulk-bar label span').textContent = t('All loaded');
+    $('pollInfo').textContent = t('Auto 60s');
+    const skipKeys = ['Skip to accounts and folders', 'Skip to message list', 'Skip to message content', 'Skip to Mail Agent'];
+    document.querySelectorAll('.skip-links a').forEach((link, index) => { link.textContent = t(skipKeys[index]); });
+    document.querySelectorAll('.compact-nav button').forEach((button) => {
+      const keys = { tree: 'Accounts', list: 'Messages', content: 'Message', agent: 'Mail Agent' };
+      button.textContent = t(keys[button.dataset.view]);
+    });
+  }
+
+  function isDraftsFolder(folderName) {
+    if (!folderName) return false;
+    const match = state.folders.find((f) => f.name === folderName);
+    if (match && match.role === 'drafts') return true;
+    return folderName.toLowerCase().includes('draft');
+  }
+
+  function isTrashFolder(folderName) {
+    if (!folderName) return false;
+    const match = state.folders.find((f) => f.name === folderName);
+    if (match && match.role === 'trash') return true;
+    const last = folderName.split('/').pop().trim().toLowerCase();
+    return ['trash', 'deleted items', 'deleted messages', 'bin', '已删除', 'ごみ箱', '削除済みアイテム'].includes(last);
+  }
+
+  const $ = (id) => document.getElementById(id);
+
+  function showToast(msg) {
+    if (state.locked || state.hidden) return;
+    const el = $('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => el.classList.remove('show'), 4000);
+  }
+
+  const READ_RETRY_DELAYS = [1000, 2000, 5000, 10000, 30000];
+  const SSE_RETRY_DELAYS = [1000, 2000, 5000, 10000, 30000];
+
+  function setServiceStatus(text, kind = '') {
+    const el = $('serviceStatus');
+    el.textContent = text;
+    el.className = 'lifecycle-status' + (kind ? (' ' + kind) : '');
+  }
+
+  function setAgentStreamStatus(text, kind = '') {
+    const el = $('agentStreamStatus');
+    el.textContent = text;
+    el.className = 'status-pill' + (kind ? (' ' + kind) : '');
+  }
+
+  function stopLifecycleWork() {
+    clearTimeout(state.autoSaveTimer);
+    clearTimeout(state.activityTimer);
+    clearTimeout(state.readRetryTimer);
+    clearTimeout(state.sseRetryTimer);
+    clearTimeout(state.sseHealthyTimer);
+    clearTimeout(state.idleWarningTimer);
+    clearTimeout(state.idleLockTimer);
+    state.autoSaveTimer = null;
+    state.activityTimer = null;
+    state.readRetryTimer = null;
+    state.sseRetryTimer = null;
+    state.sseHealthyTimer = null;
+    state.idleWarningTimer = null;
+    state.idleLockTimer = null;
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    state.pollTimer = null;
+    if (state.sse) state.sse.close();
+    state.sse = null;
+  }
+
+  function clearSensitiveClientState() {
+    state.sessionEpoch += 1;
+    stopLifecycleWork();
+    state.listSeq += 1;
+    state.msgSeq += 1;
+    state.composeSeq += 1;
+    state.accounts = [];
+    state.activeAccount = null;
+    state.activeFolder = '';
+    state.listAccount = null;
+    state.listFolder = null;
+    state.listUidValidity = null;
+    state.listTotal = 0;
+    state.folders = [];
+    state.folderCache.clear();
+    state.expandedAccounts.clear();
+    state.folderLoadSeq.clear();
+    state.messages = [];
+    state.threads = null;
+    state.selectedUids.clear();
+    state.activeMessage = null;
+    state.currentThread = null;
+    state.focusedMessageKey = null;
+    state.compose = null;
+    state.agent = null;
+    state.agentAvailable = false;
+    state.agentError = null;
+    state.eventSeq = 0;
+    state.draftDirty = false;
+    state.draftSaving = false;
+    state.draftSaveQueued = false;
+    state.draftStatus = '';
+    state.filters = { query: '', unread: false, starred: false, attach: false, threaded: true };
+    state.sessionGeneration = null;
+    state.activityLastSentAt = 0;
+    $('accountTree').textContent = '';
+    $('msgList').textContent = '';
+    $('listContext').textContent = '';
+    $('searchInput').value = '';
+    for (const id of ['pillUnread', 'pillStarred', 'pillAttach']) $(id).classList.remove('active');
+    $('pillThreaded').classList.add('active');
+    $('selectAllBox').checked = false;
+    $('centerTop').textContent = '';
+    $('agentTimeline').textContent = '';
+    $('agentInput').value = '';
+    $('listHeading').textContent = t('Messages');
+    $('agentModelPill').textContent = t('unavailable');
+    $('agentStatusPill').textContent = t('Offline');
+    $('toast').textContent = '';
+    $('toast').classList.remove('show');
+  }
+
+  function showPrivacyOverlay(title, text, canRetry = false) {
+    state.hidden = true;
+    $('lockedTitle').textContent = title;
+    $('lockedText').textContent = text;
+    $('lockedRecoveryText').textContent = t('Confirmed drafts remain in Drafts after reopening. Unconfirmed edits may be lost. Any unresolved mailbox change may already have happened; check the mailbox before deciding whether to repeat it.');
+    $('overlayRetryBtn').style.display = canRetry ? '' : 'none';
+    $('app').inert = true;
+    $('lockedOverlay').classList.add('show');
+    requestAnimationFrame(() => (canRetry ? $('overlayRetryBtn') : $('overlayReopenBtn')).focus());
+  }
+
+  function hidePrivacyOverlay() {
+    state.hidden = false;
+    $('lockedOverlay').classList.remove('show');
+    $('app').inert = false;
+  }
+
+  function renderLockedMutationOutcomes(outcomes) {
+    if (outcomes && outcomes.length > 0) state.lockedMutationOutcomes = outcomes;
+    const unresolved = state.lockedMutationOutcomes.filter((outcome) => !['succeeded', 'definitively_rejected', 'rejected'].includes(outcome.code));
+    const recovery = t('Confirmed drafts remain in Drafts after reopening. Unconfirmed edits may be lost. Any unresolved mailbox change may already have happened; check the mailbox before deciding whether to repeat it.');
+    $('lockedRecoveryText').textContent = unresolved.length > 0
+      ? unresolved.map((outcome) => localizedAgentText('mutation_' + outcome.code, '')).join(' ') + ' ' + recovery
+      : recovery;
+  }
+
+  function enterConfirmedLock(reason = 'locked', outcomes = null) {
+    const retained = outcomes || (state.agent && state.agent.mutation_outcomes) || state.lockedMutationOutcomes;
+    state.locked = true;
+    clearSensitiveClientState();
+    const lockedText = state.mutationUnknown
+      ? t('The session is locked or hidden. An in-flight {action} may have completed; check before repeating it after reopening.', { action: state.mutationUnknown.label })
+      : t('Reopen Mail from robotou. This old session cannot be resumed.');
+    showPrivacyOverlay(
+      reason === 'invalid' ? t('Mail Session Invalid') : t('Mail Vault Locked'),
+      lockedText
+    );
+    renderLockedMutationOutcomes(retained);
+    setServiceStatus(reason === 'invalid' ? t('Session invalid. Reopen Mail from robotou.') : t('Locked. Reopen Mail from robotou.'), 'danger');
+    $('retryServiceBtn').style.display = 'none';
+  }
+
+  function enterTransportUncertain() {
+    if (state.locked || state.hidden) return;
+    state.transportStatus = 'interrupted';
+    clearSensitiveClientState();
+    showPrivacyOverlay(
+      t('Mail Hidden'),
+      t('Connection interrupted. Shared lock status is not confirmed. Read-only recovery is bounded; reopen Mail from robotou if it does not recover.'),
+      true
+    );
+    setServiceStatus(t('Connection interrupted. Checking session status...'), 'warn');
+    scheduleReadRecovery();
+  }
+
+  function scheduleReadRecovery() {
+    if (state.locked || state.readRetryTimer) return;
+    if (state.readRetryAttempt >= READ_RETRY_DELAYS.length) {
+      setServiceStatus(t('Cannot reach the local mail service. Reopen Mail from robotou or retry manually.'), 'danger');
+      $('retryServiceBtn').style.display = '';
+      $('overlayRetryBtn').style.display = '';
+      $('overlayRetryBtn').focus();
+      return;
+    }
+    const delay = READ_RETRY_DELAYS[state.readRetryAttempt++];
+    state.readRetryTimer = setTimeout(async () => {
+      state.readRetryTimer = null;
+      try {
+        await recoverReadOnly();
+      } catch {
+        scheduleReadRecovery();
+      }
+    }, delay);
+  }
+
+  async function recoverReadOnly() {
+    await refreshState();
+    if (state.locked) return;
+    hidePrivacyOverlay();
+    state.transportStatus = 'connected';
+    state.readRetryAttempt = 0;
+    $('retryServiceBtn').style.display = 'none';
+    setServiceStatus(t('Local service connected. Account status available.'), '');
+    await loadMessages();
+    connectAgentStream();
+    startBackgroundPolling();
+  }
+
+  function localizedApiError(data, status) {
+    const code = data && (data.code || data.error_code);
+    const keys = {
+      locked: 'Mail vault is locked.',
+      session_locked: 'Mail vault is locked.',
+      invalid_session: 'Mail session is invalid.',
+      stale_generation: 'Mail session is invalid.',
+      rejected: 'The request was rejected before dispatch.',
+      unknown: 'The request outcome is unknown. Check the mailbox before trying again.',
+    };
+    const summary = t(keys[code] || 'Mail request failed.');
+    const rawDetail = data && (data.detail || data.error);
+    return { summary, rawDetail: rawDetail || ('HTTP ' + status) };
+  }
+
+  async function api(method, path, body) {
+    const epoch = state.sessionEpoch;
+    const opts = {
+      method,
+      headers: { 'X-Robotou-Token': TOKEN },
+    };
+    if (body !== undefined) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    let res;
+    try {
+      res = await fetch(path, opts);
+    } catch (cause) {
+      const error = new Error(t('Cannot reach the local mail service.'));
+      error.transport = true;
+      error.cause = cause;
+      enterTransportUncertain();
+      throw error;
+    }
+    let data;
+    try {
+      data = await res.json();
+    } catch (cause) {
+      data = {};
+      if (res.ok) {
+        const error = new Error(t('The local mail service returned an invalid acknowledgement. Check the mailbox before trying again.'));
+        error.invalidResponse = true;
+        error.cause = cause;
+        throw error;
+      }
+    }
+    if (epoch !== state.sessionEpoch) {
+      const error = new Error(t('Ignored a response from an old session.'));
+      error.stale = true;
+      error.dispatched = method !== 'GET';
+      throw error;
+    }
+    if (!res.ok) {
+      const localized = localizedApiError(data, res.status);
+      const error = new Error(localized.summary + (localized.rawDetail ? t(' · Details: {detail}', { detail: localized.rawDetail }) : ''));
+      error.code = data.code || data.error_code || null;
+      error.rawDetail = localized.rawDetail;
+      error.status = res.status;
+      if (res.status === 423) enterConfirmedLock('locked');
+      if (res.status === 401) enterConfirmedLock('invalid');
+      if (res.status >= 500) {
+        setServiceStatus(t('Account or backend request failed. The vault session is still being checked.'), 'warn');
+      }
+      throw error;
+    }
+    state.transportStatus = 'connected';
+    return data;
+  }
+
+  async function mutationApi(path, body, label) {
+    const displayLabel = label || t('Change');
+    if (state.mutationInFlight) throw new Error(t('Another change is still awaiting a result.'));
+    if (state.mutationUnknown) {
+      throw new Error(t('{action} result is unknown. Check before trying again.', { action: state.mutationUnknown.label }));
+    }
+    const operation = { id: ++state.mutationSerial, label: displayLabel, path };
+    state.mutationInFlight = operation;
+    try {
+      return await api('POST', path, body);
+    } catch (error) {
+      if (error.transport || error.stale || error.invalidResponse || error.status === 423 || error.status >= 500 || error.code === 'mutation_outcome_unknown') {
+        state.mutationUnknown = operation;
+        $('resolveUnknownBtn').style.display = state.locked ? 'none' : '';
+        const warning = t('{action} result unknown. Check before trying again.', { action: displayLabel });
+        setServiceStatus(warning, 'danger');
+        if (state.locked || state.hidden) {
+          $('lockedText').textContent = t('The session is locked or hidden. An in-flight {action} may have completed; check before repeating it after reopening.', { action: displayLabel });
+        }
+        error.outcomeUnknown = true;
+        error.message = warning;
+      }
+      throw error;
+    } finally {
+      if (state.mutationInFlight && state.mutationInFlight.id === operation.id) state.mutationInFlight = null;
+    }
+  }
+
+  function fmtDate(ts) {
+    if (!ts) return { short: t('Date unknown'), title: t('Date unknown') };
+    try {
+      const d = new Date(ts * 1000);
+      if (Number.isNaN(d.getTime())) return { short: t('Date unknown'), title: t('Date unknown') };
+      const now = new Date();
+      const sameDay = d.toLocaleDateString(WEB_LOCALE) === now.toLocaleDateString(WEB_LOCALE);
+      const sameYear = d.getFullYear() === now.getFullYear();
+      const short = sameDay
+        ? new Intl.DateTimeFormat(WEB_LOCALE, { hour: '2-digit', minute: '2-digit' }).format(d)
+        : new Intl.DateTimeFormat(WEB_LOCALE, sameYear ? { month: 'short', day: 'numeric' } : { year: 'numeric', month: 'short', day: 'numeric' }).format(d);
+      const title = new Intl.DateTimeFormat(WEB_LOCALE, { dateStyle: 'full', timeStyle: 'long' }).format(d);
+      return { short, title };
+    } catch { return { short: t('Date unknown'), title: t('Date unknown') }; }
+  }
+
+  function buildUrl(path, queryObj) {
+    const q = new URLSearchParams(queryObj);
+    q.set('token', TOKEN);
+    return path + '?' + q.toString();
+  }
+
+  async function reportRealActivity() {
+    state.activityTimer = null;
+    if (state.locked || state.hidden || state.sessionGeneration === null) return;
+    if (document.visibilityState !== 'visible' || !document.hasFocus()) return;
+    const generation = state.sessionGeneration;
+    state.activityLastSentAt = Date.now();
+    try {
+      await api('POST', '/api/activity', { generation });
+    } catch (error) {
+      if (!error.stale && !error.transport && !state.locked) {
+        setServiceStatus(t('Activity was not accepted for this session.'), 'warn');
+      }
+    }
+  }
+
+  function resetIdleWarning() {
+    clearTimeout(state.idleWarningTimer);
+    clearTimeout(state.idleLockTimer);
+    $('idleWarning').style.display = 'none';
+    if (state.locked || state.hidden || state.sessionGeneration === null) return;
+    state.idleWarningTimer = setTimeout(() => {
+      $('idleWarning').textContent = t('Mail will lock soon due to inactivity.');
+      $('idleWarning').style.display = '';
+    }, Math.max(0, state.idleTimeoutMs - state.idleWarningMs));
+    state.idleLockTimer = setTimeout(revalidateEstimatedLock, state.idleTimeoutMs + 2000);
+  }
+
+  async function revalidateEstimatedLock() {
+    if (state.locked || state.hidden) return;
+    setServiceStatus(t('Local inactivity estimate reached. Verifying shared lock status...'), 'warn');
+    try {
+      await refreshState();
+      if (!state.locked) setServiceStatus(t('Shared session is still unlocked. Activity timing was refreshed.'), '');
+    } catch (error) {
+      if (!state.locked && !error.transport) enterTransportUncertain();
+    }
+  }
+
+  function queueRealActivity(event) {
+    if (!event.isTrusted || state.locked || state.hidden || state.sessionGeneration === null) return;
+    resetIdleWarning();
+    if (document.visibilityState !== 'visible' || !document.hasFocus()) return;
+    const elapsed = Date.now() - state.activityLastSentAt;
+    if (elapsed >= 3000 && !state.activityTimer) {
+      reportRealActivity();
+      return;
+    }
+    if (!state.activityTimer) {
+      state.activityTimer = setTimeout(reportRealActivity, Math.max(50, 3000 - elapsed));
+    }
+  }
+
+  // A generic scroll event may be caused by rendering or scroll restoration. Only direct trusted
+  // input modalities are activity; programmatic scrolling never reaches this list.
+  for (const type of ['keydown', 'input', 'paste', 'click', 'pointerdown', 'wheel', 'touchstart', 'touchmove']) {
+    window.addEventListener(type, queueRealActivity, { capture: true, passive: true });
+  }
+
+  async function refreshState() {
+    const refreshSeq = ++state.stateRefreshSeq;
+    const navigationEpoch = state.navigationEpoch;
+    const requestedAccount = state.activeAccount;
+    const requestedFolder = state.activeFolder;
+    const q = requestedAccount ? ('?account=' + encodeURIComponent(requestedAccount)) : '';
+    const data = await api('GET', '/api/state' + q);
+    if (refreshSeq !== state.stateRefreshSeq) return;
+    state.locked = !!data.locked;
+    if (state.locked) {
+      enterConfirmedLock('locked', data.mutation_outcomes);
+      return;
+    }
+    state.sessionGeneration = data.session_generation;
+    hidePrivacyOverlay();
+    if (data.idle_timeout_seconds) state.idleTimeoutMs = data.idle_timeout_seconds * 1000;
+    if (data.idle_seconds !== null && data.idle_seconds !== undefined) {
+      const remaining = Math.max(0, state.idleTimeoutMs - data.idle_seconds * 1000);
+      clearTimeout(state.idleWarningTimer);
+      clearTimeout(state.idleLockTimer);
+      state.idleWarningTimer = setTimeout(() => {
+        $('idleWarning').textContent = t('Mail will lock soon due to inactivity.');
+        $('idleWarning').style.display = '';
+      }, Math.max(0, remaining - state.idleWarningMs));
+      state.idleLockTimer = setTimeout(revalidateEstimatedLock, remaining + 2000);
+    } else resetIdleWarning();
+    if (!state.mutationUnknown) setServiceStatus(t('Local service connected. Account status available.'), '');
+    state.accounts = data.accounts || [];
+    const navigationStillCurrent = navigationEpoch === state.navigationEpoch;
+    if (navigationStillCurrent) {
+      state.activeAccount = data.active_account;
+      state.folders = data.folders || [];
+      if (!requestedAccount && data.active_folder) state.activeFolder = data.active_folder;
+      else if (requestedAccount === data.active_account) state.activeFolder = requestedFolder;
+    }
+    if (navigationStillCurrent && state.activeAccount) {
+      state.folderCache.set(state.activeAccount, state.folders);
+      state.expandedAccounts.add(state.activeAccount);
+    }
+    state.agentAvailable = !!data.agent_available;
+    state.agentError = data.agent_error || null;
+    if (data.agent) state.agent = data.agent;
+    if (data.event_seq) state.eventSeq = data.event_seq;
+    renderAccountTree();
+    renderAgent();
+  }
+
+  function folderRoleLabel(folder) {
+    const labels = { inbox: 'Inbox', drafts: 'Drafts', sent: 'Sent', archive: 'Archive', junk: 'Junk', trash: 'Trash' };
+    return folder.role && labels[folder.role] ? t(labels[folder.role]) : null;
+  }
+
+  function folderShown(folder) {
+    const role = folderRoleLabel(folder);
+    const shown = folder.shown || folder.name;
+    return role && role !== shown ? role + ' · ' + shown : shown;
+  }
+
+  async function loadAccountFolders(account) {
+    const seq = (state.folderLoadSeq.get(account) || 0) + 1;
+    state.folderLoadSeq.set(account, seq);
+    try {
+      const data = await api('GET', '/api/folders?account=' + encodeURIComponent(account));
+      if (state.folderLoadSeq.get(account) !== seq || !state.expandedAccounts.has(account)) return;
+      state.folderCache.set(account, data.folders || []);
+      if (account === state.activeAccount) state.folders = data.folders || [];
+      renderAccountTree();
+    } catch (error) {
+      if (!error.stale) showToast(t('Failed to load folders: {detail}', { detail: error.message }));
+    }
+  }
+
+  function canLeaveDirtyDraft() {
+    if (state.mode !== 'composer' || !state.compose || !state.draftDirty) return true;
+    return window.confirm(t('Discard unsaved draft changes and leave this composer?'));
+  }
+
+  async function activateFolder(account, folder) {
+    if (account === state.activeAccount && folder.name === state.activeFolder) return;
+    const navigationEpoch = ++state.navigationEpoch;
+    if (!canLeaveDirtyDraft()) return;
+    state.composeSeq += 1;
+    state.compose = null;
+    state.mode = 'reader';
+    if (account !== state.activeAccount) {
+      await mutationApi('/api/account/select', { account }, t('Switch account'));
+      if (navigationEpoch !== state.navigationEpoch) return;
+    }
+    state.activeAccount = account;
+    state.activeFolder = folder.name;
+    state.folders = state.folderCache.get(account) || [];
+    state.listSeq += 1;
+    state.msgSeq += 1;
+    state.listAccount = null;
+    state.listFolder = null;
+    state.listUidValidity = null;
+    state.messages = [];
+    state.threads = null;
+    state.listStatus = 'loading';
+    state.listError = '';
+    state.selectedUids.clear();
+    state.focusedMessageKey = null;
+    renderAccountTree();
+    renderMessages();
+    renderCenterTop();
+    setCompactView('list');
+    await loadMessages();
+  }
+
+  function renderAccountTree() {
+    const box = $('accountTree');
+    const focusedAccount = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.account : null;
+    const focusedFolder = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.folder : null;
+    box.textContent = '';
+    const root = document.createElement('ul');
+    for (const acc of state.accounts) {
+      const node = document.createElement('li');
+      node.className = 'account-node';
+      const expanded = state.expandedAccounts.has(acc.address);
+      const toggle = document.createElement('button');
+      toggle.className = 'account-toggle';
+      toggle.dataset.account = acc.address;
+      toggle.setAttribute('aria-expanded', String(expanded));
+      const arrow = document.createElement('span');
+      arrow.setAttribute('aria-hidden', 'true');
+      arrow.textContent = expanded ? '▾' : '▸';
+      const name = document.createElement('span');
+      name.className = 'account-name';
+      name.textContent = acc.display_name ? acc.display_name + ' <' + acc.address + '>' : acc.address;
+      toggle.append(arrow, name);
+      if (acc.unread > 0) {
+        const unread = document.createElement('span');
+        unread.className = 'badge';
+        unread.textContent = String(acc.unread);
+        toggle.appendChild(unread);
+      }
+      toggle.addEventListener('click', () => {
+        if (expanded) state.expandedAccounts.delete(acc.address); else state.expandedAccounts.add(acc.address);
+        renderAccountTree();
+        if (!expanded && !state.folderCache.has(acc.address)) loadAccountFolders(acc.address);
+      });
+      node.appendChild(toggle);
+      if (expanded) {
+        const folders = state.folderCache.get(acc.address);
+        const nested = document.createElement('ul');
+        nested.className = 'folder-list';
+        if (!folders) {
+          const loading = document.createElement('li');
+          loading.textContent = t('Loading folders...');
+          nested.appendChild(loading);
+          loadAccountFolders(acc.address);
+        } else if (folders.length === 0) {
+          const empty = document.createElement('li');
+          empty.textContent = t('No folders');
+          nested.appendChild(empty);
+        } else {
+          for (const folder of folders) {
+            const item = document.createElement('li');
+            const button = document.createElement('button');
+            button.dataset.account = acc.address;
+            button.dataset.folder = folder.name;
+            button.className = 'folder-item' + (acc.address === state.activeAccount && folder.name === state.activeFolder ? ' active' : '');
+            button.setAttribute('aria-current', button.classList.contains('active') ? 'page' : 'false');
+            const label = document.createElement('span');
+            label.textContent = folderShown(folder);
+            button.appendChild(label);
+            if (folder.unread > 0) {
+              const unread = document.createElement('span');
+              unread.className = 'badge';
+              unread.textContent = String(folder.unread);
+              button.appendChild(unread);
+            }
+            button.addEventListener('click', () => activateFolder(acc.address, folder).catch((error) => showToast(t('Switch folder failed: {detail}', { detail: error.message }))));
+            item.appendChild(button);
+            nested.appendChild(item);
+          }
+        }
+        node.appendChild(nested);
+      }
+      root.appendChild(node);
+    }
+    if (state.accounts.length === 0) {
+      const empty = document.createElement('p');
+      empty.className = 'empty-state';
+      empty.textContent = t('No mail accounts are configured. Manage accounts in robotou.');
+      box.appendChild(empty);
+    } else {
+      box.appendChild(root);
+    }
+    if (focusedAccount) {
+      const selector = focusedFolder
+        ? `.folder-item[data-account="${CSS.escape(focusedAccount)}"][data-folder="${CSS.escape(focusedFolder)}"]`
+        : `.account-toggle[data-account="${CSS.escape(focusedAccount)}"]`;
+      const replacement = box.querySelector(selector);
+      if (replacement) replacement.focus({ preventScroll: true });
+    }
+  }
+
+  function hasActiveSearch() {
+    return !!(state.filters.query.trim() || state.filters.unread || state.filters.starred || state.filters.attach);
+  }
+
+  async function loadMessages(isBackground = false) {
+    if (state.locked || !state.activeAccount) return;
+    const seq = ++state.listSeq;
+    const reqAccount = state.activeAccount;
+    const reqFolder = state.activeFolder;
+    if (!isBackground) {
+      state.listStatus = 'loading';
+      state.listError = '';
+      renderMessages();
+    }
+    try {
+      let data;
+      if (hasActiveSearch()) {
+        data = await api('POST', '/api/search', {
+          account: reqAccount,
+          folder: reqFolder,
+          query: state.filters.query,
+          unread_only: state.filters.unread,
+          starred_only: state.filters.starred,
+          has_attachment: state.filters.attach,
+          threaded: state.filters.threaded,
+          limit: 100,
+        });
+      } else {
+        const q = new URLSearchParams({
+          account: reqAccount,
+          folder: reqFolder,
+          limit: '100',
+          threaded: state.filters.threaded ? '1' : '0',
+        });
+        data = await api('GET', '/api/messages?' + q.toString());
+      }
+      if (seq !== state.listSeq || reqAccount !== state.activeAccount || reqFolder !== state.activeFolder) {
+        return;
+      }
+      const list = $('msgList');
+      const keepScroll = isBackground && state.listAccount === reqAccount && state.listFolder === reqFolder ? list.scrollTop : 0;
+      const validityChanged = state.listAccount === reqAccount
+        && state.listFolder === reqFolder
+        && state.listUidValidity !== null
+        && data.uid_validity !== state.listUidValidity;
+      if (validityChanged) {
+        state.selectedUids.clear();
+        state.currentThread = null;
+        state.focusedMessageKey = null;
+        if (state.activeMessage && state.activeMessage.account === reqAccount && state.activeMessage.folder === reqFolder) {
+          state.activeMessage = null;
+          state.msgSeq += 1;
+          renderCenterTop();
+          showToast(t('The mailbox identity changed. The previous selection was cleared.'));
+        }
+      }
+      state.listAccount = reqAccount;
+      state.listFolder = reqFolder;
+      state.listUidValidity = data.uid_validity;
+      state.listTotal = data.total || 0;
+      state.listStatus = 'ready';
+      state.listError = '';
+      state.messages = data.messages || [];
+      state.threads = data.threads || null;
+      const present = new Set(state.messages.map((message) => message.uid));
+      for (const uid of [...state.selectedUids]) if (!present.has(uid)) state.selectedUids.delete(uid);
+      if (isBackground && data.new_unread && data.new_unread.length > 0) {
+        const first = data.new_unread[0];
+        const extra = data.new_unread.length > 1 ? t(' (+{count} more)', { count: data.new_unread.length - 1 }) : '';
+        showToast(t('New mail from {sender}: {subject}{extra}', { sender: first.from, subject: first.subject, extra }));
+      }
+      renderMessages();
+      if (keepScroll) list.scrollTop = keepScroll;
+    } catch (e) {
+      if (seq !== state.listSeq) return;
+      if (!isBackground && !e.stale) {
+        state.listStatus = 'error';
+        state.listError = t('Failed to load messages: {detail}', { detail: e.message });
+        renderMessages();
+        showToast(state.listError);
+      }
+    }
+  }
+
+  function previewText(message) {
+    const preview = message && message.preview ? message.preview : { state: 'unavailable' };
+    if (preview.state === 'available') return preview.text || t('No message preview available');
+    if (preview.state === 'empty') return t('Message has no preview text.');
+    if (preview.state === 'error') return t('Message preview could not be loaded.');
+    return t('No message preview available');
+  }
+
+  function renderMessages() {
+    const list = $('msgList');
+    const focusedKey = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.focusKey : null;
+    const previousScroll = list.scrollTop;
+    list.textContent = '';
+    $('listHeading').textContent = state.activeFolder || t('Messages');
+    $('listContext').textContent = state.activeAccount
+      ? t('{account} · {count} messages · newest first', { account: state.activeAccount, count: state.listTotal })
+      : t('Choose an account and folder');
+    if (state.listStatus === 'loading') {
+      const loading = document.createElement('div');
+      loading.className = 'empty-state';
+      loading.textContent = t('Loading messages...');
+      list.appendChild(loading);
+      return;
+    }
+    if (state.listStatus === 'error') {
+      const error = document.createElement('div');
+      error.className = 'empty-state';
+      error.textContent = state.listError || t('Message list could not be loaded.');
+      list.appendChild(error);
+      return;
+    }
+    const items = (state.filters.threaded && state.threads) ? state.threads : state.messages;
+    if (!items || items.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-state';
+      empty.textContent = hasActiveSearch()
+        ? t('No messages match the current filters.')
+        : t('This folder has no messages.');
+      list.appendChild(empty);
+      return;
+    }
+
+    const listTarget = { account: state.listAccount, folder: state.listFolder, uidValidity: state.listUidValidity };
+    const appendRow = ({ messages, latest, participants, subject, unread, starred, timestamp, threaded }) => {
+      const uids = messages.map((message) => message.uid);
+      const row = document.createElement('article');
+      const messageKey = [listTarget.account, listTarget.folder, listTarget.uidValidity, latest.uid].join('\u0000');
+      row.dataset.messageKey = messageKey;
+      row.className = 'msg-row'
+        + (unread ? ' unread' : '')
+        + (state.activeMessage
+          && state.activeMessage.account === listTarget.account
+          && state.activeMessage.folder === listTarget.folder
+          && state.activeMessage.uidValidity === listTarget.uidValidity
+          && uids.includes(state.activeMessage.uid) ? ' selected' : '');
+
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.dataset.focusKey = messageKey + ':select';
+      cb.checked = uids.every((uid) => state.selectedUids.has(uid));
+      cb.setAttribute('aria-label', t('Mark this message for bulk actions'));
+      cb.addEventListener('change', () => {
+        if (state.listAccount !== listTarget.account || state.listFolder !== listTarget.folder || state.listUidValidity !== listTarget.uidValidity) return;
+        for (const uid of uids) if (cb.checked) state.selectedUids.add(uid); else state.selectedUids.delete(uid);
+      });
+      row.appendChild(cb);
+
+      const open = document.createElement('button');
+      open.className = 'msg-open';
+      open.dataset.messageKey = messageKey;
+      open.dataset.focusKey = messageKey + ':open';
+      open.setAttribute('aria-label', t('Open message: {subject}', { subject: subject || t('(no subject)') }));
+      const meta = document.createElement('div');
+      meta.className = 'msg-meta';
+      const line = document.createElement('div');
+      line.className = 'msg-line1';
+      const from = document.createElement('span');
+      from.className = 'msg-from';
+      from.textContent = participants || latest.from || t('(unknown sender)');
+      const date = fmtDate(timestamp);
+      const dateEl = document.createElement('time');
+      dateEl.className = 'msg-date';
+      dateEl.textContent = date.short;
+      dateEl.title = date.title;
+      line.append(from, dateEl);
+      const subj = document.createElement('div');
+      subj.className = 'msg-subj';
+      subj.textContent = subject || t('(no subject)');
+      const preview = document.createElement('div');
+      preview.className = 'msg-preview';
+      preview.textContent = previewText(latest);
+      meta.append(line, subj, preview);
+      if (threaded && messages.length > 1) {
+        const source = document.createElement('div');
+        source.className = 'preview-source';
+        source.textContent = t('Preview from the latest message');
+        meta.appendChild(source);
+      }
+      open.appendChild(meta);
+      open.addEventListener('click', () => {
+        state.currentThread = threaded ? { messages, latest_uid: latest.uid } : null;
+        state.focusedMessageKey = [listTarget.account, listTarget.folder, listTarget.uidValidity, latest.uid].join('\u0000');
+        openMessage(latest.uid, listTarget.account, listTarget.folder, listTarget.uidValidity);
+      });
+      row.appendChild(open);
+
+      const controls = document.createElement('div');
+      controls.className = 'msg-icons';
+      const star = document.createElement('button');
+      star.className = 'star-btn' + (starred ? ' starred' : '');
+      star.dataset.focusKey = messageKey + ':star';
+      star.textContent = starred ? '\u2605' : '\u2606';
+      star.title = t(starred ? 'Remove star' : 'Add star');
+      star.setAttribute('aria-label', star.title);
+      star.addEventListener('click', () => setFlags([latest.uid], null, !starred, listTarget));
+      controls.appendChild(star);
+      if (threaded && messages.length > 1) {
+        const count = document.createElement('span');
+        count.className = 'badge muted';
+        count.textContent = t('{count} messages', { count: messages.length });
+        controls.appendChild(count);
+      }
+      if (messages.some((message) => message.has_attachments)) {
+        const attachment = document.createElement('span');
+        attachment.textContent = '\uD83D\uDCCE';
+        attachment.title = t('Has attachments');
+        controls.appendChild(attachment);
+      }
+      row.appendChild(controls);
+      list.appendChild(row);
+    };
+
+    if (state.filters.threaded && state.threads) {
+      for (const thread of state.threads) {
+        const latest = thread.messages[thread.messages.length - 1];
+        appendRow({
+          messages: thread.messages,
+          latest,
+          participants: thread.participants && thread.participants.length ? thread.participants.join(', ') : latest.from,
+          subject: thread.subject,
+          unread: thread.unread_count > 0,
+          starred: thread.starred,
+          timestamp: thread.latest_timestamp,
+          threaded: true,
+        });
+      }
+    } else {
+      for (const message of state.messages) appendRow({ messages: [message], latest: message, participants: message.from, subject: message.subject, unread: !message.seen, starred: message.flagged, timestamp: message.date, threaded: false });
+    }
+    list.scrollTop = previousScroll;
+    if (focusedKey) {
+      const target = [...list.querySelectorAll('[data-focus-key]')].find((node) => node.dataset.focusKey === focusedKey);
+      if (target) target.focus({ preventScroll: true });
+    }
+  }
+
+  async function openMessage(uid, account = state.activeAccount, folder = state.activeFolder, uidValidity = state.listUidValidity) {
+    if (!canLeaveDirtyDraft()) return;
+    if (state.mode === 'composer') {
+      state.composeSeq += 1;
+      state.compose = null;
+    }
+    const seq = ++state.msgSeq;
+    const targetKey = [account, folder, uidValidity, uid].join('\u0000');
+    try {
+      const q = new URLSearchParams({
+        account,
+        folder,
+        uid: String(uid),
+        uid_validity: String(uidValidity),
+      });
+      const detail = await api('GET', '/api/message?' + q.toString());
+      if (seq !== state.msgSeq) return;
+      state.activeMessage = {
+        ...detail,
+        account: detail.account || account,
+        folder: detail.folder || folder,
+        uidValidity,
+        uid: detail.uid || uid,
+        objectKey: targetKey,
+      };
+      state.mode = 'reader';
+      state.loadRemotePictures = false;
+      state.forcePlainText = false;
+      renderMessages();
+      renderCenterTop();
+      setCompactView('content');
+    } catch (e) {
+      if (seq !== state.msgSeq || e.stale) return;
+      showToast(t('Failed to read message: {detail}', { detail: e.message }));
+    }
+  }
+
+  function renderCenterTop() {
+    const top = $('centerTop');
+    top.textContent = '';
+    if (state.mode === 'composer' && state.compose) {
+      renderComposer(top);
+      return;
+    }
+    if (!state.activeMessage) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-state';
+      empty.textContent = t('Select a message to read, or choose Compose.');
+      top.appendChild(empty);
+      return;
+    }
+    const msg = state.activeMessage;
+    const msgTarget = { account: msg.account, folder: msg.folder, uidValidity: msg.uidValidity };
+    const tb = document.createElement('div');
+    tb.className = 'reader-toolbar';
+
+    const addBtn = (label, fn, cls = '') => {
+      const b = document.createElement('button');
+      if (cls) b.className = cls;
+      b.textContent = label;
+      b.addEventListener('click', fn);
+      tb.appendChild(b);
+    };
+    addBtn(t('Reply'), () => openReply(msg, false));
+    addBtn(t('Reply All'), () => openReply(msg, true));
+    addBtn(t('Forward message'), () => openForward(msg));
+    if (isDraftsFolder(msg.folder)) {
+      addBtn(t('Edit Draft'), () => openEditDraft(msg), 'primary');
+    }
+    addBtn(t('Mark Unread'), () => setFlags([msg.uid], false, null, msgTarget));
+    addBtn(t('Star'), () => setFlags([msg.uid], null, true, msgTarget));
+    addBtn(t('Move'), () => promptMove([msg.uid], msgTarget));
+    addBtn(t('Delete'), () => deleteMessages([msg.uid], false, msgTarget), 'danger');
+    if (msg.has_html) {
+      addBtn(
+        t(state.loadRemotePictures ? 'Hide remote images' : 'Load remote images'),
+        () => { state.loadRemotePictures = !state.loadRemotePictures; renderCenterTop(); }
+      );
+      addBtn(
+        t(state.forcePlainText ? 'Show HTML' : 'Plain text'),
+        () => { state.forcePlainText = !state.forcePlainText; renderCenterTop(); }
+      );
+    }
+    top.appendChild(tb);
+
+    const content = document.createElement('div');
+    content.className = 'reader-content';
+
+    if (state.currentThread && state.currentThread.messages.length > 1) {
+      const strip = document.createElement('div');
+      strip.className = 'thread-strip';
+      const title = document.createElement('div');
+      title.style.fontSize = '12px';
+      title.style.color = 'var(--muted)';
+      title.textContent = t('Conversation ({count} messages)', { count: state.currentThread.messages.length });
+      strip.appendChild(title);
+      for (const m of state.currentThread.messages) {
+        const ti = document.createElement('button');
+        ti.type = 'button';
+        ti.className = 'thread-item' + (m.uid === msg.uid ? ' active' : '');
+        const left = document.createElement('span');
+        left.textContent = (m.from || t('(unknown sender)')) + ' \u2014 ' + (m.subject || t('(no subject)'));
+        const right = document.createElement('span');
+        right.style.color = 'var(--muted)';
+        const threadDate = fmtDate(m.date);
+        right.textContent = threadDate.short;
+        right.title = threadDate.title;
+        ti.append(left, right);
+        ti.addEventListener('click', () => openMessage(m.uid, msg.account, msg.folder, msg.uidValidity));
+        strip.appendChild(ti);
+      }
+      content.appendChild(strip);
+    }
+
+    const hdr = document.createElement('div');
+    hdr.className = 'reader-headers';
+    const h = document.createElement('h2');
+    h.className = 'reader-subject';
+    h.textContent = msg.subject || t('(no subject)');
+    hdr.appendChild(h);
+    const kv = document.createElement('div');
+    kv.className = 'reader-kv';
+    const addKv = (k, v) => {
+      if (!v) return;
+      const line = document.createElement('div');
+      const strong = document.createElement('strong');
+      strong.textContent = k + ': ';
+      line.append(strong, document.createTextNode(v));
+      kv.appendChild(line);
+    };
+    addKv(t('Account'), msg.account);
+    addKv(t('Folder'), msg.folder);
+    addKv(t('From'), (msg.from || []).join(', '));
+    addKv(t('To'), (msg.to || []).join(', '));
+    addKv(t('Cc'), (msg.cc || []).join(', '));
+    addKv(t('Bcc'), (msg.bcc || []).join(', '));
+    addKv(t('Date'), formatHeaderDate(msg.date));
+    hdr.appendChild(kv);
+    content.appendChild(hdr);
+
+    if (msg.attachments && msg.attachments.length > 0) {
+      const ab = document.createElement('div');
+      ab.className = 'attachments-bar';
+      msg.attachments.forEach((att, idx) => {
+        const a = document.createElement('a');
+        a.className = 'att-chip';
+        a.href = buildUrl('/api/attachment', {
+          account: msg.account,
+          folder: msg.folder,
+          uid: String(msg.uid),
+          uid_validity: String(msg.uidValidity),
+          index: String(idx),
+        });
+        a.download = att.name;
+        a.textContent = '\uD83D\uDCCE ' + att.name + ' (' + att.size + ' B)';
+        ab.appendChild(a);
+      });
+      content.appendChild(ab);
+    }
+
+    if (msg.has_html && !state.forcePlainText) {
+      const iframe = document.createElement('iframe');
+      iframe.className = 'html-frame';
+      iframe.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox');
+      iframe.setAttribute('referrerpolicy', 'no-referrer');
+      iframe.src = buildUrl('/api/message/html', {
+        account: msg.account,
+        folder: msg.folder,
+        uid: String(msg.uid),
+        uid_validity: String(msg.uidValidity),
+        pictures: state.loadRemotePictures ? '1' : '0',
+      });
+      content.appendChild(iframe);
+    } else {
+      const pre = document.createElement('pre');
+      pre.className = 'plain-body';
+      pre.textContent = msg.text || '';
+      content.appendChild(pre);
+    }
+    top.appendChild(content);
+  }
+
+  function formatHeaderDate(value) {
+    if (!value) return t('Date unknown');
+    try {
+      const date = new Date(value);
+      if (Number.isNaN(date.getTime())) return value;
+      return new Intl.DateTimeFormat(WEB_LOCALE, { dateStyle: 'full', timeStyle: 'long' }).format(date);
+    } catch { return value; }
+  }
+
+  function startCompose(initial) {
+    if (state.mode === 'composer' && state.compose && state.draftDirty && !canLeaveDirtyDraft()) return false;
+    state.msgSeq += 1;
+    state.composeSeq += 1;
+    state.mode = 'composer';
+    state.compose = {
+      account: initial.account || state.activeAccount,
+      folder: initial.folder || null,
+      to: initial.to || '',
+      cc: initial.cc || '',
+      bcc: initial.bcc || '',
+      subject: initial.subject || '',
+      body: initial.body || '',
+      in_reply_to: initial.in_reply_to || null,
+      references: initial.references || [],
+      replace_uid: initial.replace_uid || null,
+      uid_validity: initial.uid_validity || null,
+      draftIdentity: initial.replace_uid && initial.account && initial.folder && initial.uid_validity ? Object.freeze({
+        account: initial.account || state.activeAccount,
+        folder: initial.folder,
+        uidValidity: initial.uid_validity,
+        uid: initial.replace_uid,
+      }) : null,
+      sending: false,
+      attachments: initial.attachments ? [...initial.attachments] : [],
+      attachmentsReady: initial.attachmentsReady || null,
+      attachmentVersion: 0,
+      attachmentLoadError: null,
+      failedAttachmentFiles: [],
+      editVersion: 0,
+    };
+    state.draftDirty = false;
+    state.draftSaveQueued = false;
+    state.draftOutcomeUnknown = false;
+    state.draftStatus = '';
+    renderCenterTop();
+    setCompactView('content');
+    return true;
+  }
+
+  function openReply(msg, all) {
+    const account = msg.account || state.activeAccount;
+    const to = (msg.reply_to && msg.reply_to.length ? msg.reply_to : msg.from).join(', ');
+    const cc = all ? [...(msg.to || []), ...(msg.cc || [])].filter((x) => !x.includes(account || '')).join(', ') : '';
+    const subj = /^re:/i.test(msg.subject || '') ? msg.subject : ('Re: ' + (msg.subject || ''));
+    const quoted = '\n\nOn ' + (msg.date || '') + ', ' + ((msg.from || [])[0] || '') + ' wrote:\n'
+      + (msg.text || '').split('\n').map((l) => '> ' + l).join('\n');
+    const refs = [...(msg.references || [])];
+    if (msg.message_id) refs.push(msg.message_id);
+    startCompose({ account, to, cc, subject: subj, body: quoted, in_reply_to: msg.message_id, references: refs });
+  }
+
+  function openForward(msg) {
+    const account = msg.account || state.activeAccount;
+    const subj = /^fwd?:/i.test(msg.subject || '') ? msg.subject : ('Fwd: ' + (msg.subject || ''));
+    const body = '\n\n---------- Forwarded message ----------\nFrom: ' + (msg.from || []).join(', ')
+      + '\nDate: ' + (msg.date || '') + '\nSubject: ' + (msg.subject || '') + '\n\n' + (msg.text || '');
+    startCompose({ account, subject: subj, body });
+  }
+
+  function openEditDraft(msg) {
+    startCompose({
+      account: msg.account,
+      folder: msg.folder,
+      to: (msg.to || []).join(', '),
+      cc: (msg.cc || []).join(', '),
+      bcc: (msg.bcc || []).join(', '),
+      subject: msg.subject || '',
+      body: msg.text || '',
+      in_reply_to: msg.in_reply_to,
+      references: msg.references || [],
+      replace_uid: msg.uid,
+      uid_validity: msg.uidValidity,
+    });
+    if (msg.attachments && msg.attachments.length > 0 && state.compose) {
+      const seq = state.composeSeq;
+      const targetCompose = state.compose;
+      targetCompose.attachmentsReady = (async () => {
+        for (let idx = 0; idx < msg.attachments.length; idx++) {
+          const att = msg.attachments[idx];
+          try {
+            const url = buildUrl('/api/attachment', {
+              account: msg.account,
+              folder: msg.folder,
+              uid: String(msg.uid),
+              uid_validity: String(msg.uidValidity),
+              index: String(idx),
+            });
+            const res = await fetch(url, { headers: { 'X-Robotou-Token': TOKEN } });
+            if (!res.ok) {
+              throw new Error('HTTP ' + res.status);
+            }
+            const blob = await res.blob();
+            const b64 = await fileToBase64(blob);
+            if (state.composeSeq !== seq || state.compose !== targetCompose) return;
+            targetCompose.attachments.push({
+              name: att.name,
+              mime: att.mime || 'application/octet-stream',
+              data_base64: b64,
+            });
+          } catch (err) {
+            if (state.composeSeq !== seq || state.compose !== targetCompose) return;
+            targetCompose.attachmentLoadError = t('Failed to load existing attachment "{name}": {detail}', { name: att.name, detail: err && err.message ? err.message : String(err) });
+            state.draftStatus = targetCompose.attachmentLoadError;
+            showToast(targetCompose.attachmentLoadError);
+            if (state.mode === 'composer') renderComposerPreservingFocus();
+            return;
+          }
+        }
+        if (state.composeSeq === seq && state.compose === targetCompose && state.mode === 'composer') {
+          renderComposerPreservingFocus();
+        }
+      })();
+    }
+  }
+
+  function renderComposer(container) {
+    const c = state.compose;
+    const form = document.createElement('div');
+    form.className = 'composer';
+
+    const accountRow = document.createElement('div');
+    accountRow.className = 'compose-row';
+    const accountLabel = document.createElement('label');
+    accountLabel.textContent = t('From account');
+    const accountSelect = document.createElement('select');
+    accountSelect.id = 'composeAccount';
+    accountLabel.htmlFor = accountSelect.id;
+    for (const account of state.accounts) {
+      const option = document.createElement('option');
+      option.value = account.address;
+      option.textContent = account.display_name ? account.display_name + ' <' + account.address + '>' : account.address;
+      option.selected = account.address === c.account;
+      accountSelect.appendChild(option);
+    }
+    accountSelect.disabled = !!c.draftIdentity || !!c.sending || state.draftSaving;
+    accountSelect.title = c.draftIdentity ? t('The account is fixed while editing this saved draft.') : '';
+    accountSelect.addEventListener('change', () => {
+      c.account = accountSelect.value;
+      c.folder = null;
+      c.replace_uid = null;
+      c.uid_validity = null;
+      c.draftIdentity = null;
+      markDraftDirty();
+    });
+    accountRow.append(accountLabel, accountSelect);
+    form.appendChild(accountRow);
+
+    const makeField = (label, key, placeholder = '') => {
+      const row = document.createElement('div');
+      row.className = 'compose-row';
+      const lbl = document.createElement('label');
+      lbl.textContent = label;
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.id = 'compose-' + key;
+      lbl.htmlFor = inp.id;
+      inp.value = c[key] || '';
+      inp.placeholder = placeholder;
+      inp.disabled = !!c.sending;
+      inp.addEventListener('input', () => {
+        c[key] = inp.value;
+        markDraftDirty();
+      });
+      row.append(lbl, inp);
+      form.appendChild(row);
+    };
+
+    makeField(t('To'), 'to', 'alice@example.com, Bob <bob@example.com>');
+    makeField(t('Cc'), 'cc', t('Optional Cc'));
+    makeField(t('Bcc'), 'bcc', t('Optional Bcc'));
+    makeField(t('Subject'), 'subject', t('Subject'));
+
+    const bodyLabel = document.createElement('label');
+    bodyLabel.className = 'visually-hidden';
+    bodyLabel.htmlFor = 'compose-body';
+    bodyLabel.textContent = t('Message body');
+    const bodyTa = document.createElement('textarea');
+    bodyTa.id = 'compose-body';
+    bodyTa.className = 'compose-body';
+    bodyTa.value = c.body || '';
+    bodyTa.placeholder = t('Write your message...');
+    bodyTa.disabled = !!c.sending;
+    bodyTa.addEventListener('input', () => {
+      c.body = bodyTa.value;
+      markDraftDirty();
+    });
+    form.append(bodyLabel, bodyTa);
+
+    const attRow = document.createElement('div');
+    attRow.className = 'attachments-bar';
+    const fileLabel = document.createElement('label');
+    fileLabel.className = 'visually-hidden';
+    fileLabel.htmlFor = 'compose-attachments';
+    fileLabel.textContent = t('Attachments');
+    const fileInp = document.createElement('input');
+    fileInp.id = 'compose-attachments';
+    fileInp.type = 'file';
+    fileInp.multiple = true;
+    fileInp.disabled = !!c.sending;
+    fileInp.addEventListener('change', () => {
+      const files = [...(fileInp.files || [])];
+      if (files.length > 0) queueAttachmentFiles(c, files);
+    });
+    attRow.append(fileLabel, fileInp);
+    if (c.failedAttachmentFiles.length > 0) {
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.textContent = t('Retry failed attachments');
+      retry.disabled = !!c.sending;
+      retry.addEventListener('click', () => {
+        const files = c.failedAttachmentFiles.splice(0);
+        queueAttachmentFiles(c, files);
+      });
+      const removeFailed = document.createElement('button');
+      removeFailed.type = 'button';
+      removeFailed.textContent = t('Remove failed attachments');
+      removeFailed.disabled = !!c.sending;
+      removeFailed.addEventListener('click', () => {
+        c.failedAttachmentFiles = [];
+        c.attachmentLoadError = null;
+        markDraftDirty();
+        renderComposerPreservingFocus();
+      });
+      attRow.append(retry, removeFailed);
+    }
+    c.attachments.forEach((a, i) => {
+      const chip = document.createElement('span');
+      chip.className = 'att-chip';
+      chip.textContent = '\uD83D\uDCCE ' + a.name + ' ';
+      const rm = document.createElement('button');
+      rm.textContent = '\u00D7';
+      rm.setAttribute('aria-label', t('Remove attachment {name}', { name: a.name }));
+      rm.style.padding = '0 4px';
+      rm.disabled = !!c.sending;
+      rm.addEventListener('click', () => {
+        if (state.compose !== c) return;
+        c.attachments.splice(i, 1);
+        markDraftDirty();
+        renderComposerPreservingFocus();
+      });
+      chip.appendChild(rm);
+      attRow.appendChild(chip);
+    });
+    form.appendChild(attRow);
+
+    const footer = document.createElement('div');
+    footer.className = 'compose-footer';
+    const leftBtns = document.createElement('div');
+    leftBtns.style.display = 'flex';
+    leftBtns.style.gap = '8px';
+    const sendBtn = document.createElement('button');
+    sendBtn.id = 'composeSendBtn';
+    sendBtn.className = 'primary';
+    sendBtn.textContent = c.sending ? t('Sending...') : t('Send');
+    sendBtn.disabled = !!c.sending;
+    sendBtn.addEventListener('click', sendComposed);
+    const saveBtn = document.createElement('button');
+    saveBtn.id = 'composeSaveBtn';
+    saveBtn.textContent = t('Save Draft');
+    saveBtn.disabled = !!c.sending;
+    saveBtn.addEventListener('click', () => saveComposedDraft(false));
+    const discardBtn = document.createElement('button');
+    discardBtn.id = 'composeDiscardBtn';
+    discardBtn.className = 'danger';
+    discardBtn.textContent = t('Discard');
+    discardBtn.disabled = !!c.sending;
+    discardBtn.addEventListener('click', () => {
+      if (state.draftDirty && !window.confirm(t('Discard unsaved draft changes?'))) return;
+      clearTimeout(state.autoSaveTimer);
+      state.composeSeq += 1;
+      state.compose = null;
+      state.mode = 'reader';
+      renderCenterTop();
+    });
+    leftBtns.append(sendBtn, saveBtn, discardBtn);
+
+    const status = document.createElement('span');
+    status.id = 'draftStatusLabel';
+    status.style.fontSize = '12px';
+    status.style.color = 'var(--muted)';
+    status.textContent = state.draftStatus;
+    footer.append(leftBtns, status);
+    form.appendChild(footer);
+    container.appendChild(form);
+  }
+
+  function renderComposerPreservingFocus() {
+    const active = document.activeElement;
+    const id = active && active.id;
+    const selection = active && typeof active.selectionStart === 'number'
+      ? { start: active.selectionStart, end: active.selectionEnd, direction: active.selectionDirection }
+      : null;
+    const scroller = active && active.closest ? active.closest('.composer') : null;
+    const scrollTop = scroller ? scroller.scrollTop : 0;
+    renderCenterTop();
+    if (!id) return;
+    const replacement = $(id);
+    if (!replacement) return;
+    replacement.focus({ preventScroll: true });
+    if (selection && typeof replacement.setSelectionRange === 'function') {
+      replacement.setSelectionRange(selection.start, selection.end, selection.direction || 'none');
+    }
+    const nextScroller = replacement.closest('.composer');
+    if (nextScroller) nextScroller.scrollTop = scrollTop;
+  }
+
+  function queueAttachmentFiles(compose, files) {
+    if (!compose || files.length === 0) return;
+    const seq = state.composeSeq;
+    compose.attachmentVersion += 1;
+    markDraftDirty();
+    state.draftStatus = t('Preparing attachments...');
+    const previous = compose.attachmentsReady || Promise.resolve();
+    compose.attachmentLoadError = null;
+    compose.attachmentsReady = previous.then(async () => {
+      const failed = [];
+      for (const file of files) {
+        try {
+          const b64 = await fileToBase64(file);
+          if (state.composeSeq !== seq || state.compose !== compose) return;
+          compose.attachments.push({ name: file.name, mime: file.type || 'application/octet-stream', data_base64: b64 });
+        } catch (error) {
+          if (state.composeSeq !== seq || state.compose !== compose) return;
+          failed.push(file);
+          compose.attachmentLoadError = t('Failed to read attachment "{name}": {detail}', { name: file.name, detail: error && error.message ? error.message : String(error) });
+        }
+      }
+      if (failed.length > 0) compose.failedAttachmentFiles.push(...failed);
+    }).finally(() => {
+      if (state.composeSeq === seq && state.compose === compose && state.mode === 'composer') renderComposerPreservingFocus();
+    });
+    renderComposerPreservingFocus();
+  }
+
+  async function awaitStableAttachments(compose) {
+    while (compose.attachmentsReady) {
+      const pending = compose.attachmentsReady;
+      const version = compose.attachmentVersion;
+      await pending;
+      if (pending === compose.attachmentsReady && version === compose.attachmentVersion) return;
+    }
+  }
+
+  async function draftsFolderForAccount(account) {
+    let folders = state.folderCache.get(account) || (account === state.activeAccount ? state.folders : []);
+    if (!folders || folders.length === 0) {
+      const data = await api('GET', '/api/folders?account=' + encodeURIComponent(account));
+      folders = data.folders || [];
+      state.folderCache.set(account, folders);
+    }
+    return (folders.find((folder) => folder.role === 'drafts') || {}).name || 'Drafts';
+  }
+
+  function fileToBase64(file) {
+    const epoch = state.sessionEpoch;
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (epoch !== state.sessionEpoch) {
+          reject(new Error(t('Ignored a file read from an old session.')));
+          return;
+        }
+        const str = String(reader.result || '');
+        const idx = str.indexOf(',');
+        resolve(idx >= 0 ? str.slice(idx + 1) : str);
+      };
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function markDraftDirty() {
+    if (state.compose) {
+      state.compose.editVersion = (state.compose.editVersion || 0) + 1;
+    }
+    state.draftDirty = true;
+    state.draftStatus = t('Unsaved changes');
+    const lbl = $('draftStatusLabel');
+    if (lbl) lbl.textContent = state.draftStatus;
+    clearTimeout(state.autoSaveTimer);
+    state.autoSaveTimer = setTimeout(() => {
+      if (state.mode === 'composer' && state.compose && state.draftDirty) {
+        saveComposedDraft(true);
+      }
+    }, 5000);
+  }
+
+  async function saveComposedDraft(isAuto) {
+    if (!state.compose) return;
+    if (state.draftOutcomeUnknown) {
+      state.draftStatus = t('Draft save result unknown. Check the mailbox Drafts folder before saving again.');
+      const unknownLabel = $('draftStatusLabel');
+      if (unknownLabel) unknownLabel.textContent = state.draftStatus;
+      return;
+    }
+    if (state.draftSaving) {
+      state.draftSaveQueued = true;
+      state.draftSaveQueuedAuto = state.draftSaveQueuedAuto && isAuto;
+      return;
+    }
+    const seq = state.composeSeq;
+    const targetCompose = state.compose;
+    state.draftSaving = true;
+    state.draftStatus = t('Saving draft...');
+    const lbl = $('draftStatusLabel');
+    if (lbl) lbl.textContent = state.draftStatus;
+    const accountSelect = $('composeAccount');
+    if (accountSelect) accountSelect.disabled = true;
+    try {
+      await awaitStableAttachments(targetCompose);
+      if (state.composeSeq !== seq || state.compose !== targetCompose) return;
+      if (targetCompose.attachmentLoadError) {
+        state.draftStatus = targetCompose.attachmentLoadError;
+        const lErr = $('draftStatusLabel');
+        if (lErr) lErr.textContent = state.draftStatus;
+        if (!isAuto) showToast(targetCompose.attachmentLoadError);
+        return;
+      }
+      const savedVersion = targetCompose.editVersion || 0;
+      const identity = targetCompose.draftIdentity;
+      const submittedAccount = identity ? identity.account : targetCompose.account;
+      const draftsFolder = identity ? identity.folder : (targetCompose.folder || await draftsFolderForAccount(submittedAccount));
+      const payload = {
+        account: submittedAccount,
+        folder: identity ? identity.folder : draftsFolder,
+        to: targetCompose.to,
+        cc: targetCompose.cc,
+        bcc: targetCompose.bcc,
+        subject: targetCompose.subject,
+        body: targetCompose.body,
+        in_reply_to: targetCompose.in_reply_to,
+        references: targetCompose.references,
+        replace_uid: identity ? identity.uid : targetCompose.replace_uid,
+        uid_validity: identity ? identity.uidValidity : targetCompose.uid_validity,
+        attachments: targetCompose.attachments,
+      };
+      const res = await mutationApi('/api/draft/save', payload, t('Draft save'));
+      if (state.composeSeq === seq && state.compose === targetCompose) {
+        if (!res.uid || !res.uid_validity || !res.folder) {
+          const error = new Error(t('The local mail service returned an invalid acknowledgement. Check the mailbox before trying again.'));
+          error.outcomeUnknown = true;
+          state.mutationUnknown = state.mutationUnknown || { id: ++state.mutationSerial, label: t('Draft save'), path: '/api/draft/save' };
+          $('resolveUnknownBtn').style.display = '';
+          throw error;
+        }
+        targetCompose.replace_uid = res.uid;
+        targetCompose.uid_validity = res.uid_validity;
+        targetCompose.folder = res.folder;
+        targetCompose.account = submittedAccount;
+        targetCompose.draftIdentity = Object.freeze({
+          account: submittedAccount,
+          folder: res.folder,
+          uidValidity: res.uid_validity,
+          uid: res.uid,
+        });
+        if ((targetCompose.editVersion || 0) === savedVersion) {
+          state.draftDirty = false;
+          state.draftStatus = isAuto ? t('Draft auto-saved') : t('Draft saved');
+        } else {
+          state.draftDirty = true;
+          state.draftSaveQueued = true;
+          state.draftStatus = t('Unsaved changes');
+        }
+        const l2 = $('draftStatusLabel');
+        if (l2) l2.textContent = state.draftStatus;
+        if (!isAuto) showToast(t('Draft saved'));
+      }
+    } catch (e) {
+      if (state.composeSeq === seq && state.compose === targetCompose) {
+        if (e.outcomeUnknown) {
+          state.draftOutcomeUnknown = true;
+          state.draftStatus = t('Draft save result unknown. Check the mailbox Drafts folder before saving again.');
+          state.draftSaveQueued = false;
+        } else {
+          state.draftStatus = t('Save failed: {detail}', { detail: e.message });
+        }
+        const l2 = $('draftStatusLabel');
+        if (l2) l2.textContent = state.draftStatus;
+      }
+    } finally {
+      state.draftSaving = false;
+      if (state.composeSeq === seq && state.compose === targetCompose && state.mode === 'composer') renderComposerPreservingFocus();
+      if (!state.draftOutcomeUnknown && state.draftSaveQueued && state.compose && state.mode === 'composer') {
+        const nextAuto = state.draftSaveQueuedAuto;
+        state.draftSaveQueued = false;
+        state.draftSaveQueuedAuto = true;
+        saveComposedDraft(nextAuto);
+      } else {
+        state.draftSaveQueued = false;
+        state.draftSaveQueuedAuto = true;
+      }
+    }
+  }
+
+  async function sendComposed() {
+    if (!state.compose || state.compose.sending) return;
+    const seq = state.composeSeq;
+    const targetCompose = state.compose;
+    targetCompose.sending = true;
+    renderCenterTop();
+    try {
+      await awaitStableAttachments(targetCompose);
+      if (state.composeSeq !== seq || state.compose !== targetCompose) return;
+      if (targetCompose.attachmentLoadError) {
+        showToast(targetCompose.attachmentLoadError);
+        return;
+      }
+      const payload = {
+        account: targetCompose.account,
+        to: targetCompose.to,
+        cc: targetCompose.cc,
+        bcc: targetCompose.bcc,
+        subject: targetCompose.subject,
+        body: targetCompose.body,
+        in_reply_to: targetCompose.in_reply_to,
+        references: targetCompose.references,
+        attachments: targetCompose.attachments,
+      };
+      const res = await mutationApi('/api/send', payload, t('Send'));
+      if (!res || res.ok !== true) {
+        const error = new Error(t('The local mail service returned an invalid acknowledgement. Check the mailbox before trying again.'));
+        error.outcomeUnknown = true;
+        state.mutationUnknown = state.mutationUnknown || { id: ++state.mutationSerial, label: t('Send'), path: '/api/send' };
+        $('resolveUnknownBtn').style.display = '';
+        throw error;
+      }
+      showToast(res.copy_outcome === 'unknown'
+        ? t('Email sent, but whether a copy was kept in Sent is unknown.')
+        : t('Email sent'));
+      if (state.composeSeq === seq && state.compose === targetCompose) {
+        clearTimeout(state.autoSaveTimer);
+        state.composeSeq += 1;
+        state.compose = null;
+        state.mode = 'reader';
+        renderCenterTop();
+      }
+      loadMessages();
+    } catch (e) {
+      showToast(e.outcomeUnknown ? e.message : t('Send failed: {detail}', { detail: e.message }));
+    } finally {
+      if (state.composeSeq === seq && state.compose === targetCompose) {
+        targetCompose.sending = false;
+        renderComposerPreservingFocus();
+      }
+    }
+  }
+
+  async function setFlags(uids, read, starred, target) {
+    if (!uids || uids.length === 0) return;
+    const account = (target && target.account) || state.activeAccount;
+    const folder = (target && target.folder) || state.activeFolder;
+    try {
+      await mutationApi('/api/message/flags', {
+        account,
+        folder,
+        uids,
+        read,
+        starred,
+        uid_validity: target && target.uidValidity !== undefined ? target.uidValidity : state.listUidValidity,
+      }, t('Update message flags'));
+      await loadMessages();
+    } catch (e) {
+      showToast(e.outcomeUnknown ? e.message : t('Update flags failed: {detail}', { detail: e.message }));
+    }
+  }
+
+  async function promptMove(uids, target) {
+    if (!uids || uids.length === 0) return;
+    const account = (target && target.account) || state.activeAccount;
+    const fromFolder = (target && target.folder) || state.activeFolder;
+    const dest = window.prompt(t('Move {count} message(s) to folder:', { count: uids.length }), 'Archive');
+    if (!dest || !dest.trim()) return;
+    try {
+      const res = await mutationApi('/api/message/move', {
+        account,
+        from_folder: fromFolder,
+        to_folder: dest.trim(),
+        uids,
+        uid_validity: target && target.uidValidity !== undefined ? target.uidValidity : state.listUidValidity,
+      }, t('Move'));
+      state.selectedUids.clear();
+      if (state.activeMessage
+        && state.activeMessage.account === account
+        && state.activeMessage.folder === fromFolder
+        && uids.includes(state.activeMessage.uid)) {
+        state.activeMessage = null;
+        renderCenterTop();
+      }
+      showToast(t('Messages moved.'));
+      await loadMessages();
+    } catch (e) {
+      showToast(e.outcomeUnknown ? e.message : t('Move failed: {detail}', { detail: e.message }));
+    }
+  }
+
+  async function deleteMessages(uids, permanent, target) {
+    if (!uids || uids.length === 0) return;
+    const account = (target && target.account) || state.activeAccount;
+    const folder = (target && target.folder) || state.activeFolder;
+    let isPermanent = !!permanent;
+    if (!isPermanent && isTrashFolder(folder)) {
+      if (!window.confirm(t('Permanently delete {count} message(s) from "{folder}"? This cannot be undone.', { count: uids.length, folder }))) {
+        return;
+      }
+      isPermanent = true;
+    }
+    try {
+      const res = await mutationApi('/api/message/delete', {
+        account,
+        folder,
+        uids,
+        permanent: isPermanent,
+        uid_validity: target && target.uidValidity !== undefined ? target.uidValidity : state.listUidValidity,
+      }, t('Delete'));
+      state.selectedUids.clear();
+      if (state.activeMessage
+        && state.activeMessage.account === account
+        && state.activeMessage.folder === folder
+        && uids.includes(state.activeMessage.uid)) {
+        state.activeMessage = null;
+        renderCenterTop();
+      }
+      showToast(t('Messages deleted.'));
+      await loadMessages();
+    } catch (e) {
+      showToast(e.outcomeUnknown ? e.message : t('Delete failed: {detail}', { detail: e.message }));
+    }
+  }
+
+  // ---- Mail Agent UI ----
+  function renderAgent() {
+    const modelPill = $('agentModelPill');
+    const statusPill = $('agentStatusPill');
+    const draftBtn = $('openAgentDraftBtn');
+    const stopBtn = $('agentStopBtn');
+    const timeline = $('agentTimeline');
+    const stayAtBottom = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 40;
+    const previousScrollTop = timeline.scrollTop;
+    const focusedAction = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.agentAction : null;
+    timeline.textContent = '';
+
+    if (!state.agentAvailable || !state.agent) {
+      modelPill.textContent = t('unavailable');
+      statusPill.textContent = t('Offline');
+      statusPill.className = 'status-pill warn';
+      draftBtn.style.display = 'none';
+      stopBtn.style.display = 'none';
+      const err = document.createElement('div');
+      err.className = 'notice-item';
+      err.textContent = state.agentError ? t('Mail Agent is unavailable. Details: {detail}', { detail: state.agentError }) : t('Configure [agent] in robotou config.toml to enable Mail Agent.');
+      timeline.appendChild(err);
+      return;
+    }
+
+    const snap = state.agent;
+    modelPill.textContent = snap.provider + ' / ' + snap.model;
+    const st = snap.status || { state: 'idle' };
+    const busy = st.state !== 'idle' && st.state !== 'error';
+    stopBtn.style.display = busy ? '' : 'none';
+    draftBtn.style.display = snap.last_draft ? '' : 'none';
+
+    if (st.state === 'streaming') {
+      statusPill.textContent = snap.thinking ? t('Thinking...') : t('Streaming...');
+      statusPill.className = 'status-pill busy';
+    } else if (st.state === 'running_tool') {
+      statusPill.textContent = t('Running {tool}...', { tool: st.tool_name || 'tool' });
+      statusPill.className = 'status-pill busy';
+    } else if (st.state === 'waiting_confirmation') {
+      statusPill.textContent = t('Awaiting confirmation');
+      statusPill.className = 'status-pill warn';
+    } else if (st.state === 'error') {
+      statusPill.textContent = t('Error');
+      statusPill.className = 'status-pill warn';
+    } else {
+      statusPill.textContent = t('Idle');
+      statusPill.className = 'status-pill';
+    }
+
+    const items = snap.items || [];
+    if (items.length === 0) {
+      const hint = document.createElement('div');
+      hint.className = 'notice-item';
+      hint.textContent = t('Ask Mail Agent anything about your inbox. Mutating actions always show a confirmation card first.');
+      timeline.appendChild(hint);
+    }
+
+    for (const item of items) {
+      if (item.kind === 'user') {
+        const b = document.createElement('div');
+        b.className = 'chat-bubble chat-user';
+        b.dataset.itemId = String(item.id);
+        b.textContent = item.text;
+        timeline.appendChild(b);
+      } else if (item.kind === 'assistant') {
+        const b = document.createElement('div');
+        b.className = 'chat-bubble chat-assistant';
+        b.dataset.itemId = String(item.id);
+        b.textContent = item.text + (item.streaming ? ' \u258C' : '');
+        timeline.appendChild(b);
+      } else if (item.kind === 'tool_activity') {
+        const p = document.createElement('div');
+        const cls = item.status === 'succeeded' ? ' ok' : (item.status === 'failed' ? ' fail' : '');
+        p.className = 'tool-pill' + cls;
+        p.dataset.itemId = String(item.id);
+        const status = item.status === 'succeeded' ? t('Tool completed') : item.status === 'failed' ? t('Tool failed') : t('Tool running');
+        p.textContent = '[' + item.tool_name + '] ' + status + (item.detail ? t(' · Details: {detail}', { detail: item.detail }) : '');
+        timeline.appendChild(p);
+      } else if (item.kind === 'confirmation') {
+        timeline.appendChild(buildConfirmationCard(item));
+      } else if (item.kind === 'notice') {
+        const n = document.createElement('div');
+        n.className = 'notice-item';
+        n.dataset.itemId = String(item.id);
+        const noticeText = localizedAgentText(item.code, item.text);
+        n.textContent = noticeText === item.text ? t('Agent notice: {detail}', { detail: item.text }) : noticeText;
+        timeline.appendChild(n);
+      } else if (item.kind === 'error') {
+        const e = document.createElement('div');
+        e.className = 'error-item';
+        e.dataset.itemId = String(item.id);
+        const errorText = localizedAgentText(item.code, item.message);
+        e.textContent = errorText === item.message ? t('Agent error: {detail}', { detail: item.message }) : errorText;
+        timeline.appendChild(e);
+      }
+    }
+    for (const outcome of snap.mutation_outcomes || []) {
+      const n = document.createElement('div');
+      n.className = 'notice-item';
+      n.dataset.itemId = 'outcome:' + outcome.action_id;
+      n.textContent = localizedAgentText('mutation_' + outcome.code, '');
+      timeline.appendChild(n);
+    }
+    if (stayAtBottom) timeline.scrollTop = timeline.scrollHeight;
+    else timeline.scrollTop = previousScrollTop;
+    if (focusedAction) {
+      const focused = [...timeline.querySelectorAll('[data-agent-action]')].find((node) => node.dataset.agentAction === focusedAction);
+      if (focused) focused.focus({ preventScroll: true });
+    }
+  }
+
+  function localizedAgentText(code, rawDetail) {
+    const messages = {
+      cancelled: 'Agent request stopped. Any already-started mailbox change may still have an unknown outcome.',
+      mutation_outcome_pending: 'Mailbox change is pending.',
+      mutation_pending: 'Mailbox change is pending.',
+      mutation_succeeded: 'Mailbox change completed.',
+      mutation_outcome_succeeded: 'Mailbox change completed.',
+      mutation_rejected: 'Mailbox change was rejected before dispatch.',
+      mutation_rejected_generation_changed: 'Mailbox change was rejected before dispatch.',
+      mutation_definitively_rejected: 'Mailbox change was rejected before dispatch.',
+      mutation_outcome_definitively_rejected: 'Mailbox change was rejected before dispatch.',
+      mutation_unknown: 'Mailbox change outcome is unknown. Check the mailbox before trying again.',
+      mutation_outcome_unknown: 'Mailbox change outcome is unknown. Check the mailbox before trying again.',
+    };
+    const normalizedDetail = rawDetail === '(cancelled)' ? 'cancelled' : rawDetail;
+    const effectiveCode = code || (normalizedDetail && messages[normalizedDetail] ? normalizedDetail : null);
+    const key = effectiveCode && messages[effectiveCode];
+    const detail = effectiveCode === normalizedDetail ? '' : normalizedDetail;
+    return key ? t(key) + (detail ? t(' · Details: {detail}', { detail }) : '') : (normalizedDetail || '');
+  }
+
+  function actionPresentation(act) {
+    const action = act.action || {};
+    const count = action.uids ? action.uids.length : 0;
+    const lines = [];
+    if (action.account) lines.push(t('Account: {value}', { value: action.account }));
+    if (action.folder) lines.push(t('Folder: {value}', { value: action.folder }));
+    switch (action.kind) {
+      case 'send_message':
+        lines.push(t('To: {value}', { value: action.to || '' }));
+        if (action.cc) lines.push(t('Cc: {value}', { value: action.cc }));
+        if (action.bcc) lines.push(t('Bcc: {value}', { value: action.bcc }));
+        lines.push(t('Subject: {value}', { value: action.subject || '' }));
+        lines.push(t('Body preview:'));
+        lines.push((action.body || '').slice(0, 320) || t('(empty)'));
+        lines.push(t('Warning: sending an email cannot be undone.'));
+        return { title: t('Send email to {value}', { value: action.to || '' }), lines };
+      case 'save_draft':
+        lines.push(t('To: {value}', { value: action.to || '' }));
+        lines.push(t('Subject: {value}', { value: action.subject || '' }));
+        lines.push(t('Body preview:'));
+        lines.push((action.body || '').slice(0, 320) || t('(empty)'));
+        return { title: action.replace_uid ? t('Update draft in {folder}', { folder: action.folder }) : t('Save draft to {folder}', { folder: action.folder }), lines };
+      case 'delete_messages':
+        lines.push(t('Messages: {count}', { count }));
+        lines.push(action.permanent ? t('Mode: permanent delete') : t('Mode: move to Trash'));
+        return { title: action.permanent ? t('Permanently delete {count} message(s)', { count }) : t('Move {count} message(s) to Trash', { count }), lines };
+      case 'move_messages':
+        lines.push(t('From: {value}', { value: action.from_folder }));
+        lines.push(t('To: {value}', { value: action.to_folder }));
+        lines.push(t('Messages: {count}', { count }));
+        return { title: t('Move {count} message(s)', { count }), lines };
+      case 'set_flags':
+        lines.push(t('Messages: {count}', { count }));
+        if (action.read !== null && action.read !== undefined) lines.push(action.read ? t('Mark as read') : t('Mark as unread'));
+        if (action.starred !== null && action.starred !== undefined) lines.push(action.starred ? t('Add star') : t('Remove star'));
+        return { title: t('Update message flags'), lines };
+      case 'create_folder': return { title: t('Create folder "{folder}"', { folder: action.name }), lines };
+      case 'rename_folder':
+        lines.push(t('From: {value}', { value: action.from }));
+        lines.push(t('To: {value}', { value: action.to }));
+        return { title: t('Rename folder'), lines };
+      case 'delete_folder': return { title: t('Delete folder "{folder}"', { folder: action.name }), lines };
+      case 'empty_folder': return { title: t('Empty folder "{folder}"', { folder: action.folder }), lines };
+      default: return { title: act.tool_name, lines: [] };
+    }
+  }
+
+  function buildConfirmationCard(item) {
+    const act = item.action;
+    const presentation = actionPresentation(act);
+    const isHigh = act.risk === 'high';
+    const card = document.createElement('div');
+    card.className = 'confirm-card' + (isHigh ? ' high' : '');
+    card.dataset.itemId = String(item.id);
+
+    const head = document.createElement('div');
+    head.className = 'confirm-head';
+    const title = document.createElement('strong');
+    title.textContent = presentation.title;
+    const badge = document.createElement('span');
+    badge.className = 'risk-badge' + (isHigh ? ' high' : '');
+    badge.textContent = isHigh ? t('HIGH RISK') : t('MEDIUM RISK');
+    head.append(title, badge);
+    card.appendChild(head);
+
+    const pre = document.createElement('pre');
+    pre.className = 'confirm-lines';
+    pre.textContent = presentation.lines.join('\n');
+    card.appendChild(pre);
+
+    const actions = document.createElement('div');
+    actions.className = 'confirm-actions';
+    if (item.decision === 'pending') {
+      const approveBtn = document.createElement('button');
+      approveBtn.className = 'ok';
+      approveBtn.textContent = t('Approve');
+      approveBtn.dataset.agentAction = act.id + ':approve';
+      approveBtn.addEventListener('click', () => approveAction(act.id));
+
+      const rejectBtn = document.createElement('button');
+      rejectBtn.className = 'danger';
+      rejectBtn.textContent = t('Reject');
+      rejectBtn.dataset.agentAction = act.id + ':reject';
+      rejectBtn.addEventListener('click', () => rejectAction(act.id));
+      actions.append(approveBtn, rejectBtn);
+    } else {
+      const st = document.createElement('span');
+      st.className = 'status-pill';
+      st.textContent = item.decision === 'approved' ? t('Approved') : t('Rejected');
+      actions.appendChild(st);
+      if (item.outcome) {
+        const out = document.createElement('span');
+        const outcomeState = (item.outcome.code === 'definitively_rejected' ? 'rejected' : item.outcome.code)
+          || item.outcome.state || item.outcome.status
+          || (item.outcome.ok === true ? 'succeeded' : item.outcome.ok === false ? 'rejected' : 'pending');
+        const outcomeKeys = {
+          pending: 'Mailbox change is pending.',
+          succeeded: 'Mailbox change completed.',
+          rejected: 'Mailbox change was rejected before dispatch.',
+          unknown: 'Mailbox change outcome is unknown. Check the mailbox before trying again.',
+        };
+        out.style.fontSize = '12px';
+        out.style.color = outcomeState === 'succeeded' ? 'var(--ok)' : outcomeState === 'pending' ? 'var(--warn)' : 'var(--danger)';
+        const detail = item.outcome.detail || item.outcome.message || '';
+        out.textContent = t(outcomeKeys[outcomeState] || 'Mailbox change outcome is unknown. Check the mailbox before trying again.')
+          + (detail ? t(' · Details: {detail}', { detail }) : '');
+        actions.appendChild(out);
+      }
+    }
+    card.appendChild(actions);
+    return card;
+  }
+
+  async function sendAgentMessage() {
+    const inp = $('agentInput');
+    const text = inp.value.trim();
+    if (!text) return;
+    try {
+      const res = await mutationApi('/api/agent/send', {
+        text,
+        account: (state.activeMessage && state.activeMessage.account) || state.activeAccount,
+        folder: (state.activeMessage && state.activeMessage.folder) || state.activeFolder,
+        uid: state.activeMessage ? state.activeMessage.uid : null,
+        subject: state.activeMessage ? state.activeMessage.subject : null,
+      }, t('Agent request'));
+      if (res.snapshot) state.agent = res.snapshot;
+      if (inp.value.trim() === text) inp.value = '';
+      renderAgent();
+    } catch (e) {
+      showToast(e.outcomeUnknown ? e.message : t('Agent error: {detail}', { detail: e.message }));
+    }
+  }
+
+  async function approveAction(actionId) {
+    try {
+      const res = await mutationApi('/api/agent/approve', { action_id: actionId }, t('Agent approval'));
+      if (res.snapshot) state.agent = res.snapshot;
+      renderAgent();
+      setTimeout(() => { refreshState().then(() => loadMessages(true)); }, 400);
+    } catch (e) {
+      showToast(e.outcomeUnknown ? e.message : t('Approve failed: {detail}', { detail: e.message }));
+    }
+  }
+
+  async function rejectAction(actionId) {
+    try {
+      const res = await mutationApi('/api/agent/reject', { action_id: actionId }, t('Agent rejection'));
+      if (res.snapshot) state.agent = res.snapshot;
+      renderAgent();
+    } catch (e) {
+      showToast(t('Reject failed: {detail}', { detail: e.message }));
+    }
+  }
+
+  function scheduleAgentReconnect() {
+    if (state.locked || state.hidden || state.sseRetryTimer) return;
+    if (state.sseRetryAttempt >= SSE_RETRY_DELAYS.length) {
+      setAgentStreamStatus(t('Agent stream: stopped; retry manually'), 'warn');
+      $('retryAgentBtn').style.display = '';
+      return;
+    }
+    const delay = SSE_RETRY_DELAYS[state.sseRetryAttempt++];
+    setAgentStreamStatus(t('Agent stream: reconnecting'), 'warn');
+    state.sseRetryTimer = setTimeout(() => {
+      state.sseRetryTimer = null;
+      connectAgentStream();
+    }, delay);
+  }
+
+  function connectAgentStream() {
+    if (state.sse) { state.sse.close(); state.sse = null; }
+    if (typeof EventSource === 'undefined' || state.locked || state.hidden) return;
+    const epoch = state.sessionEpoch;
+    const url = buildUrl('/api/agent/events', { after: String(state.eventSeq) });
+    const es = new EventSource(url);
+    state.sse = es;
+    es.onopen = () => {
+      if (epoch !== state.sessionEpoch) return;
+      clearTimeout(state.sseHealthyTimer);
+      setAgentStreamStatus(t('Agent stream: connected'));
+      state.sseHealthyTimer = setTimeout(() => {
+        if (state.sse === es && epoch === state.sessionEpoch) {
+          state.sseRetryAttempt = 0;
+          $('retryAgentBtn').style.display = 'none';
+        }
+      }, 15000);
+    };
+    es.addEventListener('locked', () => {
+      if (epoch !== state.sessionEpoch) return;
+      refreshState().catch(() => enterTransportUncertain());
+    });
+    es.addEventListener('snapshot', (ev) => {
+      if (epoch !== state.sessionEpoch) return;
+      try {
+        const data = JSON.parse(ev.data);
+        if (data.locked) {
+          enterConfirmedLock('locked');
+          return;
+        }
+        if (data.snapshot) state.agent = data.snapshot;
+        if (data.event_seq) state.eventSeq = data.event_seq;
+        renderAgent();
+      } catch {}
+    });
+    es.addEventListener('agent', (ev) => {
+      if (epoch !== state.sessionEpoch) return;
+      try {
+        const parsed = JSON.parse(ev.data);
+        if (parsed.type === 'tool_finished' || parsed.type === 'turn_finished') {
+          loadMessages(true);
+        }
+      } catch {}
+    });
+    es.onerror = () => {
+      clearTimeout(state.sseHealthyTimer);
+      state.sseHealthyTimer = null;
+      es.close();
+      if (state.sse === es) state.sse = null;
+      if (epoch !== state.sessionEpoch || state.locked || state.hidden) return;
+      // Agent stream failure is separate from vault/account/service status.
+      scheduleAgentReconnect();
+    };
+  }
+
+  // ---- Wire controls ----
+  localizeStatic();
+
+  function updateDrawerAccessibility() {
+    const overlayDrawer = window.matchMedia('(min-width: 761px) and (max-width: 1199px)').matches;
+    const closed = overlayDrawer && !$('app').classList.contains('tree-open');
+    $('treePane').inert = closed;
+    $('treePane').setAttribute('aria-hidden', String(closed));
+  }
+
+  function setCompactView(view) {
+    state.compactView = view;
+    $('app').dataset.compactView = view;
+    document.querySelectorAll('.compact-nav button').forEach((button) => button.classList.toggle('active', button.dataset.view === view));
+    if (view !== 'tree') {
+      $('app').classList.remove('tree-open');
+      $('treeToggleBtn').setAttribute('aria-expanded', 'false');
+    }
+    applyLowHeightMode();
+    updateDrawerAccessibility();
+  }
+
+  document.querySelectorAll('.compact-nav button').forEach((button) => button.addEventListener('click', () => setCompactView(button.dataset.view)));
+  $('treeToggleBtn').addEventListener('click', () => {
+    const open = !$('app').classList.contains('tree-open');
+    $('app').classList.toggle('tree-open', open);
+    $('treeToggleBtn').setAttribute('aria-expanded', String(open));
+    updateDrawerAccessibility();
+    if (window.matchMedia('(max-width: 760px)').matches) setCompactView('tree');
+  });
+  $('manageAccountsBtn').addEventListener('click', () => showToast(t('Manage mail accounts from robotou settings.')));
+
+  $('themeBtn').addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme');
+    document.documentElement.setAttribute('data-theme', cur === 'light' ? 'dark' : 'light');
+  });
+  $('lockBtn').addEventListener('click', async () => {
+    const pending = state.mutationInFlight;
+    state.lockedMutationOutcomes = (state.agent && state.agent.mutation_outcomes) || state.lockedMutationOutcomes;
+    clearSensitiveClientState();
+    showPrivacyOverlay(
+      t('Mail Hidden'),
+      pending
+        ? t('This window is hidden. Shared lock is not confirmed; an in-flight change has unknown outcome.')
+        : t('This window is hidden. Confirming the shared lock...')
+    );
+    setServiceStatus(t('This window is hidden. Shared lock is not yet confirmed.'), 'warn');
+    try {
+      const res = await fetch('/api/lock', {
+        method: 'POST',
+        headers: { 'X-Robotou-Token': TOKEN, 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      if (res.ok) {
+        let outcomes = state.lockedMutationOutcomes;
+        try {
+          const lockedState = await fetch('/api/state', { headers: { 'X-Robotou-Token': TOKEN } });
+          if (lockedState.ok) outcomes = (await lockedState.json()).mutation_outcomes || outcomes;
+        } catch {}
+        enterConfirmedLock('locked', outcomes);
+      } else if (res.status === 401 || res.status === 423) {
+        enterConfirmedLock('invalid');
+      } else {
+        setServiceStatus(t('This window is hidden. Shared lock was not confirmed.'), 'danger');
+        $('lockedText').textContent = t('This window is hidden. The local service did not confirm the shared lock; lock from robotou.');
+      }
+    } catch {
+      setServiceStatus(t('This window is hidden. Shared lock was not confirmed.'), 'danger');
+      $('lockedText').textContent = t('This window is hidden. The local service could not confirm the shared lock; lock from robotou.');
+    }
+  });
+  $('continueSessionBtn').addEventListener('click', async () => {
+    await reportRealActivity();
+    if (!state.locked && !state.hidden) setServiceStatus(t('Session activity confirmed by an explicit user action.'), '');
+  });
+  async function retryService() {
+    state.readRetryAttempt = 0;
+    $('retryServiceBtn').style.display = 'none';
+    $('overlayRetryBtn').style.display = 'none';
+    try { await recoverReadOnly(); } catch { scheduleReadRecovery(); }
+  }
+  $('retryServiceBtn').addEventListener('click', retryService);
+  $('overlayRetryBtn').addEventListener('click', retryService);
+  $('overlayReopenBtn').addEventListener('click', () => {
+    $('lockedText').textContent = t('Return to the robotou terminal and open Mail again to create a new authenticated window. This old browser page cannot reopen itself.');
+  });
+  $('retryAgentBtn').addEventListener('click', () => {
+    state.sseRetryAttempt = 0;
+    $('retryAgentBtn').style.display = 'none';
+    connectAgentStream();
+  });
+  $('resolveUnknownBtn').addEventListener('click', () => {
+    if (state.draftOutcomeUnknown && state.compose) {
+      if (!window.confirm(t('After checking Drafts, create a new unbound draft from these preserved edits? This can duplicate a draft that already exists.'))) return;
+      state.compose.draftIdentity = null;
+      state.compose.replace_uid = null;
+      state.compose.uid_validity = null;
+      state.compose.folder = null;
+      state.draftOutcomeUnknown = false;
+      state.draftDirty = true;
+      state.draftStatus = t('Preserved edits are now a new unsaved draft. Check Drafts before saving to avoid a duplicate.');
+      renderComposerPreservingFocus();
+    }
+    state.mutationUnknown = null;
+    $('resolveUnknownBtn').style.display = 'none';
+    setServiceStatus(t('Mailbox check acknowledged. No automatic retry was made.'), '');
+  });
+  $('composeBtn').addEventListener('click', () => startCompose({}));
+  window.addEventListener('keydown', (event) => {
+    const composer = event.target && event.target.closest ? event.target.closest('.composer') : null;
+    if (event.defaultPrevented || !composer || state.mode !== 'composer' || !state.compose || event.isComposing || event.keyCode === 229) return;
+    const modifier = event.ctrlKey || event.metaKey;
+    if (modifier && event.key === 'Enter') {
+      event.preventDefault();
+      sendComposed();
+    } else if (modifier && event.key.toLowerCase() === 's') {
+      event.preventDefault();
+      saveComposedDraft(false);
+    } else if (event.key === 'Escape') {
+      const discard = $('composeDiscardBtn');
+      if (discard && !discard.disabled) discard.focus();
+    }
+  });
+  $('newFolderBtn').addEventListener('click', async () => {
+    const targetEpoch = state.navigationEpoch;
+    const targetAccount = state.activeAccount;
+    const name = window.prompt(t('New folder name:'));
+    if (!name || !name.trim()) return;
+    try {
+      await mutationApi('/api/folder/create', { account: targetAccount, name: name.trim() }, t('Create folder'));
+      state.folderCache.delete(targetAccount);
+      if (targetEpoch === state.navigationEpoch) await refreshState();
+    } catch (e) { showToast(e.message); }
+  });
+  $('renameFolderBtn').addEventListener('click', async () => {
+    const targetEpoch = state.navigationEpoch;
+    const targetAccount = state.activeAccount;
+    const targetFolder = state.activeFolder;
+    const to = window.prompt(t('Rename "{folder}" to:', { folder: targetFolder }), targetFolder);
+    if (!to || !to.trim() || to.trim() === targetFolder) return;
+    try {
+      await mutationApi('/api/folder/rename', { account: targetAccount, from: targetFolder, to: to.trim() }, t('Rename folder'));
+      state.folderCache.delete(targetAccount);
+      if (targetEpoch === state.navigationEpoch && state.activeAccount === targetAccount && state.activeFolder === targetFolder) {
+        state.activeFolder = to.trim();
+        await refreshState();
+        await loadMessages();
+      }
+    } catch (e) { showToast(e.message); }
+  });
+  $('deleteFolderBtn').addEventListener('click', async () => {
+    const targetEpoch = state.navigationEpoch;
+    const targetAccount = state.activeAccount;
+    const targetFolder = state.activeFolder;
+    if (!window.confirm(t('Delete folder "{folder}"?', { folder: targetFolder }))) return;
+    try {
+      await mutationApi('/api/folder/delete', { account: targetAccount, name: targetFolder }, t('Delete folder'));
+      state.folderCache.delete(targetAccount);
+      if (targetEpoch === state.navigationEpoch && state.activeAccount === targetAccount && state.activeFolder === targetFolder) {
+        state.activeFolder = 'INBOX';
+        await refreshState();
+        await loadMessages();
+      }
+    } catch (e) { showToast(e.message); }
+  });
+  $('emptyFolderBtn').addEventListener('click', async () => {
+    const targetEpoch = state.navigationEpoch;
+    const targetAccount = state.activeAccount;
+    const targetFolder = state.activeFolder;
+    if (!window.confirm(t('Permanently delete EVERY message in "{folder}"?', { folder: targetFolder }))) return;
+    try {
+      await mutationApi('/api/folder/empty', { account: targetAccount, folder: targetFolder }, t('Empty folder'));
+      showToast(t('Folder emptied.'));
+      if (targetEpoch === state.navigationEpoch && state.activeAccount === targetAccount && state.activeFolder === targetFolder) await loadMessages();
+    } catch (e) { showToast(e.message); }
+  });
+
+  $('searchBtn').addEventListener('click', () => {
+    state.filters.query = $('searchInput').value;
+    loadMessages();
+  });
+  $('searchInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+      state.filters.query = $('searchInput').value;
+      loadMessages();
+    }
+  });
+  $('refreshBtn').addEventListener('click', () => refreshState().then(() => loadMessages()));
+
+  const wirePill = (id, key) => {
+    $(id).addEventListener('click', () => {
+      state.filters[key] = !state.filters[key];
+      $(id).classList.toggle('active', state.filters[key]);
+      loadMessages();
+    });
+  };
+  wirePill('pillUnread', 'unread');
+  wirePill('pillStarred', 'starred');
+  wirePill('pillAttach', 'attach');
+  wirePill('pillThreaded', 'threaded');
+
+  $('msgList').addEventListener('keydown', (event) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    const buttons = [...$('msgList').querySelectorAll('.msg-open')];
+    if (buttons.length === 0) return;
+    const current = buttons.indexOf(document.activeElement);
+    let next = current;
+    if (event.key === 'ArrowDown') next = Math.min(buttons.length - 1, current < 0 ? 0 : current + 1);
+    if (event.key === 'ArrowUp') next = Math.max(0, current < 0 ? buttons.length - 1 : current - 1);
+    if (event.key === 'Home') next = 0;
+    if (event.key === 'End') next = buttons.length - 1;
+    event.preventDefault();
+    buttons[next].focus();
+  });
+
+  $('selectAllBox').addEventListener('change', (e) => {
+    state.selectedUids.clear();
+    if (e.target.checked) {
+      for (const m of state.messages) state.selectedUids.add(m.uid);
+    }
+    renderMessages();
+  });
+  const bulkTarget = () => (state.listAccount && state.listFolder
+    ? { account: state.listAccount, folder: state.listFolder, uidValidity: state.listUidValidity }
+    : null);
+  $('bulkReadBtn').addEventListener('click', () => {
+    const t = bulkTarget();
+    if (t) setFlags([...state.selectedUids], true, null, t);
+  });
+  $('bulkUnreadBtn').addEventListener('click', () => {
+    const t = bulkTarget();
+    if (t) setFlags([...state.selectedUids], false, null, t);
+  });
+  $('bulkStarBtn').addEventListener('click', () => {
+    const t = bulkTarget();
+    if (t) setFlags([...state.selectedUids], null, true, t);
+  });
+  $('bulkMoveBtn').addEventListener('click', () => {
+    const t = bulkTarget();
+    if (t) promptMove([...state.selectedUids], t);
+  });
+  $('bulkDeleteBtn').addEventListener('click', () => {
+    const t = bulkTarget();
+    if (t) deleteMessages([...state.selectedUids], false, t);
+  });
+
+  $('agentSendBtn').addEventListener('click', sendAgentMessage);
+  $('agentInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      sendAgentMessage();
+    }
+  });
+  $('agentStopBtn').addEventListener('click', async () => {
+    const res = await mutationApi('/api/agent/cancel', {}, t('Stop Agent request'));
+    if (res.snapshot) state.agent = res.snapshot;
+    renderAgent();
+  });
+  $('agentClearBtn').addEventListener('click', async () => {
+    const status = state.agent && state.agent.status ? state.agent.status.state : 'idle';
+    if (status !== 'idle' && status !== 'error') {
+      showToast(t('Stop the current Agent request before clearing the conversation.'));
+      return;
+    }
+    if (!window.confirm(t('Clear the Mail Agent conversation? This does not undo completed actions.'))) return;
+    const res = await mutationApi('/api/agent/clear', {}, t('Clear Agent conversation'));
+    if (res.snapshot) state.agent = res.snapshot;
+    renderAgent();
+  });
+  $('openAgentDraftBtn').addEventListener('click', () => {
+    if (state.agent && state.agent.last_draft) {
+      if (startCompose(state.agent.last_draft)) showToast(t('Loaded draft prepared by Mail Agent'));
+    }
+  });
+
+  // Resizable split between reader/composer and Mail Agent, with keyboard/button alternatives.
+  (() => {
+    const handle = $('splitHandle');
+    const bottom = $('centerBottom');
+    let dragging = false;
+    const clamp = (height) => {
+      const total = $('contentPane').clientHeight || window.innerHeight;
+      return Math.max(160, Math.min(Math.max(160, total - 190), height));
+    };
+    const setHeight = (height) => {
+      const total = $('contentPane').clientHeight || window.innerHeight;
+      const value = clamp(height);
+      bottom.style.height = value + 'px';
+      handle.setAttribute('aria-valuemin', '160');
+      handle.setAttribute('aria-valuemax', String(Math.max(160, total - 190)));
+      handle.setAttribute('aria-valuenow', String(Math.round(value)));
+    };
+    const ratio = (part) => setHeight(($('contentPane').clientHeight || window.innerHeight) * part);
+    handle.addEventListener('mousedown', (event) => { dragging = true; event.preventDefault(); });
+    window.addEventListener('mousemove', (event) => { if (dragging) setHeight(window.innerHeight - event.clientY); });
+    window.addEventListener('mouseup', () => { dragging = false; });
+    handle.addEventListener('keydown', (event) => {
+      const current = bottom.getBoundingClientRect().height;
+      if (event.key === 'ArrowUp') { event.preventDefault(); setHeight(current + 30); }
+      if (event.key === 'ArrowDown') { event.preventDefault(); setHeight(current - 30); }
+      if (event.key === 'Home') { event.preventDefault(); ratio(.38); }
+    });
+    $('readerLargerBtn').addEventListener('click', () => ratio(.28));
+    $('equalSplitBtn').addEventListener('click', () => ratio(.5));
+    $('agentLargerBtn').addEventListener('click', () => ratio(.65));
+    window.addEventListener('resize', () => {
+      setHeight(bottom.getBoundingClientRect().height);
+      updateDrawerAccessibility();
+    });
+  })();
+
+  const lowHeight = window.matchMedia('(max-height: 620px)');
+  const narrowWidth = window.matchMedia('(max-width: 760px)');
+  function applyLowHeightMode() {
+    const enabled = lowHeight.matches && !narrowWidth.matches;
+    $('contentPane').classList.toggle('compact-agent-only', enabled && state.compactView === 'agent');
+    $('contentPane').classList.toggle('compact-content-only', enabled && state.compactView !== 'agent');
+  }
+  lowHeight.addEventListener('change', applyLowHeightMode);
+  narrowWidth.addEventListener('change', applyLowHeightMode);
+  document.querySelectorAll('.compact-nav button').forEach((button) => button.addEventListener('click', applyLowHeightMode));
+  applyLowHeightMode();
+  updateDrawerAccessibility();
+
+  window.addEventListener('beforeunload', (event) => {
+    if (state.mode === 'composer' && state.compose && state.draftDirty) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+  });
+
+  function startBackgroundPolling() {
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    state.pollTimer = setInterval(() => {
+      if (!state.locked && !state.hidden && state.transportStatus === 'connected') {
+        loadMessages(true);
+      }
+    }, 60000);
+  }
+
+  // Initial read-only load + bounded recovery + separately bounded Agent stream.
+  refreshState()
+    .then(() => loadMessages())
+    .then(() => {
+      connectAgentStream();
+      startBackgroundPolling();
+    })
+    .catch((e) => {
+      if (!e.transport && !state.locked) showToast(t('Startup error: {detail}', { detail: e.message }));
+      scheduleReadRecovery();
+    });
+})();
+</script>
+</body>
+</html>

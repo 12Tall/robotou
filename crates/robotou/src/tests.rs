@@ -17,7 +17,7 @@ use robotou_core::keymap::Keymap;
 use robotou_core::session::{load_session, save_session};
 use robotou_core::{DividerId, Hit, Layout, PaneKind, SplitDir};
 
-use crate::app::{App, DockKind, Focus, Launcher};
+use crate::app::{App, BoxArea, DockKind, Focus, Launcher};
 use crate::modes::Mode;
 use crate::ui;
 
@@ -1798,7 +1798,11 @@ fn wait_for(app: &mut App, done: impl Fn(&mut App) -> bool) {
 
 /// Renders the app into a 100x30 buffer, which also refreshes the app's hit map.
 fn draw(app: &mut App) -> Buffer {
-    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test backend");
+    draw_sized(app, 100, 30)
+}
+
+fn draw_sized(app: &mut App, width: u16, height: u16) -> Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
     terminal.draw(|frame| ui::render(frame, app)).expect("draw");
     terminal.backend().buffer().clone()
 }
@@ -1847,6 +1851,40 @@ fn root_ratio(app: &App) -> f32 {
 }
 
 /// The text of the first row of `buf` that contains `needle`, as the cell where it starts.
+fn find_text_after(buf: &Buffer, needle: &str, min_x: u16, min_y: u16) -> Option<(u16, u16)> {
+    let area = buf.area;
+    for y in min_y..area.height {
+        let line: String = (0..area.width).map(|x| buf[(x, y)].symbol()).collect();
+        let mut byte = 0;
+        while let Some(found) = line[byte..].find(needle) {
+            let prefix = &line[..byte + found];
+            let x = robotou_core::cells::width(prefix) as u16;
+            if x >= min_x {
+                return Some((x, y));
+            }
+            byte += found + needle.len();
+        }
+    }
+    None
+}
+
+fn find_text_from(buf: &Buffer, needle: &str, min_x: u16) -> Option<(u16, u16)> {
+    let area = buf.area;
+    for y in 0..area.height {
+        let line: String = (0..area.width).map(|x| buf[(x, y)].symbol()).collect();
+        let mut byte = 0;
+        while let Some(found) = line[byte..].find(needle) {
+            let prefix = &line[..byte + found];
+            let x = robotou_core::cells::width(prefix) as u16;
+            if x >= min_x {
+                return Some((x, y));
+            }
+            byte += found + needle.len();
+        }
+    }
+    None
+}
+
 fn find_text(buf: &Buffer, needle: &str) -> Option<(u16, u16)> {
     let area = buf.area;
     for y in 0..area.height {
@@ -4168,6 +4206,294 @@ fn mail_is_a_box_with_the_panel_beside_one_mail_pane() {
     app.execute("mail.lock", Vec::new()).unwrap();
 }
 
+#[test]
+fn mail_modal_dispatches_f6_to_its_measured_regions_without_claiming_shift_f6() {
+    let mut app = App::new_default();
+    app.execute(
+        "mail.open_folder",
+        vec!["me@example.com".into(), "INBOX".into()],
+    )
+    .unwrap();
+    let mail = app.focused_id();
+    app.panes.insert(
+        mail,
+        Box::new(crate::panes::mail::MailPane::reading_for_test(
+            "reader body remains visible".into(),
+        )),
+    );
+
+    let wide = screen_sized(&mut app, 180, 50);
+    assert!(wide.contains("Message list"), "{wide}");
+    assert!(wide.contains("reader body remains visible"), "{wide}");
+    assert!(wide.contains("Mail Agent"), "{wide}");
+
+    // Actual App keymap dispatch leaves plain F6 to the Mail pane. Shift+F6 remains the existing
+    // global/editor rename binding and is deliberately not advertised by Mail.
+    press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
+    type_text(&mut app, "agent-focus-proof");
+    let focused_agent = screen_sized(&mut app, 180, 50);
+    assert!(
+        focused_agent.contains("agent-focus-proof"),
+        "{focused_agent}"
+    );
+    press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
+    let focused_list = screen_sized(&mut app, 180, 50);
+    assert!(
+        focused_list.contains("Message list [focused]"),
+        "{focused_list}"
+    );
+}
+
+#[test]
+fn mail_app_routes_paste_to_agent_without_touching_composer_or_reader() {
+    let mut app = App::new_default();
+    app.execute(
+        "mail.open_folder",
+        vec!["fixture@example.com".into(), "INBOX".into()],
+    )
+    .unwrap();
+    let mail = app.focused_id();
+    app.panes.insert(
+        mail,
+        Box::new(crate::panes::mail::MailPane::composing_for_test()),
+    );
+    let before = screen_sized(&mut app, 180, 50);
+    assert!(before.contains("Composer remains unchanged"), "{before}");
+    assert!(before.contains("kept@example.com"), "{before}");
+    press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
+    app.handle_paste("pasted to Agent");
+    let after = screen_sized(&mut app, 180, 50);
+    assert!(after.contains("pasted to Agent"), "{after}");
+    assert!(after.contains("Composer remains unchanged"), "{after}");
+    assert!(after.contains("kept@example.com"), "{after}");
+
+    app.panes.insert(
+        mail,
+        Box::new(crate::panes::mail::MailPane::reading_for_test(
+            "reader remains".into(),
+        )),
+    );
+    screen_sized(&mut app, 180, 50);
+    press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
+    app.handle_paste("reader Agent paste");
+    let reader = screen_sized(&mut app, 180, 50);
+    assert!(reader.contains("reader Agent paste"), "{reader}");
+    assert!(reader.contains("reader remains"), "{reader}");
+}
+
+#[test]
+fn mail_app_field_suggestions_use_pane_local_clicks() {
+    let mut app = App::new_default();
+    app.execute(
+        "mail.open_folder",
+        vec!["fixture@example.com".into(), "INBOX".into()],
+    )
+    .unwrap();
+    let mail = app.focused_id();
+    app.panes.insert(
+        mail,
+        Box::new(crate::panes::mail::MailPane::composing_for_test()),
+    );
+    let base = draw_sized(&mut app, 180, 50);
+    let min_x = app.pane_inner(mail).unwrap().x + 40;
+    let (_, field_y) = find_text_from(&base, "kept@example.com", min_x).unwrap();
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    press(&mut app, KeyCode::Char(' '), KeyModifiers::CONTROL);
+    draw_sized(&mut app, 180, 50);
+    let suggestions = draw_sized(&mut app, 180, 50);
+    let (x, y) = find_text_after(
+        &suggestions,
+        "fixture@example.com",
+        min_x,
+        field_y.saturating_add(1),
+    )
+    .expect("mail suggestion in the composer region");
+    click(&mut app, x + 2, y);
+    let accepted = screen_sized(&mut app, 180, 50);
+    assert!(accepted.contains("fixture@example.com"), "{accepted}");
+    assert!(!accepted.contains("kept@example.com"), "{accepted}");
+}
+
+#[test]
+fn mail_app_mouse_suggestion_does_not_edit_sending_composer() {
+    let mut app = App::new_default();
+    app.execute(
+        "mail.open_folder",
+        vec!["fixture@example.com".into(), "INBOX".into()],
+    )
+    .unwrap();
+    let mail = app.focused_id();
+    app.panes.insert(
+        mail,
+        Box::new(crate::panes::mail::MailPane::sending_composer_for_test()),
+    );
+    let shown = draw_sized(&mut app, 180, 50);
+    let min_x = app.pane_inner(mail).unwrap().x + 40;
+    let (field_x, field_y) = find_text_from(&shown, "kept@example.com", min_x)
+        .expect("composer recipient field while sending");
+    let (x, y) = find_text_after(
+        &shown,
+        "kept@example.com-extra",
+        min_x,
+        field_y.saturating_add(1),
+    )
+    .expect("real open suggestion hit target while sending");
+    click(&mut app, x + 2, y);
+    let after = draw_sized(&mut app, 180, 50);
+    assert_eq!(
+        after[(field_x + "kept@example.com".len() as u16, field_y)].symbol(),
+        " ",
+        "the sending recipient field must remain unchanged"
+    );
+}
+
+#[test]
+fn mail_modal_mouse_uses_pane_local_geometry_before_and_after_resize() {
+    let mut app = App::new_default();
+    app.execute(
+        "mail.open_folder",
+        vec!["fixture@example.com".into(), "INBOX".into()],
+    )
+    .unwrap();
+    let mail = app.focused_id();
+    app.panes.insert(
+        mail,
+        Box::new(crate::panes::mail::MailPane::reading_for_test(
+            "reader".into(),
+        )),
+    );
+
+    let buffer = draw_sized(&mut app, 180, 50);
+    let inner = app.pane_inner(mail).unwrap();
+    assert!(
+        inner.x > 0 && inner.y > 0,
+        "modal pane must have a nonzero origin: {inner:?}"
+    );
+    let (x, y) = find_text(&buffer, "fixture message 11").expect("second message card");
+    click(&mut app, x + 2, y);
+    let selected = draw_sized(&mut app, 180, 50);
+    let (selected_x, selected_y) = find_text(&selected, "fixture message 11").unwrap();
+    assert!(selected[(selected_x, selected_y)]
+        .style()
+        .add_modifier
+        .contains(ratatui::style::Modifier::REVERSED));
+
+    let resized = draw_sized(&mut app, 132, 36);
+    let (wheel_x, wheel_y) =
+        find_text(&resized, "fixture message 11").expect("list card after resize");
+    for _ in 0..3 {
+        app.handle_mouse_at(
+            mouse(MouseEventKind::ScrollDown, wheel_x + 2, wheel_y),
+            Instant::now(),
+        );
+    }
+    let wheeled = draw_sized(&mut app, 132, 36);
+    assert!(find_text(&wheeled, "fixture message 12").is_none());
+
+    let (x, y) = find_text(&wheeled, "fixture message 7").expect("visible card after resize");
+    click(&mut app, x + 1, y);
+    let selected = draw_sized(&mut app, 132, 36);
+    let (selected_x, selected_y) = find_text(&selected, "fixture message 7").unwrap();
+    assert!(selected[(selected_x, selected_y)]
+        .style()
+        .add_modifier
+        .contains(ratatui::style::Modifier::REVERSED));
+}
+
+#[test]
+fn mail_app_cjk_agent_controls_click_their_visible_display_cells() {
+    robotou_core::i18n::with_lang(robotou_core::i18n::Lang::ZhCn, || {
+        let make_app = || {
+            let mut app = App::new_default();
+            app.execute(
+                "mail.open_folder",
+                vec!["fixture@example.com".into(), "INBOX".into()],
+            )
+            .unwrap();
+            let mail = app.focused_id();
+            app.panes.insert(
+                mail,
+                Box::new(crate::panes::mail::MailPane::agent_controls_for_test()),
+            );
+            app
+        };
+
+        let mut draft_app = make_app();
+        draw_sized(&mut draft_app, 240, 60);
+        let buffer = draw_sized(&mut draft_app, 240, 60);
+        let label = "[Ctrl+O] 加载草稿";
+        assert!(screen_sized(&mut draft_app, 240, 60).contains(label));
+        let (x, y) = find_text(&buffer, "[Ctrl+O]").expect("CJK load-draft control");
+        let last_cell = x + robotou_core::cells::width(label) as u16 - 1;
+        click(&mut draft_app, last_cell, y);
+        let loaded = screen_sized(&mut draft_app, 240, 60);
+        assert!(loaded.contains("代理草稿"), "{loaded}");
+
+        let mut reject_app = make_app();
+        draw_sized(&mut reject_app, 240, 60);
+        let buffer = draw_sized(&mut reject_app, 240, 60);
+        assert!(screen_sized(&mut reject_app, 240, 60).contains("[y] 批准"));
+        let label = "[n] 拒绝";
+        let (x, y) = find_text(&buffer, "[n]").expect("CJK reject control");
+        let last_cell = x + robotou_core::cells::width(label) as u16 - 1;
+        click(&mut reject_app, last_cell, y);
+        let rejected = screen_sized(&mut reject_app, 240, 60);
+        assert!(!rejected.contains("等待确认"), "{rejected}");
+    });
+}
+
+#[test]
+fn mail_app_compact_selector_and_hidden_hints_keep_questions_visible() {
+    let mut app = App::new_default();
+    app.hint_learning.mode = crate::hintbar::HintsMode::Off;
+    app.execute(
+        "mail.open_folder",
+        vec!["fixture@example.com".into(), "INBOX".into()],
+    )
+    .unwrap();
+    let mail = app.focused_id();
+    app.panes.insert(
+        mail,
+        Box::new(crate::panes::mail::MailPane::reading_for_test(
+            "reader".into(),
+        )),
+    );
+    screen_sized(&mut app, 80, 24);
+    press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
+    press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+    let asked = screen_sized(&mut app, 80, 24);
+    assert!(
+        asked.contains("Delete this message from fixture@example.com?"),
+        "{asked}"
+    );
+    press(&mut app, KeyCode::Char('n'), KeyModifiers::NONE);
+    assert!(screen_sized(&mut app, 80, 24).contains("kept"));
+
+    press(&mut app, KeyCode::Char('F'), KeyModifiers::NONE);
+    for _ in 0..35 {
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    }
+    let folders = draw_sized(&mut app, 80, 24);
+    let (x, y) = find_text(&folders, "Folder 35").expect("scrolled compact folder selector");
+    assert!(folders[(x, y)]
+        .style()
+        .add_modifier
+        .contains(ratatui::style::Modifier::REVERSED));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+    for _ in 0..40 {
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    }
+    let wide_moves = draw_sized(&mut app, 180, 50);
+    let (x, y) = find_text(&wide_moves, "Folder 40").expect("wide move selection");
+    assert!(wide_moves[(x, y)]
+        .style()
+        .add_modifier
+        .contains(ratatui::style::Modifier::REVERSED));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+}
+
 /// The Mail box: the accounts and folders beside the folder that is open.
 #[test]
 fn the_mail_box_screen() {
@@ -4185,6 +4511,201 @@ fn the_otp_box_screen() {
     let mut app = App::new_default();
     app.execute("otp.open", Vec::new()).unwrap();
     insta::assert_snapshot!(screen(&mut app));
+}
+
+fn app_with_synthetic_otp() -> (tempfile::TempDir, App, PathBuf) {
+    app_with_synthetic_otp_groups(["work", "cloud"])
+}
+
+fn app_with_synthetic_otp_groups<I, S>(groups: I) -> (tempfile::TempDir, App, PathBuf)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("otp/codes.json");
+    let mut vault =
+        robotou_otp::Vault::create(&path, "long passphrase", robotou_otp::Cost::MIN).unwrap();
+    let mut entry = robotou_otp::Entry::parse(
+        "otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP&issuer=Example",
+    )
+    .unwrap();
+    entry.set_tags(groups);
+    vault.entries.push(entry);
+    vault.save().unwrap();
+
+    let mut app = App::new_default();
+    let otp = app.ws.alloc_pane_id();
+    app.panes.insert(
+        otp,
+        Box::new(crate::panes::otp::OtpPane::with(
+            Some(path.clone()),
+            robotou_otp::Cost::MIN,
+            robotou_core::clipboard::Clipboard::internal_only(),
+        )),
+    );
+    app.boxes.insert(Launcher::Otp, BoxArea::leaf(otp));
+    app.execute("otp.open", Vec::new()).unwrap();
+    type_text(&mut app, "long passphrase");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_for(&mut app, |app| screen(app).contains("Example (alice)"));
+    (dir, app, path)
+}
+
+#[test]
+fn otp_group_editor_keyboard_runs_through_the_actual_app_modal() {
+    let (_dir, mut app, path) = app_with_synthetic_otp();
+    let list = screen(&mut app);
+    assert!(
+        list.contains("Edit groups") && list.contains("Copy code"),
+        "{list}"
+    );
+
+    // The modal dispatches `t`, Tab, text (including t), Enter-as-add, and Ctrl+S to the form.
+    press(&mut app, KeyCode::Char('t'), KeyModifiers::NONE);
+    assert!(screen(&mut app).contains("Edit groups · Example (alice)"));
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    type_text(&mut app, "team");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let candidates = screen(&mut app);
+    assert!(candidates.contains("#team"), "{candidates}");
+    assert!(
+        !candidates.contains("Groups saved for"),
+        "Enter must only add"
+    );
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert!(screen(&mut app).contains("Groups saved for Example (alice)"));
+    let (vault, errors) = robotou_otp::Vault::open(&path, "long passphrase").unwrap();
+    assert!(errors.is_empty());
+    assert_eq!(vault.entries[0].tags(), vec!["work", "cloud", "team"]);
+
+    // Dirty Esc is resolved inside the editor; only a later Esc closes the outer modal.
+    press(&mut app, KeyCode::Char('t'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    type_text(&mut app, "discard-me");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(app.modal, Some(Launcher::Otp));
+    assert!(screen(&mut app).contains("Discard unsaved group changes?"));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(
+        app.modal,
+        Some(Launcher::Otp),
+        "inner editor cancelled first"
+    );
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(app.modal, None);
+}
+
+#[test]
+fn otp_group_editor_mouse_save_preserves_pending_text_until_explicit_resolution() {
+    let (_dir, mut app, path) = app_with_synthetic_otp();
+    let buffer = draw(&mut app);
+    let (x, y) = find_text(&buffer, "Edit groups").expect("visible group action");
+    click(&mut app, x + 2, y);
+
+    let buffer = draw(&mut app);
+    let (cloud_x, cloud_y) = find_text(&buffer, "#cloud").expect("cloud checkbox");
+    click(&mut app, cloud_x, cloud_y);
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    type_text(&mut app, "pending-mouse");
+
+    let buffer = draw(&mut app);
+    let (save_x, save_y) = find_text(&buffer, "Save").expect("visible Save");
+    click(&mut app, save_x, save_y);
+    let blocked = screen(&mut app);
+    assert!(blocked.contains("pending-mouse"), "{blocked}");
+    assert!(
+        blocked.contains("Add the typed groups or clear the field before saving"),
+        "{blocked}"
+    );
+    let (vault, _) = robotou_otp::Vault::open(&path, "long passphrase").unwrap();
+    assert_eq!(vault.entries[0].tags(), vec!["work", "cloud"]);
+
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    let buffer = draw(&mut app);
+    let (save_x, save_y) = find_text(&buffer, "Save").expect("visible Save after clear");
+    click(&mut app, save_x, save_y);
+    let (vault, _) = robotou_otp::Vault::open(&path, "long passphrase").unwrap();
+    assert_eq!(vault.entries[0].tags(), vec!["work"]);
+}
+
+#[test]
+fn otp_scrolled_group_hits_follow_the_redrawn_viewport_after_focus_and_resize() {
+    use robotou_core::i18n::{with_lang, Lang};
+
+    for lang in [Lang::En, Lang::ZhCn, Lang::Ja] {
+        with_lang(lang, || {
+            let groups = (0..36).map(|n| format!("history-{n:02}"));
+            let (_dir, mut app, path) = app_with_synthetic_otp_groups(groups);
+            draw_sized(&mut app, 80, 20);
+            press(&mut app, KeyCode::Char('t'), KeyModifiers::NONE);
+
+            press(&mut app, KeyCode::End, KeyModifiers::NONE);
+            let scrolled = draw_sized(&mut app, 80, 20);
+            assert!(find_text(&scrolled, "#history-35").is_some());
+            press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+            let unfocused = draw_sized(&mut app, 72, 18);
+            let (visible_group, x, y) = (0..36)
+                .rev()
+                .find_map(|n| {
+                    let group = format!("history-{n:02}");
+                    find_text(&unfocused, &format!("#{group}")).map(|(x, y)| (group, x, y))
+                })
+                .expect("a scrolled group cell remains visible after focus and resize");
+            click(&mut app, x, y);
+
+            draw_sized(&mut app, 72, 18);
+            press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+            let (vault, _) = robotou_otp::Vault::open(&path, "long passphrase").unwrap();
+            assert!(
+                !vault.entries[0]
+                    .tags()
+                    .iter()
+                    .any(|tag| tag == &visible_group),
+                "the visible {visible_group} cell must toggle its own logical row in {lang:?}"
+            );
+        });
+    }
+}
+
+#[test]
+fn otp_group_editor_mouse_entry_save_and_backdrop_guard_use_the_app_path() {
+    let (_dir, mut app, path) = app_with_synthetic_otp();
+    let buffer = draw(&mut app);
+    let (x, y) = find_text(&buffer, "Edit groups").expect("visible group action");
+    click(&mut app, x + 2, y);
+    assert!(screen(&mut app).contains("Edit groups · Example (alice)"));
+
+    // Click the cloud checkbox and the visible Save button.
+    let buffer = draw(&mut app);
+    let (cloud_x, cloud_y) = find_text(&buffer, "#cloud").expect("cloud checkbox");
+    click(&mut app, cloud_x, cloud_y);
+    let buffer = draw(&mut app);
+    let (save_x, save_y) = find_text(&buffer, "Save").expect("visible Save");
+    click(&mut app, save_x, save_y);
+    let (vault, _) = robotou_otp::Vault::open(&path, "long passphrase").unwrap();
+    assert_eq!(vault.entries[0].tags(), vec!["work"]);
+
+    // A click around the modal cannot silently discard dirty group candidates.
+    let buffer = draw(&mut app);
+    let (x, y) = find_text(&buffer, "Edit groups").unwrap();
+    click(&mut app, x + 2, y);
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    type_text(&mut app, "candidate");
+    draw(&mut app);
+    let body = crate::ui::regions(app.screen, app.hint_row()).body;
+    click(&mut app, body.x, body.y);
+    assert_eq!(app.modal, Some(Launcher::Otp));
+    assert!(screen(&mut app).contains("Discard unsaved group changes?"));
+
+    let buffer = draw(&mut app);
+    let (discard_x, discard_y) = find_text(&buffer, "Discard changes").expect("explicit discard");
+    click(&mut app, discard_x, discard_y);
+    assert_eq!(app.modal, Some(Launcher::Otp));
+    draw(&mut app);
+    click(&mut app, body.x, body.y);
+    assert_eq!(app.modal, None);
 }
 
 #[test]

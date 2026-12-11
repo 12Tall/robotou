@@ -222,7 +222,7 @@ impl State {
         Ok(c)
     }
 
-    /// Runs `f` on the IMAP session, connecting first if need be, and once more on a new
+    /// Runs a safe read on the IMAP session, connecting first if need be, and once more on a new
     /// connection when the old one broke.
     fn with_imap<T>(
         &mut self,
@@ -242,6 +242,29 @@ impl State {
         unreachable!("the second attempt returns")
     }
 
+    /// Runs a mutation exactly once. A connection failure while the operation is in progress may
+    /// mean the server applied it but its response was lost, so the worker reports a typed unknown
+    /// outcome instead of reconnecting and replaying it.
+    fn with_imap_mutation<T>(
+        &mut self,
+        operation: &'static str,
+        f: impl FnOnce(&mut Imap) -> Result<T, MailError>,
+    ) -> Result<T, MailError> {
+        if self.imap.is_none() {
+            let c = self.credentials()?;
+            self.imap = Some(Imap::connect(&self.account.imap, &c)?);
+        }
+        let result = f(self.imap.as_mut().expect("just connected"));
+        match result {
+            Err(MailError::ImapOutcomeUncertain(detail))
+            | Err(MailError::ImapMutationPartiallyCompleted(detail)) => {
+                self.imap = None;
+                Err(MailError::unknown_outcome(operation, detail))
+            }
+            other => other,
+        }
+    }
+
     fn handle(&mut self, request: Request) -> Reply {
         let result = match &request {
             Request::Folders => self.with_imap(|i| i.folders()).map(Reply::Folders),
@@ -259,7 +282,7 @@ impl State {
                 uid_validity,
                 uid,
             } => self
-                .with_imap(|i| {
+                .with_imap_mutation("mark message read", |i| {
                     if let Some(expected) = uid_validity {
                         i.require_uid_validity(folder, *expected)?;
                     }
@@ -302,7 +325,7 @@ impl State {
                 on,
                 ..
             } => self
-                .with_imap(|i| {
+                .with_imap_mutation("set message flag", |i| {
                     i.require_uid_validity(folder, *uid_validity)?;
                     i.set_flags(folder, uids, flag, *on)
                 })
@@ -314,7 +337,7 @@ impl State {
                 trash,
                 ..
             } => self
-                .with_imap(|i| {
+                .with_imap_mutation("delete message", |i| {
                     i.require_uid_validity(folder, *uid_validity)?;
                     i.delete_many(folder, uids, trash.as_deref())
                 })
@@ -326,7 +349,7 @@ impl State {
                 to,
                 ..
             } => self
-                .with_imap(|i| {
+                .with_imap_mutation("move message", |i| {
                     i.require_uid_validity(folder, *uid_validity)?;
                     i.move_many(folder, uids, to)
                 })
@@ -351,21 +374,20 @@ impl State {
                 replace_uid,
             } => self.save_draft(drafts_folder, draft, *replace_uid),
             Request::CreateFolder { name } => self
-                .with_imap(|i| i.create_folder(name))
+                .with_imap_mutation("create folder", |i| i.create_folder(name))
                 .map(|_| Reply::Done(request.clone())),
             Request::RenameFolder { from, to } => self
-                .with_imap(|i| i.rename_folder(from, to))
+                .with_imap_mutation("rename folder", |i| i.rename_folder(from, to))
                 .map(|_| Reply::Done(request.clone())),
             Request::DeleteFolder { name } => self
-                .with_imap(|i| i.delete_folder(name))
+                .with_imap_mutation("delete folder", |i| i.delete_folder(name))
                 .map(|_| Reply::Done(request.clone())),
-            Request::EmptyFolder { folder } => {
-                self.with_imap(|i| i.empty_folder(folder))
-                    .map(|removed| Reply::FolderEmptied {
-                        folder: folder.clone(),
-                        removed,
-                    })
-            }
+            Request::EmptyFolder { folder } => self
+                .with_imap_mutation("empty folder", |i| i.empty_folder(folder))
+                .map(|removed| Reply::FolderEmptied {
+                    folder: folder.clone(),
+                    removed,
+                }),
         };
         result.unwrap_or_else(|error| Reply::Failed { request, error })
     }
@@ -379,8 +401,9 @@ impl State {
         let raw = draft
             .build_draft(&self.account.display_name, &self.account.address)
             .map_err(MailError::Compose)?;
-        let (uid_validity, uid) =
-            self.with_imap(|i| i.save_draft(drafts_folder, &raw, replace_uid))?;
+        let (uid_validity, uid) = self.with_imap_mutation("save draft", |i| {
+            i.save_draft(drafts_folder, &raw, replace_uid)
+        })?;
         Ok(Reply::DraftSaved {
             folder: drafts_folder.to_string(),
             uid_validity,
@@ -402,9 +425,9 @@ impl State {
             &raw,
         )?;
         let not_kept = match sent {
-            Some(folder) if !server_keeps_sent(&self.account) => {
-                self.with_imap(|i| i.append(folder, &raw)).err()
-            }
+            Some(folder) if !server_keeps_sent(&self.account) => self
+                .with_imap_mutation("keep sent copy", |i| i.append(folder, &raw))
+                .err(),
             _ => None,
         };
         Ok(Reply::Sent { not_kept })
@@ -790,5 +813,608 @@ mod tests {
         // 3. Coalesced background Folders (once) and List (once).
         assert!(matches!(worker.recv().unwrap(), Reply::Folders(_)));
         assert!(matches!(worker.recv().unwrap(), Reply::List { .. }));
+    }
+
+    fn assert_unknown(reply: Reply) {
+        match reply {
+            Reply::Failed {
+                error: MailError::UnknownOutcome { .. },
+                ..
+            } => {}
+            other => panic!("expected unknown outcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn safe_read_reconnects_after_a_lost_response() {
+        use crate::testing::{stateful_imap_losing_responses, MockImapState};
+
+        let (imap, _, log) = stateful_imap_losing_responses(MockImapState::default(), &["LIST "]);
+        let account = Account {
+            address: "me@example.com".into(),
+            display_name: String::new(),
+            login: "me@example.com".into(),
+            imap,
+            smtp: Server::new("127.0.0.1", 9, Security::Plain),
+            auth: Auth::Password {
+                password: Zeroizing::new("pw".into()),
+            },
+        };
+        let worker = Worker::spawn(account);
+        worker.send(Request::Folders);
+
+        assert!(matches!(worker.recv().unwrap(), Reply::Folders(_)));
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|command| command.to_ascii_uppercase().starts_with("LIST "))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn mutation_connect_failure_before_dispatch_is_not_unknown() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let account = Account {
+            address: "me@example.com".into(),
+            display_name: String::new(),
+            login: "me@example.com".into(),
+            imap: Server::new("127.0.0.1", port, Security::Plain),
+            smtp: Server::new("127.0.0.1", 9, Security::Plain),
+            auth: Auth::Password {
+                password: Zeroizing::new("pw".into()),
+            },
+        };
+        let worker = Worker::spawn(account);
+        worker.send(Request::CreateFolder {
+            name: "Never sent".into(),
+        });
+
+        match worker.recv().unwrap() {
+            Reply::Failed {
+                error: MailError::Io(_),
+                ..
+            } => {}
+            other => panic!("expected known pre-dispatch failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lost_append_response_is_unknown_and_draft_is_appended_once() {
+        use crate::testing::{stateful_imap_losing_responses, MockImapState};
+
+        let (imap, state, log) =
+            stateful_imap_losing_responses(MockImapState::default(), &["APPEND "]);
+        let account = Account {
+            address: "me@example.com".into(),
+            display_name: String::new(),
+            login: "me@example.com".into(),
+            imap,
+            smtp: Server::new("127.0.0.1", 9, Security::Plain),
+            auth: Auth::Password {
+                password: Zeroizing::new("pw".into()),
+            },
+        };
+        let worker = Worker::spawn(account);
+        worker.send(Request::SaveDraft {
+            drafts_folder: "Drafts".into(),
+            draft: Draft {
+                body: "one copy".into(),
+                ..Draft::default()
+            },
+            replace_uid: None,
+        });
+
+        assert_unknown(worker.recv().unwrap());
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .folder("Drafts")
+                .unwrap()
+                .messages
+                .len(),
+            1
+        );
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|command| command.to_ascii_uppercase().starts_with("APPEND "))
+                .count(),
+            1
+        );
+
+        worker.send(Request::Folders);
+        assert!(matches!(worker.recv().unwrap(), Reply::Folders(_)));
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|command| command.to_ascii_uppercase().starts_with("LOGIN "))
+                .count(),
+            2,
+            "UNKNOWN must discard the old session before the next read"
+        );
+    }
+
+    #[test]
+    fn acknowledged_draft_append_then_lost_select_is_unknown_and_discards_session() {
+        use crate::testing::{stateful_imap_losing_responses, MockImapState};
+
+        let mut initial = MockImapState {
+            return_appenduid: false,
+            ..MockImapState::default()
+        };
+        initial
+            .folder_mut("Drafts")
+            .unwrap()
+            .push(&["\\Draft"], b"Subject: old\r\n\r\nold".to_vec());
+        let (imap, state, log) = stateful_imap_losing_responses(initial, &["SELECT "]);
+        let worker = Worker::spawn(Account {
+            address: "me@example.com".into(),
+            display_name: String::new(),
+            login: "me@example.com".into(),
+            imap,
+            smtp: Server::new("127.0.0.1", 9, Security::Plain),
+            auth: Auth::Password {
+                password: Zeroizing::new("pw".into()),
+            },
+        });
+        worker.send(Request::SaveDraft {
+            drafts_folder: "Drafts".into(),
+            draft: Draft {
+                subject: "new".into(),
+                ..Draft::default()
+            },
+            replace_uid: Some((0, 1)),
+        });
+
+        assert_unknown(worker.recv().unwrap());
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .folder("Drafts")
+                .unwrap()
+                .messages
+                .len(),
+            2
+        );
+        worker.send(Request::Folders);
+        assert!(matches!(worker.recv().unwrap(), Reply::Folders(_)));
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|command| command.to_ascii_uppercase().starts_with("LOGIN "))
+                .count(),
+            2,
+            "a post-APPEND failure must discard the failed session"
+        );
+    }
+
+    #[test]
+    fn lost_draft_replacement_cleanup_ack_is_unknown_and_not_replayed() {
+        use crate::testing::{stateful_imap_losing_responses, MockImapState};
+
+        let mut initial = MockImapState::default();
+        initial
+            .folder_mut("Drafts")
+            .unwrap()
+            .push(&["\\Draft"], b"Subject: old\r\n\r\nold".to_vec());
+        let (imap, state, log) = stateful_imap_losing_responses(initial, &["UID STORE "]);
+        let worker = Worker::spawn(Account {
+            address: "me@example.com".into(),
+            display_name: String::new(),
+            login: "me@example.com".into(),
+            imap,
+            smtp: Server::new("127.0.0.1", 9, Security::Plain),
+            auth: Auth::Password {
+                password: Zeroizing::new("pw".into()),
+            },
+        });
+        worker.send(Request::SaveDraft {
+            drafts_folder: "Drafts".into(),
+            draft: Draft {
+                subject: "new".into(),
+                ..Draft::default()
+            },
+            replace_uid: Some((2, 1)),
+        });
+        assert_unknown(worker.recv().unwrap());
+        let state = state.lock().unwrap();
+        let drafts = state.folder("Drafts").unwrap();
+        assert_eq!(drafts.messages.len(), 2);
+        assert!(drafts.messages[0]
+            .flags
+            .iter()
+            .any(|flag| flag == "\\Deleted"));
+        drop(state);
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|command| command.to_ascii_uppercase().starts_with("UID STORE "))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn lost_sent_copy_append_response_reports_partial_unknown_once() {
+        use crate::testing::{fake_smtp, stateful_imap_losing_responses, MockImapState};
+
+        let (imap, state, imap_log) =
+            stateful_imap_losing_responses(MockImapState::default(), &["APPEND "]);
+        let (smtp, _) = fake_smtp("PLAIN", true);
+        let account = Account {
+            address: "me@example.com".into(),
+            display_name: String::new(),
+            login: "me@example.com".into(),
+            imap,
+            smtp,
+            auth: Auth::Password {
+                password: Zeroizing::new("pw".into()),
+            },
+        };
+        let worker = Worker::spawn(account);
+        worker.send(Request::Send {
+            draft: Draft {
+                to: "you@example.com".into(),
+                body: "mail was sent".into(),
+                ..Draft::default()
+            },
+            sent: Some("Sent".into()),
+        });
+
+        match worker.recv().unwrap() {
+            Reply::Sent {
+                not_kept: Some(MailError::UnknownOutcome { .. }),
+            } => {}
+            other => panic!("expected sent with unknown copy outcome, got {other:?}"),
+        }
+        assert_eq!(
+            state.lock().unwrap().folder("Sent").unwrap().messages.len(),
+            1
+        );
+        assert_eq!(
+            imap_log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|command| command.to_ascii_uppercase().starts_with("APPEND "))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn lost_move_response_is_unknown_and_message_is_moved_once() {
+        use crate::testing::{stateful_imap_losing_responses, MockImapState};
+
+        let mut initial = MockImapState::default();
+        initial
+            .folder_mut("INBOX")
+            .unwrap()
+            .push(&[], b"Subject: once\r\n\r\nbody".to_vec());
+        let (imap, state, log) = stateful_imap_losing_responses(initial, &["UID MOVE "]);
+        let account = Account {
+            address: "me@example.com".into(),
+            display_name: String::new(),
+            login: "me@example.com".into(),
+            imap,
+            smtp: Server::new("127.0.0.1", 9, Security::Plain),
+            auth: Auth::Password {
+                password: Zeroizing::new("pw".into()),
+            },
+        };
+        let worker = Worker::spawn(account);
+        worker.send(Request::Move {
+            batch: None,
+            folder: "INBOX".into(),
+            uid_validity: 1,
+            uids: vec![1],
+            to: "Trash".into(),
+        });
+
+        assert_unknown(worker.recv().unwrap());
+        let state = state.lock().unwrap();
+        assert!(state.folder("INBOX").unwrap().messages.is_empty());
+        assert_eq!(state.folder("Trash").unwrap().messages.len(), 1);
+        drop(state);
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|command| command.to_ascii_uppercase().starts_with("UID MOVE "))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn acknowledged_copy_then_rejected_store_is_partial_unknown() {
+        use crate::testing::fake_imap;
+
+        let (imap, log) = fake_imap(|command| {
+            let upper = command.to_ascii_uppercase();
+            if upper.starts_with("SELECT ") {
+                vec!["* 1 EXISTS".into(), "* OK [UIDVALIDITY 1] ok".into()]
+            } else if upper.starts_with("CAPABILITY") {
+                vec!["* CAPABILITY IMAP4rev1 UIDPLUS".into()]
+            } else if upper.starts_with("UID STORE ") {
+                vec!["!NO refused after copy".into()]
+            } else {
+                vec![]
+            }
+        });
+        let worker = Worker::spawn(Account {
+            address: "me@example.com".into(),
+            display_name: String::new(),
+            login: "me@example.com".into(),
+            imap,
+            smtp: Server::new("127.0.0.1", 9, Security::Plain),
+            auth: Auth::Password {
+                password: Zeroizing::new("pw".into()),
+            },
+        });
+        worker.send(Request::Move {
+            batch: None,
+            folder: "INBOX".into(),
+            uid_validity: 1,
+            uids: vec![1],
+            to: "Trash".into(),
+        });
+
+        assert_unknown(worker.recv().unwrap());
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log.iter()
+                .filter(|command| command.to_ascii_uppercase().starts_with("UID COPY "))
+                .count(),
+            1
+        );
+        assert_eq!(
+            log.iter()
+                .filter(|command| command.to_ascii_uppercase().starts_with("UID STORE "))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn lost_copy_fallback_ack_is_unknown_and_copy_is_not_replayed() {
+        use crate::testing::{stateful_imap_losing_responses, MockImapState};
+
+        let mut initial = MockImapState {
+            capabilities: "IMAP4rev1 UIDPLUS LITERAL+".into(),
+            ..MockImapState::default()
+        };
+        initial
+            .folder_mut("INBOX")
+            .unwrap()
+            .push(&[], b"Subject: copy once\r\n\r\nbody".to_vec());
+        let (imap, state, log) = stateful_imap_losing_responses(initial, &["UID COPY "]);
+        let worker = Worker::spawn(Account {
+            address: "me@example.com".into(),
+            display_name: String::new(),
+            login: "me@example.com".into(),
+            imap,
+            smtp: Server::new("127.0.0.1", 9, Security::Plain),
+            auth: Auth::Password {
+                password: Zeroizing::new("pw".into()),
+            },
+        });
+        worker.send(Request::Move {
+            batch: None,
+            folder: "INBOX".into(),
+            uid_validity: 1,
+            uids: vec![1],
+            to: "Trash".into(),
+        });
+        assert_unknown(worker.recv().unwrap());
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .folder("Trash")
+                .unwrap()
+                .messages
+                .len(),
+            1
+        );
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|command| command.to_ascii_uppercase().starts_with("UID COPY "))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn lost_store_and_folder_operation_acks_are_unknown_without_replay() {
+        use crate::testing::{stateful_imap_losing_responses, MockImapState};
+
+        let mut initial = MockImapState::default();
+        initial
+            .folder_mut("INBOX")
+            .unwrap()
+            .push(&[], b"Subject: flags\r\n\r\nbody".to_vec());
+        let (imap, state, log) = stateful_imap_losing_responses(
+            initial,
+            &["UID STORE ", "CREATE ", "RENAME ", "DELETE "],
+        );
+        let worker = Worker::spawn(Account {
+            address: "me@example.com".into(),
+            display_name: String::new(),
+            login: "me@example.com".into(),
+            imap,
+            smtp: Server::new("127.0.0.1", 9, Security::Plain),
+            auth: Auth::Password {
+                password: Zeroizing::new("pw".into()),
+            },
+        });
+
+        worker.send(Request::SetFlag {
+            batch: None,
+            folder: "INBOX".into(),
+            uid_validity: 1,
+            uids: vec![1],
+            flag: "\\Seen".into(),
+            on: true,
+        });
+        assert_unknown(worker.recv().unwrap());
+        worker.send(Request::CreateFolder { name: "One".into() });
+        assert_unknown(worker.recv().unwrap());
+        worker.send(Request::RenameFolder {
+            from: "One".into(),
+            to: "Two".into(),
+        });
+        assert_unknown(worker.recv().unwrap());
+        worker.send(Request::DeleteFolder { name: "Two".into() });
+        assert_unknown(worker.recv().unwrap());
+
+        let state = state.lock().unwrap();
+        assert!(state.folder("INBOX").unwrap().messages[0]
+            .flags
+            .iter()
+            .any(|flag| flag == "\\Seen"));
+        assert!(state.folder("One").is_none() && state.folder("Two").is_none());
+        drop(state);
+        let log = log.lock().unwrap();
+        for prefix in ["UID STORE ", "CREATE ", "RENAME ", "DELETE "] {
+            assert_eq!(
+                log.iter()
+                    .filter(|command| command.to_ascii_uppercase().starts_with(prefix))
+                    .count(),
+                1,
+                "{prefix} must not be replayed"
+            );
+        }
+    }
+
+    #[test]
+    fn lost_expunge_response_is_unknown_and_messages_are_expunged_once() {
+        use crate::testing::{stateful_imap_losing_responses, MockImapState};
+
+        let mut initial = MockImapState::default();
+        initial
+            .folder_mut("Trash")
+            .unwrap()
+            .push(&[], b"Subject: gone\r\n\r\nbody".to_vec());
+        let (imap, state, log) = stateful_imap_losing_responses(initial, &["EXPUNGE"]);
+        let account = Account {
+            address: "me@example.com".into(),
+            display_name: String::new(),
+            login: "me@example.com".into(),
+            imap,
+            smtp: Server::new("127.0.0.1", 9, Security::Plain),
+            auth: Auth::Password {
+                password: Zeroizing::new("pw".into()),
+            },
+        };
+        let worker = Worker::spawn(account);
+        worker.send(Request::EmptyFolder {
+            folder: "Trash".into(),
+        });
+
+        assert_unknown(worker.recv().unwrap());
+        assert!(state
+            .lock()
+            .unwrap()
+            .folder("Trash")
+            .unwrap()
+            .messages
+            .is_empty());
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|command| command.to_ascii_uppercase().starts_with("EXPUNGE"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn lost_smtp_data_acknowledgement_is_unknown_and_data_is_sent_once() {
+        use crate::testing::fake_smtp_with_data_ack;
+
+        let (smtp, log) = fake_smtp_with_data_ack("PLAIN", true, false);
+        let account = Account {
+            address: "me@example.com".into(),
+            display_name: String::new(),
+            login: "me@example.com".into(),
+            imap: Server::new("127.0.0.1", 9, Security::Plain),
+            smtp,
+            auth: Auth::Password {
+                password: Zeroizing::new("pw".into()),
+            },
+        };
+        let worker = Worker::spawn(account);
+        worker.send(Request::Send {
+            draft: Draft {
+                to: "you@example.com".into(),
+                body: "sent once".into(),
+                ..Draft::default()
+            },
+            sent: None,
+        });
+
+        assert_unknown(worker.recv().unwrap());
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log.iter().filter(|line| line.as_str() == ".").count(),
+            1,
+            "the fake counts completed DATA transactions at the terminating dot"
+        );
+        assert_eq!(log.iter().filter(|line| line.as_str() == "DATA").count(), 1);
+    }
+
+    #[test]
+    fn smtp_failure_before_data_is_definite_and_accepts_no_message() {
+        use crate::testing::fake_smtp;
+
+        let (smtp, log) = fake_smtp("PLAIN", false);
+        let worker = Worker::spawn(Account {
+            address: "me@example.com".into(),
+            display_name: String::new(),
+            login: "me@example.com".into(),
+            imap: Server::new("127.0.0.1", 9, Security::Plain),
+            smtp,
+            auth: Auth::Password {
+                password: Zeroizing::new("wrong".into()),
+            },
+        });
+        worker.send(Request::Send {
+            draft: Draft {
+                to: "you@example.com".into(),
+                body: "not accepted".into(),
+                ..Draft::default()
+            },
+            sent: None,
+        });
+        match worker.recv().unwrap() {
+            Reply::Failed {
+                error: MailError::SignIn(_),
+                ..
+            } => {}
+            other => panic!("expected definite pre-DATA refusal, got {other:?}"),
+        }
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line.as_str() == ".")
+                .count(),
+            0
+        );
     }
 }
