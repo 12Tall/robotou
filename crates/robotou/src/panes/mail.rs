@@ -767,6 +767,8 @@ pub struct MailPane {
     whole_layout: WholeLayout,
     /// Non-sensitive Agent mutation outcomes retained when private open state is discarded.
     agent_outcomes: crate::mail_agent::MutationOutcomeTracker,
+    /// A waiting confirmation survives locking without retaining unlocked mailbox workers.
+    parked_agent: Option<MailAgentPanel>,
 }
 
 impl Drop for MailPane {
@@ -914,6 +916,7 @@ impl MailPane {
             region: MailRegion::List,
             whole_layout: WholeLayout::default(),
             agent_outcomes: crate::mail_agent::MutationOutcomeTracker::default(),
+            parked_agent: None,
         };
         pane.state = pane.start();
         pane
@@ -1133,9 +1136,13 @@ impl MailPane {
             .as_ref()
             .is_some_and(|server| server.is_running() && !server.is_locked());
         if !reuse {
-            if let Some(mut old) = self.web_server.take() {
+            let suspended_agent = if let Some(mut old) = self.web_server.take() {
+                let agent = old.take_suspended_agent();
                 old.shutdown();
-            }
+                agent
+            } else {
+                None
+            };
             let State::Open(open) = &self.state else {
                 return false;
             };
@@ -1151,11 +1158,20 @@ impl MailPane {
                     .with_generation(Arc::clone(&self.keyring), self.seen)
                     .with_on_account_renewed(on_renewed),
             ));
-            let agent = crate::mail_agent::MailAgentConfig::from_user_config()
-                .ok()
-                .map(|config| {
-                    crate::mail_agent::MailAgentSession::new(config, Arc::clone(&backend))
-                });
+            let agent = if let Some(mut pending) = suspended_agent {
+                pending.resume_pending_after_unlock(
+                    Arc::clone(&backend),
+                    Arc::clone(&self.keyring),
+                    self.seen,
+                );
+                Some(pending)
+            } else {
+                crate::mail_agent::MailAgentConfig::from_user_config()
+                    .ok()
+                    .map(|config| {
+                        crate::mail_agent::MailAgentSession::new(config, Arc::clone(&backend))
+                    })
+            };
             if !self.keyring.is_generation_unlocked(self.seen) {
                 self.follow_keyring();
                 return false;
@@ -1246,6 +1262,9 @@ impl MailPane {
     fn lock_here(&mut self) {
         self.drain_renewed_accounts();
         let outcomes = self.agent_outcomes.clone();
+        let keyring = Arc::clone(&self.keyring);
+        let generation = self.seen;
+        let on_renewed = self.account_renewed_callback();
         if let State::Open(open) = &mut self.state {
             for bulk in open.bulks.values() {
                 for (_, action_kind, account) in &bulk.pending_actions {
@@ -1263,7 +1282,21 @@ impl MailPane {
                     crate::mail_agent::MutationOutcomeCode::Unknown,
                 );
             }
-            open.agent.clear();
+            if open.agent.session.pending_action().is_some() {
+                let replacement = MailAgentPanel::new_bound(
+                    Vec::new(),
+                    Some(on_renewed),
+                    keyring,
+                    generation,
+                    outcomes.clone(),
+                );
+                let mut pending = std::mem::replace(&mut open.agent, replacement);
+                if pending.suspend_pending_for_lock() {
+                    self.parked_agent = Some(pending);
+                }
+            } else {
+                open.agent.clear();
+            }
         }
         if matches!(self.state, State::Open(_) | State::Unlocking(..)) {
             let unsaved_compose = matches!(
@@ -3600,6 +3633,7 @@ impl MailPane {
                 messages,
                 total,
                 uid_validity,
+                ..
             } => {
                 if b.is_drafts_folder(&folder) && uid_validity != 0 {
                     b.drafts_uid_validity = Some(uid_validity);
@@ -5555,16 +5589,14 @@ impl Pane for MailPane {
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         self.content.changed();
         if matches!(self.state, State::Open(_)) {
-            let keyring = Arc::clone(&self.keyring);
-            match keyring.with_generation(self.seen, true, || {
-                self.part == Part::Whole && self.agent_key(key)
-            }) {
-                None => {
-                    self.follow_keyring();
-                    return Handled::Yes;
-                }
-                Some(true) => return Handled::Yes,
-                Some(false) => {}
+            // Admission is deliberately short: Agent transitions may re-check the generation or
+            // acquire an activity lease from the same non-reentrant keyring.
+            if !self.keyring.touch_generation(self.seen) {
+                self.follow_keyring();
+                return Handled::Yes;
+            }
+            if self.part == Part::Whole && self.agent_key(key) {
+                return Handled::Yes;
             }
         }
         let handled = self.take_key(key);
@@ -5608,15 +5640,15 @@ impl Pane for MailPane {
             let at = Position::new(ev.column, ev.row);
             if self.whole_layout.agent.contains(at) {
                 self.region = MailRegion::Agent;
-                let keyring = Arc::clone(&self.keyring);
-                let guarded = if let State::Open(open) = &mut self.state {
-                    keyring.with_generation(self.seen, false, || open.agent.handle_mouse(ev))
-                } else {
-                    Some(AgentPanelAction::PassThrough)
-                };
-                let Some(action) = guarded else {
+                if !self.keyring.is_generation_unlocked(self.seen) {
                     self.follow_keyring();
                     return Handled::Yes;
+                }
+                // Do not retain the keyring mutex while Agent approval/rejection reacquires it.
+                let action = if let State::Open(open) = &mut self.state {
+                    open.agent.handle_mouse(ev)
+                } else {
+                    AgentPanelAction::PassThrough
                 };
                 match action {
                     AgentPanelAction::Handled | AgentPanelAction::Unfocus => {
@@ -5916,7 +5948,12 @@ impl MailPane {
         session: crate::mail_agent::MailAgentSession,
     ) {
         if let State::Open(open) = &mut self.state {
-            open.agent = MailAgentPanel::with_session(session);
+            open.agent = MailAgentPanel::with_bound_session(
+                session,
+                Arc::clone(&self.keyring),
+                self.seen,
+                self.agent_outcomes.clone(),
+            );
         }
     }
 
@@ -6181,6 +6218,24 @@ impl MailPane {
                     let n = vault.accounts.len();
                     let agent_accounts = vault.accounts.clone();
                     let on_renewed = self.account_renewed_callback();
+                    let agent = if let Some(mut pending) = self.parked_agent.take() {
+                        pending.resume_pending_after_unlock(
+                            agent_accounts.clone(),
+                            Some(on_renewed.clone()),
+                            Arc::clone(&self.keyring),
+                            self.seen,
+                            self.agent_outcomes.clone(),
+                        );
+                        pending
+                    } else {
+                        MailAgentPanel::new_bound(
+                            agent_accounts,
+                            Some(on_renewed),
+                            Arc::clone(&self.keyring),
+                            self.seen,
+                            self.agent_outcomes.clone(),
+                        )
+                    };
                     self.state = State::Open(Box::new(Open {
                         vault,
                         boxes,
@@ -6192,13 +6247,7 @@ impl MailPane {
                         next_compose_id: 1,
                         pending_draft_saves: std::collections::VecDeque::new(),
                         pending_mutations: Vec::new(),
-                        agent: MailAgentPanel::new_bound(
-                            agent_accounts,
-                            Some(on_renewed),
-                            Arc::clone(&self.keyring),
-                            self.seen,
-                            self.agent_outcomes.clone(),
-                        ),
+                        agent,
                     }));
                     self.last_key = Instant::now();
                     self.saves_seen = VAULT_SAVES.load(std::sync::atomic::Ordering::SeqCst);

@@ -494,9 +494,15 @@ impl MailWebState {
         self.selected_subject = None;
         self.known_uids.clear();
         self.unread_counts.clear();
-        if let Some(mut agent) = self.agent.take() {
-            agent.cancel();
-            agent.clear();
+        let preserve_pending = self
+            .agent
+            .as_mut()
+            .is_some_and(MailAgentSession::suspend_pending_for_lock);
+        if !preserve_pending {
+            if let Some(mut agent) = self.agent.take() {
+                agent.cancel();
+                agent.clear();
+            }
         }
         self.agent_error = None;
         self.agent_events.clear();
@@ -723,6 +729,21 @@ impl MailWebServer {
 
     pub fn is_locked(&self) -> bool {
         self.locked.load(Ordering::SeqCst)
+    }
+
+    /// Removes a suspended waiting Agent confirmation so a newly authenticated Web session can
+    /// rebind it to fresh mailbox workers.
+    pub fn take_suspended_agent(&self) -> Option<MailAgentSession> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.pending_action().is_some())
+        {
+            state.agent.take()
+        } else {
+            None
+        }
     }
 
     pub fn is_running(&self) -> bool {
@@ -1422,7 +1443,7 @@ fn handle_state(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
             "session_generation": state.session_generation,
             "idle_seconds": state.keyring.as_ref().map(|keyring| keyring.idle().as_secs()),
             "idle_timeout_seconds": 600,
-            "idle_deferred": state.agent.as_ref().is_some_and(MailAgentSession::is_busy),
+            "idle_deferred": state.keyring.as_ref().is_some_and(|keyring| keyring.has_activity_lease()),
             "backend_released": state.backend_released
         }),
     )
@@ -1718,26 +1739,25 @@ fn handle_search(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
             Ok(folders) => folders,
             Err(error) => return HttpResponse::error(500, error),
         };
+        let folder_count = folders.len();
         let mut total = 0u32;
         let mut messages = Vec::new();
+        let mut truncated = folder_count > 50;
         let deadline = Instant::now() + Duration::from_secs(10);
         for candidate in folders.into_iter().take(50) {
             if Instant::now() >= deadline {
-                break;
-            }
-            if messages.len() >= limit as usize {
+                truncated = true;
                 break;
             }
             if !outbound_generation_valid(ctx) {
                 return HttpResponse::error(423, "mail session locked during search");
             }
-            let remaining = limit.saturating_sub(messages.len() as u32);
-            let page = match backend.search_messages(&account, &candidate.name, &filter, remaining)
-            {
+            let page = match backend.search_messages(&account, &candidate.name, &filter, limit) {
                 Ok(page) => page,
                 Err(error) => return HttpResponse::error(500, error),
             };
             total = total.saturating_add(page.total);
+            truncated |= page.truncated || page.total as usize > page.messages.len();
             for message in page.messages {
                 let mut value = serde_json::to_value(message).unwrap_or_else(|_| json!({}));
                 if let Some(object) = value.as_object_mut() {
@@ -1749,6 +1769,7 @@ fn handle_search(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
             }
         }
         messages.sort_by_key(|message| std::cmp::Reverse(message["date"].as_i64().unwrap_or(0)));
+        truncated |= messages.len() > limit as usize;
         messages.truncate(limit as usize);
         return HttpResponse::json(
             200,
@@ -1759,7 +1780,8 @@ fn handle_search(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
                 "total": total,
                 "uid_validity": null,
                 "messages": messages,
-                "threads": null
+                "threads": null,
+                "truncated": truncated
             }),
         );
     }
@@ -1777,6 +1799,7 @@ fn handle_search(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
             "scope": "folder",
             "total": page.total,
             "uid_validity": page.uid_validity,
+            "truncated": page.truncated || page.total as usize > page.messages.len(),
             "messages": page.messages,
             "threads": threads
         }),
@@ -2088,6 +2111,9 @@ fn handle_export(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
             );
         }
         for target in &body.messages {
+            if !outbound_generation_valid(ctx) {
+                return HttpResponse::error(423, "mail session locked during export");
+            }
             if let Err(response) = check_uid_validity(
                 &mut *backend,
                 target.account.trim(),
@@ -2095,6 +2121,9 @@ fn handle_export(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
                 Some(target.uid_validity),
             ) {
                 return response;
+            }
+            if !outbound_generation_valid(ctx) {
+                return HttpResponse::error(423, "mail session locked during export");
             }
             match backend.read_raw_message(target.account.trim(), target.folder.trim(), target.uid)
             {
@@ -3469,6 +3498,7 @@ mod tests {
                 total,
                 uid_validity: 1,
                 messages: limited,
+                truncated: false,
             })
         }
 
@@ -3479,22 +3509,23 @@ mod tests {
             filter: &SearchFilter,
             limit: u32,
         ) -> Result<MailListPage, String> {
-            let msgs: Vec<Summary> = self
+            let matching: Vec<Summary> = self
                 .messages
                 .get(&(account.to_string(), folder.to_string()))
                 .cloned()
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|m| matches_summary(m, filter))
-                .take(limit as usize)
                 .collect();
-            let total = msgs.len() as u32;
+            let total = matching.len() as u32;
+            let msgs = matching.into_iter().take(limit as usize).collect();
             Ok(MailListPage {
                 account: account.to_string(),
                 folder: folder.to_string(),
                 total,
                 uid_validity: 1,
                 messages: msgs,
+                truncated: total > limit,
             })
         }
 
@@ -4338,6 +4369,43 @@ mod tests {
     }
 
     #[test]
+    fn pending_agent_approval_survives_web_lock_and_reauthentication() {
+        let backend: Arc<Mutex<dyn MailBackend>> = Arc::new(Mutex::new(MockBackend::sample()));
+        let mut agent = MailAgentSession::new(test_agent_config(), Arc::clone(&backend));
+        agent.seed_controls_for_test();
+        let action_id = agent.pending_action().unwrap().id.clone();
+        let keyring = Keyring::new();
+        let generation = keyring.unlock(Unlocked {
+            key: SealKey::new("web pending approval", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("web pending approval".into()),
+        });
+        let server = MailWebServer::start_shared(
+            Arc::clone(&backend),
+            Some(agent),
+            Arc::clone(&keyring),
+            generation,
+        )
+        .unwrap();
+
+        server.lock_session();
+        assert!(server.is_locked());
+        let mut pending = server
+            .take_suspended_agent()
+            .expect("waiting approval must survive Web lock");
+        assert_eq!(pending.pending_action().unwrap().id, action_id);
+
+        let next_generation = keyring.unlock(Unlocked {
+            key: SealKey::new("web pending approval again", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("web pending approval again".into()),
+        });
+        let fresh_backend: Arc<Mutex<dyn MailBackend>> =
+            Arc::new(Mutex::new(MockBackend::sample()));
+        pending.resume_pending_after_unlock(fresh_backend, Arc::clone(&keyring), next_generation);
+        pending.approve(&action_id).unwrap();
+        assert!(pending.pending_action().is_none());
+    }
+
+    #[test]
     fn delayed_sse_snapshot_is_redacted_after_generation_invalidation() {
         let backend = Arc::new(Mutex::new(MockBackend::sample()));
         let backend_dyn: Arc<Mutex<dyn MailBackend>> = backend;
@@ -4758,6 +4826,81 @@ mod tests {
         assert_eq!(data["scope"], "all");
         assert_eq!(data["messages"][0]["folder"], "Archive");
         assert_eq!(data["messages"][0]["uid_validity"], 1);
+    }
+
+    #[test]
+    fn all_folder_search_collects_top_k_across_folders_and_reports_scope_caps() {
+        let (server, mock) = start_test_server(vec![]);
+        {
+            let mut backend = mock.lock().unwrap();
+            let mut old = backend
+                .messages
+                .get(&("me@example.com".into(), "INBOX".into()))
+                .unwrap()[0]
+                .clone();
+            old.subject = "identity old".into();
+            old.date = 1;
+            backend
+                .messages
+                .insert(("me@example.com".into(), "INBOX".into()), vec![old]);
+        }
+        let body = serde_json::to_vec(&json!({
+            "account": "me@example.com",
+            "query": "identity",
+            "scope": "all",
+            "limit": 1
+        }))
+        .unwrap();
+        let response = raw_request(
+            server.addr(),
+            "POST",
+            "/api/search",
+            &[("X-Robotou-Token", server.token())],
+            Some(&body),
+        );
+        let data = response.json();
+        assert_eq!(data["messages"][0]["folder"], "Archive");
+        assert_eq!(data["truncated"], true);
+
+        {
+            let mut backend = mock.lock().unwrap();
+            let folders = backend.folders.get_mut("me@example.com").unwrap();
+            for index in 0..51 {
+                folders.push(MailFolderInfo {
+                    name: format!("Bulk/{index}"),
+                    shown: format!("Bulk/{index}"),
+                    delimiter: Some("/".into()),
+                    special_use: false,
+                    role: None,
+                    unread: Some(0),
+                    total: Some(0),
+                });
+            }
+            let mut beyond_cap = backend
+                .messages
+                .get(&("me@example.com".into(), "Archive".into()))
+                .unwrap()[0]
+                .clone();
+            beyond_cap.subject = "identity beyond folder cap".into();
+            backend.messages.insert(
+                ("me@example.com".into(), "Bulk/50".into()),
+                vec![beyond_cap],
+            );
+        }
+        let response = raw_request(
+            server.addr(),
+            "POST",
+            "/api/search",
+            &[("X-Robotou-Token", server.token())],
+            Some(&body),
+        );
+        let capped = response.json();
+        assert_eq!(capped["truncated"], true);
+        assert!(capped["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|message| { message["folder"] != "Bulk/50" }));
     }
 
     #[test]
@@ -5267,7 +5410,11 @@ mod tests {
             &[("X-Robotou-Token", tok)],
             None,
         );
-        assert_eq!(busy_state.json()["idle_deferred"], true);
+        assert_eq!(
+            busy_state.json()["idle_deferred"],
+            false,
+            "waiting approval is busy UI state, not leased work"
+        );
         // Before approval, zero mutations have executed!
         assert!(mock.lock().unwrap().mutations.is_empty());
 
@@ -5691,6 +5838,14 @@ mod tests {
         assert!(SPA_HTML.contains("cb.checked = rowKeys.every"));
         assert!(SPA_HTML.contains("exportMessages(selectedTargets())"));
         assert!(SPA_HTML.contains("if (state.listStatus !== 'ready') return null;"));
+        assert!(SPA_HTML.contains("const blob = await response.blob();"));
+        assert!(
+            SPA_HTML.contains("if (epoch !== state.sessionEpoch || state.locked || state.hidden)")
+        );
+        assert!(SPA_HTML.contains("state.activityLeased = !!data.idle_deferred;"));
+        assert!(!SPA_HTML.contains(
+            "state.locked || state.hidden || state.agentBusy || state.sessionGeneration === null"
+        ));
 
         // Editing drafts preserves Bcc and attachments, and repeated saves update replace_uid.
         assert!(SPA_HTML.contains("bcc: (msg.bcc || []).join(', ')"));

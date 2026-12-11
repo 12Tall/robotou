@@ -81,6 +81,7 @@ pub(crate) const KEYS: &[&str] = &[
     "Message preview could not be loaded.",
     "Messages",
     "{account} · {count} messages · newest first",
+    "{account} · showing newest {count} of more",
     "Choose an account and folder",
     "No messages match the current filters.",
     "This folder has no messages.",

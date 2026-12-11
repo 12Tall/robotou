@@ -352,6 +352,8 @@ pub struct MailListPage {
     pub total: u32,
     pub uid_validity: u32,
     pub messages: Vec<Summary>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// A draft prepared in memory by `mail_compose_draft` (never sent or saved automatically).
@@ -583,6 +585,133 @@ pub trait MailBackend: Send {
         _folder: &str,
     ) -> Result<Option<u32>, String> {
         Ok(None)
+    }
+}
+
+fn admit_generation(gate: &Option<(Arc<Keyring>, u64)>) -> Result<(), String> {
+    if gate
+        .as_ref()
+        .is_some_and(|(keyring, generation)| !keyring.is_generation_unlocked(*generation))
+    {
+        Err("mail session locked before backend dispatch".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Rechecks the generation immediately before every backend call made while preparing or running
+/// a read tool. This closes lock races between acquiring the backend mutex and a later dispatch.
+struct GenerationCheckedBackend<'a> {
+    inner: &'a mut dyn MailBackend,
+    gate: Option<(Arc<Keyring>, u64)>,
+}
+
+impl<'a> GenerationCheckedBackend<'a> {
+    fn new(inner: &'a mut dyn MailBackend, gate: Option<(Arc<Keyring>, u64)>) -> Self {
+        Self { inner, gate }
+    }
+
+    fn admit(&self) -> Result<(), String> {
+        admit_generation(&self.gate)
+    }
+}
+
+impl MailBackend for GenerationCheckedBackend<'_> {
+    fn list_accounts(&mut self) -> Result<Vec<MailAccountInfo>, String> {
+        self.admit()?;
+        self.inner.list_accounts()
+    }
+    fn list_folders(&mut self, account: &str) -> Result<Vec<MailFolderInfo>, String> {
+        self.admit()?;
+        self.inner.list_folders(account)
+    }
+    fn list_messages(
+        &mut self,
+        account: &str,
+        folder: &str,
+        limit: u32,
+    ) -> Result<MailListPage, String> {
+        self.admit()?;
+        self.inner.list_messages(account, folder, limit)
+    }
+    fn search_messages(
+        &mut self,
+        account: &str,
+        folder: &str,
+        filter: &SearchFilter,
+        limit: u32,
+    ) -> Result<MailListPage, String> {
+        self.admit()?;
+        self.inner.search_messages(account, folder, filter, limit)
+    }
+    fn read_message(
+        &mut self,
+        account: &str,
+        folder: &str,
+        uid: u32,
+    ) -> Result<MailMessageDetail, String> {
+        self.admit()?;
+        self.inner.read_message(account, folder, uid)
+    }
+    fn execute_mutation(&mut self, action: &MailMutation) -> Result<String, String> {
+        self.admit()?;
+        self.inner.execute_mutation(action)
+    }
+    fn read_raw_message(
+        &mut self,
+        account: &str,
+        folder: &str,
+        uid: u32,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.admit()?;
+        self.inner.read_raw_message(account, folder, uid)
+    }
+    fn set_active_account(&mut self, account: &str) -> Result<(), String> {
+        self.admit()?;
+        self.inner.set_active_account(account)
+    }
+    fn folder_uid_validity(&mut self, account: &str, folder: &str) -> Result<Option<u32>, String> {
+        self.admit()?;
+        self.inner.folder_uid_validity(account, folder)
+    }
+}
+
+struct LockedAgentBackend;
+
+impl MailBackend for LockedAgentBackend {
+    fn list_accounts(&mut self) -> Result<Vec<MailAccountInfo>, String> {
+        Err("mail vault is locked".into())
+    }
+    fn list_folders(&mut self, _account: &str) -> Result<Vec<MailFolderInfo>, String> {
+        Err("mail vault is locked".into())
+    }
+    fn list_messages(
+        &mut self,
+        _account: &str,
+        _folder: &str,
+        _limit: u32,
+    ) -> Result<MailListPage, String> {
+        Err("mail vault is locked".into())
+    }
+    fn search_messages(
+        &mut self,
+        _account: &str,
+        _folder: &str,
+        _filter: &SearchFilter,
+        _limit: u32,
+    ) -> Result<MailListPage, String> {
+        Err("mail vault is locked".into())
+    }
+    fn read_message(
+        &mut self,
+        _account: &str,
+        _folder: &str,
+        _uid: u32,
+    ) -> Result<MailMessageDetail, String> {
+        Err("mail vault is locked".into())
+    }
+    fn execute_mutation(&mut self, _action: &MailMutation) -> Result<String, String> {
+        Err("mail vault is locked".into())
     }
 }
 
@@ -917,6 +1046,7 @@ impl MailBackend for WorkerMailBackend {
                     total,
                     uid_validity,
                     messages,
+                    truncated: false,
                 })
             }
             other => Err(format!("unexpected worker reply: {other:?}")),
@@ -945,6 +1075,7 @@ impl MailBackend for WorkerMailBackend {
                 messages,
                 total,
                 uid_validity,
+                truncated,
                 ..
             } => {
                 self.record_uid_validity(&addr, &folder, uid_validity);
@@ -954,6 +1085,7 @@ impl MailBackend for WorkerMailBackend {
                     total,
                     uid_validity,
                     messages,
+                    truncated,
                 })
             }
             other => Err(format!("unexpected worker reply: {other:?}")),
@@ -2339,6 +2471,32 @@ impl MailAgentSession {
         }
     }
 
+    /// Keeps a waiting confirmation as protected in-memory state while dropping the unlocked
+    /// backend. Active work is not resumable and must use the ordinary cancellation path.
+    pub fn suspend_pending_for_lock(&mut self) -> bool {
+        if self.pending_action().is_none() {
+            return false;
+        }
+        self.cancel.store(true, Ordering::Relaxed);
+        self.worker_rx = None;
+        self.activity_lease = None;
+        self.backend = Arc::new(Mutex::new(LockedAgentBackend));
+        true
+    }
+
+    /// Rebinds a suspended waiting confirmation to freshly authenticated mailbox workers. The
+    /// action is still waiting; it is never automatically dispatched on unlock.
+    pub fn resume_pending_after_unlock(
+        &mut self,
+        backend: Arc<Mutex<dyn MailBackend>>,
+        keyring: Arc<Keyring>,
+        generation: u64,
+    ) {
+        self.backend = backend;
+        self.generation_gate = Some((keyring, generation));
+        self.activity_lease = None;
+    }
+
     pub fn mutation_outcome_tracker(&self) -> MutationOutcomeTracker {
         self.mutation_outcomes.clone()
     }
@@ -2482,6 +2640,9 @@ impl MailAgentSession {
 
     /// Explicitly approves the currently pending mutating action and executes it once.
     pub fn approve(&mut self, action_id: &str) -> Result<Vec<MailAgentEvent>, String> {
+        if !self.generation_is_valid() {
+            return Err("mail session locked before approval".into());
+        }
         let Some(index) = self.pending_round.iter().position(|call| {
             matches!(&call.state, CallState::AwaitingConfirmation(pending) if pending.id == action_id)
         }) else {
@@ -2520,6 +2681,9 @@ impl MailAgentSession {
         action_id: &str,
         reason: Option<&str>,
     ) -> Result<Vec<MailAgentEvent>, String> {
+        if !self.generation_is_valid() {
+            return Err("mail session locked before rejection".into());
+        }
         let Some(index) = self.pending_round.iter().position(|call| {
             matches!(&call.state, CallState::AwaitingConfirmation(pending) if pending.id == action_id)
         }) else {
@@ -2625,8 +2789,11 @@ impl MailAgentSession {
     /// Non-blocking poll of background streaming and tool execution threads.
     pub fn poll(&mut self) -> Vec<MailAgentEvent> {
         let mut events = Vec::new();
-        if !self.generation_is_valid() && !matches!(self.status, SessionStatus::RunningTool { .. })
-        {
+        let reconciling_dispatched_mutation = self.pending_round.iter().any(|call| {
+            matches!(call.state, CallState::Running { action_id: Some(_) })
+                && is_mutating_tool(&call.tool_name)
+        });
+        if !self.generation_is_valid() && !reconciling_dispatched_mutation {
             self.cancel.store(true, Ordering::Relaxed);
             self.worker_rx = None;
             self.activity_lease = None;
@@ -3177,6 +3344,7 @@ impl MailAgentSession {
         action_id: String,
     ) {
         let backend = Arc::clone(&self.backend);
+        let generation_gate = self.generation_gate.clone();
         let context = self.active_turn_context.clone().unwrap_or_default();
         let account_hint = context.account;
         let folder_hint = context.folder;
@@ -3202,12 +3370,14 @@ impl MailAgentSession {
                 })
                 .and_then(|()| {
                     let mut guard = backend.lock().unwrap_or_else(|e| e.into_inner());
+                    admit_generation(&generation_gate)?;
+                    let mut guarded = GenerationCheckedBackend::new(&mut *guard, generation_gate);
                     build_pending_action(
                         action_id.clone(),
                         &tool_use_id,
                         &tool_name,
                         &input,
-                        &mut *guard,
+                        &mut guarded,
                         account_hint.as_deref(),
                         folder_hint.as_deref(),
                     )
@@ -3317,13 +3487,21 @@ impl MailAgentSession {
                         ) {
                             Ok(()) => {
                                 let mut guard = backend.lock().unwrap_or_else(|e| e.into_inner());
-                                execute_direct_tool(
-                                    &mut *guard,
-                                    &tool_name,
-                                    &input,
-                                    account_hint.as_deref(),
-                                    folder_hint.as_deref(),
-                                )
+                                if let Err(error) = admit_generation(&generation_gate) {
+                                    (false, error, None)
+                                } else {
+                                    let mut guarded = GenerationCheckedBackend::new(
+                                        &mut *guard,
+                                        generation_gate.clone(),
+                                    );
+                                    execute_direct_tool(
+                                        &mut guarded,
+                                        &tool_name,
+                                        &input,
+                                        account_hint.as_deref(),
+                                        folder_hint.as_deref(),
+                                    )
+                                }
                             }
                             Err(error) => (false, error, None),
                         }
@@ -3595,12 +3773,35 @@ fn validate_move_destination_named(
     if folder_target.is_some_and(|target| same_folder(target, destination)) {
         return Ok(());
     }
-    if task_request.is_some_and(|task| task.to_lowercase().contains(&destination.to_lowercase())) {
+    if task_request.is_some_and(|task| task_names_folder(task, destination)) {
         return Ok(());
     }
     Err(format!(
         "TARGET_SCOPE_REFUSED: move destination '{destination}' must be named by the user in the current task."
     ))
+}
+
+fn task_names_folder(task: &str, destination: &str) -> bool {
+    let matches_case = destination.eq_ignore_ascii_case("INBOX");
+    let mut offset = 0;
+    while let Some(relative) = if matches_case {
+        task[offset..]
+            .to_lowercase()
+            .find(&destination.to_lowercase())
+    } else {
+        task[offset..].find(destination)
+    } {
+        let start = offset + relative;
+        let end = start + destination.len();
+        let continues_name = |c: char| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-');
+        let before = task[..start].chars().next_back();
+        let after = task[end..].chars().next();
+        if before.is_none_or(|c| !continues_name(c)) && after.is_none_or(|c| !continues_name(c)) {
+            return true;
+        }
+        offset = end;
+    }
+    false
 }
 
 fn resolve_account(
@@ -4733,6 +4934,7 @@ mod tests {
                 total: self.summaries.len() as u32,
                 uid_validity: 1,
                 messages,
+                truncated: false,
             })
         }
 
@@ -4756,6 +4958,7 @@ mod tests {
                 total: messages.len() as u32,
                 uid_validity: 1,
                 messages,
+                truncated: false,
             })
         }
 
@@ -4922,6 +5125,30 @@ mod tests {
             &input,
             Some("INBOX"),
             Some("move this message to Archive"),
+        )
+        .unwrap();
+        for task in [
+            "archiveable messages should be reviewed",
+            "move this to Archive/2026",
+            "move this to archive",
+        ] {
+            assert!(
+                validate_move_destination_named(
+                    "mail_move_messages",
+                    &input,
+                    Some("INBOX"),
+                    Some(task),
+                )
+                .is_err(),
+                "must not authorize Archive from {task:?}"
+            );
+        }
+        let inbox = json!({"from_folder": "Archive", "to_folder": "INBOX", "uids": [1]});
+        validate_move_destination_named(
+            "mail_move_messages",
+            &inbox,
+            Some("Archive"),
+            Some("move this to inbox"),
         )
         .unwrap();
     }
@@ -5861,6 +6088,62 @@ mod tests {
         }
     }
 
+    struct CountingBackend {
+        inner: MockMailBackend,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl MailBackend for CountingBackend {
+        fn list_accounts(&mut self) -> Result<Vec<MailAccountInfo>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.list_accounts()
+        }
+        fn list_folders(&mut self, account: &str) -> Result<Vec<MailFolderInfo>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.list_folders(account)
+        }
+        fn list_messages(
+            &mut self,
+            account: &str,
+            folder: &str,
+            limit: u32,
+        ) -> Result<MailListPage, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.list_messages(account, folder, limit)
+        }
+        fn search_messages(
+            &mut self,
+            account: &str,
+            folder: &str,
+            filter: &SearchFilter,
+            limit: u32,
+        ) -> Result<MailListPage, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.search_messages(account, folder, filter, limit)
+        }
+        fn read_message(
+            &mut self,
+            account: &str,
+            folder: &str,
+            uid: u32,
+        ) -> Result<MailMessageDetail, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.read_message(account, folder, uid)
+        }
+        fn execute_mutation(&mut self, action: &MailMutation) -> Result<String, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.execute_mutation(action)
+        }
+        fn folder_uid_validity(
+            &mut self,
+            account: &str,
+            folder: &str,
+        ) -> Result<Option<u32>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.folder_uid_validity(account, folder)
+        }
+    }
+
     fn generation_bound_session(
         backend: Arc<Mutex<dyn MailBackend>>,
     ) -> (MailAgentSession, Arc<Keyring>) {
@@ -6032,6 +6315,90 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(stores.len(), 1);
         assert!(stores[0].to_ascii_uppercase().contains("\\SEEN"));
+    }
+
+    #[test]
+    fn queued_reads_and_confirmation_previews_recheck_generation_after_backend_wait() {
+        use robotou_otp::{Cost, SealKey, Unlocked};
+
+        for (tool_name, input) in [
+            ("mail_list_messages", json!({"folder": "INBOX"})),
+            (
+                "mail_delete_messages",
+                json!({"folder": "INBOX", "uids": [101], "permanent": true}),
+            ),
+        ] {
+            let provider = MockProvider::new(vec![tool_turn(vec![("queued", tool_name, input)])]);
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let backend = Arc::new(Mutex::new(CountingBackend {
+                inner: MockMailBackend::sample(),
+                calls: Arc::clone(&calls),
+            }));
+            let backend_dyn: Arc<Mutex<dyn MailBackend>> = backend.clone();
+            let guard = backend.lock().unwrap();
+            let keyring = Keyring::new();
+            let generation = keyring.unlock(Unlocked {
+                key: SealKey::new("queued dispatch", Cost::MIN).unwrap(),
+                passphrase: zeroize::Zeroizing::new("queued dispatch".into()),
+            });
+            let mut session = MailAgentSession::with_provider(test_config(), provider, backend_dyn);
+            session.bind_generation(Arc::clone(&keyring), generation);
+            session.set_context_hint(Some("me@example.com".into()), Some("INBOX".into()));
+            session.send_user_message("queued work").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !matches!(session.status(), SessionStatus::RunningTool { .. }) {
+                session.poll();
+                assert!(Instant::now() < deadline, "tool worker was not queued");
+                thread::yield_now();
+            }
+            keyring.lock();
+            drop(guard);
+            thread::sleep(Duration::from_millis(20));
+            session.poll();
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "{tool_name} dispatched after generation invalidation"
+            );
+        }
+    }
+
+    #[test]
+    fn queued_read_completion_is_not_continued_by_background_poll_after_lock() {
+        use robotou_otp::{Cost, SealKey, Unlocked};
+
+        let provider = MockProvider::new(vec![
+            tool_turn(vec![(
+                "read",
+                "mail_list_messages",
+                json!({"folder": "INBOX"}),
+            )]),
+            FakeReply::text(&["must not be requested after lock"]),
+        ]);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend: Arc<Mutex<dyn MailBackend>> = Arc::new(Mutex::new(CountingBackend {
+            inner: MockMailBackend::sample(),
+            calls: Arc::clone(&calls),
+        }));
+        let keyring = Keyring::new();
+        let generation = keyring.unlock(Unlocked {
+            key: SealKey::new("queued completion", Cost::MIN).unwrap(),
+            passphrase: zeroize::Zeroizing::new("queued completion".into()),
+        });
+        let mut session = MailAgentSession::with_provider(test_config(), provider.clone(), backend);
+        session.bind_generation(Arc::clone(&keyring), generation);
+        session.set_context_hint(Some("me@example.com".into()), Some("INBOX".into()));
+        session.send_user_message("read").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while calls.load(Ordering::SeqCst) == 0 {
+            session.poll();
+            assert!(Instant::now() < deadline, "read did not complete");
+            thread::yield_now();
+        }
+        thread::sleep(Duration::from_millis(20));
+        keyring.lock();
+        session.poll();
+        assert_eq!(provider.requests().len(), 1);
     }
 
     #[test]

@@ -2553,6 +2553,7 @@
 "Message has no preview text." = "邮件没有可预览的正文。"
 "Message preview could not be loaded." = "无法加载正文预览。"
 "{account} · {count} messages · newest first" = "{account} · {count} 封邮件 · 最新优先"
+"{account} · showing newest {count} of more" = "{account} · 仅显示更多结果中最新的 {count} 封"
 "Choose an account and folder" = "请选择账户和文件夹"
 "No messages match the current filters." = "没有邮件符合当前筛选条件。"
 "This folder has no messages." = "此文件夹中没有邮件。"

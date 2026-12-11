@@ -2553,6 +2553,7 @@
 "Message has no preview text." = "プレビューできる本文がありません。"
 "Message preview could not be loaded." = "本文プレビューを読み込めませんでした。"
 "{account} · {count} messages · newest first" = "{account} · {count} 件 · 新しい順"
+"{account} · showing newest {count} of more" = "{account} · さらにあるうち最新の {count} 件を表示"
 "Choose an account and folder" = "アカウントとフォルダーを選択"
 "No messages match the current filters." = "現在の絞り込み条件に一致するメールはありません。"
 "This folder has no messages." = "このフォルダーにメールはありません。"

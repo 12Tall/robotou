@@ -547,6 +547,11 @@ impl OtpPane {
         }
     }
 
+    fn expire_otp_here(&mut self) {
+        self.keyring.require_otp_reauthentication();
+        self.lock_here();
+    }
+
     /// Locked on the user's word (`L`, the lock command): the remembered passphrase does not
     /// open it again in this run.
     fn lock_on_purpose(&mut self) {
@@ -568,7 +573,8 @@ impl OtpPane {
         self.seen = generation;
         match unlocked {
             None => self.lock_here(),
-            Some(_) if self.keyring.idle_expired(AUTO_LOCK) => self.lock_here(),
+            Some(_) if self.keyring.idle_expired(AUTO_LOCK) => self.expire_otp_here(),
+            Some(_) if self.keyring.otp_reauthentication_required() => self.lock_here(),
             Some(u) if matches!(self.state, State::Locked(_) | State::Create { .. }) => {
                 self.open_by_key(u)
             }
@@ -2817,6 +2823,7 @@ impl Pane for OtpPane {
                                 self.warn(e.to_string());
                             }
                         }
+                        self.keyring.otp_authenticated();
                     }
                     self.keyring.touch();
                     let count = vault.entries.len();
@@ -2895,13 +2902,13 @@ impl Pane for OtpPane {
         if matches!(self.state, State::Open(_)) {
             if let Some(generation) = self.keyring.lock_if_idle(AUTO_LOCK) {
                 self.seen = generation;
-                self.lock_here();
+                self.expire_otp_here();
                 return true;
             }
             // A running Mail task may keep the shared key alive, but must never keep OTP codes
             // visible past OTP's own idle deadline.
             if self.keyring.has_activity_lease() && self.keyring.idle_expired(AUTO_LOCK) {
-                self.lock_here();
+                self.expire_otp_here();
                 return true;
             }
             // Codes and their seconds change every second.
@@ -3394,6 +3401,13 @@ mod tests {
 
         drop(lease);
         assert!(keyring.idle_expired(AUTO_LOCK));
+
+        // Later Mail activity and even a shared-key unlock are not OTP authentication.
+        keyring.touch();
+        assert!(!keyring.idle_expired(AUTO_LOCK));
+        let unlocked = keyring.get().0.unwrap();
+        keyring.lock();
+        keyring.unlock(unlocked);
         let mut reopened = pane(dir.path()).sharing(keyring.clone(), None);
         reopened.tick();
         assert!(

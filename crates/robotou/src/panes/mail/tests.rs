@@ -2308,6 +2308,7 @@ impl crate::mail_agent::MailBackend for TestAgentBackend {
             uid_validity: 1,
             total: 0,
             messages: Vec::new(),
+            truncated: false,
         })
     }
 
@@ -2324,6 +2325,7 @@ impl crate::mail_agent::MailBackend for TestAgentBackend {
             uid_validity: 1,
             total: 0,
             messages: Vec::new(),
+            truncated: false,
         })
     }
 
@@ -2512,6 +2514,121 @@ fn rejecting_agent_action_never_holds_keyring_during_next_confirmation_preparati
     release_tx.send(()).unwrap();
     assert!(pane.tick(), "pane follows the completed explicit lock");
     assert!(matches!(pane.state, State::Locked(_)));
+}
+
+#[test]
+fn real_mail_pane_agent_handlers_finish_without_keyring_reentry_deadlock() {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use robotou_agent::testing::Reply as FakeReply;
+
+        let make_pane = || {
+            let dir = tempfile::tempdir().unwrap();
+            opened(dir.path())
+        };
+        let backend = || -> Arc<Mutex<dyn crate::mail_agent::MailBackend>> {
+            Arc::new(Mutex::new(TestAgentBackend {
+                mutations: Arc::new(Mutex::new(Vec::new())),
+            }))
+        };
+
+        // Submit through MailPane::handle_key with a session bound to the pane's keyring.
+        let mut submit = make_pane();
+        let provider = TestAgentProvider::new(vec![FakeReply::text(&["done"])]);
+        let session = crate::mail_agent::MailAgentSession::with_provider(
+            crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+            provider,
+            backend(),
+        );
+        submit.set_agent_session_for_test(session);
+        ctrl(&mut submit, 'j');
+        typed(&mut submit, "hello");
+        press(&mut submit, KeyCode::Enter);
+        submit.lock_on_purpose();
+
+        // Approve and reject through the real keyboard handler, then lock afterwards.
+        for decision in ['y', 'n'] {
+            let mut pane = make_pane();
+            let mut session = crate::mail_agent::MailAgentSession::new(
+                crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+                backend(),
+            );
+            session.seed_controls_for_test();
+            pane.set_agent_session_for_test(session);
+            pane.open_mut().unwrap().agent.focused = true;
+            pane.region = MailRegion::Agent;
+            press(&mut pane, KeyCode::Char(decision));
+            pane.lock_on_purpose();
+        }
+
+        // Mouse approval and rejection use the same production routing and rendered hit boxes.
+        for approve in [true, false] {
+            let mut pane = make_pane();
+            let mut session = crate::mail_agent::MailAgentSession::new(
+                crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+                backend(),
+            );
+            session.seed_controls_for_test();
+            pane.set_agent_session_for_test(session);
+            let area = Rect::new(0, 0, 80, 24);
+            let mut buf = Buffer::empty(area);
+            pane.render(area, &mut buf, true, &mut Vec::new());
+            let rect = if approve {
+                pane.open_mut().unwrap().agent.approve_rect.unwrap()
+            } else {
+                pane.open_mut().unwrap().agent.reject_rect.unwrap()
+            };
+            pane.handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: rect.x,
+                    row: rect.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &mut Ctx::new(),
+            );
+            pane.lock_on_purpose();
+        }
+        done_tx.send(()).unwrap();
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("MailPane Agent keyboard/mouse handler deadlocked on the shared keyring");
+}
+
+#[test]
+fn pending_agent_approval_survives_tui_lock_and_can_be_approved_after_unlock() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pane = opened(dir.path());
+    let mut session = crate::mail_agent::MailAgentSession::new(
+        crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+        Arc::new(Mutex::new(TestAgentBackend {
+            mutations: Arc::new(Mutex::new(Vec::new())),
+        })),
+    );
+    session.seed_controls_for_test();
+    pane.set_agent_session_for_test(session);
+    let unlocked = pane.keyring.get().0.unwrap();
+
+    pane.lock();
+    assert!(matches!(pane.state, State::Locked(_)));
+    assert!(pane
+        .parked_agent
+        .as_ref()
+        .is_some_and(|agent| agent.session.pending_action().is_some()));
+
+    pane.keyring.unlock(unlocked);
+    wait(
+        &mut pane,
+        "mail reopened with pending approval",
+        |pane| matches!(&pane.state, State::Open(open) if open.agent.session.pending_action().is_some()),
+    );
+    pane.open_mut().unwrap().agent.focused = true;
+    pane.region = MailRegion::Agent;
+    press(&mut pane, KeyCode::Char('y'));
+    assert!(
+        matches!(&pane.state, State::Open(open) if open.agent.session.pending_action().is_none())
+    );
 }
 
 #[test]

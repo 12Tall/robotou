@@ -295,19 +295,22 @@ impl Imap {
     }
 
     /// Searches `folder` with `filter`, returning up to `limit` newest matching summaries,
-    /// total matches, and the folder's `UIDVALIDITY`.
+    /// total matches, the folder's `UIDVALIDITY`, and whether bounded local filtering stopped
+    /// before the complete candidate set was examined.
     pub fn search(
         &mut self,
         folder: &str,
         filter: &SearchFilter,
         limit: u32,
-    ) -> Result<(Vec<Summary>, u32, u32), MailError> {
+    ) -> Result<(Vec<Summary>, u32, u32, bool), MailError> {
         if filter.is_empty() {
-            return self.list(folder, limit);
+            return self
+                .list(folder, limit)
+                .map(|(messages, total, validity)| (messages, total, validity, false));
         }
         let (exists, uid_validity) = self.select(folder)?;
         if exists == 0 {
-            return Ok((Vec::new(), 0, uid_validity));
+            return Ok((Vec::new(), 0, uid_validity, false));
         }
 
         let query_text = non_empty_trimmed(&filter.query);
@@ -393,13 +396,13 @@ impl Imap {
 
         uids.sort_unstable_by(|a, b| b.cmp(a));
         if uids.is_empty() {
-            return Ok((Vec::new(), 0, uid_validity));
+            return Ok((Vec::new(), 0, uid_validity, false));
         }
 
         if !filter.has_attachment && !needs_local_filter {
             let total = uids.len() as u32;
             if limit == 0 {
-                return Ok((Vec::new(), total, uid_validity));
+                return Ok((Vec::new(), total, uid_validity, false));
             }
             let take = uids.len().min(limit as usize);
             let fetches = self
@@ -411,7 +414,7 @@ impl Imap {
                 .map_err(imap_err("FETCH"))?;
             let mut summaries = summaries_from_fetches(&fetches);
             self.populate_previews(&mut summaries);
-            return Ok((summaries, total, uid_validity));
+            return Ok((summaries, total, uid_validity, false));
         }
 
         let mut results = Vec::new();
@@ -443,8 +446,9 @@ impl Imap {
                 break;
             }
         }
+        let truncated = scanned < uids.len();
         self.populate_previews(&mut results);
-        Ok((results, total_matches, uid_validity))
+        Ok((results, total_matches, uid_validity, truncated))
     }
 
     /// Adds real previews to only the summaries already selected for the requested page.
@@ -1264,7 +1268,7 @@ mod tests {
             has_attachment: true,
             ..SearchFilter::default()
         };
-        let (found, total, validity) = imap.search("INBOX", &utf8_filter, 10).unwrap();
+        let (found, total, validity, _) = imap.search("INBOX", &utf8_filter, 10).unwrap();
         assert_eq!((total, validity), (1, 1));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].uid, 2);
@@ -1280,7 +1284,7 @@ mod tests {
             subject: Some("Release \"v1\"".into()),
             ..SearchFilter::default()
         };
-        let (found, total, _) = imap.search("INBOX", &quote_filter, 1).unwrap();
+        let (found, total, _, _) = imap.search("INBOX", &quote_filter, 1).unwrap();
         assert_eq!(total, 2);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].uid, 3); // newest matching message
@@ -1290,7 +1294,7 @@ mod tests {
             query: "secret-token".into(),
             ..SearchFilter::default()
         };
-        let (found, total, _) = imap.search("INBOX", &body_filter, 10).unwrap();
+        let (found, total, _, _) = imap.search("INBOX", &body_filter, 10).unwrap();
         assert_eq!(total, 1);
         assert_eq!(found[0].uid, 1);
 
@@ -1299,7 +1303,7 @@ mod tests {
             from: Some("bob@example.com".into()),
             ..SearchFilter::default()
         };
-        let (found, total, _) = imap.search("INBOX", &from_filter, 10).unwrap();
+        let (found, total, _, _) = imap.search("INBOX", &from_filter, 10).unwrap();
         assert_eq!(total, 1);
         assert_eq!(found[0].uid, 3);
 
@@ -1347,7 +1351,7 @@ mod tests {
             unread_only: true,
             ..SearchFilter::default()
         };
-        let (found, total, validity) = imap.search("INBOX", &filter, 10).unwrap();
+        let (found, total, validity, _) = imap.search("INBOX", &filter, 10).unwrap();
         assert_eq!((total, validity), (1, 5));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].uid, 11);
@@ -1523,7 +1527,7 @@ mod tests {
             has_attachment: true,
             ..SearchFilter::default()
         };
-        let (found, total, _) = imap.search("INBOX", &filter, 10).unwrap();
+        let (found, total, _, _) = imap.search("INBOX", &filter, 10).unwrap();
         assert_eq!(total, 1);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].uid, 42);
@@ -1577,7 +1581,7 @@ mod tests {
             subject: Some("HTML subject".into()),
             ..SearchFilter::default()
         };
-        let (found, total, _) = imap.search("INBOX", &filter, 1).unwrap();
+        let (found, total, _, _) = imap.search("INBOX", &filter, 1).unwrap();
         assert_eq!(total, 1);
         assert_eq!(found[0].preview.text.as_deref(), Some("HTML-only preview"));
         assert!(state
@@ -1593,6 +1597,31 @@ mod tests {
         let joined = log.lock().unwrap().join("\n");
         assert!(joined.contains("BODY.PEEK[]<0.24576>"), "{joined}");
         assert!(!joined.contains(" STORE "), "{joined}");
+    }
+
+    #[test]
+    fn local_filter_search_reports_when_the_five_hundred_message_scan_is_truncated() {
+        use crate::testing::{stateful_imap, MockImapState};
+
+        let mut initial = MockImapState::default();
+        let inbox = initial.folder_mut("INBOX").unwrap();
+        for index in 0..501 {
+            inbox.push(
+                &[],
+                format!("Subject: message {index}\r\n\r\nplain body\r\n").into_bytes(),
+            );
+        }
+        let (server, _, _) = stateful_imap(initial);
+        let mut imap = Imap::connect(&server, &password()).unwrap();
+        let filter = SearchFilter {
+            has_attachment: true,
+            ..SearchFilter::default()
+        };
+        let (found, total, _, truncated) = imap.search("INBOX", &filter, 10).unwrap();
+        assert!(found.is_empty());
+        assert_eq!(total, 0);
+        assert!(truncated);
+        imap.logout();
     }
 
     #[test]

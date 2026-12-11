@@ -32,8 +32,8 @@ pub(super) struct MailAgentPanel {
     last_middle_height: usize,
     last_max_scroll: usize,
     last_area: Rect,
-    approve_rect: Option<Rect>,
-    reject_rect: Option<Rect>,
+    pub(super) approve_rect: Option<Rect>,
+    pub(super) reject_rect: Option<Rect>,
     load_draft_rect: Option<Rect>,
 }
 
@@ -70,11 +70,6 @@ impl MailAgentPanel {
         let backend: Arc<Mutex<dyn MailBackend>> = Arc::new(Mutex::new(worker_backend));
         let session = MailAgentSession::new(config, backend);
         Self::with_bound_session(session, keyring, generation, outcomes)
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_session(session: MailAgentSession) -> Self {
-        Self::with_session_inner(session)
     }
 
     pub(super) fn with_bound_session(
@@ -143,6 +138,30 @@ impl MailAgentPanel {
         self.input.clear();
         self.focused = false;
         self.scroll = 0;
+    }
+
+    pub(super) fn suspend_pending_for_lock(&mut self) -> bool {
+        self.focused = false;
+        self.session.suspend_pending_for_lock()
+    }
+
+    pub(super) fn resume_pending_after_unlock(
+        &mut self,
+        accounts: Vec<robotou_mail::account::Account>,
+        on_account_renewed: Option<AccountRenewedCallback>,
+        keyring: Arc<Keyring>,
+        generation: u64,
+        outcomes: MutationOutcomeTracker,
+    ) {
+        let mut backend = WorkerMailBackend::new(accounts, None)
+            .with_generation(Arc::clone(&keyring), generation);
+        if let Some(callback) = on_account_renewed {
+            backend = backend.with_on_account_renewed(callback);
+        }
+        let backend: Arc<Mutex<dyn MailBackend>> = Arc::new(Mutex::new(backend));
+        self.session
+            .resume_pending_after_unlock(backend, keyring, generation);
+        self.session.retain_mutation_outcomes_in(outcomes);
     }
 
     pub(super) fn last_draft(&self) -> Option<&ComposedDraft> {

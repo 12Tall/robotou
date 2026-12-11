@@ -82,13 +82,16 @@ struct State {
     used_at: Duration,
     recall: Recall,
     activity_leases: HashMap<u64, LeaseState>,
+    /// OTP crossed its own idle boundary and must be authenticated in the OTP pane, even if
+    /// Mail keeps or later unlocks the shared key.
+    otp_reauth_required: bool,
 }
 
 const MAX_ACTIVITY_LEASE: Duration = Duration::from_secs(60 * 60);
 
 /// A generation-bound hold that defers the shared idle lock while background Mail work is active.
-/// Explicit locks ignore leases. Dropping the final lease starts a fresh idle interval, while an
-/// OTP pane may still hide its own secrets once its normal idle deadline is reached.
+/// Explicit locks ignore leases. Dropping the final lease does not manufacture activity; an OTP
+/// pane may hide its own secrets once its normal idle deadline is reached.
 pub struct ActivityLease {
     keyring: Arc<Keyring>,
     generation: u64,
@@ -130,6 +133,7 @@ impl Keyring {
                 used_at,
                 recall: Recall::Ready,
                 activity_leases: HashMap::new(),
+                otp_reauth_required: false,
             }),
             store: Mutex::default(),
             clock,
@@ -338,6 +342,31 @@ impl Keyring {
     /// currently deferring the shared-key lock. OTP uses this to lock its own pane locally.
     pub fn idle_expired(&self, max_idle: Duration) -> bool {
         self.idle() >= max_idle
+    }
+
+    /// Records that OTP crossed its independent idle boundary. Ordinary shared activity and a
+    /// Mail-side unlock deliberately do not clear this requirement.
+    pub fn require_otp_reauthentication(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .otp_reauth_required = true;
+    }
+
+    /// Clears the OTP-only boundary after a passphrase typed in the OTP pane opened its vault.
+    pub fn otp_authenticated(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .otp_reauth_required = false;
+    }
+
+    /// Whether OTP may follow the shared key without asking for its own authentication.
+    pub fn otp_reauthentication_required(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .otp_reauth_required
     }
 
     pub fn has_activity_lease(&self) -> bool {

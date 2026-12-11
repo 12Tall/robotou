@@ -386,6 +386,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     listFolder: null,
     listUidValidity: null,
     listTotal: 0,
+    listTruncated: false,
     folders: [],
     folderCache: new Map(),
     expandedAccounts: new Set(),
@@ -413,6 +414,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     agentAvailable: false,
     agentError: null,
     agentBusy: false,
+    activityLeased: false,
     eventSeq: 0,
     sse: null,
     autoSaveTimer: null,
@@ -548,6 +550,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     state.listFolder = null;
     state.listUidValidity = null;
     state.listTotal = 0;
+    state.listTruncated = false;
     state.folders = [];
     state.folderCache.clear();
     state.expandedAccounts.clear();
@@ -563,6 +566,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     state.agentAvailable = false;
     state.agentError = null;
     state.agentBusy = false;
+    state.activityLeased = false;
     state.eventSeq = 0;
     state.draftDirty = false;
     state.draftSaving = false;
@@ -816,7 +820,15 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       const disposition = response.headers.get('Content-Disposition') || '';
       const match = disposition.match(/filename="([^"]+)"/i);
       const filename = match ? match[1] : (messages.length === 1 ? 'message.eml' : 'robotou-mail.mbox');
-      const url = URL.createObjectURL(await response.blob());
+      const blob = await response.blob();
+      if (epoch !== state.sessionEpoch || state.locked || state.hidden) {
+        throw new Error(t('Ignored a response from an old session.'));
+      }
+      const url = URL.createObjectURL(blob);
+      if (epoch !== state.sessionEpoch || state.locked || state.hidden) {
+        URL.revokeObjectURL(url);
+        throw new Error(t('Ignored a response from an old session.'));
+      }
       const link = document.createElement('a');
       link.href = url;
       link.download = filename;
@@ -870,7 +882,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     clearTimeout(state.idleWarningTimer);
     clearTimeout(state.idleLockTimer);
     $('idleWarning').style.display = 'none';
-    if (state.locked || state.hidden || state.agentBusy || state.sessionGeneration === null) return;
+    if (state.locked || state.hidden || state.activityLeased || state.sessionGeneration === null) return;
     state.idleWarningTimer = setTimeout(() => {
       $('idleWarning').textContent = t('Mail will lock soon due to inactivity.');
       $('idleWarning').style.display = '';
@@ -925,7 +937,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     state.sessionGeneration = data.session_generation;
     hidePrivacyOverlay();
     if (data.idle_timeout_seconds) state.idleTimeoutMs = data.idle_timeout_seconds * 1000;
-    if (data.idle_deferred) {
+    state.activityLeased = !!data.idle_deferred;
+    if (state.activityLeased) {
       clearTimeout(state.idleWarningTimer);
       clearTimeout(state.idleLockTimer);
       $('idleWarning').style.display = 'none';
@@ -1177,6 +1190,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       state.listFolder = reqFolder;
       state.listUidValidity = data.uid_validity;
       state.listTotal = data.total || 0;
+      state.listTruncated = !!data.truncated;
       state.listStatus = 'ready';
       state.listError = '';
       state.messages = data.messages || [];
@@ -1238,7 +1252,9 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     list.textContent = '';
     $('listHeading').textContent = state.activeFolder || t('Messages');
     $('listContext').textContent = state.activeAccount
-      ? t('{account} · {count} messages · newest first', { account: state.activeAccount, count: state.listTotal })
+      ? (state.listTruncated
+        ? t('{account} · showing newest {count} of more', { account: state.activeAccount, count: state.messages.length })
+        : t('{account} · {count} messages · newest first', { account: state.activeAccount, count: state.listTotal }))
       : t('Choose an account and folder');
     if (state.listStatus === 'loading') {
       const loading = document.createElement('div');
@@ -2245,13 +2261,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     const busy = st.state !== 'idle' && st.state !== 'error';
     const wasBusy = state.agentBusy;
     state.agentBusy = busy;
-    if (busy) {
-      clearTimeout(state.idleWarningTimer);
-      clearTimeout(state.idleLockTimer);
-      $('idleWarning').style.display = 'none';
-    } else if (wasBusy) {
-      resetIdleWarning();
-    }
+    if (wasBusy && !busy) resetIdleWarning();
     stopBtn.style.display = busy ? '' : 'none';
     targetBtn.disabled = busy;
     const target = snap.target;
