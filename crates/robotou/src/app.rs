@@ -145,6 +145,34 @@ impl BoxArea {
         BoxArea { layout, focus }
     }
 
+    /// Inserts a pane beside one complete visible leaf (including all of its stacked tabs).
+    /// A standalone visible panel keeps the traditional panel/content split; otherwise the
+    /// focused visible leaf, or the first visible leaf, is split.
+    fn insert_beside(&mut self, panel: PaneId, new: PaneId) -> bool {
+        let visible: Vec<PaneId> = self
+            .layout
+            .rects(Rect::new(0, 0, 200, 100))
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let panel_is_only_leaf = matches!(
+            &self.layout,
+            Layout::Leaf { pane, stack } if *pane == panel && stack.is_empty()
+        );
+        let target = if visible.contains(&panel) && self.layout.stack_of(panel).len() == 1 {
+            Some(panel)
+        } else if visible.contains(&self.focus) {
+            Some(self.focus)
+        } else {
+            visible.first().copied()
+        };
+        let placed = target.is_some_and(|target| self.layout.split(target, SplitDir::Right, new));
+        if placed && panel_is_only_leaf {
+            self.layout.set_ratio_at(&[], 0.3);
+        }
+        placed
+    }
+
     /// The panes of the box, the panel first.
     pub fn pane_ids(&self) -> Vec<PaneId> {
         self.layout.pane_ids()
@@ -267,6 +295,13 @@ pub struct App {
     pub modal: Option<Launcher>,
     /// Each launcher's box, kept while it is closed.
     pub boxes: HashMap<Launcher, BoxArea>,
+    /// Boxes with unknown names, retained only for session round-tripping.
+    pub(crate) unresolved_boxes: Vec<robotou_core::session::BoxRecord>,
+    /// Original recognized box records, retaining opaque future fields while their live layout
+    /// and focus continue to change.
+    pub(crate) preserved_box_records: HashMap<Launcher, robotou_core::session::BoxRecord>,
+    /// Opaque pane records belonging to unresolved boxes/add-ons.
+    pub(crate) preserved_session_records: HashMap<PaneId, robotou_core::session::PaneRecord>,
     /// Where the focus goes back to when the box closes.
     modal_return: Focus,
     /// Known commands.
@@ -493,6 +528,9 @@ impl App {
             focus: Focus::Center,
             modal: None,
             boxes: HashMap::new(),
+            unresolved_boxes: Vec::new(),
+            preserved_box_records: HashMap::new(),
+            preserved_session_records: HashMap::new(),
             modal_return: Focus::Center,
             registry: build_registry(),
             plugins: crate::plugins::Plugins::default(),
@@ -729,6 +767,17 @@ impl App {
             .map(|(launcher, _)| *launcher)
     }
 
+    /// Drops preserved pane bytes only when no unresolved box still owns this ID.
+    fn retire_preserved_session_record(&mut self, id: PaneId) {
+        if !self
+            .unresolved_boxes
+            .iter()
+            .any(|record| record.layout.contains(id))
+        {
+            self.preserved_session_records.remove(&id);
+        }
+    }
+
     /// A blank SQL console, told whether the workspace is on a host. Not placed yet.
     fn new_blank_console(&mut self) -> PaneId {
         let id = self.ws.alloc_pane_id();
@@ -836,9 +885,89 @@ impl App {
         }
     }
 
+    pub(crate) fn toggle_addon_launcher(&mut self, addon: &str, launcher: &str) {
+        if addon == "mail" && self.modal == Some(Launcher::Mail) {
+            self.close_modal();
+        } else {
+            let _ = self.activate_addon_launcher(addon, launcher, false);
+        }
+    }
+
+    pub(crate) fn activate_addon_launcher(
+        &mut self,
+        addon: &str,
+        launcher: &str,
+        confirmed: bool,
+    ) -> anyhow::Result<()> {
+        let addon_id =
+            crate::addons::id(addon).with_context(|| t!("no add-on named {addon}", addon))?;
+        let (title, known) = crate::addons::registry()
+            .lock()
+            .map(|registry| {
+                registry
+                    .descriptor(&addon_id)
+                    .map_or((addon, false), |descriptor| {
+                        (
+                            descriptor.title,
+                            descriptor
+                                .launchers
+                                .iter()
+                                .any(|item| item.id.as_str() == launcher),
+                        )
+                    })
+            })
+            .unwrap_or((addon, false));
+        if !known {
+            bail!(t!("Add-on unavailable: {addon}", addon));
+        }
+        let title = robotou_core::i18n::tr(title);
+        if !crate::addons::is_enabled(addon) {
+            if !confirmed {
+                self.ask(robotou_core::Confirm {
+                    title: t!("Enable add-on {name}?", name = title),
+                    message: t!("This add-on is disabled for this profile."),
+                    items: vec![title.to_string()],
+                    yes: t!("Enable"),
+                    command: "addon.launch".into(),
+                    args: vec![addon.to_string(), launcher.to_string()],
+                });
+                return Ok(());
+            }
+            crate::addons::persist_enablement(addon, true).map_err(anyhow::Error::msg)?;
+            crate::addons::set_runtime_enabled(addon, true).map_err(anyhow::Error::msg)?;
+            self.reconcile_addon_panes();
+        }
+        match (addon, launcher) {
+            ("mail", "mail") => self.open_mail_web_first_enabled(),
+            _ => bail!(t!("Add-on unavailable: {addon}", addon)),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reconcile_addon_panes(&mut self) {
+        let replacements: Vec<(PaneId, PaneKind, Value)> = self
+            .panes
+            .iter()
+            .filter_map(|(id, pane)| {
+                let kind = crate::addons::canonical_kind(pane.kind());
+                let PaneKind::Addon { addon, .. } = &kind else {
+                    return None;
+                };
+                (addon.as_str() == "mail").then(|| (*id, kind, pane.save_state()))
+            })
+            .collect();
+        for (id, kind, state) in replacements {
+            self.panes.insert(id, make_pane(&kind, &state));
+        }
+    }
+
     /// Opens Mail web-first. The panel keeps the TUI modal open when the vault is locked or no
     /// GUI browser can be launched; a successful web launch reports back with `mail.web_opened`.
     fn open_mail_web_first(&mut self) {
+        let _ = self.activate_addon_launcher("mail", "mail", false);
+    }
+
+    fn open_mail_web_first_enabled(&mut self) {
         self.open_modal(Launcher::Mail);
         let panel = self.docks.mail;
         let mut ctx = Ctx::new();
@@ -1912,11 +2041,14 @@ impl App {
     /// first (the box always has one).
     fn db_console(&mut self) -> PaneId {
         let panel = self.docks.db;
-        let consoles: Vec<PaneId> = self
-            .ensure_box(Launcher::Db)
-            .pane_ids()
+        let box_ids = self.ensure_box(Launcher::Db).pane_ids();
+        let consoles: Vec<PaneId> = box_ids
             .into_iter()
-            .filter(|id| *id != panel)
+            .filter(|id| {
+                self.panes
+                    .get(id)
+                    .is_some_and(|pane| pane.kind() == PaneKind::Sql)
+            })
             .collect();
         let shown = self.boxes.get(&Launcher::Db).map(|area| area.focus);
         [self.last_sql, shown]
@@ -1929,17 +2061,20 @@ impl App {
 
     /// Opens `pane` as a console tab of the DB box and focuses it. A blank console nobody typed
     /// into gives it its place.
-    fn open_in_db_box(&mut self, pane: Box<dyn Pane>) -> PaneId {
+    fn open_in_db_box(&mut self, pane: Box<dyn Pane>) -> anyhow::Result<PaneId> {
         let target = self.db_console();
         let id = self.ws.alloc_pane_id();
         self.panes.insert(id, pane);
         let panel = self.docks.db;
         let area = self.ensure_box(Launcher::Db);
-        if target == panel {
-            area.layout.split(panel, SplitDir::Right, id);
-            area.layout.set_ratio_at(&[], 0.3);
+        let placed = if target != panel && area.layout.contains(target) {
+            area.layout.stack_onto(target, id)
         } else {
-            area.layout.stack_onto(target, id);
+            area.insert_beside(panel, id)
+        };
+        if !placed {
+            self.panes.remove(&id);
+            bail!(t!("cannot place SQL console in the DB box"));
         }
         let blank = self.panes.get(&target).is_some_and(|p| {
             let state = p.save_state();
@@ -1948,15 +2083,19 @@ impl App {
                 && state["draft"].as_str().is_none_or(|d| d.trim().is_empty())
         });
         if blank && target != id {
-            if let Some(area) = self.boxes.get_mut(&Launcher::Db) {
-                area.layout.remove(target);
+            let removed = self
+                .boxes
+                .get_mut(&Launcher::Db)
+                .is_some_and(|area| area.layout.remove(target));
+            if removed {
+                self.panes.remove(&target);
+                self.retire_preserved_session_record(target);
             }
-            self.panes.remove(&target);
         }
         let remote = self.remote.workspace.is_some();
         self.tell_sql_panes(remote);
         self.focus_pane(id);
-        id
+        Ok(id)
     }
 
     fn run_on_sql_pane(
@@ -2008,31 +2147,40 @@ impl App {
             [path, table] => crate::panes::sql::SqlPane::console(PathBuf::from(path), Some(table)),
             _ => bail!(t!("usage: sql open_console <path> [table]")),
         };
-        self.open_in_db_box(Box::new(pane));
+        self.open_in_db_box(Box::new(pane))?;
         Ok(())
     }
 
     /// What the mail panel or a command asks for (see [`crate::panes::mail::Go`]), in the Mail
     /// box's one folder, message or draft pane: made beside the panel when there is none.
     fn open_mail_tab(&mut self, id: &str, args: &[String]) -> anyhow::Result<()> {
+        if !crate::addons::is_enabled("mail") {
+            bail!(t!("The Mail add-on is disabled."));
+        }
         if let Err(e) = crate::panes::mail::Go::parse(id, args) {
             bail!(e);
         }
         let panel = self.docks.mail;
-        let found = self
-            .ensure_box(Launcher::Mail)
-            .pane_ids()
-            .into_iter()
-            .find(|p| *p != panel);
+        let box_ids = self.ensure_box(Launcher::Mail).pane_ids();
+        let main_kind = crate::addons::mail_kind("main");
+        let found = box_ids.into_iter().find(|id| {
+            self.panes
+                .get(id)
+                .is_some_and(|pane| crate::addons::canonical_kind(pane.kind()) == main_kind)
+        });
         let pane = match found.filter(|p| self.panes.contains_key(p)) {
             Some(pane) => pane,
             None => {
                 let pane = self.ws.alloc_pane_id();
-                self.panes
-                    .insert(pane, make_pane(&PaneKind::Mail, &Value::Null));
-                let area = self.ensure_box(Launcher::Mail);
-                area.layout.split(panel, SplitDir::Right, pane);
-                area.layout.set_ratio_at(&[], 0.3);
+                self.panes.insert(
+                    pane,
+                    make_pane(&crate::addons::mail_kind("main"), &Value::Null),
+                );
+                let placed = self.ensure_box(Launcher::Mail).insert_beside(panel, pane);
+                if !placed {
+                    self.panes.remove(&pane);
+                    bail!(t!("cannot place Mail pane in the Mail box"));
+                }
                 pane
             }
         };
@@ -2317,7 +2465,7 @@ impl App {
             "panel.toggle_files" => self.toggle_dock(DockKind::Files),
             "panel.toggle_git" => self.toggle_dock(DockKind::Git),
             "panel.toggle_db" => self.toggle_modal(Launcher::Db),
-            "panel.toggle_mail" => self.toggle_modal(Launcher::Mail),
+            "panel.toggle_mail" => self.toggle_addon_launcher("mail", "mail"),
             "panel.toggle_terminal" => self.toggle_dock(DockKind::Terminal),
             // The terminal panel's last session was closed.
             "panel.hide_terminal" => {
@@ -2569,7 +2717,65 @@ impl App {
                 ));
             }
             "mail.open" => self.open_mail_web_first(),
-            "mail.open_tui" => self.open_modal(Launcher::Mail),
+            "mail.open_tui" => {
+                if crate::addons::is_enabled("mail") {
+                    self.open_modal(Launcher::Mail);
+                } else {
+                    self.activate_addon_launcher("mail", "mail", false)?;
+                }
+            }
+            "addon.launch" => {
+                let confirmed = robotou_core::take_confirmed(&mut args);
+                let addon = args
+                    .first()
+                    .context(t!("usage: addon.launch <addon> <launcher>"))?;
+                let launcher = args
+                    .get(1)
+                    .context(t!("usage: addon.launch <addon> <launcher>"))?;
+                self.activate_addon_launcher(addon, launcher, confirmed)?;
+            }
+            "addon.settings" => {
+                let confirmed = robotou_core::take_confirmed(&mut args);
+                let addon = args
+                    .first()
+                    .context(t!("usage: addon.settings <addon> <view>"))?;
+                if !crate::addons::is_enabled(addon) {
+                    let title = crate::addons::descriptors()
+                        .into_iter()
+                        .find(|descriptor| descriptor.id.as_str() == addon)
+                        .map_or(addon.as_str(), |descriptor| descriptor.title);
+                    let title = robotou_core::i18n::tr(title);
+                    if !confirmed {
+                        self.ask(robotou_core::Confirm {
+                            title: t!("Enable add-on {name}?", name = title),
+                            message: t!("This add-on is disabled for this profile."),
+                            items: vec![title.to_string()],
+                            yes: t!("Enable"),
+                            command: "addon.settings".into(),
+                            args,
+                        });
+                        return Ok(());
+                    }
+                    crate::addons::persist_enablement(addon, true).map_err(anyhow::Error::msg)?;
+                    crate::addons::set_runtime_enabled(addon, true).map_err(anyhow::Error::msg)?;
+                    self.reconcile_addon_panes();
+                }
+                match addon.as_str() {
+                    "mail" => {
+                        self.open_modal(Launcher::Mail);
+                        self.open_mail_tab("mail.add_account", &[])?;
+                    }
+                    _ => bail!(t!("Add-on unavailable: {addon}", addon)),
+                }
+            }
+            "addons.configure" => {
+                let text = args.first().context(t!("missing add-on settings"))?;
+                let mail_was_enabled = crate::addons::is_enabled("mail");
+                crate::addons::configure(text).map_err(anyhow::Error::msg)?;
+                if !mail_was_enabled && crate::addons::is_enabled("mail") {
+                    self.reconcile_addon_panes();
+                }
+            }
             "mail.web_opened" => {
                 self.notify(t!("Mail opened in web window"));
                 self.close_modal();
@@ -3194,32 +3400,62 @@ impl App {
                 if !self.ready_to_close(id, true, confirmed)? {
                     return Ok(());
                 }
-                let panel = match launcher {
-                    Launcher::Mail => self.docks.mail,
-                    _ => self.docks.db,
+                // The DB box always keeps one live console. Its last console is replaced at the
+                // exact layout position, retaining every surrounding split, ratio and stack.
+                let replacement = if launcher == Launcher::Db {
+                    let has_other_console = self.boxes[&launcher]
+                        .pane_ids()
+                        .into_iter()
+                        .filter(|pane_id| *pane_id != id)
+                        .any(|pane_id| {
+                            self.panes
+                                .get(&pane_id)
+                                .is_some_and(|pane| pane.kind() == PaneKind::Sql)
+                        });
+                    (!has_other_console).then(|| self.new_blank_console())
+                } else {
+                    None
                 };
-                // The DB box's last console gives way to a blank one: it always has one. The
-                // Mail box keeps its panel alone.
-                let consoles = self.boxes[&launcher]
-                    .pane_ids()
-                    .into_iter()
-                    .filter(|p| *p != panel)
-                    .count();
-                if launcher == Launcher::Db && consoles == 1 {
-                    let blank = self.new_blank_console();
+                if let Some(blank) = replacement {
                     let area = self.boxes.get_mut(&launcher).expect("the box of a pane");
-                    area.layout.stack_onto(id, blank);
+                    let mut layout = area.layout.clone();
+                    if !layout.replace(id, blank) {
+                        self.panes.remove(&blank);
+                        bail!(t!("cannot place a replacement SQL console"));
+                    }
+                    area.layout = layout;
+                    area.focus = blank;
+                    self.panes.remove(&id);
+                    self.retire_preserved_session_record(id);
+                } else {
+                    let only = self.boxes[&launcher].pane_ids().len() == 1;
+                    if only {
+                        self.boxes.remove(&launcher);
+                        self.panes.remove(&id);
+                        self.retire_preserved_session_record(id);
+                        self.close_modal();
+                    } else {
+                        let area = self.boxes.get_mut(&launcher).expect("the box of a pane");
+                        let stack = area.layout.stack_of(id);
+                        let mut layout = area.layout.clone();
+                        if !layout.remove(id) {
+                            bail!(t!("cannot remove pane from its box"));
+                        }
+                        let shown = layout.rects(Rect::new(0, 0, 200, 100));
+                        let Some(next) = shown
+                            .iter()
+                            .map(|(pane_id, _)| *pane_id)
+                            .find(|pane_id| stack.contains(pane_id))
+                            .or_else(|| shown.first().map(|(pane_id, _)| *pane_id))
+                        else {
+                            bail!(t!("box has no pane after close"));
+                        };
+                        area.layout = layout;
+                        area.focus = next;
+                        self.panes.remove(&id);
+                        self.retire_preserved_session_record(id);
+                    }
                 }
-                let area = self.boxes.get_mut(&launcher).expect("the box of a pane");
-                let stack = area.layout.stack_of(id);
-                area.layout.remove(id);
-                let shown = area.layout.rects(Rect::new(0, 0, 200, 100));
-                area.focus = shown
-                    .iter()
-                    .map(|(p, _)| *p)
-                    .find(|p| stack.contains(p))
-                    .unwrap_or(panel);
-                self.panes.remove(&id);
             }
             Focus::Dock(kind) => {
                 kind.set_visible(self.ws.active_tab_mut(), false);
@@ -3252,6 +3488,7 @@ impl App {
                     }
                 }
                 self.panes.remove(&id);
+                self.retire_preserved_session_record(id);
             }
         }
         self.refresh_replace_open_epochs();
@@ -3775,6 +4012,15 @@ fn build_registry() -> CommandRegistry {
         .chain(crate::panes::settings::commands())
     {
         r.register(spec);
+    }
+    for descriptor in crate::addons::descriptors() {
+        for launcher in descriptor.launchers {
+            let mut spec = CommandSpec::new(launcher.command, launcher.description);
+            if descriptor.command_namespace == "mail" {
+                spec = spec.slash("mail");
+            }
+            r.register(spec);
+        }
     }
     r
 }

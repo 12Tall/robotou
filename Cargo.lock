@@ -2858,6 +2858,7 @@ dependencies = [
  "portable-pty",
  "ratatui",
  "regex",
+ "robotou-addon-api",
  "robotou-agent",
  "robotou-browser",
  "robotou-core",
@@ -2873,6 +2874,7 @@ dependencies = [
  "robotou-server",
  "robotou-sql",
  "robotou-term",
+ "robotou-vault",
  "serde",
  "serde_json",
  "sha2",
@@ -2889,6 +2891,16 @@ dependencies = [
  "vt100",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "robotou-addon-api"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toml",
 ]
 
 [[package]]
@@ -2932,13 +2944,16 @@ name = "robotou-core"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "base64 0.22.1",
  "directories",
+ "getrandom 0.2.17",
  "ignore",
  "libc",
  "notify",
  "nucleo-matcher",
  "ratatui",
  "regex",
+ "robotou-addon-api",
  "serde",
  "serde_json",
  "sys-locale",
@@ -3046,11 +3061,11 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
- "getrandom 0.2.17",
  "imap",
  "imap-proto",
  "mail-builder",
  "mail-parser",
+ "robotou-core",
  "robotou-otp",
  "rustls",
  "serde",
@@ -3069,14 +3084,11 @@ dependencies = [
 name = "robotou-otp"
 version = "0.1.0"
 dependencies = [
- "argon2",
  "base64 0.22.1",
- "crypto_secretstream",
  "data-encoding",
- "getrandom 0.2.17",
  "hmac",
- "rand_core",
  "robotou-core",
+ "robotou-vault",
  "serde",
  "serde_json",
  "sha1",
@@ -3167,6 +3179,24 @@ dependencies = [
  "tempfile",
  "tracing",
  "vt100",
+]
+
+[[package]]
+name = "robotou-vault"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "base64 0.22.1",
+ "crypto_secretstream",
+ "getrandom 0.2.17",
+ "rand_core",
+ "robotou-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "zeroize",
 ]
 
 [[package]]

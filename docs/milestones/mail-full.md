@@ -16,7 +16,7 @@ Decisions taken with the user:
 | Pass | Deliverable | Status |
 |---:|---|---|
 | 00 | Freeze contracts; deterministic Mail fixtures | Done |
-| 01 | Neutral host seams and optional registration | Not started |
+| 01 | Neutral host seams and optional registration | Done |
 | 02 | Move Mail behind the add-on crate boundary | Not started |
 | 03 | Single service owner, stable IDs, versioned sealed storage | Not started |
 | 04 | Identities, aliases, and signatures | Not started |
@@ -37,6 +37,21 @@ Decisions taken with the user:
 | 19 | OpenPGP/MIME | Not started |
 | 20 | S/MIME | Not started |
 | 21 | Integration, migration rehearsal, and release gate | Not started |
+
+## Pass 01 implementation note
+
+Turning a bundled add-on on is live. Turning Mail off in Pass 01 persists the explicit choice and
+shows a restart-required notice, but intentionally leaves running panes, Web/Agent work and local
+listeners untouched until robotou restarts. A disabled cold start constructs none of them. Reliable
+live disable belongs to Pass 03's single service owner, generation-scoped handles and cooperative
+cancellation; the registry preparation API is reserved for that work.
+
+Mail defaults off for a brand-new profile. Once per profile, when neither an explicit Mail choice
+nor the migration marker exists, startup checks only whether `config.toml`, Mail's accounts file, or
+at least one saved-session path already exists; it never reads session or vault contents. Existing
+profiles are recorded as enabled, while new profiles receive only the marker. Every build makes the
+same decision, including builds without Mail, and later starts or workspace switches skip all profile
+checks after the marker or an explicit choice exists.
 
 ## Pass 00 frozen contracts
 

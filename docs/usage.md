@@ -1523,6 +1523,11 @@ secret unencrypted.
 
 ## Mail
 
+Mail is a bundled add-on. On a new profile it starts off: opening it asks whether to enable it, or
+turn it on under Settings → Add-ons. Profiles that existed before add-ons keep Mail on. Turning Mail
+off saves the choice and takes effect after robotou restarts; from then on no Mail pane, listener or
+background work starts until you turn it on again. Accounts and saved mail are kept either way.
+
 The **Mail box** reads and sends mail over IMAP and SMTP: **✉ Mail** in the top row, Alt+7 in the
 JetBrains keys, View → Mail box, or `mail` / `tab mail` in the palette. It opens over the screen
 with **the mail panel** on the left: your accounts and their folders. Enter on a folder shows it

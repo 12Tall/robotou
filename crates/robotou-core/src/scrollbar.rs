@@ -71,6 +71,9 @@ pub enum ScrollbarPart {
     MailFolders,
     MailList,
     MailRead,
+    /// An add-on-owned scrolling region. The host treats the stable registration-local ID as
+    /// opaque and does not enumerate these in [`Self::ALL`].
+    Addon(u64),
     Otp,
     SqlTree,
     SqlResult,

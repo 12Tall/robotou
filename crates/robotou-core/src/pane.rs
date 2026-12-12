@@ -8,6 +8,7 @@ use std::sync::Arc;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use ratatui::layout::Rect;
+use robotou_addon_api::{AddonId, ViewId};
 use serde::{Deserialize, Serialize};
 
 use crate::command::{CommandId, CommandSpec};
@@ -59,6 +60,8 @@ pub enum PaneKind {
     Mail,
     /// The mail panel: accounts and their folders, in the left column.
     MailPanel,
+    /// A pane supplied by a bundled add-on. IDs are opaque to the host.
+    Addon { addon: AddonId, view: ViewId },
     /// Stand-in pane with a label.
     Placeholder(String),
 }
@@ -86,13 +89,14 @@ impl PaneKind {
             PaneKind::Otp => "otp",
             PaneKind::Mail => "mail",
             PaneKind::MailPanel => "mailpanel",
+            PaneKind::Addon { addon, .. } => addon.as_str(),
             PaneKind::Placeholder(name) => name,
         }
     }
 
     /// The first word of this pane's commands on the command line (`term run`, `sql go`), which
     /// can be left out while the pane has focus.
-    pub fn scope(&self) -> Option<&'static str> {
+    pub fn scope(&self) -> Option<&str> {
         Some(match self {
             PaneKind::Editor => "editor",
             PaneKind::Files => "files",
@@ -108,11 +112,41 @@ impl PaneKind {
             PaneKind::Sessions => "sessions",
             PaneKind::Otp => "otp",
             PaneKind::Mail | PaneKind::MailPanel => "mail",
+            PaneKind::Addon { addon, .. } => addon.as_str(),
             PaneKind::Usages
             | PaneKind::Replace
             | PaneKind::GitHistory
             | PaneKind::Placeholder(_) => return None,
         })
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+
+    #[test]
+    fn opaque_addon_kind_round_trips_without_an_implementation() {
+        let kind = PaneKind::Addon {
+            addon: AddonId::new("future-addon").unwrap(),
+            view: ViewId::new("inbox.v2").unwrap(),
+        };
+        let json = serde_json::to_string(&kind).unwrap();
+        assert_eq!(serde_json::from_str::<PaneKind>(&json).unwrap(), kind);
+        assert_eq!(kind.context(), "future-addon");
+        assert_eq!(kind.scope(), Some("future-addon"));
+    }
+
+    #[test]
+    fn legacy_mail_names_still_restore() {
+        assert_eq!(
+            serde_json::from_str::<PaneKind>("\"mail\"").unwrap(),
+            PaneKind::Mail
+        );
+        assert_eq!(
+            serde_json::from_str::<PaneKind>("\"mailpanel\"").unwrap(),
+            PaneKind::MailPanel
+        );
     }
 }
 

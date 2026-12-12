@@ -526,6 +526,19 @@ fn push_label(
 /// A label of the top row: its text, how it looks and what a click on it gets.
 type Label = (String, Style, Option<Hit>);
 
+fn launcher_style(open: bool, enabled: bool) -> Style {
+    if open {
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else if enabled {
+        Style::default().fg(Color::White)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    }
+}
+
 /// Draws the tab bar and returns the rectangle of every tab label and dock toggle.
 fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> {
     let mut tabs = Vec::new();
@@ -546,22 +559,36 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
             Some(Hit::MainMenu),
         ));
     }
-    // The launchers: a symbol and a word each, lit while their box is open.
-    for launcher in crate::app::Launcher::ALL {
-        let style = if app.launcher_open(launcher) {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::White)
-        };
+    // Built-ins and registered add-ons share the same launcher row.
+    for launcher in [crate::app::Launcher::Otp, crate::app::Launcher::Db] {
+        let style = launcher_style(app.launcher_open(launcher), true);
         tabs.push((
             format!(" {} {} ", launcher.symbol(), tr(launcher.word())),
             style,
             Some(Hit::Launcher(launcher.label())),
         ));
     }
+    for descriptor in crate::addons::descriptors() {
+        for launcher in descriptor.launchers {
+            let enabled = crate::addons::is_enabled(descriptor.id.as_str());
+            let open =
+                descriptor.id.as_str() == "mail" && app.launcher_open(crate::app::Launcher::Mail);
+            tabs.push((
+                format!(" {} {} ", descriptor.icon, tr(launcher.title)),
+                launcher_style(open, enabled),
+                Some(Hit::AddonLauncher {
+                    addon: descriptor.id.to_string(),
+                    launcher: launcher.id.to_string(),
+                }),
+            ));
+        }
+    }
+    let settings = crate::app::Launcher::Settings;
+    tabs.push((
+        format!(" {} {} ", settings.symbol(), tr(settings.word())),
+        launcher_style(app.launcher_open(settings), true),
+        Some(Hit::Launcher(settings.label())),
+    ));
     // The tab strip only when there is more than the code tab to choose from.
     let visible = app.ws.visible_indices();
     if visible.len() > 1 {
@@ -624,10 +651,28 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
         if width_of(&tabs, &docks) <= area.width as usize {
             break;
         }
-        if let Some(Hit::Launcher(name)) = tabs[at].2 {
-            if let Some(launcher) = crate::app::Launcher::from_label(name) {
-                tabs[at].0 = format!(" {} ", launcher.symbol());
+        match &tabs[at].2 {
+            Some(Hit::Launcher(name)) => {
+                if let Some(launcher) = crate::app::Launcher::from_label(name) {
+                    tabs[at].0 = format!(" {} ", launcher.symbol());
+                }
             }
+            Some(Hit::AddonLauncher { addon, launcher }) => {
+                if let Some(icon) = crate::addons::descriptors()
+                    .into_iter()
+                    .find(|descriptor| descriptor.id.as_str() == addon)
+                    .filter(|descriptor| {
+                        descriptor
+                            .launchers
+                            .iter()
+                            .any(|item| item.id.as_str() == launcher)
+                    })
+                    .map(|descriptor| descriptor.icon)
+                {
+                    tabs[at].0 = format!(" {icon} ");
+                }
+            }
+            _ => {}
         }
     }
     // Still too wide: the panel words shrink to their first letter, from the right (their

@@ -89,6 +89,18 @@ fn chrome() -> BTreeSet<String> {
     for (_, _, what) in crate::palette::SETTINGS {
         add(what);
     }
+    // Add-on descriptors are localization source keys even when a contribution is not currently
+    // rendered by a particular surface.
+    for descriptor in crate::addons::descriptors() {
+        add(descriptor.title);
+        for launcher in descriptor.launchers {
+            add(launcher.title);
+            add(launcher.description);
+        }
+        for settings in descriptor.settings {
+            add(settings.title);
+        }
+    }
     for text in crate::panes::settings::form::chrome() {
         add(text);
     }

@@ -30,6 +30,48 @@ pub fn set_language(config_text: &str) -> Option<String> {
     }
 }
 
+fn configure_addons(run_startup_migration: bool) -> String {
+    let text = if run_startup_migration {
+        crate::addons::migrate_legacy_mail_config(profile_existed).unwrap_or_else(|error| {
+            tracing::warn!("Mail compatibility enablement was not saved: {error}");
+            user_config_text()
+        })
+    } else {
+        user_config_text()
+    };
+    if let Err(error) = crate::addons::configure(&text) {
+        tracing::warn!("add-on settings ignored: {error}");
+    }
+    text
+}
+
+/// Whether this profile predates add-on enablement. The config has already been loaded, so an
+/// existing config short-circuits every data-path check. Session contents are never opened.
+fn profile_existed(config_exists: bool) -> Option<bool> {
+    if config_exists {
+        return Some(true);
+    }
+    let data_dir = robotou_core::config::data_dir()?;
+    match data_dir.join("mail").join("accounts.json").try_exists() {
+        Ok(true) => return Some(true),
+        Ok(false) => {}
+        Err(_) => return None,
+    }
+    let sessions = data_dir.join("sessions");
+    match sessions.try_exists() {
+        Ok(false) => return Some(false),
+        Ok(true) => {}
+        Err(_) => return None,
+    }
+    for entry in fs::read_dir(sessions).ok()? {
+        let entry = entry.ok()?;
+        if entry.path().extension().and_then(|value| value.to_str()) == Some("json") {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// Starts the app for real: keys from defaults plus the user keymap, then the saved session
 /// unless `fresh`. A session that cannot be read starts fresh with a message.
 pub fn start(
@@ -38,7 +80,34 @@ pub fn start(
     local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
     session_lock: Option<crate::workspaces::SessionLock>,
 ) -> App {
-    start_with_setup(session_name, fresh, local_link, session_lock, true, |_| {})
+    start_with_setup(
+        session_name,
+        fresh,
+        local_link,
+        session_lock,
+        true,
+        true,
+        |_| {},
+    )
+}
+
+/// Starts a workspace after the process's initial app has exited for a workspace switch. The
+/// compatibility migration is deliberately not retried, even if its initial attempt failed.
+pub fn start_workspace(
+    session_name: &str,
+    fresh: bool,
+    local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
+    session_lock: Option<crate::workspaces::SessionLock>,
+) -> App {
+    start_with_setup(
+        session_name,
+        fresh,
+        local_link,
+        session_lock,
+        true,
+        false,
+        |_| {},
+    )
 }
 
 /// Starts a local or named session for an explicit workspace operand. Its saved remote reopen is
@@ -49,7 +118,33 @@ pub fn start_without_reopen(
     local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
     session_lock: Option<crate::workspaces::SessionLock>,
 ) -> App {
-    start_with_setup(session_name, fresh, local_link, session_lock, false, |_| {})
+    start_with_setup(
+        session_name,
+        fresh,
+        local_link,
+        session_lock,
+        false,
+        true,
+        |_| {},
+    )
+}
+
+/// The workspace-switch counterpart of [`start_without_reopen`].
+pub fn start_workspace_without_reopen(
+    session_name: &str,
+    fresh: bool,
+    local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
+    session_lock: Option<crate::workspaces::SessionLock>,
+) -> App {
+    start_with_setup(
+        session_name,
+        fresh,
+        local_link,
+        session_lock,
+        false,
+        false,
+        |_| {},
+    )
 }
 
 #[cfg(test)]
@@ -59,7 +154,7 @@ pub(crate) fn start_for_test(
     session_lock: Option<crate::workspaces::SessionLock>,
     setup: impl FnOnce(&mut App),
 ) -> App {
-    start_with_setup(session_name, fresh, None, session_lock, true, setup)
+    start_with_setup(session_name, fresh, None, session_lock, true, true, setup)
 }
 
 #[cfg(test)]
@@ -69,7 +164,7 @@ pub(crate) fn start_without_reopen_for_test(
     session_lock: Option<crate::workspaces::SessionLock>,
     setup: impl FnOnce(&mut App),
 ) -> App {
-    start_with_setup(session_name, fresh, None, session_lock, false, setup)
+    start_with_setup(session_name, fresh, None, session_lock, false, true, setup)
 }
 
 fn start_with_setup(
@@ -78,10 +173,13 @@ fn start_with_setup(
     local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
     session_lock: Option<crate::workspaces::SessionLock>,
     restore_reopen: bool,
+    run_startup_migration: bool,
     setup: impl FnOnce(&mut App),
 ) -> App {
-    // First, so that every message from here on is in it.
-    let config_text = user_config_text();
+    // First, so that every message from here on is in the selected language. Only the process's
+    // initial start attempts compatibility migration; workspace switches merely apply config.
+    let config_text = configure_addons(run_startup_migration);
+    let saved_session = (!fresh).then(|| load_named_file(session_name));
     let language_notice = set_language(&config_text);
     let mut notice: Option<String> = None;
     let (mut keymap, preset_notice) = preset_keymap(&config_text);
@@ -113,7 +211,7 @@ fn start_with_setup(
     let mut app = if fresh {
         App::fresh(keymap, session_name)
     } else {
-        match load_named_file(session_name) {
+        match saved_session.expect("non-fresh startup loaded the saved session") {
             Ok(Some(mut file)) => match check_openable(&file, session_name) {
                 Ok(()) => {
                     reopen = file.reopen.clone();
@@ -439,9 +537,13 @@ fn load_named_file(name: &str) -> anyhow::Result<Option<SessionFile>> {
 impl App {
     /// Builds an app from a saved session.
     pub fn from_session(file: SessionFile, session_name: &str, keymap: Keymap) -> App {
-        let (ws, panes, docks, boxes) = restore_parts(file);
+        let (ws, panes, docks, boxes, unresolved_boxes, preserved_boxes, preserved_records) =
+            restore_parts(file);
         let mut app = App::assemble(ws, panes, docks, keymap, session_name.to_string());
         app.boxes = boxes;
+        app.unresolved_boxes = unresolved_boxes;
+        app.preserved_box_records = preserved_boxes;
+        app.preserved_session_records = preserved_records;
         app
     }
 
@@ -460,7 +562,8 @@ impl App {
         self.prepare_panes_to_close();
         self.file_web.retire_workspace();
         self.workspace_changed();
-        let (ws, mut panes, docks, boxes) = restore_parts(file);
+        let (ws, mut panes, docks, boxes, unresolved_boxes, preserved_boxes, preserved_records) =
+            restore_parts(file);
         App::attach_publication_hooks(&self.local_publication_gate, panes.values_mut());
         self.ws = ws;
         self.panes = panes;
@@ -469,6 +572,9 @@ impl App {
         // The boxes are the new session's: the old ones' pane ids may be others' now.
         self.modal = None;
         self.boxes = boxes;
+        self.unresolved_boxes = unresolved_boxes;
+        self.preserved_box_records = preserved_boxes;
+        self.preserved_session_records = preserved_records;
         self.zoomed = false;
     }
 
@@ -484,31 +590,52 @@ impl App {
             .panes
             .iter()
             .filter(|(id, _)| !preview_ids.contains(id))
-            .map(|(id, pane)| PaneRecord {
-                id: *id,
-                kind: pane.kind(),
-                // While a remote workspace is shown, the session keeps the local panes.
-                state: self
-                    .remote
-                    .local_state(*id)
-                    .unwrap_or_else(|| pane.save_state()),
+            .map(|(id, pane)| {
+                PaneRecord::new(
+                    *id,
+                    crate::addons::canonical_kind(pane.kind()),
+                    // While a remote workspace is shown, the session keeps the local panes.
+                    self.remote
+                        .local_state(*id)
+                        .unwrap_or_else(|| pane.save_state()),
+                )
             })
             .collect();
         let mut file = SessionFile::capture(&self.ws, Vec::new());
         for tab in &mut file.tabs {
             for id in &preview_ids {
                 if tab.layout.contains(*id) && !tab.layout.remove(*id) {
-                    records.push(PaneRecord {
-                        id: *id,
-                        kind: PaneKind::Editor,
-                        state: serde_json::Value::Null,
-                    });
+                    records.push(PaneRecord::new(
+                        *id,
+                        PaneKind::Editor,
+                        serde_json::Value::Null,
+                    ));
                 }
             }
             if !tab.layout.contains(tab.focus) {
                 if let Some(first) = tab.layout.pane_ids().first().copied() {
                     tab.focus = first;
                 }
+            }
+        }
+        let unresolved_box_panes: HashSet<PaneId> = self
+            .unresolved_boxes
+            .iter()
+            .flat_map(|record| record.layout.pane_ids())
+            .collect();
+        for record in &mut records {
+            if let Some(preserved) = self.preserved_session_records.get(&record.id) {
+                if preserved.kind == record.kind
+                    && (unresolved_box_panes.contains(&record.id)
+                        || !crate::panes::addon_pane_has_factory(&record.kind))
+                {
+                    *record = preserved.clone();
+                }
+            }
+        }
+        for (id, record) in &self.preserved_session_records {
+            if !records.iter().any(|item| item.id == *id) {
+                records.push(record.clone());
             }
         }
         records.sort_by_key(|r| r.id);
@@ -519,12 +646,24 @@ impl App {
         file.boxes = [Launcher::Db, Launcher::Mail]
             .into_iter()
             .filter_map(|launcher| {
-                self.boxes.get(&launcher).map(|area| BoxRecord {
-                    name: launcher.label().to_string(),
-                    layout: area.layout.clone(),
-                    focus: area.focus,
+                self.boxes.get(&launcher).map(|area| {
+                    let mut record = self
+                        .preserved_box_records
+                        .get(&launcher)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            BoxRecord::new(
+                                launcher.label().to_string(),
+                                area.layout.clone(),
+                                area.focus,
+                            )
+                        });
+                    record.layout = area.layout.clone();
+                    record.focus = area.focus;
+                    record
                 })
             })
+            .chain(self.unresolved_boxes.iter().cloned())
             .collect();
         file
     }
@@ -600,11 +739,68 @@ type Restored = (
     HashMap<PaneId, Box<dyn Pane>>,
     DockPanes,
     HashMap<Launcher, BoxArea>,
+    Vec<BoxRecord>,
+    HashMap<Launcher, BoxRecord>,
+    HashMap<PaneId, PaneRecord>,
 );
+
+#[cfg(test)]
+pub(crate) fn box_has_unavailable_panes(record: &BoxRecord, panes: &[PaneRecord]) -> bool {
+    record.layout.pane_ids().into_iter().any(|id| {
+        let Some(pane) = panes.iter().find(|pane| pane.id == id) else {
+            return true;
+        };
+        let kind = crate::addons::canonical_kind(pane.kind.clone());
+        match record.name.as_str() {
+            "mail" => {
+                !(matches!(
+                    &kind,
+                    PaneKind::Addon { addon, view }
+                        if addon.as_str() == "mail"
+                            && matches!(view.as_str(), "main" | "panel")
+                ) && crate::panes::addon_pane_has_factory(&kind))
+            }
+            "db" => !matches!(kind, PaneKind::Sql | PaneKind::SqlPanel),
+            _ => true,
+        }
+    })
+}
 
 fn restore_parts(mut file: SessionFile) -> Restored {
     let saved_boxes = std::mem::take(&mut file.boxes);
+    let unresolved_boxes: Vec<BoxRecord> = saved_boxes
+        .iter()
+        .filter(|record| !matches!(record.name.as_str(), "db" | "mail"))
+        .cloned()
+        .collect();
+    let mut preserved_boxes: HashMap<Launcher, BoxRecord> = HashMap::new();
+    for record in &saved_boxes {
+        if let Some(launcher @ (Launcher::Db | Launcher::Mail)) = Launcher::from_label(&record.name)
+        {
+            preserved_boxes
+                .entry(launcher)
+                .or_insert_with(|| record.clone());
+        }
+    }
+    let unresolved_box_panes: HashSet<PaneId> = unresolved_boxes
+        .iter()
+        .flat_map(|record| record.layout.pane_ids())
+        .collect();
     let (mut ws, records) = file.into_parts();
+    let preserved_records: HashMap<PaneId, PaneRecord> = records
+        .iter()
+        .filter_map(|record| {
+            let kind = crate::addons::canonical_kind(record.kind.clone());
+            (unresolved_box_panes.contains(&record.id)
+                || matches!(kind, PaneKind::Addon { .. })
+                    && !crate::panes::addon_pane_has_factory(&kind))
+            .then(|| {
+                let mut preserved = record.clone();
+                preserved.kind = kind;
+                (record.id, preserved)
+            })
+        })
+        .collect();
     // Tabs robotou no longer has (office, mail); their panes go with the unused ones below.
     // The mail panel is in the Mail box now.
     ws.drop_retired_tabs();
@@ -616,7 +812,15 @@ fn restore_parts(mut file: SessionFile) -> Restored {
         .into_iter()
         .filter(|id| {
             let mut found = records.iter();
-            found.any(|r| r.id == *id && r.kind == PaneKind::Mail)
+            found.any(|r| {
+                r.id == *id
+                    && (r.kind == PaneKind::Mail
+                        || matches!(
+                            &r.kind,
+                            PaneKind::Addon { addon, view }
+                                if addon.as_str() == "mail" && view.as_str() == "main"
+                        ))
+            })
         })
         .collect();
     for id in mail.iter().skip(1) {
@@ -635,7 +839,12 @@ fn restore_parts(mut file: SessionFile) -> Restored {
         files: dock_id(&records, DockKind::Files.pane_kind(), &mut ws, &mut panes),
         git: dock_id(&records, DockKind::Git.pane_kind(), &mut ws, &mut panes),
         db: dock_id(&records, PaneKind::SqlPanel, &mut ws, &mut panes),
-        mail: dock_id(&records, PaneKind::MailPanel, &mut ws, &mut panes),
+        mail: addon_dock_id(
+            &records,
+            &crate::addons::mail_kind("panel"),
+            &mut ws,
+            &mut panes,
+        ),
         terminal: dock_id(
             &records,
             DockKind::Terminal.pane_kind(),
@@ -650,13 +859,69 @@ fn restore_parts(mut file: SessionFile) -> Restored {
     let mut boxes = HashMap::new();
     for (launcher, kind, panel, most) in [
         (Launcher::Db, PaneKind::Sql, docks.db, usize::MAX),
-        (Launcher::Mail, PaneKind::Mail, docks.mail, 1),
+        (
+            Launcher::Mail,
+            crate::addons::mail_kind("main"),
+            docks.mail,
+            1,
+        ),
     ] {
-        let saved = saved_boxes.iter().find(|b| b.name == launcher.label());
-        let moved = take_box_panes(&mut ws, &mut panes, &kind, saved, most);
+        let matching: Vec<&BoxRecord> = saved_boxes
+            .iter()
+            .filter(|record| record.name == launcher.label())
+            .collect();
+        if let Some(saved) = matching.first() {
+            // Keep the saved box layout authoritative, while still folding retired SQL/Mail tabs
+            // out of the workspace. If the box had no live main/console, the migrated pane joins
+            // this same recognized box.
+            let moved = take_box_panes(&mut ws, &mut panes, &kind, Some(saved), most);
+            for id in saved.layout.pane_ids() {
+                panes.entry(id).or_insert_with(|| {
+                    make_pane(
+                        &PaneKind::Placeholder("empty".into()),
+                        &serde_json::Value::Null,
+                    )
+                });
+            }
+            let mut area = BoxArea {
+                layout: saved.layout.clone(),
+                focus: saved.focus,
+            };
+            if !area.layout.contains(area.focus) {
+                if let Some(first) = area.layout.pane_ids().first().copied() {
+                    area.focus = first;
+                }
+            }
+            for id in moved {
+                if !area.layout.contains(id) {
+                    if let Some(anchor) = area.layout.pane_ids().first().copied() {
+                        area.layout.stack_onto(anchor, id);
+                    }
+                }
+            }
+            // Old buggy captures could contain duplicate recognized boxes. Fold every additional
+            // pane into the one live box rather than restoring an ambiguous opaque duplicate.
+            for duplicate in matching.iter().skip(1) {
+                for id in duplicate.layout.pane_ids() {
+                    panes.entry(id).or_insert_with(|| {
+                        make_pane(
+                            &PaneKind::Placeholder("empty".into()),
+                            &serde_json::Value::Null,
+                        )
+                    });
+                    if !area.layout.contains(id) {
+                        if let Some(anchor) = area.layout.pane_ids().first().copied() {
+                            area.layout.stack_onto(anchor, id);
+                        }
+                    }
+                }
+            }
+            boxes.insert(launcher, area);
+            continue;
+        }
+        let moved = take_box_panes(&mut ws, &mut panes, &kind, None, most);
         if !moved.is_empty() {
-            let focus = saved.map_or(moved[0], |b| b.focus);
-            boxes.insert(launcher, BoxArea::beside(panel, &moved, focus));
+            boxes.insert(launcher, BoxArea::beside(panel, &moved, moved[0]));
         }
     }
 
@@ -689,7 +954,15 @@ fn restore_parts(mut file: SessionFile) -> Restored {
         .chain(boxes.values().flat_map(BoxArea::pane_ids))
         .collect();
     panes.retain(|id, _| live.contains(id));
-    (ws, panes, docks, boxes)
+    (
+        ws,
+        panes,
+        docks,
+        boxes,
+        unresolved_boxes,
+        preserved_boxes,
+        preserved_records,
+    )
 }
 
 /// The panes of `kind` (at most `most`) for a launcher's box: those its saved box had, then those
@@ -702,7 +975,9 @@ fn take_box_panes(
     most: usize,
 ) -> Vec<PaneId> {
     let is_kind = |panes: &HashMap<PaneId, Box<dyn Pane>>, id: &PaneId| {
-        panes.get(id).is_some_and(|p| p.kind() == *kind)
+        panes
+            .get(id)
+            .is_some_and(|p| crate::addons::canonical_kind(p.kind()) == *kind)
     };
     let mut found: Vec<PaneId> = saved
         .map(|b| b.layout.pane_ids())
@@ -731,6 +1006,27 @@ fn take_box_panes(
         }
     }
     found
+}
+
+fn addon_dock_id(
+    records: &[PaneRecord],
+    pane_kind: &PaneKind,
+    ws: &mut Workspace,
+    panes: &mut HashMap<PaneId, Box<dyn Pane>>,
+) -> PaneId {
+    if let Some(record) = records.iter().find(|record| {
+        record.kind == *pane_kind
+            || matches!(
+                (&record.kind, pane_kind),
+                (PaneKind::MailPanel, PaneKind::Addon { addon, view })
+                    if addon.as_str() == "mail" && view.as_str() == "panel"
+            )
+    }) {
+        return record.id;
+    }
+    let id = ws.alloc_pane_id();
+    panes.insert(id, make_pane(pane_kind, &serde_json::Value::Null));
+    id
 }
 
 fn dock_id(

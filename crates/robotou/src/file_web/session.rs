@@ -3,8 +3,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use robotou_core::capability::random_text;
 use robotou_core::DocumentRef;
-use robotou_mail::oauth::random_text;
 
 /// Workspace incarnation pinned by a preview. A workspace switch issues a new value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

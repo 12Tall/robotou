@@ -12,12 +12,15 @@ ignore.workspace = true
 notify.workspace = true
 regex.workspace = true
 ratatui.workspace = true
+robotou-addon-api = { path = "../robotou-addon-api" }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 directories.workspace = true
 nucleo-matcher.workspace = true
 thiserror.workspace = true
+base64 = "0.22"
+getrandom = "0.2"
 unicode-width.workspace = true
 sys-locale.workspace = true
 

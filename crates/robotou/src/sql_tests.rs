@@ -139,6 +139,92 @@ fn closing_a_console_with_a_draft_asks_first() {
     assert!(!app.panes.contains_key(&console));
 }
 
+#[test]
+fn closing_last_console_replaces_it_in_place_and_round_trips_every_layout() {
+    use robotou_core::layout::{Layout, SplitDir};
+    use robotou_core::session::{BoxRecord, PaneRecord};
+    use robotou_core::PaneId;
+
+    for case in ["default", "custom-ratio", "panel-less", "opaque-stack"] {
+        let mut file = App::new_default().capture();
+        file.boxes.retain(|record| record.name != "db");
+        let panel = file
+            .panes
+            .iter()
+            .find(|record| record.kind == PaneKind::SqlPanel)
+            .unwrap()
+            .id;
+        let console = PaneId(file.next_pane + 700);
+        file.panes.push(PaneRecord::new(
+            console,
+            PaneKind::Sql,
+            serde_json::Value::Null,
+        ));
+
+        let mut layout = match case {
+            "panel-less" => Layout::leaf(console),
+            _ => {
+                let mut layout = Layout::leaf(panel);
+                assert!(layout.split(panel, SplitDir::Right, console));
+                layout
+            }
+        };
+        match case {
+            "default" => assert!(layout.set_ratio_at(&[], 0.3)),
+            "custom-ratio" => assert!(layout.set_ratio_at(&[], 0.43)),
+            "opaque-stack" => {
+                assert!(layout.set_ratio_at(&[], 0.64));
+                let opaque = PaneId(file.next_pane + 701);
+                let kind = PaneKind::Addon {
+                    addon: robotou_addon_api::AddonId::new("future-db").unwrap(),
+                    view: robotou_addon_api::ViewId::new("opaque-stack").unwrap(),
+                };
+                file.panes.push(PaneRecord::new(
+                    opaque,
+                    kind,
+                    serde_json::json!({"opaque":"kept"}),
+                ));
+                assert!(layout.stack_onto(console, opaque));
+                assert!(layout.show(console));
+            }
+            "panel-less" => {}
+            _ => unreachable!(),
+        }
+        file.boxes
+            .push(BoxRecord::new("db".into(), layout.clone(), console));
+
+        let mut app = App::from_session(file, case, Keymap::defaults());
+        app.open_modal(Launcher::Db);
+        app.focus_pane(console);
+        app.execute("pane.close", Vec::new()).unwrap();
+        assert!(!app.panes.contains_key(&console), "{case}");
+        let replacement = app.boxes[&Launcher::Db]
+            .pane_ids()
+            .into_iter()
+            .find(|id| app.panes[id].kind() == PaneKind::Sql)
+            .unwrap();
+        let mut expected = layout;
+        assert!(expected.replace(console, replacement));
+        let area = &app.boxes[&Launcher::Db];
+        assert_eq!(area.layout, expected, "{case}");
+        assert_eq!(area.focus, replacement, "{case}");
+        assert_eq!(app.focused_id(), replacement, "{case}");
+
+        let captured = app.capture();
+        let saved = captured
+            .boxes
+            .iter()
+            .find(|record| record.name == "db")
+            .unwrap();
+        assert_eq!(saved.layout, expected, "capture {case}");
+        assert_eq!(saved.focus, replacement, "capture {case}");
+        let restored = App::from_session(captured, "db-restored", Keymap::defaults());
+        let restored_area = &restored.boxes[&Launcher::Db];
+        assert_eq!(restored_area.layout, expected, "restore {case}");
+        assert_eq!(restored_area.focus, replacement, "restore {case}");
+    }
+}
+
 /// Records the agent answers broadcast to it.
 struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<(bool, String)>>>);
 

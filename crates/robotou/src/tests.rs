@@ -4490,6 +4490,1122 @@ fn mail_is_a_box_with_the_panel_beside_one_mail_pane() {
 }
 
 #[test]
+fn addon_launcher_palette_menu_and_settings_use_the_same_descriptor() {
+    crate::addons::set_runtime_enabled("mail", true).unwrap();
+    let mut app = App::new_default();
+    let descriptor = crate::addons::descriptors()
+        .into_iter()
+        .find(|descriptor| descriptor.id.as_str() == "mail")
+        .unwrap();
+    let launcher = &descriptor.launchers[0];
+    assert_eq!(
+        app.registry.get(launcher.command).unwrap().title,
+        launcher.description
+    );
+
+    draw(&mut app);
+    assert!(app.hitmap.entries.iter().any(|(_, hit)| matches!(
+        hit,
+        Hit::AddonLauncher { addon, launcher }
+            if addon == "mail" && launcher == "mail"
+    )));
+
+    app.open_menu(2);
+    let Mode::Context(menu) = &app.mode else {
+        panic!("View menu did not open")
+    };
+    assert!(menu
+        .items
+        .iter()
+        .any(|item| { item.label == launcher.title && item.command.as_str() == launcher.command }));
+
+    let form = crate::panes::settings::form::Form::new("[addons.mail]\nenabled = true\n");
+    assert!(form.rows.iter().any(|row| matches!(
+        row,
+        crate::panes::settings::form::Row::Field(field)
+            if field.label == descriptor.title && field.on
+    )));
+    assert!(form.rows.iter().any(|row| matches!(
+        row,
+        crate::panes::settings::form::Row::Button(title, _, _)
+            if *title == descriptor.settings[0].title
+    )));
+}
+
+#[test]
+fn mail_off_toggle_keeps_dirty_composer_and_running_services_until_restart() {
+    crate::addons::set_runtime_enabled("mail", true).unwrap();
+    let mut app = App::new_default();
+    let mail = app.docks.mail;
+    app.panes.insert(
+        mail,
+        Box::new(crate::panes::mail::MailPane::composing_for_test()),
+    );
+    let constructions = crate::panes::mail::constructions();
+    assert_eq!(app.panes[&mail].unsaved_files(), ["new message"]);
+
+    app.execute(
+        "addons.configure",
+        vec!["[addons.mail]\nenabled = true\n".into()],
+    )
+    .unwrap();
+    assert_eq!(crate::panes::mail::constructions(), constructions);
+    assert_eq!(app.panes[&mail].unsaved_files(), ["new message"]);
+
+    app.execute(
+        "addons.configure",
+        vec!["[addons.mail]\nenabled = false\n".into()],
+    )
+    .unwrap();
+
+    assert!(crate::addons::is_enabled("mail"));
+    assert_eq!(crate::panes::mail::constructions(), constructions);
+    assert_eq!(app.panes[&mail].unsaved_files(), ["new message"]);
+    assert_eq!(app.panes[&mail].kind(), PaneKind::Mail);
+}
+
+#[test]
+fn addon_enable_prompts_translate_descriptor_display_text() {
+    for (lang, translated) in [
+        (robotou_core::i18n::Lang::ZhCn, "邮件"),
+        (robotou_core::i18n::Lang::Ja, "メール"),
+    ] {
+        robotou_core::i18n::with_lang(lang, || {
+            crate::addons::set_runtime_enabled("mail", false).unwrap();
+            let mut app = App::new_default();
+            app.execute("addon.launch", vec!["mail".into(), "mail".into()])
+                .unwrap();
+            let asked = crate::confirm::asked(&app);
+            assert!(asked.contains(translated), "{asked}");
+            assert!(!asked.contains("Enable add-on Mail?"), "{asked}");
+        });
+    }
+}
+
+#[test]
+fn disabled_mail_uses_inert_opaque_panes_and_reenables_without_losing_state() {
+    crate::addons::set_runtime_enabled("mail", false).unwrap();
+    let before = crate::panes::mail::constructions();
+    let mut app = App::new_default();
+    assert_eq!(crate::panes::mail::constructions(), before);
+    assert_eq!(
+        app.panes[&app.docks.mail].kind(),
+        crate::addons::mail_kind("panel")
+    );
+
+    // Showing the disabled TUI pane and asking it for Web Mail are inert: no Mail pane (and thus
+    // no worker, remembered-secret recall, or loopback server owner) is constructed.
+    app.open_modal(Launcher::Mail);
+    let panel = app.docks.mail;
+    let mut ctx = robotou_core::Ctx::new();
+    assert!(!app
+        .panes
+        .get_mut(&panel)
+        .unwrap()
+        .run_command("mail.web", &[], &mut ctx));
+    assert!(ctx.take_requests().is_empty());
+    assert_eq!(crate::panes::mail::constructions(), before);
+
+    // OTP remains independent of Mail enablement.
+    app.execute("otp.open", Vec::new()).unwrap();
+    assert_eq!(app.panes[&app.focused_id()].kind(), PaneKind::Otp);
+
+    let saved = app.capture();
+    let mail = saved
+        .panes
+        .iter()
+        .find(|record| record.id == app.docks.mail)
+        .unwrap();
+    assert_eq!(mail.kind, crate::addons::mail_kind("panel"));
+
+    crate::addons::set_runtime_enabled("mail", true).unwrap();
+    app.reconcile_addon_panes();
+    assert_eq!(app.panes[&app.docks.mail].kind(), PaneKind::MailPanel);
+}
+
+#[cfg(feature = "mail")]
+#[test]
+fn mail_compatibility_migration_uses_real_isolated_start_save_restart_sequences() {
+    const CHILD: &str = "ROBOTOU_MAIL_MIGRATION_SEQUENCE";
+    if let Some(scenario) = std::env::var_os(CHILD) {
+        let scenario = scenario.to_string_lossy();
+        crate::addons::set_runtime_enabled("mail", false).unwrap();
+        const SESSION: &str = "mail-migration";
+        let config_path = robotou_core::config::config_path().unwrap();
+        let vault_path = crate::panes::mail::vault_path().unwrap();
+        let write_config = |text: &str| {
+            std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+            std::fs::write(&config_path, text).unwrap();
+        };
+        let create_vault = || {
+            std::fs::create_dir_all(vault_path.parent().unwrap()).unwrap();
+            std::fs::write(&vault_path, "contents-are-never-read").unwrap();
+        };
+        let write_session = |name: &str| {
+            let path = robotou_core::session::session_path(name).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "contents are deliberately not parsed").unwrap();
+        };
+        match scenario.as_ref() {
+            "config-only" => write_config("# existing profile\n"),
+            "session-only" => write_session("other-session"),
+            "vault-only" => create_vault(),
+            "explicit-false" => {
+                create_vault();
+                write_config("[addons.mail]\nenabled = false\n");
+            }
+            "no-mail-first" => write_config(
+                &crate::addons::migrate_legacy_mail("# existing profile\n", true).unwrap(),
+            ),
+            "new-profile" | "reset" => {}
+            other => panic!("unknown scenario {other}"),
+        }
+
+        let start_and_save = || {
+            let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(SESSION).unwrap();
+            let app = crate::persist::start(SESSION, false, None, Some(lock));
+            let enabled = crate::addons::is_enabled("mail");
+            app.save_now().unwrap();
+            drop(app);
+            enabled
+        };
+        let first_enabled = start_and_save();
+        let first = std::fs::read_to_string(&config_path).unwrap();
+        match scenario.as_ref() {
+            "new-profile" | "reset" => {
+                assert!(!first_enabled, "{first}");
+                assert!(crate::addons::legacy_mail_migration_done(&first).unwrap());
+                assert!(!crate::addons::has_explicit(&first, "mail"));
+            }
+            "explicit-false" => {
+                assert!(!first_enabled, "{first}");
+                assert_eq!(first, "[addons.mail]\nenabled = false\n");
+            }
+            _ => {
+                assert!(first_enabled, "{first}");
+                assert!(crate::addons::legacy_mail_migration_done(&first).unwrap());
+                assert!(first.contains("enabled = true"), "{first}");
+            }
+        }
+        if scenario == "reset" {
+            crate::addons::persist_enablement("mail", true).unwrap();
+            create_vault();
+            let enabled = std::fs::read_to_string(&config_path).unwrap();
+            let reset = crate::panes::settings::form::apply(
+                &enabled,
+                &crate::panes::settings::form::Change::Remove(vec![
+                    crate::panes::settings::form::Seg::Key("addons".into()),
+                    crate::panes::settings::form::Seg::Key("mail".into()),
+                    crate::panes::settings::form::Seg::Key("enabled".into()),
+                ]),
+            )
+            .unwrap();
+            write_config(&reset);
+        }
+        let restarted_enabled = start_and_save();
+        let restarted = std::fs::read_to_string(config_path).unwrap();
+        if matches!(
+            scenario.as_ref(),
+            "new-profile" | "reset" | "explicit-false"
+        ) {
+            assert!(!restarted_enabled, "{restarted}");
+        } else {
+            assert!(restarted_enabled, "{restarted}");
+        }
+        if scenario == "reset" {
+            assert!(crate::addons::legacy_mail_migration_done(&restarted).unwrap());
+            assert!(!crate::addons::has_explicit(&restarted, "mail"));
+        }
+        return;
+    }
+
+    for scenario in [
+        "new-profile",
+        "config-only",
+        "session-only",
+        "vault-only",
+        "no-mail-first",
+        "explicit-false",
+        "reset",
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("tests::mail_compatibility_migration_uses_real_isolated_start_save_restart_sequences")
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, scenario)
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "migration scenario {scenario} ended {status}"
+        );
+    }
+}
+
+#[cfg(feature = "mail")]
+#[test]
+fn failed_initial_mail_migration_is_not_retried_by_a_workspace_switch() {
+    const STAGE: &str = "ROBOTOU_MAIL_MIGRATION_ONCE_STAGE";
+    if let Some(stage) = std::env::var_os(STAGE) {
+        crate::addons::set_runtime_enabled("mail", false).unwrap();
+        let config_path = robotou_core::config::config_path().unwrap();
+        let data_dir = robotou_core::config::data_dir().unwrap();
+        let sessions = data_dir.join("sessions");
+        let vault = data_dir.join("mail").join("accounts.json");
+        match stage.to_string_lossy().as_ref() {
+            "initial-and-switch" => {
+                std::fs::create_dir_all(&data_dir).unwrap();
+                std::fs::write(&sessions, "not a directory").unwrap();
+                let initial = crate::persist::start("initial", true, None, None);
+                assert!(!crate::addons::is_enabled("mail"));
+                assert!(!config_path.exists());
+                drop(initial);
+
+                std::fs::remove_file(&sessions).unwrap();
+                std::fs::create_dir_all(vault.parent().unwrap()).unwrap();
+                std::fs::write(&vault, "contents-are-never-read").unwrap();
+                let switched = crate::persist::start_workspace("switched", true, None, None);
+                assert!(!crate::addons::is_enabled("mail"));
+                assert!(!config_path.exists());
+                drop(switched);
+            }
+            "cold-restart" => {
+                let restarted = crate::persist::start("restarted", true, None, None);
+                assert!(crate::addons::is_enabled("mail"));
+                let config = std::fs::read_to_string(config_path).unwrap();
+                assert!(crate::addons::legacy_mail_migration_done(&config).unwrap());
+                assert!(config.contains("enabled = true"), "{config}");
+                drop(restarted);
+            }
+            other => panic!("unknown migration-once stage {other}"),
+        }
+        return;
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    for stage in ["initial-and-switch", "cold-restart"] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("tests::failed_initial_mail_migration_is_not_retried_by_a_workspace_switch")
+            .args(["--exact", "--nocapture"])
+            .env(STAGE, stage)
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "migration-once stage {stage} ended {status}"
+        );
+    }
+}
+
+#[cfg(not(feature = "mail"))]
+#[test]
+fn missing_mail_build_records_the_same_existing_profile_decision() {
+    const CHILD: &str = "ROBOTOU_NO_MAIL_PROFILE_MIGRATION";
+    if std::env::var_os(CHILD).is_some() {
+        let vault = robotou_core::config::data_dir()
+            .unwrap()
+            .join("mail")
+            .join("accounts.json");
+        std::fs::create_dir_all(vault.parent().unwrap()).unwrap();
+        std::fs::write(vault, "contents-are-never-read").unwrap();
+        let (_, lock) = crate::workspaces::SessionLock::acquire_resolved("no-mail").unwrap();
+        let app = crate::persist::start("no-mail", false, None, Some(lock));
+        app.save_now().unwrap();
+        let config = crate::persist::user_config_text();
+        assert!(crate::addons::legacy_mail_migration_done(&config).unwrap());
+        assert!(config.contains("enabled = true"), "{config}");
+        assert_eq!(
+            app.panes[&app.docks.mail].kind(),
+            crate::addons::mail_kind("panel")
+        );
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("tests::missing_mail_build_records_the_same_existing_profile_decision")
+        .args(["--exact", "--nocapture"])
+        .env(CHILD, "1")
+        .env(robotou_core::config::HOME_ENV, home.path())
+        .status()
+        .unwrap();
+    assert!(status.success(), "no-Mail migration child ended {status}");
+}
+
+#[test]
+fn legacy_and_unknown_addon_session_records_restore_without_data_loss() {
+    let app = App::new_default();
+    let id = app.focused_id();
+    let mut legacy = app.capture();
+    let record = legacy
+        .panes
+        .iter_mut()
+        .find(|record| record.id == id)
+        .unwrap();
+    record.kind = PaneKind::Mail;
+    record.state = serde_json::json!({"account":"legacy@example.test","folder":"INBOX"});
+
+    crate::addons::set_runtime_enabled("mail", true).unwrap();
+    let enabled = App::from_session(legacy.clone(), "legacy-enabled", Keymap::defaults());
+    assert!(enabled
+        .panes
+        .values()
+        .any(|pane| pane.kind() == PaneKind::Mail));
+
+    crate::addons::set_runtime_enabled("mail", false).unwrap();
+    let disabled = App::from_session(legacy, "legacy-disabled", Keymap::defaults());
+    let restored = disabled.panes.get(&id).unwrap();
+    assert_eq!(restored.kind(), crate::addons::mail_kind("main"));
+    assert_eq!(
+        restored.save_state(),
+        serde_json::json!({"account":"legacy@example.test","folder":"INBOX"})
+    );
+
+    let unknown_kind = PaneKind::Addon {
+        addon: robotou_addon_api::AddonId::new("future-mail").unwrap(),
+        view: robotou_addon_api::ViewId::new("inbox.v9").unwrap(),
+    };
+    let unknown_state = serde_json::json!({"opaque":[1,"two",{"three":true}]});
+    let ordinary = App::new_default();
+    let unknown_id = ordinary.focused_id();
+    let mut unknown = ordinary.capture();
+    let record = unknown
+        .panes
+        .iter_mut()
+        .find(|record| record.id == unknown_id)
+        .unwrap();
+    record.kind = unknown_kind.clone();
+    record.state = unknown_state.clone();
+    let round_trip = App::from_session(unknown, "unknown-addon", Keymap::defaults()).capture();
+    let record = round_trip
+        .panes
+        .iter()
+        .find(|record| record.id == unknown_id)
+        .unwrap();
+    assert_eq!(record.kind, unknown_kind);
+    assert_eq!(record.state, unknown_state);
+
+    crate::addons::set_runtime_enabled("mail", true).unwrap();
+}
+
+#[test]
+fn unknown_addon_box_and_unavailable_panes_restore_capture_opaque_json_bytes() {
+    let base = App::new_default();
+    let mut file = base.capture();
+    file.boxes.retain(|record| record.name != "mail");
+    let unknown_id = robotou_core::PaneId(file.next_pane + 100);
+    let settings_id = robotou_core::PaneId(file.next_pane + 101);
+    let disabled_id = robotou_core::PaneId(file.next_pane + 102);
+    let unknown_kind = PaneKind::Addon {
+        addon: robotou_addon_api::AddonId::new("future-addon").unwrap(),
+        view: robotou_addon_api::ViewId::new("main.v9").unwrap(),
+    };
+    let settings_kind = crate::addons::mail_kind("settings");
+    let disabled_kind = crate::addons::mail_kind("main");
+    for (id, kind, marker) in [
+        (unknown_id, unknown_kind.clone(), "UNKNOWN_OPAQUE"),
+        (settings_id, settings_kind.clone(), "SETTINGS_OPAQUE"),
+        (disabled_id, disabled_kind.clone(), "DISABLED_OPAQUE"),
+    ] {
+        file.panes.push(robotou_core::session::PaneRecord::new(
+            id,
+            kind,
+            serde_json::json!({"marker":marker}),
+        ));
+    }
+    file.tabs.push(robotou_core::workspace::Tab::new(
+        "disabled-mail",
+        disabled_id,
+    ));
+    let unknown_box = robotou_core::session::BoxRecord::new(
+        "future-launcher".into(),
+        robotou_core::layout::Layout::leaf(unknown_id),
+        unknown_id,
+    );
+    let unknown_box_json = serde_json::to_string(&unknown_box).unwrap();
+    file.boxes.push(unknown_box);
+    let mut mail_layout = robotou_core::layout::Layout::leaf(settings_id);
+    assert!(mail_layout.stack_onto(settings_id, disabled_id));
+    let mail_box = robotou_core::session::BoxRecord::new("mail".into(), mail_layout, settings_id);
+    let mail_box_json = serde_json::to_string(&mail_box).unwrap();
+    file.boxes.push(mail_box);
+    let canonical = serde_json::to_string(&file).unwrap();
+    let unknown_state = r#"{ "z":1e+02, "escaped":"\\u0061", "order":[3,2,1] }"#;
+    let settings_state = r#"[ 4, 3, {"future":true} ]"#;
+    let disabled_state = r#"{ "folder":"INBOX", "future":9e-01 }"#;
+    let pane_future = r#"[ 9, {"b":2,"a":1} ]"#;
+    let box_future = r#"{ "version":9e+00, "values":[3, 2, 1] }"#;
+    let mail_box_future = r#"[ {"mail":true}, 7e+00 ]"#;
+    let mut input = canonical.replace(
+        &unknown_box_json,
+        &format!(
+            "{},\"box_future\":{box_future}}}",
+            unknown_box_json.strip_suffix('}').unwrap()
+        ),
+    );
+    input = input.replace(
+        &mail_box_json,
+        &format!(
+            "{},\"mail_box_future\":{mail_box_future}}}",
+            mail_box_json.strip_suffix('}').unwrap()
+        ),
+    );
+    for (marker, state) in [
+        ("UNKNOWN_OPAQUE", unknown_state),
+        ("SETTINGS_OPAQUE", settings_state),
+        ("DISABLED_OPAQUE", disabled_state),
+    ] {
+        input = input.replacen(
+            &format!(r#""state":{{"marker":"{marker}"}}"#),
+            &format!(r#""state":{state},"future_field":{pane_future}"#),
+            1,
+        );
+    }
+    assert_ne!(input, canonical);
+
+    crate::addons::set_runtime_enabled("mail", false).unwrap();
+    let loaded: robotou_core::session::SessionFile = serde_json::from_str(&input).unwrap();
+    let loaded_mail = loaded
+        .boxes
+        .iter()
+        .find(|record| record.name == "mail")
+        .unwrap();
+    assert!(loaded_mail.layout.contains(settings_id));
+    assert!(!crate::panes::addon_pane_has_factory(&settings_kind));
+    assert!(crate::persist::box_has_unavailable_panes(
+        loaded_mail,
+        &loaded.panes
+    ));
+    let loaded_mail_ids = loaded_mail.layout.pane_ids();
+    let app = App::from_session(loaded, "future", Keymap::defaults());
+    assert!(!app.panes.contains_key(&unknown_id));
+    assert_eq!(app.panes[&settings_id].kind(), settings_kind);
+    assert_eq!(app.panes[&disabled_id].kind(), disabled_kind);
+    assert_eq!(
+        app.boxes.get(&Launcher::Mail).unwrap().layout.pane_ids(),
+        loaded_mail_ids
+    );
+    let captured = app.capture();
+    let unknown_box = captured
+        .boxes
+        .iter()
+        .find(|record| record.name == "future-launcher")
+        .unwrap();
+    assert!(unknown_box.has_opaque_json());
+    assert!(unknown_box.layout.contains(unknown_id));
+    let preserved_mail_box = captured
+        .boxes
+        .iter()
+        .find(|record| record.name == "mail")
+        .unwrap();
+    assert!(
+        preserved_mail_box.has_opaque_json(),
+        "captured boxes: {}",
+        serde_json::to_string(&captured.boxes).unwrap()
+    );
+    assert!(preserved_mail_box.layout.contains(settings_id));
+    assert!(preserved_mail_box.layout.contains(disabled_id));
+    assert_eq!(preserved_mail_box.focus, settings_id);
+    for (id, kind) in [
+        (unknown_id, unknown_kind),
+        (settings_id, settings_kind),
+        (disabled_id, disabled_kind),
+    ] {
+        let record = captured
+            .panes
+            .iter()
+            .find(|record| record.id == id)
+            .unwrap();
+        assert_eq!(record.kind, kind);
+        assert!(record.has_opaque_json());
+    }
+    let output = serde_json::to_string(&captured).unwrap();
+    for raw in [
+        unknown_state,
+        settings_state,
+        disabled_state,
+        pane_future,
+        box_future,
+        mail_box_future,
+    ] {
+        assert!(output.contains(raw), "missing {raw} in {output}");
+    }
+    let repeated = App::from_session(
+        serde_json::from_str(&output).unwrap(),
+        "future-repeated",
+        Keymap::defaults(),
+    )
+    .capture();
+    let repeated_output = serde_json::to_string(&repeated).unwrap();
+    for raw in [settings_state, disabled_state, pane_future, mail_box_future] {
+        assert!(
+            repeated_output.contains(raw),
+            "missing {raw} after repeated capture in {repeated_output}"
+        );
+    }
+    let repeated_mail = repeated
+        .boxes
+        .iter()
+        .find(|record| record.name == "mail")
+        .unwrap();
+    assert!(repeated_mail.layout.contains(settings_id));
+    assert!(repeated_mail.layout.contains(disabled_id));
+    assert_eq!(repeated_mail.focus, settings_id);
+    crate::addons::set_runtime_enabled("mail", true).unwrap();
+}
+
+#[test]
+fn unavailable_view_only_inside_mail_box_survives_repeated_capture() {
+    let mut file = App::new_default().capture();
+    file.boxes.retain(|record| record.name != "mail");
+    let settings_id = robotou_core::PaneId(file.next_pane + 200);
+    file.panes.push(robotou_core::session::PaneRecord::new(
+        settings_id,
+        crate::addons::mail_kind("settings"),
+        serde_json::json!({"marker":"MAIL_BOX_ONLY"}),
+    ));
+    let record = robotou_core::session::BoxRecord::new(
+        "mail".into(),
+        robotou_core::layout::Layout::leaf(settings_id),
+        settings_id,
+    );
+    let box_json = serde_json::to_string(&record).unwrap();
+    file.boxes.push(record);
+    let canonical = serde_json::to_string(&file).unwrap();
+    let raw_state = r#"{ "only":true, "number":8e-01 }"#;
+    let raw_box = r#"{ "future":"kept", "n":6e+00 }"#;
+    let input = canonical
+        .replace(
+            r#""state":{"marker":"MAIL_BOX_ONLY"}"#,
+            &format!(r#""state":{raw_state}"#),
+        )
+        .replace(
+            &box_json,
+            &format!(
+                "{},\"mail_only_future\":{raw_box}}}",
+                box_json.strip_suffix('}').unwrap()
+            ),
+        );
+    let mut current: robotou_core::session::SessionFile = serde_json::from_str(&input).unwrap();
+    for round in 0..2 {
+        current = App::from_session(current, "mail-box-only", Keymap::defaults()).capture();
+        let saved = current
+            .boxes
+            .iter()
+            .find(|record| record.name == "mail")
+            .unwrap();
+        assert!(saved.layout.contains(settings_id), "round {round}");
+        assert_eq!(saved.focus, settings_id, "round {round}");
+        let output = serde_json::to_string(&current).unwrap();
+        assert!(output.contains(raw_state), "round {round}: {output}");
+        assert!(output.contains(raw_box), "round {round}: {output}");
+    }
+}
+
+#[cfg(feature = "mail")]
+#[test]
+fn recognized_boxes_reconcile_placeholders_without_duplicates_or_layout_loss() {
+    crate::addons::set_runtime_enabled("mail", false).unwrap();
+    let mut file = App::new_default().capture();
+    file.boxes.retain(|record| record.name != "mail");
+    let panel = file
+        .panes
+        .iter()
+        .find(|record| record.kind == crate::addons::mail_kind("panel"))
+        .unwrap()
+        .id;
+    let main = robotou_core::PaneId(file.next_pane + 300);
+    let state = serde_json::json!({"account":"saved@example.test","folder":"Archive"});
+    file.panes.push(robotou_core::session::PaneRecord::new(
+        main,
+        crate::addons::mail_kind("main"),
+        state.clone(),
+    ));
+    let mut layout = robotou_core::layout::Layout::leaf(panel);
+    assert!(layout.split(panel, robotou_core::layout::SplitDir::Right, main));
+    layout.set_ratio_at(&[], 0.37);
+    file.boxes.push(robotou_core::session::BoxRecord::new(
+        "mail".into(),
+        layout.clone(),
+        main,
+    ));
+    let opaque = robotou_core::PaneId(file.next_pane + 301);
+    let opaque_kind = PaneKind::Addon {
+        addon: robotou_addon_api::AddonId::new("future-addon").unwrap(),
+        view: robotou_addon_api::ViewId::new("opaque").unwrap(),
+    };
+    file.panes.push(robotou_core::session::PaneRecord::new(
+        opaque,
+        opaque_kind,
+        serde_json::json!({"opaque":"survives-close"}),
+    ));
+    file.boxes.push(robotou_core::session::BoxRecord::new(
+        "future-launcher".into(),
+        robotou_core::layout::Layout::leaf(opaque),
+        opaque,
+    ));
+
+    let mut disabled = App::from_session(file, "disabled-mail-box", Keymap::defaults());
+    assert_eq!(disabled.boxes[&Launcher::Mail].layout, layout);
+    assert_eq!(disabled.boxes[&Launcher::Mail].focus, main);
+    assert_eq!(disabled.panes[&main].save_state(), state);
+    disabled
+        .execute(
+            "addons.configure",
+            vec!["[addons.mail]\nenabled = true\n".into()],
+        )
+        .unwrap();
+    disabled.open_modal(Launcher::Mail);
+    let enabled_capture = disabled.capture();
+    assert_eq!(
+        enabled_capture
+            .boxes
+            .iter()
+            .filter(|record| record.name == "mail")
+            .count(),
+        1
+    );
+    let enabled_box = enabled_capture
+        .boxes
+        .iter()
+        .find(|record| record.name == "mail")
+        .unwrap();
+    assert_eq!(enabled_box.layout, layout);
+    assert_eq!(enabled_box.focus, main);
+    let enabled_main = enabled_capture
+        .panes
+        .iter()
+        .find(|record| record.id == main)
+        .unwrap();
+    assert_eq!(enabled_main.state["account"], "saved@example.test");
+    assert_eq!(enabled_main.state["folder"], "Archive");
+
+    // Close the original reconciled instance too: this is the instance that still held the
+    // disabled placeholder's preserved record before add-on reconciliation.
+    disabled.focus_pane(main);
+    disabled.execute("pane.close", Vec::new()).unwrap();
+    let original_closed = disabled.capture();
+    assert!(!original_closed.panes.iter().any(|record| record.id == main));
+
+    let restarted =
+        App::from_session(enabled_capture, "enabled-mail-box", Keymap::defaults()).capture();
+    assert_eq!(
+        restarted
+            .boxes
+            .iter()
+            .filter(|record| record.name == "mail")
+            .count(),
+        1
+    );
+    assert_eq!(
+        restarted
+            .boxes
+            .iter()
+            .find(|record| record.name == "mail")
+            .unwrap()
+            .layout,
+        layout
+    );
+    assert_eq!(
+        restarted
+            .panes
+            .iter()
+            .find(|record| record.id == main)
+            .unwrap()
+            .state["folder"],
+        "Archive"
+    );
+
+    let mut enabled = App::from_session(restarted, "enabled-close", Keymap::defaults());
+    enabled.focus_pane(main);
+    enabled.execute("pane.close", Vec::new()).unwrap();
+    let closed = enabled.capture();
+    assert!(!closed.panes.iter().any(|record| record.id == main));
+    assert!(closed.panes.iter().any(|record| record.id == opaque));
+    crate::addons::set_runtime_enabled("mail", false).unwrap();
+    let disabled_again =
+        App::from_session(closed, "disabled-after-close", Keymap::defaults()).capture();
+    assert!(!disabled_again.panes.iter().any(|record| record.id == main));
+    assert_eq!(
+        disabled_again
+            .panes
+            .iter()
+            .find(|record| record.id == opaque)
+            .unwrap()
+            .state["opaque"],
+        "survives-close"
+    );
+    crate::addons::set_runtime_enabled("mail", true).unwrap();
+}
+
+#[cfg(feature = "mail")]
+#[test]
+fn closing_live_mail_main_keeps_a_shared_opaque_box_record_and_raw_extensions() {
+    crate::addons::set_runtime_enabled("mail", true).unwrap();
+    let mut file = App::new_default().capture();
+    file.boxes.retain(|record| record.name != "mail");
+    let panel = file
+        .panes
+        .iter()
+        .find(|record| record.kind == crate::addons::mail_kind("panel"))
+        .unwrap()
+        .id;
+    let main = robotou_core::PaneId(file.next_pane + 350);
+    let raw = format!(
+        r#"{{"id":{},"kind":{{"addon":{{"addon":"mail","view":"main"}}}},"state":{{ "folder" : "Raw Archive" }},"future":{{ "bytes" : [1, 2, 3] }} }}"#,
+        main.0
+    );
+    let record: robotou_core::session::PaneRecord = serde_json::from_str(&raw).unwrap();
+    assert!(record.has_opaque_json());
+    file.panes.push(record);
+    let mut mail_layout = robotou_core::layout::Layout::leaf(panel);
+    assert!(mail_layout.split(panel, robotou_core::layout::SplitDir::Right, main));
+    file.boxes.push(robotou_core::session::BoxRecord::new(
+        "mail".into(),
+        mail_layout,
+        main,
+    ));
+    file.boxes.push(robotou_core::session::BoxRecord::new(
+        "future-launcher".into(),
+        robotou_core::layout::Layout::leaf(main),
+        main,
+    ));
+
+    let mut app = App::from_session(file, "shared-main", Keymap::defaults());
+    app.open_modal(Launcher::Mail);
+    app.focus_pane(main);
+    app.execute("pane.close", Vec::new()).unwrap();
+    assert!(!app.boxes[&Launcher::Mail].layout.contains(main));
+    let captured = app.capture();
+    let captured_record = captured
+        .panes
+        .iter()
+        .find(|record| record.id == main)
+        .unwrap();
+    assert!(captured_record.has_opaque_json());
+    let captured_text = serde_json::to_string(&captured).unwrap();
+    assert!(
+        captured_text.contains(r#"{ "folder" : "Raw Archive" }"#),
+        "{captured_text}"
+    );
+    assert!(
+        captured_text.contains(r#"{ "bytes" : [1, 2, 3] }"#),
+        "{captured_text}"
+    );
+
+    let restored = App::from_session(captured, "shared-main-restored", Keymap::defaults());
+    assert!(!restored.boxes[&Launcher::Mail].layout.contains(main));
+    let round_trip = restored.capture();
+    let restored_record = round_trip
+        .panes
+        .iter()
+        .find(|record| record.id == main)
+        .unwrap();
+    assert!(restored_record.has_opaque_json());
+    let round_trip_text = serde_json::to_string(&round_trip).unwrap();
+    assert!(
+        round_trip_text.contains(r#"{ "folder" : "Raw Archive" }"#),
+        "{round_trip_text}"
+    );
+    assert!(
+        round_trip_text.contains(r#"{ "bytes" : [1, 2, 3] }"#),
+        "{round_trip_text}"
+    );
+}
+
+#[cfg(feature = "mail")]
+#[test]
+fn arbitrary_and_duplicate_recognized_box_layouts_accept_new_mail_and_db_panes() {
+    crate::addons::set_runtime_enabled("mail", true).unwrap();
+    for stacked_panel in [false, true] {
+        for launcher in [Launcher::Mail, Launcher::Db] {
+            let mut file = App::new_default().capture();
+            file.boxes.retain(|record| record.name != launcher.label());
+            let panel = file
+                .panes
+                .iter()
+                .find(|record| {
+                    record.kind
+                        == if launcher == Launcher::Mail {
+                            crate::addons::mail_kind("panel")
+                        } else {
+                            PaneKind::SqlPanel
+                        }
+                })
+                .unwrap()
+                .id;
+            let opaque_kind = PaneKind::Addon {
+                addon: robotou_addon_api::AddonId::new(if launcher == Launcher::Mail {
+                    "mail"
+                } else {
+                    "db"
+                })
+                .unwrap(),
+                view: robotou_addon_api::ViewId::new("future-layout").unwrap(),
+            };
+            let opaque = robotou_core::PaneId(file.next_pane + 400);
+            let duplicate_a = robotou_core::PaneId(file.next_pane + 401);
+            let duplicate_b = robotou_core::PaneId(file.next_pane + 402);
+            for (id, marker) in [
+                (opaque, "primary"),
+                (duplicate_a, "duplicate-a"),
+                (duplicate_b, "duplicate-b"),
+            ] {
+                file.panes.push(robotou_core::session::PaneRecord::new(
+                    id,
+                    opaque_kind.clone(),
+                    serde_json::json!({"opaque": marker}),
+                ));
+            }
+            let mut layout = if stacked_panel {
+                let mut layout = robotou_core::layout::Layout::leaf(panel);
+                assert!(layout.stack_onto(panel, opaque));
+                layout
+            } else {
+                robotou_core::layout::Layout::leaf(opaque)
+            };
+            assert!(layout.show(opaque));
+            file.boxes.push(robotou_core::session::BoxRecord::new(
+                launcher.label().into(),
+                layout,
+                opaque,
+            ));
+            let mut duplicate = robotou_core::layout::Layout::leaf(duplicate_a);
+            assert!(duplicate.stack_onto(duplicate_a, duplicate_b));
+            file.boxes.push(robotou_core::session::BoxRecord::new(
+                launcher.label().into(),
+                duplicate,
+                duplicate_b,
+            ));
+
+            let mut app = App::from_session(file, "arbitrary-box-layout", Keymap::defaults());
+            app.open_modal(launcher);
+            match launcher {
+                Launcher::Mail => app
+                    .execute(
+                        "mail.open_folder",
+                        vec!["saved@example.test".into(), "INBOX".into()],
+                    )
+                    .unwrap(),
+                Launcher::Db => app
+                    .execute("sql.open_console", vec!["--new".into()])
+                    .unwrap(),
+                _ => unreachable!(),
+            }
+            let live = app.focused_id();
+            let expected_kind = if launcher == Launcher::Mail {
+                crate::addons::mail_kind("main")
+            } else {
+                PaneKind::Sql
+            };
+            assert_eq!(
+                crate::addons::canonical_kind(app.panes[&live].kind()),
+                expected_kind
+            );
+            let captured = app.capture();
+            assert_eq!(
+                captured
+                    .boxes
+                    .iter()
+                    .filter(|record| record.name == launcher.label())
+                    .count(),
+                1
+            );
+            let saved = captured
+                .boxes
+                .iter()
+                .find(|record| record.name == launcher.label())
+                .unwrap();
+            for id in [opaque, duplicate_a, duplicate_b, live] {
+                assert!(saved.layout.contains(id), "missing {id:?} from {saved:?}");
+            }
+            assert_eq!(saved.focus, live);
+            for (id, marker) in [
+                (opaque, "primary"),
+                (duplicate_a, "duplicate-a"),
+                (duplicate_b, "duplicate-b"),
+            ] {
+                assert_eq!(
+                    captured
+                        .panes
+                        .iter()
+                        .find(|record| record.id == id)
+                        .unwrap()
+                        .state["opaque"],
+                    marker
+                );
+            }
+            let restored = App::from_session(captured, "arbitrary-restored", Keymap::defaults());
+            let area = &restored.boxes[&launcher];
+            assert_eq!(area.focus, live);
+            for id in [opaque, duplicate_a, duplicate_b, live] {
+                assert!(area.layout.contains(id));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "mail")]
+#[test]
+fn main_only_mail_box_closes_cleanly() {
+    crate::addons::set_runtime_enabled("mail", true).unwrap();
+    let mut file = App::new_default().capture();
+    file.boxes.retain(|record| record.name != "mail");
+    let main = robotou_core::PaneId(file.next_pane + 450);
+    file.panes.push(robotou_core::session::PaneRecord::new(
+        main,
+        crate::addons::mail_kind("main"),
+        serde_json::json!({"folder":"INBOX"}),
+    ));
+    file.boxes.push(robotou_core::session::BoxRecord::new(
+        "mail".into(),
+        robotou_core::layout::Layout::leaf(main),
+        main,
+    ));
+    let mut app = App::from_session(file, "main-only-mail", Keymap::defaults());
+    app.open_modal(Launcher::Mail);
+    app.execute("pane.close", Vec::new()).unwrap();
+    assert!(!app.boxes.contains_key(&Launcher::Mail));
+    assert!(!app.panes.contains_key(&main));
+    assert_ne!(app.focus, Focus::Modal);
+    let captured = app.capture();
+    assert!(!captured.panes.iter().any(|record| record.id == main));
+    assert!(!captured.boxes.iter().any(|record| record.name == "mail"));
+}
+
+#[cfg(feature = "mail")]
+#[test]
+fn unavailable_views_share_one_live_mail_and_db_box_with_new_panes() {
+    crate::addons::set_runtime_enabled("mail", true).unwrap();
+    let mut file = App::new_default().capture();
+    file.boxes
+        .retain(|record| !matches!(record.name.as_str(), "mail" | "db"));
+    let mail_panel = file
+        .panes
+        .iter()
+        .find(|record| record.kind == crate::addons::mail_kind("panel"))
+        .unwrap()
+        .id;
+    let db_panel = file
+        .panes
+        .iter()
+        .find(|record| record.kind == PaneKind::SqlPanel)
+        .unwrap()
+        .id;
+    let mail_unknown = robotou_core::PaneId(file.next_pane + 310);
+    let db_unknown = robotou_core::PaneId(file.next_pane + 311);
+    let mail_unknown_kind = crate::addons::mail_kind("settings");
+    let db_unknown_kind = PaneKind::Addon {
+        addon: robotou_addon_api::AddonId::new("db").unwrap(),
+        view: robotou_addon_api::ViewId::new("settings").unwrap(),
+    };
+    file.panes.push(robotou_core::session::PaneRecord::new(
+        mail_unknown,
+        mail_unknown_kind.clone(),
+        serde_json::json!({"opaque":"mail-kept"}),
+    ));
+    file.panes.push(robotou_core::session::PaneRecord::new(
+        db_unknown,
+        db_unknown_kind.clone(),
+        serde_json::json!({"opaque":"db-kept"}),
+    ));
+    for (name, panel, unknown) in [
+        ("mail", mail_panel, mail_unknown),
+        ("db", db_panel, db_unknown),
+    ] {
+        let mut layout = robotou_core::layout::Layout::leaf(panel);
+        assert!(layout.split(panel, robotou_core::layout::SplitDir::Right, unknown));
+        file.boxes.push(robotou_core::session::BoxRecord::new(
+            name.into(),
+            layout,
+            unknown,
+        ));
+    }
+
+    let mut app = App::from_session(file, "recognized-unknown-views", Keymap::defaults());
+    app.open_modal(Launcher::Mail);
+    app.execute(
+        "mail.open_folder",
+        vec!["saved@example.test".into(), "INBOX".into()],
+    )
+    .unwrap();
+    let mail_main = app.boxes[&Launcher::Mail]
+        .pane_ids()
+        .into_iter()
+        .find(|id| {
+            app.panes.get(id).is_some_and(|pane| {
+                crate::addons::canonical_kind(pane.kind()) == crate::addons::mail_kind("main")
+            })
+        })
+        .unwrap();
+    app.open_modal(Launcher::Db);
+    app.execute("sql.open_console", vec!["--new".into()])
+        .unwrap();
+    let sql = app.boxes[&Launcher::Db]
+        .pane_ids()
+        .into_iter()
+        .find(|id| {
+            app.panes
+                .get(id)
+                .is_some_and(|pane| pane.kind() == PaneKind::Sql)
+        })
+        .unwrap();
+
+    let mut current = app.capture();
+    for round in 0..2 {
+        for name in ["mail", "db"] {
+            assert_eq!(
+                current
+                    .boxes
+                    .iter()
+                    .filter(|record| record.name == name)
+                    .count(),
+                1,
+                "round {round}: {name}"
+            );
+        }
+        let mail_box = current
+            .boxes
+            .iter()
+            .find(|record| record.name == "mail")
+            .unwrap();
+        assert!(mail_box.layout.contains(mail_unknown));
+        assert!(mail_box.layout.contains(mail_main));
+        let db_box = current
+            .boxes
+            .iter()
+            .find(|record| record.name == "db")
+            .unwrap();
+        assert!(db_box.layout.contains(db_unknown));
+        assert!(db_box.layout.contains(sql));
+        for (id, kind, opaque) in [
+            (mail_unknown, mail_unknown_kind.clone(), "mail-kept"),
+            (db_unknown, db_unknown_kind.clone(), "db-kept"),
+        ] {
+            let record = current.panes.iter().find(|record| record.id == id).unwrap();
+            assert_eq!(record.kind, kind);
+            assert_eq!(record.state["opaque"], opaque);
+        }
+        current = App::from_session(current, "recognized-repeat", Keymap::defaults()).capture();
+    }
+}
+
+#[cfg(not(feature = "mail"))]
+#[test]
+fn missing_mail_build_restores_legacy_records_as_inert_opaque_panes() {
+    let pane = crate::panes::make_pane(
+        &PaneKind::Mail,
+        &serde_json::json!({"account":"kept","folder":"Archive"}),
+    );
+    assert_eq!(pane.kind(), crate::addons::mail_kind("main"));
+    assert_eq!(
+        pane.save_state(),
+        serde_json::json!({"account":"kept","folder":"Archive"})
+    );
+}
+
+#[test]
 fn mail_modal_dispatches_f6_to_its_measured_regions_without_claiming_shift_f6() {
     let mut app = App::new_default();
     app.execute(
@@ -5728,6 +6844,22 @@ fn the_top_row_is_clicked_where_it_is_drawn() {
                         shown.clone()
                     } else {
                         format!("{}{}", launcher.symbol(), launcher.word())
+                    }
+                }
+                Hit::AddonLauncher { addon, launcher } => {
+                    let descriptor = crate::addons::descriptors()
+                        .into_iter()
+                        .find(|descriptor| descriptor.id.as_str() == addon)
+                        .unwrap();
+                    let contribution = descriptor
+                        .launchers
+                        .iter()
+                        .find(|item| item.id.as_str() == launcher)
+                        .unwrap();
+                    if shown == descriptor.icon {
+                        shown.clone()
+                    } else {
+                        format!("{}{}", descriptor.icon, contribution.title)
                     }
                 }
                 Hit::DockToggle(name) if shown.len() == 1 => name[..1].to_string(),

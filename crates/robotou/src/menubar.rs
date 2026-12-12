@@ -93,11 +93,10 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 .panes
                 .get(&app.focused_id())
                 .is_some_and(|pane| pane.kind() == PaneKind::Files);
-            vec![
+            let mut list = vec![
                 ("Files panel", "panel.toggle_files", Always),
                 ("Git panel", "panel.toggle_git", Always),
                 ("Database box", "panel.toggle_db", Always),
-                ("Mail box", "panel.toggle_mail", Always),
                 ("Terminal panel", "panel.toggle_terminal", Always),
                 ("Agent panel", "panel.toggle_agent", Always),
                 ("Problems", "problems.open", Always),
@@ -121,7 +120,14 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 ("Close pane", "pane.close", Always),
                 ("Next workspace", "tab.next", Always),
                 ("Previous workspace", "tab.prev", Always),
-            ]
+            ];
+            let at = 3.min(list.len());
+            for descriptor in crate::addons::descriptors().into_iter().rev() {
+                for launcher in descriptor.launchers.into_iter().rev() {
+                    list.insert(at, (launcher.title, launcher.command, Always));
+                }
+            }
+            list
         }
         3 => vec![
             ("Search everywhere", "goto.file", Always),

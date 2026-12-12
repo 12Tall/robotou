@@ -78,10 +78,11 @@ impl Layout {
     fn split_inner(&mut self, target: PaneId, dir: SplitDir, new: PaneId) -> bool {
         match self {
             Layout::Leaf { pane, .. } if *pane == target => {
+                let leaf = std::mem::replace(self, Layout::leaf(new));
                 *self = Layout::Split {
                     dir,
                     ratio: 0.5,
-                    a: Box::new(Layout::leaf(target)),
+                    a: Box::new(leaf),
                     b: Box::new(Layout::leaf(new)),
                 };
                 true
@@ -90,6 +91,33 @@ impl Layout {
             Layout::Split { a, b, .. } => {
                 a.split_inner(target, dir, new) || b.split_inner(target, dir, new)
             }
+        }
+    }
+
+    /// Replaces `id` with `new` in place, retaining every split, ratio, stack position and the
+    /// shown member. Returns false if `id` is missing or `new` is already in the tree.
+    pub fn replace(&mut self, id: PaneId, new: PaneId) -> bool {
+        if self.contains(new) || !self.contains(id) {
+            return false;
+        }
+        self.replace_inner(id, new)
+    }
+
+    fn replace_inner(&mut self, id: PaneId, new: PaneId) -> bool {
+        match self {
+            Layout::Leaf { pane, stack } => {
+                let mut replaced = false;
+                if *pane == id {
+                    *pane = new;
+                    replaced = true;
+                }
+                if let Some(at) = stack.iter().position(|pane_id| *pane_id == id) {
+                    stack[at] = new;
+                    replaced = true;
+                }
+                replaced
+            }
+            Layout::Split { a, b, .. } => a.replace_inner(id, new) || b.replace_inner(id, new),
         }
     }
 
@@ -551,6 +579,47 @@ mod tests {
             }
             assert!(a.x + a.width <= 100 && a.y + a.height <= 30);
         }
+    }
+
+    #[test]
+    fn splitting_a_shown_stack_member_preserves_the_whole_stack() {
+        let mut layout = Layout::leaf(p(1));
+        assert!(layout.stack_onto(p(1), p(2)));
+        assert!(layout.split(p(2), SplitDir::Right, p(3)));
+        assert_eq!(layout.pane_ids(), vec![p(1), p(2), p(3)]);
+        assert_eq!(layout.stack_of(p(1)), vec![p(1), p(2)]);
+        assert_eq!(layout.stack_of(p(2)), vec![p(1), p(2)]);
+        assert_eq!(layout.rects(area()).len(), 2);
+    }
+
+    #[test]
+    fn replace_retains_splits_ratios_and_stack_position() {
+        let mut layout = Layout::leaf(p(1));
+        assert!(layout.split(p(1), SplitDir::Right, p(2)));
+        assert!(layout.set_ratio_at(&[], 0.37));
+        assert!(layout.stack_onto(p(2), p(3)));
+        let before = layout.clone();
+        assert!(layout.replace(p(3), p(4)));
+        let expected = match before {
+            Layout::Split {
+                dir,
+                ratio,
+                a,
+                b: _,
+            } => Layout::Split {
+                dir,
+                ratio,
+                a,
+                b: Box::new(Layout::Leaf {
+                    pane: p(4),
+                    stack: vec![p(2), p(4)],
+                }),
+            },
+            _ => unreachable!(),
+        };
+        assert_eq!(layout, expected);
+        assert!(!layout.replace(p(9), p(5)));
+        assert!(!layout.replace(p(4), p(2)));
     }
 
     #[test]

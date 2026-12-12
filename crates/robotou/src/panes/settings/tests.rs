@@ -613,6 +613,81 @@ fn the_form_saves_each_change_to_config_toml_keeping_the_rest() {
 }
 
 #[test]
+fn addon_toggle_persists_live_enable_and_restart_deferred_disable() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(&path, "# profile\n[addons.mail]\nenabled = false\n").unwrap();
+    let mut pane = SettingsPane::with_dir(Some(dir.path().into()));
+    pane.restart_required = true;
+    assert!(pane.form.select("addons.mail.enabled"));
+    let mut ctx = Ctx::new();
+    pane.handle_key(KeyEvent::from(KeyCode::Enter), &mut ctx);
+    let enabled = fs::read_to_string(&path).unwrap();
+    assert!(
+        enabled.contains("[addons.mail]\nenabled = true"),
+        "{enabled}"
+    );
+    assert!(
+        pane.restart_required,
+        "an earlier restart notice must survive"
+    );
+    assert!(ctx.take_requests().iter().any(|request| matches!(
+        request,
+        robotou_core::Request::Run { command, args }
+            if command.as_str() == "addons.configure"
+                && args.as_slice() == std::slice::from_ref(&enabled)
+    )));
+
+    pane.handle_key(KeyEvent::from(KeyCode::Enter), &mut ctx);
+    let disabled = fs::read_to_string(path).unwrap();
+    assert!(
+        disabled.contains("[addons.mail]\nenabled = false"),
+        "{disabled}"
+    );
+    assert!(pane.restart_required);
+    assert!(pane
+        .message
+        .contains("running panes and services are unchanged"));
+    assert!(ctx.take_requests().iter().any(|request| matches!(
+        request,
+        robotou_core::Request::Run { command, args }
+            if command.as_str() == "addons.configure"
+                && args.as_slice() == std::slice::from_ref(&disabled)
+    )));
+}
+
+#[test]
+fn addon_descriptor_label_and_deferred_disable_notice_are_localized() {
+    for (lang, label, notice) in [
+        (
+            robotou_core::i18n::Lang::ZhCn,
+            "邮件",
+            "当前运行的窗格和服务保持不变",
+        ),
+        (
+            robotou_core::i18n::Lang::Ja,
+            "メール",
+            "実行中のペインとサービスは変更されません",
+        ),
+    ] {
+        robotou_core::i18n::with_lang(lang, || {
+            let dir = TempDir::new().unwrap();
+            fs::write(
+                dir.path().join("config.toml"),
+                "[addons.mail]\nenabled = true\n",
+            )
+            .unwrap();
+            let mut pane = SettingsPane::with_dir(Some(dir.path().into()));
+            assert!(pane.form.select("addons.mail.enabled"));
+            pane.handle_key(KeyEvent::from(KeyCode::Enter), &mut Ctx::new());
+            assert!(pane.message.contains(label), "{}", pane.message);
+            assert!(pane.message.contains(notice), "{}", pane.message);
+            assert!(!pane.message.contains("Mail"), "{}", pane.message);
+        });
+    }
+}
+
+#[test]
 fn an_mcp_server_is_added_checked_tested_and_removed_in_the_form() {
     let dir = TempDir::new().unwrap();
     let file = dir.path().join("config.toml");
