@@ -44,8 +44,6 @@ fn connect_and_disconnect_a_real_host_from_the_ui() {
     let succeeded = app.wait_exit();
     let screen = app.contents();
     drop(app);
-    let _ = fs::remove_dir_all(&project);
-    let _ = fs::remove_dir_all(&home);
     let status = connected
         .lines()
         .find(|l| l.contains("SSH "))
@@ -340,8 +338,6 @@ fn the_m8_gate_on_a_real_host() {
     let screen = app.contents();
     drop(app);
     on_host(&host, &format!("chmod -R u+w '{root}' && rm -rf '{root}'"));
-    let _ = fs::remove_dir_all(&project);
-    let _ = fs::remove_dir_all(&home);
 
     eprintln!(
         "installed: {}; ticks: at loss {at_loss}, 1.5 s later {while_away}; after {a} -> {b}; \

@@ -273,11 +273,19 @@ mod tests {
 
     use super::*;
 
+    thread_local! {
+        static TEST_ROOT: tempfile::TempDir = tempfile::Builder::new()
+            .prefix("robotou-lsp-root-")
+            .tempdir()
+            .unwrap();
+    }
+
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("robotou-lsp-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+        TEST_ROOT.with(|root| {
+            let dir = root.path().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        })
     }
 
     #[test]

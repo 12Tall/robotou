@@ -355,8 +355,7 @@ mod tests {
 
     #[test]
     fn read_limited_refuses_big_files() {
-        let dir = std::env::temp_dir().join(format!("robotou-mention-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_temp::dir("mention");
         let big = dir.join("big.txt");
         std::fs::write(&big, vec![b'x'; (MAX_FILE_BYTES + 1) as usize]).unwrap();
         let err = read_limited(&big, "big.txt").unwrap_err();

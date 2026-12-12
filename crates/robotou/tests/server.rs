@@ -4,10 +4,17 @@
 //! it starts a detached server process; CI runs it on Linux and Windows with
 //! `cargo test -p robotou --test server -- --ignored`.
 
+mod common;
+
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::io::Read;
-use std::path::Path;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, PtySize};
@@ -48,9 +55,20 @@ impl Attach {
         let mut cmd = CommandBuilder::new(EXE);
         cmd.args(["server", "attach", name, "--shell", shell_and_sum().0]);
         cmd.arg("--cwd");
-        cmd.arg(std::env::temp_dir());
+        cmd.arg(owned_root(dir));
         cmd.arg("--dir");
         cmd.arg(dir);
+        let temp = owned_root(dir).join("tmp");
+        std::fs::create_dir_all(&temp).unwrap();
+        cmd.env_remove("ROBOTOU_HOME");
+        cmd.env_remove("ROBOTOU_SERVER_DIR");
+        cmd.env("ROBOTOU_SERVER_DIR", dir);
+        cmd.env("TMPDIR", &temp);
+        #[cfg(windows)]
+        {
+            cmd.env("TEMP", &temp);
+            cmd.env("TMP", &temp);
+        }
         let child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().unwrap();
@@ -108,39 +126,589 @@ impl Attach {
 
 impl Drop for Attach {
     fn drop(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        while Instant::now() < deadline {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
 /// `robotou server <args> --dir <dir>`: its exit code and output.
+fn owned_root(dir: &Path) -> &Path {
+    if dir.file_name().is_some_and(|name| name == "run") {
+        dir.parent().unwrap_or(dir)
+    } else {
+        dir
+    }
+}
+
+thread_local! {
+    static POLL_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
 fn server(dir: &Path, args: &[&str]) -> (i32, String) {
-    let out = Command::new(EXE)
+    let deadline = POLL_DEADLINE
+        .with(Cell::get)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(10));
+    server_until(dir, args, deadline)
+}
+
+fn server_until(dir: &Path, args: &[&str], deadline: Instant) -> (i32, String) {
+    let temp = owned_root(dir).join("tmp");
+    std::fs::create_dir_all(&temp).expect("create command temporary directory");
+    let mut command = Command::new(EXE);
+    command
         .arg("server")
         .args(args)
         .arg("--dir")
         .arg(dir)
-        .output()
-        .unwrap();
+        .env_remove("ROBOTOU_HOME")
+        .env_remove("ROBOTOU_SERVER_DIR")
+        .env("ROBOTOU_SERVER_DIR", dir)
+        .env("TMPDIR", &temp);
+    #[cfg(windows)]
+    command.env("TEMP", &temp).env("TMP", &temp);
+    let out = owned_command_until(dir, &mut command, deadline);
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
     )
 }
 
+fn owned_command_until(
+    dir: &Path,
+    command: &mut Command,
+    deadline: Instant,
+) -> std::process::Output {
+    match common::run_command_bounded(command, deadline) {
+        common::CommandOutcome::Complete(output) => output,
+        common::CommandOutcome::Uncertain => {
+            mark_cleanup_uncertain(dir);
+            panic!("server command did not finish before its deadline");
+        }
+    }
+}
+
+fn run_isolated_test(dir: &ServerDir, test: &str, marker: &str) {
+    let mut command = Command::new(std::env::current_exe().expect("current test executable"));
+    command
+        .args(["--exact", test, "--ignored", "--nocapture"])
+        .env("ROBOTOU_TEST_ISOLATED_CASE", marker)
+        .env("ROBOTOU_TEST_ISOLATED_ROOT", dir.as_os_str())
+        .env_remove("ROBOTOU_HOME")
+        .env_remove("ROBOTOU_SERVER_DIR")
+        .env("ROBOTOU_SERVER_DIR", &dir.place)
+        .env("TMPDIR", dir.join("tmp"));
+    #[cfg(windows)]
+    command
+        .env("TEMP", dir.join("tmp"))
+        .env("TMP", dir.join("tmp"));
+    let output = owned_command_until(
+        &dir.place,
+        &mut command,
+        Instant::now() + Duration::from_secs(60),
+    );
+    assert!(
+        output.status.success(),
+        "isolated test {test} failed:\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+fn isolated_root(marker: &str) -> Option<PathBuf> {
+    (std::env::var("ROBOTOU_TEST_ISOLATED_CASE").ok().as_deref() == Some(marker))
+        .then(|| PathBuf::from(std::env::var_os("ROBOTOU_TEST_ISOLATED_ROOT").unwrap()))
+}
+
+fn start_server(dir: &Path) {
+    let temp = owned_root(dir).join("tmp");
+    std::fs::create_dir_all(&temp).expect("create server temporary directory");
+    let mut command = Command::new(EXE);
+    command
+        .args(["server", "run"])
+        .arg("--dir")
+        .arg(dir)
+        .env_remove("ROBOTOU_HOME")
+        .env_remove("ROBOTOU_SERVER_DIR")
+        .env("ROBOTOU_SERVER_DIR", dir)
+        .env("TMPDIR", &temp)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command
+            .env("TEMP", &temp)
+            .env("TMP", &temp)
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    drop(command.spawn().expect("start owned server command"));
+    wait_until("the server did not start", || {
+        server(dir, &["status"]).0 == 0
+    });
+}
+
 fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-    let start = Instant::now();
+    let deadline = Instant::now() + TIMEOUT;
+    POLL_DEADLINE.set(Some(deadline));
     while !ok() {
-        assert!(start.elapsed() < TIMEOUT, "{what}");
+        if Instant::now() >= deadline {
+            POLL_DEADLINE.set(None);
+            panic!("{what}");
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
+    POLL_DEADLINE.set(None);
+}
+
+#[derive(Default)]
+struct ServerState {
+    cleanup_uncertain: AtomicBool,
+}
+
+fn server_registry() -> &'static Mutex<HashMap<PathBuf, Weak<ServerState>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Weak<ServerState>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mark_cleanup_uncertain(path: &Path) {
+    let registry = server_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(state) = registry
+        .iter()
+        .filter(|(root, _)| path.starts_with(root))
+        .max_by_key(|(root, _)| root.as_os_str().len())
+        .and_then(|(_, state)| state.upgrade())
+    {
+        state.cleanup_uncertain.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A short runtime directory that stops its detached server and jobs before removing its files.
+struct ServerDir {
+    owner: Option<tempfile::TempDir>,
+    place: PathBuf,
+    jobs: Mutex<Vec<String>>,
+    state: Arc<ServerState>,
+}
+
+/// `Some(true)` is returned only when every tracked job is confirmed absent or ended with no
+/// keeper. Read/parse errors are uncertainty, not completion.
+fn tracked_jobs_gone(place: &Path, jobs: &[String]) -> Option<bool> {
+    let mut gone = true;
+    for id in jobs {
+        let path = place.join("jobs").join(id).join("job.json");
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let job: robotou_server::jobs::JobInfo = serde_json::from_slice(&bytes).ok()?;
+                if matches!(
+                    job.state,
+                    robotou_server::jobs::JobState::Starting
+                        | robotou_server::jobs::JobState::Running
+                ) || job.keeper.is_some()
+                {
+                    gone = false;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(gone)
+}
+
+impl ServerDir {
+    fn new(name: &str) -> Self {
+        Self::with_run_subdir(name, false)
+    }
+
+    fn with_run(name: &str) -> Self {
+        Self::with_run_subdir(name, true)
+    }
+
+    fn with_run_subdir(name: &str, nested: bool) -> Self {
+        let owner = tempfile::Builder::new()
+            .prefix(&format!("robotou-{name}-"))
+            .tempdir_in(std::env::temp_dir())
+            .unwrap();
+        let place = if nested {
+            owner.path().join("run")
+        } else {
+            owner.path().to_path_buf()
+        };
+        let temp = owner.path().join("tmp");
+        std::fs::create_dir_all(&temp).unwrap();
+        let state = Arc::new(ServerState::default());
+        server_registry()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(owner.path().to_path_buf(), Arc::downgrade(&state));
+        Self {
+            owner: Some(owner),
+            place,
+            jobs: Mutex::new(Vec::new()),
+            state,
+        }
+    }
+
+    fn track_job(&self, id: &str) {
+        self.jobs.lock().unwrap().push(id.to_string());
+    }
+
+    fn cleanup_request<T: Send + 'static>(
+        &self,
+        name: &str,
+        cleanup: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        self.cleanup_request_until(name, Instant::now() + Duration::from_secs(10), cleanup)
+    }
+
+    fn cleanup_request_until<T: Send + 'static>(
+        &self,
+        name: &str,
+        deadline: Instant,
+        cleanup: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        match common::run_cleanup_bounded(name, deadline, cleanup) {
+            Some(result) => result,
+            None => {
+                self.state.cleanup_uncertain.store(true, Ordering::SeqCst);
+                panic!("{name} did not finish before its cleanup deadline");
+            }
+        }
+    }
+
+    fn stop_jobs(&self, deadline: Instant) -> bool {
+        let Ok(jobs) = self.jobs.lock().map(|jobs| jobs.clone()) else {
+            return false;
+        };
+        loop {
+            for id in &jobs {
+                let _ = std::fs::write(self.place.join("jobs").join(id).join("stop"), "kill");
+            }
+            match tracked_jobs_gone(&self.place, &jobs) {
+                Some(true) => return true,
+                Some(false) | None if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Some(false) | None => return false,
+            }
+        }
+    }
+}
+
+impl Deref for ServerDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        self.owner.as_ref().unwrap().path()
+    }
+}
+
+impl Drop for ServerDir {
+    fn drop(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let jobs_stopped = self.stop_jobs(deadline);
+        let root = self.owner.as_ref().map(|owner| owner.path().to_path_buf());
+        let stopped = root
+            .as_ref()
+            .is_none_or(|root| common::stop_server(&self.place, root, &root.join("tmp"), deadline));
+        if let Some(root) = &root {
+            server_registry()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(root);
+        }
+        if self.state.cleanup_uncertain.load(Ordering::SeqCst) || !jobs_stopped || !stopped {
+            // Never remove a runtime that may still have a live owner. Servers started through
+            // production `start_apart` cannot be reaped here because it discards their Child;
+            // any resulting zombie is reaped when this test binary exits.
+            if let Some(owner) = self.owner.take() {
+                let _ = owner.keep();
+            }
+        }
+    }
+}
+
+#[test]
+fn unreadable_job_metadata_is_not_completion() {
+    let owner = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
+    let place = owner.path().join("run");
+    std::fs::create_dir_all(place.join("jobs/owned/job.json")).unwrap();
+    assert_eq!(tracked_jobs_gone(&place, &["owned".into()]), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unresponsive_server_command_is_killed_at_its_deadline() {
+    use std::os::unix::net::UnixListener;
+
+    let owner = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
+    let place = owner.path().join("run");
+    std::fs::create_dir_all(&place).unwrap();
+    std::fs::write(place.join("server.token"), "token").unwrap();
+    let listener = UnixListener::bind(place.join("server.sock")).unwrap();
+    let (accepted_tx, accepted_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let unresponsive = std::thread::spawn(move || {
+        let _stream = listener.accept().unwrap().0;
+        accepted_tx.send(()).unwrap();
+        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+    });
+    let since = Instant::now();
+    let result = std::panic::catch_unwind(|| {
+        server_until(
+            &place,
+            &["status"],
+            Instant::now() + Duration::from_millis(300),
+        )
+    });
+    accepted_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    release_tx.send(()).unwrap();
+    assert!(matches!(
+        common::run_cleanup_bounded(
+            "robotou-test-unresponsive-command-join",
+            Instant::now() + Duration::from_secs(2),
+            move || unresponsive.join()
+        ),
+        Some(Ok(()))
+    ));
+    assert!(
+        result.is_err(),
+        "the unresponsive command unexpectedly completed"
+    );
+    assert!(since.elapsed() < Duration::from_secs(2));
+}
+
+#[cfg(unix)]
+fn unanswered_client_cleanup_keeps_its_directory(
+    name: &str,
+    cleanup: impl FnOnce(robotou_server::Client) -> std::io::Result<()> + Send + 'static,
+) {
+    use robotou_server::proto::{read_frame, write_frame, Frame, Kind, Welcome, VERSION};
+    use std::os::unix::net::UnixListener;
+
+    let dir = ServerDir::new(name);
+    let path = dir.to_path_buf();
+    let place = robotou_server::Place::at(&*dir);
+    std::fs::write(place.token_path(), "token").unwrap();
+    let listener = UnixListener::bind(place.socket_path()).unwrap();
+    let (request_tx, request_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let unresponsive = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        assert_eq!(read_frame(&mut stream).unwrap().unwrap().kind, Kind::Hello);
+        write_frame(
+            &mut stream,
+            &Frame::json(
+                Kind::Welcome,
+                &Welcome {
+                    commit: None,
+                    can: Vec::new(),
+                    version: VERSION,
+                    server: String::new(),
+                    error: None,
+                    info: None,
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame(&mut stream).unwrap().unwrap().kind,
+            Kind::Request
+        );
+        request_tx.send(()).unwrap();
+        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+    });
+    let client = robotou_server::Client::connect(&place).unwrap();
+    let cleanup_client = client.clone();
+    let since = Instant::now();
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dir.cleanup_request_until(
+            "robotou-test-client-cleanup-timeout",
+            Instant::now() + Duration::from_millis(300),
+            move || cleanup(cleanup_client),
+        )
+    }));
+    assert!(failed.is_err(), "the unanswered cleanup did not fail");
+    assert!(since.elapsed() < Duration::from_secs(2));
+    request_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    release_tx.send(()).unwrap();
+    assert!(matches!(
+        common::run_cleanup_bounded(
+            "robotou-test-unanswered-client-join",
+            Instant::now() + Duration::from_secs(2),
+            move || unresponsive.join()
+        ),
+        Some(Ok(()))
+    ));
+    drop(client);
+    drop(dir);
+    assert!(
+        path.exists(),
+        "a timed-out cleanup lost its owned directory"
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn unanswered_client_cleanup_requests_fail_and_keep_their_owned_directories() {
+    unanswered_client_cleanup_keeps_its_directory("client-stop-timeout", |client| client.stop());
+    unanswered_client_cleanup_keeps_its_directory("job-forget-timeout", |client| {
+        client.job_forget("unanswered-job")
+    });
+    unanswered_client_cleanup_keeps_its_directory("client-kill-timeout", |client| {
+        client.kill("unanswered-shell")
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn an_uncertain_owned_command_keeps_the_directory_after_a_successful_stop() {
+    let dir = ServerDir::new("uncertain-command");
+    let path = dir.to_path_buf();
+    let (stdout, writer) = std::io::pipe().unwrap();
+    let mut holder = Command::new("sleep")
+        .arg("60")
+        .stdout(writer.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "true"])
+        .stdout(writer)
+        .stderr(std::process::Stdio::piped())
+        .env("TMPDIR", dir.join("tmp"));
+    let mut child = command.spawn().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match common::run_child_with_output_bounded(
+            child,
+            stdout,
+            stderr,
+            Instant::now() + Duration::from_millis(300),
+        ) {
+            common::CommandOutcome::Complete(_) => {
+                panic!("the retained pipe was treated as complete")
+            }
+            common::CommandOutcome::Uncertain => {
+                mark_cleanup_uncertain(&dir);
+                panic!("server command did not finish before its deadline");
+            }
+        }
+    }));
+    assert!(failed.is_err(), "the retained pipe was treated as complete");
+    assert!(common::stop_server(
+        &dir.place,
+        &dir,
+        &dir.join("tmp"),
+        Instant::now() + Duration::from_secs(2),
+    ));
+    drop(dir);
+    assert!(
+        path.exists(),
+        "command uncertainty did not retain the owner"
+    );
+    let _ = holder.kill();
+    assert!(common::wait_child(
+        &mut holder,
+        Instant::now() + Duration::from_secs(2)
+    ));
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn overlapping_temporary_owners_do_not_share_a_root() {
+    let dir = ServerDir::new("overlap-owner");
+    let dir_path = dir.to_path_buf();
+    let (ready_tx, ready_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let peer = std::thread::spawn(move || {
+        let peer = tempfile::Builder::new()
+            .prefix("robotou-overlap-peer-")
+            .tempdir_in(std::env::temp_dir())
+            .unwrap();
+        let path = peer.path().to_path_buf();
+        std::fs::write(path.join("marker"), "live").unwrap();
+        ready_tx.send(path.clone()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(path.join("marker").exists());
+    });
+    let peer_path = ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(!peer_path.starts_with(&dir_path));
+    drop(dir);
+    assert!(peer_path.join("marker").exists());
+    release_tx.send(()).unwrap();
+    assert!(matches!(
+        common::run_cleanup_bounded(
+            "robotou-test-overlap-peer-join",
+            Instant::now() + Duration::from_secs(2),
+            move || peer.join()
+        ),
+        Some(Ok(()))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_normal_stop_request_is_bounded_when_the_server_never_replies() {
+    use std::os::unix::net::UnixListener;
+
+    let owner = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
+    let place = owner.path().join("run");
+    let temp = owner.path().join("tmp");
+    std::fs::create_dir_all(&place).unwrap();
+    std::fs::create_dir_all(&temp).unwrap();
+    std::fs::write(place.join("server.token"), "token").unwrap();
+    let lock = std::fs::File::create(place.join("server.lock")).unwrap();
+    lock.lock().unwrap();
+    let listener = UnixListener::bind(place.join("server.sock")).unwrap();
+    let (accepted_tx, accepted_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let unresponsive = std::thread::spawn(move || {
+        let _stream = listener.accept().unwrap().0;
+        accepted_tx.send(()).unwrap();
+        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+    });
+    let since = Instant::now();
+    let stopped = common::stop_server(
+        &place,
+        owner.path(),
+        &temp,
+        Instant::now() + Duration::from_millis(300),
+    );
+    accepted_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    release_tx.send(()).unwrap();
+    assert!(matches!(
+        common::run_cleanup_bounded(
+            "robotou-test-normal-stop-join",
+            Instant::now() + Duration::from_secs(2),
+            move || unresponsive.join()
+        ),
+        Some(Ok(()))
+    ));
+    lock.unlock().unwrap();
+    assert!(!stopped, "an unanswered stop was treated as successful");
+    assert!(since.elapsed() < Duration::from_secs(2));
 }
 
 #[test]
 #[ignore = "starts a detached server process; run explicitly"]
 fn a_kept_shell_outlives_its_attach_and_shows_again() {
-    let dir = std::env::temp_dir().join(format!("robotou-server-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = ServerDir::new("server");
     assert_eq!(server(&dir, &["status"]).0, 3, "no server yet");
 
     let mut first = Attach::start(&dir, "kept-1");
@@ -167,16 +735,15 @@ fn a_kept_shell_outlives_its_attach_and_shows_again() {
     wait_until("the server did not stop", || {
         server(&dir, &["status"]).0 == 3
     });
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 #[ignore = "starts a detached server process; run explicitly"]
 fn a_kept_job_outlives_the_server_and_its_output_is_read_after() {
-    let dir = std::env::temp_dir().join(format!("robotou-job-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let place = robotou_server::Place::at(&dir);
-    let client = robotou_server::Client::connect_or_start(&place, Path::new(EXE)).unwrap();
+    let dir = ServerDir::new("job");
+    let place = robotou_server::Place::at(&*dir);
+    start_server(place.dir());
+    let client = robotou_server::Client::connect(&place).unwrap();
     let argv: Vec<String> = if cfg!(windows) {
         [
             "cmd",
@@ -190,10 +757,16 @@ fn a_kept_job_outlives_the_server_and_its_output_is_read_after() {
             .map(String::from)
             .to_vec()
     };
-    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
-    let id = client
-        .job_start(&argv, &cwd, &Default::default(), "slow", "/w")
+    let cwd = dir.to_string_lossy().into_owned();
+    let start_client = client.clone();
+    let start_argv = argv.clone();
+    let start_cwd = cwd.clone();
+    let id = dir
+        .cleanup_request("robotou-test-job-start", move || {
+            start_client.job_start(&start_argv, &start_cwd, &Default::default(), "slow", "/w")
+        })
         .unwrap();
+    dir.track_job(&id);
     wait_until("the job started", || {
         server(&dir, &["jobs"])
             .1
@@ -218,13 +791,23 @@ fn a_kept_job_outlives_the_server_and_its_output_is_read_after() {
         .1
         .contains(&format!("{id}\tended 7")));
     // And through a server started again.
-    let client = robotou_server::Client::connect_or_start(&place, Path::new(EXE)).unwrap();
-    let jobs = client.jobs(Some("/w")).unwrap();
+    start_server(place.dir());
+    let client = robotou_server::Client::connect(&place).unwrap();
+    let jobs_client = client.clone();
+    let jobs = dir
+        .cleanup_request("robotou-test-jobs", move || jobs_client.jobs(Some("/w")))
+        .unwrap();
     assert_eq!(jobs[0].code, Some(7));
-    client.job_forget(&id).unwrap();
-    client.stop().unwrap();
+    let forget_client = client.clone();
+    let forget_id = id.clone();
+    dir.cleanup_request("robotou-test-job-forget", move || {
+        forget_client.job_forget(&forget_id)
+    })
+    .unwrap();
+    let stop_client = client.clone();
+    dir.cleanup_request("robotou-test-client-stop", move || stop_client.stop())
+        .unwrap();
     wait_until("the server stopped", || server(&dir, &["status"]).0 == 3);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Whether a file under `dir` holds `text`.
@@ -241,13 +824,13 @@ fn in_a_file(dir: &Path, text: &str) -> bool {
 #[test]
 #[ignore = "starts a detached server process; run explicitly"]
 fn a_kept_job_gets_the_clients_environment_and_it_is_in_no_file() {
-    let dir = std::env::temp_dir().join(format!("robotou-env-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let place = robotou_server::Place::at(&dir);
+    let dir = ServerDir::new("env");
+    let place = robotou_server::Place::at(&*dir);
     let key = "robotou-test-key-5521";
     let mut environment = robotou_server::proto::Environment::here();
     environment.0.insert("ROBOTOU_TEST_KEY".into(), key.into());
-    let client = robotou_server::Client::connect_or_start(&place, Path::new(EXE))
+    start_server(place.dir());
+    let client = robotou_server::Client::connect(&place)
         .and_then(|c| c.with_environment(environment))
         .unwrap();
     // Says whether it has the key, and runs on while the files are looked at.
@@ -264,33 +847,53 @@ fn a_kept_job_gets_the_clients_environment_and_it_is_in_no_file() {
             .map(String::from)
             .to_vec()
     };
-    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
-    let id = client
-        .job_start(&argv, &cwd, &Default::default(), "env", "/w")
+    let cwd = dir.to_string_lossy().into_owned();
+    let start_client = client.clone();
+    let start_argv = argv.clone();
+    let start_cwd = cwd.clone();
+    let id = dir
+        .cleanup_request("robotou-test-environment-job-start", move || {
+            start_client.job_start(&start_argv, &start_cwd, &Default::default(), "env", "/w")
+        })
         .unwrap();
+    dir.track_job(&id);
     wait_until("the job has the key", || {
         server(&dir, &["logs", &id]).1.contains("has-it")
     });
     assert!(in_a_file(&dir, "has-it"), "its files are looked at");
     assert!(!in_a_file(&dir, key), "the key was written to disk");
-    client
-        .job_signal(&id, robotou_server::proto::Signal::Kill)
-        .unwrap();
+    let signal_client = client.clone();
+    let signal_id = id.clone();
+    dir.cleanup_request("robotou-test-job-signal", move || {
+        signal_client.job_signal(&signal_id, robotou_server::proto::Signal::Kill)
+    })
+    .unwrap();
     wait_until("the job ended", || {
         !server(&dir, &["jobs"]).1.contains("running")
     });
-    client.stop().unwrap();
+    let stop_client = client.clone();
+    dir.cleanup_request("robotou-test-client-stop", move || stop_client.stop())
+        .unwrap();
     wait_until("the server stopped", || server(&dir, &["status"]).0 == 3);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 #[ignore = "starts a detached server process; run explicitly"]
 fn the_local_link_starts_the_server_and_starts_it_again_when_it_went() {
+    let dir = ServerDir::new("link");
+    run_isolated_test(&dir, "local_link_auto_start_subprocess", "local-link");
+}
+
+#[test]
+#[ignore = "isolated helper for the local-link auto-start regression"]
+fn local_link_auto_start_subprocess() {
     use robotou_remote::server_files::Link;
-    let dir = std::env::temp_dir().join(format!("robotou-link-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let place = robotou_server::Place::at(&dir);
+
+    let Some(root) = isolated_root("local-link") else {
+        return;
+    };
+    let place = robotou_server::Place::at(&root);
+    let command_place = place.clone();
     let link = robotou_remote::HostLink::new(move || {
         let environment = robotou_server::proto::Environment::here();
         let local = robotou_server::local::connect_at(&place, Path::new(EXE), environment)?;
@@ -304,12 +907,28 @@ fn the_local_link_starts_the_server_and_starts_it_again_when_it_went() {
         String::from_utf8_lossy(&ran.unwrap().stdout).into_owned()
     };
     assert!(run().starts_with("git version"));
-    assert_eq!(server(&dir, &["stop"]).0, 0);
-    wait_until("the server stopped", || server(&dir, &["status"]).0 == 3);
+    assert_eq!(server(command_place.dir(), &["stop"]).0, 0);
+    wait_until("the server stopped", || {
+        server(command_place.dir(), &["status"]).0 == 3
+    });
     assert!(run().starts_with("git version"));
-    assert_eq!(server(&dir, &["stop"]).0, 0);
-    wait_until("the server stopped", || server(&dir, &["status"]).0 == 3);
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(server(command_place.dir(), &["stop"]).0, 0);
+    wait_until("the server stopped", || {
+        server(command_place.dir(), &["status"]).0 == 3
+    });
+}
+
+fn git_median(host: &dyn robotou_git::GitHost, repo: &Path) -> Duration {
+    let mut took: Vec<Duration> = (0..51)
+        .map(|_| {
+            let since = Instant::now();
+            let out = host.run(repo, &["status", "--porcelain"]).unwrap();
+            assert_eq!(out.code, Some(0));
+            since.elapsed()
+        })
+        .collect();
+    took.sort();
+    took[25]
 }
 
 #[test]
@@ -317,10 +936,10 @@ fn the_local_link_starts_the_server_and_starts_it_again_when_it_went() {
 fn git_on_this_machine_runs_through_the_server() {
     use robotou_git::{GitHost as _, GitRepo, LocalGit};
     use robotou_remote::server_files::Link;
-    let dir = std::env::temp_dir().join(format!("robotou-git-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = ServerDir::with_run("git");
     let repo = dir.join("a repo é");
     std::fs::create_dir_all(&repo).unwrap();
+    start_server(&dir.join("run"));
     let place = robotou_server::Place::at(dir.join("run"));
     let link = robotou_remote::HostLink::new(move || {
         let environment = robotou_server::proto::Environment::here();
@@ -331,30 +950,35 @@ fn git_on_this_machine_runs_through_the_server() {
     let git = std::sync::Arc::new(robotou_remote::git::LocalServerGit::new(
         std::sync::Arc::new(link),
     ));
-    assert!(git.available());
-    assert_eq!(git.run(&repo, &["init", "-q"]).unwrap().code, Some(0));
-    std::fs::write(repo.join("new.txt"), "one\n").unwrap();
-    let found = GitRepo::discover_with(&repo, git.clone()).expect("a repository");
-    assert!(robotou_core::same_file(&found.root, &repo));
-    let changes = found.status().unwrap();
-    assert_eq!(changes.len(), 1);
-    assert!(changes[0].path.ends_with("new.txt"));
-    assert!(git.run(&dir.join("absent"), &["status"]).is_err());
+    let setup_git = git.clone();
+    let setup_repo = repo.clone();
+    let absent = dir.join("absent");
+    let found = dir.cleanup_request("robotou-test-git-setup", move || {
+        assert!(setup_git.available());
+        assert_eq!(
+            setup_git.run(&setup_repo, &["init", "-q"]).unwrap().code,
+            Some(0)
+        );
+        std::fs::write(setup_repo.join("new.txt"), "one\n").unwrap();
+        let found = GitRepo::discover_with(&setup_repo, setup_git.clone()).expect("a repository");
+        assert!(robotou_core::same_file(&found.root, &setup_repo));
+        let changes = found.status().unwrap();
+        assert_eq!(changes.len(), 1);
+        assert!(changes[0].path.ends_with("new.txt"));
+        assert!(setup_git.run(&absent, &["status"]).is_err());
+        found
+    });
 
     // How much longer than as a child of robotou (printed, not checked: CI's machines vary).
-    let median = |host: &dyn robotou_git::GitHost| {
-        let mut took: Vec<Duration> = (0..51)
-            .map(|_| {
-                let since = std::time::Instant::now();
-                let out = host.run(&repo, &["status", "--porcelain"]).unwrap();
-                assert_eq!(out.code, Some(0));
-                since.elapsed()
-            })
-            .collect();
-        took.sort();
-        took[25]
-    };
-    let (child, server_took) = (median(&LocalGit), median(&*git));
+    let child_repo = repo.clone();
+    let child = dir.cleanup_request("robotou-test-local-git-median", move || {
+        git_median(&LocalGit, &child_repo)
+    });
+    let server_git = git.clone();
+    let server_repo = repo.clone();
+    let server_took = dir.cleanup_request("robotou-test-server-git-median", move || {
+        git_median(&*server_git, &server_repo)
+    });
     println!("git status: {child:?} as a child, {server_took:?} through the server");
 
     drop((found, git));
@@ -362,7 +986,6 @@ fn git_on_this_machine_runs_through_the_server() {
     wait_until("the server stopped", || {
         server(&dir.join("run"), &["status"]).0 == 3
     });
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -370,8 +993,7 @@ fn git_on_this_machine_runs_through_the_server() {
 fn a_large_tree_is_listed_through_the_server() {
     use robotou_core::workspace_fs::{FileSystemBackend, LocalBackend};
     use robotou_remote::server_files::{Link, ServerFiles};
-    let dir = std::env::temp_dir().join(format!("robotou-walk-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = ServerDir::with_run("walk");
     let project = dir.join("project");
     for d in 0..500 {
         let folder = project.join(format!("module-{:02}/part-{d:03}", d % 50));
@@ -380,6 +1002,7 @@ fn a_large_tree_is_listed_through_the_server() {
             std::fs::write(folder.join(format!("some_file_name_{f}.rs")), "").unwrap();
         }
     }
+    start_server(&dir.join("run"));
     let place = robotou_server::Place::at(dir.join("run"));
     let link = std::sync::Arc::new(robotou_remote::HostLink::new(move || {
         let environment = robotou_server::proto::Environment::here();
@@ -397,26 +1020,39 @@ fn a_large_tree_is_listed_through_the_server() {
         took.sort();
         took[5]
     };
-    let here = median(&LocalBackend::new(&project));
-    let through = median(&ServerFiles::on(link, &project.to_string_lossy()));
+    let here_files = LocalBackend::new(&project);
+    let here = dir.cleanup_request("robotou-test-local-walk-median", move || {
+        median(&here_files)
+    });
+    let through_files = ServerFiles::on(link, &project.to_string_lossy());
+    let through = dir.cleanup_request("robotou-test-server-walk-median", move || {
+        median(&through_files)
+    });
     // Printed, not checked: CI's machines vary.
     println!("50,000 files: {here:?} here, {through:?} through the server");
     assert_eq!(server(&dir.join("run"), &["stop"]).0, 0);
     wait_until("the server stopped", || {
         server(&dir.join("run"), &["status"]).0 == 3
     });
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 #[ignore = "starts a detached server process; run explicitly"]
 fn a_file_is_opened_and_saved_through_the_server() {
+    let dir = ServerDir::with_run("open");
+    run_isolated_test(&dir, "file_save_auto_restart_subprocess", "file-save");
+}
+
+#[test]
+#[ignore = "isolated helper for the file-save auto-restart regression"]
+fn file_save_auto_restart_subprocess() {
     use robotou_remote::server_files::{HereFiles, Link};
     use robotou_server::files::{Direct, TextFiles};
     use robotou_server::proto::WriteBase;
-    let dir = std::env::temp_dir().join(format!("robotou-open-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+
+    let Some(dir) = isolated_root("file-save") else {
+        return;
+    };
     let file = dir.join("big.txt");
     let text = vec![b'x'; 1024 * 1024];
     let place = robotou_server::Place::at(dir.join("run"));
@@ -452,8 +1088,11 @@ fn a_file_is_opened_and_saved_through_the_server() {
     println!("1 MB, opened and saved: {:?} here", times(&Direct));
     println!("1 MB, opened and saved: {:?} through it", times(&through));
 
-    // The server stopped meanwhile: it is started again, and the check still holds.
+    // The server stopped meanwhile: the next file operation starts it again.
     assert_eq!(server(&dir.join("run"), &["stop"]).0, 0);
+    wait_until("the server stopped", || {
+        server(&dir.join("run"), &["status"]).0 == 3
+    });
     std::fs::write(&file, "theirs").unwrap();
     let refused = through.write(&file, WriteBase::Version(version), text.clone());
     assert!(refused.unwrap().is_err());
@@ -468,7 +1107,6 @@ fn a_file_is_opened_and_saved_through_the_server() {
     wait_until("the server stopped", || {
         server(&dir.join("run"), &["status"]).0 == 3
     });
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A terminal pane as robotou has it, with its shells kept, drawn once so that they start.
@@ -494,11 +1132,11 @@ fn kept_pane(state: Option<&serde_json::Value>, root: &Path) -> robotou_term::Te
 #[ignore = "starts a detached server process; run explicitly"]
 fn kept_shells_outlive_their_pane_and_are_not_shared() {
     use robotou_core::Pane as _;
-    let dir = std::env::temp_dir().join(format!("robotou-kept-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = ServerDir::with_run("kept");
     let project = dir.join("project");
     std::fs::create_dir_all(&project).unwrap();
     let run = dir.join("run");
+    start_server(&run);
     robotou_term::kept::use_server_at(robotou_server::Place::at(run.clone()), EXE.into());
     let mut ctx = robotou_core::Ctx::new();
     let names = |pane: &robotou_term::TerminalPane| -> Vec<String> {
@@ -517,7 +1155,13 @@ fn kept_shells_outlive_their_pane_and_are_not_shared() {
         first.tick();
         robotou_term::kept::attached(&name)
     });
-    first.run_command("term.paste", &["echo kept-marker".into()], &mut ctx);
+    let (returned_first, returned_ctx) =
+        dir.cleanup_request("robotou-test-term-paste", move || {
+            first.run_command("term.paste", &["echo kept-marker".into()], &mut ctx);
+            (first, ctx)
+        });
+    first = returned_first;
+    ctx = returned_ctx;
     wait_until("the shell echoes", || shows(&mut first));
     let state = first.save_state();
 
@@ -527,7 +1171,18 @@ fn kept_shells_outlive_their_pane_and_are_not_shared() {
     assert_ne!(other, name, "the shell the first one shows is left to it");
     // Asked for by name (the Sessions tab), it is shown there too, in one sub-tab.
     for _ in 0..2 {
-        second.run_command("term.attach_kept", std::slice::from_ref(&name), &mut ctx);
+        let attach_name = name.clone();
+        let (returned_second, returned_ctx) =
+            dir.cleanup_request("robotou-test-term-attach-kept", move || {
+                second.run_command(
+                    "term.attach_kept",
+                    std::slice::from_ref(&attach_name),
+                    &mut ctx,
+                );
+                (second, ctx)
+            });
+        second = returned_second;
+        ctx = returned_ctx;
         assert_eq!(names(&second), [other.clone(), name.clone()]);
     }
     wait_until("it is shown in both", || shows(&mut second));
@@ -541,12 +1196,15 @@ fn kept_shells_outlive_their_pane_and_are_not_shared() {
     assert_eq!(names(&again), std::slice::from_ref(&name));
     wait_until("its screen is back", || shows(&mut again));
 
-    // `quit` ends its shells, not another robotou's.
-    again.run_command("term.end_kept", &[], &mut ctx);
+    // `quit` ends its shells, not another robotou's. The action reaches Client::kill, so run it
+    // through the owner's deadline boundary and return the pane only after the request completes.
+    let (again, _ctx) = dir.cleanup_request("robotou-test-end-kept", move || {
+        again.run_command("term.end_kept", &[], &mut ctx);
+        (again, ctx)
+    });
     wait_until("the shell ended", || !alive(&name));
     assert!(alive(&other));
     drop(again);
     assert_eq!(server(&run, &["stop"]).0, 0);
     wait_until("the server stopped", || server(&run, &["status"]).0 == 3);
-    let _ = std::fs::remove_dir_all(&dir);
 }

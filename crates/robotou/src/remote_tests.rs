@@ -2659,15 +2659,7 @@ fn workspace_and_connection_changes_cancel_a_held_remote_open() {
 
 /// An empty folder of this call's own: tests run side by side, and two may use the same name.
 fn scratch(name: &str) -> PathBuf {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "robotou-remote-{name}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::SeqCst)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    crate::test_temp::dir(name)
 }
 
 /// The text the editor shows for `path`, once it is open.
@@ -10823,8 +10815,8 @@ fn a_quit_key_waits_only_shortly_for_a_frozen_host() {
 
 /// A remote workspace with two terminals on the host (`dev (remote)` and `dev (remote) 2`).
 #[cfg(unix)]
-fn workspace_with_two_terminals(tag: &str) -> (App, robotou_server::Client) {
-    let (_link, client, run) = host_with_server(tag);
+fn workspace_with_two_terminals(tag: &str) -> (App, robotou_server::Client, InProcessServer) {
+    let (_link, client, run, server) = host_with_server(tag);
     let cwd = run.to_string_lossy().into_owned();
     for extra in [None, Some("2")] {
         let name = crate::remote::host_session_name("dev", "/home/deb/p", extra);
@@ -10838,7 +10830,7 @@ fn workspace_with_two_terminals(tag: &str) -> (App, robotou_server::Client) {
     app.execute("remote.terminal", Vec::new()).unwrap();
     app.execute("remote.terminal_new", vec!["2".into()])
         .unwrap();
-    (app, client)
+    (app, client, server)
 }
 
 /// The names of the server's sessions.
@@ -10850,7 +10842,7 @@ fn host_sessions_of(client: &robotou_server::Client) -> Vec<String> {
 #[cfg(unix)]
 #[test]
 fn detach_leaves_the_hosts_terminals_running_and_remembers_them() {
-    let (mut app, client) = workspace_with_two_terminals("detach");
+    let (mut app, client, _server) = workspace_with_two_terminals("detach");
     app.execute("app.detach", Vec::new()).unwrap();
     assert!(app.quit && app.detached);
     assert_eq!(
@@ -10895,7 +10887,7 @@ fn two_workspaces_on_one_host_never_share_a_terminal() {
 #[cfg(unix)]
 #[test]
 fn quit_ends_the_hosts_terminals() {
-    let (mut app, client) = workspace_with_two_terminals("quit-ends");
+    let (mut app, client, _server) = workspace_with_two_terminals("quit-ends");
     assert_eq!(host_sessions_of(&client).len(), 2);
     app.execute("app.quit", Vec::new()).unwrap();
     assert!(app.quit && !app.detached);
@@ -10910,7 +10902,7 @@ fn quit_ends_the_hosts_terminals() {
 #[cfg(unix)]
 #[test]
 fn resuming_reattaches_the_terminals_left_on_the_host() {
-    let (_link, client, run) = host_with_server("resume");
+    let (_link, client, run, _server) = host_with_server("resume");
     let cwd = run.to_string_lossy().into_owned();
     for extra in [None, Some("2")] {
         let name = crate::remote::host_session_name("dev", "/home/deb/p", extra);
@@ -11395,7 +11387,7 @@ fn quit_ends_a_host_session_whose_sub_tab_was_already_closed() {
     use crate::remote::host_session_name;
     use robotou_core::Pane;
 
-    let (link, client, run) = host_with_server("quit-hidden");
+    let (link, client, run, _server) = host_with_server("quit-hidden");
     let first = host_session_name("dev", "/home/deb/p", None);
     let second = host_session_name("dev", "/home/deb/p", Some("2"));
     for name in [&first, &second] {
@@ -11453,7 +11445,7 @@ fn ending_a_connecting_host_session_cancels_its_sub_tab() {
     use crate::remote::host_session_name;
     use robotou_core::Pane;
 
-    let (link, client, run) = host_with_server("end-connecting");
+    let (link, client, run, _server) = host_with_server("end-connecting");
     let name = host_session_name("dev", "/home/deb/p", None);
     client
         .attach(&name, &run.to_string_lossy(), "sh", 24, 80)
@@ -11507,7 +11499,7 @@ fn ending_a_connecting_host_session_cancels_its_sub_tab() {
 #[test]
 fn the_sessions_tab_lists_the_workspaces_host_terminals_and_ends_one_after_asking() {
     use crate::remote::host_session_name;
-    let (link, client, run) = host_with_server("sessions-tab");
+    let (link, client, run, _server) = host_with_server("sessions-tab");
     let cwd = run.to_string_lossy().into_owned();
     let first = host_session_name("dev", "/home/deb/p", None);
     let second = host_session_name("dev", "/home/deb/p", Some("2"));
@@ -11926,16 +11918,9 @@ fn the_sessions_tab_lists_shows_ends_and_forgets_the_hosts_jobs() {
     use robotou_remote::server_files::Link;
     use robotou_server::jobs::JobState;
     let host = new_host("jobs-tab");
-    let run = scratch("jobs-tab-server");
-    let place = robotou_server::Place::at(run.join("run"));
-    let (ready, started) = std::sync::mpsc::channel();
-    let at = place.clone();
-    std::thread::spawn(move || {
-        robotou_server::daemon::serve(&at, Duration::from_secs(600), move || {
-            let _ = ready.send(());
-        })
-    });
-    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    let server = InProcessServer::start("jobs-tab");
+    let run = server.path();
+    let place = server.place.clone();
     let dial = place.clone();
     let link = Arc::new(robotou_remote::HostLink::new(move || {
         robotou_server::Client::connect(&dial).map(Link::client)
@@ -12065,8 +12050,217 @@ fn the_sessions_tab_lists_shows_ends_and_forgets_the_hosts_jobs() {
     );
 }
 
-/// A host with an in-process robotou server behind its files: the server's link and a client
-/// of it.
+/// Owns an in-process server, all its sessions, its serving thread, and its runtime directory.
+#[cfg(unix)]
+struct InProcessServer {
+    owner: Option<tempfile::TempDir>,
+    place: robotou_server::Place,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl InProcessServer {
+    fn start(name: &str) -> Self {
+        Self::start_with(name, Duration::ZERO, Duration::from_secs(10))
+    }
+
+    fn start_with(name: &str, ready_delay: Duration, ready_timeout: Duration) -> Self {
+        let owner = tempfile::Builder::new()
+            .prefix(&format!("robotou-{name}-server-"))
+            .tempdir()
+            .unwrap();
+        let place = robotou_server::Place::at(owner.path().join("run"));
+        let (ready, started) = std::sync::mpsc::channel();
+        let at = place.clone();
+        let thread = std::thread::Builder::new()
+            .name(format!("robotou-{name}-server"))
+            .spawn(move || {
+                let _ = robotou_server::daemon::serve(&at, Duration::from_secs(600), move || {
+                    std::thread::sleep(ready_delay);
+                    let _ = ready.send(());
+                });
+            })
+            .unwrap();
+        // Establish ownership before the first fallible readiness operation. A timeout unwinds
+        // through this guard's bounded shutdown and keep-on-doubt path.
+        let server = Self {
+            owner: Some(owner),
+            place,
+            thread: Some(thread),
+        };
+        started.recv_timeout(ready_timeout).unwrap();
+        server
+    }
+
+    fn path(&self) -> PathBuf {
+        self.owner.as_ref().unwrap().path().to_path_buf()
+    }
+}
+
+#[cfg(unix)]
+fn owned_job_ids(place: &robotou_server::Place) -> Option<Vec<String>> {
+    let entries = match std::fs::read_dir(place.jobs_dir()) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let entry = entry.ok()?;
+        if !entry.file_type().ok()?.is_dir() {
+            continue;
+        }
+        ids.push(entry.file_name().into_string().ok()?);
+    }
+    Some(ids)
+}
+
+#[cfg(unix)]
+fn owned_jobs_gone(place: &robotou_server::Place, ids: &[String]) -> Option<bool> {
+    let mut gone = true;
+    for id in ids {
+        match std::fs::read(place.jobs_dir().join(id).join("job.json")) {
+            Ok(bytes) => {
+                let job: robotou_server::jobs::JobInfo = serde_json::from_slice(&bytes).ok()?;
+                if matches!(
+                    job.state,
+                    robotou_server::jobs::JobState::Starting
+                        | robotou_server::jobs::JobState::Running
+                ) || job.keeper.is_some()
+                {
+                    gone = false;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(gone)
+}
+
+#[cfg(unix)]
+fn server_lock_absent(place: &robotou_server::Place) -> bool {
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(place.lock_path())
+    {
+        Ok(file) => {
+            if file.try_lock().is_ok() {
+                let _ = file.unlock();
+                true
+            } else {
+                false
+            }
+        }
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+#[cfg(unix)]
+impl Drop for InProcessServer {
+    fn drop(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut ids = None;
+        while Instant::now() < deadline && ids.is_none() {
+            ids = owned_job_ids(&self.place);
+            if ids.is_none() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let mut jobs_stopped = false;
+        if let Some(ids) = &ids {
+            while Instant::now() < deadline {
+                for id in ids {
+                    let _ = std::fs::write(self.place.jobs_dir().join(id).join("stop"), "kill");
+                }
+                if owned_jobs_gone(&self.place, ids) == Some(true) {
+                    jobs_stopped = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        // Client::connect includes its handshake timeout, so connection and stop both live in a
+        // fallibly spawned task. This Drop only waits to its one deadline.
+        let (done, stopped) = std::sync::mpsc::channel();
+        let place = self.place.clone();
+        let cleanup_spawned = std::thread::Builder::new()
+            .name("robotou-test-server-cleanup".into())
+            .spawn(move || {
+                let stopped_ok = robotou_server::Client::connect(&place)
+                    .and_then(|client| client.stop())
+                    .is_ok();
+                let _ = done.send(stopped_ok);
+            })
+            .is_ok();
+        let cleanup_reported_stop = cleanup_spawned
+            && stopped
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or(false);
+        while Instant::now() < deadline
+            && self
+                .thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let thread_finished = self
+            .thread
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished);
+        let server_stopped =
+            cleanup_reported_stop || (thread_finished && server_lock_absent(&self.place));
+        if jobs_stopped && server_stopped && thread_finished {
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        } else if let Some(owner) = self.owner.take() {
+            // A live or uncertain owner vetoes removal of socket, job and temporary files.
+            let _ = owner.keep();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn delayed_readiness_panics_through_the_server_guard() {
+    let tag = format!("delayed-ready-{}", std::process::id());
+    let prefix = format!("robotou-{tag}-server-");
+    let result = std::panic::catch_unwind(|| {
+        let _ = InProcessServer::start_with(
+            &tag,
+            Duration::from_millis(200),
+            Duration::from_millis(20),
+        );
+    });
+    assert!(result.is_err(), "delayed readiness unexpectedly succeeded");
+    let leftovers: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "readiness panic retained {leftovers:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_in_process_job_metadata_is_uncertain() {
+    let owner = tempfile::tempdir().unwrap();
+    let place = robotou_server::Place::at(owner.path().join("run"));
+    std::fs::create_dir_all(place.jobs_dir().join("owned/job.json")).unwrap();
+    let ids = owned_job_ids(&place).unwrap();
+    assert_eq!(ids, ["owned"]);
+    assert_eq!(owned_jobs_gone(&place, &ids), None);
+}
+
+/// A host with an in-process robotou server behind its files: the server's link, a client,
+/// its scratch path, and the guard that shuts it down.
 #[cfg(unix)]
 fn host_with_server(
     name: &str,
@@ -12074,19 +12268,13 @@ fn host_with_server(
     Arc<robotou_remote::HostLink>,
     robotou_server::Client,
     PathBuf,
+    InProcessServer,
 ) {
     use robotou_remote::server_files::Link;
     let host = new_host(name);
-    let run = scratch(&format!("{name}-server"));
-    let place = robotou_server::Place::at(run.join("run"));
-    let (ready, started) = std::sync::mpsc::channel();
-    let at = place.clone();
-    std::thread::spawn(move || {
-        robotou_server::daemon::serve(&at, Duration::from_secs(600), move || {
-            let _ = ready.send(());
-        })
-    });
-    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    let server = InProcessServer::start(name);
+    let run = server.path();
+    let place = server.place.clone();
     let dial = place.clone();
     let link = Arc::new(robotou_remote::HostLink::new(move || {
         robotou_server::Client::connect(&dial).map(Link::client)
@@ -12094,14 +12282,14 @@ fn host_with_server(
     link.client().unwrap();
     *host.link.lock().unwrap() = Some(link.clone());
     let client = robotou_server::Client::connect(&place).unwrap();
-    (link, client, run)
+    (link, client, run, server)
 }
 
 #[cfg(unix)]
 #[test]
 fn a_marked_job_that_ends_on_the_host_loses_its_mark() {
     use robotou_server::jobs::JobState;
-    let (_link, client, run) = host_with_server("sessions-marked-end");
+    let (_link, client, run, _server) = host_with_server("sessions-marked-end");
     let cwd = run.to_string_lossy().into_owned();
     let job = client
         .job_start(
@@ -12149,7 +12337,7 @@ fn a_marked_job_that_ends_on_the_host_loses_its_mark() {
 #[cfg(unix)]
 #[test]
 fn the_sessions_tab_shows_use_renames_marks_interrupts_and_detaches() {
-    let (_link, client, run) = host_with_server("sessions-5d");
+    let (_link, client, run, _server) = host_with_server("sessions-5d");
     let cwd = run.to_string_lossy().into_owned();
     let mine = "/home/deb/p";
     let start = |line: &str, name: &str| {

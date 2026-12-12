@@ -50,6 +50,8 @@ cargo test --workspace --all-features
 ```
 
 CI also treats compiler warnings as errors and runs the test suite on both Linux and Windows.
+Tests that need bare paths should use the panic-safe `test_temp::dir` helper (or own a
+`tempfile::TempDir`) rather than creating persistent folders in the system temp directory.
 
 Acceptance tests are ignored by default. CI runs them on Linux and Windows; locally they
 need `rust-analyzer` (`rustup component add rust-analyzer`) and `pyright-langserver`

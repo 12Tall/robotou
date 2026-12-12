@@ -378,10 +378,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_key_is_kept_in_memory_until_refreshed() {
-        let dir = std::env::temp_dir().join(format!("robotou-keycmd-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let counter = dir.join("n");
+        let dir = tempfile::tempdir().unwrap();
+        let counter = dir.path().join("n");
         let command = KeyCommand {
             provider: "test".into(),
             source: KeySource::Command(sh(&format!(
@@ -403,7 +401,6 @@ mod tests {
             err,
             "the api_key_command of openai failed: sh failed with code 1"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

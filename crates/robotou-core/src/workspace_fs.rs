@@ -600,14 +600,14 @@ mod tests {
 
     #[test]
     fn local_listing_hides_git_and_ignored_entries_and_reports_errors() {
-        let dir = std::env::temp_dir().join(format!("robotou-core-fs-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let owner = tempfile::tempdir().unwrap();
+        let dir = owner.path();
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::create_dir_all(dir.join("target")).unwrap();
         std::fs::write(dir.join(".gitignore"), "target/\n").unwrap();
         std::fs::write(dir.join("README.md"), "").unwrap();
-        let backend = LocalBackend::new(&dir);
+        let backend = LocalBackend::new(dir);
 
         let mut entries = backend.list_dir(&RelPath::root()).unwrap();
         entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -653,7 +653,6 @@ mod tests {
         assert!(LocalBackend::new(&dir.join("missing"))
             .list_files(10)
             .is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

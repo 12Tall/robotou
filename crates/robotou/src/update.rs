@@ -899,8 +899,7 @@ mod tests {
 
     #[test]
     fn the_path_line_goes_to_the_shells_startup_file_once() {
-        let home = std::env::temp_dir().join(format!("robotou-path-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home = crate::test_temp::dir("path");
         let dir = Path::new("/opt/robo bin");
         let (rc, line) = path_line(&home, "/usr/bin/zsh", dir);
         assert_eq!(rc, home.join(".zshrc"));

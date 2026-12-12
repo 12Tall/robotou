@@ -71,6 +71,8 @@ mod remote_tests;
 #[cfg(test)]
 mod sql_tests;
 #[cfg(test)]
+mod test_temp;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 #[path = "../build/windows_icon.rs"]

@@ -299,11 +299,26 @@ fn marked_mail_pane_with(
     marked_mail_pane_server(fail_unread, 9)
 }
 
+thread_local! {
+    /// libtest runs each test on its own thread, so these are removed when the test ends,
+    /// whether it passed or panicked.
+    static TEST_DIRS: std::cell::RefCell<Vec<tempfile::TempDir>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A bare path owned by the current test thread, for helpers that hand it to a pane.
+fn test_dir() -> std::path::PathBuf {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    TEST_DIRS.with(|dirs| dirs.borrow_mut().push(dir));
+    path
+}
+
 fn marked_mail_pane_server(
     fail_unread: bool,
     server_validity: u32,
 ) -> (MailPane, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let (imap, log) = fake_imap(move |command| {
         if fail_unread && command.starts_with("UID STORE 1 -FLAGS") {
             vec!["!NO refused unread".into()]
@@ -329,7 +344,10 @@ fn marked_mail_pane_server(
             password: Zeroizing::new("pw".into()),
         },
     };
-    let mut pane = opened(dir.path());
+    let mut pane = opened(&dir);
+    // This legacy helper historically dropped its TempDir here; preserve that setup while the
+    // test-thread root removes any files the pane subsequently recreates.
+    std::fs::remove_dir_all(&dir).unwrap();
     let open = pane.open_mut().unwrap();
     open.vault.accounts.push(account.clone());
     let mut box_ = Mailbox::open_on(account, "INBOX", false, false);

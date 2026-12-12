@@ -67,10 +67,20 @@ fn config(rust_command: &str) -> LspConfig {
     LspConfig::from_toml(&format!("[lsp.rust]\ncommand = [\"{rust_command}\"]")).unwrap()
 }
 
+thread_local! {
+    static PROJECT_ROOT: tempfile::TempDir = tempfile::Builder::new()
+        .prefix("robotou-lsp-")
+        .tempdir()
+        .unwrap();
+}
+
 /// A temporary project with a `Cargo.toml`, so rust files get that directory as their root.
 fn project(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("robotou-lsp-test-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = PROJECT_ROOT.with(|root| {
+        root.path()
+            .join(format!("{name}-{}", NEXT.fetch_add(1, Ordering::Relaxed)))
+    });
     fs::create_dir_all(dir.join("src")).unwrap();
     fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
     dir
@@ -1493,8 +1503,8 @@ fn a_remote_workspace_gets_its_own_server_seeing_host_paths() {
     };
     let (mut h, local_root) = harness("remote-local", opts.clone());
     // The cache of a remote workspace: no Cargo.toml in it, since files are fetched on demand.
-    let cache = std::env::temp_dir().join(format!("robotou-lsp-remote-{}", std::process::id()));
-    fs::create_dir_all(cache.join("src")).unwrap();
+    let cache = project("remote-cache");
+    fs::remove_file(cache.join("Cargo.toml")).unwrap();
     let (remote_log_tx, remote_log) = channel();
     let remote_spawns = Arc::new(AtomicUsize::new(0));
     let map = Arc::new(UriMap::new(&cache, "/srv/project").unwrap());

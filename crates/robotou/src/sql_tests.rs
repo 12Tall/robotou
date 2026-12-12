@@ -286,9 +286,7 @@ fn sql_query(app: &mut App, input: serde_json::Value) -> (bool, String) {
 
 #[test]
 fn the_agent_queries_the_open_database_read_only_and_mentions_it() {
-    let dir = std::env::temp_dir().join(format!("robotou-sql-agent-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_temp::dir("sql-agent");
     let path = dir.join("shop.db");
     robotou_sql::Database::create(&path).unwrap();
     let db = robotou_sql::Database::open(&path, robotou_sql::OpenMode::ReadWrite).unwrap();
@@ -357,9 +355,7 @@ fn the_agent_queries_the_open_database_read_only_and_mentions_it() {
 
 #[test]
 fn a_typed_filter_keeps_its_quotes() {
-    let dir = std::env::temp_dir().join(format!("robotou-sql-filter-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_temp::dir("sql-filter");
     let path = dir.join("names.db");
     robotou_sql::Database::create(&path).unwrap();
     let db = robotou_sql::Database::open(&path, robotou_sql::OpenMode::ReadWrite).unwrap();
@@ -408,9 +404,7 @@ fn a_typed_filter_keeps_its_quotes() {
 
 #[test]
 fn sql_text_given_to_the_pane_runs_and_leaves_the_draft_alone() {
-    let dir = std::env::temp_dir().join(format!("robotou-sql-bar-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_temp::dir("sql-bar");
     let path = dir.join("bar.db");
     robotou_sql::Database::create(&path).unwrap();
     let mut app = App::new_default();
@@ -444,9 +438,7 @@ fn sql_text_given_to_the_pane_runs_and_leaves_the_draft_alone() {
 
 #[test]
 fn a_sqlite_file_opened_from_the_files_tree_opens_a_console() {
-    let dir = std::env::temp_dir().join(format!("robotou-sql-open-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_temp::dir("sql-open");
     let path = dir.join("shop.db");
     robotou_sql::Database::create(&path).unwrap();
     // A `.db` that is not SQLite stays a file for the editor.
@@ -468,9 +460,7 @@ fn a_sqlite_file_opened_from_the_files_tree_opens_a_console() {
 #[test]
 fn the_db_panel_opens_a_table_as_a_console_tab_in_the_code_tab() {
     use crate::app::Focus;
-    let dir = std::env::temp_dir().join(format!("robotou-db-panel-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_temp::dir("db-panel");
     let path = dir.join("shop.db");
     robotou_sql::Database::create(&path).unwrap();
     let db = robotou_sql::Database::open(&path, robotou_sql::OpenMode::ReadWrite).unwrap();

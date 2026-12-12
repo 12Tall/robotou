@@ -1081,11 +1081,15 @@ mod tests {
         assert_eq!((selected, top), (0, 0));
     }
 
+    thread_local! {
+        static TEST_ROOT: tempfile::TempDir = tempfile::Builder::new()
+            .prefix("robotou-complete-")
+            .tempdir()
+            .unwrap();
+    }
+
     fn scratch(name: &str, text: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "robotou-editor-complete-{}-{name}",
-            std::process::id()
-        ));
+        let dir = TEST_ROOT.with(|root| root.path().join(name));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let path = dir.join(name);
         std::fs::write(&path, text).expect("fixture");

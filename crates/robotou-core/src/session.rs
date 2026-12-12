@@ -544,15 +544,8 @@ mod tests {
 
     #[test]
     fn save_and_load_in_temp_dir() {
-        let dir = std::env::temp_dir().join(format!(
-            "robotou-session-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let path = dir.join("nested").join("work.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("work.json");
         let file = sample();
         save_session(&path, &file).unwrap();
         assert_eq!(load_session(&path).unwrap(), file);
@@ -564,22 +557,15 @@ mod tests {
             load_session(&path),
             Err(SessionError::UnsupportedVersion(99))
         ));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn atomic_replace_replaces_an_existing_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "robotou-atomic-test-{}-{}",
-            std::process::id(),
-            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("value");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("value");
         atomic_write(&path, b"first", AtomicWrite::Replace).unwrap();
         atomic_write(&path, b"second", AtomicWrite::Replace).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"second");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -19,8 +19,7 @@ use crate::app::App;
 use crate::ui;
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("robotou-debug-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::test_temp::dir(name);
     std::fs::create_dir_all(dir.join("src")).unwrap();
     dir
 }

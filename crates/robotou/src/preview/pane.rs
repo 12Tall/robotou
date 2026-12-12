@@ -795,8 +795,7 @@ mod tests {
     use std::time::Duration;
 
     fn finished_pane(text: &str, converted_here: bool) -> PreviewPane {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.keep().join("lines.txt");
+        let path = crate::test_temp::dir("preview").join("lines.txt");
         fs::write(&path, text).unwrap();
         let source = Source::local(path, direct_spawner(None));
         let mut pane = PreviewPane::new(source, Settings::default());

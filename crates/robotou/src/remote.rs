@@ -2072,7 +2072,7 @@ mod tests {
                 )))
             }
         }
-        let cache = std::env::temp_dir().join("robotou-terminal-command-test");
+        let cache = crate::test_temp::dir("terminal-command");
         RemoteWorkspace {
             destination: "deb@dev".into(),
             server: None,
@@ -2126,8 +2126,8 @@ mod tests {
     #[cfg(unix)]
     fn the_cache_is_private_to_the_user_even_when_it_was_not() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("robotou-private-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_temp::dir("private");
+        std::fs::remove_dir(&dir).unwrap();
         private_dir(&dir).unwrap();
         let mode = |d: &Path| std::fs::metadata(d).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir), 0o700);
@@ -2159,15 +2159,7 @@ mod tests {
     }
 
     fn overlap_test_base(name: &str) -> PathBuf {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let base = std::env::temp_dir().join(format!(
-            "robotou-overlap-{name}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-        base
+        crate::test_temp::dir(name)
     }
 
     fn write_test_journal(
