@@ -95,6 +95,7 @@ fn render_modal(
 ) -> Option<ratatui::layout::Position> {
     let launcher = app.modal?;
     let focused = app.modal_pane()?;
+    let application_focused = app.application_focused();
     if let Some(area) = app.boxes.get_mut(&launcher) {
         area.layout.show(focused);
     }
@@ -125,7 +126,12 @@ fn render_modal(
         let mut bars = Vec::new();
         if alone {
             if let Some(pane) = app.panes.get_mut(&id) {
-                pane.render(pane_inner, frame.buffer_mut(), true, &mut bars);
+                pane.render(
+                    pane_inner,
+                    frame.buffer_mut(),
+                    application_focused,
+                    &mut bars,
+                );
             }
         } else {
             let stack = app
@@ -148,7 +154,7 @@ fn render_modal(
                     inner,
                     pane.as_mut(),
                     (id, &tabs),
-                    id == focused,
+                    application_focused && id == focused,
                 );
                 controls.extend(pane_controls);
                 bars = pane_bars;
@@ -182,6 +188,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
     let rects = app.pane_rects(area);
     let focused = app.focused_id();
+    let application_focused = app.application_focused();
 
     let mut hits = HitMap::new();
     app.scrollbars_drawn.clear();
@@ -207,7 +214,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
                 r.body,
                 pane.as_mut(),
                 (id, &tabs),
-                id == focused,
+                application_focused && id == focused,
             );
             controls.extend(pane_controls);
             app.scrollbars_drawn
@@ -216,7 +223,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         // The terminal's cursor is where the focused pane is typed into. A pane without the focus
         // shows none, and a popup takes the keys.
         let caret = robotou_core::caret::take(frame.buffer_mut(), rect);
-        if let (Some(at), true, Mode::Normal) = (caret, id == focused, &app.mode) {
+        if let (Some(at), true, Mode::Normal) =
+            (caret, application_focused && id == focused, &app.mode)
+        {
             frame.set_cursor_position(at);
         }
     }

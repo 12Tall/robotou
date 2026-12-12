@@ -153,8 +153,8 @@ fn paste_is_wrapped_only_when_bracketed_paste_is_on() {
     assert_eq!(paste_bytes("ls", true), b"\x1b[200~ls\x1b[201~".to_vec());
     assert_eq!(
         paste_bytes("a\x1b[201~b", true),
-        b"\x1b[200~ab\x1b[201~".to_vec(),
-        "an end marker inside the text is removed"
+        b"\x1b[200~a[201~b\x1b[201~".to_vec(),
+        "every escape byte in pasted content is removed"
     );
 }
 
@@ -1222,6 +1222,9 @@ fn open_attachment_with_snapshot(
                 request,
                 Opened {
                     channel,
+                    attachment: None,
+                    foreign_sequence: 0,
+                    foreign_count: 0,
                     created,
                     snapshot_bytes,
                     integration: None,
@@ -1492,6 +1495,9 @@ fn ending_stops_waiting_for_credit_in_time_to_try_the_kill() {
                     attach.id,
                     Opened {
                         channel: 10,
+                        attachment: None,
+                        foreign_sequence: 0,
+                        foreign_count: 0,
                         created: true,
                         snapshot_bytes: None,
                         integration: None,

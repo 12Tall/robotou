@@ -337,6 +337,8 @@ pub struct App {
     pub docks: DockPanes,
     /// Current focus.
     pub focus: Focus,
+    /// Whether the application itself currently has terminal focus.
+    application_focused: bool,
     /// The box open over the screen, if any; its pane has the focus.
     pub modal: Option<Launcher>,
     /// Each launcher's box, kept while it is closed.
@@ -572,6 +574,7 @@ impl App {
             panes,
             docks,
             focus: Focus::Center,
+            application_focused: true,
             modal: None,
             boxes: HashMap::new(),
             unresolved_boxes: Vec::new(),
@@ -2707,6 +2710,7 @@ impl App {
                     self.focus = Focus::Center;
                     self.normalize_focus();
                 }
+                self.notify_terminal_assistance_focus();
             }
             "panel.toggle_agent" => self.toggle_dock(DockKind::Agent),
             "panel.hide_all" => self.hide_all_docks(),
@@ -2791,6 +2795,22 @@ impl App {
                 if !self.offer_to_panes("files.move_marked", &args) {
                     bail!(t!("unknown command: {other}", other = "files.move_marked"));
                 }
+            }
+            "term.suggestions" => {
+                let (enabled, _, _) = robotou_term::history::policy_values();
+                let config = crate::persist::set_terminal_suggestions(!enabled)?;
+                let mut policy = vec![if config.suggestions { "on" } else { "off" }.into()];
+                policy.extend(config.history_exclude);
+                self.run_terminal_command("term.configure_suggestions", policy)?;
+                let mut requests = Vec::new();
+                for pane in self.panes.values_mut() {
+                    if pane.kind() == PaneKind::Settings {
+                        let mut ctx = Ctx::new();
+                        let _ = pane.run_command("settings.refresh_form", &[], &mut ctx);
+                        requests.extend(ctx.take_requests());
+                    }
+                }
+                self.process_requests(requests);
             }
             id if id.starts_with("term.") => self.run_terminal_command(id, args)?,
             // The history box is the app's; the rest of git is the panel's.
@@ -3336,6 +3356,31 @@ impl App {
         }
     }
 
+    fn notify_terminal_assistance_focus(&mut self) {
+        let focused = self.application_focused
+            && self.focus == Focus::Dock(DockKind::Terminal)
+            && DockKind::Terminal.visible(self.ws.active_tab());
+        let args = [if focused {
+            "on".to_string()
+        } else {
+            "off".to_string()
+        }];
+        if let Some(pane) = self.panes.get_mut(&self.docks.terminal) {
+            pane.run_command("term.assistance_focus", &args, &mut Ctx::new());
+        }
+    }
+
+    pub fn set_application_focused(&mut self, focused: bool) {
+        if self.application_focused != focused {
+            self.application_focused = focused;
+            self.notify_terminal_assistance_focus();
+        }
+    }
+
+    pub(crate) fn application_focused(&self) -> bool {
+        self.application_focused
+    }
+
     /// Focuses a pane by id; a dock id focuses that dock, anything else the centre.
     pub fn focus_pane(&mut self, id: PaneId) {
         if let Some(launcher) = self.box_of(id) {
@@ -3345,6 +3390,7 @@ impl App {
             }
             self.open_modal(launcher);
             self.note_editor_focus();
+            self.notify_terminal_assistance_focus();
             return;
         }
         match self.docks.kind_of(id) {
@@ -3362,6 +3408,7 @@ impl App {
         // A pane outside the open box took the focus: the box closes now, not at the next draw.
         self.settle_modal();
         self.note_editor_focus();
+        self.notify_terminal_assistance_focus();
     }
 
     /// `files.changed`, from the files tree's watch: these paths changed (`*`: anything may
@@ -3766,6 +3813,7 @@ impl App {
             self.focus = Focus::Center;
             self.normalize_focus();
         }
+        self.notify_terminal_assistance_focus();
     }
 
     /// JetBrains rule: hidden → show and focus; shown but not focused → focus; focused → hide.
@@ -3784,6 +3832,7 @@ impl App {
             self.focus = Focus::Center;
         }
         self.refresh_git_on_focus();
+        self.notify_terminal_assistance_focus();
     }
 
     fn show_keys(&mut self) {
@@ -3943,6 +3992,8 @@ fn build_registry() -> CommandRegistry {
             .slash("term run")
             .args("<command>"),
         CommandSpec::new("term.clear", "Clear the terminal and its scrollback").slash("term clear"),
+        CommandSpec::new("term.suggestions", "Toggle terminal suggestions"),
+        CommandSpec::new("term.history_clear", "Clear terminal command history").args("[all]"),
         CommandSpec::new("term.next", "Next terminal session").slash("term next"),
         CommandSpec::new("term.prev", "Previous terminal session").slash("term prev"),
         CommandSpec::new("term.close", "Close terminal session").slash("term close"),

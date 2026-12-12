@@ -11276,6 +11276,9 @@ fn ending_a_shown_host_session_drains_slow_accepted_input_before_killing() {
                                     request.id,
                                     Opened {
                                         channel: 106,
+                                        attachment: None,
+                                        foreign_sequence: 0,
+                                        foreign_count: 0,
                                         created: true,
                                         snapshot_bytes: None,
                                         integration: None,

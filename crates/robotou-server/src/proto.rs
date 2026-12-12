@@ -44,6 +44,9 @@ pub const CAN_SCOPED_FILES: &str = "scoped-files";
 /// Optional: Attach can negotiate shell integration and a local launch environment.
 pub const CAN_SHELL_INTEGRATION: &str = "shell-integration-v1";
 
+/// Optional: integrated probes are admitted atomically only for an exclusive attachment.
+pub const CAN_PROBE_ADMISSION: &str = "probe-admission";
+
 /// What is between the paths of [`Op::FsWalk`]'s joined answer. No path holds it: they are relative
 /// and have no empty part.
 pub const BETWEEN_PATHS: &str = "//";
@@ -416,9 +419,23 @@ pub enum Op {
         /// Receive private integration frames and a metadata snapshot.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         subscribe_integration: bool,
+        /// Stable identity chosen by a local terminal for its relay attachment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachment: Option<u64>,
     },
+    /// Subscribes a separate local client to content-free notices for an attachment.
+    ProbeWatch { name: String, attachment: u64 },
     /// A new size for the session shown on `channel`.
     Resize { channel: u32, rows: u16, cols: u16 },
+    /// Enqueues an integration probe for admission by the session's single writer.
+    Probe {
+        name: String,
+        attachment: u64,
+        written_bytes: u64,
+        foreign_sequence: u64,
+        foreign_count: u64,
+        bytes: Vec<u8>,
+    },
     /// End the session `name`.
     Kill { name: String },
     /// Types Ctrl+C into the session `name`, as a key pressed in it would.
@@ -749,10 +766,21 @@ pub fn fnv1a(data: &[u8]) -> u64 {
 }
 
 /// Adapter policy for a shell made by Attach.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellIntegrationRequest {
     #[serde(default)]
     pub load_bash_completion: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history_exclude: Vec<String>,
+}
+
+/// Admission result for a kept-session probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeVerdict {
+    Written,
+    Deferred,
+    Rejected,
 }
 
 /// The reply to an operation that opens a channel. A client knows a reply opens one by its
@@ -760,6 +788,12 @@ pub struct ShellIntegrationRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Opened {
     pub channel: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<u64>,
+    #[serde(default)]
+    pub foreign_sequence: u64,
+    #[serde(default)]
+    pub foreign_count: u64,
     /// Attach: whether the session was made now.
     #[serde(default)]
     pub created: bool,
@@ -943,6 +977,7 @@ mod tests {
                 integration: None,
                 environment: None,
                 subscribe_integration: false,
+                attachment: None,
             },
         };
         let json = serde_json::to_value(&request).unwrap();
@@ -969,6 +1004,9 @@ mod tests {
             1,
             Opened {
                 channel: 5,
+                attachment: None,
+                foreign_sequence: 0,
+                foreign_count: 0,
                 created: true,
                 snapshot_bytes: None,
                 integration: None,

@@ -5,6 +5,7 @@
 //! nothing until it is shown. A detached pane ([`TerminalPane::new_detached`]) never starts a
 //! shell; it is what the tests use.
 
+pub mod history;
 pub mod kept;
 mod keys;
 mod mouse;
@@ -34,7 +35,43 @@ use serde_json::Value;
 use vt100::MouseProtocolMode;
 
 use selection::Selection;
-use session::{clamp_size, Size, TermSession};
+use session::{clamp_size, KeptSpawn, Size, TermSession, UserInputKind};
+
+fn input_kind(key: KeyEvent, application_cursor: bool) -> UserInputKind {
+    if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+        return UserInputKind::Enter;
+    }
+    if application_cursor {
+        return UserInputKind::Unsafe;
+    }
+    if matches!(key.code, KeyCode::Char(c) if c.is_ascii() && !c.is_ascii_control())
+        && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+    {
+        return UserInputKind::SafeEdit;
+    }
+    if key.modifiers.is_empty()
+        && matches!(
+            key.code,
+            KeyCode::Backspace
+                | KeyCode::Delete
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Home
+                | KeyCode::End
+        )
+    {
+        return UserInputKind::SafeEdit;
+    }
+    if key.modifiers == KeyModifiers::CONTROL
+        && matches!(
+            key.code,
+            KeyCode::Char('a' | 'A' | 'b' | 'B' | 'e' | 'E' | 'f' | 'F' | 'h' | 'H')
+        )
+    {
+        return UserInputKind::SafeEdit;
+    }
+    UserInputKind::Unsafe
+}
 
 pub use session::{default_shell, shell_name};
 
@@ -168,11 +205,15 @@ pub struct TerminalPane {
     /// New shells are kept (by the server), running on after `detach` (see [`kept`]);
     /// the app turns it on.
     keep: bool,
+    suggestions: bool,
+    history_exclude: Vec<String>,
+    assistance_focused: bool,
 }
 
 impl TerminalPane {
     /// A pane with no sessions yet. The first shell starts on the first render, in `root`.
     pub fn new(root: PathBuf) -> Self {
+        let (suggestions, history_exclude, _) = crate::history::policy_values();
         TerminalPane {
             root,
             sessions: Vec::new(),
@@ -192,6 +233,9 @@ impl TerminalPane {
             asked_remote: false,
             hide: false,
             keep: false,
+            suggestions,
+            history_exclude,
+            assistance_focused: false,
         }
     }
 
@@ -289,7 +333,7 @@ impl TerminalPane {
             }
         }
         if !self.sessions.is_empty() {
-            self.active = active.min(self.sessions.len() - 1);
+            self.activate(active.min(self.sessions.len() - 1));
             self.start_error = None;
         }
     }
@@ -311,11 +355,19 @@ impl TerminalPane {
                 .unwrap_or_else(|| self.fresh_kept_name());
             self.spawn_kept(&name, &cwd, kept_name)?
         } else {
-            TermSession::spawn(&name, &cwd, self.size, &default_shell())
-                .map_err(|err| t!("cannot start a shell: {err}", err = format!("{err:#}")))?
+            TermSession::spawn_configured(
+                &name,
+                &cwd,
+                &self.root,
+                self.size,
+                &default_shell(),
+                self.suggestions,
+                &self.history_exclude,
+            )
+            .map_err(|err| t!("cannot start a shell: {err}", err = format!("{err:#}")))?
         };
         self.sessions.push(session);
-        self.active = self.sessions.len() - 1;
+        self.activate(self.sessions.len() - 1);
         self.start_error = None;
         self.hide = false;
         Ok(())
@@ -323,10 +375,40 @@ impl TerminalPane {
 
     /// A sub-tab `name` showing the kept session `kept_name` (made in `cwd` if not there).
     fn spawn_kept(&self, name: &str, cwd: &Path, kept_name: String) -> Result<TermSession, String> {
-        let (program, args) = kept::attach_command(&kept_name, cwd, &default_shell())
-            .ok_or_else(|| t!("no robotou server here to show it in"))?;
-        let mut session = TermSession::spawn_argv(name, cwd, self.size, &program, &args)
-            .map_err(|err| t!("cannot start a kept shell: {err}", err = format!("{err:#}")))?;
+        let integration_requested = self.suggestions && !cfg!(windows);
+        #[cfg(not(windows))]
+        let attachment = if integration_requested {
+            let mut bytes = [0u8; 8];
+            getrandom::getrandom(&mut bytes)
+                .ok()
+                .map(|()| u64::from_ne_bytes(bytes).max(1))
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let attachment = None;
+        let (program, args) = kept::attach_command_with_probe(
+            &kept_name,
+            cwd,
+            &default_shell(),
+            integration_requested,
+            attachment,
+        )
+        .ok_or_else(|| t!("no robotou server here to show it in"))?;
+        let mut session = TermSession::spawn_kept_argv(
+            name,
+            cwd,
+            self.size,
+            &program,
+            &args,
+            KeptSpawn {
+                session: kept_name.clone(),
+                attachment,
+                integration_requested,
+            },
+        )
+        .map_err(|err| t!("cannot start a kept shell: {err}", err = format!("{err:#}")))?;
+        session.set_history_identity(crate::history::WorkspaceIdentity::local(&self.root, "bash"));
         session.kept = Some(kept_name);
         Ok(session)
     }
@@ -341,7 +423,7 @@ impl TerminalPane {
             .iter()
             .position(|s| s.kept.as_deref() == Some(kept_name))
         {
-            self.active = index;
+            self.activate(index);
             self.sessions[index].unread = false;
             return Ok(());
         }
@@ -351,9 +433,23 @@ impl TerminalPane {
         let name = self.fresh_name();
         let session = self.spawn_kept(&name, &self.root.clone(), kept_name.to_string())?;
         self.sessions.push(session);
-        self.active = self.sessions.len() - 1;
+        self.activate(self.sessions.len() - 1);
         self.hide = false;
         Ok(())
+    }
+
+    fn activate(&mut self, index: usize) {
+        for (at, session) in self.sessions.iter().enumerate() {
+            session.set_assistance_focus(self.assistance_focused && at == index && !self.hide);
+        }
+        self.active = index;
+    }
+
+    fn set_pane_focus(&mut self, focused: bool) {
+        self.assistance_focused = focused;
+        for (index, session) in self.sessions.iter().enumerate() {
+            session.set_assistance_focus(focused && index == self.active && !self.hide);
+        }
     }
 
     /// `term.show_named <sub-tab>`: makes that sub-tab the active one.
@@ -363,7 +459,7 @@ impl TerminalPane {
             .iter()
             .position(|s| s.name == name)
             .ok_or_else(|| t!("no terminal called {name}", name))?;
-        self.active = index;
+        self.activate(index);
         self.sessions[index].unread = false;
         self.hide = false;
         Ok(())
@@ -404,7 +500,7 @@ impl TerminalPane {
                 .as_ref()
                 .is_some_and(|r| matches!(r.state, relaunch::RelaunchState::Ended(_)));
             if !ended {
-                self.active = index;
+                self.activate(index);
                 self.sessions[index].unread = false;
                 return Ok(());
             }
@@ -425,8 +521,8 @@ impl TerminalPane {
                 }
                 session.relaunch = Some(retry);
                 if retrying {
-                    self.active = index;
                     session.unread = false;
+                    self.activate(index);
                     self.start_error = None;
                     self.hide = false;
                     return Ok(());
@@ -463,7 +559,7 @@ impl TerminalPane {
         r.once = !relaunch;
         session.relaunch = Some(r);
         self.sessions.push(session);
-        self.active = self.sessions.len() - 1;
+        self.activate(self.sessions.len() - 1);
         self.start_error = None;
         self.hide = false;
         Ok(())
@@ -482,7 +578,7 @@ impl TerminalPane {
                 self.active = 0;
                 self.asked_remote = false;
             } else {
-                self.active = self.active.min(self.sessions.len() - 1);
+                self.activate(self.active.min(self.sessions.len() - 1));
             }
         }
     }
@@ -706,7 +802,8 @@ impl TerminalPane {
         if count == 0 {
             return;
         }
-        self.active = (self.active as i64 + i64::from(delta)).rem_euclid(count) as usize;
+        let active = (self.active as i64 + i64::from(delta)).rem_euclid(count) as usize;
+        self.activate(active);
         self.selection = None;
         self.sessions[self.active].unread = false;
     }
@@ -738,7 +835,7 @@ impl TerminalPane {
             self.hide = true;
             self.asked_remote = false;
         } else {
-            self.active = index.saturating_sub(1).min(self.sessions.len() - 1);
+            self.activate(index.saturating_sub(1).min(self.sessions.len() - 1));
         }
     }
 
@@ -768,8 +865,8 @@ impl TerminalPane {
             }
             self.sessions.remove(index);
             let active = self.active;
-            if index < active || active >= self.sessions.len() {
-                self.active = active.saturating_sub(1);
+            if (index < active || active >= self.sessions.len()) && !self.sessions.is_empty() {
+                self.activate(active.saturating_sub(1));
             }
             if self.sessions.is_empty() {
                 self.after_removal(0);
@@ -806,7 +903,7 @@ impl TerminalPane {
         line.push(b'\r');
         if let Some(session) = self.sessions.get_mut(self.active) {
             session.set_scrollback(0);
-            session.write(&line)?;
+            session.write_user(&line, UserInputKind::Programmatic, false)?;
         }
         Ok(())
     }
@@ -822,13 +919,13 @@ impl TerminalPane {
                 self.sessions.len() - 1
             }
         };
-        self.active = index;
+        self.activate(index);
         self.sessions[index].unread = false;
         let mut bytes = line.as_bytes().to_vec();
         bytes.push(b'\r');
         let session = &mut self.sessions[index];
         session.set_scrollback(0);
-        session.write(&bytes)
+        session.write_user(&bytes, UserInputKind::Programmatic, false)
     }
 
     fn open_if_empty(&mut self) -> Result<(), String> {
@@ -932,7 +1029,7 @@ impl TerminalPane {
         if let Some(session) = self.sessions.get_mut(self.active) {
             let bytes = keys::paste_bytes(text, session.screen_with(|s| s.bracketed_paste()));
             session.set_scrollback(0);
-            session.write(&bytes)?;
+            session.write_user(&bytes, UserInputKind::Paste, false)?;
         }
         Ok(())
     }
@@ -987,7 +1084,7 @@ impl TerminalPane {
                     .map(|(text, _)| cells::width(text))
                     .collect();
                 if let Some(index) = mouse::strip_index(&widths, ev.column) {
-                    self.active = index;
+                    self.activate(index);
                     self.sessions[index].unread = false;
                 }
             }
@@ -1056,7 +1153,7 @@ impl TerminalPane {
                 };
                 if let Some(session) = self.sessions.get_mut(self.active) {
                     session.set_scrollback(0);
-                    if let Err(message) = session.write(&bytes) {
+                    if let Err(message) = session.write_user(&bytes, UserInputKind::Unsafe, false) {
                         ctx.notify(message);
                     }
                 }
@@ -1157,6 +1254,7 @@ impl Pane for TerminalPane {
         focused: bool,
         scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
     ) {
+        self.set_pane_focus(focused && !area.is_empty());
         if area.is_empty() {
             return;
         }
@@ -1268,7 +1366,11 @@ impl Pane for TerminalPane {
             return Handled::No;
         };
         session.set_scrollback(0);
-        if let Err(message) = session.write(&bytes) {
+        let kind = input_kind(key, app_cursor);
+        let normal = session.scrollback() == 0
+            && !app_cursor
+            && !session.screen_with(|screen| screen.alternate_screen());
+        if let Err(message) = session.write_user(&bytes, kind, normal) {
             ctx.notify(message);
         }
         self.selection = None;
@@ -1480,6 +1582,7 @@ impl Pane for TerminalPane {
         let now = Instant::now();
         let mut changed = self.relaunch_due(now, ctx);
         for session in &self.sessions {
+            session.tick_probe(now);
             changed |= session.flush_stale_sync(now);
         }
         changed |= self.remove_ended(ctx);
@@ -1492,6 +1595,7 @@ impl Pane for TerminalPane {
             ctx.run("remote.terminal_new", args);
         }
         if mem::take(&mut self.hide) {
+            self.set_pane_focus(false);
             ctx.run("panel.hide_terminal", Vec::new());
             changed = true;
         }
@@ -1523,6 +1627,10 @@ impl Pane for TerminalPane {
 
     fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
         let result = match id {
+            "term.assistance_focus" => {
+                self.set_pane_focus(args == ["on"]);
+                Ok(())
+            }
             "term.resize" => match args {
                 [rows, cols] => rows
                     .parse::<u16>()
@@ -1568,6 +1676,65 @@ impl Pane for TerminalPane {
             // The app can keep shells and `[terminal] keep_running` is on: new shells are kept.
             "term.keep_running" => {
                 self.keep = args.first().is_some_and(|a| a == "on");
+                Ok(())
+            }
+            "term.configure_suggestions" => {
+                self.suggestions = args.first().is_none_or(|value| value == "on");
+                self.history_exclude = args.get(1..).unwrap_or_default().to_vec();
+                match crate::history::configure_policy(
+                    self.suggestions,
+                    self.history_exclude.clone(),
+                ) {
+                    Ok(_) => {
+                        if !self.suggestions {
+                            crate::history::drop_all_rings();
+                        }
+                        for session in &self.sessions {
+                            session.configure_suggestions(self.suggestions);
+                        }
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            "term.suggestions" => {
+                self.suggestions = !self.suggestions;
+                match crate::history::configure_policy(
+                    self.suggestions,
+                    self.history_exclude.clone(),
+                ) {
+                    Ok(_) => {
+                        if !self.suggestions {
+                            crate::history::drop_all_rings();
+                        }
+                        for session in &self.sessions {
+                            session.configure_suggestions(self.suggestions);
+                        }
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            "term.history_clear" => {
+                if args.first().is_some_and(|value| value == "all") {
+                    let data = robotou_core::config::data_dir()
+                        .unwrap_or_else(|| std::env::temp_dir().join("robotou"));
+                    for session in &self.sessions {
+                        session.clear_history_state();
+                    }
+                    crate::history::clear_all(&data);
+                } else if self.sessions.is_empty() {
+                    let data = robotou_core::config::data_dir()
+                        .unwrap_or_else(|| std::env::temp_dir().join("robotou"));
+                    crate::history::clear_identity(
+                        &data,
+                        crate::history::WorkspaceIdentity::local(&self.root, "bash"),
+                    );
+                } else {
+                    for session in &self.sessions {
+                        session.clear_history();
+                    }
+                }
                 Ok(())
             }
             // `quit`: the kept shells end with robotou.

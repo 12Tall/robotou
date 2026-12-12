@@ -15,15 +15,131 @@ use ratatui::layout::Rect;
 use ratatui::Terminal;
 use robotou_core::keymap::Keymap;
 use robotou_core::session::{load_session, save_session};
-#[cfg(feature = "mail")]
-use robotou_core::{Ctx, Pane};
-use robotou_core::{DividerId, Hit, Layout, PaneKind, SplitDir};
+use robotou_core::{Ctx, DividerId, Hit, Layout, Pane, PaneKind, SplitDir};
 
 use crate::app::{App, BoxArea, DockKind, Focus, Launcher};
 use crate::modes::Mode;
 use crate::ui;
 
 static FIXTURE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct FocusRecorder(Arc<Mutex<Vec<String>>>);
+
+impl Pane for FocusRecorder {
+    fn kind(&self) -> PaneKind {
+        PaneKind::Terminal
+    }
+
+    fn title(&self) -> String {
+        "terminal".into()
+    }
+
+    fn render(
+        &mut self,
+        _area: Rect,
+        _buf: &mut Buffer,
+        focused: bool,
+        _scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("render:{}", if focused { "on" } else { "off" }));
+    }
+
+    fn run_command(&mut self, id: &str, args: &[String], _ctx: &mut Ctx) -> bool {
+        if id == "term.assistance_focus" {
+            self.0.lock().unwrap().push(args.join(" "));
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn focus_recorder_app() -> (App, Arc<Mutex<Vec<String>>>) {
+    let mut app = App::new_default();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    app.panes.insert(
+        app.docks.terminal,
+        Box::new(FocusRecorder(Arc::clone(&events))),
+    );
+    (app, events)
+}
+
+#[test]
+fn focus_pane_notifies_terminal_assistance_immediately() {
+    let (mut app, events) = focus_recorder_app();
+    app.ws.active_tab_mut().docks.terminal = true;
+    app.focus_pane(app.docks.terminal);
+    app.focus_pane(app.ws.active_tab().focus);
+    assert_eq!(&*events.lock().unwrap(), &["on", "off"]);
+}
+
+#[test]
+fn toggle_dock_notifies_terminal_assistance_immediately() {
+    let (mut app, events) = focus_recorder_app();
+    app.ws.active_tab_mut().docks.terminal = false;
+    app.toggle_dock(DockKind::Terminal);
+    app.toggle_dock(DockKind::Terminal);
+    assert_eq!(&*events.lock().unwrap(), &["on", "off"]);
+}
+
+#[test]
+fn hide_all_docks_notifies_terminal_assistance_immediately() {
+    let (mut app, events) = focus_recorder_app();
+    app.ws.active_tab_mut().docks.terminal = true;
+    app.focus_pane(app.docks.terminal);
+    events.lock().unwrap().clear();
+    app.execute("panel.hide_all", Vec::new()).unwrap();
+    assert_eq!(&*events.lock().unwrap(), &["off"]);
+}
+
+#[test]
+fn panel_hide_terminal_notifies_assistance_immediately() {
+    let (mut app, events) = focus_recorder_app();
+    app.ws.active_tab_mut().docks.terminal = true;
+    app.focus_pane(app.docks.terminal);
+    events.lock().unwrap().clear();
+    app.execute("panel.hide_terminal", Vec::new()).unwrap();
+    assert_eq!(&*events.lock().unwrap(), &["off"]);
+}
+
+#[test]
+fn app_focus_loss_notifies_terminal_assistance_immediately() {
+    let (mut app, events) = focus_recorder_app();
+    app.ws.active_tab_mut().docks.terminal = true;
+    app.focus_pane(app.docks.terminal);
+    events.lock().unwrap().clear();
+    app.set_application_focused(false);
+    assert_eq!(&*events.lock().unwrap(), &["off"]);
+}
+
+#[test]
+fn render_cannot_refocus_a_pane_while_the_application_is_unfocused() {
+    let (mut app, events) = focus_recorder_app();
+    app.ws.active_tab_mut().docks.terminal = true;
+    app.focus_pane(app.docks.terminal);
+    app.set_application_focused(false);
+    events.lock().unwrap().clear();
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert!(events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|event| event == "render:off"));
+
+    events.lock().unwrap().clear();
+    app.set_application_focused(true);
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert!(events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|event| event == "render:on"));
+}
 
 /// A small project in a unique temp dir, removed when dropped. Its root folder is always
 /// called `project`, so screens show that name and nothing machine-specific.

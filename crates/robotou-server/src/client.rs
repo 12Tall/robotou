@@ -19,7 +19,7 @@ use crate::proto::{
     read_frame, write_frame, Closed, Environment, FileEntry, FileStat, FileVersion, Frame, Hello,
     HostInfo, HostMetrics, Kind, Op, Opened, Reply, Request, ScopedListReply, ScopedMetadata,
     ScopedMkdirReply, ScopedReadOpened, SessionInfo, ShellIntegrationRequest, Signal, Welcome,
-    WriteBase, BETWEEN_PATHS, CAN_ENVIRONMENT, CAN_METRICS, CAN_SCOPED_FILES,
+    WriteBase, BETWEEN_PATHS, CAN_ENVIRONMENT, CAN_METRICS, CAN_PROBE_ADMISSION, CAN_SCOPED_FILES,
     CAN_SHELL_INTEGRATION, CAN_WRITE_IN_PLACE, CHUNK, MAX_BODY, MAX_REPLY, VERSION,
 };
 use crate::window::{Taken, Window};
@@ -98,6 +98,16 @@ impl Write for Half {
     }
 }
 
+#[cfg(unix)]
+fn shutdown_local_stream(stream: &Stream) {
+    let Stream::UdSocket(socket) = stream;
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+    // SAFETY: the descriptor remains open in `stream` for this call.
+    unsafe {
+        libc::shutdown(socket.as_fd().as_raw_fd(), libc::SHUT_RDWR);
+    }
+}
+
 /// What arrives on a channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChannelEvent {
@@ -120,6 +130,8 @@ enum ReadEvent {
 /// The connection, shared by the client's handles and its reading thread.
 struct Shared {
     writer: Mutex<Box<dyn Write + Send>>,
+    /// Interrupts both halves of a local connection. Stream-backed clients have none.
+    shutdown: Option<Box<dyn Fn() + Send + Sync>>,
     reads: SyncSender<ReadEvent>,
     next_id: AtomicU64,
     replies: Mutex<HashMap<u64, Sender<Reply>>>,
@@ -185,6 +197,13 @@ impl Shared {
             end.window.close();
         }
         lock(&self.opened).clear();
+    }
+
+    fn shutdown(&self) {
+        if let Some(shutdown) = &self.shutdown {
+            shutdown();
+        }
+        self.end();
     }
 }
 
@@ -270,7 +289,20 @@ impl Client {
         let (mut reader, mut writer) = (Half(Arc::clone(&stream)), Half(Arc::clone(&stream)));
         let welcome = handshake(&mut reader, &mut writer, token)?;
         let _ = stream.set_recv_timeout(None);
-        Ok(Client::start(Box::new(reader), Box::new(writer), welcome))
+        #[cfg(unix)]
+        let shutdown = {
+            let shutdown_stream = Arc::clone(&stream);
+            Some(Box::new(move || shutdown_local_stream(&shutdown_stream))
+                as Box<dyn Fn() + Send + Sync>)
+        };
+        #[cfg(not(unix))]
+        let shutdown = None;
+        Ok(Client::start(
+            Box::new(reader),
+            Box::new(writer),
+            welcome,
+            shutdown,
+        ))
     }
 
     /// Talks to a server over `reader` and `writer`, e.g. the pipes of
@@ -280,17 +312,24 @@ impl Client {
         mut writer: impl Write + Send + 'static,
     ) -> io::Result<Client> {
         let welcome = handshake(&mut reader, &mut writer, String::new())?;
-        Ok(Client::start(Box::new(reader), Box::new(writer), welcome))
+        Ok(Client::start(
+            Box::new(reader),
+            Box::new(writer),
+            welcome,
+            None,
+        ))
     }
 
     fn start(
         reader: Box<dyn Read + Send>,
         writer: Box<dyn Write + Send>,
         welcome: Welcome,
+        shutdown: Option<Box<dyn Fn() + Send + Sync>>,
     ) -> Client {
         let (read_tx, read_rx) = sync_channel(1);
         let shared = Arc::new(Shared {
             writer: Mutex::new(writer),
+            shutdown,
             reads: read_tx.clone(),
             next_id: AtomicU64::new(1),
             replies: Mutex::new(HashMap::new()),
@@ -329,6 +368,11 @@ impl Client {
     /// Whether the connection has ended: every request on it fails.
     pub fn is_closed(&self) -> bool {
         self.shared.ended.load(Ordering::Relaxed)
+    }
+
+    /// Interrupts this connection's outstanding requests and channel receives.
+    pub fn shutdown(&self) {
+        self.shared.shutdown();
     }
 
     /// Identifies this shared connection within the process.
@@ -948,6 +992,59 @@ impl Client {
         finish_write_channel(&channel, data)
     }
 
+    /// Opens the content-free notice stream for a relay attachment.
+    pub fn probe_watch(&self, name: &str, attachment: u64) -> io::Result<(Channel, u64, u64)> {
+        if !self.can(CAN_PROBE_ADMISSION) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "probe admission is unavailable",
+            ));
+        }
+        let (channel, reply) = self.open(Op::ProbeWatch {
+            name: name.to_string(),
+            attachment,
+        })?;
+        let opened: Opened = serde_json::from_value(reply).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("bad ProbeWatch reply: {error}"),
+            )
+        })?;
+        Ok((channel, opened.foreign_sequence, opened.foreign_count))
+    }
+
+    /// Enqueues a probe and waits only on this dedicated probe connection for its verdict.
+    pub fn probe(
+        &self,
+        name: &str,
+        attachment: u64,
+        written_bytes: u64,
+        foreign_sequence: u64,
+        foreign_count: u64,
+        bytes: &[u8],
+    ) -> io::Result<crate::proto::ProbeVerdict> {
+        if !self.can(CAN_PROBE_ADMISSION) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "probe admission is unavailable",
+            ));
+        }
+        let value = self.request(Op::Probe {
+            name: name.to_string(),
+            attachment,
+            written_bytes,
+            foreign_sequence,
+            foreign_count,
+            bytes: bytes.to_vec(),
+        })?;
+        serde_json::from_value(value).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("bad probe verdict: {error}"),
+            )
+        })
+    }
+
     /// Shows the session `name` without requesting shell integration (compatibility API).
     pub fn attach(
         &self,
@@ -970,9 +1067,10 @@ impl Client {
         cols: u16,
         options: AttachOptions,
     ) -> io::Result<Attached> {
-        let supported = self.can(CAN_SHELL_INTEGRATION);
+        let supported = self.can(CAN_SHELL_INTEGRATION) && self.can(CAN_PROBE_ADMISSION);
         let integration = (supported && options.integration).then_some(ShellIntegrationRequest {
             load_bash_completion: options.load_bash_completion,
+            history_exclude: options.history_exclude.clone(),
         });
         let environment = (supported && options.integration)
             .then_some(options.environment)
@@ -986,6 +1084,7 @@ impl Client {
             integration,
             environment,
             subscribe_integration: supported && options.integration,
+            attachment: options.attachment,
         })?;
         let opened: Opened = serde_json::from_value(reply).map_err(|error| {
             io::Error::new(
@@ -998,6 +1097,9 @@ impl Client {
             created: opened.created,
             snapshot_bytes: opened.snapshot_bytes,
             integration: opened.integration,
+            attachment: opened.attachment,
+            foreign_sequence: opened.foreign_sequence,
+            foreign_count: opened.foreign_count,
         })
     }
 }
@@ -1456,7 +1558,9 @@ pub enum Incoming {
 pub struct AttachOptions {
     pub integration: bool,
     pub load_bash_completion: bool,
+    pub history_exclude: Vec<String>,
     pub environment: Option<Environment>,
+    pub attachment: Option<u64>,
 }
 
 impl Default for AttachOptions {
@@ -1464,7 +1568,9 @@ impl Default for AttachOptions {
         Self {
             integration: false,
             load_bash_completion: true,
+            history_exclude: Vec::new(),
             environment: None,
+            attachment: None,
         }
     }
 }
@@ -1477,6 +1583,9 @@ pub struct Attached {
     created: bool,
     snapshot_bytes: Option<u64>,
     integration: Option<robotou_core::shell_integration::IntegrationMetadata>,
+    attachment: Option<u64>,
+    foreign_sequence: u64,
+    foreign_count: u64,
 }
 
 impl Attached {
@@ -1498,6 +1607,18 @@ impl Attached {
     /// Types `bytes` into the session.
     pub fn input(&self, bytes: &[u8]) -> io::Result<()> {
         self.channel.send(bytes)
+    }
+
+    pub fn attachment_id(&self) -> Option<u64> {
+        self.attachment
+    }
+
+    pub fn foreign_sequence(&self) -> u64 {
+        self.foreign_sequence
+    }
+
+    pub fn foreign_count(&self) -> u64 {
+        self.foreign_count
     }
 
     /// Types while `keep_waiting` permits waiting for flow-control credit. Returns false when
@@ -1674,6 +1795,7 @@ mod tests {
                 error: None,
                 info: None,
             },
+            None,
         )
     }
 

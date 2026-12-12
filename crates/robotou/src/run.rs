@@ -39,7 +39,8 @@ pub fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
                     dirty |= ev.kind != MouseEventKind::Moved || std::mem::take(&mut app.redraw);
                 }
                 Event::Resize(..) => dirty = true,
-                _ => {}
+                Event::FocusLost => app.set_application_focused(false),
+                Event::FocusGained => app.set_application_focused(true),
             }
         }
         if app.tick() {

@@ -45,6 +45,8 @@ pub enum Control {
     Text,
     /// A list of words (a command and its arguments), typed with spaces between.
     Words,
+    /// A list with one complete value per line; spaces inside a value are preserved.
+    List,
 }
 
 /// A setting row.
@@ -186,6 +188,13 @@ impl Input {
     }
     pub fn insert(&mut self, s: &str) {
         for c in s.chars().filter(|c| !c.is_control()) {
+            self.text.insert(self.cursor, c);
+            self.cursor += 1;
+        }
+    }
+
+    fn insert_lines(&mut self, s: &str) {
+        for c in s.chars().filter(|c| *c == '\n' || !c.is_control()) {
             self.text.insert(self.cursor, c);
             self.cursor += 1;
         }
@@ -364,13 +373,47 @@ impl Form {
         }
     }
 
+    /// Reloads values changed elsewhere while retaining an in-progress field draft.
+    pub fn reload_preserving_edit(&mut self, text: &str) {
+        let editing = self.editing.take();
+        let selected = self.selected_field().map(|field| field.path.clone());
+        self.reload(text);
+        if let (Some(editing), Some(path)) = (editing, selected) {
+            if let Some(index) = self
+                .rows
+                .iter()
+                .position(|row| matches!(row, Row::Field(field) if field.path == path))
+            {
+                self.selected = index;
+                self.editing = Some(editing);
+            }
+        }
+    }
+
     fn selectable(&self, i: usize) -> bool {
         matches!(self.rows.get(i), Some(Row::Field(_) | Row::Button(..)))
     }
 
+    fn leave_to(&mut self, target: usize) -> Outcome {
+        if target == self.selected {
+            return Outcome::None;
+        }
+        let outcome = if self.editing.is_some() {
+            self.commit()
+        } else {
+            Outcome::None
+        };
+        // A failed validation keeps the draft and therefore also keeps its field selected.
+        if self.editing.is_some() {
+            return outcome;
+        }
+        self.selected = target;
+        self.suggestions.close();
+        outcome
+    }
+
     /// Moves the selection by `by` selectable rows, stopping at the ends.
-    fn step(&mut self, by: isize) {
-        let before = self.selected;
+    fn step(&mut self, by: isize) -> Outcome {
         let mut at = self.selected;
         let mut left = by.unsigned_abs();
         while left > 0 {
@@ -390,14 +433,17 @@ impl Form {
                 .find(|&i| self.selectable(i))
                 .unwrap_or(0);
         }
-        self.selected = at;
-        if self.selected != before {
-            self.suggestions.close();
-        }
+        self.leave_to(at)
     }
 
     /// Selects the setting at `section.key` (or the first row of `[section]`).
     pub fn select(&mut self, name: &str) -> bool {
+        self.select_with_outcome(name).is_some()
+    }
+
+    /// Selects a setting and returns the commit made while leaving the current field.
+    /// Validation failure retains that field and its draft.
+    pub fn select_with_outcome(&mut self, name: &str) -> Option<Outcome> {
         let found = self.rows.iter().position(|row| match row {
             Row::Field(field) => {
                 let keys: Vec<&str> = field
@@ -411,28 +457,25 @@ impl Form {
                 keys.join(".") == name || keys.first() == Some(&name)
             }
             _ => false,
-        });
-        if let Some(i) = found {
-            self.selected = i;
-            self.editing = None;
-            self.suggestions.close();
-        }
-        found.is_some()
+        })?;
+        Some(self.leave_to(found))
     }
 
     pub fn scroll_position(&self, shown: usize) -> robotou_core::ScrollPosition {
         robotou_core::ScrollPosition::new(self.rows.len(), shown, self.scroll)
     }
 
-    pub fn set_first_row(&mut self, first: usize, shown: usize) {
+    pub fn set_first_row(&mut self, first: usize, shown: usize) -> Outcome {
         self.scroll = first.min(self.rows.len().saturating_sub(shown));
         let end = self.scroll.saturating_add(shown.max(1));
         if self.selected < self.scroll || self.selected >= end {
-            self.selected = (self.scroll..end.min(self.rows.len()))
+            let target = (self.scroll..end.min(self.rows.len()))
                 .find(|&i| self.selectable(i))
                 .or_else(|| (0..self.rows.len()).rev().find(|&i| self.selectable(i)))
                 .unwrap_or(0);
+            return self.leave_to(target);
         }
+        Outcome::None
     }
 
     pub fn selected_field(&self) -> Option<&Field> {
@@ -443,8 +486,15 @@ impl Form {
     }
 
     pub fn paste(&mut self, text: &str) {
+        let list = self
+            .selected_field()
+            .is_some_and(|field| field.control == Control::List);
         if let Some(input) = &mut self.editing {
-            input.insert(text);
+            if list {
+                input.insert_lines(text);
+            } else {
+                input.insert(text);
+            }
             if self.selected_offers_suggestions() {
                 self.refresh_suggestions(false);
             }
@@ -465,6 +515,23 @@ impl Form {
                 SuggestAction::Ignored => {}
             }
         }
+        let list_control = self
+            .selected_field()
+            .is_some_and(|field| field.control == Control::List);
+        if self.editing.is_some()
+            && list_control
+            && matches!(
+                key.code,
+                KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down
+            )
+        {
+            let by = if matches!(key.code, KeyCode::BackTab | KeyCode::Up) {
+                -1
+            } else {
+                1
+            };
+            return self.step(by);
+        }
         if let Some(input) = &mut self.editing {
             let mut edited = false;
             let old_cursor = input.cursor;
@@ -472,6 +539,12 @@ impl Form {
                 KeyCode::Esc => {
                     self.editing = None;
                     self.suggestions.close();
+                }
+                KeyCode::Enter
+                    if list_control && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    input.insert_lines("\n");
+                    edited = true;
                 }
                 KeyCode::Enter => return self.commit(),
                 KeyCode::Backspace if input.cursor > 0 => {
@@ -517,15 +590,16 @@ impl Form {
             KeyCode::PageUp => self.step(-10),
             KeyCode::PageDown => self.step(10),
             KeyCode::Home => {
-                self.selected = 0;
-                self.step(1);
-                self.step(-1);
+                let target = (0..self.rows.len())
+                    .find(|&i| self.selectable(i))
+                    .unwrap_or(0);
+                self.leave_to(target)
             }
             KeyCode::End => self.step(isize::MAX),
-            KeyCode::Enter | KeyCode::Char(' ') => return self.activate(1),
+            KeyCode::Enter | KeyCode::Char(' ') => self.activate(1),
             KeyCode::Tab if self.selected_is_choice() => {
                 self.refresh_suggestions(false);
-                return match self.suggestions.key(key) {
+                match self.suggestions.key(key) {
                     SuggestAction::Accept(candidate) => {
                         let field = self.selected_field().cloned().expect("choice field");
                         Outcome::Change(
@@ -534,14 +608,13 @@ impl Form {
                         )
                     }
                     _ => Outcome::None,
-                };
+                }
             }
-            KeyCode::Right => return self.cycle(1),
-            KeyCode::Left => return self.cycle(-1),
-            KeyCode::Delete | KeyCode::Backspace => return self.reset(),
-            _ => return Outcome::Ignored,
+            KeyCode::Right => self.cycle(1),
+            KeyCode::Left => self.cycle(-1),
+            KeyCode::Delete | KeyCode::Backspace => self.reset(),
+            _ => Outcome::Ignored,
         }
-        Outcome::None
     }
 
     fn accept_suggestion(&mut self, candidate: robotou_core::suggest::Candidate) -> Outcome {
@@ -729,7 +802,7 @@ impl Form {
                     field.label.clone(),
                 ),
                 Control::Choice(_) => self.cycle(by),
-                Control::Number(..) | Control::Text | Control::Words => {
+                Control::Number(..) | Control::Text | Control::Words | Control::List => {
                     let now = field.value.clone().unwrap_or_default();
                     self.editing = Some(Input::new(&now));
                     Outcome::None
@@ -790,6 +863,10 @@ impl Form {
         }
     }
 
+    pub fn commit_pending(&mut self) -> Outcome {
+        self.commit()
+    }
+
     /// Enter after typing: the typed value, checked against the row's control.
     fn commit(&mut self) -> Outcome {
         self.suggestions.close();
@@ -797,8 +874,8 @@ impl Form {
             return Outcome::None;
         };
         let typed = input.string();
-        let typed = typed.trim();
         if let Some(Row::Button(_, _, Button::AddHost)) = self.rows.get(self.selected) {
+            let typed = typed.trim();
             let words: Vec<&str> = typed.split_whitespace().collect();
             let [id, destination, root] = words[..] else {
                 self.editing = Some(input);
@@ -830,6 +907,27 @@ impl Form {
         let Some(field) = self.selected_field().cloned() else {
             return Outcome::None;
         };
+        if field.control == Control::List {
+            let strings = typed
+                .split('\n')
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            let change = if strings.is_empty() {
+                Change::Remove(field.path)
+            } else {
+                Change::Set(
+                    field.path,
+                    Value::Array(strings.iter().cloned().map(Value::from).collect()),
+                )
+            };
+            if strings.is_empty() || robotou_term::history::validate_patterns(&strings).is_ok() {
+                return Outcome::Change(change, field.label);
+            }
+            self.editing = Some(input);
+            return Outcome::Change(change, field.label);
+        }
+        let typed = typed.trim();
         if typed.is_empty() {
             return Outcome::Change(Change::Remove(field.path), field.label);
         }
@@ -848,6 +946,7 @@ impl Form {
             Control::Words => {
                 Value::Array(typed.split_whitespace().map(Value::from).collect::<Array>())
             }
+            Control::List => unreachable!("list handled without trimming"),
             _ => Value::from(typed),
         };
         Outcome::Change(Change::Set(field.path, value), field.label)
@@ -862,23 +961,19 @@ impl Form {
             }
         }
         match ev.kind {
-            MouseEventKind::ScrollDown => {
-                self.step(3);
-                Outcome::None
-            }
-            MouseEventKind::ScrollUp => {
-                self.step(-3);
-                Outcome::None
-            }
+            MouseEventKind::ScrollDown => self.step(3),
+            MouseEventKind::ScrollUp => self.step(-3),
             MouseEventKind::Down(MouseButton::Left) => {
                 let Some(&(_, row)) = self.targets.iter().find(|(y, _)| *y == ev.row) else {
                     return Outcome::None;
                 };
                 let again = row == self.selected;
                 if !again {
-                    self.editing = None;
-                    self.suggestions.close();
                     self.armed = false;
+                    let outcome = self.leave_to(row);
+                    if !matches!(outcome, Outcome::None) || self.selected != row {
+                        return outcome;
+                    }
                 }
                 self.selected = row;
                 // A click on the value (or a second click on the row) works it, as Enter does.
@@ -928,9 +1023,14 @@ impl Form {
         }
         self.value_x = (area.x + LABEL_WIDTH as u16).saturating_sub(origin.0);
         let mut suggestion_field = None;
-        for (n, i) in (self.scroll..self.rows.len()).take(visible).enumerate() {
-            let y = area.y + (top + n) as u16;
+        for i in self.scroll..self.rows.len() {
+            let rendered = lines.len();
+            if rendered >= visible {
+                break;
+            }
+            let y = area.y + (top + rendered) as u16;
             let selected = i == self.selected;
+            let mut continuation = Vec::new();
             let line = match &self.rows[i] {
                 Row::Heading(text) => Line::styled(
                     format!(" {}", tr(text)),
@@ -948,7 +1048,40 @@ impl Form {
                             1,
                         ));
                     }
-                    field_line(field, selected, focused, self.editing.as_ref(), area.width)
+                    if field.control == Control::List {
+                        let text = if selected {
+                            self.editing
+                                .as_ref()
+                                .map(Input::string)
+                                .or_else(|| field.value.clone())
+                                .unwrap_or_default()
+                        } else {
+                            field.value.clone().unwrap_or_else(|| field.default.clone())
+                        };
+                        let mut values = text.split('\n');
+                        let first = values.next().unwrap_or_default();
+                        let mut first_field = field.clone();
+                        first_field.value = (!first.is_empty()).then(|| first.to_string());
+                        let first_input =
+                            (selected && self.editing.is_some()).then(|| Input::new(first));
+                        let line = field_line(
+                            &first_field,
+                            selected,
+                            focused,
+                            first_input.as_ref(),
+                            area.width,
+                        );
+                        for value in values.take(visible.saturating_sub(lines.len() + 1)) {
+                            continuation.push(Line::from(format!(
+                                "{}{}",
+                                " ".repeat(LABEL_WIDTH),
+                                value
+                            )));
+                        }
+                        line
+                    } else {
+                        field_line(field, selected, focused, self.editing.as_ref(), area.width)
+                    }
                 }
                 Row::Button(text, _, button) => {
                     self.targets.push((y.saturating_sub(origin.1), i));
@@ -985,6 +1118,7 @@ impl Form {
                 }
             };
             lines.push(line);
+            lines.extend(continuation);
         }
         Paragraph::new(lines).render(area, buf);
         if let Some(field) = suggestion_field {
@@ -1004,7 +1138,14 @@ impl Form {
             return hints;
         }
         if self.editing.is_some() {
-            return t!("Enter saves · Esc cancels");
+            return if self
+                .selected_field()
+                .is_some_and(|field| field.control == Control::List)
+            {
+                t!("Enter inserts a line · Ctrl+Enter finishes · Esc cancels")
+            } else {
+                t!("Enter saves · Esc cancels")
+            };
         }
         t!("↑↓ choose · Enter/Space change · ←→ pick · Del default · c config.toml · k keymap.toml · p provider")
     }
@@ -1054,10 +1195,12 @@ fn field_line(
     )];
     if let (true, Some(input)) = (selected, editing) {
         spans.extend(input_spans(input));
-        spans.push(Span::styled(
-            format!("  {}", tr("Enter saves · Esc cancels")),
-            dim,
-        ));
+        let hint = if field.control == Control::List {
+            tr("Enter inserts a line · Ctrl+Enter finishes · Esc cancels")
+        } else {
+            tr("Enter saves · Esc cancels")
+        };
+        spans.push(Span::styled(format!("  {hint}"), dim));
         return Line::from(spans);
     }
     let set = field.value.is_some();
@@ -1204,7 +1347,11 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
         ),
         (
             "Terminal",
-            vec![("terminal", "keep_running", Control::Toggle, "true")],
+            vec![
+                ("terminal", "keep_running", Control::Toggle, "true"),
+                ("terminal", "suggestions", Control::Toggle, "true"),
+                ("terminal", "history_exclude", Control::List, ""),
+            ],
         ),
         (
             "Updates",
@@ -1245,6 +1392,8 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
 pub fn help_of(section: &str, key: &str) -> &'static str {
     match (section, key) {
         ("ui", "language") => "Language of robotou's text: auto, en, zh-CN, ja",
+        ("terminal", "suggestions") => "Shell-confirmed terminal suggestions and command recording",
+        ("terminal", "history_exclude") => "Command globs never kept in robotou terminal history",
         ("ui", "hints") => "Key hints row: smart (learns), always or off",
         ("ui", "scrollbars") => "Vertical scrollbars when content does not fit: auto or off",
         ("ui", "tooltips") => "Tooltips when the pointer rests on a button, tab or status item",
@@ -1307,13 +1456,32 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
                 Some(toml::Value::Boolean(on)) => *on,
                 _ => default == "true",
             };
+            let list_control = matches!(control, Control::List);
             out.push(Row::Field(Field {
                 path: at,
                 label: key.to_string(),
                 help: help_of(section, key),
                 control,
                 default,
-                value: set.map(shown),
+                value: set.map(|value| {
+                    if list_control {
+                        value
+                            .as_array()
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .map(|item| {
+                                        item.as_str()
+                                            .map_or_else(|| item.to_string(), str::to_string)
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                            .unwrap_or_else(|| shown(value))
+                    } else {
+                        shown(value)
+                    }
+                }),
                 on,
             }));
         }
@@ -2058,5 +2226,155 @@ mod tests {
         assert!(form.editing.is_some());
         press(&mut form, KeyCode::Esc);
         assert!(form.editing.is_none());
+    }
+
+    #[test]
+    fn history_exclusions_round_trip_each_pattern_with_spaces() {
+        let mut form =
+            Form::new("[terminal]\nhistory_exclude = ['deploy production-*', 'literal\\*']\n");
+        assert!(form.select("terminal.history_exclude"));
+        let history = field(&form, "history_exclude");
+        assert_eq!(history.control, Control::List);
+        assert_eq!(
+            history.value.as_deref(),
+            Some("deploy production-*\nliteral\\*")
+        );
+        assert!(matches!(form.activate(1), Outcome::None));
+        let Outcome::Change(Change::Set(_, value), _) = form.commit() else {
+            panic!()
+        };
+        let values: Vec<_> = value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert_eq!(values, ["deploy production-*", "literal\\*"]);
+
+        let mut form = Form::new("");
+        assert!(form.select("terminal.history_exclude"));
+        assert!(matches!(form.activate(1), Outcome::None));
+        form.paste(" first pattern  \n   \nsecond-pattern");
+        let enter = KeyEvent::from(KeyCode::Enter);
+        assert!(matches!(form.handle_key(&enter), Outcome::None));
+        form.paste("third ");
+        let save = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
+        let Outcome::Change(Change::Set(_, value), _) = form.handle_key(&save) else {
+            panic!()
+        };
+        let values: Vec<_> = value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            values,
+            [" first pattern  ", "   ", "second-pattern", "third "]
+        );
+
+        let mut form = Form::new("");
+        assert!(form.select("terminal.history_exclude"));
+        assert!(matches!(form.activate(1), Outcome::None));
+        form.paste("click-away ");
+        let Outcome::Change(Change::Set(_, value), _) =
+            form.handle_key(&KeyEvent::from(KeyCode::Tab))
+        else {
+            panic!()
+        };
+        assert_eq!(
+            value
+                .as_array()
+                .unwrap()
+                .iter()
+                .next()
+                .and_then(Value::as_str),
+            Some("click-away ")
+        );
+
+        let mut form = Form::new("");
+        assert!(form.select("terminal.history_exclude"));
+        assert!(matches!(form.activate(1), Outcome::None));
+        form.paste("wheel-away ");
+        let wheel = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        let Outcome::Change(Change::Set(_, value), _) = form.handle_mouse(&wheel) else {
+            panic!()
+        };
+        assert_eq!(
+            value
+                .as_array()
+                .unwrap()
+                .iter()
+                .next()
+                .and_then(Value::as_str),
+            Some("wheel-away ")
+        );
+
+        let mut form = Form::new("");
+        assert!(form.select("terminal.history_exclude"));
+        assert!(matches!(form.activate(1), Outcome::None));
+        form.paste("scrollbar-away ");
+        let target = (form.selected + 1..form.rows.len())
+            .find(|&row| form.selectable(row))
+            .unwrap();
+        let Outcome::Change(Change::Set(_, value), _) = form.set_first_row(target, 1) else {
+            panic!()
+        };
+        assert_eq!(
+            value
+                .as_array()
+                .unwrap()
+                .iter()
+                .next()
+                .and_then(Value::as_str),
+            Some("scrollbar-away ")
+        );
+
+        let mut form = Form::new("");
+        assert!(form.select("terminal.history_exclude"));
+        assert!(matches!(form.activate(1), Outcome::None));
+        form.paste("rendered-click-away ");
+        let area = Rect::new(0, 0, 100, 30);
+        let mut buffer = Buffer::empty(area);
+        form.render(area, (0, 0), &mut buffer, true);
+        let (row, target) = form
+            .targets
+            .iter()
+            .find_map(|(row, target)| (*target != form.selected).then_some((*row, *target)))
+            .unwrap();
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let Outcome::Change(Change::Set(_, value), _) = form.handle_mouse(&click) else {
+            panic!()
+        };
+        assert_eq!(form.selected, target);
+        assert_eq!(
+            value
+                .as_array()
+                .unwrap()
+                .iter()
+                .next()
+                .and_then(Value::as_str),
+            Some("rendered-click-away ")
+        );
+
+        let mut form = Form::new("[terminal]\nsuggestions = true\n");
+        assert!(form.select("terminal.history_exclude"));
+        assert!(matches!(form.activate(1), Outcome::None));
+        form.paste("draft value ");
+        form.reload_preserving_edit("[terminal]\nsuggestions = false\n");
+        assert_eq!(
+            form.editing.as_ref().map(Input::string).as_deref(),
+            Some("draft value ")
+        );
     }
 }

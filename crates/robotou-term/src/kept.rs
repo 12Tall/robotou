@@ -38,6 +38,11 @@ fn client() -> Option<Client> {
     Client::connect(&server()?.place).ok()
 }
 
+/// A separate connection used by the terminal's kept-session probe transport.
+pub fn probe_client() -> Option<Client> {
+    client().filter(|client| client.can(robotou_server::proto::CAN_PROBE_ADMISSION))
+}
+
 /// Whether terminals can be kept here: whether a server runs, or can, apart from this process.
 pub fn available() -> bool {
     let Some(server) = server() else {
@@ -76,23 +81,46 @@ fn answers(socket: &Path) -> bool {
 /// (running `shell` in `cwd`) when it is not there: `robotou server attach`. `None` when terminals
 /// are not kept here.
 pub fn attach_command(name: &str, cwd: &Path, shell: &str) -> Option<(String, Vec<String>)> {
+    attach_command_with_history(name, cwd, shell, true)
+}
+
+pub fn attach_command_with_history(
+    name: &str,
+    cwd: &Path,
+    shell: &str,
+    integration: bool,
+) -> Option<(String, Vec<String>)> {
+    attach_command_with_probe(name, cwd, shell, integration, None)
+}
+
+/// Builds the relay command with a terminal-chosen attachment identity.
+pub fn attach_command_with_probe(
+    name: &str,
+    cwd: &Path,
+    shell: &str,
+    integration: bool,
+    attachment: Option<u64>,
+) -> Option<(String, Vec<String>)> {
     let server = server()?;
-    let args = [
-        "server",
-        "attach",
-        name,
-        "--cwd",
-        &cwd.to_string_lossy(),
-        "--shell",
-        shell,
-        "--robotou-shell-integration",
-        "--dir",
-        &server.place.dir().to_string_lossy(),
+    let mut args = vec![
+        "server".to_string(),
+        "attach".into(),
+        name.into(),
+        "--cwd".into(),
+        cwd.to_string_lossy().into_owned(),
+        "--shell".into(),
+        shell.into(),
     ];
-    Some((
-        server.exe.to_string_lossy().into_owned(),
-        args.iter().map(|s| s.to_string()).collect(),
-    ))
+    if integration {
+        args.push("--robotou-shell-integration".into());
+    }
+    if let Some(attachment) = attachment {
+        args.push("--robotou-attachment".into());
+        args.push(attachment.to_string());
+    }
+    args.push("--dir".into());
+    args.push(server.place.dir().to_string_lossy().into_owned());
+    Some((server.exe.to_string_lossy().into_owned(), args))
 }
 
 /// A session name for the `n`th kept shell of the workspace at `root`: workspaces get

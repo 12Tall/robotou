@@ -539,6 +539,119 @@ fn a_session_outlives_its_client_and_shows_its_screen_again() {
     assert_eq!(server.client().list().unwrap()[0].clients, 1);
 }
 
+#[cfg(unix)]
+#[test]
+fn closing_a_probe_watch_detaches_it_without_ending_the_kept_shell() {
+    let server = TestServer::start();
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let attached = attach_with_test_deadline(
+        &server,
+        "watch-detach",
+        &cwd,
+        "/bin/sh",
+        crate::client::AttachOptions {
+            integration: true,
+            attachment: Some(77),
+            ..crate::client::AttachOptions::default()
+        },
+    );
+    let client = server.client();
+    let (watch, _, _) = client.probe_watch("watch-detach", 77).unwrap();
+    watch.close().unwrap();
+    let (closed, done) = channel();
+    std::thread::spawn(move || {
+        let _ = closed.send(watch.recv());
+    });
+    assert!(matches!(
+        done.recv_timeout(Duration::from_secs(2)).unwrap(),
+        Ok(Some(crate::client::ChannelEvent::Closed(_))) | Ok(None)
+    ));
+
+    attached.input(b"echo $((40+2))\r").unwrap();
+    assert!(read_until(&attached, "42").unwrap().contains("42"));
+    assert!(server
+        .client()
+        .list()
+        .unwrap()
+        .iter()
+        .any(|session| session.name == "watch-detach"));
+    server.client().kill("watch-detach").unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn pending_probe_connection_can_cancel_while_pty_writer_is_blocked() {
+    let server = TestServer::start();
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let attached = attach_with_test_deadline(
+        &server,
+        "blocked-probe-cancel",
+        &cwd,
+        "/bin/sh",
+        crate::client::AttachOptions {
+            integration: true,
+            attachment: Some(78),
+            ..crate::client::AttachOptions::default()
+        },
+    );
+    // Raw mode, so the line discipline stops taking input once its buffer is full; in
+    // canonical mode it keeps discarding typed bytes and the write would slowly drain.
+    let command: &[u8] = b"stty raw -echo; echo RE''ADY; sleep 30\r";
+    attached.input(command).unwrap();
+    read_until(&attached, "READY").expect("the shell switched to raw mode");
+    let blocked = vec![b'x'; crate::proto::WINDOW as usize];
+    attached.input(&blocked).unwrap();
+
+    // The probe travels on its own connection, so on a busy machine it can reach the daemon
+    // before the attachment's large write has been queued. The daemon then rightly defers it
+    // at once. Ask again on a fresh connection until one is held behind the blocked write.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "no probe was ever held behind the blocked write"
+        );
+        let client = server.client();
+        let (watch, sequence, count) = client.probe_watch("blocked-probe-cancel", 78).unwrap();
+        let request_client = client.clone();
+        let (finished, result) = channel();
+        std::thread::spawn(move || {
+            let verdict = request_client.probe(
+                "blocked-probe-cancel",
+                78,
+                command.len() as u64 + crate::proto::WINDOW,
+                sequence,
+                count,
+                b"probe",
+            );
+            let _ = finished.send(verdict);
+        });
+        match result.recv_timeout(Duration::from_millis(300)) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(Ok(crate::proto::ProbeVerdict::Deferred)) => continue,
+            other => panic!("the probe was answered instead of waiting: {other:?}"),
+        }
+
+        client.shutdown();
+        match result.recv_timeout(Duration::from_secs(2)).unwrap() {
+            Err(_) => {}
+            // Answered just before the shutdown: this attempt raced the write too.
+            Ok(crate::proto::ProbeVerdict::Deferred) => continue,
+            other => panic!("cancelling the connection did not end the probe: {other:?}"),
+        }
+        assert!(matches!(watch.recv(), Ok(None) | Err(_)));
+        break;
+    }
+
+    let survivor = server.client();
+    assert!(survivor
+        .list()
+        .unwrap()
+        .iter()
+        .any(|session| session.name == "blocked-probe-cancel"));
+    survivor.kill("blocked-probe-cancel").unwrap();
+}
+
 #[test]
 fn a_session_ends_with_its_program_and_says_how() {
     let server = TestServer::start();
@@ -2631,6 +2744,9 @@ fn integration_options_fall_back_to_an_ordinary_attach_on_an_old_server() {
                     value["id"].as_u64().unwrap(),
                     Opened {
                         channel: 7,
+                        attachment: None,
+                        foreign_sequence: 0,
+                        foreign_count: 0,
                         created: true,
                         snapshot_bytes: None,
                         integration: None,
@@ -2700,7 +2816,9 @@ fn kept_bash_startup_preserves_errexit_nounset_and_hook_status() {
             AttachOptions {
                 integration: true,
                 load_bash_completion: false,
+                history_exclude: Vec::new(),
                 environment: Some(environment),
+                attachment: None,
             },
         );
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -2806,7 +2924,9 @@ fn kept_bash_hook_toggled_promptvars_keeps_literal_prompt_geometry() {
         AttachOptions {
             integration: true,
             load_bash_completion: false,
+            history_exclude: Vec::new(),
             environment: Some(environment),
+            attachment: None,
         },
     );
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -2863,7 +2983,9 @@ fn integration_attach_uses_client_environment_and_reattaches_with_metadata() {
     let options = AttachOptions {
         integration: true,
         load_bash_completion: false,
+        history_exclude: Vec::new(),
         environment: Some(environment),
+        attachment: None,
     };
     let first = attach_with_test_deadline(&server, "integrated", &cwd, "bash", options.clone());
     assert!(first.created());
@@ -2922,6 +3044,21 @@ fn integration_attach_uses_client_environment_and_reattaches_with_metadata() {
         }))
         .max()
         .unwrap();
+    let attachment = first.attachment_id().unwrap();
+    assert_eq!(
+        server
+            .client()
+            .probe(
+                "integrated",
+                attachment,
+                0,
+                first.foreign_sequence(),
+                first.foreign_count(),
+                b"",
+            )
+            .unwrap(),
+        crate::proto::ProbeVerdict::Written
+    );
     first
         .input(b"printf '%s\\n' \"$ROBOTOU_ATTACH_ENV\"\r")
         .unwrap();
@@ -2955,6 +3092,24 @@ fn integration_attach_uses_client_environment_and_reattaches_with_metadata() {
         event,
         IntegrationEvent::Ready { prompt_epoch, .. } if *prompt_epoch > first_epoch
     )));
+
+    let compatibility = server
+        .client()
+        .attach("integrated", &cwd, "bash", 24, 80)
+        .unwrap();
+    let rejected = server
+        .client()
+        .probe(
+            "integrated",
+            attachment,
+            0,
+            first.foreign_sequence(),
+            first.foreign_count(),
+            b"",
+        )
+        .unwrap();
+    assert_eq!(rejected, crate::proto::ProbeVerdict::Rejected);
+    compatibility.detach();
 
     events.clear();
     ordinary.clear();
