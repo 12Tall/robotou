@@ -1856,8 +1856,8 @@ mod tests {
 
     #[test]
     fn legacy_vault_fixture_is_encrypted_and_readable() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mail/accounts.json");
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_path_buf();
         drop(legacy_vault(&path, LEGACY_V1_PASSPHRASE).unwrap());
         let disk = std::fs::read_to_string(&path).unwrap();
         assert_eq!(disk, LEGACY_V1_VAULT);
@@ -1885,6 +1885,8 @@ mod tests {
             }
             other => panic!("unexpected legacy auth: {other:?}"),
         }
+        drop(opened);
+        file.close().unwrap();
     }
 
     fn assert_closed(stream: &mut TcpStream) {

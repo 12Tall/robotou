@@ -11,6 +11,96 @@ use crate::place::Place;
 use crate::proto::{read_frame, write_frame, Frame, Hello, Kind, Welcome, VERSION};
 
 #[cfg(unix)]
+fn wait_for_shell_exit(
+    deadline: Instant,
+    mut next: impl FnMut(Duration) -> std::io::Result<Option<Incoming>>,
+) -> std::io::Result<u32> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "shell did not report its exit before the deadline",
+            ));
+        }
+        match next(remaining.min(Duration::from_millis(100))) {
+            Ok(Some(Incoming::Exited(code))) => return Ok(code),
+            Ok(Some(Incoming::Output(_))) => {}
+            Ok(Some(Incoming::Detached)) | Ok(None) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "attachment closed without a shell exit event",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(unix)]
+struct ShellHomes {
+    home: Option<tempfile::TempDir>,
+    robotou_home: Option<tempfile::TempDir>,
+    exit_confirmed: bool,
+}
+
+#[cfg(unix)]
+impl ShellHomes {
+    fn new() -> Self {
+        Self {
+            home: Some(tempfile::tempdir().unwrap()),
+            robotou_home: Some(tempfile::tempdir().unwrap()),
+            exit_confirmed: false,
+        }
+    }
+
+    fn home(&self) -> &std::path::Path {
+        self.home.as_ref().unwrap().path()
+    }
+
+    fn robotou_home(&self) -> &std::path::Path {
+        self.robotou_home.as_ref().unwrap().path()
+    }
+
+    fn confirm_exit(
+        &mut self,
+        deadline: Instant,
+        next: impl FnMut(Duration) -> std::io::Result<Option<Incoming>>,
+    ) -> std::io::Result<u32> {
+        let code = wait_for_shell_exit(deadline, next)?;
+        self.exit_confirmed = true;
+        Ok(code)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ShellHomes {
+    fn drop(&mut self) {
+        if !self.exit_confirmed {
+            if let Some(home) = self.home.take() {
+                let _ = home.keep();
+            }
+            if let Some(home) = self.robotou_home.take() {
+                let _ = home.keep();
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn run_with_test_deadline<T: Send + 'static>(
+    timeout: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    rx.recv_timeout(timeout).ok()
+}
+
+#[cfg(unix)]
 fn bash_available() -> bool {
     use std::process::{Command, Stdio};
 
@@ -35,7 +125,13 @@ fn bash_available() -> bool {
             }
             _ => {
                 let _ = child.kill();
-                let _ = child.wait();
+                let kill_deadline = Instant::now() + Duration::from_secs(1);
+                while Instant::now() < kill_deadline {
+                    if !matches!(child.try_wait(), Ok(None)) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 return false;
             }
         }
@@ -60,9 +156,11 @@ fn retire_unaccepted_attachment(result: std::io::Result<Attached>, place: &Place
         let created = attached.created();
         attached.detach();
         if created {
-            if let Ok(client) = Client::connect(place) {
-                let _ = client.kill(name);
-            }
+            let place = place.clone();
+            let name = name.to_string();
+            let _ = run_with_test_deadline(Duration::from_secs(5), move || {
+                Client::connect(&place).and_then(|client| client.kill(&name))
+            });
         }
         drop(attached);
     }
@@ -104,7 +202,7 @@ fn attach_with_test_deadline_inner(
         });
         let created = matches!(&result, Ok(attached) if attached.created());
         if let Some(release) = release_after_timeout {
-            let _ = release.recv();
+            let _ = release.recv_timeout(Duration::from_secs(10));
         }
         let result = std::sync::Arc::new(std::sync::Mutex::new(Some(result)));
         let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
@@ -116,7 +214,7 @@ fn attach_with_test_deadline_inner(
             if let Some(offered) = offered {
                 let _ = offered.send(created);
             }
-            if accepted_rx.recv().is_ok() {
+            if accepted_rx.recv_timeout(Duration::from_secs(10)).is_ok() {
                 return;
             }
         }
@@ -212,7 +310,7 @@ fn isolated_bash_environment(
 struct TestServer {
     place: Place,
     thread: Option<JoinHandle<Result<(), ServeError>>>,
-    _dir: tempfile::TempDir,
+    dir: Option<tempfile::TempDir>,
 }
 
 impl TestServer {
@@ -243,7 +341,7 @@ impl TestServer {
         TestServer {
             place,
             thread: Some(thread),
-            _dir: dir,
+            dir: Some(dir),
         }
     }
 
@@ -254,21 +352,48 @@ impl TestServer {
 
 impl Drop for TestServer {
     fn drop(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
         let place = self.place.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            let result = Client::connect(&place).and_then(|client| client.stop());
-            let _ = tx.send(result);
-        });
-        let _ = rx.recv_timeout(Duration::from_secs(10));
-        // A server that cannot be stopped is left behind rather than hanging the test run.
-        if let Some(thread) = self.thread.take() {
-            let start = Instant::now();
-            while !thread.is_finished() && start.elapsed() < Duration::from_secs(10) {
+        let stop_worker = std::thread::Builder::new()
+            .name("robotou-test-server-stop".into())
+            .spawn(move || {
+                let result = Client::connect(&place).and_then(|client| client.stop());
+                let _ = tx.send(result);
+            });
+        let stop_completed = match stop_worker {
+            Ok(worker) => {
+                let received = rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .is_ok();
+                while received && !worker.is_finished() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if worker.is_finished() {
+                    let _ = worker.join();
+                    received
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        let server_completed = if let Some(thread) = self.thread.take() {
+            while !thread.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }
             if thread.is_finished() {
                 let _ = thread.join();
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+        if !(stop_completed && server_completed) {
+            if let Some(dir) = self.dir.take() {
+                let _ = dir.keep();
             }
         }
     }
@@ -2558,16 +2683,15 @@ fn kept_bash_startup_preserves_errexit_nounset_and_hook_status() {
         .into_iter()
         .enumerate()
     {
-        let home = tempfile::tempdir().unwrap();
-        let robotou_home = tempfile::tempdir().unwrap();
+        let mut homes = ShellHomes::new();
         std::fs::write(
-            home.path().join(".bashrc"),
+            homes.home().join(".bashrc"),
             format!(
                 "{options}\nstatus=global-status\ncommand=global-command\nnext=global-next\nPS1='${{status}}:${{command}}:${{next}}> '\nPROMPT_COMMAND='printf \"%s|%s|%s|%s\\n\" \"$?\" \"$status\" \"$command\" \"$next\" >> \"$HOME/statuses\"; status=hook-status; command=hook-command; next=hook-next'\n"
             ),
         )
         .unwrap();
-        let environment = isolated_bash_environment(home.path(), robotou_home.path());
+        let environment = isolated_bash_environment(homes.home(), homes.robotou_home());
         let attached = attach_with_test_deadline(
             &server,
             &format!("options-{index}"),
@@ -2588,7 +2712,7 @@ fn kept_bash_startup_preserves_errexit_nounset_and_hook_status() {
         let mut ordinary = Vec::new();
         let expect_ready = !options.contains("set -e");
         while Instant::now() < deadline
-            && (!std::fs::read(home.path().join("statuses"))
+            && (!std::fs::read(homes.home().join("statuses"))
                 .is_ok_and(|bytes| bytes == b"0|global-status|global-command|global-next\n")
                 || (expect_ready
                     && !startup_ready
@@ -2627,12 +2751,12 @@ fn kept_bash_startup_preserves_errexit_nounset_and_hook_status() {
             String::from_utf8_lossy(&ordinary)
         );
         assert_eq!(
-            std::fs::read(home.path().join("statuses")).unwrap(),
+            std::fs::read(homes.home().join("statuses")).unwrap(),
             b"0|global-status|global-command|global-next\n"
         );
         attached.input(b"! true\r").unwrap();
         while Instant::now() < deadline
-            && !std::fs::read(home.path().join("statuses"))
+            && !std::fs::read(homes.home().join("statuses"))
                 .is_ok_and(|bytes| bytes.ends_with(b"1|hook-status|hook-command|hook-next\n"))
         {
             match attached.next_timeout(Duration::from_millis(200)) {
@@ -2641,12 +2765,17 @@ fn kept_bash_startup_preserves_errexit_nounset_and_hook_status() {
             }
         }
         assert!(
-            std::fs::read(home.path().join("statuses"))
+            std::fs::read(homes.home().join("statuses"))
                 .unwrap()
                 .ends_with(b"1|hook-status|hook-command|hook-next\n"),
             "options: {options}"
         );
         attached.input(b"exit\r").unwrap();
+        homes
+            .confirm_exit(Instant::now() + Duration::from_secs(10), |wait| {
+                attached.next_timeout(wait)
+            })
+            .expect("kept shell did not report exit before home teardown");
     }
 }
 
@@ -2724,10 +2853,9 @@ fn integration_attach_uses_client_environment_and_reattaches_with_metadata() {
         return;
     }
     let server = TestServer::start();
-    let home = tempfile::tempdir().unwrap();
-    std::fs::write(home.path().join(".bashrc"), "PS1='KEPT> '\n").unwrap();
-    let robotou_home = tempfile::tempdir().unwrap();
-    let mut environment = isolated_bash_environment(home.path(), robotou_home.path());
+    let mut homes = ShellHomes::new();
+    std::fs::write(homes.home().join(".bashrc"), "PS1='KEPT> '\n").unwrap();
+    let mut environment = isolated_bash_environment(homes.home(), homes.robotou_home());
     environment
         .0
         .insert("ROBOTOU_ATTACH_ENV".into(), "from-client".into());
@@ -2949,11 +3077,77 @@ fn integration_attach_uses_client_environment_and_reattaches_with_metadata() {
     );
     assert!(!metadata.ready && metadata.keymap.is_none());
     third.input(b": > \"$HOME/still-alive\"\r").unwrap();
-    let alive_path = home.path().join("still-alive");
+    let alive_path = homes.home().join("still-alive");
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline && !alive_path.exists() {
         let _ = third.next_timeout(Duration::from_millis(100));
     }
     assert!(alive_path.exists());
     third.input(b"exit\r").unwrap();
+    homes
+        .confirm_exit(Instant::now() + Duration::from_secs(10), |wait| {
+            third.next_timeout(wait)
+        })
+        .expect("integrated shell did not report exit before home teardown");
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_exit_wait_is_bounded_while_output_continues() {
+    let since = Instant::now();
+    let result = wait_for_shell_exit(Instant::now() + Duration::from_millis(30), |_| {
+        Ok(Some(Incoming::Output(vec![b'x'])))
+    });
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    assert!(since.elapsed() < Duration::from_secs(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_exit_wait_rejects_channel_closure_without_an_exit_event() {
+    let result = wait_for_shell_exit(Instant::now() + Duration::from_secs(1), |_| Ok(None));
+    assert_eq!(
+        result.unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+}
+
+#[cfg(unix)]
+fn assert_unconfirmed_shell_homes_are_kept(
+    expected: std::io::ErrorKind,
+    deadline: Instant,
+    next: impl FnMut(Duration) -> std::io::Result<Option<Incoming>>,
+) {
+    let mut homes = ShellHomes::new();
+    let home = homes.home().to_path_buf();
+    let robotou_home = homes.robotou_home().to_path_buf();
+    std::fs::write(home.join("owner-marker"), "home").unwrap();
+    std::fs::write(robotou_home.join("owner-marker"), "robotou-home").unwrap();
+    let error = homes.confirm_exit(deadline, next).unwrap_err();
+    assert_eq!(error.kind(), expected);
+    drop(homes);
+    assert!(home.join("owner-marker").exists());
+    assert!(robotou_home.join("owner-marker").exists());
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(robotou_home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_home_owners_are_kept_when_exit_times_out() {
+    assert_unconfirmed_shell_homes_are_kept(
+        std::io::ErrorKind::TimedOut,
+        Instant::now() + Duration::from_millis(30),
+        |_| Ok(Some(Incoming::Output(vec![b'x']))),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_home_owners_are_kept_when_attachment_closes_without_exit() {
+    assert_unconfirmed_shell_homes_are_kept(
+        std::io::ErrorKind::UnexpectedEof,
+        Instant::now() + Duration::from_secs(1),
+        |_| Ok(None),
+    );
 }

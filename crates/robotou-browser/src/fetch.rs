@@ -542,11 +542,31 @@ pub(crate) mod tests {
         assert!(resp.body.iter().all(|&b| b == b'x'));
     }
 
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "robotou-browser-{name}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).expect("temporary directory");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn file_urls_are_read_from_disk() {
-        let dir = std::env::temp_dir().join(format!("robotou-browser-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let path = dir.join("page.html");
+        let dir = TestDir::new("file-url");
+        let path = dir.0.join("page.html");
         std::fs::write(&path, "<h1>local</h1>").expect("write");
         let url = Url::from_file_path(&path).expect("file url");
         let resp = fetcher()
@@ -556,7 +576,6 @@ pub(crate) mod tests {
         assert_eq!(resp.content_type, "text/html");
         assert_eq!(text(&resp), "<h1>local</h1>");
         assert_eq!(resp.final_url, url);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

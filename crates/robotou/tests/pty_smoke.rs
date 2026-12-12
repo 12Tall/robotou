@@ -8,10 +8,55 @@
 mod common;
 
 use std::fs;
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{scratch_dir, App, TIMEOUT};
+use common::{run_command_bounded, scratch_dir, stop_server, App, CommandOutcome, TIMEOUT};
+
+#[test]
+#[ignore = "starts the binary in a pseudo terminal; run explicitly"]
+fn inherited_server_directory_is_never_touched() {
+    const PROBE: &str = "ROBOTOU_PTY_SENTINEL_PROBE";
+    if std::env::var_os(PROBE).is_some() {
+        let project = scratch_dir("sentinel-project");
+        let home = scratch_dir("sentinel-home");
+        fs::write(project.join("file.txt"), "sentinel probe").unwrap();
+        let app = App::start(&project, &home, "pty-sentinel-probe", true);
+        app.wait_for("file.txt");
+        drop(app);
+        return;
+    }
+
+    let sentinel = scratch_dir("sentinel-server");
+    fs::write(sentinel.join("server.lock"), "fake-lock").unwrap();
+    fs::write(sentinel.join("server.sock"), "fake-socket").unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--ignored",
+            "--exact",
+            "inherited_server_directory_is_never_touched",
+        ])
+        .env(PROBE, "1")
+        .env("ROBOTOU_SERVER_DIR", &*sentinel);
+    let output = match run_command_bounded(&mut command, Instant::now() + TIMEOUT) {
+        CommandOutcome::Complete(output) => output,
+        CommandOutcome::Uncertain => {
+            sentinel.mark_uncertain();
+            panic!("sentinel probe did not complete before its deadline");
+        }
+    };
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read(sentinel.join("server.lock")).unwrap(),
+        b"fake-lock"
+    );
+    assert_eq!(
+        fs::read(sentinel.join("server.sock")).unwrap(),
+        b"fake-socket"
+    );
+}
 
 #[test]
 #[ignore = "starts the binary in a pseudo terminal; run explicitly"]
@@ -57,8 +102,6 @@ fn open_edit_save_and_quit() {
         .join("sessions")
         .join(format!("{session}.json"));
     let session_saved = session_file.is_file();
-    let _ = fs::remove_dir_all(&project);
-    let _ = fs::remove_dir_all(&home);
     assert!(succeeded, "robotou exited with an error:\n{screen}");
     assert!(session_saved, "no session at {}", session_file.display());
 }
@@ -95,8 +138,6 @@ fn a_remote_session_is_refused_and_left_as_it_was() {
     let screen = app.contents();
     drop(app);
     let after = fs::read_to_string(&session_file).unwrap();
-    let _ = fs::remove_dir_all(&project);
-    let _ = fs::remove_dir_all(&home);
     assert!(succeeded, "robotou exited with an error:\n{screen}");
     assert_eq!(after, remote, "the remote session was written over");
 }
@@ -129,22 +170,19 @@ fn the_tree_follows_changes_also_after_the_server_went() {
         }
     };
     shows_new(&mut app, "first");
-    let stopped = std::process::Command::new(env!("CARGO_BIN_EXE_robotou"))
-        .args(["server", "stop"])
-        .env("ROBOTOU_HOME", &home)
-        .output()
-        .unwrap();
-    assert!(stopped.status.success(), "{stopped:?}");
+    assert!(
+        stop_server(
+            &home.join("run"),
+            &home,
+            &home.join("tmp"),
+            Instant::now() + Duration::from_secs(10),
+        ),
+        "the server did not stop"
+    );
     shows_new(&mut app, "second");
     app.send(b"\x1bq");
     let succeeded = app.wait_exit();
     drop(app);
-    let _ = std::process::Command::new(env!("CARGO_BIN_EXE_robotou"))
-        .args(["server", "stop"])
-        .env("ROBOTOU_HOME", &home)
-        .output();
-    let _ = fs::remove_dir_all(&project);
-    let _ = fs::remove_dir_all(&home);
     assert!(succeeded);
 }
 
@@ -182,9 +220,11 @@ fn a_terminal_opens_where_no_server_can_run_apart() {
     app.send(b"\x1bq");
     let succeeded = app.wait_exit();
     let screen = app.contents();
+    // Make the deliberately invalid placement inspectable for teardown: a missing lock in this
+    // now-valid owned directory is confirmed absence, unlike the earlier NotADirectory error.
+    fs::remove_file(&file).unwrap();
+    fs::create_dir_all(&nowhere).unwrap();
     drop(app);
-    let _ = fs::remove_dir_all(&project);
-    let _ = fs::remove_dir_all(&home);
     assert!(succeeded, "robotou exited with an error:\n{screen}");
 }
 
@@ -219,8 +259,6 @@ fn a_copy_from_a_program_in_the_terminal_reaches_the_clipboard() {
     let succeeded = app.wait_exit();
     let screen = app.contents();
     drop(app);
-    let _ = fs::remove_dir_all(&project);
-    let _ = fs::remove_dir_all(&home);
     assert!(succeeded, "robotou exited with an error:\n{screen}");
     // Windows has a system clipboard on the CI machine; elsewhere the copy goes to this terminal.
     if !cfg!(windows) {
@@ -243,18 +281,31 @@ fn a_new_session_is_completed_while_it_runs() {
     let session = format!("pty-new-{}", std::process::id());
     let mut app = App::start(&project, &home, &session, false);
     app.wait_for("there.txt");
-    let offered = std::process::Command::new(env!("CARGO_BIN_EXE_robotou"))
+    let mut completion = std::process::Command::new(env!("CARGO_BIN_EXE_robotou"));
+    completion
         .args(["__complete", "--groups", "1", "--", "--session", ""])
+        .env_remove(robotou_core::config::HOME_ENV)
+        .env_remove("ROBOTOU_SERVER_DIR")
         .env(robotou_core::config::HOME_ENV, &home)
-        .output()
-        .unwrap();
+        .env("ROBOTOU_SERVER_DIR", home.join("run"))
+        .env("TMPDIR", home.join("tmp"));
+    #[cfg(windows)]
+    completion
+        .env("TEMP", home.join("tmp"))
+        .env("TMP", home.join("tmp"));
+    let offered = match run_command_bounded(&mut completion, Instant::now() + TIMEOUT) {
+        CommandOutcome::Complete(output) => output,
+        CommandOutcome::Uncertain => {
+            home.mark_uncertain();
+            panic!("completion command did not complete before its deadline");
+        }
+    };
+    assert!(offered.status.success(), "{offered:?}");
     let offered = String::from_utf8_lossy(&offered.stdout).into_owned();
     app.send(b"\x1bq");
     let succeeded = app.wait_exit();
     let screen = app.contents();
     drop(app);
-    let _ = fs::remove_dir_all(&project);
-    let _ = fs::remove_dir_all(&home);
     assert!(succeeded, "robotou exited with an error:\n{screen}");
     assert!(
         offered

@@ -1315,7 +1315,7 @@ fn session_round_trip_rebuilds_tabs_layouts_and_docks() {
     app.ws.tabs[0].docks.agent = false;
     app.execute("tab.next", Vec::new()).unwrap();
 
-    let dir = std::env::temp_dir().join(format!("robotou-app-test-{}", std::process::id()));
+    let dir = crate::test_temp::dir("app");
     let path = dir.join("roundtrip.json");
     save_session(&path, &app.capture()).expect("save");
     let loaded = load_session(&path).expect("load");
@@ -7315,7 +7315,7 @@ fn a_stack_of_panes_shows_tabs_that_keys_clicks_and_sessions_follow() {
     assert_eq!(app.focused_id(), second);
 
     // The stack survives a session.
-    let dir = std::env::temp_dir().join(format!("robotou-stack-test-{}", std::process::id()));
+    let dir = crate::test_temp::dir("stack");
     let path = dir.join("stack.json");
     save_session(&path, &app.capture()).expect("save");
     let loaded = load_session(&path).expect("load");

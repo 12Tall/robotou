@@ -895,10 +895,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     fn dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("robotou-tools-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+        crate::test_temp::dir(name)
     }
 
     struct EditDuringReplace {

@@ -711,13 +711,19 @@ data: [DONE]
         }
     }
 
+    #[cfg(unix)]
+    thread_local! {
+        static COMMAND_ROOT: tempfile::TempDir = tempfile::Builder::new()
+            .prefix("robotou-oai-")
+            .tempdir()
+            .unwrap();
+    }
+
     /// A key command that prints `key1`, then `key2`, … (one more each run).
     #[cfg(unix)]
     fn counting_key_command(name: &str) -> crate::credential::KeyCommand {
-        let dir = std::env::temp_dir().join(format!("robotou-oai-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let counter = dir.join("n");
+        let counter = COMMAND_ROOT.with(|root| root.path().join(name).join("n"));
+        std::fs::create_dir_all(counter.parent().unwrap()).unwrap();
         crate::credential::KeyCommand {
             provider: "openai".into(),
             source: crate::credential::KeySource::Command(vec![

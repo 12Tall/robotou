@@ -2289,11 +2289,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    thread_local! {
+        static TEST_ROOT: tempfile::TempDir = tempfile::Builder::new()
+            .prefix("robotou-editor-")
+            .tempdir()
+            .unwrap();
+    }
+
     fn tempfile_dir(name: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("robotou-editor-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        TEST_ROOT.with(|root| {
+            let dir = root.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        })
     }
 
     /// Runs `id` and gives what it said.
@@ -2305,9 +2313,11 @@ mod tests {
 
     #[test]
     fn a_save_does_not_replace_what_another_program_wrote() {
-        let dir = std::env::temp_dir().join(format!("robotou-conflict-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("a.txt");
+        let dir = tempfile::Builder::new()
+            .prefix("robotou-conflict-")
+            .tempdir()
+            .unwrap();
+        let file = dir.path().join("a.txt");
         let on_disk = || std::fs::read_to_string(&file).unwrap();
         std::fs::write(&file, "one\n").unwrap();
         let mut pane = EditorPane::new();
@@ -2355,7 +2365,6 @@ mod tests {
         said(&mut pane, "editor.overwrite");
         assert!(on_disk().contains('x'));
         assert!(!pane.active_buffer().unwrap().dirty());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2378,9 +2387,11 @@ mod tests {
 
     #[test]
     fn save_state_skips_untitled_and_keeps_active_file() {
-        let dir = std::env::temp_dir().join(format!("robotou-editor-lib-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("a.txt");
+        let dir = tempfile::Builder::new()
+            .prefix("robotou-editor-lib-")
+            .tempdir()
+            .unwrap();
+        let file = dir.path().join("a.txt");
         std::fs::write(&file, "one\ntwo\n").unwrap();
         let mut pane = EditorPane::new();
         pane.open(&file).unwrap();
@@ -2389,7 +2400,6 @@ mod tests {
         pane.handle_event(&PaneEvent::SubTab(-1), &mut Ctx::new());
         let state = pane.save_state();
         let back = EditorPane::from_state(&state);
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(back.buffers().len(), 1);
         assert_eq!(back.active_buffer().unwrap().name(), "a.txt");
         assert_eq!(back.active_buffer().unwrap().cursor, (0, 0));
@@ -2889,9 +2899,12 @@ mod find_tests {
 
     #[test]
     fn duplicate_names_get_folders_and_read_only_tabs_are_marked() {
-        let root = std::env::temp_dir().join(format!("robotou-editor-tabs-{}", std::process::id()));
-        let core = root.join("core");
-        let ui = root.join("ui");
+        let root = tempfile::Builder::new()
+            .prefix("robotou-editor-tabs-")
+            .tempdir()
+            .unwrap();
+        let core = root.path().join("core");
+        let ui = root.path().join("ui");
         std::fs::create_dir_all(&core).expect("dir");
         std::fs::create_dir_all(&ui).expect("dir");
         std::fs::write(core.join("mod.rs"), "core\n").expect("file");
@@ -2900,7 +2913,6 @@ mod find_tests {
         pane.open(&ui.join("mod.rs")).expect("open");
         pane.open_scratch("diff: mod.rs", "+x\n", Some("diff"));
         let screen = render(&mut pane, 80, 4);
-        let _ = std::fs::remove_dir_all(&root);
         let strip = row_text(&screen, 0);
         assert!(strip.contains(" mod.rs · core × "), "{strip}");
         assert!(strip.contains(" mod.rs · ui × "), "{strip}");
