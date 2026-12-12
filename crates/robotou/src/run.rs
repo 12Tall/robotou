@@ -14,7 +14,7 @@ pub fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
     let mut dirty = true;
     let mut terminal_title = String::new();
     loop {
-        let workspace = crate::workspace_title(&app.files_root());
+        let workspace = crate::workspace_title(&app.workspace_place());
         if workspace != terminal_title {
             crate::term_setup::set_title(terminal, &workspace)?;
             terminal_title = workspace;

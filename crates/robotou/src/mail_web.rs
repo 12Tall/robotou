@@ -1311,7 +1311,7 @@ fn favicon_response() -> HttpResponse {
         200,
         "image/x-icon",
         Vec::new(),
-        include_bytes!("../../../assets/icon/robotou.ico").to_vec(),
+        include_bytes!("../assets/robotou.ico").to_vec(),
     )
 }
 
@@ -4988,10 +4988,7 @@ mod tests {
         let response = favicon_response();
         assert_eq!(response.status, 200);
         assert_eq!(response.content_type, "image/x-icon");
-        assert_eq!(
-            response.body,
-            include_bytes!("../../../assets/icon/robotou.ico")
-        );
+        assert_eq!(response.body, include_bytes!("../assets/robotou.ico"));
     }
 
     #[test]

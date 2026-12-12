@@ -131,7 +131,7 @@ fn invalid(message: &str) -> io::Error {
 mod tests {
     use super::*;
 
-    const ICO: &[u8] = include_bytes!("../../../assets/icon/robotou.ico");
+    const ICO: &[u8] = include_bytes!("../assets/robotou.ico");
 
     #[derive(Debug, PartialEq, Eq)]
     struct ResEntry {

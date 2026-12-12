@@ -2,8 +2,10 @@
 """Builds robotou's icon files from the source art, robotou.png (256x256 pixel art).
 
   python3 -I assets/icon/make_icon.py   (needs Pillow)
-writes robotou-<size>.png and robotou.ico next to this script.
+writes robotou-<size>.png and robotou.ico next to this script, and the copy of
+robotou.ico that the robotou crate embeds (crates/robotou/assets/robotou.ico).
 """
+import shutil
 import os
 
 from PIL import Image
@@ -26,6 +28,8 @@ def main():
         images[n].save(os.path.join(HERE, f"robotou-{n}.png"), optimize=True)
     images[256].save(os.path.join(HERE, "robotou.ico"), sizes=[(n, n) for n in sizes],
                      append_images=[images[n] for n in sizes[:-1]])
+    embedded = os.path.join(HERE, "..", "..", "crates", "robotou", "assets", "robotou.ico")
+    shutil.copyfile(os.path.join(HERE, "robotou.ico"), embedded)
 
 
 if __name__ == "__main__":
