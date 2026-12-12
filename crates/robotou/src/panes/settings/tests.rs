@@ -612,6 +612,7 @@ fn the_form_saves_each_change_to_config_toml_keeping_the_rest() {
     assert!(fs::read_to_string(&path).unwrap().contains("icons = false"));
 }
 
+#[cfg(feature = "mail")]
 #[test]
 fn addon_toggle_persists_live_enable_and_restart_deferred_disable() {
     let dir = TempDir::new().unwrap();
@@ -656,6 +657,7 @@ fn addon_toggle_persists_live_enable_and_restart_deferred_disable() {
     )));
 }
 
+#[cfg(feature = "mail")]
 #[test]
 fn addon_descriptor_label_and_deferred_disable_notice_are_localized() {
     for (lang, label, notice) in [

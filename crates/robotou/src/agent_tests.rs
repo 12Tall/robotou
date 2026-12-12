@@ -236,7 +236,12 @@ fn the_agent_dock_screen() {
     type_text(&mut app, "What is robotou?");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     wait_idle(&mut app);
-    insta::assert_snapshot!(screen(&mut app));
+    let name = if cfg!(feature = "mail") {
+        "the_agent_dock_screen"
+    } else {
+        "the_agent_dock_screen_no_mail"
+    };
+    insta::assert_snapshot!(name, screen(&mut app));
 }
 
 #[test]

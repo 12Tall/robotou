@@ -63,6 +63,8 @@ mod i18n_tests;
 #[cfg(test)]
 mod lsp_tests;
 #[cfg(test)]
+mod otp_tests;
+#[cfg(test)]
 mod plugin_tests;
 #[cfg(test)]
 mod remote_tests;

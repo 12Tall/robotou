@@ -11,7 +11,7 @@ pub mod remember;
 
 pub use ente::{Cost, SealKey};
 pub use keyring::{ActivityLease, Keyring, KeyringClock, PassphraseStore, Recall, Unlocked};
-pub use registry::{register_vault, registered_vaults, VaultRegistration};
+pub use registry::{register_vault, registered_vaults, registry_generation, VaultRegistration};
 pub use remember::{enabled as remember_enabled, SystemStore};
 
 /// The shared OTP vault's conventional location.

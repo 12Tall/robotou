@@ -75,6 +75,11 @@ fn chrome() -> BTreeSet<String> {
         .into_iter()
         .chain([crate::app::Launcher::History])
     {
+        if let crate::app::Launcher::Addon(alias) = launcher {
+            if crate::addons::launcher_for_alias(alias).is_none() {
+                continue;
+            }
+        }
         add(launcher.word());
     }
     for scope in [

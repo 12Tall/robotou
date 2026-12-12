@@ -1411,7 +1411,7 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
                 String::new(),
                 Button::AddonSettings {
                     addon: descriptor.id.to_string(),
-                    view: contribution.view.to_string(),
+                    view: contribution.id.to_string(),
                 },
             ));
         }
@@ -1738,6 +1738,7 @@ mod tests {
         assert!(names.iter().any(|n| n == "claude") && names.iter().any(|n| n == "ollama"));
     }
 
+    #[cfg(feature = "mail")]
     #[test]
     fn registered_addons_are_explicit_toggles_and_keep_unrelated_text() {
         let form = Form::new("# mine\n[agent]\neffort = 'high'\n");
@@ -1753,6 +1754,7 @@ mod tests {
         assert!(field(&Form::new(&out), "Mail").on);
     }
 
+    #[cfg(feature = "mail")]
     #[test]
     fn addon_descriptor_field_label_is_translated_when_rendered() {
         let form = Form::new("[addons.mail]\nenabled = true\n");

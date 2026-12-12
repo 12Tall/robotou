@@ -64,3 +64,4 @@ robotou-plugin = { path = "../robotou-plugin", features = ["testing"] }
 robotou-browser = { path = "../robotou-browser", features = ["testing"] }
 robotou-lsp = { path = "../robotou-lsp", features = ["testing"] }
 robotou-dap = { path = "../robotou-dap", features = ["testing"] }
+syn = { version = "2.0.119", features = ["full", "visit", "parsing"] }

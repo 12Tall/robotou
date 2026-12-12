@@ -15,6 +15,8 @@ use ratatui::layout::Rect;
 use ratatui::Terminal;
 use robotou_core::keymap::Keymap;
 use robotou_core::session::{load_session, save_session};
+#[cfg(feature = "mail")]
+use robotou_core::{Ctx, Pane};
 use robotou_core::{DividerId, Hit, Layout, PaneKind, SplitDir};
 
 use crate::app::{App, BoxArea, DockKind, Focus, Launcher};
@@ -123,6 +125,15 @@ fn open_actions(app: &mut App) {
 /// Renders the app into a 100x30 test buffer and returns its text.
 pub(crate) fn screen(app: &mut App) -> String {
     screen_sized(app, 100, 30)
+}
+
+pub(crate) fn assert_build_snapshot(name: &str, value: String) {
+    let name = if cfg!(feature = "mail") {
+        name.to_string()
+    } else {
+        format!("{name}_no_mail")
+    };
+    insta::assert_snapshot!(name, value);
 }
 
 fn screen_sized(app: &mut App, width: u16, height: u16) -> String {
@@ -792,7 +803,7 @@ fn the_confirm_box_screen() {
     .unwrap();
     press(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
     press(&mut app, KeyCode::Char('q'), KeyModifiers::ALT);
-    insta::assert_snapshot!(screen(&mut app));
+    assert_build_snapshot("the_confirm_box_screen", screen(&mut app));
 }
 
 #[test]
@@ -889,7 +900,7 @@ pub(crate) fn app_with_user_tabs() -> App {
 #[test]
 fn default_screen() {
     let mut app = App::new_default();
-    insta::assert_snapshot!(screen(&mut app));
+    assert_build_snapshot("default_screen", screen(&mut app));
 }
 
 #[test]
@@ -917,7 +928,7 @@ fn welcome_mascot_is_coloured_and_hidden_on_a_narrow_screen() {
 fn palette_open_screen() {
     let mut app = App::new_default();
     open_actions(&mut app);
-    insta::assert_snapshot!(screen(&mut app));
+    assert_build_snapshot("palette_open_screen", screen(&mut app));
 }
 
 #[test]
@@ -926,7 +937,7 @@ fn palette_after_tab_completion_screen() {
     open_actions(&mut app);
     type_text(&mut app, "session lo");
     press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-    insta::assert_snapshot!(screen(&mut app));
+    assert_build_snapshot("palette_after_tab_completion_screen", screen(&mut app));
 }
 
 #[test]
@@ -1335,7 +1346,7 @@ fn editor_with_small_file_screen() {
     .unwrap();
     press(&mut app, KeyCode::Down, KeyModifiers::NONE);
     press(&mut app, KeyCode::End, KeyModifiers::NONE);
-    insta::assert_snapshot!(screen(&mut app));
+    assert_build_snapshot("editor_with_small_file_screen", screen(&mut app));
 }
 
 #[test]
@@ -3010,7 +3021,7 @@ fn web_tab_shows_a_fixture_page() {
     assert_eq!(app.focused_kind(), PaneKind::Browser);
     let port = base.rsplit(':').next().unwrap_or_default();
     let text = screen(&mut app).replace(&format!(":{port}"), ":PORT");
-    insta::assert_snapshot!(text);
+    assert_build_snapshot("web_tab_shows_a_fixture_page", text);
 }
 
 #[test]
@@ -4263,12 +4274,18 @@ fn a_narrow_top_row_folds_the_menus_into_the_menu_symbol() {
     // Narrower, the launchers keep their symbols from the right, then the panel words shrink
     // to letters from the right; none is cut.
     let top = top_at(&mut app, 60);
+    #[cfg(feature = "mail")]
     assert!(top.contains("⛁ DB   ✉   ⚙ "), "{top}");
+    #[cfg(not(feature = "mail"))]
+    assert!(top.contains("⛁ DB   ⚙ "), "{top}");
     assert!(top.ends_with("agent"), "{top}");
     let top = top_at(&mut app, 45);
     assert!(!top.contains("OTP") && top.contains(" ⚷ "), "{top}");
-    assert!(top.ends_with(" a"), "{top}");
-    assert!(top.contains("files") && !top.contains("agent"), "{top}");
+    #[cfg(feature = "mail")]
+    assert!(top.ends_with(" a") && !top.contains("agent"), "{top}");
+    #[cfg(not(feature = "mail"))]
+    assert!(top.ends_with("agent"), "{top}");
+    assert!(top.contains("files"), "{top}");
     let toggle = rect_of(&app, &Hit::DockToggle("agent"));
     assert_eq!(toggle.right(), 45, "with the space after the last word");
     let top = top_at(&mut app, 40);
@@ -4417,6 +4434,118 @@ fn ctrl_space_relists_palette_paths() {
     }
 }
 
+#[cfg(feature = "mail")]
+struct RecordingMailPanel {
+    commands: Arc<Mutex<Vec<String>>>,
+    web_opens: bool,
+}
+
+#[cfg(feature = "mail")]
+impl Pane for RecordingMailPanel {
+    fn kind(&self) -> PaneKind {
+        PaneKind::MailPanel
+    }
+
+    fn title(&self) -> String {
+        "recording Mail panel".into()
+    }
+
+    fn render(
+        &mut self,
+        _area: Rect,
+        _buf: &mut Buffer,
+        _focused: bool,
+        _scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
+    }
+
+    fn run_command(&mut self, id: &str, _args: &[String], ctx: &mut Ctx) -> bool {
+        self.commands.lock().unwrap().push(id.to_string());
+        if id == "mail.web" {
+            if self.web_opens {
+                ctx.run("mail.web_opened", Vec::new());
+            } else {
+                ctx.notify("Web Mail unavailable: test fallback; using the terminal view");
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(feature = "mail")]
+fn app_with_recording_mail_panel(web_opens: bool) -> (App, Arc<Mutex<Vec<String>>>) {
+    crate::addons::set_runtime_enabled("mail", true).unwrap();
+    let mut app = App::new_default();
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    app.panes.insert(
+        app.docks.mail,
+        Box::new(RecordingMailPanel {
+            commands: Arc::clone(&commands),
+            web_opens,
+        }),
+    );
+    (app, commands)
+}
+
+#[cfg(feature = "mail")]
+#[test]
+fn every_mail_activation_routes_web_first_through_the_canonical_panel() {
+    for route in [
+        "mail.open",
+        "/mail",
+        "tab mail",
+        "launcher",
+        "View -> Mail",
+        "Alt+7",
+    ] {
+        let (mut app, commands) = app_with_recording_mail_panel(true);
+        match route {
+            "mail.open" => app.execute("mail.open", Vec::new()).unwrap(),
+            "/mail" => {
+                let command = app.registry.find_slash("mail").unwrap().id.to_string();
+                app.execute(&command, Vec::new()).unwrap();
+            }
+            "tab mail" => app.execute("tab.goto", vec!["mail".into()]).unwrap(),
+            "launcher" => app.toggle_modal(Launcher::Mail),
+            "View -> Mail" => {
+                app.open_menu(2);
+                let Mode::Context(menu) = &app.mode else {
+                    panic!("View menu did not open")
+                };
+                let command = menu
+                    .items
+                    .iter()
+                    .find(|item| item.label == "Mail")
+                    .unwrap()
+                    .command
+                    .as_str()
+                    .to_string();
+                app.execute(&command, Vec::new()).unwrap();
+            }
+            "Alt+7" => press(&mut app, KeyCode::Char('7'), KeyModifiers::ALT),
+            _ => unreachable!(),
+        }
+        assert_eq!(*commands.lock().unwrap(), ["mail.web"], "{route}");
+        assert_eq!(
+            app.modal, None,
+            "successful Web open closes the box: {route}"
+        );
+        assert_eq!(status_text(&app), Some("Mail opened in web window"));
+    }
+
+    let (mut app, commands) = app_with_recording_mail_panel(false);
+    app.execute("mail.open", Vec::new()).unwrap();
+    assert_eq!(*commands.lock().unwrap(), ["mail.web"]);
+    assert_eq!(app.modal, Some(Launcher::Mail));
+    assert_eq!(
+        status_text(&app),
+        Some("Web Mail unavailable: test fallback; using the terminal view")
+    );
+}
+
+#[cfg(feature = "mail")]
 #[test]
 fn mail_is_a_box_with_the_panel_beside_one_mail_pane() {
     let mut app = App::new_default();
@@ -4501,6 +4630,7 @@ fn mail_is_a_box_with_the_panel_beside_one_mail_pane() {
     app.execute("mail.lock", Vec::new()).unwrap();
 }
 
+#[cfg(feature = "mail")]
 #[test]
 fn addon_launcher_palette_menu_and_settings_use_the_same_descriptor() {
     crate::addons::set_runtime_enabled("mail", true).unwrap();
@@ -4542,6 +4672,16 @@ fn addon_launcher_palette_menu_and_settings_use_the_same_descriptor() {
         crate::panes::settings::form::Row::Button(title, _, _)
             if *title == descriptor.settings[0].title
     )));
+    app.execute(
+        "addon.settings",
+        vec![
+            descriptor.id.to_string(),
+            descriptor.settings[0].id.to_string(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(app.modal, Some(Launcher::Mail));
+    assert_eq!(app.panes[&app.focused_id()].kind(), PaneKind::Mail);
 }
 
 #[cfg(feature = "mail")]
@@ -4577,6 +4717,7 @@ fn mail_off_toggle_keeps_dirty_composer_and_running_services_until_restart() {
     assert_eq!(app.panes[&mail].kind(), PaneKind::Mail);
 }
 
+#[cfg(feature = "mail")]
 #[test]
 fn addon_enable_prompts_translate_descriptor_display_text() {
     for (lang, translated) in [
@@ -4592,6 +4733,177 @@ fn addon_enable_prompts_translate_descriptor_display_text() {
             assert!(asked.contains(translated), "{asked}");
             assert!(!asked.contains("Enable add-on Mail?"), "{asked}");
         });
+    }
+}
+
+#[cfg(feature = "mail")]
+#[test]
+fn disabled_mail_is_gated_before_valid_and_malformed_argument_validators() {
+    crate::addons::set_runtime_enabled("mail", false).unwrap();
+    crate::app::reset_addon_validator_invocations();
+    let mut app = App::new_default();
+    let cases = [
+        ("mail.open_folder", vec!["me@example.test", "INBOX"]),
+        ("mail.open_folder", vec!["me@example.test"]),
+        ("mail.open_message", vec!["me@example.test", "INBOX", "7"]),
+        (
+            "mail.open_message",
+            vec!["me@example.test", "INBOX", "seven"],
+        ),
+        ("mail.compose", vec!["me@example.test"]),
+        ("mail.compose", vec!["me@example.test", "extra"]),
+        ("mail.add_account", vec![]),
+        ("mail.add_account", vec!["extra"]),
+    ];
+    for (command, args) in cases {
+        let error = app
+            .execute(command, args.into_iter().map(str::to_string).collect())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "The Mail add-on is disabled.", "{command}");
+    }
+    assert_eq!(crate::app::addon_validator_invocations(), 0);
+
+    for (lang, expected) in [
+        (robotou_core::i18n::Lang::ZhCn, "邮件附加组件已禁用。"),
+        (robotou_core::i18n::Lang::Ja, "メールアドオンは無効です。"),
+    ] {
+        robotou_core::i18n::with_lang(lang, || {
+            let error = app
+                .execute("mail.open_folder", vec!["malformed".into()])
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error, expected);
+        });
+    }
+    assert_eq!(crate::app::addon_validator_invocations(), 0);
+    crate::addons::set_runtime_enabled("mail", true).unwrap();
+}
+
+#[cfg(feature = "mail")]
+#[test]
+fn disabled_startup_keeps_mail_vault_out_of_otp_until_live_enable() {
+    const CHILD: &str = "ROBOTOU_DISABLED_MAIL_VAULT_OTP";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("tests::disabled_startup_keeps_mail_vault_out_of_otp_until_live_enable")
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let config = robotou_core::config::config_path().unwrap();
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "[addons.mail]\nenabled = false\n").unwrap();
+    let data = robotou_core::config::data_dir().unwrap();
+    let mail_vault = data.join("mail/accounts.json");
+    std::fs::create_dir_all(mail_vault.parent().unwrap()).unwrap();
+    let mut mail = robotou_mail_addon::tui::MailPane::with(
+        Some(mail_vault.clone()),
+        robotou_otp::Cost::MIN,
+        robotou_core::clipboard::Clipboard::internal_only(),
+    )
+    .sharing(robotou_otp::Keyring::new(), None);
+    for text in ["long passphrase", "long passphrase"] {
+        for character in text.chars() {
+            mail.handle_key(
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                &mut Ctx::new(),
+            );
+        }
+        mail.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut Ctx::new(),
+        );
+    }
+    let start = Instant::now();
+    while mail.status().as_deref() != Some("0 accounts") {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        mail.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(mail.run_command("mail.lock", &[], &mut Ctx::new()));
+    drop(mail);
+
+    // Mail is still disabled: completing the ordinary independent OTP creation flow must neither
+    // discover nor depend on the existing Mail vault.
+    let otp_vault = data.join("otp/codes.json");
+    let mut independent = crate::panes::otp::OtpPane::new();
+    for text in ["independent passphrase", "independent passphrase"] {
+        for character in text.chars() {
+            independent.handle_key(
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                &mut Ctx::new(),
+            );
+        }
+        independent.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut Ctx::new(),
+        );
+    }
+    let start = Instant::now();
+    while independent.status().as_deref() != Some("0 codes") {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        independent.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(otp_vault.exists());
+    independent.lock();
+    drop(independent);
+    std::fs::remove_file(&otp_vault).unwrap();
+
+    let mut app = crate::persist::start_for_test("disabled-mail-otp", true, None, |_| {});
+    assert!(!crate::addons::is_enabled("mail"));
+    assert!(
+        !otp_vault.exists(),
+        "OTP vault unexpectedly exists before opening"
+    );
+    let registered = robotou_vault::registered_vaults(Some(&otp_vault));
+    assert!(
+        !registered.contains(&mail_vault),
+        "disabled Mail vault registered among {registered:?}"
+    );
+    assert!(
+        registered.is_empty(),
+        "unexpected sibling vaults: {registered:?}"
+    );
+    app.execute("otp.open", Vec::new()).unwrap();
+    assert_eq!(app.panes[&app.focused_id()].kind(), PaneKind::Otp);
+    app.tick();
+    assert!(!otp_vault.exists(), "OTP vault was created while disabled");
+    assert!(screen(&mut app).contains("New 2FA vault"));
+    assert!(!robotou_vault::registered_vaults(Some(&otp_vault)).contains(&mail_vault));
+
+    crate::addons::set_runtime_enabled("mail", true).unwrap();
+    assert!(robotou_vault::registered_vaults(Some(&otp_vault)).contains(&mail_vault));
+    app.tick();
+    let screen = screen(&mut app);
+    assert!(screen.contains("2FA vault — locked"), "{screen}");
+    assert!(!screen.contains("New 2FA vault"), "{screen}");
+    let mut mail = robotou_mail_addon::tui::MailPane::with(
+        Some(mail_vault),
+        robotou_otp::Cost::MIN,
+        robotou_core::clipboard::Clipboard::internal_only(),
+    )
+    .sharing(robotou_otp::Keyring::shared(), Some(otp_vault));
+
+    type_text(&mut app, "long passphrase");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let start = Instant::now();
+    while app.panes[&app.focused_id()].status().as_deref() != Some("0 codes") {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    while mail.status().as_deref() != Some("0 accounts") {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        mail.tick();
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -4860,12 +5172,15 @@ fn legacy_and_unknown_addon_session_records_restore_without_data_loss() {
     record.kind = PaneKind::Mail;
     record.state = serde_json::json!({"account":"legacy@example.test","folder":"INBOX"});
 
-    crate::addons::set_runtime_enabled("mail", true).unwrap();
-    let enabled = App::from_session(legacy.clone(), "legacy-enabled", Keymap::defaults());
-    assert!(enabled
-        .panes
-        .values()
-        .any(|pane| pane.kind() == PaneKind::Mail));
+    #[cfg(feature = "mail")]
+    {
+        crate::addons::set_runtime_enabled("mail", true).unwrap();
+        let enabled = App::from_session(legacy.clone(), "legacy-enabled", Keymap::defaults());
+        assert!(enabled
+            .panes
+            .values()
+            .any(|pane| pane.kind() == PaneKind::Mail));
+    }
 
     crate::addons::set_runtime_enabled("mail", false).unwrap();
     let disabled = App::from_session(legacy, "legacy-disabled", Keymap::defaults());
@@ -4900,6 +5215,7 @@ fn legacy_and_unknown_addon_session_records_restore_without_data_loss() {
     assert_eq!(record.kind, unknown_kind);
     assert_eq!(record.state, unknown_state);
 
+    #[cfg(feature = "mail")]
     crate::addons::set_runtime_enabled("mail", true).unwrap();
 }
 
@@ -5066,6 +5382,7 @@ fn unknown_addon_box_and_unavailable_panes_restore_capture_opaque_json_bytes() {
     assert!(repeated_mail.layout.contains(settings_id));
     assert!(repeated_mail.layout.contains(disabled_id));
     assert_eq!(repeated_mail.focus, settings_id);
+    #[cfg(feature = "mail")]
     crate::addons::set_runtime_enabled("mail", true).unwrap();
 }
 
@@ -5608,15 +5925,464 @@ fn unavailable_views_share_one_live_mail_and_db_box_with_new_panes() {
 #[cfg(not(feature = "mail"))]
 #[test]
 fn missing_mail_build_restores_legacy_records_as_inert_opaque_panes() {
-    let pane = crate::panes::make_pane(
-        &PaneKind::Mail,
-        &serde_json::json!({"account":"kept","folder":"Archive"}),
-    );
+    let state = serde_json::json!({"account":"kept","folder":"Archive"});
+    let pane = crate::panes::make_pane(&PaneKind::Mail, &state);
     assert_eq!(pane.kind(), crate::addons::mail_kind("main"));
+    assert_eq!(pane.save_state(), state);
+
+    let app = App::new_default();
+    let id = app.focused_id();
+    let mut file = app.capture();
+    let record = file
+        .panes
+        .iter_mut()
+        .find(|record| record.id == id)
+        .unwrap();
+    record.kind = PaneKind::MailPanel;
+    record.state = serde_json::json!({"legacy": ["unchanged", 7]});
+    let saved = App::from_session(file, "missing-mail", Keymap::defaults()).capture();
+    let record = saved.panes.iter().find(|record| record.id == id).unwrap();
+    assert_eq!(record.kind, crate::addons::mail_kind("panel"));
     assert_eq!(
-        pane.save_state(),
-        serde_json::json!({"account":"kept","folder":"Archive"})
+        record.state,
+        serde_json::json!({"legacy": ["unchanged", 7]})
     );
+}
+
+const MAIL_COMPOSITION_CALL: &str =
+    "robotou_mail_addon::register(&mut registry).expect(\"Mail is registered once\");";
+
+fn cfg_requires_test(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::List(list) if list.path.is_ident("all") => list
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .is_ok_and(|items| items.iter().any(cfg_requires_test)),
+        _ => false,
+    }
+}
+
+fn cfg_test(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        let syn::Meta::List(cfg) = &attr.meta else {
+            return false;
+        };
+        cfg.path.is_ident("cfg")
+            && cfg
+                .parse_args::<syn::Meta>()
+                .is_ok_and(|meta| cfg_requires_test(&meta))
+    })
+}
+
+fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
+    match item {
+        syn::Item::Const(item) => &item.attrs,
+        syn::Item::Enum(item) => &item.attrs,
+        syn::Item::ExternCrate(item) => &item.attrs,
+        syn::Item::Fn(item) => &item.attrs,
+        syn::Item::ForeignMod(item) => &item.attrs,
+        syn::Item::Impl(item) => &item.attrs,
+        syn::Item::Macro(item) => &item.attrs,
+        syn::Item::Mod(item) => &item.attrs,
+        syn::Item::Static(item) => &item.attrs,
+        syn::Item::Struct(item) => &item.attrs,
+        syn::Item::Trait(item) => &item.attrs,
+        syn::Item::TraitAlias(item) => &item.attrs,
+        syn::Item::Type(item) => &item.attrs,
+        syn::Item::Union(item) => &item.attrs,
+        syn::Item::Use(item) => &item.attrs,
+        syn::Item::Verbatim(_) => &[],
+        _ => &[],
+    }
+}
+
+#[derive(Default)]
+struct MailReferenceVisitor {
+    found: Vec<String>,
+}
+
+impl MailReferenceVisitor {
+    fn note(&mut self, ident: &syn::Ident) {
+        let displayed = ident.to_string();
+        let normalized = displayed.strip_prefix("r#").unwrap_or(&displayed);
+        if matches!(normalized, "robotou_mail_addon" | "robotou_mail") {
+            self.found.push(displayed);
+        }
+    }
+}
+
+fn impl_item_attrs(item: &syn::ImplItem) -> &[syn::Attribute] {
+    match item {
+        syn::ImplItem::Const(item) => &item.attrs,
+        syn::ImplItem::Fn(item) => &item.attrs,
+        syn::ImplItem::Type(item) => &item.attrs,
+        syn::ImplItem::Macro(item) => &item.attrs,
+        syn::ImplItem::Verbatim(_) => &[],
+        _ => &[],
+    }
+}
+
+fn trait_item_attrs(item: &syn::TraitItem) -> &[syn::Attribute] {
+    match item {
+        syn::TraitItem::Const(item) => &item.attrs,
+        syn::TraitItem::Fn(item) => &item.attrs,
+        syn::TraitItem::Type(item) => &item.attrs,
+        syn::TraitItem::Macro(item) => &item.attrs,
+        syn::TraitItem::Verbatim(_) => &[],
+        _ => &[],
+    }
+}
+
+impl<'ast> syn::visit::Visit<'ast> for MailReferenceVisitor {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        if !cfg_test(item_attrs(item)) {
+            syn::visit::visit_item(self, item);
+        }
+    }
+
+    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+        if !cfg_test(impl_item_attrs(item)) {
+            syn::visit::visit_impl_item(self, item);
+        }
+    }
+
+    fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
+        if !cfg_test(trait_item_attrs(item)) {
+            syn::visit::visit_trait_item(self, item);
+        }
+    }
+
+    fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+        self.note(ident);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        for segment in &mac.path.segments {
+            self.note(&segment.ident);
+        }
+        if let Ok(tokens) = syn::parse2::<TokenIdentifiers>(mac.tokens.clone()) {
+            for ident in tokens.0 {
+                self.note(&ident);
+            }
+        }
+    }
+}
+
+struct TokenIdentifiers(Vec<syn::Ident>);
+
+impl syn::parse::Parse for TokenIdentifiers {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        use syn::ext::IdentExt as _;
+
+        let mut identifiers = Vec::new();
+        while !input.is_empty() {
+            if input.peek(syn::Ident::peek_any) {
+                identifiers.push(syn::Ident::parse_any(input)?);
+            } else if input.peek(syn::token::Paren) {
+                let content;
+                syn::parenthesized!(content in input);
+                identifiers.extend(content.parse::<Self>()?.0);
+            } else if input.peek(syn::token::Bracket) {
+                let content;
+                syn::bracketed!(content in input);
+                identifiers.extend(content.parse::<Self>()?.0);
+            } else if input.peek(syn::token::Brace) {
+                let content;
+                syn::braced!(content in input);
+                identifiers.extend(content.parse::<Self>()?.0);
+            } else {
+                input.step(|cursor| {
+                    cursor
+                        .token_tree()
+                        .map(|(_, next)| ((), next))
+                        .ok_or_else(|| cursor.error("expected token"))
+                })?;
+            }
+        }
+        Ok(Self(identifiers))
+    }
+}
+
+// This guard intentionally is not a complete Rust resolver: it does not expand macros, generated
+// sources, `include!`, or arbitrary cfg expressions. It follows ordinary `mod`/`#[path]` trees and
+// rejects syntactic Mail crate identifiers in every source file reachable by production.
+fn audit_mail_references(relative: &str, source: &str, test_only: bool) -> Result<(), String> {
+    if test_only {
+        return Ok(());
+    }
+    let source = if relative == "addons.rs" {
+        if source.matches(MAIL_COMPOSITION_CALL).count() != 1 {
+            return Err("composition call count is not exactly one".into());
+        }
+        source.replacen(MAIL_COMPOSITION_CALL, "();", 1)
+    } else {
+        source.to_string()
+    };
+    let file =
+        syn::parse_file(&source).map_err(|error| format!("cannot parse {relative}: {error}"))?;
+    let mut visitor = MailReferenceVisitor::default();
+    use syn::visit::Visit as _;
+    visitor.visit_file(&file);
+    if visitor.found.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("Mail crate reference in {relative}"))
+    }
+}
+
+fn test_only_module_files(root: &std::path::Path) -> std::collections::BTreeSet<PathBuf> {
+    fn visit_items(
+        root: &std::path::Path,
+        directory: &std::path::Path,
+        module_dir: &std::path::Path,
+        items: Vec<syn::Item>,
+        inherited: bool,
+        reachability: &mut std::collections::BTreeMap<PathBuf, (bool, bool)>,
+        seen: &mut std::collections::BTreeSet<(PathBuf, bool)>,
+    ) {
+        for item in items {
+            let syn::Item::Mod(module) = item else {
+                continue;
+            };
+            let child_test_only = inherited || cfg_test(&module.attrs);
+            let name = module.ident.to_string();
+            if let Some((_, items)) = module.content {
+                visit_items(
+                    root,
+                    directory,
+                    &module_dir.join(name),
+                    items,
+                    child_test_only,
+                    reachability,
+                    seen,
+                );
+                continue;
+            }
+            let explicit = module.attrs.iter().find_map(|attr| {
+                if !attr.path().is_ident("path") {
+                    return None;
+                }
+                let syn::Meta::NameValue(value) = &attr.meta else {
+                    return None;
+                };
+                let syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(path),
+                    ..
+                }) = &value.value
+                else {
+                    return None;
+                };
+                Some(directory.join(path.value()))
+            });
+            let child = explicit.unwrap_or_else(|| {
+                let flat = module_dir.join(format!("{name}.rs"));
+                if flat.exists() {
+                    flat
+                } else {
+                    module_dir.join(name).join("mod.rs")
+                }
+            });
+            if child.starts_with(root) {
+                visit_file(root, child, child_test_only, reachability, seen);
+            }
+        }
+    }
+
+    fn visit_file(
+        root: &std::path::Path,
+        file: PathBuf,
+        inherited: bool,
+        reachability: &mut std::collections::BTreeMap<PathBuf, (bool, bool)>,
+        seen: &mut std::collections::BTreeSet<(PathBuf, bool)>,
+    ) {
+        let Ok(file) = file.canonicalize() else {
+            return;
+        };
+        let reached = reachability.entry(file.clone()).or_default();
+        if inherited {
+            reached.1 = true;
+        } else {
+            reached.0 = true;
+        }
+        if !seen.insert((file.clone(), inherited)) {
+            return;
+        }
+        let Ok(source) = std::fs::read_to_string(&file) else {
+            return;
+        };
+        let Ok(parsed) = syn::parse_file(&source) else {
+            return;
+        };
+        let directory = file.parent().unwrap_or(root);
+        let stem = file
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("");
+        let module_dir = if matches!(stem, "main" | "lib" | "mod") {
+            directory.to_path_buf()
+        } else {
+            directory.join(stem)
+        };
+        visit_items(
+            root,
+            directory,
+            &module_dir,
+            parsed.items,
+            inherited,
+            reachability,
+            seen,
+        );
+    }
+
+    let mut reachability = std::collections::BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
+    visit_file(
+        root,
+        root.join("main.rs"),
+        false,
+        &mut reachability,
+        &mut seen,
+    );
+    reachability
+        .into_iter()
+        .filter_map(|(file, (production, test))| (test && !production).then_some(file))
+        .collect()
+}
+
+#[test]
+fn mail_crate_references_stay_at_composition_and_integration_tests() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let test_only = test_only_module_files(&src);
+    let mut violations = Vec::new();
+    for entry in walkdir_for_audit(&src) {
+        let relative = entry
+            .strip_prefix(&src)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = std::fs::read_to_string(&entry).unwrap();
+        let is_test_only = entry
+            .canonicalize()
+            .is_ok_and(|entry| test_only.contains(&entry));
+        if let Err(error) = audit_mail_references(&relative, &text, is_test_only) {
+            violations.push(error);
+        }
+    }
+    assert!(violations.is_empty(), "{violations:?}");
+
+    let composition = format!("fn register() {{ {MAIL_COMPOSITION_CALL} }}");
+    for (path, source) in [
+        (
+            "addons.rs",
+            format!("{composition}\n{MAIL_COMPOSITION_CALL}"),
+        ),
+        ("app.rs", "use robotou_mail as m;".into()),
+        ("app.rs", "extern crate robotou_mail;".into()),
+        ("app.rs", "some_macro!(robotou_mail :: Account);".into()),
+        (
+            "panes/otp.rs",
+            "let _ = robotou_mail_addon :: register;".into(),
+        ),
+        (
+            "app.rs",
+            "const TEXT: &[u8] = br#\"a\"b\"#; use robotou_mail as m;".into(),
+        ),
+        ("ordinary_tests.rs", "use robotou_mail as m;".into()),
+        ("app.rs", "use r#robotou_mail_addon as mail_addon;".into()),
+    ] {
+        assert!(
+            audit_mail_references(path, &source, false).is_err(),
+            "fixture unexpectedly passed: {path}: {source}"
+        );
+    }
+    for source in [
+        "const TEXT: &[u8] = br#\"\"robotou_mail\"\"#;",
+        "const TEXT: &core::ffi::CStr = c\"robotou_mail\";",
+        "#[cfg(test)] mod t { use robotou_mail as m; }",
+        "struct X; impl X { #[cfg(test)] fn fixture() { use robotou_mail as m; } }",
+        "trait X { #[cfg(test)] fn fixture() { use robotou_mail_addon as m; } }",
+        "// robotou_mail\n/* robotou_mail_addon */",
+    ] {
+        assert!(
+            audit_mail_references("app.rs", source, false).is_ok(),
+            "fixture unexpectedly failed: {source}"
+        );
+    }
+
+    let fixture = tempfile::tempdir().unwrap();
+    let mixed = fixture.path().join("mixed");
+    std::fs::create_dir_all(&mixed).unwrap();
+    std::fs::write(
+        mixed.join("main.rs"),
+        "#[path = \"shared.rs\"] mod production;\n#[cfg(test)] #[path = \"shared.rs\"] mod tests;\n",
+    )
+    .unwrap();
+    std::fs::write(mixed.join("shared.rs"), "use robotou_mail as mail;\n").unwrap();
+    let mixed_test_only = test_only_module_files(&mixed);
+    let shared = mixed.join("shared.rs").canonicalize().unwrap();
+    assert!(!mixed_test_only.contains(&shared));
+    assert!(audit_mail_references("shared.rs", "use robotou_mail as mail;", false).is_err());
+
+    let nested = fixture.path().join("nested");
+    std::fs::create_dir_all(nested.join("tests")).unwrap();
+    std::fs::write(
+        nested.join("main.rs"),
+        "#[cfg(test)] mod tests { mod child; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        nested.join("tests/child.rs"),
+        "use robotou_mail_addon as mail;\n",
+    )
+    .unwrap();
+    let nested_test_only = test_only_module_files(&nested);
+    let child = nested.join("tests/child.rs").canonicalize().unwrap();
+    assert!(nested_test_only.contains(&child));
+    assert!(
+        audit_mail_references("tests/child.rs", "use robotou_mail_addon as mail;", true).is_ok()
+    );
+}
+
+fn walkdir_for_audit(root: &std::path::Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().and_then(|value| value.to_str()) == Some("rs") {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+#[cfg(not(feature = "mail"))]
+#[test]
+fn missing_mail_commands_report_not_included_and_contributions_are_absent() {
+    let mut app = App::new_default();
+    for (command, args) in [("mail.open", Vec::new()), ("tab.goto", vec!["mail".into()])] {
+        let error = app.execute(command, args).unwrap_err().to_string();
+        assert!(error.contains("not included in this build"), "{error}");
+    }
+    press(&mut app, KeyCode::Char('7'), KeyModifiers::ALT);
+    assert!(status_text(&app).is_some_and(|text| text.contains("not included in this build")));
+    assert!(crate::addons::descriptors().is_empty());
+    let form = crate::panes::settings::form::Form::new("[addons.mail]\nenabled = true\n");
+    assert!(!form.rows.iter().any(|row| match row {
+        crate::panes::settings::form::Row::Field(field) => field.label == "Mail",
+        crate::panes::settings::form::Row::Button(title, _, _) => title.contains("Mail"),
+        _ => false,
+    }));
+    app.open_menu(2);
+    let Mode::Context(menu) = &app.mode else {
+        panic!("View menu did not open")
+    };
+    assert!(!menu.items.iter().any(|item| item.label.contains("Mail")));
 }
 
 #[cfg(feature = "mail")]
@@ -5915,6 +6681,7 @@ fn mail_app_compact_selector_and_hidden_hints_keep_questions_visible() {
 }
 
 /// The Mail box: the accounts and folders beside the folder that is open.
+#[cfg(feature = "mail")]
 #[test]
 fn the_mail_box_screen() {
     let mut app = App::new_default();
@@ -5930,7 +6697,7 @@ fn the_mail_box_screen() {
 fn the_otp_box_screen() {
     let mut app = App::new_default();
     app.execute("otp.open", Vec::new()).unwrap();
-    insta::assert_snapshot!(screen(&mut app));
+    assert_build_snapshot("the_otp_box_screen", screen(&mut app));
 }
 
 fn app_with_synthetic_otp() -> (tempfile::TempDir, App, PathBuf) {
@@ -6226,14 +6993,22 @@ fn settings_are_found_in_the_palette_and_open_the_settings_box() {
 
 #[test]
 fn keys_preset_vscode_comes_from_config_and_the_shell_keeps_ctrl_b() {
+    let contributed_defaults = || {
+        let mut keymap = Keymap::defaults();
+        crate::addons::apply_default_keys(&mut keymap);
+        keymap
+    };
     let (keymap, notice) = crate::persist::preset_keymap("[keys]\npreset = \"vscode\"\n");
-    assert_eq!(keymap, Keymap::vscode());
+    assert_eq!(
+        keymap,
+        Keymap::preset_from("vscode", contributed_defaults()).unwrap()
+    );
     assert!(notice.is_none());
     let (keymap, notice) = crate::persist::preset_keymap("");
-    assert_eq!(keymap, Keymap::defaults());
+    assert_eq!(keymap, contributed_defaults());
     assert!(notice.is_none());
     let (keymap, notice) = crate::persist::preset_keymap("[keys]\npreset = \"emacs\"\n");
-    assert_eq!(keymap, Keymap::defaults());
+    assert_eq!(keymap, contributed_defaults());
     assert!(notice.unwrap().contains("emacs"));
     use crate::panes::settings::storage_kind_config_validates as validates;
     assert!(validates("[keys]\npreset = \"vscode\"\n").is_ok());
@@ -6251,6 +7026,71 @@ fn keys_preset_vscode_comes_from_config_and_the_shell_keeps_ctrl_b() {
     press(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
     assert_eq!(DockKind::Files.visible(app.ws.active_tab()), files);
     assert_eq!(app.focus, Focus::Dock(DockKind::Terminal));
+}
+
+#[test]
+fn addon_default_keys_precede_preset_adjustments_and_user_overrides() {
+    let event = KeyEvent::new(KeyCode::Char('7'), KeyModifiers::ALT);
+    let command = |keymap: &Keymap, context: Option<&str>| {
+        keymap
+            .lookup(&event, context)
+            .map(|binding| binding.command.as_str().to_string())
+    };
+
+    let (defaults, _) = crate::persist::preset_keymap("");
+    assert_eq!(
+        command(&defaults, None).as_deref(),
+        Some("panel.toggle_mail")
+    );
+    let (vscode, _) = crate::persist::preset_keymap("[keys]\npreset='vscode'");
+    assert_eq!(command(&vscode, None), None);
+
+    let mut global_rebind = defaults.clone();
+    global_rebind
+        .merge_toml("[[bind]]\nkey='alt+7'\ncommand='palette.open'")
+        .unwrap();
+    assert_eq!(
+        command(&global_rebind, None).as_deref(),
+        Some("palette.open")
+    );
+
+    let mut unbound = defaults.clone();
+    unbound
+        .merge_toml("[[bind]]\nkey='alt+7'\ncommand=''")
+        .unwrap();
+    assert_eq!(command(&unbound, None), None);
+
+    let mut scoped = defaults.clone();
+    scoped
+        .merge_toml("[[bind]]\nkey='alt+7'\ncommand='editor.find'\nwhen='editor'")
+        .unwrap();
+    assert_eq!(
+        command(&scoped, Some("editor")).as_deref(),
+        Some("editor.find")
+    );
+    assert_eq!(
+        command(&scoped, Some("terminal")).as_deref(),
+        Some("panel.toggle_mail")
+    );
+
+    let other = KeyEvent::new(
+        KeyCode::Char('m'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    );
+    let mut another_key = defaults;
+    another_key
+        .merge_toml("[[bind]]\nkey='ctrl+alt+m'\ncommand='mail.open'")
+        .unwrap();
+    assert_eq!(
+        another_key
+            .lookup(&other, None)
+            .map(|binding| binding.command.as_str()),
+        Some("mail.open")
+    );
+    assert_eq!(
+        command(&another_key, None).as_deref(),
+        Some("panel.toggle_mail")
+    );
 }
 
 #[test]
@@ -6471,8 +7311,8 @@ fn panels_and_stacked_tabs_screen() {
     app.execute("stack.new", Vec::new()).unwrap();
     app.execute("panel.toggle_git", Vec::new()).unwrap();
     app.execute("sql.focus", Vec::new()).unwrap();
-    insta::assert_snapshot!("panels_and_stacked_tabs_100", screen_at(&mut app, 100));
-    insta::assert_snapshot!("panels_and_stacked_tabs_200", screen_at(&mut app, 200));
+    assert_build_snapshot("panels_and_stacked_tabs_100", screen_at(&mut app, 100));
+    assert_build_snapshot("panels_and_stacked_tabs_200", screen_at(&mut app, 200));
 }
 
 fn drag_to(app: &mut App, from: Rect, to: Rect) {
@@ -6819,7 +7659,11 @@ fn buttons_and_tabs_are_not_covered_by_dividers() {
     let mut app = App::new_default();
     app.execute("pane.split_down", Vec::new()).unwrap();
     app.execute("stack.new", Vec::new()).unwrap();
-    for panel in ["git", "db", "mail", "terminal", "agent"] {
+    #[cfg_attr(not(feature = "mail"), allow(unused_mut))]
+    let mut panels = vec!["git", "db", "terminal", "agent"];
+    #[cfg(feature = "mail")]
+    panels.insert(2, "mail");
+    for panel in panels {
         app.execute(&format!("panel.toggle_{panel}"), Vec::new())
             .unwrap();
     }
