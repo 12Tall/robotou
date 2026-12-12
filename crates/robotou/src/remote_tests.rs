@@ -1306,6 +1306,289 @@ fn open_host_files_at_any_root(
         .expect("call new_host first"))
 }
 
+fn start_with_direct_remote_operand(
+    session: &str,
+    fresh: bool,
+    target: &str,
+    root: &str,
+    cache: PathBuf,
+) -> (App, Arc<FakeSsh>) {
+    let (configured, fake) = app_with(probe_ok());
+    let hosts = configured.remote.hosts;
+    let transport = configured.remote.transport;
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(session).unwrap();
+    let mut app =
+        crate::persist::start_without_reopen_for_test(session, fresh, Some(lock), move |app| {
+            app.remote.hosts = hosts;
+            app.remote.transport = transport;
+            app.remote.open_files = open_host_files_at_any_root;
+            app.remote.cache_base = Some(cache);
+            app.remote.deploy.auto = crate::update::ServerUpdates::Never;
+        });
+    assert!(app.remote_open_at(target, Some(root.into())));
+    settle(&mut app);
+    (app, fake)
+}
+
+#[test]
+fn direct_remote_start_loads_and_preserves_the_current_folder_session() {
+    const CHILD: &str = "ROBOTOU_DIRECT_REMOTE_LOCAL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("remote_tests::direct_remote_start_loads_and_preserves_the_current_folder_session")
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated regression ended {status}");
+        return;
+    }
+
+    let data = robotou_core::config::data_dir().unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let _data = crate::workspaces::test_data_dir(&data);
+    let local = scratch("direct-start-local");
+    let local = std::fs::canonicalize(local).unwrap();
+    std::env::set_current_dir(&local).unwrap();
+    let local_name = crate::workspaces::session_for_folder(&local);
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(&local_name).unwrap();
+    let mut saved = App::new_with_root(&local);
+    saved.persist = true;
+    saved.session_name = local_name.clone();
+    saved.session_lock = Some(lock);
+    saved.ws.tabs[0].name = "cwd marker".into();
+    saved.save_now().unwrap();
+    drop(saved);
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(&local_name).unwrap();
+    let normalized = crate::persist::start(&local_name, false, None, Some(lock));
+    normalized.save_now().unwrap();
+    drop(normalized);
+    let path = robotou_core::session::session_path(&local_name).unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    new_host("direct-start-local");
+    let (mut app, fake) = start_with_direct_remote_operand(
+        &local_name,
+        false,
+        "dev",
+        "~/",
+        scratch("direct-start-cache"),
+    );
+    assert_eq!(app.ws.tabs[0].name, "cwd marker");
+    assert!(
+        app.remote.workspace.is_some(),
+        "{}; connection={:?}; pending={}",
+        message(&app),
+        app.remote
+            .connection
+            .as_ref()
+            .map(|connection| connection.state()),
+        app.remote.pending_open.is_some()
+    );
+    assert_eq!(fake.destinations.lock().unwrap().as_slice(), ["deb@dev"]);
+    assert_eq!(
+        app.session_name,
+        crate::workspaces::session_for_host_folder("dev", "/home/deb")
+    );
+
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert_eq!(app.session_name, local_name);
+    app.save_now().unwrap();
+    drop(app);
+    assert!(!before.is_empty());
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(&local_name).unwrap();
+    let reloaded = crate::persist::start(&local_name, false, None, Some(lock));
+    assert_eq!(reloaded.ws.tabs[0].name, "cwd marker");
+    assert_eq!(std::fs::canonicalize(reloaded.files_root()).unwrap(), local);
+}
+
+#[test]
+fn named_direct_remote_start_and_fresh_use_the_normal_starting_session() {
+    const CHILD: &str = "ROBOTOU_DIRECT_REMOTE_NAMED_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(
+                "remote_tests::named_direct_remote_start_and_fresh_use_the_normal_starting_session",
+            )
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated regression ended {status}");
+        return;
+    }
+
+    const NAME: &str = "direct-named";
+    let data = robotou_core::config::data_dir().unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let _data = crate::workspaces::test_data_dir(&data);
+    let local = scratch("direct-named-local");
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(NAME).unwrap();
+    let mut saved = App::new_with_root(&local);
+    saved.persist = true;
+    saved.session_name = NAME.into();
+    saved.session_lock = Some(lock);
+    saved.ws.tabs[0].name = "saved named marker".into();
+    saved.save_now().unwrap();
+    drop(saved);
+
+    new_host("direct-named");
+    let (app, _) =
+        start_with_direct_remote_operand(NAME, false, "dev", "/x", scratch("direct-named-cache"));
+    assert_eq!(app.session_name, NAME);
+    assert_eq!(app.ws.tabs[0].name, "saved named marker");
+    assert_eq!(app.session_place, Some(("dev".into(), "/x".into())));
+    app.save_now().unwrap();
+    drop(app);
+    let saved =
+        robotou_core::session::load_session(&robotou_core::session::session_path(NAME).unwrap())
+            .unwrap();
+    assert_eq!(saved.reopen.unwrap().root, "/x");
+
+    new_host("direct-named-override");
+    let (app, fake) = start_with_direct_remote_operand(
+        NAME,
+        false,
+        "someone@elsewhere",
+        "/override",
+        scratch("direct-named-override-cache"),
+    );
+    assert_eq!(
+        fake.destinations.lock().unwrap().as_slice(),
+        ["someone@elsewhere"]
+    );
+    assert_eq!(
+        app.session_place,
+        Some(("someone@elsewhere".into(), "/override".into()))
+    );
+    drop(app);
+
+    new_host("direct-named-fresh");
+    let (app, _) = start_with_direct_remote_operand(
+        NAME,
+        true,
+        "dev",
+        "/fresh",
+        scratch("direct-named-fresh-cache"),
+    );
+    assert_ne!(app.ws.tabs[0].name, "saved named marker");
+    assert_eq!(app.session_name, NAME);
+}
+
+#[test]
+fn busy_cwd_session_refuses_direct_remote_start_with_hint_and_no_write() {
+    const CHILD: &str = "ROBOTOU_DIRECT_REMOTE_BUSY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(
+                "remote_tests::busy_cwd_session_refuses_direct_remote_start_with_hint_and_no_write",
+            )
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated regression ended {status}");
+        return;
+    }
+
+    let data = robotou_core::config::data_dir().unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let _data = crate::workspaces::test_data_dir(&data);
+    let local = std::fs::canonicalize(scratch("direct-busy-local")).unwrap();
+    let name = crate::workspaces::session_for_folder(&local);
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(&name).unwrap();
+    let mut app = App::new_with_root(&local);
+    app.persist = true;
+    app.session_name = name.clone();
+    app.session_lock = Some(lock);
+    app.ws.tabs[0].name = "busy marker".into();
+    app.save_now().unwrap();
+    let path = robotou_core::session::session_path(&name).unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let error = crate::workspaces::SessionLock::acquire_resolved_for_remote_start(&name)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("open in a running robotou"), "{error}");
+    assert!(
+        error.contains("robotou --session NAME host:path"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn direct_remote_spellings_reopen_the_same_automatic_session_state() {
+    const CHILD: &str = "ROBOTOU_DIRECT_REMOTE_IDENTITY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("remote_tests::direct_remote_spellings_reopen_the_same_automatic_session_state")
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated regression ended {status}");
+        return;
+    }
+
+    let data = robotou_core::config::data_dir().unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let _data = crate::workspaces::test_data_dir(&data);
+    let local = std::fs::canonicalize(scratch("direct-identity-local")).unwrap();
+    std::env::set_current_dir(&local).unwrap();
+    let local_name = crate::workspaces::session_for_folder(&local);
+
+    new_host("direct-identity-first");
+    let (mut first, _) = start_with_direct_remote_operand(
+        &local_name,
+        false,
+        "dev",
+        "~/",
+        scratch("direct-identity-first-cache"),
+    );
+    // The host names the folder; the session follows that name, not the typed spelling.
+    let remote_name = crate::workspaces::session_for_host_folder("dev", "/home/deb");
+    assert_eq!(first.session_name, remote_name);
+    first.execute("remote.close", Vec::new()).unwrap();
+    assert_eq!(first.session_name, local_name);
+    first.ws.tabs[0].name = "local marker".into();
+    first.save_now().unwrap();
+    drop(first);
+
+    for (index, root) in ["~/", "/home/deb"].into_iter().enumerate() {
+        new_host(&format!("direct-identity-{index}"));
+        let (mut app, _) = start_with_direct_remote_operand(
+            &local_name,
+            false,
+            "dev",
+            root,
+            scratch(&format!("direct-identity-{index}-cache")),
+        );
+        assert_eq!(app.session_name, remote_name);
+        // The window carries on with the folder session it started in (#292).
+        assert_eq!(app.ws.tabs[0].name, "local marker");
+        app.execute("remote.close", Vec::new()).unwrap();
+        assert_eq!(app.session_name, local_name);
+        assert_eq!(app.ws.tabs[0].name, "local marker");
+        drop(app);
+    }
+    for typed in ["~/", "~", ""] {
+        let spelled = crate::workspaces::session_for_host_folder("dev", typed);
+        assert!(
+            robotou_core::session::session_path(&spelled).is_none_or(|path| !path.exists()),
+            "no session is kept under the typed spelling {typed:?}"
+        );
+    }
+}
+
 fn dir_files(root: PathBuf) -> DirFiles {
     DirFiles {
         root,

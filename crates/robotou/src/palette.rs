@@ -802,13 +802,22 @@ impl App {
                 // Known values (sessions, hosts, ...) are never files to mark.
                 mark_files: false,
             });
+            let host_user = (id == "ssh.connect")
+                .then(|| typed.rsplit_once('@').map(|(user, _)| format!("{user}@")))
+                .flatten();
             st.path_suggestions.request_values(&typed, move || {
                 work()
                     .into_iter()
-                    .map(|value| Candidate {
-                        label: value.clone(),
-                        value,
-                        folder: false,
+                    .filter_map(|value| {
+                        let value = host_user.as_deref().map_or_else(
+                            || Some(value.clone()),
+                            |user| robotou_core::ssh_hosts::format_host_destination(&value, user),
+                        )?;
+                        Some(Candidate {
+                            label: value.clone(),
+                            value,
+                            folder: false,
+                        })
                     })
                     .collect()
             });
@@ -1763,6 +1772,10 @@ mod path_tests {
         vec!["alpha".into()]
     }
 
+    fn destination_aliases() -> Vec<String> {
+        vec!["deb@dev".into()]
+    }
+
     #[test]
     fn palette_host_values_do_not_block_refresh() {
         let mut app = App::new_default();
@@ -1798,6 +1811,31 @@ mod path_tests {
             panic!("palette closed");
         };
         assert_eq!(state.rows[0].label, "alpha");
+    }
+
+    #[test]
+    fn in_app_host_completions_preserve_a_typed_user_without_a_colon() {
+        let mut app = App::new_default();
+        app.remote.hosts.clear();
+        app.remote.ssh_aliases = destination_aliases;
+
+        let mut state = PaletteState::with_text(">ssh connect alice@");
+        app.refresh_palette(&mut state);
+        app.mode = Mode::Palette(state);
+        let start = std::time::Instant::now();
+        while !app.poll_palette() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let Mode::Palette(state) = &app.mode else {
+            panic!("palette closed");
+        };
+        assert_eq!(state.rows[0].label, "alice@dev");
+
+        let hosts = app.remote.choices();
+        let (rows, _) = app.remote_open_completions(&hosts, "remote open ", "alice@", false);
+        assert_eq!(rows[0].1, "alice@dev");
+        assert!(!rows[0].1.ends_with(':'));
     }
 
     #[test]

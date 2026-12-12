@@ -1147,11 +1147,12 @@ impl App {
             dirty = true;
         }
         if self.changed && self.last_save.elapsed() >= AUTOSAVE_EVERY {
-            self.changed = false;
             self.last_save = Instant::now();
             if let Err(err) = self.save_now() {
                 tracing::warn!("autosave failed: {err:#}");
                 self.notify(t!("autosave failed: {err}", err));
+            } else {
+                self.changed = false;
             }
             dirty = true;
         }

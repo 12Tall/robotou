@@ -144,9 +144,55 @@ fn version_output(terminal: bool, color: bool, width: Option<u16>) -> String {
 struct Options {
     /// The session named with `--session`.
     session: Option<String>,
-    /// The folder to open.
-    folder: Option<String>,
+    /// The workspace operand to open, classified only after grammar parsing.
+    workspace: Option<String>,
     fresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WorkspaceOperand {
+    Local(String),
+    Remote { target: String, root: String },
+}
+
+fn workspace_operand_with(
+    text: &str,
+    exists: impl FnOnce(&std::path::Path) -> bool,
+) -> WorkspaceOperand {
+    let local = std::path::Path::new(text);
+    let bytes = text.as_bytes();
+    let windows_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let unc = text.starts_with("\\\\") || text.starts_with("//");
+    if exists(local) || windows_drive || unc {
+        return WorkspaceOperand::Local(text.to_string());
+    }
+    let bracket = text
+        .find('[')
+        .filter(|at| *at == 0 || text.as_bytes().get(at.wrapping_sub(1)) == Some(&b'@'));
+    let split = bracket
+        .and_then(|open| text[open + 1..].find("]:").map(|end| open + 1 + end + 1))
+        .map(|colon| (&text[..colon], &text[colon + 1..]))
+        .or_else(|| {
+            let (target, root) = text.split_once(':')?;
+            (!target.contains(['/', '\\'])).then_some((target, root))
+        });
+    if let Some((target, root)) = split {
+        if robotou_remote::ssh::check_destination(target).is_ok() {
+            return WorkspaceOperand::Remote {
+                target: target.to_string(),
+                root: if root.is_empty() {
+                    "~/".into()
+                } else {
+                    root.into()
+                },
+            };
+        }
+    }
+    WorkspaceOperand::Local(text.to_string())
+}
+
+fn workspace_operand(text: &str) -> WorkspaceOperand {
+    workspace_operand_with(text, std::path::Path::exists)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -161,7 +207,8 @@ enum Parsed {
     },
     Completions(Vec<String>),
     Complete(Vec<String>),
-    Print(String),
+    Help,
+    Version,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -172,10 +219,11 @@ enum SessionCommand {
     Prune { json: bool, yes: bool },
 }
 
-fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> {
+/// Parses only command grammar. It never classifies workspace operands or queries the terminal.
+fn parse_grammar<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> {
     let mut opts = Options {
         session: None,
-        folder: None,
+        workspace: None,
         fresh: false,
     };
     let mut iter = args.into_iter().peekable();
@@ -194,7 +242,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
             .ok_or_else(|| format!("{}\n{USAGE}", t!("session needs a command")))?;
         let rest: Vec<String> = iter.collect();
         if rest.as_slice() == ["--help"] || rest.as_slice() == ["-h"] {
-            return Ok(Parsed::Print(USAGE.to_string()));
+            return Ok(Parsed::Help);
         }
         let parsed = match command.as_str() {
             "list" => {
@@ -213,7 +261,10 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
             "prune" => {
                 let json = rest.iter().any(|arg| arg == "--json");
                 let yes = rest.iter().any(|arg| arg == "--yes");
-                if rest.iter().any(|arg| arg != "--json" && arg != "--yes") {
+                if rest.iter().any(|arg| arg != "--json" && arg != "--yes")
+                    || rest.iter().filter(|arg| *arg == "--json").count() > 1
+                    || rest.iter().filter(|arg| *arg == "--yes").count() > 1
+                {
                     return Err(format!(
                         "{}\n{USAGE}",
                         t!("invalid session command arguments")
@@ -222,10 +273,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
                 SessionCommand::Prune { json, yes }
             }
             "rename" => match rest.as_slice() {
-                [old, new] => SessionCommand::Rename {
-                    old: old.clone(),
-                    new: new.clone(),
-                },
+                [old, new] if !old.starts_with('-') && !new.starts_with('-') => {
+                    SessionCommand::Rename {
+                        old: old.clone(),
+                        new: new.clone(),
+                    }
+                }
                 _ => {
                     return Err(format!(
                         "{}\n{USAGE}",
@@ -234,7 +287,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
                 }
             },
             "delete" => match rest.as_slice() {
-                [name] => SessionCommand::Delete { name: name.clone() },
+                [name] if !name.starts_with('-') => SessionCommand::Delete { name: name.clone() },
                 _ => {
                     return Err(format!(
                         "{}\n{USAGE}",
@@ -242,7 +295,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
                     ))
                 }
             },
-            "-h" | "--help" => return Ok(Parsed::Print(USAGE.to_string())),
+            "-h" | "--help" => return Ok(Parsed::Help),
             _ => {
                 return Err(format!(
                     "{}\n{USAGE}",
@@ -257,13 +310,15 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
         let (mut check, mut force, mut from) = (false, false, None);
         while let Some(arg) = iter.next() {
             match arg.as_str() {
-                "--check" => check = true,
-                "--force" => force = true,
-                "--from" => match iter.next() {
+                "--check" if !check => check = true,
+                "--force" if !force => force = true,
+                "--from" if from.is_none() => match iter.next() {
                     Some(path) => from = Some(std::path::PathBuf::from(path)),
                     None => return Err(format!("{}\n{USAGE}", t!("--from needs an archive"))),
                 },
-                "-h" | "--help" => return Ok(Parsed::Print(USAGE.to_string())),
+                "-h" | "--help" if !check && !force && from.is_none() && iter.peek().is_none() => {
+                    return Ok(Parsed::Help);
+                }
                 other => {
                     return Err(format!(
                         "{}\n{USAGE}",
@@ -276,21 +331,28 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
     }
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--version" | "-V" => {
-                let terminal = std::io::stdout().is_terminal();
-                let color = terminal && ansi_colour_ok();
-                let width = ratatui::crossterm::terminal::size()
-                    .ok()
-                    .map(|(columns, _)| columns);
-                return Ok(Parsed::Print(version_output(terminal, color, width)));
+            "--version" | "-V"
+                if !opts.fresh
+                    && opts.session.is_none()
+                    && opts.workspace.is_none()
+                    && iter.peek().is_none() =>
+            {
+                return Ok(Parsed::Version);
             }
-            "-h" | "--help" => return Ok(Parsed::Print(USAGE.to_string())),
-            "--fresh" => opts.fresh = true,
-            "--session" => {
+            "-h" | "--help"
+                if !opts.fresh
+                    && opts.session.is_none()
+                    && opts.workspace.is_none()
+                    && iter.peek().is_none() =>
+            {
+                return Ok(Parsed::Help);
+            }
+            "--fresh" if !opts.fresh => opts.fresh = true,
+            "--session" if opts.session.is_none() => {
                 opts.session = Some(iter.next().ok_or_else(|| t!("--session needs a name"))?);
             }
-            other if !other.starts_with('-') && opts.folder.is_none() => {
-                opts.folder = Some(other.to_string());
+            other if !other.starts_with('-') && opts.workspace.is_none() => {
+                opts.workspace = Some(other.to_string());
             }
             other => {
                 return Err(format!(
@@ -301,6 +363,10 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
         }
     }
     Ok(Parsed::Run(opts))
+}
+
+fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> {
+    parse_grammar(args)
 }
 
 /// Colour on standard output: not asked off (`NO_COLOR`, `TERM=dumb`), and on Windows only
@@ -434,17 +500,31 @@ fn main() -> Result<()> {
     if let Some(code) = robotou_remote::askpass::help() {
         std::process::exit(code);
     }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Completion must not wait for ordinary startup configuration or start any daemon.
+    if args.first().is_some_and(|a| a == "__complete") {
+        completions::hidden(&args[1..]);
+        return Ok(());
+    }
     // Messages of the command line are in robotou's language too.
     persist::set_language(&persist::user_config_text());
     // `robotou server …`: the server that keeps terminals running (see `robotou_server`).
-    let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "server") {
         std::process::exit(robotou_server::cli::main(&args[1..]));
     }
     let opts = match parse_args(args) {
         Ok(Parsed::Run(opts)) => opts,
-        Ok(Parsed::Print(text)) => {
-            println!("{text}");
+        Ok(Parsed::Help) => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        Ok(Parsed::Version) => {
+            let terminal = std::io::stdout().is_terminal();
+            let color = terminal && ansi_colour_ok();
+            let width = ratatui::crossterm::terminal::size()
+                .ok()
+                .map(|(columns, _)| columns);
+            println!("{}", version_output(terminal, color, width));
             return Ok(());
         }
         Ok(Parsed::Session(command)) => {
@@ -502,10 +582,17 @@ fn main() -> Result<()> {
         ));
         local_link = Some(link);
     }
-    // The workspace to start with: the folder given, the session named, or the last one.
-    let mut next = match (&opts.folder, &opts.session) {
-        (Some(_), Some(_)) => bail!(t!("give a folder or --session, not both")),
-        (Some(folder), None) => {
+    // Classifying an operand can touch the filesystem, so it happens only after grammar parsing.
+    let workspace = opts.workspace.as_deref().map(workspace_operand);
+    let mut initial_remote = match &workspace {
+        Some(WorkspaceOperand::Remote { target, root }) => Some((target.clone(), root.clone())),
+        _ => None,
+    };
+    let mut next = match (&workspace, &opts.session) {
+        (Some(WorkspaceOperand::Local(_)), Some(_)) => {
+            bail!(t!("give a folder or --session, not both"))
+        }
+        (Some(WorkspaceOperand::Local(folder)), None) => {
             let folder = std::fs::canonicalize(workspaces::expand(folder))
                 .map_err(|e| anyhow::anyhow!(t!("cannot open {folder}: {e}", folder, e)))?;
             if !folder.is_dir() {
@@ -520,7 +607,20 @@ fn main() -> Result<()> {
                 select: None,
             }
         }
-        (None, Some(session)) => {
+        (Some(WorkspaceOperand::Remote { .. }), None) => {
+            let folder = std::env::current_dir()
+                .and_then(std::fs::canonicalize)
+                .map_err(|_| anyhow::anyhow!(t!("cannot tell the current folder")))?;
+            workspaces::Switch {
+                session: workspaces::session_for_folder(&folder),
+                lock: None,
+                folder: Some(folder),
+                fresh: opts.fresh,
+                follow_named: false,
+                select: None,
+            }
+        }
+        (Some(WorkspaceOperand::Remote { .. }), Some(session)) | (None, Some(session)) => {
             workspaces::validate_named_session(session)?;
             workspaces::Switch {
                 session: session.clone(),
@@ -543,7 +643,11 @@ fn main() -> Result<()> {
     if session_path(&next.session).is_none() {
         bail!(t!("invalid session name: {name}", name = next.session));
     }
-    let (resolved, lock) = workspaces::SessionLock::acquire_resolved(&next.session)?;
+    let (resolved, lock) = if initial_remote.is_some() && opts.session.is_none() {
+        workspaces::SessionLock::acquire_resolved_for_remote_start(&next.session)?
+    } else {
+        workspaces::SessionLock::acquire_resolved(&next.session)?
+    };
     next.session = resolved;
     next.lock = Some(lock);
 
@@ -584,7 +688,14 @@ fn main() -> Result<()> {
                 Err(error) => break Err(error),
             },
         };
-        let mut app = persist::start(&next.session, fresh, local_link.clone(), Some(lock));
+        let mut app = if initial_remote.is_some() {
+            persist::start_without_reopen(&next.session, fresh, local_link.clone(), Some(lock))
+        } else {
+            persist::start(&next.session, fresh, local_link.clone(), Some(lock))
+        };
+        if let Some((target, root)) = initial_remote.take() {
+            app.remote_open_at(&target, Some(root));
+        }
         if let Some(path) = next.select.take() {
             app.broadcast(&robotou_core::PaneEvent::FilesChanged(Some(path)));
         }
@@ -670,7 +781,7 @@ mod main_tests {
             parsed,
             Parsed::Run(Options {
                 session: Some("work".into()),
-                folder: None,
+                workspace: None,
                 fresh: true
             })
         );
@@ -679,15 +790,36 @@ mod main_tests {
         let Ok(Parsed::Run(opts)) = parse_args(["~/src/app".to_string()]) else {
             panic!("a folder is an argument");
         };
-        assert_eq!(opts.folder.as_deref(), Some("~/src/app"));
+        assert_eq!(opts.workspace.as_deref(), Some("~/src/app"));
         assert!(
             parse_args(["a", "b"].map(String::from)).is_err(),
             "one folder"
         );
+        assert_eq!(parse_args(["--version".to_string()]), Ok(Parsed::Version));
         assert!(matches!(
-            parse_args(["--version".to_string()]),
-            Ok(Parsed::Print(_))
+            parse_args(["--session", "work", "dev:/src"].map(String::from)),
+            Ok(Parsed::Run(Options {
+                session: Some(session),
+                workspace: Some(workspace),
+                fresh: false,
+            })) if session == "work" && workspace == "dev:/src"
         ));
+    }
+
+    #[test]
+    fn grammar_validation_never_runs_the_delayed_workspace_classifier() {
+        let probes = std::sync::atomic::AtomicUsize::new(0);
+        let parsed = parse_grammar(["slow-mount/project", "--fresh"].map(String::from)).unwrap();
+        assert!(matches!(parsed, Parsed::Run(_)));
+        assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let classified = workspace_operand_with("slow-mount/project", |_| {
+            probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            false
+        });
+        assert!(matches!(classified, WorkspaceOperand::Local(_)));
+        assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

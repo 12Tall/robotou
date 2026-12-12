@@ -29,6 +29,7 @@ pub mod scoped_fs;
 pub mod scrollbar;
 pub mod session;
 pub mod sessions;
+pub mod ssh_hosts;
 pub mod suggest;
 pub mod tabstrip;
 pub mod text_search;
