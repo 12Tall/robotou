@@ -403,7 +403,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     listSeq: 0,
     msgSeq: 0,
     composeSeq: 0,
-    loadRemotePictures: false,
+    loadRemotePictures: true,
     forcePlainText: false,
     mode: 'reader',
     compose: null,
@@ -1451,7 +1451,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         objectKey: targetKey,
       };
       state.mode = 'reader';
-      state.loadRemotePictures = false;
+      state.loadRemotePictures = true;
       state.forcePlainText = false;
       renderMessages();
       renderCenterTop();

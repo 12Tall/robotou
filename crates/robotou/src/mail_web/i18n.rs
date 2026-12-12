@@ -360,6 +360,15 @@ mod tests {
     }
 
     #[test]
+    fn web_app_loads_remote_images_initially_and_resets_each_open_message() {
+        let html = include_str!("app.html");
+        assert_eq!(html.matches("loadRemotePictures: true").count(), 1);
+        assert_eq!(html.matches("state.loadRemotePictures = true").count(), 1);
+        assert!(!html.contains("loadRemotePictures: false"));
+        assert!(!html.contains("state.loadRemotePictures = false"));
+    }
+
+    #[test]
     fn web_app_exposes_recovery_focus_and_keyboard_navigation() {
         let html = include_str!("app.html");
         assert!(html.contains("$('app').inert = true"));
