@@ -41,6 +41,9 @@ pub const CAN_METRICS: &str = "metrics";
 /// [`Welcome::can`]: confined host file operations are available for previews and transfers.
 pub const CAN_SCOPED_FILES: &str = "scoped-files";
 
+/// Optional: Attach can negotiate shell integration and a local launch environment.
+pub const CAN_SHELL_INTEGRATION: &str = "shell-integration-v1";
+
 /// What is between the paths of [`Op::FsWalk`]'s joined answer. No path holds it: they are relative
 /// and have no empty part.
 pub const BETWEEN_PATHS: &str = "//";
@@ -404,6 +407,15 @@ pub enum Op {
         shell: String,
         rows: u16,
         cols: u16,
+        /// New-shell adapter policy. It never retrofits an existing session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        integration: Option<ShellIntegrationRequest>,
+        /// Whole environment for a newly created local kept shell only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment: Option<Environment>,
+        /// Receive private integration frames and a metadata snapshot.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        subscribe_integration: bool,
     },
     /// A new size for the session shown on `channel`.
     Resize { channel: u32, rows: u16, cols: u16 },
@@ -736,6 +748,13 @@ pub fn fnv1a(data: &[u8]) -> u64 {
     hash
 }
 
+/// Adapter policy for a shell made by Attach.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellIntegrationRequest {
+    #[serde(default)]
+    pub load_bash_completion: bool,
+}
+
 /// The reply to an operation that opens a channel. A client knows a reply opens one by its
 /// `channel` field, before the channel's first data.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -747,6 +766,9 @@ pub struct Opened {
     /// Attach: bytes in the initial screen snapshot before live output begins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_bytes: Option<u64>,
+    /// Current text-free shell metadata, only for an opted-in attachment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration: Option<robotou_core::shell_integration::IntegrationMetadata>,
 }
 
 /// How a channel ended.
@@ -918,6 +940,9 @@ mod tests {
                 shell: String::new(),
                 rows: 24,
                 cols: 80,
+                integration: None,
+                environment: None,
+                subscribe_integration: false,
             },
         };
         let json = serde_json::to_value(&request).unwrap();
@@ -946,11 +971,13 @@ mod tests {
                 channel: 5,
                 created: true,
                 snapshot_bytes: None,
+                integration: None,
             },
         );
         assert_eq!(reply.opened(), [5]);
         let old: Opened = serde_json::from_str(r#"{"channel":5,"created":true}"#).unwrap();
         assert_eq!(old.snapshot_bytes, None);
+        assert_eq!(old.integration, None);
         assert!(serde_json::to_value(&old)
             .unwrap()
             .get("snapshot_bytes")

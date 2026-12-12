@@ -16,10 +16,14 @@ use crate::kept_process::{KeptProcess, OutputPart, Stream as KeptStream};
 use crate::place::Place;
 use crate::proto::WatchBatch;
 use crate::proto::{
-    read_frame, write_frame, Closed, Frame, Hello, Kind, Op, Opened, Reply, Request, SessionInfo,
-    Welcome, CHUNK, MAX_BODY, MAX_REPLY, VERSION,
+    read_frame, write_frame, Closed, Environment, Frame, Hello, Kind, Op, Opened, Reply, Request,
+    SessionInfo, ShellIntegrationRequest, Welcome, CHUNK, MAX_BODY, MAX_REPLY, VERSION,
 };
 use crate::window::{Taken, Window};
+use robotou_core::shell_integration::{
+    frame as integration_frame, IntegrationEvent, IntegrationMetadata, IntegrationState,
+    OscDecoder, OscPart, ShellPhase,
+};
 use robotou_core::t;
 use robotou_core::workspace_fs::{FileSystemBackend as _, LocalBackend, RelPath};
 
@@ -32,17 +36,83 @@ const STUCK_CLIENT: Duration = Duration::from_secs(30);
 /// A kept process left without its client is ended after this long.
 pub const KEPT_PROCESS_IDLE: Duration = Duration::from_secs(2 * 60 * 60);
 
-/// The default shell: `$SHELL` (else `/bin/sh`) on Unix, `%COMSPEC%` (else PowerShell) on
-/// Windows.
+/// The default shell: `$SHELL` (else `/bin/sh`) on Unix. Windows prefers an available pwsh,
+/// then keeps the historical COMSPEC / Windows PowerShell fallback.
 pub fn default_shell() -> String {
-    if cfg!(windows) {
-        std::env::var("COMSPEC").unwrap_or_else(|_| "powershell.exe".into())
+    choose_default_shell(
+        cfg!(windows),
+        |name| std::env::var(name).ok(),
+        |program| program_on_path(program, std::env::var_os("PATH").as_deref()),
+    )
+}
+
+fn supplied_environment_value(
+    environment: Option<&Environment>,
+    name: &str,
+    windows: bool,
+) -> Option<String> {
+    let values = &environment?.0;
+    if windows {
+        values
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
     } else {
-        std::env::var("SHELL")
-            .ok()
-            .filter(|s| !s.is_empty())
+        values.get(name).cloned()
+    }
+}
+
+fn default_shell_for_environment(environment: Option<&Environment>) -> String {
+    let windows = cfg!(windows);
+    choose_default_shell(
+        windows,
+        |name| {
+            supplied_environment_value(environment, name, windows)
+                .or_else(|| std::env::var(name).ok())
+        },
+        |program| {
+            if let Some(path) = supplied_environment_value(environment, "PATH", windows) {
+                program_on_path(program, Some(std::ffi::OsStr::new(&path)))
+            } else {
+                let path = std::env::var_os("PATH");
+                program_on_path(program, path.as_deref())
+            }
+        },
+    )
+}
+
+fn choose_default_shell(
+    windows: bool,
+    mut environment: impl FnMut(&str) -> Option<String>,
+    mut found: impl FnMut(&str) -> bool,
+) -> String {
+    if windows {
+        if found("pwsh.exe") {
+            return "pwsh.exe".into();
+        }
+        environment("COMSPEC")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "powershell.exe".into())
+    } else {
+        environment("SHELL")
+            .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "/bin/sh".into())
     }
+}
+
+fn program_on_path(program: &str, path: Option<&std::ffi::OsStr>) -> bool {
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .any(|dir| dir.join(program).is_file())
+}
+
+fn launch_data_dir(environment: Option<&Environment>) -> PathBuf {
+    environment
+        .and_then(|env| env.0.get(robotou_core::config::HOME_ENV))
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join("data"))
+        .or_else(robotou_core::config::data_dir)
+        .unwrap_or_else(|| std::env::temp_dir().join("robotou"))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -68,6 +138,7 @@ struct Subscriber {
     id: u64,
     /// The connection it shows the session on.
     conn: usize,
+    integration: bool,
     tx: Sender<Out>,
     /// Bytes queued for it and not yet written to its socket.
     pending: Arc<AtomicUsize>,
@@ -77,6 +148,8 @@ struct Subscriber {
 /// the output after it never overlap or leave a gap.
 struct Screen {
     parser: vt100::Parser,
+    decoder: OscDecoder,
+    integration: IntegrationState,
     subscribers: Vec<Subscriber>,
 }
 
@@ -95,22 +168,48 @@ struct Session {
 }
 
 impl Session {
-    fn spawn(name: &str, cwd: &Path, shell: &str, rows: u16, cols: u16) -> io::Result<Session> {
+    fn spawn(
+        name: &str,
+        cwd: &Path,
+        shell: &str,
+        rows: u16,
+        cols: u16,
+        integration: Option<ShellIntegrationRequest>,
+        environment: Option<&Environment>,
+    ) -> io::Result<Session> {
         let size = pty_size(rows, cols);
         let pair = native_pty_system()
             .openpty(size)
             .map_err(io::Error::other)?;
         let shell = if shell.is_empty() {
-            default_shell()
+            default_shell_for_environment(environment)
         } else {
             shell.to_string()
         };
-        let mut cmd = CommandBuilder::new(&shell);
+        let data_dir = launch_data_dir(environment);
+        let plan =
+            crate::shell_launch::ShellLaunch::plan(crate::shell_launch::ShellLaunchOptions {
+                shell: &shell,
+                data_dir: &data_dir,
+                integration: integration.is_some(),
+                load_bash_completion: integration.is_none_or(|i| i.load_bash_completion),
+            });
+        let mut cmd = CommandBuilder::new(&plan.program);
+        cmd.args(&plan.args);
+        if let Some(whole) = environment {
+            cmd.env_clear();
+            for (key, value) in &whole.0 {
+                cmd.env(key, value);
+            }
+        }
         if cwd.is_dir() {
             cmd.cwd(cwd);
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env_remove("TMUX");
+        for (key, value) in &plan.env {
+            cmd.env(key, value);
+        }
         let child = pair.slave.spawn_command(cmd).map_err(io::Error::other)?;
         drop(pair.slave);
         let writer = pair.master.take_writer().map_err(io::Error::other)?;
@@ -123,6 +222,12 @@ impl Session {
             child: Mutex::new(child),
             screen: Mutex::new(Screen {
                 parser: vt100::Parser::new(nonzero(size.rows), nonzero(size.cols), SCROLLBACK),
+                decoder: OscDecoder::default(),
+                integration: plan
+                    .integration
+                    .ok()
+                    .map(|launch| IntegrationState::awaiting(launch.token))
+                    .unwrap_or(IntegrationState::Unavailable),
                 subscribers: Vec::new(),
             }),
             activity: AtomicU64::new(now_secs()),
@@ -164,22 +269,40 @@ impl Session {
         }
     }
 
-    /// Shows the session to a new client: its current screen first, then what comes after.
-    fn subscribe(&self, id: u64, conn: usize) -> (Receiver<Out>, Arc<AtomicUsize>, usize) {
+    /// Shows the session to a new client: its current screen and opted-in metadata first, then
+    /// live output under the same lock.
+    fn subscribe(
+        &self,
+        id: u64,
+        conn: usize,
+        integration: bool,
+    ) -> (
+        Receiver<Out>,
+        Arc<AtomicUsize>,
+        usize,
+        Option<IntegrationMetadata>,
+    ) {
         let (tx, rx) = channel();
         let pending = Arc::new(AtomicUsize::new(0));
         let mut screen = lock(&self.screen);
-        let first = screen.parser.screen().state_formatted().into_bytes();
+        let metadata = integration
+            .then(|| screen.integration.metadata().cloned())
+            .flatten();
+        let mut first = screen.parser.screen().state_formatted().into_bytes();
+        if let Some(current) = &metadata {
+            first.extend(integration_snapshot(current));
+        }
         let snapshot_len = first.len();
         pending.fetch_add(snapshot_len, Ordering::Relaxed);
         let _ = tx.send(Out::Bytes(first));
         screen.subscribers.push(Subscriber {
             id,
             conn,
+            integration,
             tx,
             pending: Arc::clone(&pending),
         });
-        (rx, pending, snapshot_len)
+        (rx, pending, snapshot_len, metadata)
     }
 
     fn unsubscribe(&self, id: u64) {
@@ -273,6 +396,39 @@ pub fn take_queries<C: vt100::Callbacks>(
     (shown, answers)
 }
 
+fn integration_snapshot(metadata: &IntegrationMetadata) -> Vec<u8> {
+    let mut bytes = integration_frame(&IntegrationEvent::Handshake(metadata.clone()));
+    if metadata.prompt_epoch == 0 {
+        return bytes;
+    }
+    let phase = |phase| {
+        integration_frame(&IntegrationEvent::Phase {
+            token: metadata.token.clone(),
+            phase,
+            prompt_epoch: metadata.prompt_epoch,
+        })
+    };
+    bytes.extend(phase(ShellPhase::Prompt));
+    match metadata.phase {
+        ShellPhase::Prompt => {}
+        ShellPhase::Editable => {
+            bytes.extend(phase(ShellPhase::Editable));
+            if metadata.ready {
+                if let Some(keymap) = metadata.keymap {
+                    bytes.extend(integration_frame(&IntegrationEvent::Ready {
+                        token: metadata.token.clone(),
+                        prompt_epoch: metadata.prompt_epoch,
+                        keymap,
+                    }));
+                }
+            }
+        }
+        ShellPhase::Executing => bytes.extend(phase(ShellPhase::Executing)),
+        ShellPhase::Suspended => bytes.extend(phase(ShellPhase::Suspended)),
+    }
+    bytes
+}
+
 /// Copies the PTY's output into the screen and to the clients, holding back while a client is
 /// far behind (and dropping it when it stays stuck).
 fn read_output(session: Arc<Session>, mut reader: Box<dyn Read + Send>) {
@@ -287,12 +443,54 @@ fn read_output(session: Arc<Session>, mut reader: Box<dyn Read + Send>) {
         session.activity.store(now_secs(), Ordering::Relaxed);
         let answers = {
             let mut screen = lock(&session.screen);
-            let (shown, answers) = take_queries(&mut screen.parser, &buf[..n]);
-            if !shown.is_empty() {
-                screen.subscribers.retain(|s| {
-                    s.pending.fetch_add(shown.len(), Ordering::Relaxed);
-                    s.tx.send(Out::Bytes(shown.clone())).is_ok()
-                });
+            let mut parts = Vec::new();
+            screen.decoder.push_parts(&buf[..n], &mut parts);
+            let mut answers = Vec::new();
+            for part in parts {
+                match part {
+                    OscPart::Bytes(bytes) | OscPart::PromptEnd(bytes) => {
+                        let (shown, answer) = take_queries(&mut screen.parser, &bytes);
+                        answers.extend(answer);
+                        if !shown.is_empty() {
+                            screen.subscribers.retain(|s| {
+                                s.pending.fetch_add(shown.len(), Ordering::Relaxed);
+                                s.tx.send(Out::Bytes(shown.clone())).is_ok()
+                            });
+                        }
+                    }
+                    OscPart::CommandStart(bytes) => {
+                        let (shown, answer) = take_queries(&mut screen.parser, &bytes);
+                        answers.extend(answer);
+                        if !shown.is_empty() {
+                            screen.subscribers.retain(|s| {
+                                s.pending.fetch_add(shown.len(), Ordering::Relaxed);
+                                s.tx.send(Out::Bytes(shown.clone())).is_ok()
+                            });
+                        }
+                        if let Some(event) = screen.integration.command_started() {
+                            let bytes = integration_frame(&event);
+                            screen.subscribers.retain(|s| {
+                                if !s.integration {
+                                    return true;
+                                }
+                                s.pending.fetch_add(bytes.len(), Ordering::Relaxed);
+                                s.tx.send(Out::Bytes(bytes.clone())).is_ok()
+                            });
+                        }
+                    }
+                    OscPart::Event(event) => {
+                        if screen.integration.apply(event.clone()) {
+                            let bytes = integration_frame(&event);
+                            screen.subscribers.retain(|s| {
+                                if !s.integration {
+                                    return true;
+                                }
+                                s.pending.fetch_add(bytes.len(), Ordering::Relaxed);
+                                s.tx.send(Out::Bytes(bytes.clone())).is_ok()
+                            });
+                        }
+                    }
+                }
             }
             answers
         };
@@ -315,6 +513,25 @@ fn read_output(session: Arc<Session>, mut reader: Box<dyn Read + Send>) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    {
+        let mut screen = lock(&session.screen);
+        let mut ordinary = Vec::new();
+        std::mem::take(&mut screen.decoder).finish(&mut ordinary);
+        if !ordinary.is_empty() {
+            let (shown, answers) = take_queries(&mut screen.parser, &ordinary);
+            if !answers.is_empty() {
+                drop(screen);
+                session.write(&answers);
+                screen = lock(&session.screen);
+            }
+            if !shown.is_empty() {
+                screen.subscribers.retain(|subscriber| {
+                    subscriber.pending.fetch_add(shown.len(), Ordering::Relaxed);
+                    subscriber.tx.send(Out::Bytes(shown.clone())).is_ok()
+                });
+            }
         }
     }
     session.drained.store(true, Ordering::Relaxed);
@@ -518,14 +735,23 @@ impl Server {
         name: &str,
         cwd: &str,
         shell: &str,
-        rows: u16,
-        cols: u16,
+        size: (u16, u16),
+        integration: Option<ShellIntegrationRequest>,
+        environment: Option<&Environment>,
     ) -> io::Result<(Arc<Session>, bool)> {
         let mut sessions = lock(&self.sessions);
         if let Some(session) = sessions.get(name) {
             return Ok((Arc::clone(session), false));
         }
-        let session = Arc::new(Session::spawn(name, Path::new(cwd), shell, rows, cols)?);
+        let session = Arc::new(Session::spawn(
+            name,
+            Path::new(cwd),
+            shell,
+            size.0,
+            size.1,
+            integration,
+            environment,
+        )?);
         let reader = lock(&session.master)
             .as_ref()
             .expect("a new session has its PTY")
@@ -961,7 +1187,9 @@ fn welcome(server: &Server, conn: &Conn) -> bool {
                     **capability != crate::proto::CAN_SCOPED_FILES
                         || crate::scoped_files::supported()
                 })
-                .map(|c| c.to_string())
+                .copied()
+                .chain(std::iter::once(crate::proto::CAN_SHELL_INTEGRATION))
+                .map(str::to_string)
                 .collect(),
         },
     ));
@@ -989,15 +1217,26 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             shell,
             rows,
             cols,
+            integration,
+            environment,
+            subscribe_integration,
         } => {
-            let (session, created) = match server.start_session(&name, &cwd, &shell, rows, cols) {
+            let (session, created) = match server.start_session(
+                &name,
+                &cwd,
+                &shell,
+                (rows, cols),
+                integration,
+                environment.as_ref(),
+            ) {
                 Ok(started) => started,
                 Err(e) => return conn.reply(&Reply::error(rid, "spawn", e.to_string())),
             };
             session.resize(rows, cols);
             let channel = conn.next_channel.fetch_add(1, Ordering::Relaxed);
             let subscriber = server.next_id.fetch_add(1, Ordering::Relaxed);
-            let (rx, pending, snapshot_len) = session.subscribe(subscriber, conn_id(conn));
+            let (rx, pending, snapshot_len, metadata) =
+                session.subscribe(subscriber, conn_id(conn), subscribe_integration);
             let window = Arc::new(Window::default());
             let (keys, typed) = channel_of_keys();
             {
@@ -1021,6 +1260,7 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                     channel,
                     created,
                     snapshot_bytes: Some(snapshot_len as u64),
+                    integration: metadata,
                 },
             ))?;
             let conn = Arc::clone(conn);
@@ -1160,6 +1400,7 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                     channel,
                     created: false,
                     snapshot_bytes: None,
+                    integration: None,
                 },
             ))?;
             let conn = Arc::clone(conn);
@@ -1766,6 +2007,7 @@ fn tunnel(conn: &Arc<Conn>, rid: u64, host: &str, port: u16) {
         channel: id,
         created: false,
         snapshot_bytes: None,
+        integration: None,
     };
     if conn.reply(&Reply::ok(rid, opened)).is_err() {
         conn.drop_channel(id);
@@ -2025,6 +2267,7 @@ fn open_upload(conn: &Arc<Conn>, rid: u64, upload: ReceiveUpload) -> io::Result<
             channel,
             created: false,
             snapshot_bytes: None,
+            integration: None,
         },
     ))?;
     let conn = Arc::clone(conn);
@@ -2146,6 +2389,232 @@ fn forward(conn: &Conn, channel: u32, rx: &Receiver<Out>, pending: &AtomicUsize,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_default_prefers_only_an_available_pwsh() {
+        let absent = choose_default_shell(
+            true,
+            |name| (name == "COMSPEC").then(|| "cmd-from-comspec.exe".into()),
+            |_| false,
+        );
+        assert_eq!(absent, "cmd-from-comspec.exe");
+        let present = choose_default_shell(true, |_| None, |name| name == "pwsh.exe");
+        assert_eq!(present, "pwsh.exe");
+        let fallback = choose_default_shell(true, |_| None, |_| false);
+        assert_eq!(fallback, "powershell.exe");
+    }
+
+    #[test]
+    fn supplied_environment_is_used_before_an_empty_shell_is_selected() {
+        let mut environment = Environment(std::collections::BTreeMap::new());
+        environment
+            .0
+            .insert("SHELL".into(), "/from-attach-env".into());
+        if !cfg!(windows) {
+            assert_eq!(
+                default_shell_for_environment(Some(&environment)),
+                "/from-attach-env"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_supplied_environment_lookup_is_case_insensitive_and_path_coherent() {
+        let mut environment = Environment(std::collections::BTreeMap::new());
+        environment
+            .0
+            .insert("Path".into(), "client-only-path".into());
+        environment
+            .0
+            .insert("ComSpec".into(), "client-cmd.exe".into());
+        assert_eq!(
+            supplied_environment_value(Some(&environment), "PATH", true).as_deref(),
+            Some("client-only-path")
+        );
+        assert_eq!(
+            supplied_environment_value(Some(&environment), "COMSPEC", true).as_deref(),
+            Some("client-cmd.exe")
+        );
+        assert_eq!(
+            supplied_environment_value(Some(&environment), "PATH", false),
+            None
+        );
+
+        for (client_has_pwsh, expected) in [(true, "pwsh.exe"), (false, "client-cmd.exe")] {
+            let selected = choose_default_shell(
+                true,
+                |name| supplied_environment_value(Some(&environment), name, true),
+                |program| {
+                    program == "pwsh.exe"
+                        && client_has_pwsh
+                        && supplied_environment_value(Some(&environment), "PATH", true).as_deref()
+                            == Some("client-only-path")
+                },
+            );
+            assert_eq!(selected, expected);
+        }
+    }
+
+    #[test]
+    fn explicit_shell_selection_is_not_changed_by_default_selection() {
+        let selected = "explicit-shell.exe";
+        let actual = if selected.is_empty() {
+            choose_default_shell(true, |_| None, |_| true)
+        } else {
+            selected.to_string()
+        };
+        assert_eq!(actual, selected);
+    }
+
+    #[test]
+    fn integration_snapshots_round_trip_reachable_lifecycle_states() {
+        use robotou_core::shell_integration::{KeymapClass, LaunchToken, PathFlavor, ShellKind};
+
+        let token = LaunchToken::new("snapshot123".into()).unwrap();
+        let mut state = IntegrationState::awaiting(token.clone());
+        assert!(
+            state.apply(IntegrationEvent::Handshake(IntegrationMetadata {
+                token: token.clone(),
+                shell: ShellKind::Bash,
+                shell_version: "5.2".into(),
+                path_flavor: PathFlavor::Unix,
+                phase: ShellPhase::Suspended,
+                prompt_epoch: 0,
+                ready: false,
+                keymap: None,
+            }))
+        );
+        let transition = |state: &mut IntegrationState, phase, epoch| {
+            assert!(state.apply(IntegrationEvent::Phase {
+                token: token.clone(),
+                phase,
+                prompt_epoch: epoch,
+            }));
+        };
+        transition(&mut state, ShellPhase::Prompt, 1);
+        transition(&mut state, ShellPhase::Editable, 1);
+        assert!(state.apply(IntegrationEvent::Ready {
+            token: token.clone(),
+            prompt_epoch: 1,
+            keymap: KeymapClass::Emacs,
+        }));
+        let safe = state.metadata().unwrap().clone();
+        transition(&mut state, ShellPhase::Suspended, 1);
+        let explicit_suspension = state.metadata().unwrap().clone();
+
+        transition(&mut state, ShellPhase::Prompt, 2);
+        transition(&mut state, ShellPhase::Suspended, 2);
+        let framework_replacement = state.metadata().unwrap().clone();
+
+        transition(&mut state, ShellPhase::Prompt, 3);
+        transition(&mut state, ShellPhase::Editable, 3);
+        assert!(state.apply(IntegrationEvent::Ready {
+            token: token.clone(),
+            prompt_epoch: 3,
+            keymap: KeymapClass::Custom,
+        }));
+        let unsafe_ready = state.metadata().unwrap().clone();
+        transition(&mut state, ShellPhase::Executing, 3);
+        let later_execution = state.metadata().unwrap().clone();
+
+        for metadata in [
+            safe,
+            explicit_suspension,
+            framework_replacement,
+            unsafe_ready,
+            later_execution,
+        ] {
+            let bytes = integration_snapshot(&metadata);
+            let mut decoder = OscDecoder::default();
+            let mut ordinary = Vec::new();
+            let mut events = Vec::new();
+            decoder.push(&bytes, &mut ordinary, &mut events);
+            assert!(ordinary.is_empty());
+            if metadata.phase == ShellPhase::Suspended {
+                assert!(!events
+                    .iter()
+                    .any(|event| matches!(event, IntegrationEvent::Ready { .. })));
+            }
+            let mut replay = IntegrationState::awaiting(token.clone());
+            for event in events {
+                assert!(replay.apply(event), "replay rejected: {replay:?}");
+                let current = replay.metadata().unwrap();
+                assert_eq!(
+                    current.ready,
+                    current.phase == ShellPhase::Editable
+                        && current.keymap == Some(KeymapClass::Emacs)
+                );
+                if matches!(
+                    current.phase,
+                    ShellPhase::Prompt | ShellPhase::Suspended | ShellPhase::Executing
+                ) {
+                    assert_eq!(current.keymap, None);
+                }
+            }
+            assert_eq!(replay.metadata().unwrap(), &metadata);
+        }
+    }
+
+    #[test]
+    fn kept_screen_lifecycle_retains_no_report_body() {
+        use robotou_core::shell_integration::{
+            IntegrationMetadata, KeymapClass, LaunchToken, LineReport, PathFlavor, Privacy,
+            ShellKind,
+        };
+
+        let token = LaunchToken::new("serverretention123".into()).unwrap();
+        let mut integration = IntegrationState::awaiting(token.clone());
+        assert!(
+            integration.apply(IntegrationEvent::Handshake(IntegrationMetadata {
+                token: token.clone(),
+                shell: ShellKind::Bash,
+                shell_version: "5.2".into(),
+                path_flavor: PathFlavor::Unix,
+                phase: ShellPhase::Suspended,
+                prompt_epoch: 0,
+                ready: false,
+                keymap: None,
+            }))
+        );
+        for event in [
+            IntegrationEvent::Phase {
+                token: token.clone(),
+                phase: ShellPhase::Prompt,
+                prompt_epoch: 1,
+            },
+            IntegrationEvent::Phase {
+                token: token.clone(),
+                phase: ShellPhase::Editable,
+                prompt_epoch: 1,
+            },
+            IntegrationEvent::Ready {
+                token: token.clone(),
+                prompt_epoch: 1,
+                keymap: KeymapClass::Emacs,
+            },
+        ] {
+            assert!(integration.apply(event));
+        }
+        let secret = "server-must-not-retain-this-line";
+        assert!(integration.apply(IntegrationEvent::Report(LineReport {
+            token,
+            prompt_epoch: 1,
+            sequence: 7,
+            cursor: secret.len(),
+            line: secret.into(),
+            cwd: "/secret/cwd".into(),
+            privacy: Privacy::Eligible,
+        })));
+        let screen = Screen {
+            parser: vt100::Parser::new(nonzero(2), nonzero(10), 0),
+            decoder: OscDecoder::default(),
+            integration,
+            subscribers: Vec::new(),
+        };
+        let retained = format!("{:?}", screen.integration);
+        assert!(!retained.contains(secret) && !retained.contains("/secret/cwd"));
+        assert_eq!(screen.integration.metadata().unwrap().prompt_epoch, 1);
+    }
 
     #[test]
     fn cursor_queries_are_answered_where_the_cursor_is_then_and_not_passed_on() {

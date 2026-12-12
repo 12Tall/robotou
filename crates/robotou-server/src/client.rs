@@ -18,9 +18,9 @@ use crate::place::Place;
 use crate::proto::{
     read_frame, write_frame, Closed, Environment, FileEntry, FileStat, FileVersion, Frame, Hello,
     HostInfo, HostMetrics, Kind, Op, Opened, Reply, Request, ScopedListReply, ScopedMetadata,
-    ScopedMkdirReply, ScopedReadOpened, SessionInfo, Signal, Welcome, WriteBase, BETWEEN_PATHS,
-    CAN_ENVIRONMENT, CAN_METRICS, CAN_SCOPED_FILES, CAN_WRITE_IN_PLACE, CHUNK, MAX_BODY, MAX_REPLY,
-    VERSION,
+    ScopedMkdirReply, ScopedReadOpened, SessionInfo, ShellIntegrationRequest, Signal, Welcome,
+    WriteBase, BETWEEN_PATHS, CAN_ENVIRONMENT, CAN_METRICS, CAN_SCOPED_FILES,
+    CAN_SHELL_INTEGRATION, CAN_WRITE_IN_PLACE, CHUNK, MAX_BODY, MAX_REPLY, VERSION,
 };
 use crate::window::{Taken, Window};
 use robotou_core::workspace_fs::RelPath;
@@ -948,8 +948,7 @@ impl Client {
         finish_write_channel(&channel, data)
     }
 
-    /// Shows the session `name` (made in `cwd` with `shell`, the default shell when empty, if it
-    /// is not there). The first output is its current screen.
+    /// Shows the session `name` without requesting shell integration (compatibility API).
     pub fn attach(
         &self,
         name: &str,
@@ -958,22 +957,47 @@ impl Client {
         rows: u16,
         cols: u16,
     ) -> io::Result<Attached> {
+        self.attach_with_options(name, cwd, shell, rows, cols, AttachOptions::default())
+    }
+
+    /// Shows a session with optional, capability-gated shell integration.
+    pub fn attach_with_options(
+        &self,
+        name: &str,
+        cwd: &str,
+        shell: &str,
+        rows: u16,
+        cols: u16,
+        options: AttachOptions,
+    ) -> io::Result<Attached> {
+        let supported = self.can(CAN_SHELL_INTEGRATION);
+        let integration = (supported && options.integration).then_some(ShellIntegrationRequest {
+            load_bash_completion: options.load_bash_completion,
+        });
+        let environment = (supported && options.integration)
+            .then_some(options.environment)
+            .flatten();
         let (channel, reply) = self.open(Op::Attach {
             name: name.to_string(),
             cwd: cwd.to_string(),
             shell: shell.to_string(),
             rows,
             cols,
+            integration,
+            environment,
+            subscribe_integration: supported && options.integration,
         })?;
-        let created = reply
-            .get("created")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let snapshot_bytes = reply.get("snapshot_bytes").and_then(Value::as_u64);
+        let opened: Opened = serde_json::from_value(reply).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("bad Attach reply: {error}"),
+            )
+        })?;
         Ok(Attached {
             channel,
-            created,
-            snapshot_bytes,
+            created: opened.created,
+            snapshot_bytes: opened.snapshot_bytes,
+            integration: opened.integration,
         })
     }
 }
@@ -1427,6 +1451,24 @@ pub enum Incoming {
     Detached,
 }
 
+/// Optional behavior for a newly created attachment. Older servers ignore it client-side.
+#[derive(Debug, Clone)]
+pub struct AttachOptions {
+    pub integration: bool,
+    pub load_bash_completion: bool,
+    pub environment: Option<Environment>,
+}
+
+impl Default for AttachOptions {
+    fn default() -> Self {
+        Self {
+            integration: false,
+            load_bash_completion: true,
+            environment: None,
+        }
+    }
+}
+
 /// A session shown on a channel. Cloning it gives another handle on it, so one thread can read
 /// while others write.
 #[derive(Clone)]
@@ -1434,6 +1476,7 @@ pub struct Attached {
     channel: Channel,
     created: bool,
     snapshot_bytes: Option<u64>,
+    integration: Option<robotou_core::shell_integration::IntegrationMetadata>,
 }
 
 impl Attached {
@@ -1445,6 +1488,11 @@ impl Attached {
     /// Bytes in the initial screen snapshot, when the server reports its boundary.
     pub fn snapshot_bytes(&self) -> Option<u64> {
         self.snapshot_bytes
+    }
+
+    /// Text-free state retained by an integration-aware server.
+    pub fn integration(&self) -> Option<&robotou_core::shell_integration::IntegrationMetadata> {
+        self.integration.as_ref()
     }
 
     /// Types `bytes` into the session.
@@ -1481,7 +1529,16 @@ impl Attached {
     /// The next output or the session's end. `None` when the server went away or stopped
     /// showing it.
     pub fn next(&self) -> io::Result<Option<Incoming>> {
-        Ok(match self.channel.recv()? {
+        self.next_event(self.channel.recv()?)
+    }
+
+    /// As [`Attached::next`], with a real receive deadline.
+    pub fn next_timeout(&self, wait: Duration) -> io::Result<Option<Incoming>> {
+        self.next_event(self.channel.recv_timeout(wait)?)
+    }
+
+    fn next_event(&self, event: Option<ChannelEvent>) -> io::Result<Option<Incoming>> {
+        Ok(match event {
             Some(ChannelEvent::Data(bytes)) => Some(Incoming::Output(bytes)),
             Some(ChannelEvent::Closed(Closed {
                 code: Some(code), ..

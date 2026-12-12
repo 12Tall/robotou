@@ -81,14 +81,21 @@ pub fn validate_args(args: &[String]) -> Result<(), String> {
                 let mut valid = true;
                 while index < rest.len() {
                     let flag = rest[index].as_str();
-                    if !matches!(flag, "--cwd" | "--shell")
-                        || !seen.insert(flag)
-                        || rest.get(index + 1).is_none()
+                    if flag == "--robotou-shell-integration" {
+                        if !seen.insert(flag) {
+                            valid = false;
+                            break;
+                        }
+                        index += 1;
+                    } else if matches!(flag, "--cwd" | "--shell")
+                        && seen.insert(flag)
+                        && rest.get(index + 1).is_some()
                     {
+                        index += 2;
+                    } else {
                         valid = false;
                         break;
                     }
-                    index += 2;
                 }
                 valid
             }
@@ -147,7 +154,9 @@ fn run(args: &[String]) -> Result<i32, String> {
                     .unwrap_or_default()
             });
             let shell = option(&rest, "--shell").unwrap_or_default();
-            match crate::attach::attach(&place, &exe, name, &cwd, &shell) {
+            let integration = rest.iter().any(|arg| arg == "--robotou-shell-integration");
+            match crate::attach::attach_with_options(&place, &exe, name, &cwd, &shell, integration)
+            {
                 Ok(crate::attach::Ending::Exited(code)) => Ok(i32::try_from(code).unwrap_or(1)),
                 Ok(crate::attach::Ending::Detached) => Ok(0),
                 Err(e) => Err(e.to_string()),

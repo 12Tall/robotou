@@ -10,6 +10,205 @@ use crate::daemon::{serve, ServeError};
 use crate::place::Place;
 use crate::proto::{read_frame, write_frame, Frame, Hello, Kind, Welcome, VERSION};
 
+#[cfg(unix)]
+fn bash_available() -> bool {
+    use std::process::{Command, Stdio};
+
+    let mut child = match Command::new("bash")
+        .arg("--version")
+        .env_clear()
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+struct AttachDeadlineHooks {
+    /// The worker holds its finished result until the caller's deadline has passed. A one-way
+    /// channel, not a barrier: the timed caller signals and never waits for the worker.
+    release_after_timeout: std::sync::mpsc::Receiver<()>,
+    release: std::sync::mpsc::SyncSender<()>,
+    /// Whether the queued offer held an attachment that created its session.
+    offered: std::sync::mpsc::SyncSender<bool>,
+    offered_rx: std::sync::mpsc::Receiver<bool>,
+    retired: std::sync::mpsc::SyncSender<()>,
+}
+
+#[cfg(unix)]
+fn retire_unaccepted_attachment(result: std::io::Result<Attached>, place: &Place, name: &str) {
+    if let Ok(attached) = result {
+        let created = attached.created();
+        attached.detach();
+        if created {
+            if let Ok(client) = Client::connect(place) {
+                let _ = client.kill(name);
+            }
+        }
+        drop(attached);
+    }
+}
+
+#[cfg(unix)]
+fn attach_with_test_deadline_inner(
+    server: &TestServer,
+    name: &str,
+    cwd: &str,
+    shell: &str,
+    options: crate::client::AttachOptions,
+    deadline: Duration,
+    hooks: Option<AttachDeadlineHooks>,
+) -> Result<Attached, String> {
+    struct Offer {
+        result: std::sync::Arc<std::sync::Mutex<Option<std::io::Result<Attached>>>>,
+        accepted: std::sync::mpsc::Sender<()>,
+    }
+
+    let place = server.place.clone();
+    let name = name.to_string();
+    let worker_name = name.clone();
+    let cwd = cwd.to_string();
+    let shell = shell.to_string();
+    let (release_after_timeout, offered, retired, caller_hooks) = match hooks {
+        Some(hooks) => (
+            Some(hooks.release_after_timeout),
+            Some(hooks.offered),
+            Some(hooks.retired),
+            Some((hooks.release, hooks.offered_rx)),
+        ),
+        None => (None, None, None, None),
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let result = Client::connect(&place).and_then(|client| {
+            client.attach_with_options(&worker_name, &cwd, &shell, 24, 80, options)
+        });
+        let created = matches!(&result, Ok(attached) if attached.created());
+        if let Some(release) = release_after_timeout {
+            let _ = release.recv();
+        }
+        let result = std::sync::Arc::new(std::sync::Mutex::new(Some(result)));
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let sent = tx.send(Offer {
+            result: std::sync::Arc::clone(&result),
+            accepted: accepted_tx,
+        });
+        if sent.is_ok() {
+            if let Some(offered) = offered {
+                let _ = offered.send(created);
+            }
+            if accepted_rx.recv().is_ok() {
+                return;
+            }
+        }
+        if let Some(result) = result.lock().unwrap().take() {
+            retire_unaccepted_attachment(result, &place, &worker_name);
+        }
+        if let Some(retired) = retired {
+            let _ = retired.send(());
+        }
+    });
+
+    match rx.recv_timeout(deadline) {
+        Ok(offer) => {
+            offer
+                .accepted
+                .send(())
+                .map_err(|_| "Attach offer worker ended before acceptance".to_string())?;
+            offer
+                .result
+                .lock()
+                .unwrap()
+                .take()
+                .expect("accepted Attach offer retained its result")
+                .map_err(|error| format!("kept Attach setup failed: {error}"))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            if let Some((release, offered_rx)) = caller_hooks {
+                // Capacity one and a single send: this never blocks the timed caller.
+                let _ = release.try_send(());
+                let created = offered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("late Attach offer was queued while its receiver remained alive");
+                assert!(
+                    created,
+                    "the late Attach created the session it must retire"
+                );
+            }
+            Err("kept connection/Attach setup exceeded its deadline".to_string())
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("kept connection/Attach setup worker disconnected".to_string())
+        }
+    }
+}
+
+#[cfg(unix)]
+fn attach_with_test_deadline(
+    server: &TestServer,
+    name: &str,
+    cwd: &str,
+    shell: &str,
+    options: crate::client::AttachOptions,
+) -> Attached {
+    attach_with_test_deadline_inner(
+        server,
+        name,
+        cwd,
+        shell,
+        options,
+        Duration::from_secs(10),
+        None,
+    )
+    .expect("kept connection/Attach setup")
+}
+
+#[cfg(unix)]
+fn isolated_bash_environment(
+    home: &std::path::Path,
+    robotou_home: &std::path::Path,
+) -> crate::proto::Environment {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::set_permissions(robotou_home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let inputrc = home.join("inputrc");
+    std::fs::write(&inputrc, b"").unwrap();
+    let mut values = std::collections::BTreeMap::new();
+    values.insert("HOME".into(), home.to_string_lossy().into_owned());
+    values.insert(
+        robotou_core::config::HOME_ENV.into(),
+        robotou_home.to_string_lossy().into_owned(),
+    );
+    values.insert("INPUTRC".into(), inputrc.to_string_lossy().into_owned());
+    values.insert(
+        "HISTFILE".into(),
+        home.join("history").to_string_lossy().into_owned(),
+    );
+    values.insert("LC_ALL".into(), "C.UTF-8".into());
+    values.insert("LANG".into(), "C.UTF-8".into());
+    values.insert("PATH".into(), std::env::var("PATH").unwrap_or_default());
+    crate::proto::Environment(values)
+}
+
 struct TestServer {
     place: Place,
     thread: Option<JoinHandle<Result<(), ServeError>>>,
@@ -55,13 +254,17 @@ impl TestServer {
 
 impl Drop for TestServer {
     fn drop(&mut self) {
-        if let Ok(client) = Client::connect(&self.place) {
-            let _ = client.stop();
-        }
+        let place = self.place.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let result = Client::connect(&place).and_then(|client| client.stop());
+            let _ = tx.send(result);
+        });
+        let _ = rx.recv_timeout(Duration::from_secs(10));
         // A server that cannot be stopped is left behind rather than hanging the test run.
         if let Some(thread) = self.thread.take() {
             let start = Instant::now();
-            while !thread.is_finished() && start.elapsed() < Duration::from_secs(20) {
+            while !thread.is_finished() && start.elapsed() < Duration::from_secs(10) {
                 std::thread::sleep(Duration::from_millis(20));
             }
             if thread.is_finished() {
@@ -69,6 +272,67 @@ impl Drop for TestServer {
             }
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_deadline_retires_a_queued_unaccepted_attachment() {
+    let server = TestServer::start();
+    let (release, release_after_timeout) = std::sync::mpsc::sync_channel(1);
+    let (offered_tx, offered_rx) = std::sync::mpsc::sync_channel(1);
+    let (retired_tx, retired_rx) = std::sync::mpsc::sync_channel(1);
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let result = attach_with_test_deadline_inner(
+        &server,
+        "late-attachment",
+        &cwd,
+        "/bin/sh",
+        crate::client::AttachOptions::default(),
+        Duration::from_millis(20),
+        Some(AttachDeadlineHooks {
+            release_after_timeout,
+            release,
+            offered: offered_tx,
+            offered_rx,
+            retired: retired_tx,
+        }),
+    );
+    let error = match result {
+        Ok(_) => panic!("the blocked Attach offer unexpectedly met its deadline"),
+        Err(error) => error,
+    };
+    assert!(error.contains("Attach setup exceeded its deadline"));
+    retired_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the timed-out worker retired its queued attachment");
+    let gone_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < gone_deadline
+        && server
+            .client()
+            .list()
+            .unwrap()
+            .iter()
+            .any(|session| session.name == "late-attachment")
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!server
+        .client()
+        .list()
+        .unwrap()
+        .iter()
+        .any(|session| session.name == "late-attachment"));
+
+    let replacement = attach_with_test_deadline(
+        &server,
+        "late-attachment",
+        &cwd,
+        "/bin/sh",
+        crate::client::AttachOptions::default(),
+    );
+    assert!(replacement.created());
+    replacement.detach();
+    server.client().kill("late-attachment").unwrap();
 }
 
 /// A shell and a line that makes it print `42` without `42` in the line itself.
@@ -2202,4 +2466,494 @@ fn older_server_without_metrics_capability_degrades_gracefully() {
         !seen_ops.iter().any(|op| op.starts_with("scoped_")),
         "must not send scoped operations to an older server; saw {seen_ops:?}"
     );
+}
+
+#[test]
+fn integration_options_fall_back_to_an_ordinary_attach_on_an_old_server() {
+    use crate::client::AttachOptions;
+    use crate::proto::{Opened, Reply};
+
+    let (mut server_in, client_out) = std::io::pipe().unwrap();
+    let (client_in, mut server_out) = std::io::pipe().unwrap();
+    let mock_server = std::thread::spawn(move || {
+        let _hello = read_frame(&mut server_in).unwrap().unwrap();
+        write_frame(
+            &mut server_out,
+            &Frame::json(
+                Kind::Welcome,
+                &Welcome {
+                    version: VERSION,
+                    server: "old".into(),
+                    commit: None,
+                    error: None,
+                    info: None,
+                    can: Vec::new(),
+                },
+            ),
+        )
+        .unwrap();
+        let request = read_frame(&mut server_in).unwrap().unwrap();
+        let value: serde_json::Value = request.parse().unwrap();
+        assert_eq!(value["op"], "attach");
+        assert!(value.get("integration").is_none(), "{value}");
+        assert!(value.get("environment").is_none(), "{value}");
+        assert!(value.get("subscribe_integration").is_none(), "{value}");
+        write_frame(
+            &mut server_out,
+            &Frame::json(
+                Kind::Reply,
+                &Reply::ok(
+                    value["id"].as_u64().unwrap(),
+                    Opened {
+                        channel: 7,
+                        created: true,
+                        snapshot_bytes: None,
+                        integration: None,
+                    },
+                ),
+            ),
+        )
+        .unwrap();
+        while let Ok(Some(frame)) = read_frame(&mut server_in) {
+            if frame.kind == Kind::Request {
+                let value: serde_json::Value = frame.parse().unwrap();
+                if value["op"] == "bye" {
+                    break;
+                }
+            }
+        }
+    });
+    let client = Client::over(client_in, client_out).unwrap();
+    let attached = client
+        .attach_with_options(
+            "old",
+            ".",
+            "bash",
+            24,
+            80,
+            AttachOptions {
+                integration: true,
+                ..AttachOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(attached.created() && attached.integration().is_none());
+    drop(attached);
+    drop(client);
+    mock_server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn kept_bash_startup_preserves_errexit_nounset_and_hook_status() {
+    use crate::client::AttachOptions;
+    use robotou_core::shell_integration::{IntegrationEvent, KeymapClass, OscDecoder};
+
+    if !bash_available() {
+        eprintln!("skipped: Bash is not installed");
+        return;
+    }
+    let server = TestServer::start();
+    for (index, options) in ["", "set -e", "set -u", "set -e; set -u"]
+        .into_iter()
+        .enumerate()
+    {
+        let home = tempfile::tempdir().unwrap();
+        let robotou_home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(".bashrc"),
+            format!(
+                "{options}\nstatus=global-status\ncommand=global-command\nnext=global-next\nPS1='${{status}}:${{command}}:${{next}}> '\nPROMPT_COMMAND='printf \"%s|%s|%s|%s\\n\" \"$?\" \"$status\" \"$command\" \"$next\" >> \"$HOME/statuses\"; status=hook-status; command=hook-command; next=hook-next'\n"
+            ),
+        )
+        .unwrap();
+        let environment = isolated_bash_environment(home.path(), robotou_home.path());
+        let attached = attach_with_test_deadline(
+            &server,
+            &format!("options-{index}"),
+            &std::env::temp_dir().to_string_lossy(),
+            "bash",
+            AttachOptions {
+                integration: true,
+                load_bash_completion: false,
+                environment: Some(environment),
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let startup_ready = attached
+            .integration()
+            .is_some_and(|metadata| metadata.ready && metadata.keymap == Some(KeymapClass::Emacs));
+        let mut decoder = OscDecoder::default();
+        let mut events = Vec::new();
+        let mut ordinary = Vec::new();
+        let expect_ready = !options.contains("set -e");
+        while Instant::now() < deadline
+            && (!std::fs::read(home.path().join("statuses"))
+                .is_ok_and(|bytes| bytes == b"0|global-status|global-command|global-next\n")
+                || (expect_ready
+                    && !startup_ready
+                    && !events.iter().any(|event| {
+                        matches!(
+                            event,
+                            IntegrationEvent::Ready {
+                                keymap: KeymapClass::Emacs,
+                                ..
+                            }
+                        )
+                    })))
+        {
+            match attached.next_timeout(Duration::from_millis(200)) {
+                Ok(Some(Incoming::Output(bytes))) => {
+                    decoder.push(&bytes, &mut ordinary, &mut events)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {}
+                other => panic!("kept shell ended before startup: {other:?}"),
+            }
+        }
+        let became_ready = startup_ready
+            || events.iter().any(|event| {
+                matches!(
+                    event,
+                    IntegrationEvent::Ready {
+                        keymap: KeymapClass::Emacs,
+                        ..
+                    }
+                )
+            });
+        assert_eq!(
+            became_ready,
+            expect_ready,
+            "options={options}; events={events:?}; output={}",
+            String::from_utf8_lossy(&ordinary)
+        );
+        assert_eq!(
+            std::fs::read(home.path().join("statuses")).unwrap(),
+            b"0|global-status|global-command|global-next\n"
+        );
+        attached.input(b"! true\r").unwrap();
+        while Instant::now() < deadline
+            && !std::fs::read(home.path().join("statuses"))
+                .is_ok_and(|bytes| bytes.ends_with(b"1|hook-status|hook-command|hook-next\n"))
+        {
+            match attached.next_timeout(Duration::from_millis(200)) {
+                Ok(Some(_)) | Err(_) => {}
+                Ok(None) => break,
+            }
+        }
+        assert!(
+            std::fs::read(home.path().join("statuses"))
+                .unwrap()
+                .ends_with(b"1|hook-status|hook-command|hook-next\n"),
+            "options: {options}"
+        );
+        attached.input(b"exit\r").unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn kept_bash_hook_toggled_promptvars_keeps_literal_prompt_geometry() {
+    use crate::client::AttachOptions;
+    use robotou_core::shell_integration::OscDecoder;
+
+    if !bash_available() {
+        eprintln!("skipped: Bash is not installed");
+        return;
+    }
+    let server = TestServer::start();
+    let home = tempfile::tempdir().unwrap();
+    let robotou_home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join(".bashrc"),
+        "PS0='KEPT-PS0'\nPS1='KEPT $(printf visible)> '\nPROMPT_COMMAND=('shopt -u promptvars' ':')\n",
+    )
+    .unwrap();
+    let environment = isolated_bash_environment(home.path(), robotou_home.path());
+    let attached = attach_with_test_deadline(
+        &server,
+        "promptvars-off",
+        &std::env::temp_dir().to_string_lossy(),
+        "bash",
+        AttachOptions {
+            integration: true,
+            load_bash_completion: false,
+            environment: Some(environment),
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut decoder = OscDecoder::default();
+    let mut ordinary = Vec::new();
+    let mut events = Vec::new();
+    while Instant::now() < deadline
+        && !ordinary
+            .windows(b"KEPT $(printf visible)> ".len())
+            .any(|window| window == b"KEPT $(printf visible)> ")
+    {
+        match attached.next_timeout(Duration::from_millis(200)) {
+            Ok(Some(Incoming::Output(bytes))) => decoder.push(&bytes, &mut ordinary, &mut events),
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {}
+            other => panic!("kept promptvars shell ended: {other:?}"),
+        }
+    }
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            robotou_core::shell_integration::IntegrationEvent::Ready { .. }
+        )),
+        "integration did not survive promptvars toggle: {events:?}"
+    );
+    assert!(
+        ordinary
+            .windows(b"KEPT $(printf visible)> ".len())
+            .any(|window| window == b"KEPT $(printf visible)> "),
+        "{}",
+        String::from_utf8_lossy(&ordinary)
+    );
+    assert!(!String::from_utf8_lossy(&ordinary).contains("__robotou"));
+    attached.input(b"exit\r").unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn integration_attach_uses_client_environment_and_reattaches_with_metadata() {
+    use crate::client::AttachOptions;
+    use robotou_core::shell_integration::{IntegrationEvent, KeymapClass, OscDecoder};
+
+    if !bash_available() {
+        eprintln!("skipped: Bash is not installed");
+        return;
+    }
+    let server = TestServer::start();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join(".bashrc"), "PS1='KEPT> '\n").unwrap();
+    let robotou_home = tempfile::tempdir().unwrap();
+    let mut environment = isolated_bash_environment(home.path(), robotou_home.path());
+    environment
+        .0
+        .insert("ROBOTOU_ATTACH_ENV".into(), "from-client".into());
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let options = AttachOptions {
+        integration: true,
+        load_bash_completion: false,
+        environment: Some(environment),
+    };
+    let first = attach_with_test_deadline(&server, "integrated", &cwd, "bash", options.clone());
+    assert!(first.created());
+    let startup_metadata = first.integration().cloned();
+    let mut decoder = OscDecoder::default();
+    let mut events = Vec::new();
+    let mut startup_output = Vec::new();
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(10)
+        && !startup_metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.ready && metadata.keymap == Some(KeymapClass::Emacs))
+        && !events.iter().any(|event| {
+            matches!(
+                event,
+                IntegrationEvent::Ready {
+                    keymap: KeymapClass::Emacs,
+                    ..
+                }
+            )
+        })
+    {
+        if let Some(Incoming::Output(bytes)) = first
+            .next_timeout(Duration::from_millis(200))
+            .or_else(|error| {
+                (error.kind() == std::io::ErrorKind::TimedOut)
+                    .then_some(None)
+                    .ok_or(error)
+            })
+            .unwrap()
+        {
+            decoder.push(&bytes, &mut startup_output, &mut events);
+        }
+    }
+    assert!(
+        startup_metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.ready && metadata.keymap == Some(KeymapClass::Emacs))
+            || events.iter().any(|event| matches!(
+                event,
+                IntegrationEvent::Ready {
+                    keymap: KeymapClass::Emacs,
+                    ..
+                }
+            )),
+        "{events:?}; output={}",
+        String::from_utf8_lossy(&startup_output)
+    );
+    let first_epoch = startup_metadata
+        .as_ref()
+        .map(|metadata| metadata.prompt_epoch)
+        .into_iter()
+        .chain(events.iter().filter_map(|event| match event {
+            IntegrationEvent::Ready { prompt_epoch, .. } => Some(*prompt_epoch),
+            _ => None,
+        }))
+        .max()
+        .unwrap();
+    first
+        .input(b"printf '%s\\n' \"$ROBOTOU_ATTACH_ENV\"\r")
+        .unwrap();
+    let mut ordinary = Vec::new();
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(10) {
+        if String::from_utf8_lossy(&ordinary).contains("from-client")
+            && events.iter().any(|event| {
+                matches!(
+                    event,
+                    IntegrationEvent::Ready { prompt_epoch, .. } if *prompt_epoch > first_epoch
+                )
+            })
+        {
+            break;
+        }
+        if let Some(Incoming::Output(bytes)) = first
+            .next_timeout(Duration::from_millis(200))
+            .or_else(|error| {
+                (error.kind() == std::io::ErrorKind::TimedOut)
+                    .then_some(None)
+                    .ok_or(error)
+            })
+            .unwrap()
+        {
+            decoder.push(&bytes, &mut ordinary, &mut events);
+        }
+    }
+    assert!(String::from_utf8_lossy(&ordinary).contains("from-client"));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        IntegrationEvent::Ready { prompt_epoch, .. } if *prompt_epoch > first_epoch
+    )));
+
+    events.clear();
+    ordinary.clear();
+    first
+        .input(b"printf '<blocked-reader>'; read -s secret; printf '<read:%s>\\n' \"$secret\"\r")
+        .unwrap();
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(10)
+        && (!String::from_utf8_lossy(&ordinary).contains("<blocked-reader>")
+            || !events.iter().any(|event| {
+                matches!(
+                    event,
+                    IntegrationEvent::Phase {
+                        phase: robotou_core::shell_integration::ShellPhase::Executing,
+                        ..
+                    }
+                )
+            }))
+    {
+        if let Some(Incoming::Output(bytes)) = first
+            .next_timeout(Duration::from_millis(200))
+            .or_else(|error| {
+                (error.kind() == std::io::ErrorKind::TimedOut)
+                    .then_some(None)
+                    .ok_or(error)
+            })
+            .unwrap()
+        {
+            decoder.push(&bytes, &mut ordinary, &mut events);
+        }
+    }
+    assert!(String::from_utf8_lossy(&ordinary).contains("<blocked-reader>"));
+    first.detach();
+
+    let second = attach_with_test_deadline(&server, "integrated", &cwd, "bash", options.clone());
+    assert!(!second.created());
+    let metadata = second
+        .integration()
+        .expect("server retained text-free metadata while the reader is blocked");
+    assert_eq!(
+        metadata.phase,
+        robotou_core::shell_integration::ShellPhase::Executing
+    );
+    assert!(!metadata.ready && metadata.keymap.is_none());
+    assert!(second.snapshot_bytes().is_some());
+    second.input(b"reader-value\r").unwrap();
+
+    let mut second_decoder = OscDecoder::default();
+    let mut second_events = Vec::new();
+    let mut second_output = Vec::new();
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(10)
+        && (!String::from_utf8_lossy(&second_output).contains("<read:reader-value>")
+            || !second_events.iter().any(|event| {
+                matches!(
+                    event,
+                    IntegrationEvent::Ready {
+                        keymap: KeymapClass::Emacs,
+                        ..
+                    }
+                )
+            }))
+    {
+        if let Some(Incoming::Output(bytes)) = second
+            .next_timeout(Duration::from_millis(200))
+            .or_else(|error| {
+                (error.kind() == std::io::ErrorKind::TimedOut)
+                    .then_some(None)
+                    .ok_or(error)
+            })
+            .unwrap()
+        {
+            second_decoder.push(&bytes, &mut second_output, &mut second_events);
+        }
+    }
+    assert!(String::from_utf8_lossy(&second_output).contains("<read:reader-value>"));
+
+    second_events.clear();
+    second.input(b"set -e; ! true\r").unwrap();
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(10)
+        && !second_events.iter().any(|event| {
+            matches!(
+                event,
+                IntegrationEvent::Phase {
+                    phase: robotou_core::shell_integration::ShellPhase::Suspended,
+                    ..
+                }
+            )
+        })
+    {
+        if let Some(Incoming::Output(bytes)) = second
+            .next_timeout(Duration::from_millis(200))
+            .or_else(|error| {
+                (error.kind() == std::io::ErrorKind::TimedOut)
+                    .then_some(None)
+                    .ok_or(error)
+            })
+            .unwrap()
+        {
+            second_decoder.push(&bytes, &mut second_output, &mut second_events);
+        }
+    }
+    assert!(second_events.iter().any(|event| matches!(
+        event,
+        IntegrationEvent::Phase {
+            phase: robotou_core::shell_integration::ShellPhase::Suspended,
+            ..
+        }
+    )));
+    second.detach();
+
+    let third = attach_with_test_deadline(&server, "integrated", &cwd, "bash", options);
+    let metadata = third
+        .integration()
+        .expect("server retained disabled integration metadata");
+    assert_eq!(
+        metadata.phase,
+        robotou_core::shell_integration::ShellPhase::Suspended
+    );
+    assert!(!metadata.ready && metadata.keymap.is_none());
+    third.input(b": > \"$HOME/still-alive\"\r").unwrap();
+    let alive_path = home.path().join("still-alive");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !alive_path.exists() {
+        let _ = third.next_timeout(Duration::from_millis(100));
+    }
+    assert!(alive_path.exists());
+    third.input(b"exit\r").unwrap();
 }

@@ -269,6 +269,16 @@ working; install again to get the current contexts and groups. Dynamic completio
 bounded deadline, so a slow or unusual filesystem can yield fewer suggestions; executable and OS
 startup latency is outside that deadline.
 
+For terminal line integration (the base for history suggestions), robotou supports Bash 5.1 or
+later in the default Emacs editing mode. Older Bash, Vi mode, and setups whose key bindings robotou
+cannot verify are left untouched, with integration off. robotou adds its own steps next to your
+`PROMPT_COMMAND` hooks and fixed, invisible markers to your prompt. Your hooks still see each
+command's real exit status, and robotou never changes your shell options. If `errexit` (`set -e`) is
+on when the shell starts, integration stays off. If you turn it on later, robotou restores your
+original `PS0`, `PS1` and `PROMPT_COMMAND` at the next prompt and switches itself off. A prompt
+framework that rewrites `PS1` and drops robotou's marker also turns integration off. Design details:
+[terminal shell integration](architecture/terminal-shell-integration.md).
+
 ### Workspaces
 
 A workspace is a local folder or a folder on a host, as in a desktop editor. Open one from the
@@ -1048,7 +1058,8 @@ While a remote workspace is open:
 files workspaces. robotou notices a host without `sh` and asks it again as Windows. Give the root as
 `C:\work\app`, `~\src` or a folder under your profile. The files tree, editing and saving,
 `remote server install` (`%USERPROFILE%\.robotou\bin\robotou.exe`, Windows x86_64) and
-`remote server remove` work as above. The terminal is kept by robotou's server. The files go through the server, and the git panel, language servers (found on the
+`remote server remove` work as above. The terminal is kept by robotou's server and runs PowerShell
+7 (`pwsh`) when it is installed there, `cmd` otherwise. The files go through the server, and the git panel, language servers (found on the
 host's PATH, `<name>.cmd` too), the debugger, and the agent's `search_text`, `git_status` and
 `git_diff` work too, and the agent's `run_command` runs its command in `cmd` there (the agent is
 told so). A host whose default shell is PowerShell is not supported yet.

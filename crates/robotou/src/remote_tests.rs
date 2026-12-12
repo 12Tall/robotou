@@ -11286,6 +11286,7 @@ fn ending_a_shown_host_session_drains_slow_accepted_input_before_killing() {
                                         channel: 106,
                                         created: true,
                                         snapshot_bytes: None,
+                                        integration: None,
                                     },
                                 ),
                             ),

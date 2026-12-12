@@ -232,9 +232,11 @@ fn a_windows_host_keeps_terminals_and_serves_files() {
         robotou_core::sessions::parse_list(&text(&out))
     };
     let mut first = Attach::start(&attach);
-    first.send("set /a 6*7+1000\r");
+    // The host's default shell is pwsh when installed, else cmd.exe: `cmd /c` behaves the same in
+    // both, and `1042` appears only as output, never in the typed line.
+    first.send("cmd /c set /a 6*7+1000\r");
     first.wait_for("1042");
-    first.send("cd\r");
+    first.send("cmd /c cd\r");
     first.wait_for("robotou-test-project");
     first.drop_connection();
     wait_until("the shell is not kept, unshown, on the host", || {
