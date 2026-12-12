@@ -89,11 +89,26 @@ impl SettingsPane {
         self.form.reload(&text);
     }
 
+    fn refresh_form(&mut self) {
+        let text = self
+            .dir
+            .as_ref()
+            .and_then(|dir| Document::load(dir, FileKind::Config).ok())
+            .map(|(_, text)| text)
+            .unwrap_or_default();
+        self.form.reload_preserving_edit(&text);
+    }
+
     /// Emits a live reload for `[ui] status_metrics*` after `config.toml` is saved.
     fn notify_ui_reload(&self, ctx: &mut Ctx) {
         if let Some(dir) = self.dir.as_deref() {
             if let Ok((_, text)) = Document::load(dir, FileKind::Config) {
-                ctx.run("ui.reload_status_metrics", vec![text]);
+                ctx.run("ui.reload_status_metrics", vec![text.clone()]);
+                if let Ok(config) = crate::persist::terminal_config(&text) {
+                    let mut args = vec![if config.suggestions { "on" } else { "off" }.into()];
+                    args.extend(config.history_exclude);
+                    ctx.run("term.configure_suggestions", args);
+                }
             }
         }
     }
@@ -109,7 +124,21 @@ impl SettingsPane {
         Ok(())
     }
 
+    fn commit_form(&mut self, ctx: &mut Ctx) -> Result<()> {
+        match self.form.commit_pending() {
+            form::Outcome::Change(change, name) => self.change_setting_live(change, &name, ctx),
+            form::Outcome::Run(id, args) => {
+                self.run_command(id, &args, ctx);
+                Ok(())
+            }
+            form::Outcome::None | form::Outcome::Ignored => Ok(()),
+        }
+    }
+
     fn save_live(&mut self, ctx: &mut Ctx) -> Result<()> {
+        if self.showing_form() && self.form.editing.is_some() {
+            return self.commit_form(ctx);
+        }
         let is_config = self
             .document
             .as_ref()
@@ -190,7 +219,7 @@ impl SettingsPane {
             ),
             _ if change.addon().is_some() => t!("Saved {name}.", name = display_name),
             form::Change::AddMcp(_) => {
-                self.form.select(&format!("mcp.{name}.enabled"));
+                let _ = self.form.select(&format!("mcp.{name}.enabled"));
                 t!(
                     "Added MCP server {name}. Test it here; restart robotou to use it.",
                     name
@@ -493,7 +522,26 @@ impl Pane for SettingsPane {
         match part {
             robotou_core::ScrollbarPart::SettingsForm => {
                 let shown = self.editor_area.height as usize;
-                self.form.set_first_row(first, shown);
+                if let form::Outcome::Change(change, name) = self.form.set_first_row(first, shown) {
+                    let mut ctx = Ctx::new();
+                    let result = self.change_setting(change, &name, &mut ctx).and_then(|()| {
+                        let text = self
+                            .dir
+                            .as_deref()
+                            .and_then(|dir| Document::load(dir, FileKind::Config).ok())
+                            .map(|(_, text)| text)
+                            .unwrap_or_default();
+                        let config =
+                            crate::persist::terminal_config(&text).map_err(anyhow::Error::msg)?;
+                        robotou_term::history::configure_policy(
+                            config.suggestions,
+                            config.history_exclude,
+                        )
+                        .map_err(anyhow::Error::msg)?;
+                        Ok(())
+                    });
+                    self.report(result, &mut ctx);
+                }
             }
             robotou_core::ScrollbarPart::SettingsEditor => self
                 .editor
@@ -629,6 +677,10 @@ impl Pane for SettingsPane {
                 self.save_live(ctx)
             }),
             "settings.reload" => Some(self.request(Pending::Reload)),
+            "settings.refresh_form" => {
+                self.refresh_form();
+                Some(Ok(()))
+            }
             "settings.close" => Some(self.request(Pending::Close)),
             "settings.providers" => Some(self.open_wizard()),
             "settings.help" => {
@@ -655,7 +707,19 @@ impl Pane for SettingsPane {
             if self.request(Pending::Close).is_ok() {
                 self.help = true;
                 let name = args.first().map(String::as_str).unwrap_or_default();
-                self.form.select(name);
+                if let Some(outcome) = self.form.select_with_outcome(name) {
+                    let result = match outcome {
+                        form::Outcome::Change(change, setting) => {
+                            self.change_setting_live(change, &setting, ctx)
+                        }
+                        form::Outcome::Run(command, args) => {
+                            self.run_command(command, &args, ctx);
+                            Ok(())
+                        }
+                        form::Outcome::None | form::Outcome::Ignored => Ok(()),
+                    };
+                    self.report(result, ctx);
+                }
             }
             return true;
         }

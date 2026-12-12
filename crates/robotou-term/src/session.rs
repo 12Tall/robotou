@@ -15,7 +15,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use robotou_core::shell_integration::{
+    HistoryAck, IntegrationEvent, IntegrationState, LaunchToken, LineReport, OscDecoder, OscPart,
+    Privacy, ShellPhase,
+};
 use robotou_core::t;
+
+use crate::history::{WorkspaceHistory, WorkspaceIdentity};
 
 /// The program name that stands for a session on the host: `[robotou:host, <session>, <cwd>]`.
 pub const HOST_PROGRAM: &str = "robotou:host";
@@ -56,6 +62,850 @@ const CURSOR_QUERY: &[u8] = b"\x1b[6n";
 const SYNC_LIMIT: usize = 2 * 1024 * 1024;
 /// A missing synchronized-output end marker must not leave the visible screen stale.
 const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
+const REPORT_PROBE: &[u8] = b"\x1b[779~";
+const PROBE_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserInputKind {
+    SafeEdit,
+    Enter,
+    Unsafe,
+    Paste,
+    Programmatic,
+}
+
+fn is_d1_key(bytes: &[u8]) -> bool {
+    matches!(
+        bytes,
+        [0x20..=0x7e] | [0x08] | [0x7f] | [0x01] | [0x02] | [0x05] | [0x06]
+    ) || matches!(
+        bytes,
+        b"\x1b[3~" | b"\x1b[D" | b"\x1b[C" | b"\x1b[H" | b"\x1b[F"
+    )
+}
+
+struct Snapshot {
+    epoch: u64,
+    sequence: u64,
+    revision: u64,
+    line: String,
+    eligible: bool,
+    store: Arc<WorkspaceHistory>,
+    store_generation: u64,
+    disk_generation: u64,
+}
+
+struct PendingHistory {
+    epoch: u64,
+    sequence: u64,
+    line: String,
+    saw_command_start: bool,
+    store: Arc<WorkspaceHistory>,
+    store_generation: u64,
+    disk_generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProbeItem {
+    generation: u64,
+    epoch: u64,
+    revision: u64,
+    foreign_sequence: u64,
+    foreign_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ModeScan {
+    #[default]
+    Ground,
+    Escape {
+        string_terminator: bool,
+    },
+    Csi {
+        initial: bool,
+        intermediate: bool,
+    },
+    Private {
+        value: u32,
+        digits: u8,
+        parameters: u8,
+        modes: u8,
+    },
+    String {
+        osc: bool,
+    },
+    Charset,
+}
+
+struct ProbeState {
+    decoder: OscDecoder,
+    mode_scan: ModeScan,
+    sync_output: bool,
+    lifecycle: Option<IntegrationState>,
+    expected_token: Option<LaunchToken>,
+    requested: bool,
+    transport_ready: bool,
+    enabled: bool,
+    generation: u64,
+    revision: u64,
+    prompt_serial: u64,
+    ready_serial: Option<u64>,
+    prompt_end_serial: Option<u64>,
+    clean_from: u64,
+    anchor_serial: Option<u64>,
+    prompt_bytes: u64,
+    ready_queued: bool,
+    attested: bool,
+    safe_since_ready: bool,
+    focused: bool,
+    alternate_screen: bool,
+    application_cursor: bool,
+    bracketed_paste: bool,
+    pending_writes: usize,
+    foreign_sequence: u64,
+    foreign_count: u64,
+    relay_written: u64,
+    outstanding: Option<(u64, u64, u64, Instant)>,
+    scheduled: Option<ProbeItem>,
+    trailing_due: Option<Instant>,
+    last_probe: Option<Instant>,
+    write_failed: bool,
+    snapshot: Option<Snapshot>,
+    pending: Option<PendingHistory>,
+    data_dir: PathBuf,
+    identity: WorkspaceIdentity,
+    history: Option<Arc<WorkspaceHistory>>,
+    refresh_history: Option<Arc<WorkspaceHistory>>,
+}
+
+impl ProbeState {
+    fn new(
+        requested: bool,
+        token: Option<LaunchToken>,
+        data_dir: PathBuf,
+        identity: WorkspaceIdentity,
+    ) -> Self {
+        let (enabled, _, _) = crate::history::policy_values();
+        Self {
+            decoder: OscDecoder::default(),
+            mode_scan: ModeScan::Ground,
+            sync_output: false,
+            lifecycle: token.clone().map(IntegrationState::awaiting),
+            expected_token: token,
+            requested,
+            transport_ready: true,
+            enabled,
+            generation: 1,
+            revision: 0,
+            prompt_serial: 0,
+            ready_serial: None,
+            prompt_end_serial: None,
+            clean_from: 0,
+            anchor_serial: None,
+            prompt_bytes: 0,
+            ready_queued: true,
+            attested: false,
+            safe_since_ready: false,
+            focused: false,
+            alternate_screen: false,
+            application_cursor: false,
+            bracketed_paste: false,
+            pending_writes: 0,
+            foreign_sequence: 0,
+            foreign_count: 0,
+            relay_written: 0,
+            outstanding: None,
+            scheduled: None,
+            trailing_due: None,
+            last_probe: None,
+            write_failed: false,
+            snapshot: None,
+            pending: None,
+            data_dir,
+            identity,
+            history: None,
+            refresh_history: None,
+        }
+    }
+
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.scheduled = None;
+        self.trailing_due = None;
+    }
+
+    fn eligible_epoch(&self) -> Option<u64> {
+        let (live_enabled, _, _) = crate::history::policy_values();
+        if !self.requested
+            || !self.transport_ready
+            || !self.enabled
+            || !live_enabled
+            || !self.focused
+            || self.alternate_screen
+            || self.application_cursor
+            || self.sync_output
+            || self.write_failed
+            || self.ready_queued
+            || self.pending_writes != 0
+            || !self.safe_since_ready
+            || self.ready_serial != Some(self.prompt_serial)
+            || self.prompt_end_serial != Some(self.prompt_serial)
+            || self.prompt_serial < self.clean_from
+            || self.outstanding.is_some()
+        {
+            return None;
+        }
+        match self.lifecycle.as_ref()? {
+            IntegrationState::Editable(metadata, _) if metadata.ready => {
+                Some(metadata.prompt_epoch)
+            }
+            _ => None,
+        }
+    }
+
+    fn refresh_anchor(&mut self) {
+        if self.eligible_epoch().is_some() && self.anchor_serial != Some(self.prompt_serial) {
+            self.anchor_serial = Some(self.prompt_serial);
+            self.prompt_bytes = 0;
+        }
+    }
+
+    fn set_focused(&mut self, focused: bool) {
+        if self.focused != focused {
+            self.focused = focused;
+            self.bump_generation();
+            if !focused {
+                self.outstanding = None;
+                self.snapshot = None;
+                self.safe_since_ready = false;
+                self.clean_from = self.clean_from.max(self.prompt_serial.saturating_add(1));
+            }
+        }
+        self.refresh_anchor();
+    }
+
+    fn fence_uncertain_modes(&mut self) {
+        self.bump_generation();
+        self.outstanding = None;
+        self.snapshot = None;
+        self.safe_since_ready = false;
+        self.clean_from = self.clean_from.max(self.prompt_serial.saturating_add(1));
+    }
+
+    fn mode_bit(value: u32) -> u8 {
+        match value {
+            1 => 1,
+            47 | 1047 | 1049 => 2,
+            2004 => 4,
+            2026 => 8,
+            _ => 0,
+        }
+    }
+
+    fn scan_modes(&mut self, bytes: &[u8]) {
+        const DIGIT_CAP: u8 = 5;
+        const PARAMETER_CAP: u8 = 16;
+        for &byte in bytes {
+            let state = std::mem::take(&mut self.mode_scan);
+            self.mode_scan = match state {
+                ModeScan::Ground => {
+                    if byte == 0x1b {
+                        ModeScan::Escape {
+                            string_terminator: false,
+                        }
+                    } else {
+                        ModeScan::Ground
+                    }
+                }
+                ModeScan::Escape { string_terminator } => match byte {
+                    b'\\' if string_terminator => ModeScan::Ground,
+                    0x1b => ModeScan::Escape {
+                        string_terminator: false,
+                    },
+                    0x7f => ModeScan::Escape { string_terminator },
+                    0x18 | 0x1a => ModeScan::Ground,
+                    0x00..=0x1f => ModeScan::Escape { string_terminator },
+                    b'[' => ModeScan::Csi {
+                        initial: true,
+                        intermediate: false,
+                    },
+                    b']' => ModeScan::String { osc: true },
+                    b'P' | b'X' | b'^' | b'_' => ModeScan::String { osc: false },
+                    b'(' | b')' | b'*' | b'+' => ModeScan::Charset,
+                    b'7' | b'8' | b'D' | b'E' | b'M' | b'H' => ModeScan::Ground,
+                    b'=' | b'>' | b'c' => {
+                        self.fence_uncertain_modes();
+                        ModeScan::Ground
+                    }
+                    _ => {
+                        self.fence_uncertain_modes();
+                        ModeScan::Ground
+                    }
+                },
+                ModeScan::Csi {
+                    initial,
+                    intermediate,
+                } => match byte {
+                    0x1b => ModeScan::Escape {
+                        string_terminator: false,
+                    },
+                    0x7f => ModeScan::Csi {
+                        initial,
+                        intermediate,
+                    },
+                    0x18 | 0x1a => ModeScan::Ground,
+                    0x00..=0x1f => ModeScan::Csi {
+                        initial,
+                        intermediate,
+                    },
+                    b'?' if initial => ModeScan::Private {
+                        value: 0,
+                        digits: 0,
+                        parameters: 0,
+                        modes: 0,
+                    },
+                    0x3c..=0x3f if initial => {
+                        self.fence_uncertain_modes();
+                        ModeScan::Ground
+                    }
+                    0x30..=0x3b if !intermediate => ModeScan::Csi {
+                        initial: false,
+                        intermediate: false,
+                    },
+                    0x20..=0x2f => {
+                        if !intermediate {
+                            self.fence_uncertain_modes();
+                        }
+                        ModeScan::Csi {
+                            initial: false,
+                            intermediate: true,
+                        }
+                    }
+                    b'h' | b'l' => {
+                        self.fence_uncertain_modes();
+                        ModeScan::Ground
+                    }
+                    0x40..=0x7e => ModeScan::Ground,
+                    _ => {
+                        self.fence_uncertain_modes();
+                        ModeScan::Ground
+                    }
+                },
+                ModeScan::Private {
+                    value,
+                    digits,
+                    parameters,
+                    modes,
+                } => match byte {
+                    0x1b => ModeScan::Escape {
+                        string_terminator: false,
+                    },
+                    0x7f => ModeScan::Private {
+                        value,
+                        digits,
+                        parameters,
+                        modes,
+                    },
+                    0x18 | 0x1a => ModeScan::Ground,
+                    0x00..=0x1f => ModeScan::Private {
+                        value,
+                        digits,
+                        parameters,
+                        modes,
+                    },
+                    digit if digit.is_ascii_digit() && digits < DIGIT_CAP => ModeScan::Private {
+                        value: value * 10 + u32::from(digit - b'0'),
+                        digits: digits + 1,
+                        parameters,
+                        modes,
+                    },
+                    b';' if parameters < PARAMETER_CAP => ModeScan::Private {
+                        value: 0,
+                        digits: 0,
+                        parameters: parameters + 1,
+                        modes: modes | Self::mode_bit(value),
+                    },
+                    final_byte @ (b'h' | b'l') => {
+                        let modes = modes | Self::mode_bit(value);
+                        let set = final_byte == b'h';
+                        if modes & 1 != 0 {
+                            self.application_cursor = set;
+                        }
+                        if modes & 2 != 0 {
+                            self.alternate_screen = set;
+                        }
+                        if modes & 4 != 0 {
+                            self.bracketed_paste = set;
+                        }
+                        if modes & 8 != 0 {
+                            self.sync_output = set;
+                        }
+                        if modes != 0 {
+                            self.bump_generation();
+                            if self.alternate_screen || self.application_cursor || self.sync_output
+                            {
+                                self.outstanding = None;
+                                self.snapshot = None;
+                                self.safe_since_ready = false;
+                                self.clean_from =
+                                    self.clean_from.max(self.prompt_serial.saturating_add(1));
+                            }
+                        }
+                        ModeScan::Ground
+                    }
+                    _ => {
+                        self.fence_uncertain_modes();
+                        ModeScan::Ground
+                    }
+                },
+                ModeScan::String { osc } => match byte {
+                    0x18 | 0x1a => ModeScan::Ground,
+                    0x07 if osc => ModeScan::Ground,
+                    0x1b => ModeScan::Escape {
+                        string_terminator: true,
+                    },
+                    _ => ModeScan::String { osc },
+                },
+                ModeScan::Charset => match byte {
+                    0x1b => ModeScan::Escape {
+                        string_terminator: false,
+                    },
+                    0x7f => ModeScan::Charset,
+                    0x18 | 0x1a => ModeScan::Ground,
+                    0x00..=0x1f => ModeScan::Charset,
+                    _ => ModeScan::Ground,
+                },
+            };
+        }
+    }
+
+    fn set_modes(
+        &mut self,
+        alternate_screen: bool,
+        application_cursor: bool,
+        bracketed_paste: bool,
+    ) {
+        if (
+            self.alternate_screen,
+            self.application_cursor,
+            self.bracketed_paste,
+        ) != (alternate_screen, application_cursor, bracketed_paste)
+        {
+            self.alternate_screen = alternate_screen;
+            self.application_cursor = application_cursor;
+            self.bracketed_paste = bracketed_paste;
+            self.bump_generation();
+            if alternate_screen || application_cursor {
+                self.outstanding = None;
+                self.snapshot = None;
+                self.safe_since_ready = false;
+                self.clean_from = self.clean_from.max(self.prompt_serial.saturating_add(1));
+            }
+        }
+        self.refresh_anchor();
+    }
+
+    fn history_spec(&self) -> Option<(PathBuf, WorkspaceIdentity)> {
+        (self.history.is_none() && self.eligible_epoch().is_some())
+            .then(|| (self.data_dir.clone(), self.identity.clone()))
+    }
+
+    fn editor_safe_epoch(&self) -> Option<u64> {
+        let (live_enabled, _, _) = crate::history::policy_values();
+        if !self.requested
+            || !self.transport_ready
+            || !self.enabled
+            || !live_enabled
+            || !self.focused
+            || self.alternate_screen
+            || self.application_cursor
+            || self.sync_output
+            || self.write_failed
+            || self.ready_queued
+            || self.pending_writes != 0
+            || !self.safe_since_ready
+            || self.ready_serial != Some(self.prompt_serial)
+            || self.prompt_end_serial != Some(self.prompt_serial)
+            || self.prompt_serial < self.clean_from
+        {
+            return None;
+        }
+        match self.lifecycle.as_ref()? {
+            IntegrationState::Editable(metadata, _) if metadata.ready => {
+                Some(metadata.prompt_epoch)
+            }
+            _ => None,
+        }
+    }
+
+    fn input(
+        &mut self,
+        kind: UserInputKind,
+        one_safe_key: bool,
+        now: Instant,
+    ) -> Option<ProbeItem> {
+        self.refresh_anchor();
+        let eligible_before = self.editor_safe_epoch().is_some();
+        let previous_snapshot = self.snapshot.take();
+        self.bump_generation();
+        self.revision = self.revision.wrapping_add(1);
+        match kind {
+            UserInputKind::SafeEdit if one_safe_key && eligible_before => {
+                let epoch = self.prompt_serial;
+                let item = ProbeItem {
+                    generation: self.generation,
+                    epoch,
+                    revision: self.revision,
+                    foreign_sequence: self.foreign_sequence,
+                    foreign_count: self.foreign_count,
+                };
+                let due = self.last_probe.map_or(now, |last| last + PROBE_INTERVAL);
+                if now < due || self.outstanding.is_some() {
+                    self.trailing_due = Some(due.max(now));
+                    None
+                } else {
+                    self.scheduled = Some(item);
+                    Some(item)
+                }
+            }
+            UserInputKind::Enter if eligible_before => {
+                if let Some(snapshot) = previous_snapshot
+                    .filter(|snapshot| snapshot.revision + 1 == self.revision && snapshot.eligible)
+                {
+                    self.pending = Some(PendingHistory {
+                        epoch: snapshot.epoch,
+                        sequence: snapshot.sequence,
+                        line: snapshot.line,
+                        saw_command_start: false,
+                        store_generation: snapshot.store_generation,
+                        disk_generation: snapshot.disk_generation,
+                        store: snapshot.store,
+                    });
+                } else {
+                    self.pending = None;
+                }
+                self.outstanding = None;
+                self.safe_since_ready = false;
+                None
+            }
+            _ => {
+                self.pending = None;
+                self.outstanding = None;
+                self.safe_since_ready = false;
+                None
+            }
+        }
+    }
+
+    fn take_due_probe(&mut self, now: Instant) -> Option<ProbeItem> {
+        if let Some((_, _, _, sent)) = self.outstanding {
+            if now.saturating_duration_since(sent) > Duration::from_millis(500) {
+                self.outstanding = None;
+                self.clean_from = self.clean_from.max(self.prompt_serial.saturating_add(1));
+                self.safe_since_ready = false;
+                self.bump_generation();
+            }
+            return None;
+        }
+        let due = self.trailing_due?;
+        if now < due || self.eligible_epoch().is_none() {
+            return None;
+        }
+        self.trailing_due = None;
+        let item = ProbeItem {
+            generation: self.generation,
+            epoch: self.prompt_serial,
+            revision: self.revision,
+            foreign_sequence: self.foreign_sequence,
+            foreign_count: self.foreign_count,
+        };
+        self.scheduled = Some(item);
+        Some(item)
+    }
+
+    fn admit_probe(&mut self, item: ProbeItem, now: Instant) -> bool {
+        if self.scheduled != Some(item)
+            || self.generation != item.generation
+            || self.revision != item.revision
+            || self.foreign_sequence != item.foreign_sequence
+            || self.foreign_count != item.foreign_count
+            || self.eligible_epoch() != Some(item.epoch)
+        {
+            if self.scheduled == Some(item) {
+                self.scheduled = None;
+            }
+            return false;
+        }
+        self.scheduled = None;
+        self.outstanding = Some((item.epoch, item.revision, item.generation, now));
+        self.last_probe = Some(now);
+        true
+    }
+
+    fn enqueue_write(&mut self) {
+        self.pending_writes = self.pending_writes.saturating_add(1);
+    }
+
+    fn begin_write(&mut self, kind: UserInputKind, bytes: &[u8]) {
+        self.pending_writes = self.pending_writes.saturating_sub(1);
+        self.refresh_anchor();
+        let d1_at_eligible = kind == UserInputKind::SafeEdit
+            && is_d1_key(bytes)
+            && self.editor_safe_epoch().is_some();
+        if d1_at_eligible {
+            return;
+        }
+        let mut count = 0u64;
+        let mut last = None;
+        for (at, byte) in bytes.iter().copied().enumerate() {
+            if matches!(byte, b'\r' | b'\n' | 0x03 | 0x04 | 0x0f | 0x18)
+                || (!self.attested && (byte < 0x20 || byte == 0x7f || byte >= 0x80))
+            {
+                count = count.saturating_add(1);
+                last = Some(at);
+            }
+        }
+        let tail = u64::from(last.is_none_or(|at| at + 1 < bytes.len()));
+        let anchor = self
+            .anchor_serial
+            .unwrap_or(self.prompt_serial.max(self.clean_from));
+        self.clean_from = self.clean_from.max(
+            anchor
+                .saturating_add(self.prompt_bytes)
+                .saturating_add(count)
+                .saturating_add(tail),
+        );
+        self.prompt_bytes = self.prompt_bytes.saturating_add(count);
+        self.bump_generation();
+        self.outstanding = None;
+        self.snapshot = None;
+        self.safe_since_ready = false;
+    }
+
+    fn foreign_input(&mut self, sequence: u64, count: u64, tail: bool) {
+        if sequence <= self.foreign_sequence && count <= self.foreign_count {
+            return;
+        }
+        let difference = count.saturating_sub(self.foreign_count);
+        self.foreign_sequence = self.foreign_sequence.max(sequence);
+        self.foreign_count = self.foreign_count.max(count);
+        let anchor = self
+            .anchor_serial
+            .unwrap_or(self.prompt_serial.max(self.clean_from));
+        self.clean_from = self.clean_from.max(
+            anchor
+                .saturating_add(self.prompt_bytes)
+                .saturating_add(difference)
+                .saturating_add(u64::from(tail)),
+        );
+        self.prompt_bytes = self.prompt_bytes.saturating_add(difference);
+        self.outstanding = None;
+        self.snapshot = None;
+        self.safe_since_ready = false;
+        self.bump_generation();
+    }
+
+    fn probe_deferred(&mut self, item: ProbeItem) {
+        if self
+            .outstanding
+            .is_some_and(|(epoch, revision, generation, _)| {
+                (epoch, revision, generation) == (item.epoch, item.revision, item.generation)
+            })
+        {
+            self.outstanding = None;
+            self.trailing_due = Some(Instant::now() + Duration::from_millis(10));
+        }
+    }
+
+    fn probe_rejected(&mut self, _item: ProbeItem) {
+        // A daemon rejection is an authoritative failure fence even if local lifecycle progress
+        // has already made this particular request stale.
+        self.write_failed();
+    }
+
+    fn relay_write_succeeded(&mut self, count: usize) {
+        self.relay_written = self.relay_written.saturating_add(count as u64);
+    }
+
+    fn write_failed(&mut self) {
+        self.outstanding = None;
+        self.write_failed = true;
+        self.anchor_serial = None;
+        self.safe_since_ready = false;
+        self.clean_from = self.clean_from.max(self.prompt_serial.saturating_add(1));
+        self.bump_generation();
+    }
+
+    fn prompt_end(&mut self) {
+        if self.ready_serial == Some(self.prompt_serial) {
+            self.prompt_end_serial = Some(self.prompt_serial);
+            self.refresh_anchor();
+        }
+    }
+
+    fn event(&mut self, event: IntegrationEvent, now: Instant) -> Option<PendingHistory> {
+        if !self.enabled || !self.requested {
+            return None;
+        }
+        if self.lifecycle.is_none() {
+            let metadata = match &event {
+                IntegrationEvent::Handshake(metadata) | IntegrationEvent::Snapshot(metadata) => {
+                    metadata
+                }
+                _ => return None,
+            };
+            if self
+                .expected_token
+                .as_ref()
+                .is_some_and(|token| token != &metadata.token)
+            {
+                return None;
+            }
+            self.lifecycle = Some(IntegrationState::awaiting(metadata.token.clone()));
+        }
+        let lifecycle = self.lifecycle.as_mut()?;
+        if !lifecycle.apply(event.clone()) {
+            return None;
+        }
+        match event {
+            IntegrationEvent::Snapshot(metadata) => {
+                self.prompt_serial = metadata.prompt_epoch;
+                self.clean_from = self.clean_from.max(metadata.prompt_epoch.saturating_add(1));
+                self.safe_since_ready = false;
+                self.snapshot = None;
+                self.bump_generation();
+            }
+            IntegrationEvent::Phase {
+                phase: ShellPhase::Prompt,
+                prompt_epoch,
+                ..
+            } => {
+                self.prompt_serial = prompt_epoch;
+                self.ready_serial = None;
+                self.prompt_end_serial = None;
+                self.ready_queued = true;
+                self.safe_since_ready = true;
+                self.write_failed = false;
+                self.outstanding = None;
+                self.snapshot = None;
+                self.bump_generation();
+                self.refresh_history = self.history.clone();
+            }
+            IntegrationEvent::Phase {
+                phase: ShellPhase::Editable,
+                ..
+            } => {}
+            IntegrationEvent::Phase {
+                phase: ShellPhase::Executing,
+                ..
+            } => {
+                self.outstanding = None;
+                self.snapshot = None;
+                self.safe_since_ready = false;
+                self.bump_generation();
+                if let Some(pending) = &mut self.pending {
+                    pending.saw_command_start = true;
+                }
+            }
+            IntegrationEvent::Phase {
+                phase: ShellPhase::Suspended,
+                ..
+            } => {
+                self.clean_from = self.clean_from.max(self.prompt_serial.saturating_add(1));
+                self.outstanding = None;
+                self.snapshot = None;
+                self.safe_since_ready = false;
+                self.bump_generation();
+            }
+            IntegrationEvent::Ready {
+                prompt_epoch,
+                safe,
+                queued,
+                ..
+            } => {
+                self.ready_queued = queued;
+                self.attested = safe;
+                if safe && !queued && prompt_epoch == self.prompt_serial {
+                    self.ready_serial = Some(prompt_epoch);
+                    self.safe_since_ready = true;
+                    self.refresh_anchor();
+                } else {
+                    self.clean_from = self.clean_from.max(prompt_epoch.saturating_add(1));
+                    self.safe_since_ready = false;
+                }
+            }
+            IntegrationEvent::Report(report) => {
+                let (epoch, revision, generation, sent) = self.outstanding.take()?;
+                if report.prompt_epoch != epoch
+                    || generation != self.generation
+                    || now.saturating_duration_since(sent) > Duration::from_millis(500)
+                {
+                    return None;
+                }
+                self.accept_report(report, revision);
+            }
+            IntegrationEvent::History { ack, .. } => return self.accept_ack(ack),
+            IntegrationEvent::ForeignInput {
+                sequence,
+                count,
+                tail,
+                ..
+            } => {
+                self.foreign_input(sequence, count, tail);
+            }
+            IntegrationEvent::Handshake(_) => {}
+        }
+        None
+    }
+
+    fn accept_report(&mut self, report: LineReport, revision: u64) {
+        if revision != self.revision
+            || !crate::history::eligible(&report.line)
+            || report.privacy != Privacy::Eligible
+        {
+            self.snapshot = None;
+            return;
+        }
+        let Some(store) = self.history.clone() else {
+            self.snapshot = None;
+            return;
+        };
+        self.snapshot = Some(Snapshot {
+            epoch: report.prompt_epoch,
+            sequence: report.sequence,
+            revision,
+            line: report.line,
+            eligible: true,
+            store_generation: store.generation(),
+            disk_generation: store.disk_generation(),
+            store,
+        });
+    }
+
+    fn accept_ack(&mut self, ack: HistoryAck) -> Option<PendingHistory> {
+        let pending = self.pending.take()?;
+        (ack.added
+            && pending.saw_command_start
+            && ack.prompt_epoch == pending.epoch
+            && ack.report_sequence == pending.sequence
+            && pending.store.generation() == pending.store_generation
+            && pending.store.disk_generation() == pending.disk_generation
+            && crate::history::eligible(&pending.line))
+        .then_some(pending)
+    }
+
+    fn suspend(&mut self, taint_next: bool) {
+        self.bump_generation();
+        self.outstanding = None;
+        self.snapshot = None;
+        self.pending = None;
+        self.safe_since_ready = false;
+        self.clean_from = self.clean_from.max(
+            self.prompt_serial
+                .saturating_add(u64::from(taint_next || self.prompt_serial > 0)),
+        );
+    }
+}
 
 type HostNameTurns = Mutex<HashMap<(usize, String), Weak<HostNameTurn>>>;
 
@@ -306,6 +1156,10 @@ fn sync_lock(sync: &Mutex<SyncStream>) -> MutexGuard<'_, SyncStream> {
     sync.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn probe_lock(integration: &Mutex<ProbeState>) -> MutexGuard<'_, ProbeState> {
+    integration.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Returns whether visible parser state was updated and any cursor-query answers to send back.
 fn process_output(
     parser: &Mutex<Parser>,
@@ -316,6 +1170,100 @@ fn process_output(
     let mut sync = sync_lock(sync);
     let batches = sync.push(bytes, now);
     process_visible_locked(&mut lock(parser), &mut sync.queries, batches)
+}
+
+fn process_shell_output(
+    parser: &Mutex<Parser>,
+    sync: &Mutex<SyncStream>,
+    integration: &Mutex<ProbeState>,
+    bytes: &[u8],
+    now: Instant,
+) -> (bool, Vec<u8>) {
+    let mut parts = Vec::new();
+    {
+        let mut state = probe_lock(integration);
+        state.scan_modes(bytes);
+        state.decoder.push_parts(bytes, &mut parts);
+    }
+    let mut changed = false;
+    let mut answers = Vec::new();
+    for part in parts {
+        match part {
+            OscPart::Bytes(bytes) => {
+                let (part_changed, part_answers) = process_output(parser, sync, &bytes, now);
+                changed |= part_changed;
+                answers.extend(part_answers);
+            }
+            OscPart::PromptEnd(bytes) => {
+                let (part_changed, part_answers) = process_output(parser, sync, &bytes, now);
+                changed |= part_changed;
+                answers.extend(part_answers);
+                let spec = {
+                    let mut state = probe_lock(integration);
+                    state.prompt_end();
+                    state.history_spec()
+                };
+                if let Some((data_dir, identity)) = spec {
+                    let history = WorkspaceHistory::open(&data_dir, identity);
+                    let mut state = probe_lock(integration);
+                    if state.history.is_none() && state.eligible_epoch().is_some() {
+                        state.history = Some(history);
+                    }
+                }
+            }
+            OscPart::CommandStart(bytes) => {
+                {
+                    let mut state = probe_lock(integration);
+                    if let Some(lifecycle) = &mut state.lifecycle {
+                        let _ = lifecycle.command_started();
+                    }
+                    state.bump_generation();
+                    state.outstanding = None;
+                    state.snapshot = None;
+                    state.safe_since_ready = false;
+                    state.clean_from = state.clean_from.max(state.prompt_serial.saturating_add(1));
+                    if let Some(pending) = &mut state.pending {
+                        pending.saw_command_start = true;
+                    }
+                }
+                let (part_changed, part_answers) = process_output(parser, sync, &bytes, now);
+                changed |= part_changed;
+                answers.extend(part_answers);
+            }
+            OscPart::Event(event) => {
+                let (commit, refresh) = {
+                    let mut state = probe_lock(integration);
+                    let commit = state.event(event, now);
+                    (commit, state.refresh_history.take())
+                };
+                if let Some(history) = refresh {
+                    history.refresh();
+                }
+                if let Some(pending) = commit {
+                    pending.store.commit(
+                        pending.line,
+                        pending.store_generation,
+                        pending.disk_generation,
+                    );
+                }
+            }
+        }
+    }
+    update_probe_modes(parser, integration);
+    (changed, answers)
+}
+
+fn update_probe_modes(parser: &Mutex<Parser>, integration: &Mutex<ProbeState>) {
+    let modes = {
+        let parser = lock(parser);
+        let screen = parser.screen();
+        (
+            screen.alternate_screen(),
+            screen.application_cursor(),
+            screen.bracketed_paste(),
+        )
+    };
+    probe_lock(integration).set_modes(modes.0, modes.1, modes.2);
 }
 
 fn finish_output(parser: &Mutex<Parser>, sync: &Mutex<SyncStream>) -> (bool, Vec<u8>) {
@@ -405,18 +1353,306 @@ fn pty_size((rows, cols): Size) -> PtySize {
     }
 }
 
+type KeptProbeSender = std::sync::mpsc::Sender<(ProbeItem, u64)>;
+type SharedKeptProbeSender = Arc<Mutex<Option<KeptProbeSender>>>;
+
+const fn kept_integration_requested(requested: bool) -> bool {
+    requested && !cfg!(windows)
+}
+
+pub(crate) struct KeptSpawn {
+    pub(crate) session: String,
+    pub(crate) attachment: Option<u64>,
+    pub(crate) integration_requested: bool,
+}
+
+fn kept_probe_configuration(
+    requested: bool,
+    session: String,
+    attachment: Option<u64>,
+) -> (bool, Option<(String, Option<u64>)>) {
+    let requested = kept_integration_requested(requested);
+    let probe = requested.then_some((session, attachment));
+    (requested, probe)
+}
+
+struct KeptProbe {
+    tx: SharedKeptProbeSender,
+    watch: Arc<Mutex<Option<robotou_server::client::Channel>>>,
+    client: Arc<Mutex<Option<robotou_server::client::Client>>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for KeptProbe {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(client) = self
+            .client
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            client.shutdown();
+        }
+        self.watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+}
+
+fn spawn_kept_probe(
+    session: String,
+    attachment: Option<u64>,
+    integration: Arc<Mutex<ProbeState>>,
+) -> KeptProbe {
+    let tx = Arc::new(Mutex::new(None));
+    let watch = Arc::new(Mutex::new(None));
+    let client_slot = Arc::new(Mutex::new(None));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let Some(attachment) = attachment else {
+        return KeptProbe {
+            tx,
+            watch,
+            client: client_slot,
+            cancelled,
+        };
+    };
+    let worker_tx = Arc::clone(&tx);
+    let worker_watch = Arc::clone(&watch);
+    let worker_client_slot = Arc::clone(&client_slot);
+    let worker_cancelled = Arc::clone(&cancelled);
+    let worker_integration = Arc::clone(&integration);
+    let _ = std::thread::Builder::new()
+        .name("robotou-kept-probe-connect".into())
+        .spawn(move || {
+            let mut delay = Duration::from_millis(10);
+            let connected = (0..100).find_map(|_| {
+                if worker_cancelled.load(Ordering::Acquire) {
+                    return None;
+                }
+                let result = crate::kept::probe_client().and_then(|client| {
+                    client
+                        .probe_watch(&session, attachment)
+                        .ok()
+                        .map(|opened| (client, opened))
+                });
+                if result.is_none() {
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(Duration::from_millis(250));
+                }
+                result
+            });
+            let Some((client, (channel, sequence, count))) = connected else {
+                return;
+            };
+            *worker_client_slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(client.clone());
+            if worker_cancelled.load(Ordering::Acquire) {
+                client.shutdown();
+                return;
+            }
+            probe_lock(&worker_integration).foreign_input(sequence, count, true);
+            *worker_watch.lock().unwrap_or_else(PoisonError::into_inner) = Some(channel.clone());
+
+            let (probe_tx, probe_rx) = std::sync::mpsc::channel::<(ProbeItem, u64)>();
+            *worker_tx.lock().unwrap_or_else(PoisonError::into_inner) = Some(probe_tx);
+            {
+                let mut state = probe_lock(&worker_integration);
+                state.transport_ready = true;
+                state.bump_generation();
+                state.refresh_anchor();
+            }
+
+            let probe_session = session.clone();
+            let probe_integration = Arc::clone(&worker_integration);
+            let probe_cancelled = Arc::clone(&worker_cancelled);
+            let probe_client = client.clone();
+            let probe_thread = std::thread::Builder::new()
+                .name("robotou-kept-probes".into())
+                .spawn(move || {
+                    while !probe_cancelled.load(Ordering::Acquire) {
+                        let Ok((item, written_bytes)) = probe_rx.recv() else {
+                            break;
+                        };
+                        let verdict = probe_client.probe(
+                            &probe_session,
+                            attachment,
+                            written_bytes,
+                            item.foreign_sequence,
+                            item.foreign_count,
+                            REPORT_PROBE,
+                        );
+                        let mut state = probe_lock(&probe_integration);
+                        match verdict {
+                            Ok(robotou_server::proto::ProbeVerdict::Written) => {}
+                            Ok(robotou_server::proto::ProbeVerdict::Deferred) => {
+                                state.probe_deferred(item);
+                            }
+                            Ok(robotou_server::proto::ProbeVerdict::Rejected) | Err(_) => {
+                                state.probe_rejected(item);
+                            }
+                        }
+                    }
+                });
+
+            let mut decoder = OscDecoder::default();
+            loop {
+                if worker_cancelled.load(Ordering::Acquire) {
+                    break;
+                }
+                match channel.recv() {
+                    Ok(Some(robotou_server::client::ChannelEvent::Data(bytes))) => {
+                        let mut parts = Vec::new();
+                        decoder.push_parts(&bytes, &mut parts);
+                        for part in parts {
+                            if let OscPart::Event(IntegrationEvent::ForeignInput {
+                                sequence,
+                                count,
+                                tail,
+                                ..
+                            }) = part
+                            {
+                                probe_lock(&worker_integration)
+                                    .foreign_input(sequence, count, tail);
+                            }
+                        }
+                    }
+                    Ok(Some(robotou_server::client::ChannelEvent::Closed(_)) | None) | Err(_) => {
+                        if !worker_cancelled.load(Ordering::Acquire) {
+                            probe_lock(&worker_integration).write_failed();
+                        }
+                        break;
+                    }
+                }
+            }
+            worker_tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            drop(probe_thread);
+            worker_client_slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+        });
+    KeptProbe {
+        tx,
+        watch,
+        client: client_slot,
+        cancelled,
+    }
+}
+
+enum ProbeTransport {
+    Direct,
+    Kept(KeptProbe),
+}
+
+enum LocalWrite {
+    User { bytes: Vec<u8>, kind: UserInputKind },
+    Reply(Vec<u8>),
+    Probe(ProbeItem),
+}
+
+fn spawn_local_writer(
+    mut writer: Box<dyn Write + Send>,
+    integration: Arc<Mutex<ProbeState>>,
+    transport: ProbeTransport,
+) -> std::sync::mpsc::Sender<LocalWrite> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("robotou-terminal-writer".into())
+        .spawn(move || {
+            while let Ok(item) = rx.recv() {
+                match item {
+                    LocalWrite::User { bytes, kind } => {
+                        {
+                            let mut state = probe_lock(&integration);
+                            state.begin_write(kind, &bytes);
+                        }
+                        if let Err(error) = writer.write_all(&bytes).and_then(|()| writer.flush()) {
+                            tracing::debug!("terminal write failed: {error}");
+                            probe_lock(&integration).write_failed();
+                        } else if matches!(transport, ProbeTransport::Kept(_)) {
+                            probe_lock(&integration).relay_write_succeeded(bytes.len());
+                        }
+                    }
+                    LocalWrite::Reply(bytes) => {
+                        {
+                            let mut state = probe_lock(&integration);
+                            state.begin_write(UserInputKind::Programmatic, &bytes);
+                        }
+                        if let Err(error) = writer.write_all(&bytes).and_then(|()| writer.flush()) {
+                            tracing::debug!("terminal reply write failed: {error}");
+                            probe_lock(&integration).write_failed();
+                        } else if matches!(transport, ProbeTransport::Kept(_)) {
+                            probe_lock(&integration).relay_write_succeeded(bytes.len());
+                        }
+                    }
+                    LocalWrite::Probe(item) => match &transport {
+                        ProbeTransport::Direct => {
+                            let mut state = probe_lock(&integration);
+                            if !state.admit_probe(item, Instant::now()) {
+                                continue;
+                            }
+                            if let Err(error) =
+                                writer.write_all(REPORT_PROBE).and_then(|()| writer.flush())
+                            {
+                                tracing::debug!("terminal probe write failed: {error}");
+                                state.write_failed();
+                            }
+                        }
+                        ProbeTransport::Kept(probe) => {
+                            let sender = probe
+                                .tx
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .clone();
+                            let Some(sender) = sender else {
+                                continue;
+                            };
+                            let mut state = probe_lock(&integration);
+                            if !state.admit_probe(item, Instant::now()) {
+                                continue;
+                            }
+                            let written = state.relay_written;
+                            drop(state);
+                            if sender.send((item, written)).is_err() {
+                                probe_lock(&integration).probe_rejected(item);
+                            }
+                        }
+                    },
+                }
+            }
+        })
+        .expect("terminal writer thread");
+    tx
+}
+
 /// The live part of a session: the PTY master, its writer and the child process.
 struct Pty {
     master: Box<dyn MasterPty + Send>,
-    /// Shared with the reader, which answers the terminal queries the program sends.
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    input: std::sync::mpsc::Sender<LocalWrite>,
     child: Box<dyn Child + Send + Sync>,
 }
 
 /// Work that changes one attachment. The worker takes these in order.
 enum HostOperation {
-    Input { target: HostTarget, bytes: Vec<u8> },
-    Resize { target: HostTarget, size: Size },
+    Input {
+        target: HostTarget,
+        bytes: Vec<u8>,
+        kind: UserInputKind,
+    },
+    Resize {
+        target: HostTarget,
+        size: Size,
+    },
     Close(HostCleanup),
 }
 
@@ -495,6 +1731,7 @@ struct HostShared {
     dirty: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     ended: Arc<Mutex<Option<u32>>>,
+    integration: Arc<Mutex<ProbeState>>,
     /// Another robotou took the session for itself: not to be shown again on its own.
     detached: Arc<AtomicBool>,
 }
@@ -525,6 +1762,7 @@ pub struct TermSession {
     unsent: Vec<u8>,
     /// How the child ended, once it has been reaped.
     status: Option<portable_pty::ExitStatus>,
+    integration: Arc<Mutex<ProbeState>>,
     /// Set for a session that is started again after a lost connection (a remote terminal).
     pub relaunch: Option<crate::relaunch::Relaunch>,
     /// The local session its shell is kept in (see [`crate::kept`]).
@@ -534,24 +1772,46 @@ pub struct TermSession {
 impl TermSession {
     /// Starts `program` in a new PTY of `size`, in `cwd`.
     pub fn spawn(name: &str, cwd: &Path, size: Size, program: &str) -> Result<TermSession> {
+        Self::spawn_configured(name, cwd, cwd, size, program, true, &[])
+    }
+
+    pub fn spawn_configured(
+        name: &str,
+        cwd: &Path,
+        history_root: &Path,
+        size: Size,
+        program: &str,
+        suggestions: bool,
+        history_exclude: &[String],
+    ) -> Result<TermSession> {
         let data_dir = robotou_core::config::data_dir()
             .unwrap_or_else(|| std::env::temp_dir().join("robotou"));
         let plan = robotou_server::shell_launch::ShellLaunch::plan(
             robotou_server::shell_launch::ShellLaunchOptions {
                 shell: program,
                 data_dir: &data_dir,
-                integration: true,
+                integration: suggestions,
                 load_bash_completion: true,
+                history_exclude,
             },
         );
-        TermSession::spawn_argv_with_host_env(
+        let token = plan
+            .integration
+            .as_ref()
+            .ok()
+            .map(|integration| integration.token.clone());
+        TermSession::spawn_argv_with_host_env_integration(
             name,
             cwd,
+            history_root,
             size,
             &plan.program,
             &plan.args,
             None,
             &plan.env,
+            token,
+            plan.integration.is_ok(),
+            None,
         )
     }
 
@@ -574,25 +1834,60 @@ impl TermSession {
         args: &[String],
         host: Option<&HostDialer>,
     ) -> Result<TermSession> {
-        TermSession::spawn_argv_with_host_env(
+        let requested = args.iter().any(|arg| arg == "--robotou-shell-integration");
+        TermSession::spawn_argv_with_host_env_integration(
             name,
+            cwd,
             cwd,
             size,
             program,
             args,
             host,
             &std::collections::BTreeMap::new(),
+            None,
+            requested,
+            None,
         )
     }
 
-    fn spawn_argv_with_host_env(
+    pub(crate) fn spawn_kept_argv(
         name: &str,
         cwd: &Path,
         size: Size,
         program: &str,
         args: &[String],
+        kept: KeptSpawn,
+    ) -> Result<TermSession> {
+        let (integration_requested, kept_probe) =
+            kept_probe_configuration(kept.integration_requested, kept.session, kept.attachment);
+        TermSession::spawn_argv_with_host_env_integration(
+            name,
+            cwd,
+            cwd,
+            size,
+            program,
+            args,
+            None,
+            &std::collections::BTreeMap::new(),
+            None,
+            integration_requested,
+            kept_probe,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_argv_with_host_env_integration(
+        name: &str,
+        cwd: &Path,
+        history_root: &Path,
+        size: Size,
+        program: &str,
+        args: &[String],
         host: Option<&HostDialer>,
         env: &std::collections::BTreeMap<String, String>,
+        token: Option<LaunchToken>,
+        integration_requested: bool,
+        kept_probe: Option<(String, Option<u64>)>,
     ) -> Result<TermSession> {
         if program == HOST_PROGRAM {
             return TermSession::on_host(name, cwd, size, args, host.cloned());
@@ -627,18 +1922,39 @@ impl TermSession {
             .take_writer()
             .with_context(|| t!("cannot write to the terminal"))?;
 
-        let writer = Arc::new(Mutex::new(writer));
         let parser = Arc::new(Mutex::new(new_parser(size)));
         let sync = Arc::new(Mutex::new(SyncStream::default()));
         let dirty = Arc::new(AtomicBool::new(true));
         let exited = Arc::new(AtomicBool::new(false));
+        let data_dir = robotou_core::config::data_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join("robotou"));
+        let kept_transport = kept_probe.is_some();
+        let mut probe_state = ProbeState::new(
+            integration_requested,
+            token,
+            data_dir,
+            WorkspaceIdentity::local(history_root, "bash"),
+        );
+        if kept_transport {
+            probe_state.transport_ready = false;
+        }
+        let integration = Arc::new(Mutex::new(probe_state));
+        let transport = kept_probe.map_or(ProbeTransport::Direct, |(session, attachment)| {
+            ProbeTransport::Kept(spawn_kept_probe(
+                session,
+                attachment,
+                Arc::clone(&integration),
+            ))
+        });
+        let input = spawn_local_writer(writer, Arc::clone(&integration), transport);
         spawn_reader(
             reader,
-            Arc::clone(&writer),
+            input.clone(),
             Arc::clone(&parser),
             Arc::clone(&sync),
             Arc::clone(&dirty),
             Arc::clone(&exited),
+            Arc::clone(&integration),
         );
         Ok(TermSession {
             name: name.to_string(),
@@ -646,7 +1962,7 @@ impl TermSession {
             cwd: cwd.to_path_buf(),
             pty: Some(Pty {
                 master: pair.master,
-                writer,
+                input,
                 child,
             }),
             host: None,
@@ -658,6 +1974,7 @@ impl TermSession {
             unread: false,
             unsent: Vec::new(),
             status: None,
+            integration,
             relaunch: None,
             kept: None,
         })
@@ -672,9 +1989,10 @@ impl TermSession {
         args: &[String],
         host: Option<HostDialer>,
     ) -> Result<TermSession> {
-        let [session, dir, ..] = args else {
+        let [session, dir, rest @ ..] = args else {
             anyhow::bail!("{HOST_PROGRAM} needs a session name and a folder");
         };
+        let location = rest.first().map_or("remote", String::as_str);
         let dialer = match host {
             Some(dialer) => dialer,
             None => HOST
@@ -690,6 +2008,18 @@ impl TermSession {
         let exited = Arc::new(AtomicBool::new(false));
         let ended = Arc::new(Mutex::new(None));
         let detached = Arc::new(AtomicBool::new(false));
+        let data_dir = robotou_core::config::data_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join("robotou"));
+        let integration = Arc::new(Mutex::new(ProbeState::new(
+            false,
+            None,
+            data_dir,
+            WorkspaceIdentity {
+                location: format!("remote:{location}"),
+                native_root: dir.clone(),
+                shell_family: "bash".into(),
+            },
+        )));
         let shared = Arc::new(HostShared {
             session: session.clone(),
             dir: dir.clone(),
@@ -719,6 +2049,7 @@ impl TermSession {
             dirty: Arc::clone(&dirty),
             exited: Arc::clone(&exited),
             ended,
+            integration: Arc::clone(&integration),
             detached,
         });
         let mut term = TermSession {
@@ -735,6 +2066,7 @@ impl TermSession {
             unread: false,
             unsent: Vec::new(),
             status: None,
+            integration,
             relaunch: None,
             kept: None,
         };
@@ -745,6 +2077,8 @@ impl TermSession {
     /// A session with no PTY. Writes are kept in [`TermSession::unsent`] and echoed on screen.
     pub fn detached(name: &str, cwd: &Path, size: Size) -> TermSession {
         let size = clamp_size(size);
+        let data_dir = robotou_core::config::data_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join("robotou"));
         TermSession {
             name: name.to_string(),
             scroll_content: robotou_core::scrollbar::ScrollContent::new(),
@@ -759,6 +2093,12 @@ impl TermSession {
             unread: false,
             unsent: Vec::new(),
             status: None,
+            integration: Arc::new(Mutex::new(ProbeState::new(
+                false,
+                None,
+                data_dir,
+                WorkspaceIdentity::local(cwd, "bash"),
+            ))),
             relaunch: None,
             kept: None,
         }
@@ -903,6 +2243,7 @@ impl TermSession {
             return host.shared.flush_stale_sync(now);
         }
         let (changed, answers) = flush_stale_output(&self.parser, &self.sync, now);
+        update_probe_modes(&self.parser, &self.integration);
         self.send_answers(answers);
         if changed {
             self.dirty.store(true, Ordering::Relaxed);
@@ -917,8 +2258,8 @@ impl TermSession {
         if let Some(host) = &self.host {
             host.shared.answer_current(answers);
         } else if let Some(pty) = &self.pty {
-            let mut writer = pty.writer.lock().unwrap_or_else(PoisonError::into_inner);
-            let _ = writer.write_all(&answers).and_then(|()| writer.flush());
+            probe_lock(&self.integration).enqueue_write();
+            let _ = pty.input.send(LocalWrite::Reply(answers));
         }
     }
 
@@ -953,6 +2294,7 @@ impl TermSession {
         if size == self.size {
             return;
         }
+        self.suspend_assistance();
         self.size = size;
         if let Some(host) = &self.host {
             host.shared.resize(size);
@@ -965,10 +2307,11 @@ impl TermSession {
             parser.set_size(nonzero(size.0), nonzero(size.1));
             answers
         };
+        update_probe_modes(&self.parser, &self.integration);
         if let Some(pty) = &self.pty {
             if !self.exited.load(Ordering::Relaxed) && !answers.is_empty() {
-                let mut writer = pty.writer.lock().unwrap_or_else(PoisonError::into_inner);
-                let _ = writer.write_all(&answers).and_then(|()| writer.flush());
+                probe_lock(&self.integration).enqueue_write();
+                let _ = pty.input.send(LocalWrite::Reply(answers));
             }
         }
         self.dirty.store(true, Ordering::Relaxed);
@@ -979,43 +2322,144 @@ impl TermSession {
         }
     }
 
+    /// Queues user bytes and a separately cancellable private probe in strict order.
+    pub fn write_user(
+        &mut self,
+        bytes: &[u8],
+        kind: UserInputKind,
+        focused_normal_screen: bool,
+    ) -> Result<(), String> {
+        let probe = {
+            let mut state = probe_lock(&self.integration);
+            state.set_focused(focused_normal_screen);
+            let probe = state.input(kind, is_d1_key(bytes), Instant::now());
+            state.enqueue_write();
+            probe
+        };
+        if let Some(host) = &self.host {
+            host.shared
+                .write(bytes, kind)
+                .map_err(|()| t!("terminal input queue is full (4 MiB); nothing was sent"))?;
+            return Ok(());
+        }
+        if let Some(pty) = &self.pty {
+            pty.input
+                .send(LocalWrite::User {
+                    bytes: bytes.to_vec(),
+                    kind,
+                })
+                .map_err(|_| t!("terminal write failed: writer stopped"))?;
+            if let Some(item) = probe {
+                let _ = pty.input.send(LocalWrite::Probe(item));
+            }
+            return Ok(());
+        }
+        {
+            let mut state = probe_lock(&self.integration);
+            state.begin_write(kind, bytes);
+        }
+        self.unsent.extend_from_slice(bytes);
+        if let Some(item) = probe {
+            let mut state = probe_lock(&self.integration);
+            if state.admit_probe(item, Instant::now()) {
+                self.unsent.extend_from_slice(REPORT_PROBE);
+            }
+        }
+        let echo: Vec<u8> = bytes
+            .iter()
+            .flat_map(|&byte| {
+                if byte == b'\r' {
+                    vec![b'\r', b'\n']
+                } else {
+                    vec![byte]
+                }
+            })
+            .collect();
+        lock(&self.parser).process(&echo);
+        self.dirty.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn tick_probe(&self, now: Instant) {
+        let item = probe_lock(&self.integration).take_due_probe(now);
+        let Some(item) = item else { return };
+        if self.host.is_none() {
+            if let Some(pty) = &self.pty {
+                let _ = pty.input.send(LocalWrite::Probe(item));
+            }
+        }
+    }
+
+    pub fn set_assistance_focus(&self, focused: bool) {
+        probe_lock(&self.integration).set_focused(focused);
+    }
+
+    pub fn suspend_assistance(&self) {
+        let mut state = probe_lock(&self.integration);
+        state.set_focused(false);
+        state.suspend(false);
+    }
+
+    pub fn configure_suggestions(&self, enabled: bool) {
+        let mut integration = probe_lock(&self.integration);
+        integration.enabled = enabled;
+        integration.bump_generation();
+        integration.snapshot = None;
+        integration.pending = None;
+        integration.outstanding = None;
+        if !enabled {
+            integration.safe_since_ready = false;
+            integration.history = None;
+        } else {
+            integration.clean_from = integration
+                .clean_from
+                .max(integration.prompt_serial.saturating_add(1));
+        }
+    }
+
+    pub fn clear_history_state(&self) {
+        let mut state = probe_lock(&self.integration);
+        state.bump_generation();
+        state.outstanding = None;
+        state.scheduled = None;
+        state.pending = None;
+        state.snapshot = None;
+    }
+
+    pub fn clear_history(&self) {
+        let (history, data_dir, identity) = {
+            let mut state = probe_lock(&self.integration);
+            state.bump_generation();
+            state.pending = None;
+            state.snapshot = None;
+            (
+                state.history.clone(),
+                state.data_dir.clone(),
+                state.identity.clone(),
+            )
+        };
+        if let Some(history) = history {
+            history.clear();
+        } else {
+            crate::history::clear_identity(&data_dir, identity);
+        }
+    }
+
+    pub fn set_history_identity(&self, identity: WorkspaceIdentity) {
+        let mut state = probe_lock(&self.integration);
+        state.identity = identity;
+        state.history = None;
+        state.pending = None;
+        state.snapshot = None;
+        state.bump_generation();
+    }
+
     /// Sends bytes to the shell. Writes to an exited session are dropped.
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
-        if let Some(host) = &self.host {
-            return host
-                .shared
-                .write(bytes)
-                .map_err(|()| t!("terminal input queue is full (4 MiB); nothing was sent"));
+        if self.exited.load(Ordering::Relaxed) {
+            return Ok(());
         }
-        match &mut self.pty {
-            Some(pty) => {
-                if self.exited.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                let mut writer = pty.writer.lock().unwrap_or_else(PoisonError::into_inner);
-                let result = writer.write_all(bytes);
-                let result = result.and_then(|()| writer.flush());
-                if let Err(err) = result {
-                    tracing::debug!("terminal write failed: {err}");
-                }
-            }
-            None => {
-                self.unsent.extend_from_slice(bytes);
-                let echo: Vec<u8> = bytes
-                    .iter()
-                    .flat_map(|&b| {
-                        if b == b'\r' {
-                            vec![b'\r', b'\n']
-                        } else {
-                            vec![b]
-                        }
-                    })
-                    .collect();
-                lock(&self.parser).process(&echo);
-                self.dirty.store(true, Ordering::Relaxed);
-            }
-        }
-        Ok(())
+        self.write_user(bytes, UserInputKind::Programmatic, false)
     }
 
     /// The directory the shell is in now. On Linux this reads the child's `/proc` entry; the
@@ -1061,7 +2505,7 @@ impl TermSession {
         drop(parser);
         drop(sync);
         self.dirty.store(true, Ordering::Relaxed);
-        self.write(b"\x0c")
+        self.write_user(b"\x0c", UserInputKind::Unsafe, false)
     }
 
     /// Shows `text` on the screen as if the program had printed it (a note from robotou).
@@ -1170,7 +2614,7 @@ impl HostShared {
         self.state().closing.is_some()
     }
 
-    fn write(&self, bytes: &[u8]) -> Result<(), ()> {
+    fn write(&self, bytes: &[u8], kind: UserInputKind) -> Result<(), ()> {
         if bytes.is_empty() {
             return Ok(());
         }
@@ -1194,6 +2638,7 @@ impl HostShared {
         state.operations.push_back(HostOperation::Input {
             target,
             bytes: bytes.to_vec(),
+            kind,
         });
         self.changed.notify_all();
         Ok(())
@@ -1216,9 +2661,11 @@ impl HostShared {
             return;
         }
         state.input_bytes = total;
+        probe_lock(&self.integration).enqueue_write();
         state.operations.push_back(HostOperation::Input {
             target: HostTarget::Attachment(attachment),
             bytes,
+            kind: UserInputKind::Programmatic,
         });
         self.changed.notify_all();
     }
@@ -1279,6 +2726,7 @@ impl HostShared {
         drop(state);
         drop(parser);
         drop(sync);
+        update_probe_modes(&self.parser, &self.integration);
         if let Some(attachment) = attachment {
             self.answer(attachment, answers);
         }
@@ -1603,6 +3051,10 @@ impl HostShared {
     }
 
     fn attachment_ended(&self, attachment: u64, code: u32, was_detached: bool) {
+        {
+            let mut integration = probe_lock(&self.integration);
+            integration.suspend(false);
+        }
         let changed = {
             let mut state = self.state();
             if state.phase != HostPhase::Attached(attachment) {
@@ -1830,7 +3282,14 @@ fn host_worker(shared: Arc<HostShared>, worker: u64) {
         shared.finish_closed();
         return;
     }
-    let attached = match client.attach(&shared.session, &shared.dir, "", size.0, size.1) {
+    let attached = match client.attach_with_options(
+        &shared.session,
+        &shared.dir,
+        "",
+        size.0,
+        size.1,
+        robotou_server::client::AttachOptions::default(),
+    ) {
         Ok(attached) if !client.is_closed() => attached,
         Ok(attached) => {
             let cleanup = shared.attachment_failed(
@@ -1862,6 +3321,11 @@ fn host_worker(shared: Arc<HostShared>, worker: u64) {
             return;
         }
     };
+    {
+        let mut integration = probe_lock(&shared.integration);
+        integration.requested = false;
+        integration.lifecycle = None;
+    }
     let legacy_snapshot = attached.snapshot_bytes().is_none();
     match shared.prepare_attachment(id, size, legacy_snapshot) {
         PreparedAttachment::Close(cleanup) => {
@@ -1902,13 +3366,18 @@ fn host_worker(shared: Arc<HostShared>, worker: u64) {
             return;
         };
         match operation {
-            HostOperation::Input { bytes, .. } => {
+            HostOperation::Input { bytes, kind, .. } => {
+                {
+                    let mut integration = probe_lock(&shared.integration);
+                    integration.begin_write(kind, &bytes);
+                }
                 if let Err(error) = attached.input_interruptibly(
                     &bytes,
                     || shared.keep_sending(id),
                     |_| shared.sent_input(id),
                 ) {
                     tracing::debug!("terminal write failed: {error}");
+                    probe_lock(&shared.integration).write_failed();
                 }
                 shared.release_input(bytes.len());
             }
@@ -1982,7 +3451,13 @@ fn process_host_output(shared: &HostShared, attachment: u64, bytes: &[u8]) {
     if !shared.is_current(attachment) {
         return;
     }
-    let (changed, answers) = process_output(&shared.parser, &shared.sync, bytes, Instant::now());
+    let (changed, answers) = process_shell_output(
+        &shared.parser,
+        &shared.sync,
+        &shared.integration,
+        bytes,
+        Instant::now(),
+    );
     if !answers.is_empty() {
         shared.answer(attachment, answers);
     }
@@ -2148,11 +3623,12 @@ fn process_cwd(_pid: u32) -> Option<PathBuf> {
 /// Copies PTY output into the parser until the output ends, then marks the session exited.
 fn spawn_reader(
     mut reader: Box<dyn Read + Send>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    input: std::sync::mpsc::Sender<LocalWrite>,
     parser: Arc<Mutex<Parser>>,
     sync: Arc<Mutex<SyncStream>>,
     dirty: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
+    integration: Arc<Mutex<ProbeState>>,
 ) {
     std::thread::spawn(move || {
         let mut buf = [0u8; READ_CHUNK];
@@ -2162,11 +3638,16 @@ fn spawn_reader(
                 Ok(n) => {
                     // This pane is the program's terminal: it answers the cursor position
                     // query (the Windows console host sends one at start and waits for it).
-                    let (changed, answers) =
-                        process_output(&parser, &sync, &buf[..n], Instant::now());
+                    let (changed, answers) = process_shell_output(
+                        &parser,
+                        &sync,
+                        &integration,
+                        &buf[..n],
+                        Instant::now(),
+                    );
                     if !answers.is_empty() {
-                        let mut writer = writer.lock().unwrap_or_else(PoisonError::into_inner);
-                        let _ = writer.write_all(&answers).and_then(|()| writer.flush());
+                        probe_lock(&integration).enqueue_write();
+                        let _ = input.send(LocalWrite::Reply(answers));
                     }
                     if changed {
                         dirty.store(true, Ordering::Relaxed);
@@ -2178,11 +3659,15 @@ fn spawn_reader(
         }
         let (changed, answers) = finish_output(&parser, &sync);
         if !answers.is_empty() {
-            let mut writer = writer.lock().unwrap_or_else(PoisonError::into_inner);
-            let _ = writer.write_all(&answers).and_then(|()| writer.flush());
+            probe_lock(&integration).enqueue_write();
+            let _ = input.send(LocalWrite::Reply(answers));
         }
         if changed {
             dirty.store(true, Ordering::Relaxed);
+        }
+        {
+            let mut state = probe_lock(&integration);
+            state.suspend(false);
         }
         exited.store(true, Ordering::Relaxed);
         dirty.store(true, Ordering::Relaxed);
@@ -2343,5 +3828,1181 @@ mod sync_tests {
             assert_eq!(screen.size().1.get(), 92);
             assert_eq!(screen.cell(1, 0).unwrap().contents(), "B");
         });
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    use robotou_core::shell_integration::{
+        frame, IntegrationMetadata, KeymapClass, PathFlavor, ShellKind,
+    };
+
+    /// The state's data directory. History writes run on a background service, so the
+    /// directory waits for it before it is removed; otherwise a late write recreates it.
+    struct DataDir(tempfile::TempDir);
+
+    impl DataDir {
+        fn path(&self) -> &Path {
+            self.0.path()
+        }
+    }
+
+    impl Drop for DataDir {
+        fn drop(&mut self) {
+            let _ = crate::history::settle_service();
+        }
+    }
+
+    fn ready_state() -> (DataDir, ProbeState, LaunchToken) {
+        let dir = DataDir(tempfile::tempdir().unwrap());
+        let token = LaunchToken::new("abc123".into()).unwrap();
+        let mut state = ProbeState::new(
+            true,
+            Some(token.clone()),
+            dir.path().to_path_buf(),
+            WorkspaceIdentity::local(Path::new("/workspace"), "bash-test"),
+        );
+        let now = Instant::now();
+        for event in [
+            IntegrationEvent::Handshake(IntegrationMetadata {
+                token: token.clone(),
+                shell: ShellKind::Bash,
+                shell_version: "5.2".into(),
+                path_flavor: PathFlavor::Unix,
+                phase: ShellPhase::Suspended,
+                prompt_epoch: 0,
+                ready: false,
+                keymap: None,
+            }),
+            IntegrationEvent::Phase {
+                token: token.clone(),
+                phase: ShellPhase::Prompt,
+                prompt_epoch: 1,
+            },
+            IntegrationEvent::Phase {
+                token: token.clone(),
+                phase: ShellPhase::Editable,
+                prompt_epoch: 1,
+            },
+            IntegrationEvent::Ready {
+                token: token.clone(),
+                prompt_epoch: 1,
+                keymap: KeymapClass::Emacs,
+                safe: true,
+                queued: false,
+            },
+        ] {
+            assert!(state.event(event, now).is_none());
+        }
+        state.set_focused(true);
+        state.prompt_end();
+        state.history = Some(WorkspaceHistory::open(
+            &state.data_dir,
+            state.identity.clone(),
+        ));
+        assert_eq!(state.eligible_epoch(), Some(1));
+        (dir, state, token)
+    }
+
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for CaptureWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn unavailable_kept_transport() -> KeptProbe {
+        KeptProbe {
+            tx: Arc::new(Mutex::new(None)),
+            watch: Arc::new(Mutex::new(None)),
+            client: Arc::new(Mutex::new(None)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn kept_transport_never_falls_back_to_raw_probe_after_connection_failure() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut state, _) = ready_state();
+        let item = state
+            .input(UserInputKind::SafeEdit, true, Instant::now())
+            .unwrap();
+        let state = Arc::new(Mutex::new(state));
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let tx = spawn_local_writer(
+            Box::new(CaptureWriter(Arc::clone(&bytes))),
+            Arc::clone(&state),
+            ProbeTransport::Kept(unavailable_kept_transport()),
+        );
+        tx.send(LocalWrite::Probe(item)).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(bytes.lock().unwrap().is_empty());
+        assert!(probe_lock(&state).outstanding.is_none());
+    }
+
+    #[test]
+    fn host_policy_state_has_no_probe_and_opens_no_history_store() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let state = ProbeState::new(
+            false,
+            None,
+            dir.path().to_path_buf(),
+            WorkspaceIdentity {
+                location: "remote:test".into(),
+                native_root: "/workspace".into(),
+                shell_family: "bash".into(),
+            },
+        );
+        assert!(!state.requested);
+        assert!(state.history.is_none());
+        assert!(state.history_spec().is_none());
+    }
+
+    #[test]
+    fn attachment_id_failure_leaves_kept_terminal_probe_disabled() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut state, _) = ready_state();
+        state.transport_ready = false;
+        assert!(state
+            .input(UserInputKind::SafeEdit, true, Instant::now())
+            .is_none());
+        assert!(state.eligible_epoch().is_none());
+    }
+
+    #[test]
+    fn established_kept_transport_enables_typed_probes_without_raw_bytes() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut state, _) = ready_state();
+        let item = state
+            .input(UserInputKind::SafeEdit, true, Instant::now())
+            .unwrap();
+        let state = Arc::new(Mutex::new(state));
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+        let probe = KeptProbe {
+            tx: Arc::new(Mutex::new(Some(probe_tx))),
+            watch: Arc::new(Mutex::new(None)),
+            client: Arc::new(Mutex::new(None)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let tx = spawn_local_writer(
+            Box::new(CaptureWriter(Arc::clone(&bytes))),
+            Arc::clone(&state),
+            ProbeTransport::Kept(probe),
+        );
+        tx.send(LocalWrite::Probe(item)).unwrap();
+        assert_eq!(
+            probe_rx.recv_timeout(Duration::from_secs(1)).unwrap().0,
+            item
+        );
+        assert!(bytes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn blocked_user_write_survives_while_queued_probe_is_rejected() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        struct BlockingWriter {
+            bytes: Arc<Mutex<Vec<u8>>>,
+            gate: Arc<(Mutex<(bool, bool)>, Condvar)>,
+        }
+        impl Write for BlockingWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.bytes.lock().unwrap().extend_from_slice(bytes);
+                let (lock, changed) = &*self.gate;
+                let mut state = lock.lock().unwrap();
+                state.0 = true;
+                changed.notify_all();
+                while !state.1 {
+                    state = changed.wait(state).unwrap();
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (_dir, mut state, _) = ready_state();
+        let now = Instant::now();
+        let item = state.input(UserInputKind::SafeEdit, true, now).unwrap();
+        state.enqueue_write();
+        let integration = Arc::new(Mutex::new(state));
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let tx = spawn_local_writer(
+            Box::new(BlockingWriter {
+                bytes: Arc::clone(&bytes),
+                gate: Arc::clone(&gate),
+            }),
+            Arc::clone(&integration),
+            ProbeTransport::Direct,
+        );
+        tx.send(LocalWrite::User {
+            bytes: b"x".to_vec(),
+            kind: UserInputKind::SafeEdit,
+        })
+        .unwrap();
+        tx.send(LocalWrite::Probe(item)).unwrap();
+        let (lock, changed) = &*gate;
+        let mut waiting = lock.lock().unwrap();
+        while !waiting.0 {
+            waiting = changed.wait(waiting).unwrap();
+        }
+        probe_lock(&integration).suspend(false);
+        waiting.1 = true;
+        changed.notify_all();
+        drop(waiting);
+        for _ in 0..100 {
+            if bytes.lock().unwrap().as_slice() == b"x" {
+                std::thread::sleep(Duration::from_millis(1));
+            } else {
+                break;
+            }
+        }
+        assert_eq!(bytes.lock().unwrap().as_slice(), b"x");
+    }
+
+    #[test]
+    fn arbiter_cancels_unsent_probe_but_keeps_user_bytes() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, state, _token) = ready_state();
+        let mut session = TermSession::detached("test", Path::new("/workspace"), (4, 40));
+        session.integration = Arc::new(Mutex::new(state));
+        let item = {
+            let mut state = probe_lock(&session.integration);
+            state
+                .input(UserInputKind::SafeEdit, true, Instant::now())
+                .unwrap()
+        };
+        probe_lock(&session.integration).suspend(false);
+        session.unsent.extend_from_slice(b"x");
+        assert!(!probe_lock(&session.integration).admit_probe(item, Instant::now()));
+        assert_eq!(session.unsent(), b"x");
+    }
+
+    #[test]
+    fn trailing_probe_and_timeout_are_enforced() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut state, _token) = ready_state();
+        let now = Instant::now();
+        let first = state.input(UserInputKind::SafeEdit, true, now).unwrap();
+        assert!(state.admit_probe(first, now));
+        assert!(state
+            .input(
+                UserInputKind::SafeEdit,
+                true,
+                now + Duration::from_millis(10)
+            )
+            .is_none());
+        assert!(state.outstanding.is_some());
+        state.outstanding = None;
+        assert!(state
+            .take_due_probe(now + Duration::from_millis(60))
+            .is_some());
+        state.scheduled = None;
+        state.outstanding = Some((1, state.revision, state.generation, now));
+        assert!(state
+            .take_due_probe(now + Duration::from_millis(501))
+            .is_none());
+        assert!(state.outstanding.is_none());
+        assert!(state.eligible_epoch().is_none());
+    }
+
+    #[test]
+    fn delayed_prompt_does_not_clear_typeahead_taint() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut state, token) = ready_state();
+        let now = Instant::now();
+        assert!(state.input(UserInputKind::Enter, false, now).is_none());
+        state.enqueue_write();
+        state.begin_write(UserInputKind::Enter, b"\r");
+        assert!(state
+            .input(
+                UserInputKind::SafeEdit,
+                true,
+                now + Duration::from_millis(1)
+            )
+            .is_none());
+        state.enqueue_write();
+        state.begin_write(UserInputKind::SafeEdit, b"x");
+        for event in [
+            IntegrationEvent::Phase {
+                token: token.clone(),
+                phase: ShellPhase::Prompt,
+                prompt_epoch: 2,
+            },
+            IntegrationEvent::Phase {
+                token: token.clone(),
+                phase: ShellPhase::Editable,
+                prompt_epoch: 2,
+            },
+            IntegrationEvent::Ready {
+                token,
+                prompt_epoch: 2,
+                keymap: KeymapClass::Emacs,
+                safe: true,
+                queued: false,
+            },
+        ] {
+            state.event(event, now + Duration::from_millis(2));
+        }
+        state.prompt_end();
+        state.set_focused(true);
+        assert!(
+            state.eligible_epoch().is_none(),
+            "the whole next prompt is tainted"
+        );
+    }
+
+    #[test]
+    fn newer_live_prompt_does_not_restore_lost_application_focus() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut state, token) = ready_state();
+        state.set_focused(false);
+        let now = Instant::now();
+        for event in [
+            IntegrationEvent::Phase {
+                token: token.clone(),
+                phase: ShellPhase::Prompt,
+                prompt_epoch: 2,
+            },
+            IntegrationEvent::Phase {
+                token: token.clone(),
+                phase: ShellPhase::Editable,
+                prompt_epoch: 2,
+            },
+            IntegrationEvent::Ready {
+                token,
+                prompt_epoch: 2,
+                keymap: KeymapClass::Emacs,
+                safe: true,
+                queued: false,
+            },
+        ] {
+            assert!(state.event(event, now).is_none());
+        }
+        state.prompt_end();
+        assert!(!state.focused);
+        assert!(state.eligible_epoch().is_none());
+    }
+
+    #[test]
+    fn clear_all_invalidation_drops_outstanding_reports_snapshots_and_candidates() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, state, _) = ready_state();
+        let mut session = TermSession::detached("clear-all", Path::new("/workspace"), (4, 40));
+        session.integration = Arc::new(Mutex::new(state));
+        {
+            let mut state = probe_lock(&session.integration);
+            let item = state
+                .input(UserInputKind::SafeEdit, true, Instant::now())
+                .unwrap();
+            assert!(state.admit_probe(item, Instant::now()));
+            state.scheduled = Some(item);
+        }
+        session.clear_history_state();
+        let state = probe_lock(&session.integration);
+        assert!(state.outstanding.is_none());
+        assert!(state.scheduled.is_none());
+        assert!(state.snapshot.is_none());
+        assert!(state.pending.is_none());
+    }
+
+    #[test]
+    fn rejecting_stale_probe_does_not_clear_newer_schedule() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut state, _) = ready_state();
+        let now = Instant::now();
+        let old = state.input(UserInputKind::SafeEdit, true, now).unwrap();
+        let newer = ProbeItem {
+            generation: old.generation.wrapping_add(1),
+            revision: old.revision.wrapping_add(1),
+            ..old
+        };
+        state.scheduled = Some(newer);
+        assert!(!state.admit_probe(old, now));
+        assert_eq!(state.scheduled, Some(newer));
+    }
+
+    #[test]
+    fn queued_probe_is_rejected_after_ingested_mode_change() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, state, _) = ready_state();
+        let now = Instant::now();
+        let integration = Mutex::new(state);
+        let item = probe_lock(&integration)
+            .input(UserInputKind::SafeEdit, true, now)
+            .unwrap();
+        let parser = Mutex::new(new_parser((24, 80)));
+        let sync = Mutex::new(SyncStream::default());
+        let _ = process_shell_output(&parser, &sync, &integration, b"\x1b[?2026h\x1b[?1049h", now);
+        assert!(!probe_lock(&integration).admit_probe(item, now));
+        assert!(probe_lock(&integration).sync_output);
+    }
+
+    #[test]
+    fn mode_scanner_consumes_large_reads_from_the_first_byte() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut state, _) = ready_state();
+        let mut bytes = b"prefix\x1b[?2026h\x1b[?1049h".to_vec();
+        bytes.resize(8192, b'x');
+        state.scan_modes(&bytes);
+        assert!(state.sync_output);
+        assert!(state.alternate_screen);
+        assert_eq!(state.mode_scan, ModeScan::Ground);
+    }
+
+    #[test]
+    fn mode_scanner_keeps_only_an_escape_sequence_split_across_reads() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut state, _) = ready_state();
+        state.scan_modes(b"ordinary\x1b[?10");
+        assert!(matches!(state.mode_scan, ModeScan::Private { .. }));
+        state.scan_modes(b"49hrest");
+        assert!(state.alternate_screen);
+        assert_eq!(state.mode_scan, ModeScan::Ground);
+    }
+
+    #[test]
+    fn long_private_mode_sequence_fences_contiguous_and_at_every_split() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let sequence = b"\x1b[?25;1000;1002;1006;1049;2004h";
+        for split in 0..=sequence.len() {
+            let (_dir, mut state, _) = ready_state();
+            let now = Instant::now();
+            let item = state.input(UserInputKind::SafeEdit, true, now).unwrap();
+            state.scan_modes(&sequence[..split]);
+            state.scan_modes(&sequence[split..]);
+            assert!(state.alternate_screen, "split {split}");
+            assert!(state.bracketed_paste, "split {split}");
+            assert!(!state.admit_probe(item, now), "split {split}");
+        }
+    }
+
+    #[test]
+    fn raw_mode_scanner_agrees_with_vt100_for_controls_inside_private_modes() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let controls = [
+            ("DEL", 0x7f),
+            ("BEL", 0x07),
+            ("BS", 0x08),
+            ("CR", 0x0d),
+            ("LF", 0x0a),
+            ("NUL", 0x00),
+        ];
+        for mode in [1, 1049] {
+            for set in [true, false] {
+                for (control_name, control) in controls {
+                    let digits = mode.to_string();
+                    let mut sequence = b"\x1b[?".to_vec();
+                    sequence.push(digits.as_bytes()[0]);
+                    sequence.push(control);
+                    sequence.extend_from_slice(&digits.as_bytes()[1..]);
+                    sequence.push(if set { b'h' } else { b'l' });
+                    for split in 0..=sequence.len() {
+                        let (_dir, mut state, _) = ready_state();
+                        let now = Instant::now();
+                        let item = state.input(UserInputKind::SafeEdit, true, now).unwrap();
+                        if !set {
+                            if mode == 1 {
+                                state.application_cursor = true;
+                            } else {
+                                state.alternate_screen = true;
+                            }
+                        }
+                        state.scan_modes(&sequence[..split]);
+                        state.scan_modes(&sequence[split..]);
+                        assert!(
+                            !state.admit_probe(item, now),
+                            "mode {mode}, set {set}, control {control_name}, split {split}"
+                        );
+
+                        let mut parser = new_parser((24, 80));
+                        if !set {
+                            parser.process(format!("\x1b[?{mode}h").as_bytes());
+                        }
+                        parser.process(&sequence[..split]);
+                        parser.process(&sequence[split..]);
+                        let parser_mode = if mode == 1 {
+                            parser.screen().application_cursor()
+                        } else {
+                            parser.screen().alternate_screen()
+                        };
+                        let scanner_mode = if mode == 1 {
+                            state.application_cursor
+                        } else {
+                            state.alternate_screen
+                        };
+                        assert_eq!(
+                            scanner_mode, parser_mode,
+                            "mode {mode}, set {set}, control {control_name}, split {split}"
+                        );
+                        assert_eq!(parser_mode, set);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn can_and_sub_cancel_private_modes_in_scanner_and_vt100() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for mode in [1, 1049] {
+            for (control_name, control) in [("CAN", 0x18), ("SUB", 0x1a)] {
+                let mut sequence = b"\x1b[?".to_vec();
+                sequence.push(control);
+                sequence.extend_from_slice(mode.to_string().as_bytes());
+                sequence.push(b'h');
+                for split in 0..=sequence.len() {
+                    let (_dir, mut state, _) = ready_state();
+                    let now = Instant::now();
+                    let item = state.input(UserInputKind::SafeEdit, true, now).unwrap();
+                    state.scan_modes(&sequence[..split]);
+                    state.scan_modes(&sequence[split..]);
+                    assert!(
+                        state.admit_probe(item, now),
+                        "mode {mode}, control {control_name}, split {split}"
+                    );
+
+                    let mut parser = new_parser((24, 80));
+                    parser.process(&sequence[..split]);
+                    parser.process(&sequence[split..]);
+                    let parser_mode = if mode == 1 {
+                        parser.screen().application_cursor()
+                    } else {
+                        parser.screen().alternate_screen()
+                    };
+                    let scanner_mode = if mode == 1 {
+                        state.application_cursor
+                    } else {
+                        state.alternate_screen
+                    };
+                    assert!(!parser_mode);
+                    assert_eq!(scanner_mode, parser_mode);
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn kept_construction_on_windows_has_no_probe_transport() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (requested, transport) = kept_probe_configuration(true, "kept".into(), Some(42));
+        assert!(!requested);
+        assert!(transport.is_none());
+    }
+
+    #[test]
+    fn framed_report_reaches_acceptance_contiguously_and_at_every_split() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let report_line = "echo accepted";
+        let wire = frame(&IntegrationEvent::Report(LineReport {
+            token: LaunchToken::new("abc123".into()).unwrap(),
+            prompt_epoch: 1,
+            sequence: 7,
+            cursor: report_line.len(),
+            line: report_line.into(),
+            cwd: "/workspace".into(),
+            privacy: Privacy::Eligible,
+        }));
+        for split in 0..=wire.len() {
+            let (_dir, mut state, _) = ready_state();
+            let now = Instant::now();
+            let item = state.input(UserInputKind::SafeEdit, true, now).unwrap();
+            assert!(state.admit_probe(item, now));
+            let parser = Mutex::new(new_parser((24, 80)));
+            let sync = Mutex::new(SyncStream::default());
+            let integration = Mutex::new(state);
+            let _ = process_shell_output(&parser, &sync, &integration, &wire[..split], now);
+            let _ = process_shell_output(&parser, &sync, &integration, &wire[split..], now);
+            let state = probe_lock(&integration);
+            assert_eq!(
+                state
+                    .snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.line.as_str()),
+                Some(report_line),
+                "valid report was not accepted at split {split}"
+            );
+            assert!(state.outstanding.is_none(), "split {split}");
+        }
+    }
+
+    #[test]
+    fn separately_delivered_prompt_end_after_ready_keeps_the_prompt_clean() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut state, _) = ready_state();
+        state.prompt_end_serial = None;
+        state.anchor_serial = None;
+        assert!(state.eligible_epoch().is_none());
+        let clean_from = state.clean_from;
+        let parser = Mutex::new(new_parser((24, 80)));
+        let sync = Mutex::new(SyncStream::default());
+        let integration = Mutex::new(state);
+        let _ = process_shell_output(
+            &parser,
+            &sync,
+            &integration,
+            b"\x1b]133;B\x07",
+            Instant::now(),
+        );
+        let state = probe_lock(&integration);
+        assert_eq!(state.clean_from, clean_from);
+        assert_eq!(state.eligible_epoch(), Some(1));
+    }
+
+    #[test]
+    fn report_associated_redraw_does_not_fence_the_accepted_snapshot() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut state, token) = ready_state();
+        let now = Instant::now();
+        let item = state.input(UserInputKind::SafeEdit, true, now).unwrap();
+        assert!(state.admit_probe(item, now));
+        let wire = frame(&IntegrationEvent::Report(LineReport {
+            token,
+            prompt_epoch: 1,
+            sequence: 8,
+            cursor: 7,
+            line: "echo ok".into(),
+            cwd: "/workspace".into(),
+            privacy: Privacy::Eligible,
+        }));
+        let parser = Mutex::new(new_parser((24, 80)));
+        let sync = Mutex::new(SyncStream::default());
+        let integration = Mutex::new(state);
+        let _ = process_shell_output(&parser, &sync, &integration, &wire, now);
+        let _ = process_shell_output(
+            &parser,
+            &sync,
+            &integration,
+            b"\x1b[32m\x1b[2C\x1b[K\x1b[r\r",
+            now,
+        );
+        let state = probe_lock(&integration);
+        assert_eq!(
+            state
+                .snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.line.as_str()),
+            Some("echo ok")
+        );
+        assert!(state.safe_since_ready);
+    }
+
+    #[test]
+    fn string_sequences_and_cancellation_agree_with_vt100() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let cases = [
+            ("OSC BEL", b"\x1b]0;?1049h\x07".as_slice()),
+            ("OSC ST", b"\x1b]0;?1049h\x1b\\".as_slice()),
+            ("DCS ST", b"\x1bP?1049h\x1b\\".as_slice()),
+            ("OSC CAN", b"\x1b]0;?1049h\x18".as_slice()),
+        ];
+        for (name, sequence) in cases {
+            for split in 0..=sequence.len() {
+                let (_dir, mut state, _) = ready_state();
+                let now = Instant::now();
+                let item = state.input(UserInputKind::SafeEdit, true, now).unwrap();
+                state.scan_modes(&sequence[..split]);
+                state.scan_modes(&sequence[split..]);
+
+                let mut parser = new_parser((24, 80));
+                parser.process(&sequence[..split]);
+                parser.process(&sequence[split..]);
+                assert_eq!(
+                    state.application_cursor,
+                    parser.screen().application_cursor(),
+                    "{name}, split {split}"
+                );
+                assert_eq!(
+                    state.alternate_screen,
+                    parser.screen().alternate_screen(),
+                    "{name}, split {split}"
+                );
+                assert_eq!(state.mode_scan, ModeScan::Ground, "{name}, split {split}");
+                assert!(state.admit_probe(item, now), "{name}, split {split}");
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_strings_expose_following_mode_controls_at_every_split() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let strings = [
+            ("OSC", b"\x1b]0;interrupted".as_slice()),
+            ("DCS", b"\x1bPinterrupted".as_slice()),
+            ("APC", b"\x1b_interrupted".as_slice()),
+        ];
+        for (string_name, string) in strings {
+            for mode in [1, 1049] {
+                let mut sequence = string.to_vec();
+                sequence.extend_from_slice(format!("\x1b[?{mode}h").as_bytes());
+                for split in 0..=sequence.len() {
+                    let (_dir, mut state, _) = ready_state();
+                    let now = Instant::now();
+                    let item = state.input(UserInputKind::SafeEdit, true, now).unwrap();
+                    state.scan_modes(&sequence[..split]);
+                    state.scan_modes(&sequence[split..]);
+                    assert!(
+                        !state.admit_probe(item, now),
+                        "{string_name}, mode {mode}, split {split}"
+                    );
+
+                    let mut parser = new_parser((24, 80));
+                    parser.process(&sequence[..split]);
+                    parser.process(&sequence[split..]);
+                    let parser_mode = if mode == 1 {
+                        parser.screen().application_cursor()
+                    } else {
+                        parser.screen().alternate_screen()
+                    };
+                    let scanner_mode = if mode == 1 {
+                        state.application_cursor
+                    } else {
+                        state.alternate_screen
+                    };
+                    assert!(parser_mode, "{string_name}, mode {mode}, split {split}");
+                    assert_eq!(
+                        scanner_mode, parser_mode,
+                        "{string_name}, mode {mode}, split {split}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decstr_after_application_cursor_mode_fences_at_every_split() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let sequence = b"\x1b[!p";
+        for split in 0..=sequence.len() {
+            let (_dir, mut state, _) = ready_state();
+            let now = Instant::now();
+            let item = state.input(UserInputKind::SafeEdit, true, now).unwrap();
+            state.application_cursor = true;
+            let before = state.generation;
+            state.scan_modes(&sequence[..split]);
+            state.scan_modes(&sequence[split..]);
+            // The scan itself must fence: the mode set above already makes admission fail.
+            assert_ne!(state.generation, before, "split {split}");
+            assert!(state.scheduled.is_none(), "split {split}");
+            assert!(!state.admit_probe(item, now), "split {split}");
+
+            let mut parser = new_parser((24, 80));
+            parser.process(b"\x1b[?1h");
+            assert!(parser.screen().application_cursor());
+            parser.process(&sequence[..split]);
+            parser.process(&sequence[split..]);
+            // The pinned vt100 keeps application cursor mode across DECSTR; the scanner fences
+            // regardless, so this only records the parser's behaviour.
+            assert!(parser.screen().application_cursor(), "split {split}");
+        }
+    }
+
+    #[test]
+    fn private_marker_and_intermediate_csis_fence_at_every_split() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for sequence in [
+            b"\x1b[>4;1m".as_slice(),
+            b"\x1b[=1c",
+            b"\x1b[!p",
+            b"\x1b[ q",
+        ] {
+            for split in 0..=sequence.len() {
+                let (_dir, mut state, _) = ready_state();
+                let now = Instant::now();
+                let item = state.input(UserInputKind::SafeEdit, true, now).unwrap();
+                state.scan_modes(&sequence[..split]);
+                state.scan_modes(&sequence[split..]);
+                assert!(!state.admit_probe(item, now), "{sequence:?}, split {split}");
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_two_byte_and_charset_escapes_do_not_fence() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for sequence in [
+            b"\x1b7".as_slice(),
+            b"\x1b8",
+            b"\x1bD",
+            b"\x1bE",
+            b"\x1bM",
+            b"\x1bH",
+            b"\x1b(B",
+            b"\x1b)0",
+            b"\x1b*B",
+            b"\x1b+B",
+        ] {
+            for split in 0..=sequence.len() {
+                let (_dir, mut state, _) = ready_state();
+                let now = Instant::now();
+                let item = state.input(UserInputKind::SafeEdit, true, now).unwrap();
+                state.scan_modes(&sequence[..split]);
+                state.scan_modes(&sequence[split..]);
+                assert_eq!(
+                    state.mode_scan,
+                    ModeScan::Ground,
+                    "{sequence:?}, split {split}"
+                );
+                assert!(state.admit_probe(item, now), "{sequence:?}, split {split}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_escape_and_unsafe_ansi_modes_fence_assistance() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for sequence in [
+            b"\x1bZ".as_slice(),
+            b"\x1b=",
+            b"\x1b>",
+            b"\x1bc",
+            b"\x1b[4h",
+            b"\x1b[4l",
+            b"\x1b[?1:",
+        ] {
+            let (_dir, mut state, _) = ready_state();
+            let now = Instant::now();
+            let item = state.input(UserInputKind::SafeEdit, true, now).unwrap();
+            state.scheduled = Some(item);
+            state.scan_modes(sequence);
+            assert!(state.scheduled.is_none(), "{sequence:?}");
+            assert!(!state.admit_probe(item, now), "{sequence:?}");
+        }
+    }
+
+    #[test]
+    fn overflowing_private_mode_parameter_fences_assistance() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut state, _) = ready_state();
+        let now = Instant::now();
+        let item = state.input(UserInputKind::SafeEdit, true, now).unwrap();
+        state.scheduled = Some(item);
+        state.scan_modes(b"\x1b[?123456h");
+        assert!(state.scheduled.is_none());
+        assert!(!state.admit_probe(item, now));
+        assert!(!state.safe_since_ready);
+    }
+
+    #[test]
+    fn current_and_late_daemon_rejections_both_suspend() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut current, _) = ready_state();
+        let item = current
+            .input(UserInputKind::SafeEdit, true, Instant::now())
+            .unwrap();
+        assert!(current.admit_probe(item, Instant::now()));
+        current.probe_rejected(item);
+        assert!(current.write_failed && current.outstanding.is_none());
+
+        let (_dir, mut late, token) = ready_state();
+        let item = late
+            .input(UserInputKind::SafeEdit, true, Instant::now())
+            .unwrap();
+        assert!(late.admit_probe(item, Instant::now()));
+        late.outstanding = None;
+        late.event(
+            IntegrationEvent::Phase {
+                token,
+                phase: ShellPhase::Prompt,
+                prompt_epoch: item.epoch + 1,
+            },
+            Instant::now(),
+        );
+        late.probe_rejected(item);
+        assert!(late.write_failed && late.outstanding.is_none());
+    }
+
+    #[test]
+    fn unsafe_write_count_fences_multicommand_typeahead_and_multiline_paste() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut state, token) = ready_state();
+        let now = Instant::now();
+        assert!(state.input(UserInputKind::Enter, false, now).is_none());
+        state.enqueue_write();
+        state.begin_write(UserInputKind::Enter, b"\r");
+        state.enqueue_write();
+        state.begin_write(UserInputKind::Programmatic, b"ls\r");
+        assert_eq!(state.clean_from, 3);
+        for epoch in 2..=3 {
+            for event in [
+                IntegrationEvent::Phase {
+                    token: token.clone(),
+                    phase: ShellPhase::Prompt,
+                    prompt_epoch: epoch,
+                },
+                IntegrationEvent::Phase {
+                    token: token.clone(),
+                    phase: ShellPhase::Editable,
+                    prompt_epoch: epoch,
+                },
+                IntegrationEvent::Ready {
+                    token: token.clone(),
+                    prompt_epoch: epoch,
+                    keymap: robotou_core::shell_integration::KeymapClass::Emacs,
+                    safe: true,
+                    queued: false,
+                },
+            ] {
+                let _ = state.event(event, now);
+            }
+            state.prompt_end();
+        }
+        assert_eq!(state.eligible_epoch(), Some(3));
+
+        state.enqueue_write();
+        state.begin_write(UserInputKind::Paste, b"a\nb\nc");
+        assert_eq!(state.clean_from, 6);
+    }
+
+    #[test]
+    fn cumulative_foreign_notices_do_not_lose_out_of_order_counts() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut state, _) = ready_state();
+        state.foreign_input(2, 5, true);
+        let clean_from = state.clean_from;
+        state.foreign_input(1, 3, false);
+        assert_eq!(state.foreign_count, 5);
+        assert_eq!(state.foreign_sequence, 2);
+        assert_eq!(state.clean_from, clean_from);
+    }
+
+    #[test]
+    fn attested_and_fallback_counters_select_the_conservative_bytes() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut state, _) = ready_state();
+        state.enqueue_write();
+        state.begin_write(UserInputKind::Programmatic, &[0x07, 0x18]);
+        assert_eq!(
+            state.prompt_bytes, 1,
+            "attested counts Ctrl-X but not Ctrl-G"
+        );
+
+        let (_dir, mut state, _) = ready_state();
+        state.attested = false;
+        state.enqueue_write();
+        state.begin_write(UserInputKind::Programmatic, &[0x07, 0x18]);
+        assert_eq!(state.prompt_bytes, 2, "fallback counts every control byte");
+    }
+
+    #[test]
+    fn stale_report_is_dropped_and_history_needs_enter_start_and_ack() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut state, token) = ready_state();
+        let now = Instant::now();
+        let item = state.input(UserInputKind::SafeEdit, true, now).unwrap();
+        assert!(state.admit_probe(item, now));
+        state.revision += 1;
+        state.event(
+            IntegrationEvent::Report(LineReport {
+                token: token.clone(),
+                prompt_epoch: 1,
+                sequence: 1,
+                cursor: 8,
+                line: "echo one".into(),
+                cwd: "/workspace".into(),
+                privacy: Privacy::Eligible,
+            }),
+            now,
+        );
+        assert!(state.snapshot.is_none());
+
+        state.revision = item.revision;
+        state.generation = item.generation;
+        state.outstanding = Some((1, item.revision, item.generation, now));
+        state.event(
+            IntegrationEvent::Report(LineReport {
+                token: token.clone(),
+                prompt_epoch: 1,
+                sequence: 2,
+                cursor: 8,
+                line: "echo two".into(),
+                cwd: "/workspace".into(),
+                privacy: Privacy::Eligible,
+            }),
+            now,
+        );
+        assert!(state.snapshot.is_some());
+        assert!(state.input(UserInputKind::Enter, false, now).is_none());
+        assert!(state.pending.is_some());
+        let store = state.history.clone().unwrap();
+        assert!(state
+            .event(
+                IntegrationEvent::History {
+                    token: token.clone(),
+                    ack: HistoryAck {
+                        prompt_epoch: 1,
+                        report_sequence: 2,
+                        added: true
+                    },
+                },
+                now,
+            )
+            .is_none());
+        state.pending = Some(PendingHistory {
+            epoch: 1,
+            sequence: 2,
+            line: "echo two".into(),
+            saw_command_start: true,
+            store_generation: store.generation(),
+            disk_generation: store.disk_generation(),
+            store,
+        });
+        let pending = state
+            .event(
+                IntegrationEvent::History {
+                    token,
+                    ack: HistoryAck {
+                        prompt_epoch: 1,
+                        report_sequence: 2,
+                        added: true,
+                    },
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(pending.line, "echo two");
+        assert!(pending.store.commit(
+            pending.line,
+            pending.store_generation,
+            pending.disk_generation
+        ));
+    }
+
+    #[test]
+    fn only_one_d1_keystroke_can_schedule_a_probe() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for bytes in [
+            b"x".as_slice(),
+            b"\x7f",
+            b"\x08",
+            b"\x1b[3~",
+            b"\x1b[C",
+            b"\x01",
+        ] {
+            assert!(is_d1_key(bytes), "{bytes:?}");
+        }
+        for bytes in ["é".as_bytes(), b"xy", b"\t", b"\x1bOC", b"\x03"] {
+            assert!(!is_d1_key(bytes), "{bytes:?}");
+        }
+        let (_dir, state, _token) = ready_state();
+        let mut session = TermSession::detached("test", Path::new("/workspace"), (4, 40));
+        session.integration = Arc::new(Mutex::new(state));
+        session
+            .write_user(b"x", UserInputKind::SafeEdit, true)
+            .unwrap();
+        assert_eq!(session.unsent(), b"x\x1b[779~");
+        session
+            .write_user(b"xy", UserInputKind::SafeEdit, true)
+            .unwrap();
+        assert_eq!(session.unsent(), b"x\x1b[779~xy");
+    }
+
+    #[test]
+    fn snapshot_never_restores_eligibility() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (dir, _state, token) = ready_state();
+        let mut state = ProbeState::new(
+            true,
+            None,
+            dir.path().to_path_buf(),
+            WorkspaceIdentity::local(Path::new("/workspace"), "bash"),
+        );
+        state.event(
+            IntegrationEvent::Snapshot(IntegrationMetadata {
+                token,
+                shell: ShellKind::Bash,
+                shell_version: "5.2".into(),
+                path_flavor: PathFlavor::Unix,
+                phase: ShellPhase::Editable,
+                prompt_epoch: 9,
+                ready: true,
+                keymap: Some(KeymapClass::Emacs),
+            }),
+            Instant::now(),
+        );
+        state.set_focused(true);
+        state.prompt_end();
+        assert!(state.eligible_epoch().is_none());
     }
 }

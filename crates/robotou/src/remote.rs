@@ -482,7 +482,7 @@ pub(crate) fn terminal_extra(key: &str, name: &str) -> Option<String> {
 }
 
 /// A remote terminal shown through the host's robotou server, on the connection the files use
-/// (M8-5): `[name, robotou:host, <session>, <folder>]`. `extra` names any but the first
+/// (M8-5): `[name, robotou:host, <session>, <folder>, <workspace identity>]`. `extra` names any but the first
 /// terminal (`2`, `3`, or a name of the user's): its sub-tab and its own session.
 fn host_terminal(ws: &RemoteWorkspace, extra: Option<&str>) -> Vec<String> {
     let session = host_session_name(&ws.key, &ws.root, extra);
@@ -500,6 +500,7 @@ fn host_terminal(ws: &RemoteWorkspace, extra: Option<&str>) -> Vec<String> {
         robotou_term::session::HOST_PROGRAM.to_string(),
         session,
         dir,
+        ws.key.clone(),
     ]
 }
 

@@ -278,6 +278,19 @@ fn start_with_setup(
         }
         Err(err) => Some(err),
     };
+    let terminal_notice = match terminal_config(&config_text) {
+        Ok(config) => {
+            let _ = robotou_term::history::install_initial_policy(
+                config.suggestions,
+                config.history_exclude.clone(),
+            );
+            let mut args = vec![if config.suggestions { "on" } else { "off" }.into()];
+            args.extend(config.history_exclude);
+            app.run_on_terminal("term.configure_suggestions", &args);
+            terminal_notice
+        }
+        Err(err) => terminal_notice.or(Some(err)),
+    };
     let update_notice = match crate::update::settings_from_toml(&config_text) {
         Ok(settings) => {
             app.remote.deploy.auto = settings.server;
@@ -332,6 +345,39 @@ fn start_with_setup(
         app.remote_open_at(&reopen.target, Some(reopen.root));
     }
     app
+}
+
+pub fn set_terminal_suggestions(
+    enabled: bool,
+) -> anyhow::Result<robotou_core::terminal_config::TerminalConfig> {
+    use crate::panes::settings::form::{Change, Seg};
+    use crate::panes::settings::storage::{Document, FileKind};
+    let dir = robotou_core::config::config_dir()
+        .ok_or_else(|| anyhow::anyhow!(t!("configuration directory is unavailable")))?;
+    let (mut document, text) = Document::load(&dir, FileKind::Config)?;
+    let changed = crate::panes::settings::form::apply(
+        &text,
+        &Change::Set(
+            vec![Seg::Key("terminal".into()), Seg::Key("suggestions".into())],
+            toml_edit::Value::from(enabled),
+        ),
+    )?;
+    document.save(&changed)?;
+    terminal_config(&changed).map_err(anyhow::Error::msg)
+}
+
+pub fn terminal_config(
+    text: &str,
+) -> Result<robotou_core::terminal_config::TerminalConfig, String> {
+    #[derive(serde::Deserialize, Default)]
+    struct Config {
+        #[serde(default)]
+        terminal: robotou_core::terminal_config::TerminalConfig,
+    }
+    let config: Config = toml::from_str(text).map_err(|error| error.to_string())?;
+    robotou_term::history::validate_patterns(&config.terminal.history_exclude)?;
+    config.terminal.validate().map_err(str::to_string)?;
+    Ok(config.terminal)
 }
 
 /// `[terminal] keep_running` of a `config.toml` text: whether local terminals are kept, so

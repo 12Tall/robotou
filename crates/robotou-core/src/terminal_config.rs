@@ -2,26 +2,15 @@
 
 use serde::{Deserialize, Serialize};
 
-/// How robotou may retain shell-confirmed commands.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TerminalHistory {
-    /// Keep a bounded, volatile ring for this robotou run.
-    #[default]
-    Session,
-    /// Do not retain command lines.
-    Off,
-}
-
 /// Settings that affect newly launched terminal shells.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TerminalConfig {
     /// Ghost text and explicit terminal completion are enabled when the adapter is safe.
     pub suggestions: bool,
-    pub history: TerminalHistory,
     /// Full-line shell globs excluded in addition to the built-in privacy rules.
-    pub history_ignore: Vec<String>,
+    #[serde(alias = "history_ignore")]
+    pub history_exclude: Vec<String>,
     /// Explicit local shell executable. `None` uses the host default.
     pub shell: Option<String>,
     /// Load an installed bash-completion library when Bash has not initialized one.
@@ -34,8 +23,7 @@ impl Default for TerminalConfig {
     fn default() -> Self {
         Self {
             suggestions: true,
-            history: TerminalHistory::Session,
-            history_ignore: Vec::new(),
+            history_exclude: Vec::new(),
             shell: None,
             load_bash_completion: true,
             login_environment: true,
@@ -53,12 +41,22 @@ impl TerminalConfig {
         {
             return Err("terminal.shell must be a nonempty single-line executable");
         }
+        if self.history_exclude.len() > 64 {
+            return Err("terminal.history_exclude allows at most 64 patterns");
+        }
         if self
-            .history_ignore
+            .history_exclude
+            .iter()
+            .any(|pattern| pattern.len() > 256)
+        {
+            return Err("terminal.history_exclude patterns may be at most 256 bytes");
+        }
+        if self
+            .history_exclude
             .iter()
             .any(|pattern| pattern.chars().any(char::is_control))
         {
-            return Err("terminal.history_ignore entries must be single-line patterns");
+            return Err("terminal.history_exclude entries must be single-line patterns");
         }
         Ok(())
     }
@@ -72,15 +70,15 @@ mod tests {
     fn defaults_enable_features_without_persistent_history() {
         let config = TerminalConfig::default();
         assert!(config.suggestions && config.load_bash_completion);
-        assert_eq!(config.history, TerminalHistory::Session);
+        assert!(config.history_exclude.is_empty());
         assert!(config.shell.is_none());
         assert!(config.validate().is_ok());
     }
 
     #[test]
     fn old_and_partial_config_get_safe_defaults() {
-        let config: TerminalConfig = toml::from_str("history = 'off'\n").unwrap();
-        assert_eq!(config.history, TerminalHistory::Off);
+        let config: TerminalConfig = toml::from_str("history_exclude = ['private *']\n").unwrap();
+        assert_eq!(config.history_exclude, ["private *"]);
         assert!(config.suggestions && config.load_bash_completion);
     }
 

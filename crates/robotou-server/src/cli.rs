@@ -87,9 +87,10 @@ pub fn validate_args(args: &[String]) -> Result<(), String> {
                             break;
                         }
                         index += 1;
-                    } else if matches!(flag, "--cwd" | "--shell")
-                        && seen.insert(flag)
-                        && rest.get(index + 1).is_some()
+                    } else if rest.get(index + 1).is_some()
+                        && (flag == "--robotou-history-exclude"
+                            || (matches!(flag, "--cwd" | "--shell" | "--robotou-attachment")
+                                && seen.insert(flag)))
                     {
                         index += 2;
                     } else {
@@ -155,8 +156,23 @@ fn run(args: &[String]) -> Result<i32, String> {
             });
             let shell = option(&rest, "--shell").unwrap_or_default();
             let integration = rest.iter().any(|arg| arg == "--robotou-shell-integration");
-            match crate::attach::attach_with_options(&place, &exe, name, &cwd, &shell, integration)
-            {
+            let history_exclude = rest
+                .windows(2)
+                .filter(|pair| pair[0] == "--robotou-history-exclude")
+                .map(|pair| pair[1].clone())
+                .collect();
+            let attachment =
+                option(&rest, "--robotou-attachment").and_then(|value| value.parse::<u64>().ok());
+            match crate::attach::attach_with_options(
+                &place,
+                &exe,
+                name,
+                &cwd,
+                &shell,
+                integration,
+                history_exclude,
+                attachment,
+            ) {
                 Ok(crate::attach::Ending::Exited(code)) => Ok(i32::try_from(code).unwrap_or(1)),
                 Ok(crate::attach::Ending::Detached) => Ok(0),
                 Err(e) => Err(e.to_string()),

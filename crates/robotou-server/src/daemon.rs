@@ -20,9 +20,11 @@ use crate::proto::{
     SessionInfo, ShellIntegrationRequest, Welcome, CHUNK, MAX_BODY, MAX_REPLY, VERSION,
 };
 use crate::window::{Taken, Window};
+#[cfg(test)]
+use robotou_core::shell_integration::ShellPhase;
 use robotou_core::shell_integration::{
     frame as integration_frame, IntegrationEvent, IntegrationMetadata, IntegrationState,
-    OscDecoder, OscPart, ShellPhase,
+    OscDecoder, OscPart,
 };
 use robotou_core::t;
 use robotou_core::workspace_fs::{FileSystemBackend as _, LocalBackend, RelPath};
@@ -151,20 +153,231 @@ struct Screen {
     decoder: OscDecoder,
     integration: IntegrationState,
     subscribers: Vec<Subscriber>,
+    watchers: HashMap<u64, Vec<Subscriber>>,
 }
 
 /// One shell kept running.
+#[derive(Clone, Copy, Default)]
+struct AttachmentInput {
+    foreign_sequence: u64,
+    foreign_count: u64,
+    foreign_tail: bool,
+}
+
+struct SessionInput {
+    attachments: HashMap<u64, AttachmentInput>,
+    queue: Sender<SessionWrite>,
+}
+
+enum SessionWrite {
+    Stop,
+    Attachment {
+        attachment: u64,
+        bytes: Vec<u8>,
+        /// Reports PTY progress to this attachment's socket-credit worker.
+        credit: Sender<u32>,
+    },
+    Reply(Vec<u8>),
+    Probe {
+        attachment: u64,
+        written_bytes: u64,
+        foreign_sequence: u64,
+        foreign_count: u64,
+        bytes: Vec<u8>,
+        verdict: Sender<io::Result<crate::proto::ProbeVerdict>>,
+    },
+}
+
+fn enqueue_terminal_data(
+    queue: &Sender<SessionWrite>,
+    attachment: u64,
+    bytes: &[u8],
+    credit: &Sender<u32>,
+) {
+    let _ = queue.send(SessionWrite::Attachment {
+        attachment,
+        bytes: bytes.to_vec(),
+        credit: credit.clone(),
+    });
+}
+
+fn write_attachment(
+    writer: &mut dyn Write,
+    bytes: &[u8],
+    credit: &Sender<u32>,
+) -> (usize, io::Result<()>) {
+    let mut written = 0;
+    while written < bytes.len() {
+        match writer.write(&bytes[written..]) {
+            Ok(0) => {
+                return (
+                    written,
+                    Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write terminal input",
+                    )),
+                );
+            }
+            Ok(count) => {
+                written += count;
+                let _ = credit.send(u32::try_from(count).unwrap_or(u32::MAX));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return (written, Err(error)),
+        }
+    }
+    (written, writer.flush())
+}
+
+fn foreign_updates(
+    input: &mut SessionInput,
+    except: Option<u64>,
+    count: u64,
+    tail: bool,
+) -> Vec<(u64, AttachmentInput)> {
+    let mut updates = Vec::new();
+    for (&attachment, state) in &mut input.attachments {
+        if except == Some(attachment) {
+            continue;
+        }
+        state.foreign_sequence = state.foreign_sequence.wrapping_add(1).max(1);
+        state.foreign_count = state.foreign_count.saturating_add(count);
+        state.foreign_tail |= tail || count != 0;
+        updates.push((attachment, *state));
+    }
+    updates
+}
+
+fn publish_foreign(screen: &Mutex<Screen>, updates: Vec<(u64, AttachmentInput)>) {
+    if updates.is_empty() {
+        return;
+    }
+    let screen = lock(screen);
+    let Some(token) = screen
+        .integration
+        .metadata()
+        .map(|metadata| metadata.token.clone())
+    else {
+        return;
+    };
+    for (attachment, state) in updates {
+        let bytes = integration_frame(&IntegrationEvent::ForeignInput {
+            token: token.clone(),
+            sequence: state.foreign_sequence,
+            count: state.foreign_count,
+            tail: state.foreign_tail,
+        });
+        for subscriber in screen
+            .subscribers
+            .iter()
+            .filter(|subscriber| subscriber.id == attachment && subscriber.integration)
+            .chain(screen.watchers.get(&attachment).into_iter().flatten())
+        {
+            subscriber.pending.fetch_add(bytes.len(), Ordering::Relaxed);
+            let _ = subscriber.tx.send(Out::Bytes(bytes.clone()));
+        }
+    }
+}
+
+fn spawn_session_writer(
+    mut writer: Box<dyn Write + Send>,
+    writes: Receiver<SessionWrite>,
+    input: Arc<Mutex<SessionInput>>,
+    screen: Arc<Mutex<Screen>>,
+) {
+    std::thread::Builder::new()
+        .name("robotou-session-writer".into())
+        .spawn(move || {
+            let mut written: HashMap<u64, u64> = HashMap::new();
+            let mut last_probe: HashMap<u64, u64> = HashMap::new();
+            while let Ok(item) = writes.recv() {
+                match item {
+                    SessionWrite::Stop => break,
+                    SessionWrite::Attachment {
+                        attachment,
+                        bytes,
+                        credit,
+                    } => {
+                        let (progress, _result) = write_attachment(&mut *writer, &bytes, &credit);
+                        let total = written.entry(attachment).or_default();
+                        *total = total.saturating_add(progress as u64);
+                        let (count, tail) = conservative_input_count(&bytes[..progress]);
+                        let updates = {
+                            let mut input = lock(&input);
+                            foreign_updates(&mut input, Some(attachment), count, tail)
+                        };
+                        publish_foreign(&screen, updates);
+                    }
+                    SessionWrite::Reply(bytes) => {
+                        let _ = writer.write_all(&bytes).and_then(|()| writer.flush());
+                        let (count, tail) = conservative_input_count(&bytes);
+                        let updates = {
+                            let mut input = lock(&input);
+                            foreign_updates(&mut input, None, count, tail)
+                        };
+                        publish_foreign(&screen, updates);
+                    }
+                    SessionWrite::Probe {
+                        attachment,
+                        written_bytes,
+                        foreign_sequence,
+                        foreign_count,
+                        bytes,
+                        verdict,
+                    } => {
+                        use crate::proto::ProbeVerdict;
+                        let current_written = written.get(&attachment).copied().unwrap_or(0);
+                        let admitted = {
+                            let input = lock(&input);
+                            input.attachments.len() == 1
+                                && input.attachments.get(&attachment).is_some_and(|state| {
+                                    state.foreign_sequence == foreign_sequence
+                                        && state.foreign_count == foreign_count
+                                })
+                                && last_probe
+                                    .get(&attachment)
+                                    .is_none_or(|last| written_bytes > *last)
+                        };
+                        let answer = if !admitted {
+                            Ok(ProbeVerdict::Rejected)
+                        } else if current_written < written_bytes {
+                            Ok(ProbeVerdict::Deferred)
+                        } else if current_written > written_bytes {
+                            Ok(ProbeVerdict::Rejected)
+                        } else {
+                            match writer.write_all(&bytes).and_then(|()| writer.flush()) {
+                                Ok(()) => {
+                                    last_probe.insert(attachment, written_bytes);
+                                    Ok(ProbeVerdict::Written)
+                                }
+                                Err(error) => Err(error),
+                            }
+                        };
+                        let _ = verdict.send(answer);
+                    }
+                }
+            }
+        })
+        .expect("session writer thread");
+}
+
 struct Session {
     name: String,
     cwd: PathBuf,
     shell: String,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    input: Arc<Mutex<SessionInput>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
-    screen: Mutex<Screen>,
+    screen: Arc<Mutex<Screen>>,
     activity: AtomicU64,
     /// Set by the reader at the end of the PTY's output.
     drained: AtomicBool,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = lock(&self.input).queue.send(SessionWrite::Stop);
+    }
 }
 
 impl Session {
@@ -192,7 +405,10 @@ impl Session {
                 shell: &shell,
                 data_dir: &data_dir,
                 integration: integration.is_some(),
-                load_bash_completion: integration.is_none_or(|i| i.load_bash_completion),
+                load_bash_completion: integration.as_ref().is_none_or(|i| i.load_bash_completion),
+                history_exclude: integration
+                    .as_ref()
+                    .map_or(&[], |i| i.history_exclude.as_slice()),
             });
         let mut cmd = CommandBuilder::new(&plan.program);
         cmd.args(&plan.args);
@@ -213,23 +429,31 @@ impl Session {
         let child = pair.slave.spawn_command(cmd).map_err(io::Error::other)?;
         drop(pair.slave);
         let writer = pair.master.take_writer().map_err(io::Error::other)?;
+        let screen = Arc::new(Mutex::new(Screen {
+            parser: vt100::Parser::new(nonzero(size.rows), nonzero(size.cols), SCROLLBACK),
+            decoder: OscDecoder::default(),
+            integration: plan
+                .integration
+                .ok()
+                .map(|launch| IntegrationState::awaiting(launch.token))
+                .unwrap_or(IntegrationState::Unavailable),
+            subscribers: Vec::new(),
+            watchers: HashMap::new(),
+        }));
+        let (queue, writes) = channel();
+        let input = Arc::new(Mutex::new(SessionInput {
+            attachments: HashMap::new(),
+            queue,
+        }));
+        spawn_session_writer(writer, writes, Arc::clone(&input), Arc::clone(&screen));
         Ok(Session {
             name: name.to_string(),
             cwd: cwd.to_path_buf(),
             shell,
             master: Mutex::new(Some(pair.master)),
-            writer: Mutex::new(writer),
+            input,
             child: Mutex::new(child),
-            screen: Mutex::new(Screen {
-                parser: vt100::Parser::new(nonzero(size.rows), nonzero(size.cols), SCROLLBACK),
-                decoder: OscDecoder::default(),
-                integration: plan
-                    .integration
-                    .ok()
-                    .map(|launch| IntegrationState::awaiting(launch.token))
-                    .unwrap_or(IntegrationState::Unavailable),
-                subscribers: Vec::new(),
-            }),
+            screen,
             activity: AtomicU64::new(now_secs()),
             drained: AtomicBool::new(false),
         })
@@ -245,9 +469,32 @@ impl Session {
             .set_size(nonzero(size.rows), nonzero(size.cols));
     }
 
-    fn write(&self, bytes: &[u8]) {
-        let mut writer = lock(&self.writer);
-        let _ = writer.write_all(bytes).and_then(|()| writer.flush());
+    fn write_reply(&self, bytes: &[u8]) {
+        let queue = lock(&self.input).queue.clone();
+        let _ = queue.send(SessionWrite::Reply(bytes.to_vec()));
+    }
+
+    fn probe(
+        &self,
+        attachment: u64,
+        written_bytes: u64,
+        foreign_sequence: u64,
+        foreign_count: u64,
+        bytes: &[u8],
+    ) -> io::Result<Receiver<io::Result<crate::proto::ProbeVerdict>>> {
+        let queue = lock(&self.input).queue.clone();
+        let (verdict, answer) = channel();
+        queue
+            .send(SessionWrite::Probe {
+                attachment,
+                written_bytes,
+                foreign_sequence,
+                foreign_count,
+                bytes: bytes.to_vec(),
+                verdict,
+            })
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "session writer ended"))?;
+        Ok(answer)
     }
 
     fn kill(&self) {
@@ -281,9 +528,19 @@ impl Session {
         Arc<AtomicUsize>,
         usize,
         Option<IntegrationMetadata>,
+        u64,
     ) {
         let (tx, rx) = channel();
         let pending = Arc::new(AtomicUsize::new(0));
+        let (foreign_sequence, updates) = {
+            let mut input = lock(&self.input);
+            let updates = foreign_updates(&mut input, None, 0, true);
+            let state = input.attachments.entry(id).or_default();
+            state.foreign_sequence = state.foreign_sequence.wrapping_add(1).max(1);
+            state.foreign_tail = true;
+            (state.foreign_sequence, updates)
+        };
+        publish_foreign(&self.screen, updates);
         let mut screen = lock(&self.screen);
         let metadata = integration
             .then(|| screen.integration.metadata().cloned())
@@ -302,11 +559,64 @@ impl Session {
             tx,
             pending: Arc::clone(&pending),
         });
-        (rx, pending, snapshot_len, metadata)
+        (rx, pending, snapshot_len, metadata, foreign_sequence)
     }
 
     fn unsubscribe(&self, id: u64) {
         lock(&self.screen).subscribers.retain(|s| s.id != id);
+        let updates = {
+            let mut input = lock(&self.input);
+            input.attachments.remove(&id);
+            foreign_updates(&mut input, None, 0, true)
+        };
+        publish_foreign(&self.screen, updates);
+    }
+
+    fn watch(
+        &self,
+        attachment: u64,
+        watcher: u64,
+    ) -> Option<(Receiver<Out>, Arc<AtomicUsize>, AttachmentInput)> {
+        let state = lock(&self.input).attachments.get(&attachment).copied()?;
+        let (tx, rx) = channel();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let mut screen = lock(&self.screen);
+        if let Some(token) = screen
+            .integration
+            .metadata()
+            .map(|metadata| metadata.token.clone())
+        {
+            let bytes = integration_frame(&IntegrationEvent::ForeignInput {
+                token,
+                sequence: state.foreign_sequence,
+                count: state.foreign_count,
+                tail: state.foreign_tail,
+            });
+            pending.fetch_add(bytes.len(), Ordering::Relaxed);
+            let _ = tx.send(Out::Bytes(bytes));
+        }
+        screen
+            .watchers
+            .entry(attachment)
+            .or_default()
+            .push(Subscriber {
+                id: watcher,
+                conn: 0,
+                integration: true,
+                tx,
+                pending: Arc::clone(&pending),
+            });
+        Some((rx, pending, state))
+    }
+
+    fn unwatch(&self, attachment: u64, watcher: u64) {
+        let mut screen = lock(&self.screen);
+        if let Some(watchers) = screen.watchers.get_mut(&attachment) {
+            watchers.retain(|subscriber| subscriber.id != watcher);
+            if watchers.is_empty() {
+                screen.watchers.remove(&attachment);
+            }
+        }
     }
 
     /// Stops showing the session on every connection but `conn`; how many were showing it.
@@ -321,6 +631,22 @@ impl Session {
             detached += 1;
             false
         });
+        drop(screen);
+        if detached > 0 {
+            let updates = {
+                let mut input = lock(&self.input);
+                let live: std::collections::HashSet<u64> = lock(&self.screen)
+                    .subscribers
+                    .iter()
+                    .map(|subscriber| subscriber.id)
+                    .collect();
+                input
+                    .attachments
+                    .retain(|attachment, _| live.contains(attachment));
+                foreign_updates(&mut input, None, 0, true)
+            };
+            publish_foreign(&self.screen, updates);
+        }
         detached
     }
 }
@@ -371,6 +697,18 @@ fn front_command(_session: &Session) -> Option<String> {
 /// screen as it is at that point of the output.
 const CURSOR_QUERY: &[u8] = b"\x1b[6n";
 
+fn conservative_input_count(bytes: &[u8]) -> (u64, bool) {
+    let mut count = 0u64;
+    let mut last = None;
+    for (at, byte) in bytes.iter().copied().enumerate() {
+        if byte < 0x20 || byte == 0x7f || byte >= 0x80 {
+            count = count.saturating_add(1);
+            last = Some(at);
+        }
+    }
+    (count, last.is_none_or(|at| at + 1 < bytes.len()))
+}
+
 /// Feeds `bytes` to the screen; the bytes to pass on to clients (without the queries the server
 /// answers) and the answers to type into the session. A query cut in two by the reads is passed
 /// on, for the client's terminal to answer.
@@ -397,36 +735,7 @@ pub fn take_queries<C: vt100::Callbacks>(
 }
 
 fn integration_snapshot(metadata: &IntegrationMetadata) -> Vec<u8> {
-    let mut bytes = integration_frame(&IntegrationEvent::Handshake(metadata.clone()));
-    if metadata.prompt_epoch == 0 {
-        return bytes;
-    }
-    let phase = |phase| {
-        integration_frame(&IntegrationEvent::Phase {
-            token: metadata.token.clone(),
-            phase,
-            prompt_epoch: metadata.prompt_epoch,
-        })
-    };
-    bytes.extend(phase(ShellPhase::Prompt));
-    match metadata.phase {
-        ShellPhase::Prompt => {}
-        ShellPhase::Editable => {
-            bytes.extend(phase(ShellPhase::Editable));
-            if metadata.ready {
-                if let Some(keymap) = metadata.keymap {
-                    bytes.extend(integration_frame(&IntegrationEvent::Ready {
-                        token: metadata.token.clone(),
-                        prompt_epoch: metadata.prompt_epoch,
-                        keymap,
-                    }));
-                }
-            }
-        }
-        ShellPhase::Executing => bytes.extend(phase(ShellPhase::Executing)),
-        ShellPhase::Suspended => bytes.extend(phase(ShellPhase::Suspended)),
-    }
-    bytes
+    integration_frame(&IntegrationEvent::Snapshot(metadata.clone()))
 }
 
 /// Copies the PTY's output into the screen and to the clients, holding back while a client is
@@ -495,7 +804,7 @@ fn read_output(session: Arc<Session>, mut reader: Box<dyn Read + Send>) {
             answers
         };
         if !answers.is_empty() {
-            session.write(&answers);
+            session.write_reply(&answers);
         }
         let since = Instant::now();
         loop {
@@ -523,7 +832,7 @@ fn read_output(session: Arc<Session>, mut reader: Box<dyn Read + Send>) {
             let (shown, answers) = take_queries(&mut screen.parser, &ordinary);
             if !answers.is_empty() {
                 drop(screen);
-                session.write(&answers);
+                session.write_reply(&answers);
                 screen = lock(&session.screen);
             }
             if !shown.is_empty() {
@@ -802,10 +1111,16 @@ fn watch_exit(server: &Server, session: &Arc<Session>) {
     // Ended because the server stops: its clients are hung up and see a lost connection (for
     // a relaunch), not a program that ended by itself.
     if server.stop.load(Ordering::Relaxed) {
-        lock(&session.screen).subscribers.clear();
+        let mut screen = lock(&session.screen);
+        screen.subscribers.clear();
+        screen.watchers.clear();
         return;
     }
-    for subscriber in lock(&session.screen).subscribers.drain(..) {
+    let mut screen = lock(&session.screen);
+    for subscriber in screen.subscribers.drain(..) {
+        let _ = subscriber.tx.send(Out::Exited(code));
+    }
+    for subscriber in screen.watchers.drain().flat_map(|(_, watchers)| watchers) {
         let _ = subscriber.tx.send(Out::Exited(code));
     }
 }
@@ -831,6 +1146,8 @@ struct Conn {
 enum Chan {
     /// A session shown.
     Terminal(Showing),
+    /// Content-free notices for a relay attachment.
+    ProbeWatch(Watching),
     /// A file on its way to the client: what the client still takes of it.
     Download(Arc<Window>),
     /// A file on its way from the client, written by a thread of the channel's own.
@@ -899,6 +1216,7 @@ impl Chan {
     fn end(&self) {
         match self {
             Chan::Terminal(showing) => showing.end(),
+            Chan::ProbeWatch(watching) => watching.end(),
             Chan::Download(window) => window.close(),
             Chan::Upload(_) => {}
             // Programs end with their connection (kept jobs come with M8-5b).
@@ -923,6 +1241,7 @@ impl Chan {
     fn window(&self) -> Option<&Window> {
         match self {
             Chan::Terminal(showing) => Some(&showing.window),
+            Chan::ProbeWatch(watching) => Some(&watching.window),
             Chan::Download(window) | Chan::Process { window, .. } | Chan::Socket { window, .. } => {
                 Some(window)
             }
@@ -946,15 +1265,28 @@ impl Chan {
 }
 
 /// A session shown on one of a connection's channels.
+struct Watching {
+    session: Arc<Session>,
+    attachment: u64,
+    watcher: u64,
+    window: Arc<Window>,
+}
+
+impl Watching {
+    fn end(&self) {
+        self.session.unwatch(self.attachment, self.watcher);
+        self.window.close();
+    }
+}
+
 struct Showing {
     session: Arc<Session>,
     /// Its id among the session's subscribers.
     subscriber: u64,
     /// What the client still takes of its output.
     window: Arc<Window>,
-    /// The client's keys, typed into the session by a thread of the channel's own, so a program
-    /// that does not read its input holds up only this channel, not the connection.
-    keys: Sender<Vec<u8>>,
+    /// Credit is socket work and never delays ingress into the session writer queue.
+    credit: Sender<u32>,
 }
 
 impl Showing {
@@ -1061,7 +1393,8 @@ fn serve_conn(server: &Arc<Server>, conn: &Arc<Conn>) {
                 // At most a window waits: the client sends no more until it is taken.
                 match lock(&conn.channels).get(&channel) {
                     Some(Chan::Terminal(showing)) => {
-                        let _ = showing.keys.send(bytes.to_vec());
+                        let queue = lock(&showing.session.input).queue.clone();
+                        enqueue_terminal_data(&queue, showing.subscriber, bytes, &showing.credit);
                     }
                     Some(
                         Chan::Upload(parts)
@@ -1079,7 +1412,7 @@ fn serve_conn(server: &Arc<Server>, conn: &Arc<Conn>) {
                             });
                         }
                     }
-                    Some(Chan::Download(_) | Chan::KeptError(_)) | None => {}
+                    Some(Chan::Download(_) | Chan::KeptError(_) | Chan::ProbeWatch(_)) | None => {}
                 }
             }
             Kind::Credit => {
@@ -1101,8 +1434,14 @@ fn serve_conn(server: &Arc<Server>, conn: &Arc<Conn>) {
                     let _ = input.send(Part::Done);
                     continue;
                 }
-                if let Some(Chan::Upload(parts)) = conn.drop_channel(channel) {
-                    let _ = parts.send(Part::Done);
+                match conn.drop_channel(channel) {
+                    Some(Chan::Upload(parts)) => {
+                        let _ = parts.send(Part::Done);
+                    }
+                    Some(Chan::ProbeWatch(_)) => {
+                        let _ = conn.send(&Frame::close(channel, &Closed::default()));
+                    }
+                    Some(_) | None => {}
                 }
             }
             Kind::Request => {
@@ -1188,7 +1527,10 @@ fn welcome(server: &Server, conn: &Conn) -> bool {
                         || crate::scoped_files::supported()
                 })
                 .copied()
-                .chain(std::iter::once(crate::proto::CAN_SHELL_INTEGRATION))
+                .chain([
+                    crate::proto::CAN_SHELL_INTEGRATION,
+                    crate::proto::CAN_PROBE_ADMISSION,
+                ])
                 .map(str::to_string)
                 .collect(),
         },
@@ -1220,6 +1562,7 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             integration,
             environment,
             subscribe_integration,
+            attachment,
         } => {
             let (session, created) = match server.start_session(
                 &name,
@@ -1234,15 +1577,23 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             };
             session.resize(rows, cols);
             let channel = conn.next_channel.fetch_add(1, Ordering::Relaxed);
-            let subscriber = server.next_id.fetch_add(1, Ordering::Relaxed);
-            let (rx, pending, snapshot_len, metadata) =
+            let subscriber = attachment
+                .filter(|id| *id != 0)
+                .unwrap_or_else(|| server.next_id.fetch_add(1, Ordering::Relaxed).max(1));
+            if lock(&session.input).attachments.contains_key(&subscriber) {
+                return conn.reply(&Reply::error(
+                    rid,
+                    "exists",
+                    "attachment identity is already in use",
+                ));
+            }
+            let (rx, pending, snapshot_len, metadata, foreign_sequence) =
                 session.subscribe(subscriber, conn_id(conn), subscribe_integration);
             let window = Arc::new(Window::default());
-            let (keys, typed) = channel_of_keys();
+            let (credit, credits) = std::sync::mpsc::channel();
             {
                 let conn = Arc::clone(conn);
-                let session = Arc::clone(&session);
-                std::thread::spawn(move || type_keys(&conn, channel, &session, &typed));
+                std::thread::spawn(move || send_terminal_credit(&conn, channel, &credits));
             }
             lock(&conn.channels).insert(
                 channel,
@@ -1250,7 +1601,7 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                     session,
                     subscriber,
                     window: Arc::clone(&window),
-                    keys,
+                    credit,
                 }),
             );
             // The reply first: the client learns of the channel before its first data.
@@ -1258,9 +1609,45 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                 rid,
                 Opened {
                     channel,
+                    attachment: subscribe_integration.then_some(subscriber),
+                    foreign_sequence,
+                    foreign_count: 0,
                     created,
                     snapshot_bytes: Some(snapshot_len as u64),
                     integration: metadata,
+                },
+            ))?;
+            let conn = Arc::clone(conn);
+            std::thread::spawn(move || forward(&conn, channel, &rx, &pending, &window));
+            Ok(())
+        }
+        Op::ProbeWatch { name, attachment } => {
+            let session = lock(&server.sessions).get(&name).cloned();
+            let watcher = server.next_id.fetch_add(1, Ordering::Relaxed).max(1);
+            let Some((rx, pending, foreign)) = session
+                .as_ref()
+                .and_then(|session| session.watch(attachment, watcher))
+            else {
+                return conn.reply(&Reply::error(rid, "closed", "no such attachment"));
+            };
+            let session = session.expect("watch session");
+            let window = Arc::new(Window::default());
+            let channel = conn.open_channel(Chan::ProbeWatch(Watching {
+                session,
+                attachment,
+                watcher,
+                window: Arc::clone(&window),
+            }));
+            conn.reply(&Reply::ok(
+                rid,
+                Opened {
+                    channel,
+                    attachment: Some(attachment),
+                    foreign_sequence: foreign.foreign_sequence,
+                    foreign_count: foreign.foreign_count,
+                    created: false,
+                    snapshot_bytes: Some(0),
+                    integration: None,
                 },
             ))?;
             let conn = Arc::clone(conn);
@@ -1282,6 +1669,40 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                     conn.reply(&Reply::ok(rid, ()))
                 }
                 None => conn.reply(&Reply::error(rid, "closed", "no such channel")),
+            }
+        }
+        Op::Probe {
+            name,
+            attachment,
+            written_bytes,
+            foreign_sequence,
+            foreign_count,
+            bytes,
+        } => {
+            let session = lock(&server.sessions).get(&name).cloned();
+            match session {
+                Some(session) => match session.probe(
+                    attachment,
+                    written_bytes,
+                    foreign_sequence,
+                    foreign_count,
+                    &bytes,
+                ) {
+                    Ok(answer) => {
+                        let conn = Arc::clone(conn);
+                        std::thread::spawn(move || {
+                            let reply = match answer.recv() {
+                                Ok(Ok(verdict)) => Reply::ok(rid, verdict),
+                                Ok(Err(error)) => Reply::error(rid, "io", error.to_string()),
+                                Err(_) => Reply::error(rid, "io", "session writer ended"),
+                            };
+                            let _ = conn.reply(&reply);
+                        });
+                        Ok(())
+                    }
+                    Err(error) => conn.reply(&Reply::error(rid, "io", error.to_string())),
+                },
+                None => conn.reply(&Reply::error(rid, "closed", "no such attachment")),
             }
         }
         Op::FsList { root, dir, all } => {
@@ -1398,6 +1819,9 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                 rid,
                 Opened {
                     channel,
+                    attachment: None,
+                    foreign_sequence: 0,
+                    foreign_count: 0,
                     created: false,
                     snapshot_bytes: None,
                     integration: None,
@@ -1620,7 +2044,7 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
         },
         Op::Interrupt { name } => match lock(&server.sessions).get(&name).cloned() {
             Some(session) => {
-                session.write(b"\x03");
+                session.write_reply(b"\x03");
                 conn.reply(&Reply::ok(rid, ()))
             }
             None => conn.reply(&Reply::error(rid, "missing", format!("no session {name}"))),
@@ -1652,17 +2076,9 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
     }
 }
 
-fn channel_of_keys() -> (Sender<Vec<u8>>, Receiver<Vec<u8>>) {
-    channel()
-}
-
-/// Types the keys sent on `channel` into `session`, handing each batch back as credit once it is
-/// typed, until the channel ends.
-fn type_keys(conn: &Conn, channel: u32, session: &Session, keys: &Receiver<Vec<u8>>) {
-    for bytes in keys {
-        session.write(&bytes);
-        let n = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-        if conn.send(&Frame::credit(channel, n)).is_err() {
+fn send_terminal_credit(conn: &Conn, channel: u32, credits: &Receiver<u32>) {
+    for count in credits {
+        if conn.send(&Frame::credit(channel, count)).is_err() {
             break;
         }
     }
@@ -2005,6 +2421,9 @@ fn tunnel(conn: &Arc<Conn>, rid: u64, host: &str, port: u16) {
     });
     let opened = Opened {
         channel: id,
+        attachment: None,
+        foreign_sequence: 0,
+        foreign_count: 0,
         created: false,
         snapshot_bytes: None,
         integration: None,
@@ -2265,6 +2684,9 @@ fn open_upload(conn: &Arc<Conn>, rid: u64, upload: ReceiveUpload) -> io::Result<
         rid,
         Opened {
             channel,
+            attachment: None,
+            foreign_sequence: 0,
+            foreign_count: 0,
             created: false,
             snapshot_bytes: None,
             integration: None,
@@ -2389,6 +2811,223 @@ fn forward(conn: &Conn, channel: u32, rx: &Receiver<Out>, pending: &AtomicUsize,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Condvar, Mutex as StdMutex};
+
+    struct GateWriter {
+        bytes: Arc<StdMutex<Vec<u8>>>,
+        gate: Arc<(StdMutex<bool>, Condvar)>,
+        block_first: bool,
+    }
+
+    impl Write for GateWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.block_first) {
+                let (open, changed) = &*self.gate;
+                let mut open = open.lock().unwrap();
+                while !*open {
+                    open = changed.wait(open).unwrap();
+                }
+            }
+            self.bytes.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    type WriterFixture = (
+        Sender<SessionWrite>,
+        Arc<StdMutex<Vec<u8>>>,
+        Arc<(StdMutex<bool>, Condvar)>,
+    );
+
+    fn writer_fixture(block_first: bool) -> WriterFixture {
+        writer_fixture_with_attachments(block_first, 1)
+    }
+
+    fn writer_fixture_with_attachments(block_first: bool, count: usize) -> WriterFixture {
+        let bytes = Arc::new(StdMutex::new(Vec::new()));
+        let gate = Arc::new((StdMutex::new(!block_first), Condvar::new()));
+        let (queue, writes) = channel();
+        let attachments = (0..count)
+            .map(|index| (7 + index as u64, AttachmentInput::default()))
+            .collect();
+        let input = Arc::new(Mutex::new(SessionInput {
+            attachments,
+            queue: queue.clone(),
+        }));
+        let screen = Arc::new(Mutex::new(Screen {
+            parser: vt100::Parser::new(nonzero(2), nonzero(10), 0),
+            decoder: OscDecoder::default(),
+            integration: IntegrationState::Unavailable,
+            subscribers: Vec::new(),
+            watchers: HashMap::new(),
+        }));
+        spawn_session_writer(
+            Box::new(GateWriter {
+                bytes: Arc::clone(&bytes),
+                gate: Arc::clone(&gate),
+                block_first,
+            }),
+            writes,
+            input,
+            screen,
+        );
+        (queue, bytes, gate)
+    }
+
+    #[test]
+    fn probe_is_deferred_until_relay_bytes_arrive_then_written() {
+        let (queue, bytes, _) = writer_fixture(false);
+        let (answer, verdict) = channel();
+        queue
+            .send(SessionWrite::Probe {
+                attachment: 7,
+                written_bytes: 1,
+                foreign_sequence: 0,
+                foreign_count: 0,
+                bytes: b"P".to_vec(),
+                verdict: answer,
+            })
+            .unwrap();
+        assert_eq!(
+            verdict.recv().unwrap().unwrap(),
+            crate::proto::ProbeVerdict::Deferred
+        );
+        queue
+            .send(SessionWrite::Attachment {
+                attachment: 7,
+                bytes: b"u".to_vec(),
+                credit: channel().0,
+            })
+            .unwrap();
+        let (answer, verdict) = channel();
+        queue
+            .send(SessionWrite::Probe {
+                attachment: 7,
+                written_bytes: 1,
+                foreign_sequence: 0,
+                foreign_count: 0,
+                bytes: b"P".to_vec(),
+                verdict: answer,
+            })
+            .unwrap();
+        assert_eq!(
+            verdict.recv().unwrap().unwrap(),
+            crate::proto::ProbeVerdict::Written
+        );
+        assert_eq!(&*bytes.lock().unwrap(), b"uP");
+    }
+
+    #[test]
+    fn sole_subscriber_check_rejects_an_otherwise_admissible_probe() {
+        let (queue, bytes, _) = writer_fixture_with_attachments(false, 2);
+        queue
+            .send(SessionWrite::Attachment {
+                attachment: 7,
+                bytes: b"u".to_vec(),
+                credit: channel().0,
+            })
+            .unwrap();
+        let (answer, verdict) = channel();
+        queue
+            .send(SessionWrite::Probe {
+                attachment: 7,
+                written_bytes: 1,
+                foreign_sequence: 0,
+                foreign_count: 0,
+                bytes: b"P".to_vec(),
+                verdict: answer,
+            })
+            .unwrap();
+        assert_eq!(
+            verdict.recv().unwrap().unwrap(),
+            crate::proto::ProbeVerdict::Rejected
+        );
+        assert_eq!(&*bytes.lock().unwrap(), b"u");
+    }
+
+    #[test]
+    fn session_writer_stops_on_explicit_end_item() {
+        let (queue, _, _) = writer_fixture(false);
+        queue.send(SessionWrite::Stop).unwrap();
+        for _ in 0..100 {
+            if queue.send(SessionWrite::Reply(Vec::new())).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("session writer retained its receiver after Stop");
+    }
+
+    #[test]
+    fn stalled_credit_cannot_reorder_ingress_from_attachments_and_replies() {
+        let (queue, bytes, gate) = writer_fixture(true);
+        let (credit, credits) = channel::<u32>();
+        enqueue_terminal_data(&queue, 7, b"first", &credit);
+        queue.send(SessionWrite::Reply(b"reply".to_vec())).unwrap();
+        enqueue_terminal_data(&queue, 8, b"second", &credit);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(credits.try_recv().is_err(), "blocked PTY returned credit");
+        let (open, changed) = &*gate;
+        *open.lock().unwrap() = true;
+        changed.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while bytes.lock().unwrap().as_slice() != b"firstreplysecond" && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(&*bytes.lock().unwrap(), b"firstreplysecond");
+        assert_eq!(credits.recv_timeout(Duration::from_secs(1)).unwrap(), 5);
+        assert_eq!(credits.recv_timeout(Duration::from_secs(1)).unwrap(), 6);
+    }
+
+    #[test]
+    fn attachment_credit_reports_each_pty_write_exactly() {
+        struct PartialWriter(Vec<u8>);
+        impl Write for PartialWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let count = bytes.len().min(2);
+                self.0.extend_from_slice(&bytes[..count]);
+                Ok(count)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (credit, credits) = channel();
+        let mut writer = PartialWriter(Vec::new());
+        let (written, result) = write_attachment(&mut writer, b"abcde", &credit);
+        result.unwrap();
+        assert_eq!(written, 5);
+        assert_eq!(writer.0, b"abcde");
+        assert_eq!(credits.try_iter().collect::<Vec<_>>(), vec![2, 2, 1]);
+    }
+
+    #[test]
+    fn reply_queued_behind_blocked_attachment_write_is_not_dropped() {
+        let (queue, bytes, gate) = writer_fixture(true);
+        queue
+            .send(SessionWrite::Attachment {
+                attachment: 7,
+                bytes: b"user".to_vec(),
+                credit: channel().0,
+            })
+            .unwrap();
+        queue.send(SessionWrite::Reply(b"reply".to_vec())).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(bytes.lock().unwrap().is_empty());
+        let (open, changed) = &*gate;
+        *open.lock().unwrap() = true;
+        changed.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while bytes.lock().unwrap().len() < 9 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(&*bytes.lock().unwrap(), b"userreply");
+    }
 
     #[test]
     fn windows_default_prefers_only_an_available_pwsh() {
@@ -2497,6 +3136,8 @@ mod tests {
             token: token.clone(),
             prompt_epoch: 1,
             keymap: KeymapClass::Emacs,
+            safe: true,
+            queued: false,
         }));
         let safe = state.metadata().unwrap().clone();
         transition(&mut state, ShellPhase::Suspended, 1);
@@ -2512,6 +3153,8 @@ mod tests {
             token: token.clone(),
             prompt_epoch: 3,
             keymap: KeymapClass::Custom,
+            safe: true,
+            queued: false,
         }));
         let unsafe_ready = state.metadata().unwrap().clone();
         transition(&mut state, ShellPhase::Executing, 3);
@@ -2530,28 +3173,17 @@ mod tests {
             let mut events = Vec::new();
             decoder.push(&bytes, &mut ordinary, &mut events);
             assert!(ordinary.is_empty());
-            if metadata.phase == ShellPhase::Suspended {
-                assert!(!events
-                    .iter()
-                    .any(|event| matches!(event, IntegrationEvent::Ready { .. })));
-            }
+            assert_eq!(events.len(), 1);
+            assert!(matches!(events[0], IntegrationEvent::Snapshot(_)));
             let mut replay = IntegrationState::awaiting(token.clone());
             for event in events {
                 assert!(replay.apply(event), "replay rejected: {replay:?}");
-                let current = replay.metadata().unwrap();
-                assert_eq!(
-                    current.ready,
-                    current.phase == ShellPhase::Editable
-                        && current.keymap == Some(KeymapClass::Emacs)
-                );
-                if matches!(
-                    current.phase,
-                    ShellPhase::Prompt | ShellPhase::Suspended | ShellPhase::Executing
-                ) {
-                    assert_eq!(current.keymap, None);
-                }
             }
-            assert_eq!(replay.metadata().unwrap(), &metadata);
+            let restored = replay.metadata().unwrap();
+            assert_eq!(restored.prompt_epoch, metadata.prompt_epoch);
+            assert_eq!(restored.phase, ShellPhase::Suspended);
+            assert!(!restored.ready);
+            assert_eq!(restored.keymap, None);
         }
     }
 
@@ -2591,6 +3223,8 @@ mod tests {
                 token: token.clone(),
                 prompt_epoch: 1,
                 keymap: KeymapClass::Emacs,
+                safe: true,
+                queued: false,
             },
         ] {
             assert!(integration.apply(event));
@@ -2610,6 +3244,7 @@ mod tests {
             decoder: OscDecoder::default(),
             integration,
             subscribers: Vec::new(),
+            watchers: HashMap::new(),
         };
         let retained = format!("{:?}", screen.integration);
         assert!(!retained.contains(secret) && !retained.contains("/secret/cwd"));

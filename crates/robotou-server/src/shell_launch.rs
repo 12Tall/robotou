@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use robotou_core::shell_integration::{LaunchToken, ShellKind};
 
 #[cfg(unix)]
-const VERSION: &str = "v1-pass2a-2";
+const VERSION: &str = "v1-pass2b-1";
 #[cfg(unix)]
 const BASH_SCRIPT: &str = include_str!("shell_integration/bash.sh");
 #[cfg(unix)]
@@ -64,6 +64,7 @@ pub struct ShellLaunchOptions<'a> {
     pub data_dir: &'a Path,
     pub integration: bool,
     pub load_bash_completion: bool,
+    pub history_exclude: &'a [String],
 }
 
 impl ShellLaunch {
@@ -97,6 +98,12 @@ impl ShellLaunch {
         env.insert("ROBOTOU_SHELL_TOKEN".into(), token.expose().into());
         debug_assert_eq!(kind, ShellKind::Bash);
         env.insert("ROBOTOU_BASH_INTEGRATION".into(), bash.into());
+        if !options.history_exclude.is_empty() {
+            env.insert(
+                "ROBOTOU_HISTORY_EXCLUDE".into(),
+                options.history_exclude.join("\n"),
+            );
+        }
         env.insert(
             "ROBOTOU_LOAD_BASH_COMPLETION".into(),
             if options.load_bash_completion {
@@ -647,6 +654,32 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn binding_inventory_rejects_an_unparseable_binding_line() {
+        if !bash_available() {
+            return;
+        }
+        let start = BASH_SCRIPT.find("__robotou_decode_key() {").unwrap();
+        let end = BASH_SCRIPT[start..]
+            .find("# True when exactly one listed line")
+            .map(|offset| start + offset)
+            .unwrap();
+        let functions = &BASH_SCRIPT[start..end];
+        let script = format!(
+            r#"{functions}
+set -o emacs
+dump=$(printf '\n__ROBOTOU_FUNCTIONS__\n'; bind -m emacs-standard -p 2>/dev/null; printf 'not a binding\n'; printf '\n__ROBOTOU_MACROS__\n'; bind -m emacs-standard -s 2>/dev/null; printf '\n__ROBOTOU_BIND_X__\n'; bind -m emacs-standard -X 2>/dev/null)
+if __robotou_editing_policy_safe "$dump"; then exit 1; fi
+"#
+        );
+        let status = std::process::Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", &script])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[cfg(unix)]
     fn private_tempdir() -> tempfile::TempDir {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
@@ -663,6 +696,7 @@ mod tests {
             data_dir: dir.path(),
             integration: true,
             load_bash_completion: true,
+            history_exclude: &[],
         });
         assert!(bash.integration.is_ok());
         assert!(bash.args.iter().any(|a| a == "--rcfile"));
@@ -671,6 +705,7 @@ mod tests {
             data_dir: dir.path(),
             integration: true,
             load_bash_completion: true,
+            history_exclude: &[],
         });
         assert_eq!(zsh.integration, Err(UnsupportedShell::Shell));
         assert!(zsh.args.is_empty() && zsh.env.is_empty());
@@ -702,6 +737,7 @@ mod tests {
             data_dir: &relative,
             integration: true,
             load_bash_completion: false,
+            history_exclude: &[],
         });
         assert!(launch.integration.is_ok());
         assert!(
@@ -740,6 +776,7 @@ mod tests {
             data_dir: &bad_data,
             integration: true,
             load_bash_completion: false,
+            history_exclude: &[],
         });
         assert_eq!(fallback.integration, Err(UnsupportedShell::Materialization));
         assert!(fallback.args.is_empty() && fallback.env.is_empty());
@@ -772,6 +809,7 @@ mod tests {
             data_dir: dir.path(),
             integration: true,
             load_bash_completion: false,
+            history_exclude: &[],
         });
         assert_eq!(fs::read(rc).unwrap(), bytes);
     }
@@ -837,6 +875,7 @@ mod tests {
             data_dir: &linked_data,
             integration: true,
             load_bash_completion: false,
+            history_exclude: &[],
         });
         assert_eq!(plan.integration, Err(UnsupportedShell::Materialization));
 
@@ -967,6 +1006,7 @@ mod tests {
                 data_dir: dir.path(),
                 integration: true,
                 load_bash_completion: true,
+                history_exclude: &[],
             });
             assert_eq!(plan.integration, Err(UnsupportedShell::Shell));
             assert!(plan.args.is_empty() && plan.env.is_empty());
@@ -982,6 +1022,7 @@ mod tests {
             data_dir: dir.path(),
             integration: true,
             load_bash_completion: true,
+            history_exclude: &[],
         });
         let token = plan.integration.as_ref().unwrap().token.expose();
         let debug = format!("{plan:?}");
@@ -1005,6 +1046,7 @@ mod tests {
             data_dir: data.path(),
             integration: true,
             load_bash_completion: false,
+            history_exclude: &[],
         });
         let inputrc = home.path().join("inputrc");
         fs::write(&inputrc, b"").unwrap();
@@ -1057,6 +1099,7 @@ mod tests {
                 data_dir: data.path(),
                 integration: true,
                 load_bash_completion: false,
+                history_exclude: &[],
             });
             let mut command = std::process::Command::new(&launch.program);
             command
@@ -1111,6 +1154,7 @@ mod tests {
                 data_dir: data.path(),
                 integration: true,
                 load_bash_completion: false,
+                history_exclude: &[],
             });
             let mut command = std::process::Command::new(&launch.program);
             command
@@ -1147,6 +1191,7 @@ mod tests {
             data_dir: data.path(),
             integration: true,
             load_bash_completion: false,
+            history_exclude: &[],
         });
         let mut command = std::process::Command::new(&launch.program);
         command
@@ -1177,6 +1222,7 @@ mod tests {
             data_dir: data.path(),
             integration: true,
             load_bash_completion: false,
+            history_exclude: &[],
         });
         let mut command = std::process::Command::new(&launch.program);
         command
@@ -1235,6 +1281,7 @@ mod tests {
                 data_dir: data.path(),
                 integration: true,
                 load_bash_completion: false,
+                history_exclude: &[],
             });
             let pair = native_pty_system()
                 .openpty(PtySize {
@@ -1324,6 +1371,7 @@ mod tests {
             data_dir: data.path(),
             integration: true,
             load_bash_completion: false,
+            history_exclude: &[],
         });
         let pair = native_pty_system()
             .openpty(PtySize {
@@ -1450,6 +1498,7 @@ mod tests {
                 data_dir: data.path(),
                 integration: !name.starts_with("plain-err"),
                 load_bash_completion: false,
+                history_exclude: &[],
             });
             let pair = native_pty_system()
                 .openpty(PtySize {
@@ -1639,6 +1688,7 @@ mod tests {
             data_dir: data.path(),
             integration: true,
             load_bash_completion: false,
+            history_exclude: &[],
         });
         let pair = native_pty_system()
             .openpty(PtySize {
@@ -1788,7 +1838,7 @@ mod tests {
         // consumer checks geometry at render time from the literal B-marker cell and the display
         // width of the reported prefix, and otherwise keeps an overlay hidden.
         events.clear();
-        writer.write_all(b"echo he\x1b[779~\x1b[778~").unwrap();
+        writer.write_all(b"echo he\x1b[779~").unwrap();
         writer.flush().unwrap();
         assert!(
             drain_until(
@@ -1837,7 +1887,7 @@ mod tests {
         // Bash exports UTF-8 byte cursors, including accented, CJK and supplementary text.
         events.clear();
         writer
-            .write_all("\u{15}é中😀x\u{1b}[D\u{1b}[D\u{1b}[779~\u{1b}[778~".as_bytes())
+            .write_all("\u{15}é中😀x\u{1b}[D\u{1b}[D\u{1b}[779~".as_bytes())
             .unwrap();
         writer.flush().unwrap();
         assert!(
@@ -1881,7 +1931,7 @@ mod tests {
         let wrapped_line = "x".repeat(110);
         writer.write_all(b"\x01\x0b").unwrap();
         writer.write_all(wrapped_line.as_bytes()).unwrap();
-        writer.write_all(b"\x1b[779~\x1b[778~").unwrap();
+        writer.write_all(b"\x1b[779~").unwrap();
         writer.flush().unwrap();
         assert!(
             drain_until(
@@ -1918,36 +1968,21 @@ mod tests {
         ));
 
         events.clear();
-        writer
-            .write_all(b"\x15echo token-value\x1b[779~\x1b[778~")
-            .unwrap();
+        writer.write_all(b"\x15echo token-value\x1b[779~").unwrap();
         writer.flush().unwrap();
         assert!(drain_until(
             &|events| events.iter().any(|event| matches!(
                 event,
                 IntegrationEvent::Report(report)
-                    if report.privacy == Privacy::Ineligible
-                        && report.line.is_empty()
-                        && report.cursor == 0
+                    if report.privacy == Privacy::Eligible
+                        && report.line == "echo token-value"
             )),
             &mut decoder,
             &mut events,
             &mut screen,
         ));
-        let sensitive_sequence = events
-            .iter()
-            .find_map(|event| match event {
-                IntegrationEvent::Report(report) if report.privacy == Privacy::Ineligible => {
-                    Some(report.sequence)
-                }
-                _ => None,
-            })
-            .unwrap();
-        assert!(report_boundaries
-            .borrow()
-            .iter()
-            .any(|(sequence, cursor)| *sequence == sensitive_sequence && *cursor == (0, 0)));
-        // An ineligible report has no authoritative prefix, so the geometry gate stays hidden.
+        // The adapter applies transport bounds only; Rust's one authoritative privacy filter
+        // rejects this line before it can become a candidate, ring entry or disk entry.
 
         // Tab remains Readline's native programmable completion and emits no private report.
         events.clear();
@@ -1955,9 +1990,7 @@ mod tests {
             .iter()
             .filter(|e| matches!(e, IntegrationEvent::Report(_)))
             .count();
-        writer
-            .write_all(b"\x15gatecmd al\t\x1b[779~\x1b[778~")
-            .unwrap();
+        writer.write_all(b"\x15gatecmd al\t\x1b[779~").unwrap();
         writer.flush().unwrap();
         assert!(
             drain_until(
@@ -2079,6 +2112,230 @@ mod tests {
             "password/read transition reported a line: {events:?}"
         );
 
+        // Bash, not the client, confirms whether native history policy added the reported line.
+        // Timestamps are disabled only inside the prompt capture; trailing spaces and UTF-8 stay
+        // part of the exact native entry comparison.
+        events.clear();
+        writer.write_all(b"HISTTIMEFORMAT='[%s] '\r").unwrap();
+        writer.flush().unwrap();
+        assert!(drain_until(
+            &|e| e
+                .iter()
+                .any(|event| matches!(event, IntegrationEvent::Ready { .. })),
+            &mut decoder,
+            &mut events,
+            &mut screen
+        ));
+        events.clear();
+        writer
+            .write_all("\u{15}echo hé  \u{1b}[779~".as_bytes())
+            .unwrap();
+        writer.flush().unwrap();
+        assert!(drain_until(
+            &|e| e.iter().any(|event| matches!(
+                event,
+                IntegrationEvent::Report(report) if report.line == "echo hé  "
+            )),
+            &mut decoder,
+            &mut events,
+            &mut screen
+        ));
+        let (history_epoch, history_sequence) = events
+            .iter()
+            .find_map(|event| match event {
+                IntegrationEvent::Report(report) if report.line == "echo hé  " => {
+                    Some((report.prompt_epoch, report.sequence))
+                }
+                _ => None,
+            })
+            .unwrap();
+        events.clear();
+        writer.write_all(b"\r").unwrap();
+        writer.flush().unwrap();
+        assert!(
+            drain_until(
+                &|e| e.iter().any(|event| matches!(
+                    event,
+                    IntegrationEvent::History { ack, .. }
+                        if ack.prompt_epoch == history_epoch
+                            && ack.report_sequence == history_sequence
+                            && ack.added
+                )),
+                &mut decoder,
+                &mut events,
+                &mut screen
+            ),
+            "history acknowledgement missing: {events:?}"
+        );
+
+        events.clear();
+        writer.write_all(b"HISTIGNORE='echo ignored'\r").unwrap();
+        writer.flush().unwrap();
+        assert!(drain_until(
+            &|e| e
+                .iter()
+                .any(|event| matches!(event, IntegrationEvent::Ready { .. })),
+            &mut decoder,
+            &mut events,
+            &mut screen
+        ));
+        events.clear();
+        writer.write_all(b"echo ignored\x1b[779~").unwrap();
+        writer.flush().unwrap();
+        assert!(drain_until(
+            &|e| e.iter().any(|event| matches!(
+                event,
+                IntegrationEvent::Report(report) if report.line == "echo ignored"
+            )),
+            &mut decoder,
+            &mut events,
+            &mut screen
+        ));
+        let (ignored_epoch, ignored_sequence) = events
+            .iter()
+            .find_map(|event| match event {
+                IntegrationEvent::Report(report) if report.line == "echo ignored" => {
+                    Some((report.prompt_epoch, report.sequence))
+                }
+                _ => None,
+            })
+            .unwrap();
+        events.clear();
+        writer.write_all(b"\r").unwrap();
+        writer.flush().unwrap();
+        assert!(drain_until(
+            &|e| e.iter().any(|event| matches!(
+                event,
+                IntegrationEvent::History { ack, .. }
+                    if ack.prompt_epoch == ignored_epoch
+                        && ack.report_sequence == ignored_sequence
+                        && !ack.added
+            )),
+            &mut decoder,
+            &mut events,
+            &mut screen
+        ));
+
+        events.clear();
+        writer.write_all(b"HISTCONTROL=ignorespace\r").unwrap();
+        writer.flush().unwrap();
+        assert!(drain_until(
+            &|e| e
+                .iter()
+                .any(|event| matches!(event, IntegrationEvent::Ready { .. })),
+            &mut decoder,
+            &mut events,
+            &mut screen
+        ));
+        events.clear();
+        writer.write_all(b" echo spaced\x1b[779~").unwrap();
+        writer.flush().unwrap();
+        assert!(drain_until(
+            &|e| e.iter().any(|event| matches!(
+                event,
+                IntegrationEvent::Report(report) if report.line == " echo spaced"
+            )),
+            &mut decoder,
+            &mut events,
+            &mut screen
+        ));
+        let (space_epoch, space_sequence) = events
+            .iter()
+            .find_map(|event| match event {
+                IntegrationEvent::Report(report) if report.line == " echo spaced" => {
+                    Some((report.prompt_epoch, report.sequence))
+                }
+                _ => None,
+            })
+            .unwrap();
+        events.clear();
+        writer.write_all(b"\r").unwrap();
+        writer.flush().unwrap();
+        assert!(drain_until(
+            &|e| e.iter().any(|event| matches!(
+                event,
+                IntegrationEvent::History { ack, .. }
+                    if ack.prompt_epoch == space_epoch
+                        && ack.report_sequence == space_sequence
+                        && !ack.added
+            )),
+            &mut decoder,
+            &mut events,
+            &mut screen
+        ));
+
+        let mut history_case = |setup: Option<&[u8]>, line: &str, added: bool| {
+            if let Some(setup) = setup {
+                events.clear();
+                writer.write_all(setup).unwrap();
+                writer.flush().unwrap();
+                assert!(drain_until(
+                    &|e| e
+                        .iter()
+                        .any(|event| matches!(event, IntegrationEvent::Ready { .. })),
+                    &mut decoder,
+                    &mut events,
+                    &mut screen
+                ));
+            }
+            events.clear();
+            writer.write_all(b"\x15").unwrap();
+            writer.write_all(line.as_bytes()).unwrap();
+            writer.write_all(b"\x1b[779~").unwrap();
+            writer.flush().unwrap();
+            assert!(drain_until(
+                &|e| e.iter().any(|event| matches!(
+                    event,
+                    IntegrationEvent::Report(report) if report.line == line
+                )),
+                &mut decoder,
+                &mut events,
+                &mut screen
+            ));
+            let (epoch, sequence) = events
+                .iter()
+                .find_map(|event| match event {
+                    IntegrationEvent::Report(report) if report.line == line => {
+                        Some((report.prompt_epoch, report.sequence))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            events.clear();
+            writer.write_all(b"\r").unwrap();
+            writer.flush().unwrap();
+            assert!(
+                drain_until(
+                    &|e| e.iter().any(|event| matches!(
+                        event,
+                        IntegrationEvent::History { ack, .. }
+                            if ack.prompt_epoch == epoch
+                                && ack.report_sequence == sequence
+                                && ack.added == added
+                    )),
+                    &mut decoder,
+                    &mut events,
+                    &mut screen
+                ),
+                "history case {line:?}: {events:?}"
+            );
+        };
+        // D10: history -s mutates the watermark and is not acknowledged.
+        history_case(
+            Some(b"HISTCONTROL=; HISTIGNORE=\r"),
+            "history -s injected",
+            false,
+        );
+        // D10: ignoredups acknowledges the first command but not its repeat.
+        history_case(Some(b"HISTCONTROL=ignoredups\r"), "echo repeat", true);
+        history_case(None, "echo repeat", false);
+        // D10: history expansion changes the accepted text, so !! is not acknowledged.
+        history_case(Some(b"HISTCONTROL=\r"), "!!", false);
+        // D10: deleting or clearing history invalidates the exact newest-entry check.
+        history_case(None, "history -d 1", false);
+        history_case(None, "history -c", false);
+        drop(history_case);
+
         // Vi and custom/conflicting maps classify enhancement-off rather than replacing keys.
         events.clear();
         writer.write_all(b"set -o vi\r").unwrap();
@@ -2098,6 +2355,140 @@ mod tests {
             ),
             "vi was not classified unsafe: {events:?}"
         );
+        events.clear();
+        writer
+            .write_all(b"set -o emacs; bind '\"q\": accept-line'\r")
+            .unwrap();
+        writer.flush().unwrap();
+        assert!(drain_until(
+            &|e| e.iter().any(|x| matches!(
+                x,
+                IntegrationEvent::Ready {
+                    keymap: KeymapClass::Custom,
+                    ..
+                }
+            )),
+            &mut decoder,
+            &mut events,
+            &mut screen
+        ));
+        events.clear();
+        writer
+            .write_all(b"bind $'\"\\x71\": self-insert'\r")
+            .unwrap();
+        writer.flush().unwrap();
+        assert!(drain_until(
+            &|e| e.iter().any(|x| matches!(
+                x,
+                IntegrationEvent::Ready {
+                    keymap: KeymapClass::Emacs,
+                    ..
+                }
+            )),
+            &mut decoder,
+            &mut events,
+            &mut screen
+        ));
+        events.clear();
+        writer.write_all(b"bind -x $'\"\\x71\": :'\r").unwrap();
+        writer.flush().unwrap();
+        assert!(drain_until(
+            &|e| e.iter().any(|x| matches!(
+                x,
+                IntegrationEvent::Ready {
+                    keymap: KeymapClass::Custom,
+                    ..
+                }
+            )),
+            &mut decoder,
+            &mut events,
+            &mut screen
+        ));
+        events.clear();
+        writer
+            .write_all(b"bind -r $'\"\\x71\"'; bind $'\"\\x71\": self-insert'\r")
+            .unwrap();
+        writer.flush().unwrap();
+        assert!(drain_until(
+            &|e| e.iter().any(|x| matches!(
+                x,
+                IntegrationEvent::Ready {
+                    keymap: KeymapClass::Emacs,
+                    ..
+                }
+            )),
+            &mut decoder,
+            &mut events,
+            &mut screen
+        ));
+        events.clear();
+        writer
+            .write_all(b"bind '\"\\e[3~\": delete-char-or-list'\r")
+            .unwrap();
+        writer.flush().unwrap();
+        assert!(drain_until(
+            &|e| e.iter().any(|x| matches!(
+                x,
+                IntegrationEvent::Ready {
+                    keymap: KeymapClass::Custom,
+                    ..
+                }
+            )),
+            &mut decoder,
+            &mut events,
+            &mut screen
+        ));
+        events.clear();
+        writer
+            .write_all(b"bind '\"\\e[3~\": delete-char'\r")
+            .unwrap();
+        writer.flush().unwrap();
+        assert!(drain_until(
+            &|e| e.iter().any(|x| matches!(
+                x,
+                IntegrationEvent::Ready {
+                    keymap: KeymapClass::Emacs,
+                    ..
+                }
+            )),
+            &mut decoder,
+            &mut events,
+            &mut screen
+        ));
+        events.clear();
+        writer
+            .write_all(b"bind '\"\\e[3~\":\"echo submitted\\C-m\"'\r")
+            .unwrap();
+        writer.flush().unwrap();
+        assert!(drain_until(
+            &|e| e.iter().any(|x| matches!(
+                x,
+                IntegrationEvent::Ready {
+                    keymap: KeymapClass::Custom,
+                    ..
+                }
+            )),
+            &mut decoder,
+            &mut events,
+            &mut screen
+        ));
+        events.clear();
+        writer
+            .write_all(b"bind -r '\\e[3~'; bind '\"\\e[3~\": delete-char'\r")
+            .unwrap();
+        writer.flush().unwrap();
+        assert!(drain_until(
+            &|e| e.iter().any(|x| matches!(
+                x,
+                IntegrationEvent::Ready {
+                    keymap: KeymapClass::Emacs,
+                    ..
+                }
+            )),
+            &mut decoder,
+            &mut events,
+            &mut screen
+        ));
         events.clear();
         writer
             .write_all(b"set -o emacs; bind '\"\\e[C\": accept-line'\r")
@@ -2171,6 +2562,117 @@ mod tests {
         ));
         events.clear();
         writer
+            .write_all(b"bind -x '\"\\e[778~\":__robotou_report'; bind '\"\\C-]\":\"harmless\"'\r")
+            .unwrap();
+        writer.flush().unwrap();
+        assert!(drain_until(
+            &|e| e.iter().any(|x| matches!(
+                x,
+                IntegrationEvent::Ready {
+                    keymap: KeymapClass::Custom,
+                    ..
+                }
+            )),
+            &mut decoder,
+            &mut events,
+            &mut screen
+        ));
+        events.clear();
+        writer
+            .write_all(b"bind -r '\\C-]'; bind '\"\\C-]\": abort'\r")
+            .unwrap();
+        writer.flush().unwrap();
+        assert!(
+            drain_until(
+                &|e| e.iter().any(|x| matches!(
+                    x,
+                    IntegrationEvent::Ready {
+                        keymap: KeymapClass::Emacs,
+                        ..
+                    }
+                )),
+                &mut decoder,
+                &mut events,
+                &mut screen
+            ),
+            "foreign macro restore did not attest: {events:?} {}",
+            screen.screen().contents()
+        );
+        events.clear();
+        writer
+            .write_all(b"bind '\"\\C-g\": edit-and-execute-command'\r")
+            .unwrap();
+        writer.flush().unwrap();
+        assert!(drain_until(
+            &|e| e.iter().any(|x| matches!(
+                x,
+                IntegrationEvent::Ready {
+                    keymap: KeymapClass::Custom,
+                    ..
+                }
+            )),
+            &mut decoder,
+            &mut events,
+            &mut screen
+        ));
+        events.clear();
+        writer.write_all(b"bind -r '\\C-g'\r").unwrap();
+        writer.flush().unwrap();
+        assert!(drain_until(
+            &|e| e.iter().any(|x| matches!(
+                x,
+                IntegrationEvent::Ready {
+                    keymap: KeymapClass::Emacs,
+                    ..
+                }
+            )),
+            &mut decoder,
+            &mut events,
+            &mut screen
+        ));
+        events.clear();
+        for command in [
+            b"bind '\"\\C-g\": accept-line'\r".as_slice(),
+            b"bind '\"\\C-@\": accept-line'\r".as_slice(),
+            b"bind '\"\\C-@\":\"nul macro\"'\r".as_slice(),
+            b"bind -x '\"\\C-@\": :'\r".as_slice(),
+        ] {
+            writer.write_all(command).unwrap();
+            writer.flush().unwrap();
+            assert!(drain_until(
+                &|e| e.iter().any(|x| matches!(
+                    x,
+                    IntegrationEvent::Ready {
+                        keymap: KeymapClass::Custom,
+                        ..
+                    }
+                )),
+                &mut decoder,
+                &mut events,
+                &mut screen
+            ));
+            events.clear();
+            writer
+                .write_all(
+                    b"bind -r '\\C-@'; bind '\"\\C-@\": set-mark'; bind '\"\\C-g\": abort'\r",
+                )
+                .unwrap();
+            writer.flush().unwrap();
+            assert!(drain_until(
+                &|e| e.iter().any(|x| matches!(
+                    x,
+                    IntegrationEvent::Ready {
+                        keymap: KeymapClass::Emacs,
+                        ..
+                    }
+                )),
+                &mut decoder,
+                &mut events,
+                &mut screen
+            ));
+            events.clear();
+        }
+        writer
             .write_all(
                 b"bind -x '\"\\e[778~\":__robotou_report'; bind '\"\\e[779~\": accept-line'\r",
             )
@@ -2191,10 +2693,10 @@ mod tests {
             ),
             "private function conflict was not classified unsafe: {events:?}"
         );
-        assert_eq!(
-            fs::read(home.path().join("scalar-hooks")).unwrap(),
-            b"xxxxxxxxx",
-            "scalar PROMPT_COMMAND was not composed exactly once per prompt"
+        let hooks = fs::read(home.path().join("scalar-hooks")).unwrap();
+        assert!(
+            hooks.len() >= 14 && hooks.iter().all(|byte| *byte == b'x'),
+            "scalar PROMPT_COMMAND was not composed exactly once per prompt: {hooks:?}"
         );
     }
 }

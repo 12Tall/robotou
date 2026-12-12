@@ -193,6 +193,89 @@ fn symlinks_are_refused_and_regular_file_permissions_are_preserved() {
 }
 
 #[test]
+fn save_live_commits_an_open_history_exclusion_edit_once() {
+    let dir = TempDir::new().unwrap();
+    let mut pane = SettingsPane::with_dir(Some(dir.path().into()));
+    assert!(pane.form.select("terminal.history_exclude"));
+    pane.form.handle_key(&KeyEvent::from(KeyCode::Enter));
+    pane.form.paste(" exact pattern ");
+
+    pane.save_live(&mut Ctx::new()).unwrap();
+
+    let text = fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    let table: toml::Table = text.parse().unwrap();
+    let values = table["terminal"]["history_exclude"].as_array().unwrap();
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0].as_str(), Some(" exact pattern "));
+}
+
+#[test]
+fn settings_show_commits_exclusion_and_emits_live_policy_before_navigation() {
+    let dir = TempDir::new().unwrap();
+    let mut pane = SettingsPane::with_dir(Some(dir.path().into()));
+    assert!(pane.form.select("terminal.history_exclude"));
+    pane.form.handle_key(&KeyEvent::from(KeyCode::Enter));
+    pane.form.paste("palette pattern ");
+    let mut ctx = Ctx::new();
+
+    pane.run_command("settings.show", &["ui.language".into()], &mut ctx);
+
+    let text = fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    let table: toml::Table = text.parse().unwrap();
+    assert_eq!(
+        table["terminal"]["history_exclude"].as_array().unwrap()[0].as_str(),
+        Some("palette pattern ")
+    );
+    assert_eq!(
+        pane.form
+            .selected_field()
+            .and_then(|field| field.path.last())
+            .and_then(|segment| match segment {
+                form::Seg::Key(key) => Some(key.as_str()),
+                form::Seg::Index(_) => None,
+            }),
+        Some("language")
+    );
+    assert!(ctx.take_requests().iter().any(|request| matches!(
+        request,
+        robotou_core::Request::Run { command, args }
+            if command.as_str() == "term.configure_suggestions"
+                && args.iter().any(|arg| arg == "palette pattern ")
+    )));
+}
+
+#[test]
+fn settings_show_keeps_invalid_exclusion_draft_on_its_field() {
+    let dir = TempDir::new().unwrap();
+    let mut pane = SettingsPane::with_dir(Some(dir.path().into()));
+    assert!(pane.form.select("terminal.history_exclude"));
+    pane.form.handle_key(&KeyEvent::from(KeyCode::Enter));
+    pane.form.paste("[");
+
+    pane.run_command("settings.show", &["ui.language".into()], &mut Ctx::new());
+
+    assert_eq!(
+        pane.form
+            .selected_field()
+            .and_then(|field| field.path.last())
+            .and_then(|segment| match segment {
+                form::Seg::Key(key) => Some(key.as_str()),
+                form::Seg::Index(_) => None,
+            }),
+        Some("history_exclude")
+    );
+    assert_eq!(
+        pane.form
+            .editing
+            .as_ref()
+            .map(|input| input.text.iter().collect::<String>())
+            .as_deref(),
+        Some("[")
+    );
+    assert!(pane.error.is_some());
+}
+
+#[test]
 fn switching_and_closing_dirty_drafts_requires_save_discard_or_cancel() {
     let dir = TempDir::new().unwrap();
     let mut p = SettingsPane::with_dir(Some(dir.path().into()));
@@ -265,7 +348,13 @@ fn invalid_save_during_navigation_returns_to_the_original_draft() {
 fn settings_screen_states() {
     let dir = TempDir::new().unwrap();
     let mut p = SettingsPane::with_dir(Some(dir.path().into()));
-    insta::assert_snapshot!("settings_help", screen(&mut p));
+    // Without Mail the list is shorter, so the scrollbar thumb is longer.
+    let help = if cfg!(feature = "mail") {
+        "settings_help"
+    } else {
+        "settings_help_without_mail"
+    };
+    insta::assert_snapshot!(help, screen(&mut p));
     p.open(FileKind::Config).unwrap();
     draft(&mut p, "[agent]\nprovider = 'ollama'\n");
     insta::assert_snapshot!("settings_dirty", screen(&mut p));

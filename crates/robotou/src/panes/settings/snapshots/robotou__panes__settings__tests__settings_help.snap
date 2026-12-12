@@ -1,5 +1,6 @@
 ---
 source: crates/robotou/src/panes/settings/tests.rs
+assertion_line: 268
 expression: screen(&mut p)
 ---
 Settings   changes apply after restarting robotou
@@ -7,7 +8,7 @@ Settings   changes apply after restarting robotou
  Appearance and language                                                                                                                   █
  language               ‹ auto › (default)            Language of robotou's text: auto, en, zh-CN, ja                                      █
  hints                  ‹ smart › (default)           Key hints row: smart (learns), always or off                                         █
- scrollbars             ‹ auto › (default)            Vertical scrollbars when content does not fit: auto or off                           █
+ scrollbars             ‹ auto › (default)            Vertical scrollbars when content does not fit: auto or off                           │
  tooltips               [x] on (default)              Tooltips when the pointer rests on a button, tab or status item                      │
  Keys                                                                                                                                      │
  preset                 ‹ jetbrains › (default)       Key preset: jetbrains (default) or vscode                                            │
@@ -22,7 +23,7 @@ Settings   changes apply after restarting robotou
  watch                  [x] on (default)              The files tree follows changes on disk and on the host                               │
  Terminal                                                                                                                                  │
  keep_running           [x] on (default)              Keep shells running after robotou quits                                              │
+ suggestions            [x] on (default)              Shell-confirmed terminal suggestions and command recording                           │
+ history_exclude        — (default)                   Command globs never kept in robotou terminal history                                 │
  Updates                                                                                                                                   │
- check                  [x] on (default)              Look for a newer build once a day                                                    │
- auto                   [ ] off (default)             Install a newer build by itself                                                      │
 Changes are saved to config.toml as you make them.  ·  ↑↓ choose · Enter/Space change · ←→ pick · Del default · c config.toml · k keymap.tom

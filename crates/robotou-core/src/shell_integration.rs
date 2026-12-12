@@ -121,6 +121,13 @@ impl fmt::Debug for LineReport {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryAck {
+    pub prompt_epoch: u64,
+    pub report_sequence: u64,
+    pub added: bool,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum IntegrationEvent {
     Handshake(IntegrationMetadata),
@@ -133,8 +140,24 @@ pub enum IntegrationEvent {
         token: LaunchToken,
         prompt_epoch: u64,
         keymap: KeymapClass,
+        safe: bool,
+        queued: bool,
+    },
+    /// Text-free server snapshot. It restores display metadata but never grants eligibility.
+    Snapshot(IntegrationMetadata),
+    /// Content-free notice that another attachment changed or wrote to the server session.
+    ForeignInput {
+        token: LaunchToken,
+        sequence: u64,
+        count: u64,
+        tail: bool,
     },
     Report(LineReport),
+    /// Bash's text-free decision for the command submitted from an earlier prompt.
+    History {
+        token: LaunchToken,
+        ack: HistoryAck,
+    },
 }
 
 impl fmt::Debug for IntegrationEvent {
@@ -155,13 +178,35 @@ impl fmt::Debug for IntegrationEvent {
                 token,
                 prompt_epoch,
                 keymap,
+                safe,
+                queued,
             } => f
                 .debug_struct("Ready")
                 .field("token", token)
                 .field("prompt_epoch", prompt_epoch)
                 .field("keymap", keymap)
+                .field("safe", safe)
+                .field("queued", queued)
+                .finish(),
+            Self::Snapshot(metadata) => f.debug_tuple("Snapshot").field(metadata).finish(),
+            Self::ForeignInput {
+                token,
+                sequence,
+                count,
+                tail,
+            } => f
+                .debug_struct("ForeignInput")
+                .field("token", token)
+                .field("sequence", sequence)
+                .field("count", count)
+                .field("tail", tail)
                 .finish(),
             Self::Report(report) => f.debug_tuple("Report").field(report).finish(),
+            Self::History { token, ack } => f
+                .debug_struct("History")
+                .field("token", token)
+                .field("ack", ack)
+                .finish(),
         }
     }
 }
@@ -229,8 +274,13 @@ impl IntegrationState {
             Self::Unavailable => return false,
         };
         let token = match &event {
-            IntegrationEvent::Handshake(metadata) => &metadata.token,
-            IntegrationEvent::Phase { token, .. } | IntegrationEvent::Ready { token, .. } => token,
+            IntegrationEvent::Handshake(metadata) | IntegrationEvent::Snapshot(metadata) => {
+                &metadata.token
+            }
+            IntegrationEvent::Phase { token, .. }
+            | IntegrationEvent::Ready { token, .. }
+            | IntegrationEvent::ForeignInput { token, .. }
+            | IntegrationEvent::History { token, .. } => token,
             IntegrationEvent::Report(report) => &report.token,
         };
         if token != expected {
@@ -241,6 +291,13 @@ impl IntegrationState {
                 metadata.phase = ShellPhase::Suspended;
                 metadata.ready = false;
                 metadata.prompt_epoch = 0;
+                *self = Self::Suspended(metadata, 0);
+                true
+            }
+            IntegrationEvent::Snapshot(mut metadata) if matches!(self, Self::Awaiting(_)) => {
+                metadata.phase = ShellPhase::Suspended;
+                metadata.ready = false;
+                metadata.keymap = None;
                 *self = Self::Suspended(metadata, 0);
                 true
             }
@@ -284,6 +341,7 @@ impl IntegrationState {
             IntegrationEvent::Ready {
                 prompt_epoch,
                 keymap,
+                safe,
                 ..
             } => {
                 let Self::WaitingReady(mut metadata, sequence) = self.clone() else {
@@ -292,7 +350,7 @@ impl IntegrationState {
                 if prompt_epoch != metadata.prompt_epoch {
                     return false;
                 }
-                metadata.ready = keymap.enhancement_safe();
+                metadata.ready = safe && keymap.enhancement_safe();
                 *self = if metadata.ready {
                     metadata.keymap = Some(keymap);
                     metadata.phase = ShellPhase::Editable;
@@ -314,7 +372,11 @@ impl IntegrationState {
                 *sequence = report.sequence;
                 true
             }
-            IntegrationEvent::Handshake(_) => false,
+            IntegrationEvent::History { ack, .. } => self
+                .metadata()
+                .is_some_and(|metadata| ack.prompt_epoch <= metadata.prompt_epoch),
+            IntegrationEvent::ForeignInput { .. } => self.metadata().is_some(),
+            IntegrationEvent::Handshake(_) | IntegrationEvent::Snapshot(_) => false,
         }
     }
 
@@ -418,11 +480,36 @@ pub fn frame(event: &IntegrationEvent) -> Vec<u8> {
             token,
             prompt_epoch,
             keymap,
+            safe,
+            queued,
         } => vec![
             "ready".into(),
             token.expose().into(),
             prompt_epoch.to_string(),
             keymap_name(*keymap).into(),
+            if *safe { "1" } else { "0" }.into(),
+            if *queued { "1" } else { "0" }.into(),
+        ],
+        IntegrationEvent::ForeignInput {
+            token,
+            sequence,
+            count,
+            tail,
+        } => vec![
+            "foreign".into(),
+            token.expose().into(),
+            sequence.to_string(),
+            count.to_string(),
+            if *tail { "1" } else { "0" }.into(),
+        ],
+        IntegrationEvent::Snapshot(m) => vec![
+            "snapshot".into(),
+            m.token.expose().into(),
+            shell_name(m.shell).into(),
+            encode_field(&m.shell_version),
+            path_name(m.path_flavor).into(),
+            phase_name(m.phase).into(),
+            m.prompt_epoch.to_string(),
         ],
         IntegrationEvent::Report(r) => vec![
             "report".into(),
@@ -433,6 +520,13 @@ pub fn frame(event: &IntegrationEvent) -> Vec<u8> {
             privacy_name(r.privacy).into(),
             encode_field(&r.cwd),
             encode_field(&r.line),
+        ],
+        IntegrationEvent::History { token, ack } => vec![
+            "history".into(),
+            token.expose().into(),
+            ack.prompt_epoch.to_string(),
+            ack.report_sequence.to_string(),
+            if ack.added { "added" } else { "skipped" }.into(),
         ],
     };
     let mut out = OSC_PREFIX.to_vec();
@@ -481,10 +575,40 @@ pub fn parse_frame(bytes: &[u8]) -> Option<IntegrationEvent> {
             phase: parse_phase(f[2])?,
             prompt_epoch: f[3].parse().ok()?,
         }),
-        "ready" if f.len() == 4 => Some(IntegrationEvent::Ready {
+        "ready" if matches!(f.len(), 5 | 6) => Some(IntegrationEvent::Ready {
             token: token(f[1])?,
             prompt_epoch: f[2].parse().ok()?,
             keymap: parse_keymap(f[3])?,
+            safe: f[4] == "1",
+            queued: f.get(5).is_none_or(|value| *value != "0"),
+        }),
+        "foreign" if f.len() == 5 => Some(IntegrationEvent::ForeignInput {
+            token: token(f[1])?,
+            sequence: f[2].parse().ok()?,
+            count: f[3].parse().ok()?,
+            tail: f[4] == "1",
+        }),
+        "snapshot" if f.len() == 7 => Some(IntegrationEvent::Snapshot(IntegrationMetadata {
+            token: token(f[1])?,
+            shell: parse_shell(f[2])?,
+            shell_version: decode_field(f[3], 128)?,
+            path_flavor: parse_path(f[4])?,
+            phase: parse_phase(f[5])?,
+            prompt_epoch: f[6].parse().ok()?,
+            ready: false,
+            keymap: None,
+        })),
+        "history" if f.len() == 5 => Some(IntegrationEvent::History {
+            token: token(f[1])?,
+            ack: HistoryAck {
+                prompt_epoch: f[2].parse().ok()?,
+                report_sequence: f[3].parse().ok()?,
+                added: match f[4] {
+                    "added" => true,
+                    "skipped" => false,
+                    _ => return None,
+                },
+            },
         }),
         "report" if f.len() == 8 => {
             let line = decode_field(f[7], MAX_LINE_BYTES)?;
@@ -958,7 +1082,9 @@ mod tests {
         assert!(state.apply(IntegrationEvent::Ready {
             token: token.clone(),
             prompt_epoch: 1,
-            keymap: KeymapClass::Vi
+            keymap: KeymapClass::Vi,
+            safe: true,
+            queued: false,
         }));
         assert!(matches!(state, IntegrationState::Suspended(_, _)));
         assert!(state.apply(IntegrationEvent::Phase {
@@ -974,7 +1100,9 @@ mod tests {
         assert!(state.apply(IntegrationEvent::Ready {
             token: token.clone(),
             prompt_epoch: 2,
-            keymap: KeymapClass::Emacs
+            keymap: KeymapClass::Emacs,
+            safe: true,
+            queued: false,
         }));
         let mut first = report();
         if let IntegrationEvent::Report(value) = &mut first {
@@ -1038,11 +1166,15 @@ mod tests {
             token: token.clone(),
             prompt_epoch: 1,
             keymap: KeymapClass::Emacs,
+            safe: true,
+            queued: false,
         }));
         assert!(!state.apply(IntegrationEvent::Ready {
             token,
             prompt_epoch: 1,
             keymap: KeymapClass::Emacs,
+            safe: true,
+            queued: false,
         }));
     }
 
@@ -1076,6 +1208,8 @@ mod tests {
                 token: token.clone(),
                 prompt_epoch: 1,
                 keymap: KeymapClass::Emacs,
+                safe: true,
+                queued: false,
             },
         ] {
             assert!(state.apply(event));
@@ -1099,6 +1233,8 @@ mod tests {
             token: token.clone(),
             prompt_epoch: 1,
             keymap: KeymapClass::Emacs,
+            safe: true,
+            queued: false,
         }));
         assert!(!state.apply(first));
         assert!(state.apply(IntegrationEvent::Phase {
@@ -1115,6 +1251,8 @@ mod tests {
             token,
             prompt_epoch: 2,
             keymap: KeymapClass::Emacs,
+            safe: true,
+            queued: false,
         }));
         let mut replay = report();
         if let IntegrationEvent::Report(report) = &mut replay {

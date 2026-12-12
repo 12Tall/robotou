@@ -276,8 +276,29 @@ cannot verify are left untouched, with integration off. robotou adds its own ste
 command's real exit status, and robotou never changes your shell options. If `errexit` (`set -e`) is
 on when the shell starts, integration stays off. If you turn it on later, robotou restores your
 original `PS0`, `PS1` and `PROMPT_COMMAND` at the next prompt and switches itself off. A prompt
-framework that rewrites `PS1` and drops robotou's marker also turns integration off. Design details:
-[terminal shell integration](architecture/terminal-shell-integration.md).
+framework that rewrites `PS1` and drops robotou's marker also turns integration off.
+
+#### Terminal command history
+
+In integrated Bash 5.1+ panes, robotou records only single-line commands that Bash confirms it
+actually added to history after an ordinary typed Enter. Pasted and programmatic commands are not
+recorded. Leading-space commands, commands rejected by `HISTCONTROL`/`HISTIGNORE`, lines over 4 KiB,
+multiline/control-bearing lines, privilege wrappers (`sudo`, `su`, `doas`, `pkexec`, `run0`), likely
+credential or secret options/assignments, and `[terminal] history_exclude` globs are filtered by one
+conservative Rust shell lexer. robotou never reads `~/.bash_history` and does not change Bash's
+history settings.
+
+The newest 200 entries, up to 256 KiB, are deduplicated per workspace root and shell family. On
+Linux and macOS they persist in a private 0700 directory/0600 file under robotou's data directory at
+`terminal-history/<workspace-sha256>.json`; terminal history is not included in saved session JSON.
+Windows terminal integration is fail-closed and does not record this history yet, and neither do
+terminals on remote hosts.
+Set `[terminal] suggestions = false` or run `term.suggestions` to stop probing and recording
+immediately without deleting the file. Run `term.history_clear` for the current workspace or
+`term.history_clear all` for every workspace. The feature is unavailable in unintegrated panes and
+unsupported shells/keymaps.
+
+Design details: [terminal shell integration](architecture/terminal-shell-integration.md).
 
 ### Workspaces
 

@@ -134,7 +134,10 @@ fn function_key(out: &mut Vec<u8>, n: u8, param: u8) -> Option<()> {
 /// the program can tell it was pasted. Any end marker inside the text is removed first.
 pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     if bracketed {
-        let clean = text.replace("\x1b[201~", "");
+        let clean: String = text
+            .chars()
+            .filter(|character| *character != '\x1b')
+            .collect();
         format!("\x1b[200~{clean}\x1b[201~").into_bytes()
     } else {
         text.as_bytes().to_vec()
