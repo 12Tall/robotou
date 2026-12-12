@@ -17,7 +17,8 @@ mkdir -p "$work/home"
 run "$work/good" | tee "$work/good.log"
 grep -q "checked $name.tar.gz against" "$work/good.log"
 "$work/good/robotou" --version
-sed -i 's/^./0/' "$work/copy/SHA256SUMS"
+# A sum that cannot match. (Editing the real one flakes: it may already have the new digit.)
+printf '%064d  %s.tar.gz\n' 0 "$name" >"$work/copy/SHA256SUMS"
 if run "$work/bad" >"$work/bad.log" 2>&1; then
     echo "a mismatched archive was installed" >&2
     exit 1
