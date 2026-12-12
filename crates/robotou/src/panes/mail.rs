@@ -10,7 +10,8 @@
 //!
 //! Keys in the list: ↑↓ choose, Enter read, c write, r reply, R reply to all, f forward,
 //! d delete, u read/unread, s star, g refresh, M more, F folders, Tab next account,
-//! A add an account, X remove it, L lock. While reading, o shows the message in the browser.
+//! A add an account, X remove it, L lock. While reading, o shows the message in the browser
+//! with network pictures; O shows it without them.
 
 mod agent_panel;
 mod fields;
@@ -165,6 +166,8 @@ pub fn texts() -> Vec<&'static str> {
         "export message",
         "Export message to:",
         "browser",
+        "browser with pictures",
+        "browser without network pictures",
         "next field",
         "copy address",
         "use the pasted address",
@@ -1128,9 +1131,9 @@ impl MailPane {
         };
         match robotou_mail::page::serve(&html, pictures) {
             Ok(url) if (self.open_url)(&url) => self.say(if pictures {
-                t!("opened in the browser")
+                t!("opened in the browser with pictures from the network; O hides them")
             } else {
-                t!("opened in the browser without pictures from the network; O loads them too")
+                t!("opened in the browser without pictures from the network; o loads them too")
             }),
             Ok(_) => self.warn(t!("no browser could be started here")),
             Err(e) => self.warn(t!("cannot show the page: {e}", e)),
@@ -2794,7 +2797,7 @@ impl MailPane {
                 if let Some(open) = self.open_mut() {
                     open.view = View::Read(reading);
                 }
-                self.show_page(c == 'O');
+                self.show_page(c == 'o');
                 return Handled::Yes;
             }
             KeyCode::Char('v') => {
@@ -5389,7 +5392,7 @@ impl Pane for MailPane {
                 tools.push(Tool::new(
                     "↗",
                     "mail.page",
-                    "Show this message in the system's browser",
+                    "Show this message in the system's browser with network pictures",
                 ));
             }
             return tools;
@@ -5899,7 +5902,7 @@ impl Pane for MailPane {
                 true
             }
             "mail.page" if self.part == Part::Whole => {
-                self.show_page(false);
+                self.show_page(true);
                 true
             }
             _ if self.part == Part::Whole => match Go::parse(id, args) {
@@ -6470,7 +6473,8 @@ impl MailPane {
                     ("R", "reply all"),
                     ("f", "forward"),
                     ("d", "delete"),
-                    ("o", "browser"),
+                    ("o", "browser with pictures"),
+                    ("O", "browser without network pictures"),
                     ("v", "export message"),
                     ("1-9", "save attachment"),
                     ("Esc", "back"),

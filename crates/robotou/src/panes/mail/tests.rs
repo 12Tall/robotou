@@ -2224,6 +2224,8 @@ fn page_browser(url: &str) -> bool {
 
 #[test]
 fn a_message_with_html_is_shown_in_the_browser() {
+    PAGES.lock().unwrap().clear();
+
     fn answers(c: &str) -> Vec<String> {
         if !c.starts_with("UID FETCH") {
             return imap_answers(c);
@@ -2259,14 +2261,22 @@ fn a_message_with_html_is_shown_in_the_browser() {
         assert!(p.wants_esc(), "the message stays");
         let shown = text(&p);
         if has_page {
-            assert!(shown.contains("without pictures"), "{shown}");
+            assert!(shown.contains("with pictures from the network"), "{shown}");
+            press(&mut p, KeyCode::Char('O'));
+            let shown = text(&p);
+            assert!(
+                shown.contains("without pictures from the network"),
+                "{shown}"
+            );
             assert!(p.run_command("mail.page", &[], &mut Ctx::new()));
+            let shown = text(&p);
+            assert!(shown.contains("with pictures from the network"), "{shown}");
         } else {
             assert!(shown.contains("text only"), "{shown}");
         }
     }
     let pages = PAGES.lock().unwrap();
-    assert_eq!(pages.len(), 2);
+    assert_eq!(pages.len(), 3);
     assert!(pages.iter().all(|u| u.starts_with("http://127.0.0.1:")));
 }
 

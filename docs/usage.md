@@ -1573,7 +1573,8 @@ tree, message summaries, and a reader or composer above Mail Agent. Expanding an
 its folders; choosing a folder changes the active mailbox. Checkboxes and star buttons do not open a
 message. Summary rows show sender, localized date, subject, flags, thread count and the real bounded
 `BODY.PEEK` preview; a threaded preview is labelled as coming from its latest message. HTML mail
-stays sandboxed, and remote images load only after the explicit reader action.
+stays sandboxed and loads remote images by default; **Hide remote images** disables them for the
+current message.
 
 Below desktop width the account tree becomes a drawer. At phone-like widths, or when height is too
 small, the **Accounts / Messages / Message / Mail Agent** navigation shows one usable region at a
@@ -1692,9 +1693,9 @@ are not overwritten). While reading, `r`, `R`, `f` and `d` work as in the list, 
 returns to the message when sent or discarded.
 
 `o` (or `↗` in the tab's title row) shows a message that has an HTML version in your system's
-browser, as its sender laid it out. It runs no scripts and loads nothing from the network: a
-picture fetched from there tells the sender that you read the message. `O` loads those pictures
-too. The page is given out by robotou on this machine only, for two minutes, and is not written
+browser, as its sender laid it out, including pictures from the network. A fetched picture can tell
+the sender that you read the message; `O` opens it without network pictures. The page runs no
+scripts, is given out by robotou on this machine only for two minutes, and is not written
 to a file by robotou; over SSH the browser of your own computer cannot reach it.
 
 While writing, Tab moves between To, Cc, Bcc, Subject, Attachments and the message; addresses are
