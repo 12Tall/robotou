@@ -94,6 +94,32 @@ pub fn recent() -> Vec<Place> {
     read_recent().into_iter().map(|r| r.place).collect()
 }
 
+/// A bounded recent-workspace reader for latency-sensitive command completion.
+pub(crate) fn completion_recent(limit: usize, deadline: Instant) -> Vec<Place> {
+    use std::io::Read as _;
+
+    const MAX_BYTES: u64 = 256 * 1024;
+    let Some(path) = data_file("recent.json") else {
+        return Vec::new();
+    };
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    if file.take(MAX_BYTES + 1).read_to_end(&mut bytes).is_err()
+        || bytes.len() as u64 > MAX_BYTES
+        || Instant::now() >= deadline
+    {
+        return Vec::new();
+    }
+    serde_json::from_slice::<Vec<Recent>>(&bytes)
+        .unwrap_or_default()
+        .into_iter()
+        .take(limit)
+        .map(|recent| recent.place)
+        .collect()
+}
+
 fn read_recent() -> Vec<Recent> {
     data_file("recent.json")
         .and_then(|path| std::fs::read_to_string(path).ok())
@@ -389,12 +415,28 @@ impl SessionLock {
         Ok((resolved, lock))
     }
 
+    /// Acquires the current folder before a direct remote operand. Its accepted limitation is
+    /// explained with the named-session form that avoids sharing that folder session.
+    pub(crate) fn acquire_resolved_for_remote_start(name: &str) -> anyhow::Result<(String, Self)> {
+        let lock = Self::acquire_path_with_busy_hint(name, lock_path(name)?)?;
+        let resolved = resolve_session_name(name)?.unwrap_or_else(|| name.to_string());
+        Ok((resolved, lock))
+    }
+
     fn acquire_at(data_dir: &Path, name: &str) -> anyhow::Result<Self> {
         let path = lock_path_at(data_dir, name)?;
         Self::acquire_path(name, path)
     }
 
     fn acquire_path(name: &str, path: PathBuf) -> anyhow::Result<Self> {
+        Self::acquire_path_inner(name, path, false)
+    }
+
+    fn acquire_path_with_busy_hint(name: &str, path: PathBuf) -> anyhow::Result<Self> {
+        Self::acquire_path_inner(name, path, true)
+    }
+
+    fn acquire_path_inner(name: &str, path: PathBuf, remote_start: bool) -> anyhow::Result<Self> {
         let key = ownership_key(name)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -407,6 +449,11 @@ impl SessionLock {
             .open(path)?;
         match file.try_lock() {
             Ok(()) => Ok(Self { key, _file: file }),
+            Err(TryLockError::WouldBlock) if remote_start => anyhow::bail!(
+                "{}\n{}",
+                t!("session {name} is open in a running robotou", name),
+                t!("hint: use robotou --session NAME host:path")
+            ),
             Err(TryLockError::WouldBlock) => {
                 anyhow::bail!(t!("session {name} is open in a running robotou", name))
             }
@@ -600,13 +647,17 @@ pub fn expand(text: &str) -> PathBuf {
     }
 }
 
-/// Folders to complete `typed` with on the command line: the folders in its parent whose name
-/// starts with what follows the last slash, written as typed (`~/pro` → `~/projects/`).
-pub fn folder_completions(typed: &str, limit: usize) -> Vec<String> {
+/// Paths to complete `typed` with on the command line. Directories end in a slash; files are
+/// returned separately so callers only offer them to file-valued arguments.
+pub fn path_completions(
+    typed: &str,
+    limit: usize,
+    include_files: bool,
+) -> (Vec<String>, Vec<String>) {
     let typed = typed.trim_matches('"');
     let (dir_text, prefix) = match typed.rfind(['/', '\\']) {
         Some(i) => (&typed[..=i], &typed[i + 1..]),
-        None if typed == "~" => return vec!["~/".into()],
+        None if typed == "~" => return (vec!["~/".into()], Vec::new()),
         None => ("", typed),
     };
     let dir = if dir_text.is_empty() {
@@ -615,31 +666,125 @@ pub fn folder_completions(typed: &str, limit: usize) -> Vec<String> {
         expand(dir_text)
     };
     let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let show_hidden = prefix.starts_with('.');
-    let names = bounded_folder_names(
-        entries.flatten().map(|entry| {
-            (entry.file_type().is_ok_and(|kind| kind.is_dir()) || entry.path().is_dir())
-                .then(|| entry.file_name().to_string_lossy().into_owned())
-        }),
-        prefix,
-        show_hidden,
-        limit,
-    );
-    names
-        .into_iter()
-        .map(|name| {
-            let safe_prefix = if dir_text.is_empty() && name.starts_with('-') {
-                "./"
-            } else {
-                dir_text
-            };
-            format!("{safe_prefix}{name}/")
-        })
-        .collect()
+    let started = Instant::now();
+    let scan_limit = limit.saturating_mul(10).max(100);
+    let mut folders = Vec::new();
+    let mut files = Vec::new();
+    for entry in entries.flatten().take(scan_limit) {
+        if started.elapsed() >= std::time::Duration::from_millis(15) {
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(prefix) || (!show_hidden && name.starts_with('.')) {
+            continue;
+        }
+        let safe_prefix = if dir_text.is_empty() && name.starts_with('-') {
+            "./"
+        } else {
+            dir_text
+        };
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir()) || entry.path().is_dir();
+        if is_dir {
+            folders.push(format!("{safe_prefix}{name}/"));
+        } else if include_files {
+            files.push(format!("{safe_prefix}{name}"));
+        }
+        if folders.len() + files.len() >= limit {
+            break;
+        }
+    }
+    folders.sort_by_key(|name| name.to_lowercase());
+    files.sort_by_key(|name| name.to_lowercase());
+    (folders, files)
 }
 
+/// Directories and executable files for a program-valued command-line argument.
+pub(crate) fn program_path_completions(
+    typed: &str,
+    limit: usize,
+    extensions: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let typed = typed.trim_matches('"');
+    let (dir_text, prefix) = match typed.rfind(['/', '\\']) {
+        Some(index) => (&typed[..=index], &typed[index + 1..]),
+        None if typed == "~" => return (vec!["~/".into()], Vec::new()),
+        None => ("", typed),
+    };
+    let dir = if dir_text.is_empty() {
+        std::env::current_dir().unwrap_or_default()
+    } else {
+        expand(dir_text)
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (Vec::new(), Vec::new());
+    };
+    let show_hidden = prefix.starts_with('.');
+    let started = Instant::now();
+    let scan_limit = limit.saturating_mul(10).max(100);
+    let mut folders = Vec::new();
+    let mut programs = Vec::new();
+    for entry in entries.flatten().take(scan_limit) {
+        if started.elapsed() >= Duration::from_millis(15) {
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(prefix) || (!show_hidden && name.starts_with('.')) {
+            continue;
+        }
+        let safe_prefix = if dir_text.is_empty() && name.starts_with('-') {
+            "./"
+        } else {
+            dir_text
+        };
+        let path = entry.path();
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            folders.push(format!("{safe_prefix}{name}/"));
+        } else if metadata.is_file() && completion_executable(&path, &metadata, extensions) {
+            programs.push(format!("{safe_prefix}{name}"));
+        }
+        if folders.len() + programs.len() >= limit {
+            break;
+        }
+    }
+    folders.sort_by_key(|name| name.to_lowercase());
+    programs.sort_by_key(|name| name.to_lowercase());
+    (folders, programs)
+}
+
+fn completion_executable(path: &Path, metadata: &std::fs::Metadata, extensions: &[String]) -> bool {
+    if !extensions.is_empty() {
+        let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
+            return false;
+        };
+        let extension = format!(".{extension}").to_ascii_lowercase();
+        return extensions.iter().any(|candidate| candidate == &extension);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows has no executable bit: the extension list above decides.
+        let _ = metadata;
+        true
+    }
+}
+
+/// Folders to complete `typed` with on the command line.
+#[cfg(test)]
+pub fn folder_completions(typed: &str, limit: usize) -> Vec<String> {
+    path_completions(typed, limit, false).0
+}
+
+#[cfg(test)]
 fn bounded_folder_names(
     entries: impl Iterator<Item = Option<String>>,
     prefix: &str,
@@ -669,6 +814,34 @@ pub(crate) fn named_session_names() -> Vec<String> {
         .into_iter()
         .filter(|name| !is_folder_session(name))
         .collect()
+}
+
+/// Bounded session-name enumeration for latency-sensitive command completion.
+pub(crate) fn completion_session_names(limit: usize, deadline: Instant) -> Vec<String> {
+    let Ok(dir) = sessions_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for entry in entries.take(limit.saturating_mul(8).max(128)).flatten() {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
+            continue;
+        };
+        if robotou_core::session::valid_session_name(name) && !is_folder_session(name) {
+            names.push(name.to_string());
+            if names.len() >= limit {
+                break;
+            }
+        }
+    }
+    names.sort();
+    names
 }
 
 fn metadata_for_place(place: &Place) -> Option<SessionMetadata> {

@@ -1,8 +1,8 @@
 //! Shell completion for robotou's hand-written command line.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use robotou_core::t;
 
@@ -11,6 +11,16 @@ use crate::workspaces;
 const MARKER: &str = "# robotou completion";
 const STARTUP_MARKER: &str = "# robotou: completions";
 const SHELLS: [&str; 4] = ["bash", "zsh", "fish", "powershell"];
+/// Time for gathering sessions, hosts, paths and the configured language: the only part that
+/// touches the filesystem or other processes.
+const REQUEST_BUDGET: Duration = Duration::from_millis(50);
+/// Grammar checks per request. Checking is pure computation, so it is bounded by count, not
+/// by a clock: a clock would let a slow machine (or the first load of a translation catalog)
+/// drop even the fixed flags and commands.
+const MAX_VALIDATED: usize = 1024;
+const MAX_WORDS: usize = 128;
+const MAX_INPUT_BYTES: usize = 16 * 1024;
+const MAX_CANDIDATES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shell {
@@ -19,7 +29,6 @@ pub enum Shell {
     Fish,
     Pwsh,
 }
-
 impl Shell {
     fn parse(text: &str) -> Option<Self> {
         match text.to_ascii_lowercase().as_str() {
@@ -30,7 +39,6 @@ impl Shell {
             _ => None,
         }
     }
-
     fn name(self) -> &'static str {
         match self {
             Self::Bash => "bash",
@@ -41,42 +49,44 @@ impl Shell {
     }
 }
 
-/// The kinds of candidates, in the order the shells list them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Group {
     Commands,
     Options,
     Sessions,
     Recent,
+    Hosts,
     Folders,
+    Files,
     Terminals,
+    Jobs,
+    Programs,
     Shells,
 }
-
 impl Group {
-    /// The heading zsh shows above the group, and the tag it groups by.
     fn heading(self) -> String {
         match self {
             Group::Commands => t!("commands"),
             Group::Options => t!("options"),
             Group::Sessions => t!("saved sessions"),
             Group::Recent => t!("recent workspaces"),
+            Group::Hosts => t!("hosts"),
             Group::Folders => t!("folders"),
+            Group::Files => t!("files"),
             Group::Terminals => t!("terminals"),
+            Group::Jobs => t!("jobs"),
+            Group::Programs => t!("programs"),
             Group::Shells => t!("shells"),
         }
     }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Candidate {
     value: String,
     description: String,
     group: Group,
 }
-
 impl Candidate {
-    /// An option when it starts with `-`, else a command; [`Candidate::in_group`] says otherwise.
     fn new(value: impl Into<String>, description: impl Into<String>) -> Self {
         let value = value.into();
         let group = if value.starts_with('-') {
@@ -90,57 +100,77 @@ impl Candidate {
             group,
         }
     }
-
     fn in_group(mut self, group: Group) -> Self {
         self.group = group;
         self
     }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SavedSession {
     name: String,
     folder: Option<PathBuf>,
     saved: Option<SystemTime>,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RunningTerminal {
     name: String,
     folder: String,
 }
-
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Job {
+    id: String,
+    name: String,
+}
 #[derive(Debug, Default)]
 struct CompletionData {
     sessions: Vec<SavedSession>,
     places: Vec<PathBuf>,
     terminals: Vec<RunningTerminal>,
     folders: Vec<String>,
+    files: Vec<String>,
+    programs: Vec<String>,
+    jobs: Vec<Job>,
+    hosts: Vec<String>,
 }
 
-/// Handles `robotou completions ...`.
-pub fn command(args: &[String]) -> Result<(), String> {
+enum CompletionsCommand {
+    Install(Option<Shell>),
+    Script(Shell),
+}
+
+fn parse_command(args: &[String]) -> Result<CompletionsCommand, String> {
     match args {
-        [install] if install == "install" => install_command(None),
-        [install, shell] if install == "install" => {
-            let shell = Shell::parse(shell).ok_or_else(|| t!("unknown shell: {shell}", shell))?;
-            install_command(Some(shell))
-        }
-        [shell] => {
-            let shell = Shell::parse(shell).ok_or_else(|| t!("unknown shell: {shell}", shell))?;
-            print!("{}", script(shell));
-            Ok(())
-        }
+        [install] if install == "install" => Ok(CompletionsCommand::Install(None)),
+        [install, shell] if install == "install" => Shell::parse(shell)
+            .map(|shell| CompletionsCommand::Install(Some(shell)))
+            .ok_or_else(|| t!("unknown shell: {shell}", shell)),
+        [shell] => Shell::parse(shell)
+            .map(CompletionsCommand::Script)
+            .ok_or_else(|| t!("unknown shell: {shell}", shell)),
         _ => Err(t!(
             "usage: robotou completions bash|zsh|fish|powershell|install [shell]"
         )),
     }
 }
 
-/// Handles hidden `robotou __complete <position> -- <words...>` without errors or side effects.
+/// Side-effect-free grammar acceptance for completion candidate validation.
+fn validate_args_prefix(args: &[String]) -> bool {
+    args.is_empty() || parse_command(args).is_ok()
+}
+
+pub fn command(args: &[String]) -> Result<(), String> {
+    match parse_command(args)? {
+        CompletionsCommand::Install(shell) => install_command(shell),
+        CompletionsCommand::Script(shell) => {
+            print!("{}", script(shell));
+            Ok(())
+        }
+    }
+}
+
 pub fn hidden(args: &[String]) {
-    // Scripts from this version ask for a third column, the group's heading; older installed
-    // scripts read two.
+    let deadline = Instant::now() + REQUEST_BUDGET;
+    robotou_core::i18n::set(robotou_core::i18n::system());
     let (groups, args) = match args.first().map(String::as_str) {
         Some("--groups") => (true, &args[1..]),
         _ => (false, args),
@@ -152,271 +182,824 @@ pub fn hidden(args: &[String]) {
         Some("--") => &args[2..],
         _ => &args[1..],
     };
-    let current = words.get(position).map_or("", String::as_str);
-    let data = runtime_data(words, position, current);
-    for candidate in candidates(words, position, &data) {
+    if position >= words.len()
+        || words.len() > MAX_WORDS
+        || words.iter().map(String::len).sum::<usize>() > MAX_INPUT_BYTES
+    {
+        return;
+    }
+    let context = CompletionContext::at(words, position);
+    let data = runtime_data(words, position, &context, deadline);
+    for candidate in candidates_with_context(words, position, &context, &data) {
         if !(safe(&candidate.value) && safe(&candidate.description)) {
             continue;
         }
         if groups {
-            let heading = candidate.group.heading();
-            println!("{}\t{}\t{heading}", candidate.value, candidate.description);
+            println!(
+                "{}\t{}\t{}",
+                candidate.value,
+                candidate.description,
+                candidate.group.heading()
+            )
         } else {
-            println!("{}\t{}", candidate.value, candidate.description);
+            println!("{}\t{}", candidate.value, candidate.description)
         }
     }
 }
 
 fn safe(text: &str) -> bool {
     !text.chars().any(char::is_control)
+        && (!text.starts_with('-') || text.starts_with("--") || matches!(text, "-h" | "-V"))
 }
 
-fn runtime_data(words: &[String], position: usize, current: &str) -> CompletionData {
-    let sessions = if word_before(words, position) == Some("--session")
-        || (words.first().is_some_and(|word| word == "session")
-            && position == 2
-            && words
-                .get(1)
-                .is_some_and(|command| matches!(command.as_str(), "rename" | "delete")))
-    {
-        workspaces::named_session_names()
-            .into_iter()
-            .map(|name| {
-                let saved = robotou_core::session::session_path(&name)
-                    .and_then(|path| std::fs::metadata(path).ok())
-                    .and_then(|metadata| metadata.modified().ok());
-                SavedSession {
-                    name,
-                    folder: None,
-                    saved,
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let places = if position == 0 {
-        workspaces::recent()
-            .into_iter()
-            .filter_map(|place| match place {
-                workspaces::Place::Local(path) if path.is_dir() => Some(path),
-                _ => None,
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let folders = if needs_folders(words, position, current) {
-        bounded_folders(current)
-    } else {
-        Vec::new()
-    };
-    let terminals = if needs_terminals(words, position) {
-        running_terminals(server_place(words, position))
-    } else {
-        Vec::new()
-    };
-    CompletionData {
-        sessions,
-        places,
-        terminals,
-        folders,
+fn bounded_text(path: &Path, limit: u64) -> Option<String> {
+    use std::io::Read as _;
+
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return None;
     }
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > limit {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
 }
 
-fn word_before(words: &[String], position: usize) -> Option<&str> {
-    position
-        .checked_sub(1)
-        .and_then(|index| words.get(index))
-        .map(String::as_str)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathRequest {
+    Folders,
+    Files,
+    Programs,
 }
 
-fn other_words(words: &[String], position: usize) -> Vec<&str> {
-    words
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| *index != position)
-        .map(|(_, word)| word.as_str())
+fn runtime_data(
+    words: &[String],
+    position: usize,
+    context: &CompletionContext,
+    deadline: Instant,
+) -> CompletionData {
+    enum Part {
+        Language(robotou_core::i18n::Lang),
+        Sessions(Vec<SavedSession>),
+        Places(Vec<PathBuf>),
+        Paths(Vec<String>, Vec<String>),
+        Terms(Vec<RunningTerminal>),
+        Jobs(Vec<Job>),
+        Programs(Vec<String>, Vec<String>),
+        Hosts(Vec<String>),
+    }
+    let current = words[position].clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(path) = robotou_core::config::config_path() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let Some(text) = bounded_text(&path, 64 * 1024) else {
+                return;
+            };
+            let Ok(setting) = robotou_core::i18n::setting_from_toml(&text) else {
+                return;
+            };
+            if let Ok(language) = robotou_core::i18n::resolve(setting.as_deref()) {
+                let _ = tx.send(Part::Language(language));
+            }
+        });
+    }
+    if context.needs_sessions() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let values = workspaces::completion_session_names(256, deadline)
+                .into_iter()
+                .map(|name| {
+                    let saved = robotou_core::session::session_path(&name)
+                        .and_then(|p| std::fs::metadata(p).ok())
+                        .and_then(|m| m.modified().ok());
+                    SavedSession {
+                        name,
+                        folder: None,
+                        saved,
+                    }
+                })
+                .collect();
+            let _ = tx.send(Part::Sessions(values));
+        });
+    }
+    if context.needs_places() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let values = workspaces::completion_recent(100, deadline)
+                .into_iter()
+                .filter_map(|p| match p {
+                    workspaces::Place::Local(path) if path.is_dir() => Some(path),
+                    _ => None,
+                })
+                .collect();
+            let _ = tx.send(Part::Places(values));
+        });
+    }
+    if let Some(request) = context.path_request() {
+        let tx = tx.clone();
+        let typed = current.clone();
+        std::thread::spawn(move || match request {
+            PathRequest::Folders => {
+                let (folders, _) = workspaces::path_completions(&typed, 100, false);
+                let _ = tx.send(Part::Paths(folders, Vec::new()));
+            }
+            PathRequest::Files => {
+                let (folders, files) = workspaces::path_completions(&typed, 100, true);
+                let _ = tx.send(Part::Paths(folders, files));
+            }
+            PathRequest::Programs => {
+                let (folders, programs) = program_completions(&typed, 100);
+                let _ = tx.send(Part::Programs(folders, programs));
+            }
+        });
+    }
+    if context.needs_terminals() {
+        let tx = tx.clone();
+        let place = server_place(context);
+        std::thread::spawn(move || {
+            let _ = tx.send(Part::Terms(running_terminals(place)));
+        });
+    }
+    if context.needs_jobs() {
+        let tx = tx.clone();
+        let place = server_place(context);
+        std::thread::spawn(move || {
+            let values = place
+                .map(|p| robotou_server::jobs::completion_jobs(&p, 100))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(id, name)| Job { id, name })
+                .collect();
+            let _ = tx.send(Part::Jobs(values));
+        });
+    }
+    if context.needs_hosts() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let home = std::env::var_os("ROBOTOU_COMPLETION_SSH_HOME")
+                .map(PathBuf::from)
+                .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()));
+            let mut hosts = home.map_or_else(Vec::new, |home| {
+                robotou_core::ssh_hosts::ssh_hosts_at(&home, deadline)
+            });
+            let mut seen: HashSet<String> = hosts.iter().cloned().collect();
+            if let Some(path) = robotou_core::config::config_path() {
+                if let Some(text) = bounded_text(&path, 256 * 1024) {
+                    if let Ok(profiles) = robotou_remote::hosts::profiles_from_toml(&text) {
+                        for profile in profiles {
+                            for name in [profile.id, profile.destination] {
+                                if hosts.len() >= 1024 || Instant::now() >= deadline {
+                                    break;
+                                }
+                                if seen.insert(name.clone()) {
+                                    hosts.push(name)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(Part::Hosts(hosts));
+        });
+    }
+    drop(tx);
+    let mut data = CompletionData::default();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(left) {
+            Ok(Part::Language(language)) => robotou_core::i18n::set(language),
+            Ok(Part::Sessions(v)) => data.sessions = v,
+            Ok(Part::Places(v)) => data.places = v,
+            Ok(Part::Paths(d, f)) => {
+                data.folders = d;
+                data.files = f
+            }
+            Ok(Part::Terms(v)) => data.terminals = v,
+            Ok(Part::Jobs(v)) => data.jobs = v,
+            Ok(Part::Programs(d, v)) => {
+                data.folders = d;
+                data.programs = v
+            }
+            Ok(Part::Hosts(v)) => data.hosts = v,
+            Err(_) => break,
+        }
+    }
+    data
+}
+
+fn server_place(context: &CompletionContext) -> Option<robotou_server::Place> {
+    context
+        .flag_value("--dir")
+        .map(|dir| robotou_server::Place::at(dir.to_string()))
+        .or_else(|| robotou_server::Place::user().ok())
+}
+
+fn running_terminals(place: Option<robotou_server::Place>) -> Vec<RunningTerminal> {
+    let mut out = Vec::new();
+    if let Some(place) = place {
+        let mut places = vec![place.clone()];
+        places.extend(place.running_beside());
+        for place in places {
+            if let Ok(client) = robotou_server::Client::connect(&place) {
+                if let Ok(list) = client.list() {
+                    out.extend(list.into_iter().take(100).map(|s| RunningTerminal {
+                        name: s.name,
+                        folder: s.dir,
+                    }))
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn executable_extensions() -> Vec<String> {
+    std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into())
+        .split(';')
+        .filter(|extension| !extension.is_empty())
+        .map(str::to_ascii_lowercase)
         .collect()
 }
 
-fn needs_folders(words: &[String], position: usize, current: &str) -> bool {
-    if current.starts_with('-') {
-        return false;
-    }
-    match (position != 0)
-        .then(|| words.first().map(String::as_str))
-        .flatten()
-    {
-        Some("update" | "completions" | "session") => false,
-        Some("server") => matches!(word_before(words, position), Some("--dir" | "--cwd")),
-        _ if word_before(words, position) == Some("--session") => false,
-        _ => {
-            let other = other_words(words, position);
-            !has_any(&other, &["--session"]) && !root_folder_except(words, position)
-        }
-    }
+#[cfg(not(windows))]
+fn executable_extensions() -> Vec<String> {
+    Vec::new()
 }
 
-fn bounded_folders(current: &str) -> Vec<String> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let current = current.to_string();
-    std::thread::spawn(move || {
-        let _ = tx.send(workspaces::folder_completions(&current, 100));
-    });
-    rx.recv_timeout(Duration::from_millis(20))
-        .unwrap_or_default()
-}
-
-fn needs_terminals(words: &[String], position: usize) -> bool {
-    if position == 0 || words.first().is_none_or(|word| word != "server") {
-        return false;
-    }
-    let rest = other_words(words, position);
-    matches!(server_command(&rest[1..]), Some("attach" | "kill"))
-        && word_before(words, position)
-            .is_none_or(|word| !matches!(word, "--dir" | "--cwd" | "--shell"))
-}
-
-fn server_place(words: &[String], position: usize) -> Option<robotou_server::Place> {
-    let mut index = 1;
-    while index < words.len() {
-        if index != position && words[index] == "--dir" {
-            let value = index + 1;
-            if value != position {
-                return words
-                    .get(value)
-                    .map(|dir| robotou_server::Place::at(dir.clone()));
-            }
-        }
-        index += 1;
-    }
-    robotou_server::Place::user().ok()
-}
-
-/// Lists an already-running server on another thread: completion never starts one or waits on it.
-fn running_terminals(place: Option<robotou_server::Place>) -> Vec<RunningTerminal> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut sessions = Vec::new();
-        if let Some(place) = place {
-            let mut places = vec![place.clone()];
-            places.extend(place.running_beside());
-            for place in places {
-                let listed = robotou_server::Client::connect(&place)
-                    .and_then(|client| client.list())
-                    .unwrap_or_default();
-                sessions.extend(listed.into_iter().map(|session| RunningTerminal {
-                    name: session.name,
-                    folder: session.dir,
-                }));
-            }
-        }
-        let _ = tx.send(sessions);
-    });
-    rx.recv_timeout(Duration::from_millis(20))
-        .unwrap_or_default()
-}
-
-fn candidates(words: &[String], position: usize, data: &CompletionData) -> Vec<Candidate> {
-    let current = words.get(position).map_or("", String::as_str);
-    let command = (position != 0)
-        .then(|| words.first().map(String::as_str))
-        .flatten();
-    let mut found = match command {
-        Some("update") => update_candidates(words, position, current),
-        Some("session") => session_command_candidates(words, position, current, data),
-        Some("server") => server_candidates(words, position, current, data),
-        Some("completions") => completions_candidates(words, position, current),
-        _ => root_candidates(words, position, current, data),
-    };
-    found.retain(|candidate| candidate.value.starts_with(current));
-    let mut seen = HashSet::new();
-    found.retain(|candidate| seen.insert(candidate.value.clone()));
-    // Stable: each group keeps its own order.
-    found.sort_by_key(|candidate| candidate.group);
-    found
-}
-
-fn root_candidates(
-    words: &[String],
-    position: usize,
-    current: &str,
-    data: &CompletionData,
-) -> Vec<Candidate> {
-    let other = other_words(words, position);
-    let has_session = has_any(&other, &["--session"]);
-    let has_folder = root_folder_except(words, position);
-    if word_before(words, position) == Some("--session") {
-        return if has_folder {
-            Vec::new()
-        } else {
-            session_candidates(data)
+fn executable_file(path: &Path, metadata: &std::fs::Metadata, extensions: &[String]) -> bool {
+    if !extensions.is_empty() {
+        let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
+            return false;
         };
+        let extension = format!(".{extension}").to_ascii_lowercase();
+        return extensions.iter().any(|candidate| candidate == &extension);
     }
-    if current.starts_with('-') {
-        let mut options = Vec::new();
-        add_option(&mut options, &other, "--fresh", t!("new workspace"));
-        if !has_any(&other, &["--version", "-V"]) {
-            options.push(Candidate::new("--version", t!("print the version")));
-            options.push(Candidate::new("-V", t!("print the version")));
-        }
-        if !has_any(&other, &["--help", "-h"]) {
-            options.push(Candidate::new("--help", t!("show help")));
-            options.push(Candidate::new("-h", t!("show help")));
-        }
-        if !has_folder && !has_session {
-            add_option(&mut options, &other, "--session", t!("saved session"));
-        }
-        return options;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        metadata.permissions().mode() & 0o111 != 0
     }
-    if has_folder || has_session {
-        return Vec::new();
+    #[cfg(not(unix))]
+    {
+        // Windows has no executable bit: the extension list above decides.
+        let _ = metadata;
+        true
     }
-    let mut found = Vec::new();
-    if position == 0 && other.is_empty() {
-        found.extend([
-            Candidate::new("update", t!("install the newest build")),
-            Candidate::new("session", t!("manage saved sessions")),
-            Candidate::new("server", t!("kept terminal server")),
-            Candidate::new("completions", t!("shell completion")),
-        ]);
-        found.extend(data.places.iter().map(|path| {
-            Candidate::new(workspaces::tilde(path), t!("recent workspace")).in_group(Group::Recent)
-        }));
-    }
-    found.extend(
-        data.folders
-            .iter()
-            .cloned()
-            .map(|folder| Candidate::new(folder, t!("folder")).in_group(Group::Folders)),
-    );
-    found
 }
 
-fn root_folder_except(words: &[String], position: usize) -> bool {
-    let mut index = 0;
-    while index < words.len() {
-        if index == position {
-            index += 1;
-            continue;
+fn program_completions(typed: &str, limit: usize) -> (Vec<String>, Vec<String>) {
+    let extensions = executable_extensions();
+    if typed.contains(['/', '\\']) {
+        return workspaces::program_path_completions(typed, limit, &extensions);
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let started = Instant::now();
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).take(64) {
+        if started.elapsed() >= Duration::from_millis(20) {
+            break;
         }
-        if words[index] == "--session" {
-            index += 1;
-            if index != position {
-                index += 1;
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten().take(1000) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(metadata) = std::fs::metadata(entry.path()) else {
+                continue;
+            };
+            if name.starts_with(typed)
+                && metadata.is_file()
+                && executable_file(&entry.path(), &metadata, &extensions)
+                && seen.insert(name.clone())
+            {
+                out.push(name);
+                if out.len() >= limit {
+                    out.sort();
+                    return (Vec::new(), out);
+                }
             }
-            continue;
         }
-        if !words[index].starts_with('-') {
-            return true;
+    }
+    out.sort();
+    (Vec::new(), out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Family {
+    Root,
+    Session,
+    Update,
+    Server,
+    Completions,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Role {
+    Command,
+    Subcommand,
+    Flag,
+    FlagValue(&'static str),
+    Positional(usize),
+    Invalid,
+}
+
+#[derive(Debug)]
+struct CompletionContext {
+    family: Family,
+    roles: Vec<Role>,
+    subcommand: Option<String>,
+    flags: HashSet<String>,
+    flag_values: HashMap<String, String>,
+    positionals: usize,
+    cursor: Option<usize>,
+    invalid: bool,
+}
+
+impl CompletionContext {
+    fn at(words: &[String], position: usize) -> Self {
+        Self::parse(words, Some(position))
+    }
+
+    fn parse(words: &[String], cursor: Option<usize>) -> Self {
+        let family = match words.first().map(String::as_str) {
+            Some("session") if cursor != Some(0) => Family::Session,
+            Some("update") if cursor != Some(0) => Family::Update,
+            Some("server") if cursor != Some(0) => Family::Server,
+            Some("completions") if cursor != Some(0) => Family::Completions,
+            _ => Family::Root,
+        };
+        let mut context = Self {
+            family,
+            roles: vec![Role::Invalid; words.len()],
+            subcommand: None,
+            flags: HashSet::new(),
+            flag_values: HashMap::new(),
+            positionals: 0,
+            cursor,
+            invalid: false,
+        };
+        if family != Family::Root && !words.is_empty() {
+            context.roles[0] = Role::Command;
         }
-        index += 1;
+        match family {
+            Family::Root => context.parse_root(words),
+            Family::Session => context.parse_session(words),
+            Family::Update => context.parse_update(words),
+            Family::Server => context.parse_server(words),
+            Family::Completions => context.parse_completions(words),
+        }
+        context
+    }
+
+    fn is_cursor(&self, index: usize) -> bool {
+        self.cursor == Some(index)
+    }
+
+    fn add_flag(&mut self, name: &str) {
+        if !self.flags.insert(name.to_string()) {
+            self.invalid = true;
+        }
+    }
+
+    fn parse_root(&mut self, words: &[String]) {
+        let mut pending = None;
+        for (index, word) in words.iter().enumerate() {
+            if let Some(flag) = pending.take() {
+                self.roles[index] = Role::FlagValue(flag);
+                if !self.is_cursor(index) {
+                    self.flag_values.insert(flag.into(), word.clone());
+                }
+                continue;
+            }
+            if self.is_cursor(index) {
+                self.roles[index] = if word.starts_with('-') {
+                    Role::Flag
+                } else {
+                    let role = Role::Positional(self.positionals);
+                    self.positionals += 1;
+                    role
+                };
+                continue;
+            }
+            match word.as_str() {
+                "--session" => {
+                    self.roles[index] = Role::Flag;
+                    self.add_flag("--session");
+                    pending = Some("--session");
+                }
+                "--fresh" => {
+                    self.roles[index] = Role::Flag;
+                    self.add_flag("--fresh");
+                }
+                "--help" | "-h" => {
+                    self.roles[index] = Role::Flag;
+                    if self.flags.contains("--help") {
+                        self.invalid = true;
+                    }
+                    self.flags.insert("--help".into());
+                }
+                "--version" | "-V" => {
+                    self.roles[index] = Role::Flag;
+                    if self.flags.contains("--version") {
+                        self.invalid = true;
+                    }
+                    self.flags.insert("--version".into());
+                }
+                value if value.starts_with('-') => self.invalid = true,
+                _ => {
+                    self.roles[index] = Role::Positional(self.positionals);
+                    self.positionals += 1;
+                }
+            }
+        }
+        if self.positionals > 1
+            || self.flags.contains("--session") && self.positionals > 0
+            || (self.flags.contains("--help") || self.flags.contains("--version"))
+                && words.len() > 1
+        {
+            self.invalid = true;
+        }
+    }
+
+    fn parse_session(&mut self, words: &[String]) {
+        if words.len() < 2 {
+            return;
+        }
+        self.roles[1] = Role::Subcommand;
+        if !self.is_cursor(1) {
+            self.subcommand = Some(words[1].clone());
+        }
+        let rest = &words[2..];
+        if self.cursor.is_none()
+            && matches!(rest, [help] if matches!(help.as_str(), "--help" | "-h"))
+        {
+            self.roles[2] = Role::Flag;
+            return;
+        }
+        let command = self.subcommand.clone();
+        for index in 2..words.len() {
+            let word = &words[index];
+            if self.is_cursor(index) {
+                self.roles[index] = if word.starts_with('-')
+                    || matches!(command.as_deref(), Some("list" | "prune"))
+                {
+                    Role::Flag
+                } else {
+                    let role = Role::Positional(self.positionals);
+                    self.positionals += 1;
+                    role
+                };
+                continue;
+            }
+            match command.as_deref() {
+                Some("list") if word == "--json" => {
+                    self.roles[index] = Role::Flag;
+                    self.add_flag("--json");
+                }
+                Some("prune") if matches!(word.as_str(), "--json" | "--yes") => {
+                    self.roles[index] = Role::Flag;
+                    self.add_flag(word);
+                }
+                Some("rename" | "delete") if !word.starts_with('-') => {
+                    self.roles[index] = Role::Positional(self.positionals);
+                    self.positionals += 1;
+                }
+                _ => self.invalid = true,
+            }
+        }
+        let max = match command.as_deref() {
+            Some("rename") => 2,
+            Some("delete") => 1,
+            Some("list" | "prune") => 0,
+            Some("--help" | "-h") if words.len() == 2 => 0,
+            _ if self.cursor == Some(1) => usize::MAX,
+            _ => {
+                self.invalid = true;
+                usize::MAX
+            }
+        };
+        if self.positionals > max {
+            self.invalid = true;
+        }
+    }
+
+    fn parse_update(&mut self, words: &[String]) {
+        let mut pending = None;
+        for index in 1..words.len() {
+            let word = &words[index];
+            if let Some(flag) = pending.take() {
+                self.roles[index] = Role::FlagValue(flag);
+                if !self.is_cursor(index) {
+                    self.flag_values.insert(flag.into(), word.clone());
+                }
+                continue;
+            }
+            if self.is_cursor(index) {
+                self.roles[index] = Role::Flag;
+                continue;
+            }
+            match word.as_str() {
+                "--from" => {
+                    self.roles[index] = Role::Flag;
+                    self.add_flag("--from");
+                    pending = Some("--from");
+                }
+                "--check" | "--force" => {
+                    self.roles[index] = Role::Flag;
+                    self.add_flag(word);
+                }
+                "--help" | "-h" => {
+                    self.roles[index] = Role::Flag;
+                    self.add_flag("--help");
+                }
+                _ => self.invalid = true,
+            }
+        }
+        if self.flags.contains("--help") && words.len() > 2 {
+            self.invalid = true;
+        }
+    }
+
+    fn parse_server(&mut self, words: &[String]) {
+        let mut pending = None;
+        let mut command_reserved = false;
+        for index in 1..words.len() {
+            let word = &words[index];
+            if let Some(flag) = pending.take() {
+                self.roles[index] = Role::FlagValue(flag);
+                if !self.is_cursor(index) {
+                    self.flag_values.insert(flag.into(), word.clone());
+                }
+                continue;
+            }
+            if self.is_cursor(index) {
+                if word.starts_with('-') {
+                    self.roles[index] = Role::Flag;
+                } else if self.subcommand.is_none() && !command_reserved {
+                    self.roles[index] = Role::Subcommand;
+                    command_reserved = true;
+                } else {
+                    let max = server_positional_max(self.subcommand.as_deref());
+                    if self.positionals < max {
+                        self.roles[index] = Role::Positional(self.positionals);
+                        self.positionals += 1;
+                    } else {
+                        self.roles[index] = Role::Flag;
+                    }
+                }
+                continue;
+            }
+            if word == "--dir" {
+                self.roles[index] = Role::Flag;
+                self.add_flag("--dir");
+                pending = Some("--dir");
+                continue;
+            }
+            if self.subcommand.is_none() && !command_reserved {
+                if word.starts_with('-') {
+                    self.invalid = true;
+                } else {
+                    self.roles[index] = Role::Subcommand;
+                    self.subcommand = Some(word.clone());
+                    command_reserved = true;
+                }
+                continue;
+            }
+            let command = self.subcommand.as_deref();
+            match word.as_str() {
+                "--cwd" | "--shell" if command == Some("attach") => {
+                    self.roles[index] = Role::Flag;
+                    self.add_flag(word);
+                    pending = Some(if word == "--cwd" { "--cwd" } else { "--shell" });
+                }
+                "--follow" if command == Some("logs") => {
+                    self.roles[index] = Role::Flag;
+                    self.add_flag("--follow");
+                }
+                value if value.starts_with('-') => self.invalid = true,
+                _ => {
+                    self.roles[index] = Role::Positional(self.positionals);
+                    self.positionals += 1;
+                }
+            }
+        }
+        if self.positionals > server_positional_max(self.subcommand.as_deref()) {
+            self.invalid = true;
+        }
+        if self
+            .subcommand
+            .as_deref()
+            .is_some_and(|command| !SERVER_COMMANDS.iter().any(|(name, _)| *name == command))
+        {
+            self.invalid = true;
+        }
+    }
+
+    fn parse_completions(&mut self, words: &[String]) {
+        for index in 1..words.len() {
+            if self.is_cursor(index) {
+                self.roles[index] = if index == 1 {
+                    Role::Subcommand
+                } else {
+                    Role::Positional(index - 1)
+                };
+                continue;
+            }
+            self.roles[index] = if index == 1 {
+                Role::Subcommand
+            } else {
+                Role::Positional(index - 1)
+            };
+        }
+        if self.cursor != Some(1) {
+            self.subcommand = words.get(1).cloned();
+        }
+        let valid = match self.subcommand.as_deref() {
+            None => true,
+            Some("install") => words.len() <= 3,
+            Some(shell) if SHELLS.contains(&shell) => words.len() == 2,
+            _ => false,
+        };
+        self.invalid = !valid;
+    }
+
+    fn cursor_role(&self) -> Role {
+        self.cursor
+            .and_then(|index| self.roles.get(index))
+            .cloned()
+            .unwrap_or(Role::Invalid)
+    }
+
+    fn flag_value(&self, name: &str) -> Option<&str> {
+        self.flag_values.get(name).map(String::as_str)
+    }
+
+    fn needs_sessions(&self) -> bool {
+        matches!(self.cursor_role(), Role::FlagValue("--session"))
+            || self.family == Family::Session
+                && matches!(self.subcommand.as_deref(), Some("rename" | "delete"))
+                && matches!(self.cursor_role(), Role::Positional(0))
+    }
+
+    fn needs_places(&self) -> bool {
+        self.family == Family::Root && matches!(self.cursor_role(), Role::Positional(0))
+    }
+
+    fn needs_hosts(&self) -> bool {
+        self.needs_places()
+    }
+
+    fn path_request(&self) -> Option<PathRequest> {
+        match (self.family, self.cursor_role()) {
+            (Family::Root, Role::Positional(0)) => Some(PathRequest::Folders),
+            (Family::Update, Role::FlagValue("--from")) => Some(PathRequest::Files),
+            (Family::Server, Role::FlagValue("--dir")) => Some(PathRequest::Folders),
+            (Family::Server, Role::FlagValue("--cwd")) if self.positionals >= 1 => {
+                Some(PathRequest::Folders)
+            }
+            (Family::Server, Role::FlagValue("--shell")) if self.positionals >= 1 => {
+                Some(PathRequest::Programs)
+            }
+            _ => None,
+        }
+    }
+
+    fn needs_terminals(&self) -> bool {
+        self.family == Family::Server
+            && matches!(
+                self.subcommand.as_deref(),
+                Some("attach" | "kill" | "interrupt")
+            )
+            && matches!(self.cursor_role(), Role::Positional(0))
+    }
+
+    fn needs_jobs(&self) -> bool {
+        self.family == Family::Server
+            && self.subcommand.as_deref() == Some("logs")
+            && matches!(self.cursor_role(), Role::Positional(0))
+    }
+}
+
+const SERVER_COMMANDS: [(&str, &str); 11] = [
+    ("run", "run the server"),
+    ("attach", "attach to a terminal"),
+    ("stdio", "relay standard input and output"),
+    ("list", "list terminals"),
+    ("kill", "end a terminal"),
+    ("interrupt", "interrupt a terminal"),
+    ("jobs", "list jobs"),
+    ("logs", "show job output"),
+    ("stop", "stop the server"),
+    ("status", "show server status"),
+    ("uninstall", "remove the server"),
+];
+
+fn server_positional_max(command: Option<&str>) -> usize {
+    match command {
+        Some("attach" | "kill" | "interrupt" | "logs") | None => 1,
+        _ => 0,
+    }
+}
+
+fn parsed_cli_accepts(parsed: crate::Parsed) -> bool {
+    if let crate::Parsed::Run(options) = parsed {
+        if options.session.is_some() {
+            if let Some(workspace) = options.workspace.as_deref() {
+                return matches!(
+                    crate::workspace_operand_with(workspace, |_| false),
+                    crate::WorkspaceOperand::Remote { .. }
+                );
+            }
+        }
+    }
+    true
+}
+
+fn real_cli_accepts(words: &[String]) -> bool {
+    if words.first().is_some_and(|word| word == "server") {
+        return robotou_server::cli::validate_args_prefix(&words[1..]);
+    }
+    if words.first().is_some_and(|word| word == "completions") {
+        return validate_args_prefix(&words[1..]);
+    }
+    if let Ok(parsed) = crate::parse_grammar(words.to_vec()) {
+        return parsed_cli_accepts(parsed);
+    }
+    let mut extended = words.to_vec();
+    if extended.as_slice() == ["session"] {
+        extended.push("list".into());
+        return crate::parse_grammar(extended).is_ok();
+    }
+    for _ in 0..2 {
+        extended.push("completion-value".into());
+        if let Ok(parsed) = crate::parse_grammar(extended.clone()) {
+            return parsed_cli_accepts(parsed);
+        }
     }
     false
 }
 
-fn session_candidates(data: &CompletionData) -> Vec<Candidate> {
+fn candidate_allowed(words: &[String], position: usize, value: &str) -> bool {
+    let mut replaced = words.to_vec();
+    replaced[position] = value.to_string();
+    real_cli_accepts(&replaced)
+}
+
+#[cfg(test)]
+fn candidates(words: &[String], position: usize, data: &CompletionData) -> Vec<Candidate> {
+    if position >= words.len() {
+        return Vec::new();
+    }
+    let context = CompletionContext::at(words, position);
+    candidates_with_context(words, position, &context, data)
+}
+
+fn candidates_with_context(
+    words: &[String],
+    position: usize,
+    context: &CompletionContext,
+    data: &CompletionData,
+) -> Vec<Candidate> {
+    let current = &words[position];
+    let generated = match context.family {
+        Family::Root => root_candidates(context, current, data),
+        Family::Session => session_candidates(context, data),
+        Family::Update => update_candidates(context, data),
+        Family::Server => server_candidates(context, data),
+        Family::Completions => completions_candidates(context),
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut validated = 0;
+    for candidate in generated {
+        if out.len() >= MAX_CANDIDATES || validated >= MAX_VALIDATED {
+            break;
+        }
+        if candidate.value.starts_with(current) && seen.insert(candidate.value.clone()) {
+            validated += 1;
+            if candidate_allowed(words, position, &candidate.value) {
+                out.push(candidate);
+            }
+        }
+    }
+    out.sort_by_key(|candidate| candidate.group);
+    out
+}
+
+fn option(out: &mut Vec<Candidate>, name: &str, description: String) {
+    out.push(Candidate::new(name, description));
+}
+
+fn session_values(data: &CompletionData) -> Vec<Candidate> {
     data.sessions
         .iter()
         .map(|session| {
@@ -441,14 +1024,60 @@ fn saved_age(saved: SystemTime) -> String {
     }
 }
 
-fn session_command_candidates(
-    words: &[String],
-    position: usize,
+fn root_candidates(
+    context: &CompletionContext,
     current: &str,
     data: &CompletionData,
 ) -> Vec<Candidate> {
-    let other = other_words(words, position);
-    if position == 1 {
+    match context.cursor_role() {
+        Role::FlagValue("--session") => session_values(data),
+        Role::Flag => {
+            let mut out = Vec::new();
+            option(&mut out, "--fresh", t!("new workspace"));
+            option(&mut out, "--version", t!("print the version"));
+            option(&mut out, "-V", t!("print the version"));
+            option(&mut out, "--help", t!("show help"));
+            option(&mut out, "-h", t!("show help"));
+            option(&mut out, "--session", t!("saved session"));
+            out
+        }
+        Role::Positional(0) => {
+            let mut out = Vec::new();
+            if context.cursor == Some(0) {
+                out.extend([
+                    Candidate::new("update", t!("install the newest build")),
+                    Candidate::new("session", t!("manage saved sessions")),
+                    Candidate::new("server", t!("kept terminal server")),
+                    Candidate::new("completions", t!("shell completion")),
+                ]);
+                out.extend(data.places.iter().map(|path| {
+                    Candidate::new(workspaces::tilde(path), t!("recent workspace"))
+                        .in_group(Group::Recent)
+                }));
+            }
+            let user = current
+                .rsplit_once('@')
+                .map(|(user, _)| format!("{user}@"))
+                .unwrap_or_default();
+            for host in &data.hosts {
+                if let Some(value) = robotou_core::ssh_hosts::format_host_path(host, &user) {
+                    out.push(Candidate::new(value, t!("remote host")).in_group(Group::Hosts));
+                }
+            }
+            out.extend(
+                data.folders
+                    .iter()
+                    .cloned()
+                    .map(|value| Candidate::new(value, t!("folder")).in_group(Group::Folders)),
+            );
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn session_candidates(context: &CompletionContext, data: &CompletionData) -> Vec<Candidate> {
+    if matches!(context.cursor_role(), Role::Subcommand) {
         return [
             ("list", t!("list saved sessions")),
             ("rename", t!("rename a saved session")),
@@ -461,22 +1090,20 @@ fn session_command_candidates(
         .map(|(value, description)| Candidate::new(value, description))
         .collect();
     }
-    match words.get(1).map(String::as_str) {
-        Some("rename" | "delete") if position == 2 && !current.starts_with('-') => {
-            session_candidates(data)
-        }
-        Some("list") if position == 2 && current.starts_with('-') => {
-            vec![Candidate::new("--json", t!("machine-readable output"))]
-        }
-        Some("prune") if position >= 2 && current.starts_with('-') => [
-            ("--json", t!("machine-readable output")),
-            ("--yes", t!("confirm pruning missing workspaces")),
-        ]
-        .into_iter()
-        .filter(|(flag, _)| !other.iter().any(|word| word == flag))
-        .map(|(flag, description)| Candidate::new(flag, description))
-        .collect(),
-        _ if current.starts_with('-') && !has_any(&other, &["--help", "-h"]) => vec![
+    match (context.subcommand.as_deref(), context.cursor_role()) {
+        (Some("rename" | "delete"), Role::Positional(0)) => session_values(data),
+        (Some("list"), Role::Flag) => vec![
+            Candidate::new("--json", t!("machine-readable output")),
+            Candidate::new("--help", t!("show help")),
+            Candidate::new("-h", t!("show help")),
+        ],
+        (Some("prune"), Role::Flag) => vec![
+            Candidate::new("--json", t!("machine-readable output")),
+            Candidate::new("--yes", t!("confirm pruning missing workspaces")),
+            Candidate::new("--help", t!("show help")),
+            Candidate::new("-h", t!("show help")),
+        ],
+        (Some("rename" | "delete"), Role::Flag) => vec![
             Candidate::new("--help", t!("show help")),
             Candidate::new("-h", t!("show help")),
         ],
@@ -484,142 +1111,110 @@ fn session_command_candidates(
     }
 }
 
-fn update_candidates(words: &[String], position: usize, current: &str) -> Vec<Candidate> {
-    if !current.starts_with('-') && !current.is_empty() {
-        return Vec::new();
-    }
-    let other = other_words(words, position);
-    if other[1..]
-        .iter()
-        .any(|word| !matches!(*word, "--check" | "--force" | "--help" | "-h"))
-    {
-        return Vec::new();
-    }
-    let mut found = Vec::new();
-    add_option(
-        &mut found,
-        &other,
-        "--check",
-        t!("only check for an update"),
-    );
-    add_option(&mut found, &other, "--force", t!("replace any build"));
-    if !has_any(&other, &["--help", "-h"]) {
-        found.push(Candidate::new("--help", t!("show help")));
-        found.push(Candidate::new("-h", t!("show help")));
-    }
-    found
-}
-
-fn server_candidates(
-    words: &[String],
-    position: usize,
-    current: &str,
-    data: &CompletionData,
-) -> Vec<Candidate> {
-    if matches!(word_before(words, position), Some("--dir" | "--cwd")) {
-        return data
-            .folders
+fn update_candidates(context: &CompletionContext, data: &CompletionData) -> Vec<Candidate> {
+    match context.cursor_role() {
+        Role::FlagValue("--from") => data
+            .files
             .iter()
             .cloned()
-            .map(|folder| Candidate::new(folder, t!("folder")).in_group(Group::Folders))
-            .collect();
-    }
-    if word_before(words, position) == Some("--shell") {
-        return Vec::new();
-    }
-    let other = other_words(words, position);
-    let rest = &other[1..];
-    let command = server_command(rest);
-    if current.starts_with('-') {
-        let mut found = Vec::new();
-        add_option(&mut found, rest, "--dir", t!("server data folder"));
-        match command {
-            Some("attach") if command_has_argument(rest, "attach") => {
-                add_option(&mut found, rest, "--cwd", t!("starting folder"));
-                add_option(&mut found, rest, "--shell", t!("shell program"));
-            }
-            Some("logs") if command_has_argument(rest, "logs") => {
-                add_option(&mut found, rest, "--follow", t!("follow output"));
-            }
-            _ => {}
-        }
-        return found;
-    }
-    match command {
-        None => [
-            ("run", "run the server"),
-            ("attach", "attach to a terminal"),
-            ("stdio", "relay standard input and output"),
-            ("list", "list terminals"),
-            ("kill", "end a terminal"),
-            ("interrupt", "interrupt a terminal"),
-            ("jobs", "list jobs"),
-            ("logs", "show job output"),
-            ("stop", "stop the server"),
-            ("status", "show server status"),
-            ("uninstall", "remove the server"),
-        ]
-        .into_iter()
-        .map(|(value, description)| Candidate::new(value, robotou_core::i18n::tr(description)))
-        .collect(),
-        Some("attach" | "kill") if !command_has_argument(rest, command.unwrap()) => data
-            .terminals
-            .iter()
-            .map(|terminal| {
-                Candidate::new(terminal.name.clone(), terminal.folder.clone())
-                    .in_group(Group::Terminals)
+            .chain(data.folders.iter().cloned())
+            .map(|value| {
+                let group = if value.ends_with('/') {
+                    Group::Folders
+                } else {
+                    Group::Files
+                };
+                Candidate::new(value, t!("release archive")).in_group(group)
             })
             .collect(),
+        Role::Flag => vec![
+            Candidate::new("--check", t!("only check for an update")),
+            Candidate::new("--force", t!("replace any build")),
+            Candidate::new("--from", t!("release archive")),
+            Candidate::new("--help", t!("show help")),
+            Candidate::new("-h", t!("show help")),
+        ],
         _ => Vec::new(),
     }
 }
 
-fn server_command<'a>(words: &'a [&str]) -> Option<&'a str> {
-    let mut index = 0;
-    while index < words.len() {
-        if matches!(words[index], "--dir" | "--cwd" | "--shell") {
-            index += 2;
-        } else if words[index].starts_with('-') {
-            index += 1;
-        } else {
-            return Some(words[index]);
+fn server_candidates(context: &CompletionContext, data: &CompletionData) -> Vec<Candidate> {
+    match context.cursor_role() {
+        Role::FlagValue("--dir") => data
+            .folders
+            .iter()
+            .cloned()
+            .map(|value| Candidate::new(value, t!("folder")).in_group(Group::Folders))
+            .collect(),
+        Role::FlagValue("--cwd") if context.positionals >= 1 => data
+            .folders
+            .iter()
+            .cloned()
+            .map(|value| Candidate::new(value, t!("folder")).in_group(Group::Folders))
+            .collect(),
+        Role::FlagValue("--shell") if context.positionals >= 1 => {
+            data.folders
+                .iter()
+                .cloned()
+                .map(|value| Candidate::new(value, t!("folder")).in_group(Group::Folders))
+                .chain(
+                    data.programs.iter().cloned().map(|value| {
+                        Candidate::new(value, t!("program")).in_group(Group::Programs)
+                    }),
+                )
+                .collect()
         }
+        Role::Subcommand => SERVER_COMMANDS
+            .into_iter()
+            .map(|(value, description)| Candidate::new(value, robotou_core::i18n::tr(description)))
+            .collect(),
+        Role::Positional(0)
+            if matches!(
+                context.subcommand.as_deref(),
+                Some("attach" | "kill" | "interrupt")
+            ) =>
+        {
+            data.terminals
+                .iter()
+                .map(|terminal| {
+                    Candidate::new(terminal.name.clone(), terminal.folder.clone())
+                        .in_group(Group::Terminals)
+                })
+                .collect()
+        }
+        Role::Positional(0) if context.subcommand.as_deref() == Some("logs") => data
+            .jobs
+            .iter()
+            .map(|job| Candidate::new(job.id.clone(), job.name.clone()).in_group(Group::Jobs))
+            .collect(),
+        Role::Flag => {
+            let mut out = vec![Candidate::new("--dir", t!("server data folder"))];
+            match context.subcommand.as_deref() {
+                Some("attach") => {
+                    out.push(Candidate::new("--cwd", t!("starting folder")));
+                    out.push(Candidate::new("--shell", t!("shell program")));
+                }
+                Some("logs") => {
+                    out.push(Candidate::new("--follow", t!("follow output")));
+                }
+                _ => {}
+            }
+            out
+        }
+        _ => Vec::new(),
     }
-    None
 }
 
-fn command_has_argument(words: &[&str], command: &str) -> bool {
-    let mut found = false;
-    let mut index = 0;
-    while index < words.len() {
-        if matches!(words[index], "--dir" | "--cwd" | "--shell") {
-            index += 2;
-            continue;
+fn completions_candidates(context: &CompletionContext) -> Vec<Candidate> {
+    match (context.subcommand.as_deref(), context.cursor_role()) {
+        (Some("install"), Role::Positional(1)) => shell_candidates(),
+        (_, Role::Subcommand) => {
+            let mut out = vec![Candidate::new("install", t!("install shell completion"))];
+            out.extend(shell_candidates());
+            out
         }
-        if found && !words[index].starts_with('-') {
-            return true;
-        }
-        found |= words[index] == command;
-        index += 1;
+        _ => Vec::new(),
     }
-    false
-}
-
-fn completions_candidates(words: &[String], position: usize, current: &str) -> Vec<Candidate> {
-    let other = other_words(words, position);
-    let rest = &other[1..];
-    if rest.first() == Some(&"install") {
-        if rest.len() > 1 {
-            return Vec::new();
-        }
-        return shell_candidates();
-    }
-    if !rest.is_empty() || current.starts_with('-') {
-        return Vec::new();
-    }
-    let mut found = shell_candidates();
-    found.push(Candidate::new("install", t!("install shell completion")));
-    found
 }
 
 fn shell_candidates() -> Vec<Candidate> {
@@ -627,16 +1222,6 @@ fn shell_candidates() -> Vec<Candidate> {
         .into_iter()
         .map(|shell| Candidate::new(shell, t!("shell")).in_group(Group::Shells))
         .collect()
-}
-
-fn add_option(found: &mut Vec<Candidate>, words: &[&str], option: &str, description: String) {
-    if !words.contains(&option) {
-        found.push(Candidate::new(option, description));
-    }
-}
-
-fn has_any(words: &[&str], options: &[&str]) -> bool {
-    words.iter().any(|word| options.contains(word))
 }
 
 fn script(shell: Shell) -> &'static str {
@@ -1334,6 +1919,13 @@ mod tests {
                 folder: "/src/work".into(),
             }],
             folders: vec!["alpha/".into(), "a space/".into()],
+            files: vec!["release.zip".into()],
+            programs: vec!["bash".into()],
+            jobs: vec![Job {
+                id: "job-1".into(),
+                name: "cargo test".into(),
+            }],
+            hosts: vec!["dev".into(), "2001:db8::1".into()],
         }
     }
 
@@ -1353,12 +1945,15 @@ mod tests {
                 "server",
                 "completions",
                 "/recent/app",
+                "dev:",
+                "[2001:db8::1]:",
                 "alpha/",
                 "a space/"
             ]
         );
         assert_eq!(found[4].group, Group::Recent);
-        assert_eq!(found[5].group, Group::Folders);
+        assert_eq!(found[5].group, Group::Hosts);
+        assert_eq!(found[7].group, Group::Folders);
     }
 
     fn values(words: &[&str], position: usize) -> Vec<String> {
@@ -1390,30 +1985,194 @@ mod tests {
         assert!(!values(&["--version", "-"], 1).contains(&"-V".into()));
         assert!(!values(&["alpha/", "-"], 1).contains(&"--session".into()));
         assert!(values(&["update", "-"], 1).contains(&"--check".into()));
+        assert!(values(&["update", "-"], 1).contains(&"--from".into()));
+        assert_eq!(values(&["update", "--from", "rel"], 2), ["release.zip"]);
         assert!(values(&["session", ""], 1).contains(&"list".into()));
-        assert_eq!(values(&["session", "delete", ""], 2), ["work", "plain"]);
-        assert_eq!(values(&["session", "rename", ""], 2), ["work", "plain"]);
+        let delete = values(&["session", "delete", ""], 2);
+        assert!(delete.contains(&"work".into()) && delete.contains(&"plain".into()));
+        let rename = values(&["session", "rename", ""], 2);
+        assert!(rename.contains(&"work".into()) && rename.contains(&"plain".into()));
         assert!(values(&["session", "list", "-"], 2).contains(&"--json".into()));
         assert!(!values(&["update", "--check", "-"], 2).contains(&"--check".into()));
         assert!(values(&["server", ""], 1).contains(&"attach".into()));
         assert!(values(&["server", ""], 1).contains(&"stdio".into()));
         assert_eq!(values(&["server", "attach", ""], 2), ["term one"]);
         assert_eq!(values(&["server", "kill", ""], 2), ["term one"]);
+        assert_eq!(values(&["server", "interrupt", ""], 2), ["term one"]);
+        assert_eq!(values(&["server", "logs", ""], 2), ["job-1"]);
         assert!(!values(&["server", "attach", "-"], 2).contains(&"--cwd".into()));
         assert_eq!(
             values(&["server", "attach", "--dir", "/tmp", ""], 4),
             ["term one"]
         );
         assert!(values(&["server", "attach", "term one", "-"], 3).contains(&"--cwd".into()));
+        assert!(values(&["server", "attach", "--cwd", ""], 3).is_empty());
         assert_eq!(
-            values(&["server", "attach", "--cwd", ""], 3),
+            values(&["server", "attach", "term one", "--cwd", ""], 4),
             ["alpha/", "a space/"]
         );
+        assert!(
+            values(&["server", "attach", "term one", "--shell", ""], 4).contains(&"bash".into())
+        );
+        assert_eq!(values(&["me@"], 0), ["me@dev:", "me@[2001:db8::1]:"]);
+        assert!(values(&["session", "rename", "-"], 2).contains(&"--help".into()));
+        assert!(values(&["session", "rename", "old", "-"], 3).is_empty());
         assert_eq!(
             values(&["completions", ""], 1),
             ["install", "bash", "zsh", "fish", "powershell"]
         );
         assert_eq!(values(&["completions", "install", ""], 2), SHELLS);
+    }
+
+    #[test]
+    fn every_public_server_context_is_listed_and_internal_ones_are_hidden() {
+        let listed = values(&["server", ""], 1);
+        let expected: Vec<String> = SERVER_COMMANDS
+            .iter()
+            .map(|(command, _)| (*command).to_string())
+            .collect();
+        assert_eq!(listed, expected);
+        assert!(!listed.contains(&"keep".into()));
+        assert!(!listed.contains(&"__complete".into()));
+
+        for command in [
+            "run",
+            "stdio",
+            "list",
+            "jobs",
+            "stop",
+            "status",
+            "uninstall",
+        ] {
+            assert!(
+                values(&["server", command, "extra", ""], 3).is_empty(),
+                "{command} accepted an impossible positional context"
+            );
+        }
+        for command in ["attach", "kill", "interrupt", "logs"] {
+            assert!(
+                values(&["server", command, "one", "two"], 3).is_empty(),
+                "{command} accepted too many positional arguments"
+            );
+        }
+    }
+
+    #[test]
+    fn parser_contexts_validate_both_sides_and_public_arities() {
+        let cases: &[(&[&str], usize, &str, bool)] = &[
+            (&["--fresh", ""], 1, "dev:", true),
+            (&["", "--session", "work"], 0, "alpha/", false),
+            (&["session", "list", "--j", "--json"], 2, "--json", false),
+            (&["session", "delete", "wo", "other"], 2, "work", false),
+            (&["session", "rename", "", "new"], 2, "work", true),
+            (&["session", "li", "--json"], 1, "list", true),
+            (&["update", "-", "--check"], 1, "--check", false),
+            (&["update", "--fr", "release.zip"], 1, "--from", true),
+            (&["update", "--from", "rel"], 2, "release.zip", true),
+            (&["server", "at", "terminal-name"], 1, "attach", true),
+            (
+                &["server", "at", "terminal-name", "--shell", "/bin/bash"],
+                1,
+                "attach",
+                true,
+            ),
+            (
+                &["server", "attach", "terminal-name", "--sh", "/bin/bash"],
+                3,
+                "--shell",
+                true,
+            ),
+            (&["server", "kill", "", "other"], 2, "term one", false),
+            (&["server", "logs", "job", "--follow"], 2, "job-1", true),
+            (&["server", "logs", "--follow", "jo"], 3, "job-1", false),
+            (
+                &["server", "attach", "--cwd", "/tmp", "te"],
+                4,
+                "term one",
+                false,
+            ),
+            (&["completions", "install", ""], 2, "bash", true),
+            (&["completions", "", "bash"], 1, "install", true),
+            (&["completions", "ba", "bash"], 1, "bash", false),
+            (&["completions", "install", "ba", "extra"], 2, "bash", false),
+        ];
+        for (words, position, candidate, expected) in cases {
+            let found = values(words, *position);
+            assert_eq!(
+                found.iter().any(|value| value == candidate),
+                *expected,
+                "{words:?} at {position}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn program_provider_keeps_directories_and_only_executable_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("tools");
+        let executable = temp.path().join("tool");
+        let text = temp.path().join("todo.txt");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&executable, b"").unwrap();
+        std::fs::write(&text, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        let executable = {
+            let path = temp.path().join("tool.EXE");
+            std::fs::rename(&executable, &path).unwrap();
+            path
+        };
+        let typed = format!("{}{}to", temp.path().display(), std::path::MAIN_SEPARATOR);
+        let (folders, programs) = program_completions(&typed, 10);
+        assert!(folders.iter().any(|value| value.ends_with("tools/")));
+        assert!(programs
+            .iter()
+            .any(|value| value == &executable.to_string_lossy()));
+        assert!(!programs.iter().any(|value| value.ends_with("todo.txt")));
+    }
+
+    #[test]
+    fn directory_only_provider_does_not_spend_its_result_quota_on_files() {
+        let temp = tempfile::tempdir().unwrap();
+        for index in 0..50 {
+            std::fs::write(temp.path().join(format!("file-{index:02}")), b"").unwrap();
+        }
+        std::fs::create_dir(temp.path().join("folder-last")).unwrap();
+        let typed = format!("{}{}", temp.path().display(), std::path::MAIN_SEPARATOR);
+        let (folders, files) = workspaces::path_completions(&typed, 1, false);
+        assert!(files.is_empty());
+        assert_eq!(folders.len(), 1);
+        assert!(folders[0].ends_with("folder-last/"));
+    }
+
+    #[test]
+    fn fixed_candidates_survive_providers_that_gave_nothing_and_a_slow_catalog() {
+        let words = ["-".to_string()];
+        let context = CompletionContext::at(&words, 0);
+        let japanese = robotou_core::i18n::Lang::parse("ja").unwrap();
+        let offered = robotou_core::i18n::with_lang(japanese, || {
+            candidates_with_context(&words, 0, &context, &CompletionData::default())
+        });
+        assert!(offered.iter().any(|candidate| candidate.value == "--help"));
+    }
+
+    #[test]
+    fn candidate_validation_is_bounded_by_count() {
+        let words = ["--session".to_string(), String::new()];
+        let context = CompletionContext::at(&words, 1);
+        let mut many = data();
+        many.sessions = (0..MAX_VALIDATED * 2)
+            .map(|index| SavedSession {
+                name: format!("s{index:05}"),
+                ..many.sessions[0].clone()
+            })
+            .collect();
+        let offered = candidates_with_context(&words, 1, &context, &many);
+        assert_eq!(offered.len(), MAX_CANDIDATES.min(MAX_VALIDATED));
     }
 
     #[test]
@@ -1423,18 +2182,25 @@ mod tests {
         assert!(!values(&["update", "-", "--check"], 1).contains(&"--check".into()));
         assert!(!values(&["--fresh", "-", "--fresh"], 1).contains(&"--fresh".into()));
         assert!(!values(&["server", "-", "--dir", "/tmp"], 1).contains(&"--dir".into()));
+        assert!(values(&["--help", ""], 1).is_empty());
+        assert!(values(&["update", "--help", ""], 2).is_empty());
+        assert!(values(&["session", "list", "--help", ""], 3).is_empty());
     }
 
     #[test]
     fn server_dir_is_used_on_either_side_of_the_cursor() {
         let words = ["server", "--dir", "/tmp/custom", "attach", ""].map(str::to_string);
         assert_eq!(
-            server_place(&words, 4).unwrap().dir(),
+            server_place(&CompletionContext::at(&words, 4))
+                .unwrap()
+                .dir(),
             Path::new("/tmp/custom")
         );
         let words = ["server", "attach", "", "--dir", "/tmp/after"].map(str::to_string);
         assert_eq!(
-            server_place(&words, 2).unwrap().dir(),
+            server_place(&CompletionContext::at(&words, 2))
+                .unwrap()
+                .dir(),
             Path::new("/tmp/after")
         );
     }

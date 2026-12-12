@@ -448,9 +448,20 @@ impl App {
             other => other,
         };
         let Some((target, typed)) = split else {
+            let user = rest.rsplit_once('@').map(|(user, _)| format!("{user}@"));
             let mut names: Vec<String> = hosts
                 .iter()
-                .map(|h| h.profile.as_ref().unwrap_or(&h.destination).clone())
+                .filter_map(|host| {
+                    user.as_deref().map_or_else(
+                        || Some(host.profile.as_ref().unwrap_or(&host.destination).clone()),
+                        |user| {
+                            robotou_core::ssh_hosts::format_host_destination(
+                                &host.destination,
+                                user,
+                            )
+                        },
+                    )
+                })
                 .filter(|name| name.starts_with(rest) && name != rest)
                 .collect();
             names.dedup();

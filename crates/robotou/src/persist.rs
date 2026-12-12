@@ -38,7 +38,18 @@ pub fn start(
     local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
     session_lock: Option<crate::workspaces::SessionLock>,
 ) -> App {
-    start_with_setup(session_name, fresh, local_link, session_lock, |_| {})
+    start_with_setup(session_name, fresh, local_link, session_lock, true, |_| {})
+}
+
+/// Starts a local or named session for an explicit workspace operand. Its saved remote reopen is
+/// not started: the operand is opened by the caller through the ordinary in-app command path.
+pub fn start_without_reopen(
+    session_name: &str,
+    fresh: bool,
+    local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
+    session_lock: Option<crate::workspaces::SessionLock>,
+) -> App {
+    start_with_setup(session_name, fresh, local_link, session_lock, false, |_| {})
 }
 
 #[cfg(test)]
@@ -48,7 +59,17 @@ pub(crate) fn start_for_test(
     session_lock: Option<crate::workspaces::SessionLock>,
     setup: impl FnOnce(&mut App),
 ) -> App {
-    start_with_setup(session_name, fresh, None, session_lock, setup)
+    start_with_setup(session_name, fresh, None, session_lock, true, setup)
+}
+
+#[cfg(test)]
+pub(crate) fn start_without_reopen_for_test(
+    session_name: &str,
+    fresh: bool,
+    session_lock: Option<crate::workspaces::SessionLock>,
+    setup: impl FnOnce(&mut App),
+) -> App {
+    start_with_setup(session_name, fresh, None, session_lock, false, setup)
 }
 
 fn start_with_setup(
@@ -56,6 +77,7 @@ fn start_with_setup(
     fresh: bool,
     local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
     session_lock: Option<crate::workspaces::SessionLock>,
+    restore_reopen: bool,
     setup: impl FnOnce(&mut App),
 ) -> App {
     // First, so that every message from here on is in it.
@@ -116,7 +138,7 @@ fn start_with_setup(
     };
     app.persist = !keep_saved;
     app.session_lock = session_lock;
-    app.session_reopen = reopen.clone();
+    app.session_reopen = restore_reopen.then(|| reopen.clone()).flatten();
     let (config, lsp_notice) = user_lsp_config();
     let root = app.files_root();
     app.local_link = local_link.clone();
@@ -232,7 +254,7 @@ fn start_with_setup(
         }
     }
     // Resume: the remote workspace that was open, and its terminals on the host.
-    if let Some(reopen) = reopen {
+    if let Some(reopen) = reopen.filter(|_| restore_reopen) {
         app.remote.reopen_terminals = reopen.terminals.clone();
         app.session_place = Some((reopen.target.clone(), reopen.root.clone()));
         app.remote_open_at(&reopen.target, Some(reopen.root));

@@ -19,6 +19,14 @@
 "session name {name} is ambiguous because files differ only by letter case" = "大文字小文字だけが異なるファイルがあるため、セッション名 {name} は曖昧です"
 "session {name} is open in a running robotou" = "セッション {name} は実行中の robotou で開かれています"
 # Text not listed here is shown in English. Keep every {name} place of the English text.
+"hosts" = "ホスト"
+"jobs" = "ジョブ"
+"programs" = "プログラム"
+"remote host" = "リモートホスト"
+"release archive" = "リリースアーカイブ"
+"program" = "プログラム"
+"cannot tell the current folder" = "現在のフォルダーを特定できません"
+"hint: use robotou --session NAME host:path" = "ヒント: robotou --session NAME host:path を使用してください"
 
 "Mail opened in web window" = "メールをウェブウィンドウで開きました"
 "Mail will lock soon; save the draft to the mailbox now. Unsaved changes have no durable backup." = "メールはまもなくロックされます。今すぐメールボックスに下書きを保存してください。未保存の変更には永続的なバックアップがありません。"

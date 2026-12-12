@@ -229,6 +229,46 @@ fn new_id() -> String {
     )
 }
 
+/// Small read-only job summaries for command-line completion. This never starts a server,
+/// checks keepers, reads output, or rewrites stale metadata.
+pub fn completion_jobs(place: &Place, limit: usize) -> Vec<(String, String)> {
+    let started = std::time::Instant::now();
+    let entries = match fs::read_dir(place.jobs_dir()) {
+        Ok(entries) => entries,
+        Err(_) => return Vec::new(),
+    };
+    let mut jobs = Vec::new();
+    for entry in entries.flatten().take(limit.saturating_mul(4).max(100)) {
+        if started.elapsed() >= Duration::from_millis(20) {
+            break;
+        }
+        let path = entry.path().join("job.json");
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() > 256 * 1024 {
+            continue;
+        }
+        use std::io::Read as _;
+        let Ok(file) = fs::File::open(path) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if file.take(256 * 1024 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 256 * 1024 {
+            continue;
+        }
+        let Ok(info) = serde_json::from_slice::<JobInfo>(&bytes) else {
+            continue;
+        };
+        jobs.push((info.started, info.id, info.name));
+        if jobs.len() >= limit {
+            break;
+        }
+    }
+    jobs.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    jobs.into_iter().map(|(_, id, name)| (id, name)).collect()
+}
+
 /// The jobs (of `workspace`, or all), newest first; ended ones older than [`KEPT_FOR`] are
 /// removed on the way, and running ones whose keeper is gone are marked lost.
 pub fn list(place: &Place, workspace: Option<&str>) -> io::Result<Vec<JobInfo>> {

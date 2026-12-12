@@ -257,12 +257,17 @@ Run `robotou completions install` to install completion for the shell named by `
 on Windows), or give it explicitly, such as `robotou completions install bash`. Open a new shell
 as the command says. `robotou completions bash|zsh|fish|powershell` prints the script instead.
 
-Tab completes robotou's commands and options, recent local workspaces, folders, saved sessions,
-and the terminal names accepted by `robotou server attach` and `kill`. They are listed in groups:
-commands, options, saved sessions, recent workspaces, folders, terminals and shells. zsh shows
-each group under its heading, PowerShell names the group in the tooltip, and bash and fish keep
-the group order. A completion installed by an older robotou keeps working; install again to get
-the groups.
+Tab completes robotou's commands and options, recent local workspaces, local paths, saved
+sessions, SSH hosts, server terminal names (`attach`, `kill`, `interrupt`), job IDs for `logs`,
+programs for `--shell`, and archive files for `update --from`. Host names come from bounded reads
+of literal `Host` entries (including `Include`), unhashed `known_hosts` names, and
+`[[remote.hosts]]` profiles; completion never connects to a host or treats discovery as trust.
+They are listed in groups such as commands, options, hosts, folders, files, terminals, jobs,
+programs and shells. zsh shows each group under its heading, PowerShell names the group in the
+tooltip, and bash and fish keep the group order. A completion installed by an older robotou keeps
+working; install again to get the current contexts and groups. Dynamic completion has a short
+bounded deadline, so a slow or unusual filesystem can yield fewer suggestions; executable and OS
+startup latency is outside that deadline.
 
 ### Workspaces
 
@@ -295,10 +300,21 @@ keep that name and make it remember the new local or remote place.
 
 `workspace parent` opens the folder above the current local or remote workspace;
 the same action is the `..` row at the top of the files panel. Switching saves the session of the
-one you leave (unsaved files are asked about first, as on quit). `robotou <folder>` starts in a folder; a plain `robotou` starts with the last
-workspace; `robotou --session <name>` with a named session (a new name is saved as it starts, so
-Tab offers it in another shell while it runs). The recent list is kept in
-`<data>/recent.json`.
+one you leave (unsaved files are asked about first, as on quit). `robotou <folder>` starts in a
+local folder. `robotou host:path` and `robotou user@host:path` use the same remote-open path as the
+in-app command; an empty path (`user@host:`) means the host account's home folder, and bracketed
+IPv6 is accepted (`user@[2001:db8::1]:/srv/app`). An existing local path wins when it contains a
+colon, Windows drive paths such as `C:\\work` are always local, and UNC paths are local.
+A plain `robotou` starts with the last workspace; `robotou --session <name>` starts with a named
+session (a new name is saved as it starts, so Tab offers it in another shell while it runs).
+`--session NAME host:path` is also accepted: the named session starts normally, then opens that
+remote folder and follows the window as usual. A direct remote operand without `--session` first
+starts the current local folder's automatic session exactly as `robotou .` does, then performs the
+same remote open as `remote open host path`. Therefore that local folder session must not already be
+open in another robotou; use `robotou --session NAME host:path` when it is. The explicit operand
+wins over a remote reopen saved in the starting session. `--fresh` resets the starting local or
+named session before the remote open; it does not separately reset the destination's automatic
+session. The recent list is kept in `<data>/recent.json`.
 
 Named sessions cannot start with the reserved `folder-` prefix. Names are unique without regard to
 ASCII letter case on every platform; if old files differ only by case, robotou reports the ambiguity

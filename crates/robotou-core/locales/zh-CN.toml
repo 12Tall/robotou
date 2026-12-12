@@ -19,6 +19,14 @@
 "session name {name} is ambiguous because files differ only by letter case" = "会话名称 {name} 不明确，因为存在仅字母大小写不同的文件"
 "session {name} is open in a running robotou" = "会话 {name} 已在运行中的 robotou 中打开"
 # Text not listed here is shown in English. Keep every {name} place of the English text.
+"hosts" = "主机"
+"jobs" = "任务"
+"programs" = "程序"
+"remote host" = "远程主机"
+"release archive" = "发布归档"
+"program" = "程序"
+"cannot tell the current folder" = "无法确定当前文件夹"
+"hint: use robotou --session NAME host:path" = "提示：请使用 robotou --session NAME host:path"
 
 "Mail opened in web window" = "邮件已在网页窗口中打开"
 "Mail will lock soon; save the draft to the mailbox now. Unsaved changes have no durable backup." = "邮件即将锁定；请立即将草稿保存到邮箱。未保存的修改没有持久备份。"

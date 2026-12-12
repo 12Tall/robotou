@@ -27,23 +27,96 @@ pub fn main(args: &[String]) -> i32 {
     }
 }
 
-/// `--dir <folder>` anywhere in `args` picks another place than the user's.
-fn place_and_rest(args: &[String]) -> Result<(Place, Vec<String>), String> {
+/// Removes the global `--dir <folder>` without touching the filesystem.
+fn dir_and_rest(args: &[String]) -> Result<(Option<PathBuf>, Vec<String>), String> {
     let mut rest = Vec::new();
     let mut dir: Option<PathBuf> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == "--dir" {
+            if dir.is_some() {
+                return Err(usage());
+            }
             dir = Some(iter.next().ok_or_else(usage)?.into());
         } else {
             rest.push(arg.clone());
         }
     }
+    Ok((dir, rest))
+}
+
+/// `--dir <folder>` anywhere in `args` picks another place than the user's.
+fn place_and_rest(args: &[String]) -> Result<(Place, Vec<String>), String> {
+    let (dir, rest) = dir_and_rest(args)?;
     let place = match dir {
         Some(dir) => Place::at(dir),
         None => Place::user().map_err(|e| e.to_string())?,
     };
     Ok((place, rest))
+}
+
+/// Validates the server command line without opening files, sockets, or user directories.
+pub fn validate_args(args: &[String]) -> Result<(), String> {
+    let (_, rest) = dir_and_rest(args)?;
+    let valid = match rest.first().map(String::as_str) {
+        Some("run" | "stdio" | "list" | "jobs" | "stop" | "status" | "uninstall") => {
+            rest.len() == 1
+        }
+        Some("kill" | "interrupt" | "keep") => rest.len() == 2 && !rest[1].starts_with("--"),
+        Some("logs") => {
+            rest.len() >= 2
+                && !rest[1].starts_with("--")
+                && match rest.get(2..) {
+                    Some([]) => true,
+                    Some([flag]) => flag == "--follow",
+                    _ => false,
+                }
+        }
+        Some("attach") => {
+            if rest.len() < 2 || rest[1].starts_with("--") {
+                false
+            } else {
+                let mut seen = std::collections::HashSet::new();
+                let mut index = 2;
+                let mut valid = true;
+                while index < rest.len() {
+                    let flag = rest[index].as_str();
+                    if !matches!(flag, "--cwd" | "--shell")
+                        || !seen.insert(flag)
+                        || rest.get(index + 1).is_none()
+                    {
+                        valid = false;
+                        break;
+                    }
+                    index += 2;
+                }
+                valid
+            }
+        }
+        _ => false,
+    };
+    valid.then_some(()).ok_or_else(usage)
+}
+
+/// Whether `args` is complete or can become valid solely by supplying trailing operands.
+pub fn validate_args_prefix(args: &[String]) -> bool {
+    if validate_args(args).is_ok() {
+        return true;
+    }
+    let mut extended = args.to_vec();
+    if extended.last().is_some_and(|arg| arg == "--dir") {
+        extended.push("completion-value".into());
+    }
+    if dir_and_rest(&extended).is_ok_and(|(_, rest)| rest.is_empty()) {
+        return true;
+    }
+    for _ in 0..2 {
+        extended.push("completion-value".into());
+        if validate_args(&extended).is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 fn option(rest: &[String], name: &str) -> Option<String> {
@@ -53,6 +126,7 @@ fn option(rest: &[String], name: &str) -> Option<String> {
 }
 
 fn run(args: &[String]) -> Result<i32, String> {
+    validate_args(args)?;
     let (place, rest) = place_and_rest(args)?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     match rest.first().map(String::as_str) {
@@ -311,6 +385,25 @@ fn connect(place: &Place) -> Result<Client, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validation_uses_the_servers_real_operand_order() {
+        let valid = |args: &[&str]| {
+            validate_args(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>()).is_ok()
+        };
+        assert!(valid(&[
+            "attach", "term", "--cwd", "/tmp", "--shell", "/bin/sh"
+        ]));
+        assert!(valid(&["logs", "job-1", "--follow"]));
+        assert!(!valid(&["attach", "--cwd", "/tmp", "term"]));
+        assert!(!valid(&["logs", "--follow", "job-1"]));
+        assert!(validate_args_prefix(&["attach".into()]));
+        assert!(validate_args_prefix(&[
+            "attach".into(),
+            "term".into(),
+            "--shell".into()
+        ]));
+    }
 
     #[test]
     fn only_the_host_install_removes_itself() {
