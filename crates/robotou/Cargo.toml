@@ -8,7 +8,7 @@ publish = false
 [features]
 default = ["mail"]
 # Pass 01 routes the existing implementation through registration; its physical move is Pass 02.
-mail = []
+mail = ["dep:robotou-mail-addon"]
 
 [[bin]]
 name = "robotou"
@@ -30,7 +30,7 @@ robotou-lsp = { path = "../robotou-lsp" }
 robotou-term = { path = "../robotou-term" }
 robotou-server = { path = "../robotou-server" }
 robotou-otp = { path = "../robotou-otp" }
-robotou-mail = { path = "../robotou-mail" }
+robotou-mail-addon = { path = "../robotou-mail-addon", optional = true }
 robotou-sql = { path = "../robotou-sql" }
 robotou-plugin = { path = "../robotou-plugin" }
 zeroize = "1"
@@ -61,7 +61,7 @@ vt100.workspace = true
 robotou-agent = { path = "../robotou-agent", features = ["testing"] }
 robotou-git = { path = "../robotou-git", features = ["testing"] }
 robotou-plugin = { path = "../robotou-plugin", features = ["testing"] }
-robotou-mail = { path = "../robotou-mail", features = ["testing"] }
 robotou-browser = { path = "../robotou-browser", features = ["testing"] }
 robotou-lsp = { path = "../robotou-lsp", features = ["testing"] }
 robotou-dap = { path = "../robotou-dap", features = ["testing"] }
+syn = { version = "2.0.119", features = ["full", "visit", "parsing"] }

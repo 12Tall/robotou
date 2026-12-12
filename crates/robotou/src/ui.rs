@@ -571,8 +571,7 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
     for descriptor in crate::addons::descriptors() {
         for launcher in descriptor.launchers {
             let enabled = crate::addons::is_enabled(descriptor.id.as_str());
-            let open =
-                descriptor.id.as_str() == "mail" && app.launcher_open(crate::app::Launcher::Mail);
+            let open = app.addon_launcher_open(descriptor.id.as_str(), launcher.id.as_str());
             tabs.push((
                 format!(" {} {} ", descriptor.icon, tr(launcher.title)),
                 launcher_style(open, enabled),

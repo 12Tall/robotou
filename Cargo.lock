@@ -2867,7 +2867,7 @@ dependencies = [
  "robotou-files",
  "robotou-git",
  "robotou-lsp",
- "robotou-mail",
+ "robotou-mail-addon",
  "robotou-otp",
  "robotou-plugin",
  "robotou-remote",
@@ -2879,6 +2879,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "similar",
+ "syn 2.0.119",
  "tempfile",
  "toml",
  "toml_edit",
@@ -3081,6 +3082,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "robotou-mail-addon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ratatui",
+ "robotou-addon-api",
+ "robotou-agent",
+ "robotou-core",
+ "robotou-mail",
+ "robotou-otp",
+ "robotou-vault",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "unicode-width",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "robotou-otp"
 version = "0.1.0"
 dependencies = [
@@ -3189,12 +3210,14 @@ dependencies = [
  "base64 0.22.1",
  "crypto_secretstream",
  "getrandom 0.2.17",
+ "keyring",
  "rand_core",
  "robotou-core",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "toml",
  "tracing",
  "zeroize",
 ]

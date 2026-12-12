@@ -14,7 +14,7 @@
 //! 4. **Shared Mail Agent**: exposes the same [`MailAgentSession`] confirmation-gated engine used
 //!    by the TUI fallback, with interactive Approve/Reject cards and live SSE/polling updates.
 //! 5. **Zero new dependencies**: built solely on `std::net::TcpListener`, `serde_json`, `url`,
-//!    `tempfile`, `robotou_mail`, and `crate::mail_agent` so static Linux musl builds stay intact.
+//!    `tempfile`, `robotou_mail`, and `crate::agent` so static Linux musl builds stay intact.
 
 #![allow(dead_code)]
 
@@ -38,15 +38,16 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use url::Url;
 
-use crate::mail_agent::{
+use crate::agent::{
     MailAgentEvent, MailAgentSession, MailAgentSnapshot, MailBackend, MailFolderInfo, MailMutation,
     MailMutationError, MutationOutcomeTracker,
 };
 #[cfg(test)]
-use crate::mail_agent::{MailCopyOutcome, MailMutationSuccess};
+use crate::agent::{MailCopyOutcome, MailMutationSuccess};
 
-#[path = "mail_web/i18n.rs"]
-pub(crate) mod web_i18n;
+#[path = "i18n.rs"]
+#[doc(hidden)]
+pub mod web_i18n;
 
 /// Maximum HTTP request header section size (64 KiB).
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -358,7 +359,7 @@ fn spawn_detached(binary: &str, args: &[String]) -> Result<(), String> {
 struct LockedMailBackend;
 
 impl MailBackend for LockedMailBackend {
-    fn list_accounts(&mut self) -> Result<Vec<crate::mail_agent::MailAccountInfo>, String> {
+    fn list_accounts(&mut self) -> Result<Vec<crate::agent::MailAccountInfo>, String> {
         Err("mail vault is locked".into())
     }
 
@@ -371,7 +372,7 @@ impl MailBackend for LockedMailBackend {
         _account: &str,
         _folder: &str,
         _limit: u32,
-    ) -> Result<crate::mail_agent::MailListPage, String> {
+    ) -> Result<crate::agent::MailListPage, String> {
         Err("mail vault is locked".into())
     }
 
@@ -381,7 +382,7 @@ impl MailBackend for LockedMailBackend {
         _folder: &str,
         _filter: &SearchFilter,
         _limit: u32,
-    ) -> Result<crate::mail_agent::MailListPage, String> {
+    ) -> Result<crate::agent::MailListPage, String> {
         Err("mail vault is locked".into())
     }
 
@@ -390,7 +391,7 @@ impl MailBackend for LockedMailBackend {
         _account: &str,
         _folder: &str,
         _uid: u32,
-    ) -> Result<crate::mail_agent::MailMessageDetail, String> {
+    ) -> Result<crate::agent::MailMessageDetail, String> {
         Err("mail vault is locked".into())
     }
 
@@ -1311,7 +1312,7 @@ fn favicon_response() -> HttpResponse {
         200,
         "image/x-icon",
         Vec::new(),
-        include_bytes!("../assets/robotou.ico").to_vec(),
+        include_bytes!("../../../robotou-core/assets/robotou.ico").to_vec(),
     )
 }
 
@@ -3292,7 +3293,7 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Complete self-contained Single-Page Web Mail + Mail Agent UI (zero CDN / external assets).
-const SPA_HTML: &str = include_str!("mail_web/app.html");
+const SPA_HTML: &str = include_str!("app.html");
 
 #[cfg(test)]
 mod tests {
@@ -3308,7 +3309,7 @@ mod tests {
     use std::sync::atomic::AtomicU64;
     use zeroize::Zeroizing;
 
-    use crate::mail_agent::{
+    use crate::agent::{
         MailAccountInfo, MailAgentConfig, MailAttachmentInfo, MailListPage, MailMessageDetail,
         SavedDraftResult, SessionStatus,
     };
@@ -4988,7 +4989,10 @@ mod tests {
         let response = favicon_response();
         assert_eq!(response.status, 200);
         assert_eq!(response.content_type, "image/x-icon");
-        assert_eq!(response.body, include_bytes!("../assets/robotou.ico"));
+        assert_eq!(
+            response.body,
+            include_bytes!("../../../robotou-core/assets/robotou.ico")
+        );
     }
 
     #[test]
@@ -5430,7 +5434,7 @@ mod tests {
                         && agent.items().iter().any(|item| {
                             matches!(
                                 item,
-                                crate::mail_agent::MailChatItem::Assistant { text, .. }
+                                crate::agent::MailChatItem::Assistant { text, .. }
                                     if text.contains("Finished in the background")
                             )
                         })

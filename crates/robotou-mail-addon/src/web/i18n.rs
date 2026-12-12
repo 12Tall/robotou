@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use robotou_core::i18n::{catalog, Lang};
 
 /// English source keys the Web Mail chrome is allowed to receive at startup.
-pub(crate) const KEYS: &[&str] = &[
+#[doc(hidden)]
+pub const KEYS: &[&str] = &[
     "robotou Mail",
     "Search the current folder...",
     "Search mail...",

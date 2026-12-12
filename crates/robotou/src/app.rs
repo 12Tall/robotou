@@ -36,6 +36,21 @@ const RESIZE_STEP: f32 = 0.05;
 /// Cells moved by one resize key press on a dock.
 const DOCK_STEP: i32 = 2;
 
+#[cfg(all(test, feature = "mail"))]
+thread_local! {
+    static ADDON_VALIDATOR_INVOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "mail"))]
+pub(crate) fn reset_addon_validator_invocations() {
+    ADDON_VALIDATOR_INVOCATIONS.with(|count| count.set(0));
+}
+
+#[cfg(all(test, feature = "mail"))]
+pub(crate) fn addon_validator_invocations() -> usize {
+    ADDON_VALIDATOR_INVOCATIONS.with(std::cell::Cell::get)
+}
+
 /// The docked panels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockKind {
@@ -185,13 +200,16 @@ impl BoxArea {
 pub enum Launcher {
     Otp,
     Db,
-    Mail,
+    Addon(&'static str),
     Settings,
     /// The git history box; opened from the git panel or `git history`, not from the top row.
     History,
 }
 
 impl Launcher {
+    #[allow(non_upper_case_globals)]
+    pub const Mail: Launcher = Launcher::Addon("mail");
+
     /// In the order of the top row.
     pub const ALL: [Launcher; 4] = [
         Launcher::Otp,
@@ -205,7 +223,7 @@ impl Launcher {
         match self {
             Launcher::Otp => "otp",
             Launcher::Db => "db",
-            Launcher::Mail => "mail",
+            Launcher::Addon(alias) => alias,
             Launcher::Settings => "settings",
             Launcher::History => "history",
         }
@@ -216,7 +234,9 @@ impl Launcher {
         match self {
             Launcher::Otp => "⚷",
             Launcher::Db => "⛁",
-            Launcher::Mail => "✉",
+            Launcher::Addon(alias) => {
+                crate::addons::launcher_chrome(alias).map_or("◇", |(icon, _)| icon)
+            }
             Launcher::Settings => "⚙",
             Launcher::History => "⎇",
         }
@@ -227,7 +247,9 @@ impl Launcher {
         match self {
             Launcher::Otp => "OTP",
             Launcher::Db => "DB",
-            Launcher::Mail => "Mail",
+            Launcher::Addon(alias) => {
+                crate::addons::launcher_chrome(alias).map_or(alias, |(_, title)| title)
+            }
             Launcher::Settings => "Settings",
             Launcher::History => "Git history",
         }
@@ -236,14 +258,38 @@ impl Launcher {
     /// The panes of its box that can be closed, as tabs: the DB box's consoles and the Mail
     /// box's folder, message or draft.
     pub fn closes(self, kind: &PaneKind) -> bool {
-        matches!(
-            (self, kind),
-            (Launcher::Db, PaneKind::Sql) | (Launcher::Mail, PaneKind::Mail)
-        )
+        match self {
+            Launcher::Db => *kind == PaneKind::Sql,
+            Launcher::Addon(alias) => {
+                crate::addons::launcher_for_alias(alias).is_some_and(|(addon, launcher)| {
+                    crate::addons::canonical_kind(kind.clone())
+                        == PaneKind::Addon {
+                            addon,
+                            view: launcher.layout.main,
+                        }
+                })
+            }
+            _ => false,
+        }
     }
 
     pub fn from_label(label: &str) -> Option<Launcher> {
-        Launcher::ALL.into_iter().find(|l| l.label() == label)
+        Launcher::ALL
+            .into_iter()
+            .find(|launcher| launcher.label() == label)
+            .or_else(|| {
+                crate::addons::descriptors()
+                    .into_iter()
+                    .find_map(|descriptor| {
+                        descriptor.launchers.into_iter().find_map(|launcher| {
+                            launcher
+                                .aliases
+                                .into_iter()
+                                .find(|alias| *alias == label)
+                                .map(Launcher::Addon)
+                        })
+                    })
+            })
     }
 }
 
@@ -657,7 +703,9 @@ impl App {
             },
             mail: {
                 let id = ws.alloc_pane_id();
-                panes.insert(id, make_pane(&PaneKind::MailPanel, &Value::Null));
+                let kind = crate::addons::launcher_panel_kind("mail")
+                    .unwrap_or_else(|| crate::addons::mail_kind("panel"));
+                panes.insert(id, make_pane(&kind, &Value::Null));
                 id
             },
             terminal: new_dock(&mut ws, &mut panes, DockKind::Terminal, &root_state),
@@ -670,8 +718,11 @@ impl App {
     /// `root`. Never touches the disk, so it is what the tests use.
     #[cfg(test)]
     pub fn new_with_root(root: &std::path::Path) -> App {
+        crate::addons::enable_test_defaults();
         let state = serde_json::json!({ "root": root.to_string_lossy() });
-        let mut app = App::fresh_with(Keymap::defaults(), "default", &state);
+        let mut keymap = Keymap::defaults();
+        crate::addons::apply_default_keys(&mut keymap);
+        let mut app = App::fresh_with(keymap, "default", &state);
         // Tests read the tree right away, and some delete the fixture next: wait for its
         // listings, which arrive from a worker thread.
         let mut files_pane = robotou_files::FilesPane::from_state(&state);
@@ -803,8 +854,23 @@ impl App {
                     // The databases list has the focus first, as the panel had.
                     BoxArea::beside(self.docks.db, &[console], self.docks.db)
                 }
-                // The accounts and folders first; a folder opens beside them.
-                Launcher::Mail => BoxArea::beside(self.docks.mail, &[], self.docks.mail),
+                Launcher::Addon(alias) => {
+                    let panel_kind = crate::addons::launcher_panel_kind(alias)
+                        .unwrap_or_else(|| PaneKind::Placeholder(alias.to_string()));
+                    let panel = self
+                        .panes
+                        .iter()
+                        .find_map(|(id, pane)| {
+                            (crate::addons::canonical_kind(pane.kind()) == panel_kind)
+                                .then_some(*id)
+                        })
+                        .unwrap_or_else(|| {
+                            let id = self.ws.alloc_pane_id();
+                            self.panes.insert(id, make_pane(&panel_kind, &Value::Null));
+                            id
+                        });
+                    BoxArea::beside(panel, &[], panel)
+                }
                 Launcher::Otp | Launcher::Settings => {
                     let kind = match launcher {
                         Launcher::Otp => PaneKind::Otp,
@@ -885,8 +951,21 @@ impl App {
         }
     }
 
+    pub(crate) fn host_addon_launcher(addon: &str, launcher: &str) -> Option<Launcher> {
+        crate::addons::launcher(addon, launcher)?
+            .aliases
+            .into_iter()
+            .find_map(Launcher::from_label)
+    }
+
+    pub(crate) fn addon_launcher_open(&self, addon: &str, launcher: &str) -> bool {
+        Self::host_addon_launcher(addon, launcher).is_some_and(|host| self.modal == Some(host))
+    }
+
     pub(crate) fn toggle_addon_launcher(&mut self, addon: &str, launcher: &str) {
-        if addon == "mail" && self.modal == Some(Launcher::Mail) {
+        let open =
+            Self::host_addon_launcher(addon, launcher).is_some_and(|host| self.modal == Some(host));
+        if open {
             self.close_modal();
         } else {
             let _ = self.activate_addon_launcher(addon, launcher, false);
@@ -901,14 +980,15 @@ impl App {
     ) -> anyhow::Result<()> {
         let addon_id =
             crate::addons::id(addon).with_context(|| t!("no add-on named {addon}", addon))?;
-        let (title, known) = crate::addons::registry()
+        let (title, registered, known) = crate::addons::registry()
             .lock()
             .map(|registry| {
                 registry
                     .descriptor(&addon_id)
-                    .map_or((addon, false), |descriptor| {
+                    .map_or((addon, false, false), |descriptor| {
                         (
                             descriptor.title,
+                            true,
                             descriptor
                                 .launchers
                                 .iter()
@@ -916,7 +996,17 @@ impl App {
                         )
                     })
             })
-            .unwrap_or((addon, false));
+            .unwrap_or((addon, false, false));
+        if !registered {
+            let mut shown = addon.to_string();
+            if let Some(first) = shown.get_mut(0..1) {
+                first.make_ascii_uppercase();
+            }
+            bail!(t!(
+                "The {addon} add-on is not included in this build.",
+                addon = shown
+            ));
+        }
         if !known {
             bail!(t!("Add-on unavailable: {addon}", addon));
         }
@@ -937,11 +1027,39 @@ impl App {
             crate::addons::set_runtime_enabled(addon, true).map_err(anyhow::Error::msg)?;
             self.reconcile_addon_panes();
         }
-        match (addon, launcher) {
-            ("mail", "mail") => self.open_mail_web_first_enabled(),
-            _ => bail!(t!("Add-on unavailable: {addon}", addon)),
+        let descriptor = crate::addons::launcher(addon, launcher)
+            .context(t!("Add-on unavailable: {addon}", addon))?;
+        let host = Self::host_addon_launcher(addon, launcher)
+            .context(t!("Add-on unavailable: {addon}", addon))?;
+        self.open_modal(host);
+        if let Some(command) = descriptor.layout.activate_command {
+            self.run_addon_panel_command(addon, &descriptor.layout.panel, command, &[]);
         }
         Ok(())
+    }
+
+    fn run_addon_panel_command(
+        &mut self,
+        addon: &str,
+        panel_view: &robotou_addon_api::ViewId,
+        command: &str,
+        args: &[String],
+    ) {
+        let panel = self.panes.iter().find_map(|(id, pane)| {
+            match crate::addons::canonical_kind(pane.kind()) {
+                PaneKind::Addon {
+                    addon: pane_addon,
+                    view,
+                } if pane_addon.as_str() == addon && &view == panel_view => Some(*id),
+                _ => None,
+            }
+        });
+        let Some(panel) = panel else { return };
+        let mut ctx = Ctx::new();
+        if let Some(pane) = self.panes.get_mut(&panel) {
+            pane.run_command(command, args, &mut ctx);
+        }
+        self.process_requests(ctx.take_requests());
     }
 
     pub(crate) fn reconcile_addon_panes(&mut self) {
@@ -950,10 +1068,10 @@ impl App {
             .iter()
             .filter_map(|(id, pane)| {
                 let kind = crate::addons::canonical_kind(pane.kind());
-                let PaneKind::Addon { addon, .. } = &kind else {
+                let PaneKind::Addon { .. } = &kind else {
                     return None;
                 };
-                (addon.as_str() == "mail").then(|| (*id, kind, pane.save_state()))
+                Some((*id, kind, pane.save_state()))
             })
             .collect();
         for (id, kind, state) in replacements {
@@ -961,28 +1079,14 @@ impl App {
         }
     }
 
-    /// Opens Mail web-first. The panel keeps the TUI modal open when the vault is locked or no
-    /// GUI browser can be launched; a successful web launch reports back with `mail.web_opened`.
-    fn open_mail_web_first(&mut self) {
-        let _ = self.activate_addon_launcher("mail", "mail", false);
-    }
-
-    fn open_mail_web_first_enabled(&mut self) {
-        self.open_modal(Launcher::Mail);
-        let panel = self.docks.mail;
-        let mut ctx = Ctx::new();
-        if let Some(pane) = self.panes.get_mut(&panel) {
-            pane.run_command("mail.web", &[], &mut ctx);
-        }
-        self.process_requests(ctx.take_requests());
-    }
-
     /// A launcher clicked or its key: opens its box, or closes it when it is the one open.
     pub fn toggle_modal(&mut self, launcher: Launcher) {
         if self.modal == Some(launcher) {
             self.close_modal();
-        } else if launcher == Launcher::Mail {
-            self.open_mail_web_first();
+        } else if let Some((addon, contributed)) =
+            crate::addons::launcher_for_alias(launcher.label())
+        {
+            let _ = self.activate_addon_launcher(addon.as_str(), contributed.id.as_str(), false);
         } else {
             self.open_modal(launcher);
         }
@@ -2151,45 +2255,136 @@ impl App {
         Ok(())
     }
 
-    /// What the mail panel or a command asks for (see [`crate::panes::mail::Go`]), in the Mail
-    /// box's one folder, message or draft pane: made beside the panel when there is none.
-    fn open_mail_tab(&mut self, id: &str, args: &[String]) -> anyhow::Result<()> {
-        if !crate::addons::is_enabled("mail") {
-            bail!(t!("The Mail add-on is disabled."));
+    /// Opens an add-on's single main view beside its launcher panel and sends it a command.
+    fn open_addon_main(
+        &mut self,
+        addon: &robotou_addon_api::AddonId,
+        launcher_id: &robotou_addon_api::LauncherId,
+        command: &str,
+        args: &[String],
+    ) -> anyhow::Result<()> {
+        let title = crate::addons::registry()
+            .lock()
+            .ok()
+            .and_then(|registry| registry.descriptor(addon).map(|item| item.title))
+            .unwrap_or(addon.as_str());
+        if !crate::addons::is_enabled(addon.as_str()) {
+            let title = robotou_core::i18n::tr(title);
+            bail!(t!("The {addon} add-on is disabled.", addon = title));
         }
-        if let Err(e) = crate::panes::mail::Go::parse(id, args) {
-            bail!(e);
-        }
-        let panel = self.docks.mail;
-        let box_ids = self.ensure_box(Launcher::Mail).pane_ids();
-        let main_kind = crate::addons::mail_kind("main");
-        let found = box_ids.into_iter().find(|id| {
+        let descriptor = crate::addons::launcher(addon.as_str(), launcher_id.as_str())
+            .context(t!("Add-on unavailable: {addon}", addon = title))?;
+        let host = Self::host_addon_launcher(addon.as_str(), launcher_id.as_str())
+            .context(t!("Add-on unavailable: {addon}", addon = title))?;
+        let panel_kind = PaneKind::Addon {
+            addon: addon.clone(),
+            view: descriptor.layout.panel.clone(),
+        };
+        let panel = self
+            .panes
+            .iter()
+            .find_map(|(id, pane)| {
+                (crate::addons::canonical_kind(pane.kind()) == panel_kind).then_some(*id)
+            })
+            .context(t!("Add-on unavailable: {addon}", addon = title))?;
+        let main_kind = PaneKind::Addon {
+            addon: addon.clone(),
+            view: descriptor.layout.main,
+        };
+        let found = self.ensure_box(host).pane_ids().into_iter().find(|id| {
             self.panes
                 .get(id)
                 .is_some_and(|pane| crate::addons::canonical_kind(pane.kind()) == main_kind)
         });
-        let pane = match found.filter(|p| self.panes.contains_key(p)) {
+        let pane = match found.filter(|pane| self.panes.contains_key(pane)) {
             Some(pane) => pane,
             None => {
                 let pane = self.ws.alloc_pane_id();
-                self.panes.insert(
-                    pane,
-                    make_pane(&crate::addons::mail_kind("main"), &Value::Null),
-                );
-                let placed = self.ensure_box(Launcher::Mail).insert_beside(panel, pane);
-                if !placed {
+                self.panes.insert(pane, make_pane(&main_kind, &Value::Null));
+                if !self.ensure_box(host).insert_beside(panel, pane) {
                     self.panes.remove(&pane);
-                    bail!(t!("cannot place Mail pane in the Mail box"));
+                    bail!(t!("cannot place add-on pane in its box"));
                 }
                 pane
             }
         };
         self.focus_pane(pane);
         let mut ctx = Ctx::new();
-        if let Some(pane) = self.panes.get_mut(&self.focused_id()) {
-            pane.run_command(id, args, &mut ctx);
+        if let Some(pane) = self.panes.get_mut(&pane) {
+            pane.run_command(command, args, &mut ctx);
         }
         self.process_requests(ctx.take_requests());
+        Ok(())
+    }
+
+    fn run_addon_command(
+        &mut self,
+        addon: robotou_addon_api::AddonId,
+        descriptor: robotou_addon_api::CommandDescriptor,
+        args: Vec<String>,
+    ) -> anyhow::Result<()> {
+        use robotou_addon_api::CommandTarget;
+        if descriptor.validator.is_some() && !crate::addons::is_enabled(addon.as_str()) {
+            let title = crate::addons::registry()
+                .lock()
+                .ok()
+                .and_then(|registry| registry.descriptor(&addon).map(|item| item.title))
+                .unwrap_or(addon.as_str());
+            let title = robotou_core::i18n::tr(title);
+            bail!(t!("The {addon} add-on is disabled.", addon = title));
+        }
+        if let Some(validate) = &descriptor.validator {
+            #[cfg(all(test, feature = "mail"))]
+            ADDON_VALIDATOR_INVOCATIONS.with(|count| count.set(count.get() + 1));
+            validate(&args).map_err(anyhow::Error::msg)?;
+        }
+        match descriptor.target {
+            CommandTarget::Launcher {
+                launcher,
+                web_first,
+                toggle,
+            } => {
+                if toggle {
+                    self.toggle_addon_launcher(addon.as_str(), launcher.as_str());
+                } else if web_first {
+                    self.activate_addon_launcher(addon.as_str(), launcher.as_str(), false)?;
+                } else if crate::addons::is_enabled(addon.as_str()) {
+                    let host = Self::host_addon_launcher(addon.as_str(), launcher.as_str())
+                        .context(t!("Add-on unavailable: {addon}", addon))?;
+                    self.open_modal(host);
+                } else {
+                    self.activate_addon_launcher(addon.as_str(), launcher.as_str(), false)?;
+                }
+            }
+            CommandTarget::MainView { launcher, command } => {
+                self.open_addon_main(&addon, &launcher, command, &args)?;
+            }
+            CommandTarget::AllViews => {
+                let ids: Vec<PaneId> = self
+                    .panes
+                    .iter()
+                    .filter_map(
+                        |(id, pane)| match crate::addons::canonical_kind(pane.kind()) {
+                            PaneKind::Addon {
+                                addon: pane_addon, ..
+                            } if pane_addon == addon => Some(*id),
+                            _ => None,
+                        },
+                    )
+                    .collect();
+                for id in ids {
+                    let mut ctx = Ctx::new();
+                    if let Some(pane) = self.panes.get_mut(&id) {
+                        pane.run_command(descriptor.id, &args, &mut ctx);
+                    }
+                    self.process_requests(ctx.take_requests());
+                }
+            }
+            CommandTarget::NoticeAndClose { message } => {
+                self.notify(robotou_core::i18n::tr(message));
+                self.close_modal();
+            }
+        }
         Ok(())
     }
 
@@ -2366,12 +2561,19 @@ impl App {
         ) {
             self.name_as_copy(&mut args);
         }
+        let addon_in_place = crate::addons::command(id).is_some_and(|(_, command)| {
+            matches!(
+                command.target,
+                robotou_addon_api::CommandTarget::AllViews
+                    | robotou_addon_api::CommandTarget::NoticeAndClose { .. }
+            )
+        });
         let in_place = id.starts_with("settings.")
             || id.starts_with("debug.")
             || id.starts_with("sessions.")
             || id.starts_with("preview.")
             || id == "otp.lock"
-            || id == "mail.lock"
+            || addon_in_place
             || id.starts_with("session.")
             || id == "workspace.prune"
             || (id.starts_with("editor.") && id != "editor.open")
@@ -2419,6 +2621,25 @@ impl App {
         if !in_place && !self.allow_leave_focused() {
             return Ok(());
         }
+        if let Some((addon, command)) = crate::addons::command(id) {
+            return self.run_addon_command(addon, command, args);
+        }
+        if let Some((addon, launcher)) =
+            crate::addons::descriptors()
+                .into_iter()
+                .find_map(|descriptor| {
+                    descriptor
+                        .launchers
+                        .into_iter()
+                        .find(|launcher| launcher.command == id)
+                        .map(|launcher| (descriptor.id, launcher))
+                })
+        {
+            return self.activate_addon_launcher(addon.as_str(), launcher.id.as_str(), false);
+        }
+        if let Some((addon, launcher)) = crate::addons::unavailable_command(id) {
+            return self.activate_addon_launcher(addon, launcher, false);
+        }
         match id {
             "tab.next" => self.switch_tab(|ws| ws.next_tab()),
             "tab.prev" => self.switch_tab(|ws| ws.prev_tab()),
@@ -2431,7 +2652,20 @@ impl App {
                     // OTP and settings open their boxes.
                     match name.to_ascii_lowercase().as_str() {
                         "sql" | "db" => self.open_modal(Launcher::Db),
-                        "mail" => self.open_mail_web_first(),
+                        alias if crate::addons::launcher_for_alias(alias).is_some() => {
+                            let (addon, launcher) = crate::addons::launcher_for_alias(alias)
+                                .expect("checked registered launcher alias");
+                            self.activate_addon_launcher(
+                                addon.as_str(),
+                                launcher.id.as_str(),
+                                false,
+                            )?;
+                        }
+                        alias if crate::addons::unavailable_alias(alias).is_some() => {
+                            let (addon, launcher) = crate::addons::unavailable_alias(alias)
+                                .expect("checked compatibility alias");
+                            self.activate_addon_launcher(addon, launcher, false)?;
+                        }
                         "otp" => self.open_modal(Launcher::Otp),
                         "settings" => self.open_modal(Launcher::Settings),
                         _ => bail!(t!("no tab named {name}", name)),
@@ -2465,7 +2699,6 @@ impl App {
             "panel.toggle_files" => self.toggle_dock(DockKind::Files),
             "panel.toggle_git" => self.toggle_dock(DockKind::Git),
             "panel.toggle_db" => self.toggle_modal(Launcher::Db),
-            "panel.toggle_mail" => self.toggle_addon_launcher("mail", "mail"),
             "panel.toggle_terminal" => self.toggle_dock(DockKind::Terminal),
             // The terminal panel's last session was closed.
             "panel.hide_terminal" => {
@@ -2567,9 +2800,6 @@ impl App {
             id if id.starts_with("browser.") => self.run_browser_command(id, args)?,
             "sql.connect" | "sql.create" if self.remote_sql_open(id, &args) => {}
             "sql.open_console" => self.open_sql_console(&args)?,
-            "mail.open_folder" | "mail.open_message" | "mail.compose" | "mail.add_account" => {
-                self.open_mail_tab(id, &args)?
-            }
             id if id.starts_with("sql.") => self.run_sql_command(id, args)?,
             id if id.starts_with("plugin.") || id.starts_with("plugins.") => {
                 self.run_plugin_command(id, args)?
@@ -2691,22 +2921,6 @@ impl App {
                 }
             }
             "otp.open" => self.open_modal(Launcher::Otp),
-            "mail.lock" => {
-                // Wherever focus is: locking must not depend on looking at the tab.
-                let ids: Vec<PaneId> = self
-                    .panes
-                    .iter()
-                    .filter(|(_, p)| matches!(p.kind(), PaneKind::Mail | PaneKind::MailPanel))
-                    .map(|(id, _)| *id)
-                    .collect();
-                for id in ids {
-                    let mut ctx = Ctx::new();
-                    if let Some(pane) = self.panes.get_mut(&id) {
-                        pane.run_command("mail.lock", &[], &mut ctx);
-                    }
-                    self.process_requests(ctx.take_requests());
-                }
-            }
             "vault.forget" => {
                 let keyring = robotou_otp::Keyring::shared();
                 keyring.forget().map_err(|e| {
@@ -2715,14 +2929,6 @@ impl App {
                 self.notify(t!(
                     "the remembered passphrase is forgotten; [vault] remember = false keeps robotou from remembering it again"
                 ));
-            }
-            "mail.open" => self.open_mail_web_first(),
-            "mail.open_tui" => {
-                if crate::addons::is_enabled("mail") {
-                    self.open_modal(Launcher::Mail);
-                } else {
-                    self.activate_addon_launcher("mail", "mail", false)?;
-                }
             }
             "addon.launch" => {
                 let confirmed = robotou_core::take_confirmed(&mut args);
@@ -2738,8 +2944,13 @@ impl App {
                 let confirmed = robotou_core::take_confirmed(&mut args);
                 let addon = args
                     .first()
-                    .context(t!("usage: addon.settings <addon> <view>"))?;
-                if !crate::addons::is_enabled(addon) {
+                    .context(t!("usage: addon.settings <addon> <view>"))?
+                    .clone();
+                let view = args
+                    .get(1)
+                    .context(t!("usage: addon.settings <addon> <view>"))?
+                    .clone();
+                if !crate::addons::is_enabled(&addon) {
                     let title = crate::addons::descriptors()
                         .into_iter()
                         .find(|descriptor| descriptor.id.as_str() == addon)
@@ -2756,29 +2967,33 @@ impl App {
                         });
                         return Ok(());
                     }
-                    crate::addons::persist_enablement(addon, true).map_err(anyhow::Error::msg)?;
-                    crate::addons::set_runtime_enabled(addon, true).map_err(anyhow::Error::msg)?;
+                    crate::addons::persist_enablement(&addon, true).map_err(anyhow::Error::msg)?;
+                    crate::addons::set_runtime_enabled(&addon, true).map_err(anyhow::Error::msg)?;
                     self.reconcile_addon_panes();
                 }
-                match addon.as_str() {
-                    "mail" => {
-                        self.open_modal(Launcher::Mail);
-                        self.open_mail_tab("mail.add_account", &[])?;
-                    }
-                    _ => bail!(t!("Add-on unavailable: {addon}", addon)),
-                }
+                let contribution = crate::addons::settings(&addon, &view)
+                    .context(t!("Add-on unavailable: {addon}", addon))?;
+                let addon_id =
+                    crate::addons::id(&addon).context(t!("Add-on unavailable: {addon}", addon))?;
+                self.open_addon_main(&addon_id, &contribution.launcher, contribution.command, &[])?;
             }
             "addons.configure" => {
                 let text = args.first().context(t!("missing add-on settings"))?;
-                let mail_was_enabled = crate::addons::is_enabled("mail");
+                let before: std::collections::BTreeMap<_, _> = crate::addons::descriptors()
+                    .into_iter()
+                    .map(|descriptor| {
+                        let id = descriptor.id.to_string();
+                        let enabled = crate::addons::is_enabled(&id);
+                        (id, enabled)
+                    })
+                    .collect();
                 crate::addons::configure(text).map_err(anyhow::Error::msg)?;
-                if !mail_was_enabled && crate::addons::is_enabled("mail") {
+                if before
+                    .iter()
+                    .any(|(id, enabled)| !enabled && crate::addons::is_enabled(id))
+                {
                     self.reconcile_addon_panes();
                 }
-            }
-            "mail.web_opened" => {
-                self.notify(t!("Mail opened in web window"));
-                self.close_modal();
             }
             "app.settings" => self.open_modal(Launcher::Settings),
             "launcher.toggle" => {
@@ -3666,20 +3881,6 @@ fn build_registry() -> CommandRegistry {
         )
         .slash("db"),
         CommandSpec::new(
-            "panel.toggle_mail",
-            "Open or close the Mail box: accounts, folders and messages",
-        ),
-        CommandSpec::new(
-            "mail.open_folder",
-            "Mail: open a folder in a tab: <account> <folder>",
-        ),
-        CommandSpec::new(
-            "mail.open_message",
-            "Mail: open a message in a tab: <account> <folder> <uid>",
-        ),
-        CommandSpec::new("mail.compose", "Mail: write a new message: <account>"),
-        CommandSpec::new("mail.add_account", "Mail: add an account"),
-        CommandSpec::new(
             "sql.open_console",
             "SQL: open a console on a database: <path> [table]",
         ),
@@ -3944,13 +4145,6 @@ fn build_registry() -> CommandRegistry {
             .args("<otp|db|mail|settings>"),
         CommandSpec::new("modal.close", "Close the open box"),
         CommandSpec::new(
-            "mail.open",
-            "Mail: open Web Mail, falling back to the terminal Mail box",
-        )
-        .slash("mail"),
-        CommandSpec::new("mail.open_tui", "Mail: open the terminal Mail box"),
-        CommandSpec::new("mail.lock", "Mail: lock the account vault"),
-        CommandSpec::new(
             "vault.forget",
             "2FA and mail: forget the passphrase remembered in the system's credential store",
         ),
@@ -4010,14 +4204,25 @@ fn build_registry() -> CommandRegistry {
         .into_iter()
         .chain(crate::panes::sql::commands())
         .chain(crate::panes::settings::commands())
+        .chain(crate::addons::compatibility_command_specs())
     {
         r.register(spec);
     }
     for descriptor in crate::addons::descriptors() {
         for launcher in descriptor.launchers {
             let mut spec = CommandSpec::new(launcher.command, launcher.description);
-            if descriptor.command_namespace == "mail" {
-                spec = spec.slash("mail");
+            if let Some(slash) = launcher.slash {
+                spec = spec.slash(slash);
+            }
+            r.register(spec);
+        }
+        for command in descriptor.commands {
+            let mut spec = CommandSpec::new(command.id, command.title);
+            if let Some(args) = command.args {
+                spec = spec.args(args);
+            }
+            if let Some(slash) = command.slash {
+                spec = spec.slash(slash);
             }
             r.register(spec);
         }

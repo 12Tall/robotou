@@ -98,11 +98,11 @@ fn gui_available() -> bool {
     true
 }
 
-fn web_app_window(_: &str) -> crate::mail_web::LaunchMode {
-    crate::mail_web::LaunchMode::AppWindow("test-browser".into())
+fn web_app_window(_: &str) -> crate::web::LaunchMode {
+    crate::web::LaunchMode::AppWindow("test-browser".into())
 }
 
-fn post_web_lock(server: &crate::mail_web::MailWebServer) -> String {
+fn post_web_lock(server: &crate::web::MailWebServer) -> String {
     let mut stream = TcpStream::connect(server.addr()).unwrap();
     write!(
         stream,
@@ -174,7 +174,7 @@ fn lock_keyring_for_web_restore(keyring: &Arc<Keyring>) {
 fn pane_with_locked_pending_web_server() -> (
     MailPane,
     String,
-    Arc<Mutex<Vec<crate::mail_agent::MailMutation>>>,
+    Arc<Mutex<Vec<crate::agent::MailMutation>>>,
     tempfile::TempDir,
 ) {
     let dir = tempfile::tempdir().unwrap();
@@ -182,17 +182,17 @@ fn pane_with_locked_pending_web_server() -> (
     pane.detect_gui = gui_available;
     pane.launch_web = web_app_window;
     let mutations = Arc::new(Mutex::new(Vec::new()));
-    let backend: Arc<Mutex<dyn crate::mail_agent::MailBackend>> =
+    let backend: Arc<Mutex<dyn crate::agent::MailBackend>> =
         Arc::new(Mutex::new(TestAgentBackend {
             mutations: Arc::clone(&mutations),
         }));
-    let mut session = crate::mail_agent::MailAgentSession::new(
-        crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+    let mut session = crate::agent::MailAgentSession::new(
+        crate::agent::MailAgentConfig::from_toml("").unwrap(),
         Arc::clone(&backend),
     );
     session.seed_controls_for_test();
     let action_id = session.pending_action().unwrap().id.clone();
-    let server = crate::mail_web::MailWebServer::start_shared(
+    let server = crate::web::MailWebServer::start_shared(
         backend,
         Some(session),
         Arc::clone(&pane.keyring),
@@ -503,12 +503,12 @@ fn message_list_uses_the_files_marking_keys_and_mouse() {
     let (_, selected) = pane.lines(100);
     let first = selected.unwrap() - pane.open_mut().unwrap().boxes[0].cursor.selected;
     let mut click =
-        crate::panes::list::mouse_at(MouseEventKind::Down(MouseButton::Left), first as u16);
+        robotou_core::list::mouse_at(MouseEventKind::Down(MouseButton::Left), first as u16);
     click.modifiers = KeyModifiers::CONTROL;
     pane.handle_mouse(click, &mut Ctx::new());
     assert_eq!(pane.open_mut().unwrap().boxes[0].marks.len(), 2);
     pane.handle_mouse(
-        crate::panes::list::click_at((first + 1) as u16),
+        robotou_core::list::click_at((first + 1) as u16),
         &mut Ctx::new(),
     );
     assert!(pane.open_mut().unwrap().boxes[0].marks.is_empty());
@@ -687,7 +687,7 @@ fn unknown_bulk_reply_keeps_batch_until_other_account_success_settles() {
     assert!(pane.open_mut().unwrap().bulks.contains_key(&77));
     assert_eq!(
         pane.agent_outcomes.snapshot().last().unwrap().code,
-        crate::mail_agent::MutationOutcomeCode::Unknown
+        crate::agent::MutationOutcomeCode::Unknown
     );
 
     let second = Request::Delete {
@@ -1324,7 +1324,7 @@ fn dirty_compose_survives_region_focus_list_selection_and_agent_draft_guard() {
     assert_eq!(compose.form.get(SUBJECT), "Keep this draft");
     assert!(text(&pane).contains("Save or discard"));
 
-    pane.compose_agent_draft(crate::mail_agent::ComposedDraft {
+    pane.compose_agent_draft(crate::agent::ComposedDraft {
         account: "me@example.com".into(),
         mode: "new".into(),
         to: "other@example.com".into(),
@@ -2591,12 +2591,12 @@ impl robotou_agent::Provider for TestAgentProvider {
 }
 
 struct TestAgentBackend {
-    mutations: Arc<std::sync::Mutex<Vec<crate::mail_agent::MailMutation>>>,
+    mutations: Arc<std::sync::Mutex<Vec<crate::agent::MailMutation>>>,
 }
 
-impl crate::mail_agent::MailBackend for TestAgentBackend {
-    fn list_accounts(&mut self) -> Result<Vec<crate::mail_agent::MailAccountInfo>, String> {
-        Ok(vec![crate::mail_agent::MailAccountInfo {
+impl crate::agent::MailBackend for TestAgentBackend {
+    fn list_accounts(&mut self) -> Result<Vec<crate::agent::MailAccountInfo>, String> {
+        Ok(vec![crate::agent::MailAccountInfo {
             address: "me@example.com".into(),
             display_name: "Me".into(),
             active: true,
@@ -2606,8 +2606,8 @@ impl crate::mail_agent::MailBackend for TestAgentBackend {
     fn list_folders(
         &mut self,
         _account: &str,
-    ) -> Result<Vec<crate::mail_agent::MailFolderInfo>, String> {
-        Ok(vec![crate::mail_agent::MailFolderInfo {
+    ) -> Result<Vec<crate::agent::MailFolderInfo>, String> {
+        Ok(vec![crate::agent::MailFolderInfo {
             name: "INBOX".into(),
             shown: "INBOX".into(),
             delimiter: Some("/".into()),
@@ -2623,8 +2623,8 @@ impl crate::mail_agent::MailBackend for TestAgentBackend {
         account: &str,
         folder: &str,
         _limit: u32,
-    ) -> Result<crate::mail_agent::MailListPage, String> {
-        Ok(crate::mail_agent::MailListPage {
+    ) -> Result<crate::agent::MailListPage, String> {
+        Ok(crate::agent::MailListPage {
             account: account.into(),
             folder: folder.into(),
             uid_validity: 1,
@@ -2641,8 +2641,8 @@ impl crate::mail_agent::MailBackend for TestAgentBackend {
         folder: &str,
         _filter: &robotou_mail::SearchFilter,
         _limit: u32,
-    ) -> Result<crate::mail_agent::MailListPage, String> {
-        Ok(crate::mail_agent::MailListPage {
+    ) -> Result<crate::agent::MailListPage, String> {
+        Ok(crate::agent::MailListPage {
             account: account.into(),
             folder: folder.into(),
             uid_validity: 1,
@@ -2658,14 +2658,11 @@ impl crate::mail_agent::MailBackend for TestAgentBackend {
         _account: &str,
         _folder: &str,
         _uid: u32,
-    ) -> Result<crate::mail_agent::MailMessageDetail, String> {
+    ) -> Result<crate::agent::MailMessageDetail, String> {
         Err("not found".into())
     }
 
-    fn execute_mutation(
-        &mut self,
-        action: &crate::mail_agent::MailMutation,
-    ) -> Result<String, String> {
+    fn execute_mutation(&mut self, action: &crate::agent::MailMutation) -> Result<String, String> {
         self.mutations.lock().unwrap().push(action.clone());
         Ok("ok".into())
     }
@@ -2678,15 +2675,12 @@ struct StalledAgentBackend {
     release: std::sync::mpsc::Receiver<()>,
 }
 
-impl crate::mail_agent::MailBackend for StalledAgentBackend {
-    fn list_accounts(&mut self) -> Result<Vec<crate::mail_agent::MailAccountInfo>, String> {
+impl crate::agent::MailBackend for StalledAgentBackend {
+    fn list_accounts(&mut self) -> Result<Vec<crate::agent::MailAccountInfo>, String> {
         self.base.list_accounts()
     }
 
-    fn list_folders(
-        &mut self,
-        account: &str,
-    ) -> Result<Vec<crate::mail_agent::MailFolderInfo>, String> {
+    fn list_folders(&mut self, account: &str) -> Result<Vec<crate::agent::MailFolderInfo>, String> {
         if self.stall.load(std::sync::atomic::Ordering::SeqCst) {
             let _ = self.entered.send(());
             self.release
@@ -2701,7 +2695,7 @@ impl crate::mail_agent::MailBackend for StalledAgentBackend {
         account: &str,
         folder: &str,
         limit: u32,
-    ) -> Result<crate::mail_agent::MailListPage, String> {
+    ) -> Result<crate::agent::MailListPage, String> {
         self.base.list_messages(account, folder, limit)
     }
 
@@ -2711,7 +2705,7 @@ impl crate::mail_agent::MailBackend for StalledAgentBackend {
         folder: &str,
         filter: &robotou_mail::SearchFilter,
         limit: u32,
-    ) -> Result<crate::mail_agent::MailListPage, String> {
+    ) -> Result<crate::agent::MailListPage, String> {
         self.base.search_messages(account, folder, filter, limit)
     }
 
@@ -2720,14 +2714,11 @@ impl crate::mail_agent::MailBackend for StalledAgentBackend {
         account: &str,
         folder: &str,
         uid: u32,
-    ) -> Result<crate::mail_agent::MailMessageDetail, String> {
+    ) -> Result<crate::agent::MailMessageDetail, String> {
         self.base.read_message(account, folder, uid)
     }
 
-    fn execute_mutation(
-        &mut self,
-        action: &crate::mail_agent::MailMutation,
-    ) -> Result<String, String> {
+    fn execute_mutation(&mut self, action: &crate::agent::MailMutation) -> Result<String, String> {
         self.base.execute_mutation(action)
     }
 
@@ -2749,8 +2740,8 @@ fn unfocused_tui_mail_agent_keeps_running_and_results_remain_visible() {
     let provider = TestAgentProvider::new(vec![FakeReply::text(&[
         "Finished while Mail was not focused.",
     ])]);
-    let session = crate::mail_agent::MailAgentSession::with_provider(
-        crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+    let session = crate::agent::MailAgentSession::with_provider(
+        crate::agent::MailAgentConfig::from_toml("").unwrap(),
         provider,
         Arc::new(std::sync::Mutex::new(TestAgentBackend {
             mutations: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -2769,7 +2760,7 @@ fn unfocused_tui_mail_agent_keeps_running_and_results_remain_visible() {
     );
     let result_visible = match &pane.state {
         State::Open(open) => open.agent.session.items().iter().any(|item| {
-            matches!(item, crate::mail_agent::MailChatItem::Assistant { text, .. }
+            matches!(item, crate::agent::MailChatItem::Assistant { text, .. }
                 if text.contains("Finished while Mail was not focused"))
         }),
         _ => false,
@@ -2803,8 +2794,8 @@ fn rejecting_agent_action_never_holds_keyring_during_next_confirmation_preparati
     let stall = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let session = crate::mail_agent::MailAgentSession::with_provider(
-        crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+    let session = crate::agent::MailAgentSession::with_provider(
+        crate::agent::MailAgentConfig::from_toml("").unwrap(),
         provider,
         Arc::new(std::sync::Mutex::new(StalledAgentBackend {
             base: TestAgentBackend {
@@ -2850,7 +2841,7 @@ fn real_mail_pane_agent_handlers_finish_without_keyring_reentry_deadlock() {
             let dir = tempfile::tempdir().unwrap();
             opened(dir.path())
         };
-        let backend = || -> Arc<Mutex<dyn crate::mail_agent::MailBackend>> {
+        let backend = || -> Arc<Mutex<dyn crate::agent::MailBackend>> {
             Arc::new(Mutex::new(TestAgentBackend {
                 mutations: Arc::new(Mutex::new(Vec::new())),
             }))
@@ -2859,8 +2850,8 @@ fn real_mail_pane_agent_handlers_finish_without_keyring_reentry_deadlock() {
         // Submit through MailPane::handle_key with a session bound to the pane's keyring.
         let mut submit = make_pane();
         let provider = TestAgentProvider::new(vec![FakeReply::text(&["done"])]);
-        let session = crate::mail_agent::MailAgentSession::with_provider(
-            crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+        let session = crate::agent::MailAgentSession::with_provider(
+            crate::agent::MailAgentConfig::from_toml("").unwrap(),
             provider,
             backend(),
         );
@@ -2873,8 +2864,8 @@ fn real_mail_pane_agent_handlers_finish_without_keyring_reentry_deadlock() {
         // Approve and reject through the real keyboard handler, then lock afterwards.
         for decision in ['y', 'n'] {
             let mut pane = make_pane();
-            let mut session = crate::mail_agent::MailAgentSession::new(
-                crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+            let mut session = crate::agent::MailAgentSession::new(
+                crate::agent::MailAgentConfig::from_toml("").unwrap(),
                 backend(),
             );
             session.seed_controls_for_test();
@@ -2888,8 +2879,8 @@ fn real_mail_pane_agent_handlers_finish_without_keyring_reentry_deadlock() {
         // Mouse approval and rejection use the same production routing and rendered hit boxes.
         for approve in [true, false] {
             let mut pane = make_pane();
-            let mut session = crate::mail_agent::MailAgentSession::new(
-                crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+            let mut session = crate::agent::MailAgentSession::new(
+                crate::agent::MailAgentConfig::from_toml("").unwrap(),
                 backend(),
             );
             session.seed_controls_for_test();
@@ -2924,8 +2915,8 @@ fn real_mail_pane_agent_handlers_finish_without_keyring_reentry_deadlock() {
 fn pending_agent_approval_survives_tui_lock_and_can_be_approved_after_unlock() {
     let dir = tempfile::tempdir().unwrap();
     let mut pane = opened(dir.path());
-    let mut session = crate::mail_agent::MailAgentSession::new(
-        crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+    let mut session = crate::agent::MailAgentSession::new(
+        crate::agent::MailAgentConfig::from_toml("").unwrap(),
         Arc::new(Mutex::new(TestAgentBackend {
             mutations: Arc::new(Mutex::new(Vec::new())),
         })),
@@ -2985,8 +2976,8 @@ fn agent_panel_chat_confirmation_approve_and_reject() {
         )),
         FakeReply::text(&["Okay, left the message intact."]),
     ]);
-    let mut session = crate::mail_agent::MailAgentSession::with_provider(
-        crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+    let mut session = crate::agent::MailAgentSession::with_provider(
+        crate::agent::MailAgentConfig::from_toml("").unwrap(),
         provider,
         Arc::new(std::sync::Mutex::new(TestAgentBackend {
             mutations: Arc::clone(&mutations),
@@ -3074,8 +3065,8 @@ fn agent_panel_ctrl_o_loads_draft_into_composer() {
         )),
         FakeReply::text(&["Draft ready."]),
     ]);
-    let session = crate::mail_agent::MailAgentSession::with_provider(
-        crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+    let session = crate::agent::MailAgentSession::with_provider(
+        crate::agent::MailAgentConfig::from_toml("").unwrap(),
         provider,
         Arc::new(std::sync::Mutex::new(TestAgentBackend { mutations })),
     );
@@ -3129,8 +3120,8 @@ fn agent_panel_approval_renders_all_preview_lines_and_scrolls_while_pending() {
         )),
         FakeReply::text(&["Cancelled."]),
     ]);
-    let session = crate::mail_agent::MailAgentSession::with_provider(
-        crate::mail_agent::MailAgentConfig::from_toml("").unwrap(),
+    let session = crate::agent::MailAgentSession::with_provider(
+        crate::agent::MailAgentConfig::from_toml("").unwrap(),
         provider,
         Arc::new(std::sync::Mutex::new(TestAgentBackend {
             mutations: Arc::clone(&mutations),
@@ -3392,7 +3383,7 @@ fn open_web_mail_never_reuses_locked_or_stopped_server() {
     let dir = tempfile::tempdir().unwrap();
     let mut pane = opened(dir.path());
     pane.detect_gui = || true;
-    pane.launch_web = |_| crate::mail_web::LaunchMode::AppWindow("test-browser".into());
+    pane.launch_web = |_| crate::web::LaunchMode::AppWindow("test-browser".into());
 
     assert!(pane.open_web_mail());
     let first_port = pane.web_server.as_ref().unwrap().port();
@@ -3709,10 +3700,7 @@ fn locking_retains_ordinary_inflight_send_as_unknown_without_message_content() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].action_kind, "send message");
     assert_eq!(records[0].account, "me@example.com");
-    assert_eq!(
-        records[0].code,
-        crate::mail_agent::MutationOutcomeCode::Unknown
-    );
+    assert_eq!(records[0].code, crate::agent::MutationOutcomeCode::Unknown);
     let serialized = serde_json::to_string(&records).unwrap();
     assert!(!serialized.contains("private subject"));
     assert!(!serialized.contains("private body"));
@@ -3811,10 +3799,10 @@ fn unknown_send_and_sent_copy_outcomes_are_reported_honestly() {
     );
     let retained = pane.agent_outcomes.snapshot();
     let copy = retained.last().expect("retained Sent-copy outcome");
-    assert_eq!(copy.code, crate::mail_agent::MutationOutcomeCode::Succeeded);
+    assert_eq!(copy.code, crate::agent::MutationOutcomeCode::Succeeded);
     assert_eq!(
         copy.copy_outcome,
-        Some(crate::mail_agent::MailCopyOutcome::Unknown)
+        Some(crate::agent::MailCopyOutcome::Unknown)
     );
 }
 
@@ -3911,7 +3899,7 @@ fn account_confirmation_revalidates_stable_identity() {
 
 mod lock_r2a {
     use super::*;
-    use crate::mail_agent::{
+    use crate::agent::{
         MailAgentConfig, MailAgentSession, MutationOutcomeCode, MutationOutcomeTracker,
     };
     use robotou_otp::{keyring::KeyringClock, PassphraseStore};
@@ -3996,14 +3984,14 @@ mod lock_r2a {
         release: Option<std::sync::mpsc::Receiver<()>>,
     }
 
-    impl crate::mail_agent::MailBackend for MutationBarrierBackend {
-        fn list_accounts(&mut self) -> Result<Vec<crate::mail_agent::MailAccountInfo>, String> {
+    impl crate::agent::MailBackend for MutationBarrierBackend {
+        fn list_accounts(&mut self) -> Result<Vec<crate::agent::MailAccountInfo>, String> {
             self.base.list_accounts()
         }
         fn list_folders(
             &mut self,
             account: &str,
-        ) -> Result<Vec<crate::mail_agent::MailFolderInfo>, String> {
+        ) -> Result<Vec<crate::agent::MailFolderInfo>, String> {
             self.base.list_folders(account)
         }
         fn list_messages(
@@ -4011,7 +3999,7 @@ mod lock_r2a {
             account: &str,
             folder: &str,
             limit: u32,
-        ) -> Result<crate::mail_agent::MailListPage, String> {
+        ) -> Result<crate::agent::MailListPage, String> {
             self.base.list_messages(account, folder, limit)
         }
         fn search_messages(
@@ -4020,7 +4008,7 @@ mod lock_r2a {
             folder: &str,
             filter: &robotou_mail::SearchFilter,
             limit: u32,
-        ) -> Result<crate::mail_agent::MailListPage, String> {
+        ) -> Result<crate::agent::MailListPage, String> {
             self.base.search_messages(account, folder, filter, limit)
         }
         fn read_message(
@@ -4028,37 +4016,37 @@ mod lock_r2a {
             account: &str,
             folder: &str,
             uid: u32,
-        ) -> Result<crate::mail_agent::MailMessageDetail, String> {
+        ) -> Result<crate::agent::MailMessageDetail, String> {
             self.base.read_message(account, folder, uid)
         }
         fn execute_mutation(
             &mut self,
-            action: &crate::mail_agent::MailMutation,
+            action: &crate::agent::MailMutation,
         ) -> Result<String, String> {
             self.base.execute_mutation(action)
         }
 
         fn execute_mutation_outcome(
             &mut self,
-            action: &crate::mail_agent::MailMutation,
-        ) -> Result<String, crate::mail_agent::MailMutationError> {
+            action: &crate::agent::MailMutation,
+        ) -> Result<String, crate::agent::MailMutationError> {
             if let Some(started) = self.started.take() {
                 started.send(()).unwrap();
             }
             if let Some(release) = self.release.take() {
                 release.recv().unwrap();
-                return Err(crate::mail_agent::MailMutationError::UnknownOutcome(
+                return Err(crate::agent::MailMutationError::UnknownOutcome(
                     "synthetic uncertain completion".into(),
                 ));
             }
             self.base
                 .execute_mutation(action)
-                .map_err(crate::mail_agent::MailMutationError::Definite)
+                .map_err(crate::agent::MailMutationError::Definite)
         }
     }
 
     fn bound_panel(
-        backend: Arc<Mutex<dyn crate::mail_agent::MailBackend>>,
+        backend: Arc<Mutex<dyn crate::agent::MailBackend>>,
     ) -> (MailAgentPanel, Arc<Keyring>, MutationOutcomeTracker) {
         let mut session = MailAgentSession::new(MailAgentConfig::from_toml("").unwrap(), backend);
         session.seed_controls_for_test();
@@ -4080,7 +4068,7 @@ mod lock_r2a {
     #[test]
     fn production_panel_binding_rejects_queued_mutation_after_lock() {
         let mutations = Arc::new(Mutex::new(Vec::new()));
-        let backend: Arc<Mutex<dyn crate::mail_agent::MailBackend>> =
+        let backend: Arc<Mutex<dyn crate::agent::MailBackend>> =
             Arc::new(Mutex::new(MutationBarrierBackend {
                 base: TestAgentBackend {
                     mutations: Arc::clone(&mutations),
@@ -4108,7 +4096,7 @@ mod lock_r2a {
         let mutations = Arc::new(Mutex::new(Vec::new()));
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let backend: Arc<Mutex<dyn crate::mail_agent::MailBackend>> =
+        let backend: Arc<Mutex<dyn crate::agent::MailBackend>> =
             Arc::new(Mutex::new(MutationBarrierBackend {
                 base: TestAgentBackend { mutations },
                 started: Some(started_tx),
@@ -4138,9 +4126,9 @@ mod lock_r2a {
             "send message",
             "me@example.com",
             MutationOutcomeCode::Succeeded,
-            Some(crate::mail_agent::MailCopyOutcome::Unknown),
+            Some(crate::agent::MailCopyOutcome::Unknown),
         );
-        let backend: Arc<Mutex<dyn crate::mail_agent::MailBackend>> =
+        let backend: Arc<Mutex<dyn crate::agent::MailBackend>> =
             Arc::new(Mutex::new(TestAgentBackend {
                 mutations: Arc::new(Mutex::new(Vec::new())),
             }));

@@ -22,6 +22,7 @@ pub mod jobs;
 pub mod keymap;
 pub mod layout;
 pub mod links;
+pub mod list;
 pub mod lsp;
 pub mod marking;
 pub mod pane;

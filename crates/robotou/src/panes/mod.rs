@@ -3,7 +3,6 @@
 
 pub(crate) mod debug;
 mod list;
-pub mod mail;
 pub mod otp;
 pub mod placeholder;
 mod problems;
@@ -80,24 +79,25 @@ pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> 
 }
 
 pub(crate) fn addon_pane_has_factory(kind: &PaneKind) -> bool {
-    matches!(kind,
-        PaneKind::Addon { addon, view }
-            if addon.as_str() == "mail"
-                && crate::addons::is_enabled("mail")
-                && matches!(view.as_str(), "main" | "panel")
-    )
+    let PaneKind::Addon { addon, view } = kind else {
+        return false;
+    };
+    crate::addons::is_enabled(addon.as_str())
+        && crate::addons::registry().lock().is_ok_and(|registry| {
+            registry
+                .descriptor(addon)
+                .is_some_and(|descriptor| descriptor.views.iter().any(|item| &item.id == view))
+        })
 }
 
 fn make_addon_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> {
     if addon_pane_has_factory(kind) {
-        let PaneKind::Addon { view, .. } = kind else {
+        let PaneKind::Addon { addon, view } = kind else {
             unreachable!("checked add-on pane kind")
         };
-        return match view.as_str() {
-            "panel" => Box::new(mail::MailPane::panel()),
-            "main" => Box::new(mail::MailPane::from_state(state)),
-            _ => unreachable!("checked Mail view"),
-        };
+        if let Some(pane) = crate::addons::make_pane(addon, view, state) {
+            return pane;
+        }
     }
     unavailable_addon(kind, state)
 }

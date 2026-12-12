@@ -32,10 +32,11 @@ pub fn set_language(config_text: &str) -> Option<String> {
 
 fn configure_addons(run_startup_migration: bool) -> String {
     let text = if run_startup_migration {
-        crate::addons::migrate_legacy_mail_config(profile_existed).unwrap_or_else(|error| {
-            tracing::warn!("Mail compatibility enablement was not saved: {error}");
-            user_config_text()
-        })
+        crate::addons::migrate_legacy_mail_config(crate::addons::legacy_profile_existed)
+            .unwrap_or_else(|error| {
+                tracing::warn!("Mail compatibility enablement was not saved: {error}");
+                user_config_text()
+            })
     } else {
         user_config_text()
     };
@@ -43,33 +44,6 @@ fn configure_addons(run_startup_migration: bool) -> String {
         tracing::warn!("add-on settings ignored: {error}");
     }
     text
-}
-
-/// Whether this profile predates add-on enablement. The config has already been loaded, so an
-/// existing config short-circuits every data-path check. Session contents are never opened.
-fn profile_existed(config_exists: bool) -> Option<bool> {
-    if config_exists {
-        return Some(true);
-    }
-    let data_dir = robotou_core::config::data_dir()?;
-    match data_dir.join("mail").join("accounts.json").try_exists() {
-        Ok(true) => return Some(true),
-        Ok(false) => {}
-        Err(_) => return None,
-    }
-    let sessions = data_dir.join("sessions");
-    match sessions.try_exists() {
-        Ok(false) => return Some(false),
-        Ok(true) => {}
-        Err(_) => return None,
-    }
-    for entry in fs::read_dir(sessions).ok()? {
-        let entry = entry.ok()?;
-        if entry.path().extension().and_then(|value| value.to_str()) == Some("json") {
-            return Some(true);
-        }
-    }
-    Some(false)
 }
 
 /// Starts the app for real: keys from defaults plus the user keymap, then the saved session
@@ -483,24 +457,27 @@ pub fn preset_keymap(config_toml: &str) -> (Keymap, Option<String>) {
                 .map(str::to_string)
         })
         .unwrap_or_default();
-    match Keymap::preset(&name) {
+    let mut defaults = Keymap::defaults();
+    crate::addons::apply_default_keys(&mut defaults);
+    match Keymap::preset_from(&name, defaults) {
         Some(keymap) => (keymap, None),
-        None => (
-            Keymap::defaults(),
-            Some(t!(
-                "unknown key preset {name}: use jetbrains or vscode",
-                name
-            )),
-        ),
+        None => {
+            let mut defaults = Keymap::defaults();
+            crate::addons::apply_default_keys(&mut defaults);
+            (
+                defaults,
+                Some(t!(
+                    "unknown key preset {name}: use jetbrains or vscode",
+                    name
+                )),
+            )
+        }
     }
 }
 
 /// The text of `config.toml` in the config directory, or an empty text when there is none.
 pub fn user_config_text() -> String {
-    robotou_core::config::config_path()
-        .filter(|path| path.exists())
-        .and_then(|path| fs::read_to_string(path).ok())
-        .unwrap_or_default()
+    robotou_core::config::user_config_text()
 }
 
 /// The language-server table: the defaults with the `[lsp.*]` tables of `config.toml` in the

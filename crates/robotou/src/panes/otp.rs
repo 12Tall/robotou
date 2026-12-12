@@ -13,7 +13,7 @@
 //! entry, L lock.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -47,7 +47,7 @@ const MIN_PASSPHRASE: usize = 8;
 
 /// The vault file under the data dir.
 pub fn vault_path() -> Option<PathBuf> {
-    robotou_core::config::data_dir().map(|d| d.join("otp").join("codes.json"))
+    robotou_vault::otp_vault_path()
 }
 
 type Opened = Result<(Vault, Vec<(usize, UriError)>), VaultError>;
@@ -399,6 +399,26 @@ enum State {
     NoPlace,
 }
 
+#[derive(Default)]
+struct VaultAvailability {
+    generation: u64,
+    sibling: Option<PathBuf>,
+    own_exists: bool,
+    sibling_exists: bool,
+}
+
+fn registered_sibling(owner: Option<&Path>) -> Vec<PathBuf> {
+    robotou_vault::registered_vaults(owner)
+}
+
+fn registry_generation() -> u64 {
+    robotou_vault::registry_generation()
+}
+
+fn path_exists(path: &Path) -> bool {
+    path.exists()
+}
+
 /// The OTP tab.
 pub struct OtpPane {
     path: Option<PathBuf>,
@@ -412,8 +432,13 @@ pub struct OtpPane {
     /// The passphrase shared with the mail tab, and the generation of it last followed.
     keyring: Arc<Keyring>,
     seen: u64,
-    /// The mail vault: when it exists, its passphrase is this vault's too.
+    /// An explicitly injected sibling vault; normal panes discover enabled siblings live.
     sibling: Option<PathBuf>,
+    discover_sibling: bool,
+    availability: VaultAvailability,
+    sibling_lookup: fn(Option<&Path>) -> Vec<PathBuf>,
+    availability_generation: fn() -> u64,
+    path_exists: fn(&Path) -> bool,
     /// The second last drawn, so the tick redraws once a second.
     drawn_second: u64,
     now: fn() -> u64,
@@ -428,17 +453,19 @@ fn unix_now() -> u64 {
 
 impl OtpPane {
     pub fn new() -> Self {
-        let path = vault_path();
-        let sibling = robotou_vault::registered_vaults(path.as_deref())
-            .into_iter()
-            .next();
-        Self::with(path, Cost::MODERATE, Clipboard::new()).sharing(Keyring::shared(), sibling)
+        let mut pane = Self::with(vault_path(), Cost::MODERATE, Clipboard::new());
+        pane.keyring = Keyring::shared();
+        pane.discover_sibling = true;
+        pane.state = pane.start();
+        pane
     }
 
     /// Shares the passphrase through `keyring` with the vault at `sibling`.
+    #[cfg(test)]
     pub fn sharing(mut self, keyring: Arc<Keyring>, sibling: Option<PathBuf>) -> Self {
         self.keyring = keyring;
         self.sibling = sibling;
+        self.discover_sibling = false;
         self.state = self.start();
         self
     }
@@ -456,6 +483,11 @@ impl OtpPane {
             keyring: Keyring::new(),
             seen: 0,
             sibling: None,
+            discover_sibling: false,
+            availability: VaultAvailability::default(),
+            sibling_lookup: registered_sibling,
+            availability_generation: registry_generation,
+            path_exists,
             drawn_second: 0,
             now: unix_now,
         };
@@ -463,17 +495,83 @@ impl OtpPane {
         pane
     }
 
-    /// Locked, or a new vault to make when neither vault exists yet.
-    fn start(&self) -> State {
-        let sibling = self.sibling.as_ref().is_some_and(|p| p.exists());
-        match &self.path {
-            None => State::NoPlace,
-            Some(p) if p.exists() || sibling => State::Locked(Input::secret()),
-            Some(_) => State::Create {
+    fn sibling(&self) -> Option<PathBuf> {
+        if self.discover_sibling {
+            (self.sibling_lookup)(self.path.as_deref())
+                .into_iter()
+                .next()
+        } else {
+            self.sibling.clone()
+        }
+    }
+
+    fn refresh_availability(&mut self) {
+        let generation = (self.availability_generation)();
+        let sibling = (self.sibling_lookup)(self.path.as_deref())
+            .into_iter()
+            .next();
+        let own_exists = self
+            .path
+            .as_deref()
+            .is_some_and(|path| (self.path_exists)(path));
+        let mut availability = VaultAvailability {
+            generation,
+            sibling,
+            own_exists,
+            sibling_exists: false,
+        };
+        availability.sibling_exists = availability
+            .sibling
+            .as_deref()
+            .is_some_and(|path| (self.path_exists)(path));
+        self.availability = availability;
+    }
+
+    fn state_for_availability(own_exists: bool, sibling_exists: bool, has_path: bool) -> State {
+        match (has_path, own_exists || sibling_exists) {
+            (false, _) => State::NoPlace,
+            (true, true) => State::Locked(Input::secret()),
+            (true, false) => State::Create {
                 first: Input::secret(),
                 again: None,
             },
         }
+    }
+
+    /// Locked, or a new vault to make when neither vault exists yet.
+    fn start(&mut self) -> State {
+        if self.discover_sibling {
+            self.refresh_availability();
+            return Self::state_for_availability(
+                self.availability.own_exists,
+                self.availability.sibling_exists,
+                self.path.is_some(),
+            );
+        }
+        let sibling_exists = self
+            .sibling
+            .as_deref()
+            .is_some_and(|path| (self.path_exists)(path));
+        let own_exists = self
+            .path
+            .as_deref()
+            .is_some_and(|path| (self.path_exists)(path));
+        Self::state_for_availability(own_exists, sibling_exists, self.path.is_some())
+    }
+
+    #[cfg(test)]
+    fn with_availability_hooks(
+        mut self,
+        generation: fn() -> u64,
+        lookup: fn(Option<&Path>) -> Vec<PathBuf>,
+        exists: fn(&Path) -> bool,
+    ) -> Self {
+        self.discover_sibling = true;
+        self.availability_generation = generation;
+        self.sibling_lookup = lookup;
+        self.path_exists = exists;
+        self.state = self.start();
+        self
     }
 
     /// Whether a field or the filter is being typed: pasted text goes there.
@@ -564,7 +662,7 @@ impl OtpPane {
 
     /// The vaults the shared key opens: this one and the other tab's.
     fn vaults(&self) -> Vec<PathBuf> {
-        self.path.iter().chain(&self.sibling).cloned().collect()
+        self.path.iter().cloned().chain(self.sibling()).collect()
     }
 
     /// Follows the other tab: locks when it locked, opens when it unlocked.
@@ -1130,7 +1228,7 @@ impl OtpPane {
             return;
         };
         let cost = self.cost;
-        let sibling = self.sibling.clone();
+        let sibling = self.sibling();
         let (tx, rx) = channel();
         let typed = passphrase.clone();
         std::thread::spawn(move || {
@@ -2807,7 +2905,31 @@ impl Pane for OtpPane {
     }
 
     fn tick(&mut self) -> bool {
-        let mut dirty = self.follow_keyring();
+        let mut dirty = false;
+        if self.discover_sibling && (self.availability_generation)() != self.availability.generation
+        {
+            self.refresh_availability();
+            let waiting_to_create = matches!(
+                &self.state,
+                State::Create { first, again: None } if first.text.is_empty()
+            );
+            let waiting_to_unlock =
+                matches!(&self.state, State::Locked(input) if input.text.is_empty());
+            if waiting_to_create && self.availability.sibling_exists {
+                self.state = State::Locked(Input::secret());
+                dirty = true;
+            } else if waiting_to_unlock
+                && !self.availability.own_exists
+                && !self.availability.sibling_exists
+            {
+                self.state = State::Create {
+                    first: Input::secret(),
+                    again: None,
+                };
+                dirty = true;
+            }
+        }
+        dirty |= self.follow_keyring();
         if let Some(open) = self.open_mut() {
             if let Some(Prompt::ImportPath(input, suggestions)) = &mut open.prompt {
                 dirty |= suggestions.poll(&input.text);
@@ -3084,6 +3206,81 @@ mod tests {
         p
     }
 
+    static TEST_REGISTRY_GENERATION: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    static TEST_LOOKUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static TEST_PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static TEST_FILES_EXIST: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    fn test_registry_generation() -> u64 {
+        TEST_REGISTRY_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn test_sibling_lookup(_: Option<&Path>) -> Vec<PathBuf> {
+        TEST_LOOKUPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        vec![PathBuf::from("mail/accounts.json")]
+    }
+
+    fn test_path_exists(_: &Path) -> bool {
+        TEST_PROBES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        TEST_FILES_EXIST.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn hooked_pane(dir: &Path, generation: u64, files_exist: bool) -> OtpPane {
+        TEST_REGISTRY_GENERATION.store(generation, std::sync::atomic::Ordering::SeqCst);
+        TEST_FILES_EXIST.store(files_exist, std::sync::atomic::Ordering::SeqCst);
+        pane(dir).with_availability_hooks(
+            test_registry_generation,
+            test_sibling_lookup,
+            test_path_exists,
+        )
+    }
+
+    #[test]
+    fn unchanged_ticks_skip_discovery_and_live_enable_preserves_active_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut untouched = hooked_pane(dir.path(), 0, false);
+        TEST_LOOKUPS.store(0, std::sync::atomic::Ordering::SeqCst);
+        TEST_PROBES.store(0, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..100 {
+            untouched.tick();
+        }
+        assert_eq!(TEST_LOOKUPS.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(TEST_PROBES.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        TEST_FILES_EXIST.store(true, std::sync::atomic::Ordering::SeqCst);
+        TEST_REGISTRY_GENERATION.store(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(untouched.tick());
+        assert_eq!(TEST_LOOKUPS.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(TEST_PROBES.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(matches!(untouched.state, State::Locked(_)));
+
+        let mid_entry_dir = tempfile::tempdir().unwrap();
+        let mut mid_entry = hooked_pane(mid_entry_dir.path(), 10, false);
+        typed(&mut mid_entry, "partly typed");
+        TEST_REGISTRY_GENERATION.store(11, std::sync::atomic::Ordering::SeqCst);
+        TEST_FILES_EXIST.store(true, std::sync::atomic::Ordering::SeqCst);
+        mid_entry.tick();
+        assert!(matches!(
+            &mid_entry.state,
+            State::Create { first, again: None } if first.text.as_str() == "partly typed"
+        ));
+
+        let open_dir = tempfile::tempdir().unwrap();
+        let mut open = hooked_pane(open_dir.path(), 20, false);
+        typed(&mut open, "long passphrase");
+        enter(&mut open);
+        typed(&mut open, "long passphrase");
+        enter(&mut open);
+        open.settle();
+        assert!(matches!(open.state, State::Open(_)));
+        TEST_REGISTRY_GENERATION.store(21, std::sync::atomic::Ordering::SeqCst);
+        TEST_FILES_EXIST.store(true, std::sync::atomic::Ordering::SeqCst);
+        open.tick();
+        assert!(matches!(open.state, State::Open(_)));
+    }
+
     /// A pane with a new vault holding `PLAIN`.
     fn unlocked(dir: &std::path::Path) -> OtpPane {
         let mut p = pane(dir);
@@ -3250,19 +3447,6 @@ mod tests {
             shown.contains("Steam (carol)") && shown.contains("2KM2P"),
             "{shown}"
         );
-    }
-
-    /// Ticks `pane` until it is no longer unlocking.
-    fn settled(pane: &mut dyn Pane) -> String {
-        for _ in 0..500 {
-            pane.tick();
-            let status = pane.status().unwrap_or_default();
-            if status != "unlocking" {
-                return status;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("still unlocking");
     }
 
     /// The passphrase in memory, as the system's credential store keeps it.
@@ -3463,43 +3647,6 @@ mod tests {
             "{}",
             text(&reopened)
         );
-    }
-
-    #[test]
-    fn one_passphrase_unlocks_and_locks_both_tabs() {
-        let dir = tempfile::tempdir().unwrap();
-        let (codes, accounts) = (
-            dir.path().join("otp/codes.json"),
-            dir.path().join("mail/vault"),
-        );
-        let keyring = Keyring::new();
-        let mut otp = pane(dir.path()).sharing(keyring.clone(), Some(accounts.clone()));
-        let mut mail = super::super::mail::MailPane::with(
-            Some(accounts.clone()),
-            Cost::MIN,
-            Clipboard::internal_only(),
-        )
-        .sharing(keyring.clone(), Some(codes.clone()));
-        // A new 2FA vault: the mail tab opens with its key, and makes its vault with it.
-        typed(&mut otp, "long passphrase");
-        enter(&mut otp);
-        typed(&mut otp, "long passphrase");
-        enter(&mut otp);
-        assert_eq!(settled(&mut otp), "0 codes");
-        assert_eq!(settled(&mut mail), "0 accounts");
-        assert!(accounts.exists());
-        // Locking one locks both.
-        otp.lock();
-        mail.tick();
-        assert_eq!(mail.status().as_deref(), Some("locked"));
-        // Unlocking the mail tab with the same passphrase opens the 2FA tab too.
-        for c in "long passphrase".chars() {
-            mail.handle_key(key(KeyCode::Char(c)), &mut Ctx::new());
-        }
-        mail.handle_key(key(KeyCode::Enter), &mut Ctx::new());
-        assert_eq!(settled(&mut mail), "0 accounts");
-        otp.tick();
-        assert_eq!(settled(&mut otp), "0 codes");
     }
 
     #[test]

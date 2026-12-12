@@ -3,8 +3,10 @@
 //! This crate describes registration and lifecycle only. It has no terminal, HTTP, vault, or
 //! Mail types and is not a dynamic plug-in framework.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::de::{MapAccess, Visitor};
@@ -79,6 +81,7 @@ string_id!(AddonId, "add-on ID");
 string_id!(ViewId, "view ID");
 string_id!(LauncherId, "launcher ID");
 string_id!(SettingsId, "settings contribution ID");
+string_id!(DataRootId, "data-root ID");
 
 /// Stable opaque identity of an add-on-owned pane.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -173,15 +176,96 @@ impl<'de> Deserialize<'de> for AddonPaneRecord {
     }
 }
 
+/// Type-erased pane factory. The host downcasts the returned value to its pane trait object.
+pub type PaneFactory = Arc<dyn Fn(&serde_json::Value) -> Box<dyn Any> + Send + Sync + 'static>;
+
+#[derive(Clone)]
+pub struct ViewDescriptor {
+    pub id: ViewId,
+    pub factory: PaneFactory,
+}
+
+impl fmt::Debug for ViewDescriptor {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ViewDescriptor")
+            .field("id", &self.id)
+            .field("factory", &"<callback>")
+            .finish()
+    }
+}
+
+/// How a launcher is hosted without the host knowing the add-on's UI semantics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LauncherLayout {
+    pub panel: ViewId,
+    pub main: ViewId,
+    /// Command sent to the panel on normal activation. `None` opens the terminal box directly.
+    pub activate_command: Option<&'static str>,
+}
+
 /// A launcher contribution. `title` and `description` are English localization source keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LauncherDescriptor {
     pub id: LauncherId,
-    pub view: ViewId,
     pub title: &'static str,
     pub description: &'static str,
-    /// Host command used by menus, the palette and compatibility aliases.
+    /// Host command used by menus and the palette.
     pub command: &'static str,
+    pub slash: Option<&'static str>,
+    pub layout: LauncherLayout,
+    /// Compatibility names accepted by `tab`, `launcher.toggle`, and old session boxes.
+    pub aliases: Vec<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyContribution {
+    pub key: &'static str,
+    pub command: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandTarget {
+    Launcher {
+        launcher: LauncherId,
+        web_first: bool,
+        toggle: bool,
+    },
+    MainView {
+        launcher: LauncherId,
+        command: &'static str,
+    },
+    AllViews,
+    NoticeAndClose {
+        message: &'static str,
+    },
+}
+
+/// A command contribution routed by the generic host.
+pub type CommandValidator = Arc<dyn Fn(&[String]) -> Result<(), String> + Send + Sync + 'static>;
+
+#[derive(Clone)]
+pub struct CommandDescriptor {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub args: Option<&'static str>,
+    pub slash: Option<&'static str>,
+    pub target: CommandTarget,
+    pub validator: Option<CommandValidator>,
+}
+
+impl fmt::Debug for CommandDescriptor {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CommandDescriptor")
+            .field("id", &self.id)
+            .field("title", &self.title)
+            .field("args", &self.args)
+            .field("slash", &self.slash)
+            .field("target", &self.target)
+            .field("validator", &self.validator.as_ref().map(|_| "<callback>"))
+            .finish()
+    }
 }
 
 /// A page exposed from the host's Add-ons settings list.
@@ -189,7 +273,26 @@ pub struct LauncherDescriptor {
 pub struct SettingsContribution {
     pub id: SettingsId,
     pub title: &'static str,
-    pub view: ViewId,
+    pub launcher: LauncherId,
+    pub command: &'static str,
+}
+
+/// An add-on-owned local root. The host chooses the profile base directory and reports the
+/// allocated path through `AddonLifecycle::set_data_root` before `start`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataRootDescriptor {
+    pub id: DataRootId,
+    pub directory: &'static str,
+    pub vault_file: Option<&'static str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AllocatedDataRoot {
+    pub addon: AddonId,
+    pub id: DataRootId,
+    pub path: PathBuf,
+    pub vault: Option<PathBuf>,
+    pub result: Result<(), String>,
 }
 
 /// Add-on metadata and its host-visible contributions.
@@ -199,8 +302,12 @@ pub struct AddonDescriptor {
     pub title: &'static str,
     pub icon: &'static str,
     pub command_namespace: &'static str,
+    pub views: Vec<ViewDescriptor>,
     pub launchers: Vec<LauncherDescriptor>,
+    pub commands: Vec<CommandDescriptor>,
+    pub keys: Vec<KeyContribution>,
     pub settings: Vec<SettingsContribution>,
+    pub data_roots: Vec<DataRootDescriptor>,
 }
 
 /// A generic count or short status supplied by an add-on. The host does not derive its meaning.
@@ -240,6 +347,9 @@ pub struct DisableTicket {
 /// Disable preparation is reserved for Pass 03's single service owner. Pass 01 hosts may persist
 /// an off choice for the next process start without invoking this live-disable protocol.
 pub trait AddonLifecycle: Send + Sync {
+    fn set_data_root(&self, _id: &DataRootId, _path: &Path) -> Result<(), String> {
+        Ok(())
+    }
     fn start(&self) -> Result<(), String>;
     fn poll_events(&self) -> Result<(), String> {
         Ok(())
@@ -304,6 +414,7 @@ pub enum RegistryError {
 struct EntryState {
     enabled: bool,
     started: bool,
+    data_roots_configured: bool,
     generation: u64,
     pending_disable: Option<u64>,
 }
@@ -319,6 +430,7 @@ struct Entry {
 pub struct Registry {
     entries: BTreeMap<AddonId, Entry>,
     desired: BTreeMap<AddonId, Enablement>,
+    data_root_base: Option<PathBuf>,
 }
 
 impl Registry {
@@ -361,6 +473,34 @@ impl Registry {
         Ok(())
     }
 
+    /// Sets the profile base used when an add-on is next enabled. This does not invoke it.
+    pub fn set_data_root_base(&mut self, base: impl Into<PathBuf>) {
+        self.data_root_base = Some(base.into());
+    }
+
+    /// Data roots currently delivered to enabled implementations.
+    pub fn allocated_data_roots(&self) -> Vec<AllocatedDataRoot> {
+        let Some(base) = &self.data_root_base else {
+            return Vec::new();
+        };
+        self.entries
+            .iter()
+            .filter(|(_, entry)| entry.state.enabled && entry.state.data_roots_configured)
+            .flat_map(|(addon, entry)| {
+                entry.registration.descriptor.data_roots.iter().map(|root| {
+                    let path = base.join(root.directory);
+                    AllocatedDataRoot {
+                        addon: addon.clone(),
+                        id: root.id.clone(),
+                        vault: root.vault_file.map(|file| path.join(file)),
+                        path,
+                        result: Ok(()),
+                    }
+                })
+            })
+            .collect()
+    }
+
     pub fn descriptors(&self) -> impl Iterator<Item = &AddonDescriptor> {
         self.entries
             .values()
@@ -389,6 +529,22 @@ impl Registry {
             }
         }
         if !entry.state.started {
+            if !entry.state.data_roots_configured {
+                if let Some(base) = &self.data_root_base {
+                    for root in &entry.registration.descriptor.data_roots {
+                        let path = base.join(root.directory);
+                        entry
+                            .registration
+                            .lifecycle
+                            .set_data_root(&root.id, &path)
+                            .map_err(|message| RegistryError::Lifecycle {
+                                addon: id.clone(),
+                                message,
+                            })?;
+                    }
+                }
+                entry.state.data_roots_configured = true;
+            }
             entry
                 .registration
                 .lifecycle
@@ -473,6 +629,7 @@ impl Registry {
         entry.registration.lifecycle.shutdown();
         entry.state.enabled = false;
         entry.state.started = false;
+        entry.state.data_roots_configured = false;
         entry.state.pending_disable = None;
         entry.state.generation = entry.state.generation.wrapping_add(1);
         self.desired
@@ -559,6 +716,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeAddon {
+        roots: AtomicUsize,
         starts: AtomicUsize,
         stops: AtomicUsize,
         dirty: AtomicBool,
@@ -566,8 +724,15 @@ mod tests {
     }
 
     impl AddonLifecycle for FakeAddon {
+        fn set_data_root(&self, _id: &DataRootId, _path: &Path) -> Result<(), String> {
+            self.roots.fetch_add(1, Ordering::SeqCst);
+            self.calls.lock().unwrap().push("root");
+            Ok(())
+        }
+
         fn start(&self) -> Result<(), String> {
             self.starts.fetch_add(1, Ordering::SeqCst);
+            self.calls.lock().unwrap().push("start");
             Ok(())
         }
 
@@ -614,18 +779,29 @@ mod tests {
                     title: "Fake add-on",
                     icon: "F",
                     command_namespace: "fake",
+                    views: Vec::new(),
                     launchers: vec![LauncherDescriptor {
                         id: LauncherId::new("open").unwrap(),
-                        view: ViewId::new("main").unwrap(),
                         title: "Fake",
                         description: "Open Fake",
                         command: "fake.open",
+                        slash: None,
+                        layout: LauncherLayout {
+                            panel: ViewId::new("panel").unwrap(),
+                            main: ViewId::new("main").unwrap(),
+                            activate_command: None,
+                        },
+                        aliases: vec!["fake"],
                     }],
+                    commands: Vec::new(),
+                    keys: Vec::new(),
                     settings: vec![SettingsContribution {
                         id: SettingsId::new("general").unwrap(),
                         title: "Fake settings",
-                        view: ViewId::new("settings").unwrap(),
+                        launcher: LauncherId::new("open").unwrap(),
+                        command: "fake.settings",
                     }],
+                    data_roots: Vec::new(),
                 },
                 lifecycle: fake.clone(),
             })
@@ -644,7 +820,7 @@ mod tests {
         assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
         assert_eq!(
             *fake.calls.lock().unwrap(),
-            ["prepare", "resume", "prepare", "lock", "revoke", "shutdown"]
+            ["start", "prepare", "resume", "prepare", "lock", "revoke", "shutdown"]
         );
 
         let pane_json = r#"{"pane":{"addon":"fake","view":"main"},"version":1,"state": { "n":1e+02,"s":"\\u0061","b":2,"a":1 },"future": [ 3, 2, 1 ]}"#;
@@ -660,6 +836,53 @@ mod tests {
         assert!(registry.restore_enablement(&disabled).is_empty());
         assert!(!registry.is_enabled(&addon));
         assert_eq!(registry.enablement(), disabled);
+    }
+
+    #[test]
+    fn explicitly_disabled_addon_gets_no_callbacks_or_data_root_until_live_enable() {
+        let fake = Arc::new(FakeAddon::default());
+        let addon = id("fake");
+        let mut registry = Registry::default();
+        registry.set_data_root_base("/profile");
+        registry
+            .register(AddonRegistration {
+                descriptor: AddonDescriptor {
+                    id: addon.clone(),
+                    title: "Fake",
+                    icon: "F",
+                    command_namespace: "fake",
+                    views: Vec::new(),
+                    launchers: Vec::new(),
+                    commands: Vec::new(),
+                    keys: Vec::new(),
+                    settings: Vec::new(),
+                    data_roots: vec![DataRootDescriptor {
+                        id: DataRootId::new("private").unwrap(),
+                        directory: "fake",
+                        vault_file: Some("vault.seal"),
+                    }],
+                },
+                lifecycle: fake.clone(),
+            })
+            .unwrap();
+        let disabled = BTreeMap::from([(addon.clone(), Enablement { enabled: false })]);
+        assert!(registry.restore_enablement(&disabled).is_empty());
+        assert_eq!(fake.roots.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
+        assert!(fake.calls.lock().unwrap().is_empty());
+        assert!(registry.allocated_data_roots().is_empty());
+
+        registry.enable(&addon).unwrap();
+        assert_eq!(fake.roots.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(*fake.calls.lock().unwrap(), ["root", "start"]);
+        let roots = registry.allocated_data_roots();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].path, PathBuf::from("/profile/fake"));
+        assert_eq!(
+            roots[0].vault.as_deref(),
+            Some(Path::new("/profile/fake/vault.seal"))
+        );
     }
 
     #[test]
@@ -695,24 +918,40 @@ mod tests {
                 title: "Fake",
                 icon: "F",
                 command_namespace: namespace,
+                views: Vec::new(),
                 launchers: vec![
                     LauncherDescriptor {
                         id: LauncherId::new("open").unwrap(),
-                        view: ViewId::new("main").unwrap(),
                         title: "Fake",
                         description: "Open Fake",
                         command: "fake.open",
+                        slash: None,
+                        layout: LauncherLayout {
+                            panel: ViewId::new("panel").unwrap(),
+                            main: ViewId::new("main").unwrap(),
+                            activate_command: None,
+                        },
+                        aliases: Vec::new(),
                     },
                     LauncherDescriptor {
                         id: LauncherId::new(if duplicate_launcher { "open" } else { "other" })
                             .unwrap(),
-                        view: ViewId::new("other").unwrap(),
                         title: "Other",
                         description: "Open Other",
                         command: "fake.other",
+                        slash: None,
+                        layout: LauncherLayout {
+                            panel: ViewId::new("other-panel").unwrap(),
+                            main: ViewId::new("other").unwrap(),
+                            activate_command: None,
+                        },
+                        aliases: Vec::new(),
                     },
                 ],
+                commands: Vec::new(),
+                keys: Vec::new(),
                 settings: Vec::new(),
+                data_roots: Vec::new(),
             },
             lifecycle: Arc::new(FakeAddon::default()),
         };
@@ -731,19 +970,25 @@ mod tests {
                 title: "Fake",
                 icon: "F",
                 command_namespace: "fake",
+                views: Vec::new(),
                 launchers: Vec::new(),
+                commands: Vec::new(),
+                keys: Vec::new(),
                 settings: vec![
                     SettingsContribution {
                         id: SettingsId::new("general").unwrap(),
                         title: "General",
-                        view: ViewId::new("settings").unwrap(),
+                        launcher: LauncherId::new("open").unwrap(),
+                        command: "fake.settings",
                     },
                     SettingsContribution {
                         id: SettingsId::new("general").unwrap(),
                         title: "Again",
-                        view: ViewId::new("other").unwrap(),
+                        launcher: LauncherId::new("open").unwrap(),
+                        command: "fake.other",
                     },
                 ],
+                data_roots: Vec::new(),
             },
             lifecycle: Arc::new(FakeAddon::default()),
         };
@@ -765,8 +1010,12 @@ mod tests {
                     title: "Fake",
                     icon: "F",
                     command_namespace: "fake",
+                    views: Vec::new(),
                     launchers: Vec::new(),
+                    commands: Vec::new(),
+                    keys: Vec::new(),
                     settings: Vec::new(),
+                    data_roots: Vec::new(),
                 },
                 lifecycle: fake.clone(),
             })
@@ -778,7 +1027,10 @@ mod tests {
             registry.cancel_disable(cancel),
             Err(RegistryError::StaleDisable(addon.clone()))
         );
-        assert_eq!(*fake.calls.lock().unwrap(), ["prepare", "lock", "revoke"]);
+        assert_eq!(
+            *fake.calls.lock().unwrap(),
+            ["start", "prepare", "lock", "revoke"]
+        );
 
         let finish = registry.prepare_disable(&addon).unwrap().unwrap();
         registry.lock_all();
@@ -788,7 +1040,7 @@ mod tests {
         );
         assert_eq!(
             *fake.calls.lock().unwrap(),
-            ["prepare", "lock", "revoke", "prepare", "lock", "revoke"]
+            ["start", "prepare", "lock", "revoke", "prepare", "lock", "revoke"]
         );
         assert_eq!(fake.stops.load(Ordering::SeqCst), 0);
     }
@@ -805,8 +1057,12 @@ mod tests {
                     title: "Fake",
                     icon: "F",
                     command_namespace: "fake",
+                    views: Vec::new(),
                     launchers: Vec::new(),
+                    commands: Vec::new(),
+                    keys: Vec::new(),
                     settings: Vec::new(),
+                    data_roots: Vec::new(),
                 },
                 lifecycle: fake,
             })

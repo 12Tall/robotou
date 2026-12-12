@@ -84,7 +84,7 @@ impl MailAgentConfig {
 
     /// Loads configuration from robotou's user `config.toml`.
     pub fn from_user_config() -> Result<Self, String> {
-        Self::from_toml(&crate::persist::user_config_text())
+        Self::from_toml(&robotou_core::config::user_config_text())
     }
 }
 
@@ -2266,10 +2266,8 @@ pub struct MailAgentSnapshot {
     pub target: Option<MailAgentTarget>,
 }
 
-#[cfg(test)]
 struct SeededControlProvider;
 
-#[cfg(test)]
 impl Provider for SeededControlProvider {
     fn name(&self) -> &str {
         "seeded-mail-controls"
@@ -2561,7 +2559,6 @@ impl MailAgentSession {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn seed_controls_for_test(&mut self) {
         self.provider_source = ProviderSource::Shared(Arc::new(SeededControlProvider));
         let pending = PendingMailAction {

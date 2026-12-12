@@ -75,6 +75,11 @@ fn chrome() -> BTreeSet<String> {
         .into_iter()
         .chain([crate::app::Launcher::History])
     {
+        if let crate::app::Launcher::Addon(alias) = launcher {
+            if crate::addons::launcher_for_alias(alias).is_none() {
+                continue;
+            }
+        }
         add(launcher.word());
     }
     for scope in [
@@ -185,7 +190,8 @@ fn chrome() -> BTreeSet<String> {
         add(&literal);
     }
     // The mail tab's form labels, drawn through `tr` from constants.
-    for text in crate::panes::mail::texts() {
+    #[cfg(feature = "mail")]
+    for text in robotou_mail_addon::tui::texts() {
         add(text);
     }
     out.extend(labels);
@@ -293,6 +299,7 @@ fn every_piece_of_chrome_is_translated_into_chinese_and_japanese() {
     );
 }
 
+#[cfg(feature = "mail")]
 #[test]
 fn every_web_mail_key_is_translated_with_the_same_placeholders() {
     fn placeholders(text: &str) -> BTreeSet<&str> {
@@ -307,7 +314,7 @@ fn every_web_mail_key_is_translated_with_the_same_placeholders() {
         out
     }
 
-    let keys = crate::mail_web::web_i18n::KEYS;
+    let keys = robotou_mail_addon::web::web_i18n::KEYS;
     assert!(
         keys.len() > 150,
         "Web Mail has a substantial restricted dictionary"
@@ -335,7 +342,7 @@ fn every_web_mail_key_is_translated_with_the_same_placeholders() {
 
     // This sidecar is not scanned by the Rust literal collector above, so independently ensure
     // every literal t('English key') call in the actual shipped HTML belongs to the dictionary.
-    let html = include_str!("mail_web/app.html");
+    let html = include_str!("../../robotou-mail-addon/src/web/app.html");
     for (at, _) in html.match_indices("t('") {
         if at > 0 {
             let previous = html.as_bytes()[at - 1];

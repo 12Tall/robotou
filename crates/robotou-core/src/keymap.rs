@@ -203,7 +203,6 @@ impl Keymap {
         add(&mut km, "alt+4", "panel.toggle_terminal");
         add(&mut km, "alt+5", "debug.open");
         add(&mut km, "alt+6", "problems.open");
-        add(&mut km, "alt+7", "panel.toggle_mail");
         add(&mut km, "alt+8", "panel.toggle_db");
         add(&mut km, "alt+9", "panel.toggle_git");
         add(&mut km, "alt+0", "panel.toggle_agent");
@@ -364,9 +363,18 @@ impl Keymap {
     /// The key table of a preset by its name in `[keys] preset`: `jetbrains` (the default) or
     /// `vscode`. `None` for another name.
     pub fn preset(name: &str) -> Option<Keymap> {
+        Self::preset_from(name, Keymap::defaults())
+    }
+
+    /// Applies a preset to a supplied default layer. Callers may add contributed defaults before
+    /// preset removals and user overrides are applied.
+    pub fn preset_from(name: &str, mut defaults: Keymap) -> Option<Keymap> {
         match name.trim().to_ascii_lowercase().as_str() {
-            "" | "jetbrains" | "intellij" => Some(Keymap::defaults()),
-            "vscode" | "vs code" | "code" => Some(Keymap::vscode()),
+            "" | "jetbrains" | "intellij" => Some(defaults),
+            "vscode" | "vs code" | "code" => {
+                defaults.apply_vscode();
+                Some(defaults)
+            }
             _ => None,
         }
     }
@@ -375,6 +383,12 @@ impl Keymap {
     /// there are removed. The terminal keeps the shell's Ctrl+B, Ctrl+P and Ctrl+W.
     pub fn vscode() -> Self {
         let mut km = Keymap::defaults();
+        km.apply_vscode();
+        km
+    }
+
+    fn apply_vscode(&mut self) {
+        let km = self;
         let global: &[&str] = &[
             "ctrl+shift+a",
             "alt+a",
@@ -469,7 +483,6 @@ impl Keymap {
         for key in ["ctrl+b", "ctrl+p", "ctrl+w"] {
             add(key, "pane.key", Some("terminal"));
         }
-        km
     }
 
     /// Removes the bindings of `key` with exactly the condition `when`.

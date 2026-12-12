@@ -9,7 +9,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use robotou_core::i18n::tr;
 
-use crate::mail_agent::{
+use crate::agent::{
     AccountRenewedCallback, ComposedDraft, MailAgentConfig, MailAgentSession, MailBackend,
     MailChatItem, MutationOutcomeCode, MutationOutcomeTracker, Risk, SessionStatus,
     WorkerMailBackend,
@@ -38,7 +38,6 @@ pub(super) struct MailAgentPanel {
 }
 
 impl MailAgentPanel {
-    #[cfg(test)]
     pub(super) fn new(
         accounts: Vec<robotou_mail::account::Account>,
         on_account_renewed: Option<AccountRenewedCallback>,
@@ -329,8 +328,7 @@ impl MailAgentPanel {
                 MutationOutcomeCode::Unknown => tr("unknown"),
             };
             let action = outcome_action_label(&outcome.action_kind);
-            let copy = if outcome.copy_outcome == Some(crate::mail_agent::MailCopyOutcome::Unknown)
-            {
+            let copy = if outcome.copy_outcome == Some(crate::agent::MailCopyOutcome::Unknown) {
                 format!(" · {}", tr("Sent copy unknown"))
             } else {
                 String::new()

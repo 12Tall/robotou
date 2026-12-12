@@ -2,7 +2,8 @@
 mod windows_icon;
 
 fn main() {
-    let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/robotou.ico");
+    let icon =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../robotou-core/assets/robotou.ico");
     println!("cargo:rerun-if-changed={}", icon.display());
 
     if std::env::var_os("CARGO_CFG_TARGET_OS").as_deref() != Some(std::ffi::OsStr::new("windows"))

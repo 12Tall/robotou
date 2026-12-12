@@ -3,24 +3,10 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
-#[cfg(feature = "mail")]
 use robotou_addon_api::{
-    AddonDescriptor, AddonLifecycle, AddonRegistration, LauncherDescriptor, LauncherId,
-    SettingsContribution, SettingsId,
+    AddonId, CommandDescriptor, Enablement, LauncherDescriptor, Registry, ViewId,
 };
-use robotou_addon_api::{AddonId, Enablement, Registry, ViewId};
 use robotou_core::t;
-
-#[cfg(feature = "mail")]
-#[derive(Default)]
-struct ExistingMailLifecycle;
-
-#[cfg(feature = "mail")]
-impl AddonLifecycle for ExistingMailLifecycle {
-    fn start(&self) -> Result<(), String> {
-        Ok(())
-    }
-}
 
 pub fn registry() -> &'static Mutex<Registry> {
     static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
@@ -28,62 +14,41 @@ pub fn registry() -> &'static Mutex<Registry> {
 }
 
 fn bundled_registry() -> Registry {
+    #[allow(unused_mut)]
+    let mut registry = Registry::default();
     #[cfg(feature = "mail")]
-    {
-        let mut registry = Registry::default();
-        register_mail(&mut registry);
-        #[cfg(test)]
-        registry
-            .enable(&AddonId::new("mail").expect("static add-on ID"))
-            .expect("test Mail add-on starts");
-        registry
+    robotou_mail_addon::register(&mut registry).expect("Mail is registered once");
+    if let Some(base) = robotou_core::config::data_dir() {
+        registry.set_data_root_base(base);
     }
-    #[cfg(not(feature = "mail"))]
-    {
-        Registry::default()
-    }
-}
-
-#[cfg(feature = "mail")]
-fn register_mail(registry: &mut Registry) {
-    let _prompts = addon_prompts("Mail");
-    let mail = AddonId::new("mail").expect("static add-on ID");
+    sync_vault_registrations(&registry);
     registry
-        .register(AddonRegistration {
-            descriptor: AddonDescriptor {
-                id: mail,
-                title: "Mail",
-                icon: "✉",
-                command_namespace: "mail",
-                launchers: vec![LauncherDescriptor {
-                    id: LauncherId::new("mail").expect("static launcher ID"),
-                    view: ViewId::new("main").expect("static view ID"),
-                    title: "Mail",
-                    description: "Open Mail",
-                    command: "mail.open",
-                }],
-                settings: vec![SettingsContribution {
-                    id: SettingsId::new("accounts").expect("static settings ID"),
-                    title: "Mail settings",
-                    view: ViewId::new("settings").expect("static view ID"),
-                }],
-            },
-            lifecycle: std::sync::Arc::new(ExistingMailLifecycle),
-        })
-        .expect("Mail is registered once");
-
-    if let Some(path) = crate::panes::mail::vault_path() {
-        static MAIL_VAULT: OnceLock<robotou_vault::VaultRegistration> = OnceLock::new();
-        let _ = MAIL_VAULT.set(robotou_vault::register_vault(path));
-    }
 }
 
-#[cfg(feature = "mail")]
-fn addon_prompts(name: &str) -> (String, String) {
-    (
-        t!("Enable add-on {name}?", name = name),
-        t!("Disable add-on {name}?", name = name),
-    )
+fn vault_registrations() -> &'static Mutex<
+    BTreeMap<(AddonId, robotou_addon_api::DataRootId), robotou_vault::VaultRegistration>,
+> {
+    static VAULTS: OnceLock<
+        Mutex<BTreeMap<(AddonId, robotou_addon_api::DataRootId), robotou_vault::VaultRegistration>>,
+    > = OnceLock::new();
+    VAULTS.get_or_init(Mutex::default)
+}
+
+fn sync_vault_registrations(registry: &Registry) {
+    let wanted: BTreeMap<_, _> = registry
+        .allocated_data_roots()
+        .into_iter()
+        .filter_map(|root| root.vault.map(|vault| ((root.addon, root.id), vault)))
+        .collect();
+    let mut registrations = vault_registrations()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    registrations.retain(|key, _| wanted.contains_key(key));
+    for (key, path) in wanted {
+        registrations
+            .entry(key)
+            .or_insert_with(|| robotou_vault::register_vault(path));
+    }
 }
 
 pub fn id(value: &str) -> Option<AddonId> {
@@ -94,6 +59,20 @@ pub fn id(value: &str) -> Option<AddonId> {
 thread_local! {
     static TEST_ENABLEMENT: std::cell::RefCell<BTreeMap<String, bool>> =
         const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+#[cfg(test)]
+pub fn enable_test_defaults() {
+    let ids: Vec<String> = descriptors()
+        .into_iter()
+        .map(|descriptor| descriptor.id.to_string())
+        .collect();
+    for id in ids {
+        let chosen = TEST_ENABLEMENT.with(|saved| saved.borrow().contains_key(&id));
+        if !chosen {
+            set_runtime_enabled(&id, true).expect("test add-on default enables");
+        }
+    }
 }
 
 pub fn is_enabled(value: &str) -> bool {
@@ -116,6 +95,14 @@ pub fn set_runtime_enabled(value: &str, enabled: bool) -> Result<(), String> {
         TEST_ENABLEMENT.with(|saved| {
             saved.borrow_mut().insert(value.to_string(), enabled);
         });
+        if enabled {
+            let id = AddonId::new(value).map_err(|error| error.to_string())?;
+            let mut registry = registry()
+                .lock()
+                .map_err(|_| "add-on registry is unavailable")?;
+            registry.enable(&id).map_err(|error| error.to_string())?;
+            sync_vault_registrations(&registry);
+        }
         Ok(())
     }
     #[cfg(not(test))]
@@ -124,14 +111,211 @@ pub fn set_runtime_enabled(value: &str, enabled: bool) -> Result<(), String> {
         let mut registry = registry()
             .lock()
             .map_err(|_| "add-on registry is unavailable")?;
-        if enabled {
-            registry.enable(&id).map_err(|error| error.to_string())
+        let result = if enabled {
+            registry.enable(&id)
         } else {
-            registry
-                .disable(&id, true)
-                .map_err(|error| error.to_string())
+            registry.disable(&id, true)
+        };
+        result.map_err(|error| error.to_string())?;
+        sync_vault_registrations(&registry);
+        Ok(())
+    }
+}
+
+pub fn launcher(addon: &str, launcher: &str) -> Option<LauncherDescriptor> {
+    let addon = id(addon)?;
+    registry()
+        .lock()
+        .ok()?
+        .descriptor(&addon)?
+        .launchers
+        .iter()
+        .find(|item| item.id.as_str() == launcher)
+        .cloned()
+}
+
+pub fn launcher_panel_kind(alias: &str) -> Option<robotou_core::PaneKind> {
+    if let Some((addon, launcher)) = launcher_for_alias(alias) {
+        return Some(robotou_core::PaneKind::Addon {
+            addon,
+            view: launcher.layout.panel,
+        });
+    }
+    (alias == "mail").then(|| mail_kind("panel"))
+}
+
+pub fn launcher_chrome(alias: &str) -> Option<(&'static str, &'static str)> {
+    registry()
+        .lock()
+        .ok()?
+        .descriptors()
+        .find_map(|descriptor| {
+            descriptor
+                .launchers
+                .iter()
+                .any(|launcher| launcher.aliases.contains(&alias))
+                .then_some((descriptor.icon, descriptor.title))
+        })
+}
+
+pub fn launcher_for_alias(alias: &str) -> Option<(AddonId, LauncherDescriptor)> {
+    registry()
+        .lock()
+        .ok()?
+        .descriptors()
+        .find_map(|descriptor| {
+            descriptor
+                .launchers
+                .iter()
+                .find(|launcher| launcher.aliases.contains(&alias))
+                .cloned()
+                .map(|launcher| (descriptor.id.clone(), launcher))
+        })
+}
+
+/// Compatibility aliases retained even when the bundled implementation is absent.
+pub fn unavailable_command(id: &str) -> Option<(&'static str, &'static str)> {
+    let mail = AddonId::new("mail").ok()?;
+    if registry().lock().ok()?.descriptor(&mail).is_some() {
+        return None;
+    }
+    matches!(
+        id,
+        "panel.toggle_mail"
+            | "mail.open"
+            | "mail.open_tui"
+            | "mail.lock"
+            | "mail.open_folder"
+            | "mail.open_message"
+            | "mail.compose"
+            | "mail.add_account"
+    )
+    .then_some(("mail", "mail"))
+}
+
+pub fn unavailable_alias(alias: &str) -> Option<(&'static str, &'static str)> {
+    (alias == "mail" && launcher_for_alias(alias).is_none()).then_some(("mail", "mail"))
+}
+
+pub fn apply_default_keys(keymap: &mut robotou_core::keymap::Keymap) {
+    let mut keys: Vec<(&str, &str)> = descriptors()
+        .iter()
+        .flat_map(|descriptor| descriptor.keys.iter().map(|key| (key.key, key.command)))
+        .collect();
+    if launcher_for_alias("mail").is_none() {
+        keys.push(("alt+7", "panel.toggle_mail"));
+    }
+    for (key, command) in keys {
+        let Ok(_) = robotou_core::keymap::Chord::parse(key) else {
+            tracing::warn!("invalid add-on default key {key}");
+            continue;
+        };
+        if let Err(error) = keymap.push_parsed(key, command, None) {
+            tracing::warn!("invalid add-on default key {key}: {error}");
         }
     }
+}
+
+pub fn compatibility_command_specs() -> Vec<robotou_core::CommandSpec> {
+    if launcher_for_alias("mail").is_some() {
+        return Vec::new();
+    }
+    vec![
+        robotou_core::CommandSpec::new(
+            "panel.toggle_mail",
+            "Open or close the Mail box: accounts, folders and messages",
+        ),
+        robotou_core::CommandSpec::new(
+            "mail.open_folder",
+            "Mail: open a folder in a tab: <account> <folder>",
+        ),
+        robotou_core::CommandSpec::new(
+            "mail.open_message",
+            "Mail: open a message in a tab: <account> <folder> <uid>",
+        ),
+        robotou_core::CommandSpec::new("mail.compose", "Mail: write a new message: <account>"),
+        robotou_core::CommandSpec::new("mail.add_account", "Mail: add an account"),
+        robotou_core::CommandSpec::new(
+            "mail.open",
+            "Mail: open Web Mail, falling back to the terminal Mail box",
+        )
+        .slash("mail"),
+        robotou_core::CommandSpec::new("mail.open_tui", "Mail: open the terminal Mail box"),
+        robotou_core::CommandSpec::new("mail.lock", "Mail: lock the account vault"),
+    ]
+}
+
+pub fn command(id: &str) -> Option<(AddonId, CommandDescriptor)> {
+    registry()
+        .lock()
+        .ok()?
+        .descriptors()
+        .find_map(|descriptor| {
+            descriptor
+                .commands
+                .iter()
+                .find(|command| command.id == id)
+                .cloned()
+                .map(|command| (descriptor.id.clone(), command))
+        })
+}
+
+pub fn settings(
+    addon: &str,
+    contribution: &str,
+) -> Option<robotou_addon_api::SettingsContribution> {
+    let addon = id(addon)?;
+    registry()
+        .lock()
+        .ok()?
+        .descriptor(&addon)?
+        .settings
+        .iter()
+        .find(|item| item.id.as_str() == contribution)
+        .cloned()
+}
+
+#[cfg(all(test, feature = "mail"))]
+fn test_pane(
+    addon: &AddonId,
+    view: &ViewId,
+    state: &serde_json::Value,
+) -> Option<Box<dyn robotou_core::Pane>> {
+    if addon.as_str() != "mail" {
+        return None;
+    }
+    match view.as_str() {
+        "panel" => Some(Box::new(robotou_mail_addon::tui::MailPane::panel_for_test())),
+        "main" => Some(Box::new(
+            robotou_mail_addon::tui::MailPane::from_state_for_test(state),
+        )),
+        _ => None,
+    }
+}
+
+pub fn make_pane(
+    addon: &AddonId,
+    view: &ViewId,
+    state: &serde_json::Value,
+) -> Option<Box<dyn robotou_core::Pane>> {
+    #[cfg(all(test, feature = "mail"))]
+    if let Some(pane) = test_pane(addon, view, state) {
+        return Some(pane);
+    }
+
+    let factory = registry()
+        .lock()
+        .ok()?
+        .descriptor(addon)?
+        .views
+        .iter()
+        .find(|item| &item.id == view)?
+        .factory
+        .clone();
+    factory(state)
+        .downcast::<Box<dyn robotou_core::Pane>>()
+        .ok()
+        .map(|pane| *pane)
 }
 
 pub fn descriptors() -> Vec<robotou_addon_api::AddonDescriptor> {
@@ -175,6 +359,7 @@ pub fn configure(text: &str) -> Result<(), String> {
             }
         }
         registry.remember_enablement(&saved);
+        sync_vault_registrations(&registry);
     }
     Ok(())
 }
@@ -360,6 +545,46 @@ fn migrate_legacy_mail_config_in(
     Ok(updated)
 }
 
+pub fn legacy_profile_existed(config_exists: bool) -> Option<bool> {
+    if config_exists {
+        return Some(true);
+    }
+    let data_dir = robotou_core::config::data_dir()?;
+    let vault = registry()
+        .lock()
+        .ok()
+        .and_then(|registry| {
+            registry
+                .descriptors()
+                .find(|descriptor| descriptor.id.as_str() == "mail")
+                .and_then(|descriptor| {
+                    descriptor.data_roots.iter().find_map(|root| {
+                        root.vault_file
+                            .map(|file| data_dir.join(root.directory).join(file))
+                    })
+                })
+        })
+        .unwrap_or_else(|| data_dir.join("mail").join("accounts.json"));
+    match vault.try_exists() {
+        Ok(true) => return Some(true),
+        Ok(false) => {}
+        Err(_) => return None,
+    }
+    let sessions = data_dir.join("sessions");
+    match sessions.try_exists() {
+        Ok(false) => return Some(false),
+        Ok(true) => {}
+        Err(_) => return None,
+    }
+    for entry in std::fs::read_dir(sessions).ok()? {
+        let entry = entry.ok()?;
+        if entry.path().extension().and_then(|value| value.to_str()) == Some("json") {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 pub fn migrate_legacy_mail_config(
     check_profile: impl FnOnce(bool) -> Option<bool>,
 ) -> Result<String, String> {
@@ -409,8 +634,8 @@ mod tests {
         let mail = AddonId::new("mail").unwrap();
         let descriptor = registry.descriptor(&mail).unwrap();
         assert_eq!(descriptor.command_namespace, "mail");
-        assert_eq!(descriptor.launchers[0].view.as_str(), "main");
-        assert_eq!(descriptor.settings[0].view.as_str(), "settings");
+        assert_eq!(descriptor.launchers[0].layout.main.as_str(), "main");
+        assert_eq!(descriptor.settings[0].id.as_str(), "accounts");
     }
 
     #[test]
