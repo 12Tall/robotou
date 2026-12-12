@@ -72,6 +72,11 @@ mod remote_tests;
 mod sql_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "../build/windows_icon.rs"]
+mod windows_icon_build_tests;
+
+use std::io::IsTerminal as _;
 
 use anyhow::{bail, Context as _, Result};
 use robotou_core::session::session_path;
@@ -113,6 +118,26 @@ fn version_line() -> String {
         ),
         None => format!("robotou {}", env!("CARGO_PKG_VERSION")),
     }
+}
+
+/// The art is as wide as its widest line; a narrower terminal gets the version line alone.
+fn version_output(terminal: bool, color: bool, width: Option<u16>) -> String {
+    let mut output = version_line();
+    let art_width = robotou_core::branding::CARROT_ART
+        .iter()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0);
+    if !terminal || width.is_some_and(|width| usize::from(width) < art_width) {
+        return output;
+    }
+    output.push('\n');
+    if color {
+        output.push_str(&robotou_core::branding::carrot_ansi());
+    } else {
+        output.push_str(&robotou_core::branding::carrot_text());
+    }
+    output
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -251,7 +276,14 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
     }
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--version" | "-V" => return Ok(Parsed::Print(version_line())),
+            "--version" | "-V" => {
+                let terminal = std::io::stdout().is_terminal();
+                let color = terminal && ansi_colour_ok();
+                let width = ratatui::crossterm::terminal::size()
+                    .ok()
+                    .map(|(columns, _)| columns);
+                return Ok(Parsed::Print(version_output(terminal, color, width)));
+            }
             "-h" | "--help" => return Ok(Parsed::Print(USAGE.to_string())),
             "--fresh" => opts.fresh = true,
             "--session" => {
@@ -269,6 +301,47 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
         }
     }
     Ok(Parsed::Run(opts))
+}
+
+/// Colour on standard output: not asked off (`NO_COLOR`, `TERM=dumb`), and on Windows only
+/// where the console takes ANSI sequences.
+fn ansi_colour_ok() -> bool {
+    let asked_off = std::env::var_os("NO_COLOR").is_some()
+        || std::env::var_os("TERM").is_some_and(|term| term == "dumb");
+    #[cfg(windows)]
+    let console_takes_ansi = ratatui::crossterm::ansi_support::supports_ansi();
+    #[cfg(not(windows))]
+    let console_takes_ansi = true;
+    !asked_off && console_takes_ansi
+}
+
+/// The window title's workspace name: the last part of the workspace's own path (on the host
+/// for a remote workspace, not its local mirror), without control characters.
+fn workspace_title(place: &workspaces::Place) -> String {
+    let label = match place {
+        workspaces::Place::Local(root) => root
+            .file_name()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(root.as_os_str())
+            .to_string_lossy()
+            .into_owned(),
+        workspaces::Place::Remote { root, .. } => root
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(root.as_str())
+            .to_string(),
+    };
+    let clean: String = label
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
+    if clean.is_empty() {
+        "workspace".to_string()
+    } else {
+        clean
+    }
 }
 
 fn run_session_cli(command: SessionCommand) -> Result<()> {
@@ -556,6 +629,35 @@ mod main_tests {
         let line = version_line();
         assert!(line.starts_with("robotou "));
         assert!(line.contains(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn version_art_is_only_added_for_a_terminal() {
+        assert_eq!(version_output(false, false, Some(80)), version_line());
+        assert_eq!(version_output(true, true, Some(4)), version_line());
+        assert!(version_output(true, false, None).contains("( o-o )"));
+        let plain = version_output(true, false, Some(80));
+        assert_eq!(plain.lines().next(), Some(version_line().as_str()));
+        assert!(plain.contains("( o-o )") && !plain.contains("\x1b["));
+        let coloured = version_output(true, true, Some(80));
+        assert_eq!(coloured.lines().next(), Some(version_line().as_str()));
+        assert!(coloured.contains("\x1b[92m") && coloured.contains("\x1b[33mo-o"));
+    }
+
+    #[test]
+    fn workspace_title_uses_the_last_safe_path_component() {
+        use workspaces::Place;
+        let local = |path: &str| Place::Local(std::path::PathBuf::from(path));
+        let remote = |root: &str| Place::Remote {
+            target: "host".into(),
+            root: root.into(),
+        };
+        assert_eq!(workspace_title(&local("/tmp/project")), "project");
+        assert_eq!(workspace_title(&local("bad\nname")), "badname");
+        assert_eq!(workspace_title(&remote("/srv/项目")), "项目");
+        assert_eq!(workspace_title(&remote("/srv/my project/")), "my project");
+        assert_eq!(workspace_title(&remote("C:\\work\\app")), "app");
+        assert_eq!(workspace_title(&remote("/")), "/");
     }
 
     #[test]

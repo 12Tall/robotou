@@ -746,6 +746,10 @@ pub trait Pane {
     fn status_title(&self) -> String {
         self.title()
     }
+    /// Whether this pane is currently showing robotou's empty welcome view.
+    fn shows_welcome(&self) -> bool {
+        false
+    }
     /// Draws the pane into `area`. `focused` selects the accent border. Each scrolling part
     /// appends the bar it actually drew, after settling its rows and first row for this frame.
     fn render(

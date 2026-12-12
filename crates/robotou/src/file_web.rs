@@ -123,6 +123,7 @@ mod tests {
             assert!(javascript.contains(guard), "missing UI guard: {guard}");
         }
         assert!(html.contains("__ROBOTOU_I18N_JSON__"));
+        assert!(html.contains("rel=\"icon\" href=\"/favicon.ico\""));
         assert!(html.contains("id=\"epoch-reapply-button\""));
         assert!(html.contains("id=\"fatal-draft\""));
     }

@@ -1219,6 +1219,11 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> std::io::Res
         return resp.write_to(&mut stream);
     }
 
+    // Browsers request the page icon without copying the app URL's session token.
+    if req.method == "GET" && req.path == "/favicon.ico" {
+        return favicon_response().write_to(&mut stream);
+    }
+
     if let Err(resp) = validate_token(&req, ctx) {
         return resp.write_to(&mut stream);
     }
@@ -1299,6 +1304,15 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> std::io::Res
         };
     }
     resp.write_to(&mut stream)
+}
+
+fn favicon_response() -> HttpResponse {
+    HttpResponse::bytes(
+        200,
+        "image/x-icon",
+        Vec::new(),
+        include_bytes!("../assets/robotou.ico").to_vec(),
+    )
 }
 
 fn dispatch_request(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
@@ -4966,6 +4980,15 @@ mod tests {
             .unwrap()
             .iter()
             .all(|message| { message["folder"] != "Bulk/50" }));
+    }
+
+    #[test]
+    fn mail_page_links_and_serves_the_embedded_favicon() {
+        assert!(SPA_HTML.contains("rel=\"icon\" href=\"/favicon.ico\""));
+        let response = favicon_response();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type, "image/x-icon");
+        assert_eq!(response.body, include_bytes!("../assets/robotou.ico"));
     }
 
     #[test]

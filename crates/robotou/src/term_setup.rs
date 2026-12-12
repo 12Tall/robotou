@@ -12,7 +12,7 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement, EnterAlternateScreen,
-    LeaveAlternateScreen,
+    LeaveAlternateScreen, SetTitle,
 };
 use ratatui::Terminal;
 
@@ -46,6 +46,14 @@ pub fn enter() -> io::Result<(Term, TerminalGuard)> {
             Err(err)
         }
     }
+}
+
+/// Sets the host terminal's window title for the current workspace.
+pub fn set_title(terminal: &mut Term, workspace: &str) -> io::Result<()> {
+    execute!(
+        terminal.backend_mut(),
+        SetTitle(format!("🥕 robotou — {workspace}"))
+    )
 }
 
 fn setup() -> io::Result<Stdout> {

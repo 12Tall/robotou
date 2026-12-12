@@ -1180,6 +1180,10 @@ impl Pane for EditorPane {
         }
     }
 
+    fn shows_welcome(&self) -> bool {
+        self.buffers.is_empty()
+    }
+
     fn sub_tab_count(&self) -> usize {
         self.buffers.len()
     }

@@ -244,7 +244,10 @@ impl ControlApi {
         if request.target.contains('?') {
             return Err(error(400, "query parameters are not accepted"));
         }
-        if matches!(request.target.as_str(), "/app" | "/ui.js" | "/ui.css") {
+        if matches!(
+            request.target.as_str(),
+            "/app" | "/ui.js" | "/ui.css" | "/favicon.ico"
+        ) {
             if request.method != "GET" {
                 return Err(error(405, "shell assets are read-only"));
             }
@@ -287,7 +290,7 @@ impl ControlApi {
         if path.contains('?') {
             return Err(error(400, "query parameters are not accepted"));
         }
-        if matches!(path, "/app" | "/ui.js" | "/ui.css") {
+        if matches!(path, "/app" | "/ui.js" | "/ui.css" | "/favicon.ico") {
             return self.serve_shell_asset(request);
         }
         if !path.starts_with("/api/") {
@@ -397,6 +400,12 @@ impl ControlApi {
                 200,
                 "text/css; charset=utf-8",
                 include_bytes!("ui.css").to_vec(),
+                ResponsePolicy::TRUSTED,
+            ),
+            "/favicon.ico" => HttpResponse::new(
+                200,
+                "image/x-icon",
+                include_bytes!("../../assets/robotou.ico").to_vec(),
                 ResponsePolicy::TRUSTED,
             ),
             _ => unreachable!(),
@@ -1175,6 +1184,33 @@ mod tests {
             };
             let _ = request.respond(reply);
         }
+    }
+
+    #[test]
+    fn favicon_is_an_embedded_public_shell_asset() {
+        let harness = Harness::new(Duration::from_secs(1));
+        let mut stream = TcpStream::connect(harness.server.addr()).unwrap();
+        write!(
+            stream,
+            "GET /favicon.ico HTTP/1.1\r\nHost: {}\r\n\r\n",
+            harness.server.addr()
+        )
+        .unwrap();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        let split = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let headers = String::from_utf8(response[..split].to_vec()).unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200"));
+        assert!(headers.contains("Content-Type: image/x-icon"));
+        assert_eq!(
+            &response[split..],
+            include_bytes!("../../assets/robotou.ico")
+        );
     }
 
     #[test]
