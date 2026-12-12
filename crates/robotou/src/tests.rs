@@ -6174,7 +6174,14 @@ fn test_only_module_files(root: &std::path::Path) -> std::collections::BTreeSet<
                 else {
                     return None;
                 };
-                Some(directory.join(path.value()))
+                // Windows canonical paths are verbatim (`\\?\C:\...`), where `/` is not
+                // a separator, so join the attribute's components one by one.
+                Some(
+                    path.value()
+                        .split(['/', '\\'])
+                        .filter(|part| !part.is_empty())
+                        .fold(directory.to_path_buf(), |path, part| path.join(part)),
+                )
             });
             let child = explicit.unwrap_or_else(|| {
                 let flat = module_dir.join(format!("{name}.rs"));
@@ -6236,6 +6243,9 @@ fn test_only_module_files(root: &std::path::Path) -> std::collections::BTreeSet<
         );
     }
 
+    // Visited files are canonicalized, so the root must be too, or `starts_with`
+    // never matches on Windows, where canonical paths are verbatim.
+    let root = &root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut reachability = std::collections::BTreeMap::new();
     let mut seen = std::collections::BTreeSet::new();
     visit_file(
@@ -6249,6 +6259,28 @@ fn test_only_module_files(root: &std::path::Path) -> std::collections::BTreeSet<
         .into_iter()
         .filter_map(|(file, (production, test))| (test && !production).then_some(file))
         .collect()
+}
+
+/// Windows canonical paths differ from the plain source path; a symlinked root shows the
+/// same mismatch here. The test-only modules must still be found through it.
+#[cfg(unix)]
+#[test]
+fn the_reference_audit_finds_test_modules_through_a_non_canonical_root() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let link_parent = tempfile::tempdir().unwrap();
+    let link = link_parent.path().join("src");
+    std::os::unix::fs::symlink(&src, &link).unwrap();
+    let test_only = test_only_module_files(&link);
+    for name in [
+        "tests.rs",
+        "otp_tests.rs",
+        "i18n_tests.rs",
+        "file_web/wiring_tests.rs",
+    ] {
+        let file = src.join(name).canonicalize().unwrap();
+        assert!(test_only.contains(&file), "{name} not found as test-only");
+    }
+    assert!(!test_only.contains(&src.join("app.rs").canonicalize().unwrap()));
 }
 
 #[test]
