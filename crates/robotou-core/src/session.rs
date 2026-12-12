@@ -1,7 +1,9 @@
 //! Session model: what is saved on quit or `session save` and how it is read back.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -121,16 +123,36 @@ impl SessionFile {
     }
 }
 
-/// `<data dir>/sessions/<name>.json`, with the data dir from [`crate::config::data_dir`].
-/// Returns `None` if there is no home directory
-/// or the name is not a plain file name (letters, digits, `-`, `_`, `.`; no leading dot).
-pub fn session_path(name: &str) -> Option<PathBuf> {
-    let valid = !name.is_empty()
-        && !name.starts_with('.')
-        && name
+/// Whether `name` is a portable session file stem. Besides limiting characters, this rejects
+/// names Windows cannot create (`CON`, `NUL`, `COM1`, and so on) and trailing dots.
+pub fn valid_session_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || !name
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    if !valid {
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let numbered_device = |prefix| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
+    };
+    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !numbered_device("COM")
+        && !numbered_device("LPT")
+}
+
+/// `<data dir>/sessions/<name>.json`, with the data dir from [`crate::config::data_dir`].
+/// Returns `None` if there is no home directory or the name is not a portable plain file name.
+pub fn session_path(name: &str) -> Option<PathBuf> {
+    if !valid_session_name(name) {
         return None;
     }
     Some(
@@ -140,16 +162,66 @@ pub fn session_path(name: &str) -> Option<PathBuf> {
     )
 }
 
-/// Writes a session as pretty JSON, creating parent folders. The file is written to a
-/// temporary sibling first and then renamed, so a crash never leaves a half-written session.
-pub fn save_session(path: &Path, file: &SessionFile) -> Result<(), SessionError> {
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// How an atomic file write commits its temporary sibling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicWrite {
+    /// Replace an existing destination atomically.
+    Replace,
+}
+
+/// Writes bytes through a unique temporary sibling and commits them atomically.
+pub fn atomic_write(path: &Path, bytes: &[u8], mode: AtomicWrite) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("robotou");
+    let mut temporary = None;
+    for _ in 0..100 {
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{stem}.{}.{}.tmp", std::process::id(), sequence));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                temporary = Some((candidate, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let (temporary, mut file) = temporary.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "cannot create a unique temporary file",
+        )
+    })?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        match mode {
+            AtomicWrite::Replace => fs::rename(&temporary, path),
+        }
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Writes a session as pretty JSON using an atomic replacement.
+pub fn save_session(path: &Path, file: &SessionFile) -> Result<(), SessionError> {
     let json = serde_json::to_string_pretty(file)?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json)?;
-    fs::rename(&tmp, path)?;
+    atomic_write(path, json.as_bytes(), AtomicWrite::Replace)?;
     Ok(())
 }
 
@@ -282,6 +354,21 @@ mod tests {
     }
 
     #[test]
+    fn atomic_replace_replaces_an_existing_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "robotou-atomic-test-{}-{}",
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("value");
+        atomic_write(&path, b"first", AtomicWrite::Replace).unwrap();
+        atomic_write(&path, b"second", AtomicWrite::Replace).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn session_path_uses_sessions_folder_and_rejects_bad_names() {
         let path = session_path("work").expect("home dir available");
         assert!(path.ends_with(Path::new("sessions").join("work.json")));
@@ -289,5 +376,10 @@ mod tests {
         assert!(session_path("a/b").is_none());
         assert!(session_path("").is_none());
         assert!(session_path(".hidden").is_none());
+        assert!(session_path("trailing.").is_none());
+        assert!(session_path("CON").is_none());
+        assert!(session_path("com1.log").is_none());
+        assert!(session_path("lpt9").is_none());
+        assert!(session_path("com10").is_some());
     }
 }

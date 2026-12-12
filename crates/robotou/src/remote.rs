@@ -64,6 +64,20 @@ struct OpeningWorkspace {
     listed: mpsc::Receiver<Result<(), String>>,
 }
 
+struct HostSessionChange {
+    name: String,
+    lock: Option<crate::workspaces::SessionLock>,
+    key: String,
+    root: String,
+    park_current: bool,
+}
+
+struct LocalSessionReturn {
+    name: String,
+    lock: Option<crate::workspaces::SessionLock>,
+    parked: bool,
+}
+
 /// How long quitting waits for work on the host to stop.
 pub(crate) const QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -148,6 +162,8 @@ pub struct RemoteState {
     pub deploy: crate::remote_server::ServerDeploy,
     /// The status text drawn last, so a redraw happens only when it changes.
     shown: Option<String>,
+    #[cfg(test)]
+    pub(crate) fail_session_marker: bool,
 }
 
 impl RemoteState {
@@ -209,6 +225,8 @@ impl RemoteState {
             askpass,
             deploy: crate::remote_server::ServerDeploy::default(),
             shown: None,
+            #[cfg(test)]
+            fail_session_marker: false,
         }
     }
 
@@ -1087,7 +1105,9 @@ impl App {
         if root.split('/').any(|part| part == "..") {
             return Err(t!("write the folder {root} without ..", root));
         }
-        self.follow_host_folder_session(&key, &root);
+        let session_change = self
+            .prepare_host_folder_session(&key, &root)
+            .map_err(|error| error.to_string())?;
         let base = self
             .remote
             .cache_base()
@@ -1123,12 +1143,17 @@ impl App {
             )
         })?;
         let (mut copies, problem) = Copies::load(&cache_root);
-        let renamed = self
-            .take_over_open_copies(&mut copies)
-            .map_err(|why| match &problem {
-                Some(problem) => format!("{why}; {problem}"),
-                None => why,
-            })?;
+        let takeover =
+            self.prepare_open_copies_takeover(&mut copies)
+                .map_err(|why| match &problem {
+                    Some(problem) => format!("{why}; {problem}"),
+                    None => why,
+                })?;
+        if let Some(change) = session_change {
+            self.commit_host_folder_session(change)
+                .map_err(|error| error.to_string())?;
+        }
+        let renamed = self.commit_open_copies_takeover(takeover);
         let previous = match self.remote.workspace.take() {
             Some(mut ws) => {
                 self.close_remote_terminals(&ws.terminals);
@@ -1619,38 +1644,82 @@ impl App {
     /// Opening a host folder other than the one this session reopens: the session is saved as
     /// it was, and the work goes on under the folder's own session, so `--session NAME` keeps
     /// opening what NAME was saved with.
-    fn follow_host_folder_session(&mut self, key: &str, root: &str) {
+    fn prepare_host_folder_session(
+        &self,
+        key: &str,
+        root: &str,
+    ) -> anyhow::Result<Option<HostSessionChange>> {
         if self
             .session_place
             .as_ref()
             .is_some_and(|(k, r)| k == key && r == root)
         {
-            return;
+            return Ok(None);
         }
-        if let Err(e) = self.save_now() {
-            tracing::warn!("session {} not saved: {e:#}", self.session_name);
-        }
-        if self.session_place.is_none() {
-            self.session_before_host = Some(self.session_name.clone());
-        }
-        self.session_name = crate::workspaces::session_for_host_folder(key, root);
-        self.session_place = Some((key.to_string(), root.to_string()));
-        if self.persist {
-            crate::workspaces::set_last_session(&self.session_name);
-        }
+        let requested = crate::workspaces::session_for_host_folder(key, root);
+        let (name, lock) = if self.persist {
+            let (name, lock) = crate::workspaces::SessionLock::acquire_resolved(&requested)?;
+            (name, Some(lock))
+        } else {
+            (requested, None)
+        };
+        self.save_now()?;
+        Ok(Some(HostSessionChange {
+            name,
+            lock,
+            key: key.to_string(),
+            root: root.to_string(),
+            park_current: self.session_place.is_none(),
+        }))
     }
 
-    /// After the host folder closed (its session saved before): the local session left for it,
-    /// or the local folder's own, goes on.
-    fn leave_host_folder_session(&mut self) {
-        self.session_place = None;
-        self.session_name = self
-            .session_before_host
-            .take()
-            .unwrap_or_else(|| crate::workspaces::session_for_folder(&self.files_root()));
-        if self.persist {
-            crate::workspaces::set_last_session(&self.session_name);
+    fn commit_host_folder_session(&mut self, change: HostSessionChange) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if self.remote.fail_session_marker {
+            anyhow::bail!("injected last-session failure");
         }
+        if self.persist {
+            crate::workspaces::set_last_session(&change.name)?;
+        }
+        if change.park_current {
+            self.session_before_host = Some(self.session_name.clone());
+            self.session_before_host_lock = self.session_lock.take();
+        }
+        self.session_name = change.name;
+        self.session_lock = change.lock;
+        self.session_place = Some((change.key, change.root));
+        Ok(())
+    }
+
+    /// Prepares the local session before any part of the remote workspace is dismantled.
+    fn prepare_local_session_return(&self) -> anyhow::Result<LocalSessionReturn> {
+        let parked = self.session_before_host.is_some();
+        let requested = self
+            .session_before_host
+            .clone()
+            .unwrap_or_else(|| crate::workspaces::session_for_folder(&self.local_root()));
+        let (name, lock) = if !self.persist || parked {
+            (requested, None)
+        } else {
+            let (name, lock) = crate::workspaces::SessionLock::acquire_resolved(&requested)?;
+            (name, Some(lock))
+        };
+        self.save_now()?;
+        if self.persist {
+            crate::workspaces::set_last_session(&name)?;
+        }
+        Ok(LocalSessionReturn { name, lock, parked })
+    }
+
+    fn commit_local_session_return(&mut self, prepared: LocalSessionReturn) {
+        self.session_place = None;
+        self.session_name = prepared.name;
+        self.session_lock = if prepared.parked {
+            self.session_before_host_lock.take()
+        } else {
+            prepared.lock
+        };
+        self.session_before_host = None;
     }
 
     pub(crate) fn remote_close(&mut self) {
@@ -1663,12 +1732,20 @@ impl App {
             self.notify(message);
             return;
         }
-        if self.remote.workspace.is_some() {
-            // Saved while it still shows the host folder.
-            if let Err(e) = self.save_now() {
-                tracing::warn!("session {} not saved: {e:#}", self.session_name);
-            }
+        if self.remote.workspace.is_none() {
+            self.notify(t!("no remote workspace is open"));
+            return;
         }
+        let prepared = match self.prepare_local_session_return() {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.notify(t!(
+                    "cannot close the remote workspace because the local session could not be prepared: {err}",
+                    err = error
+                ));
+                return;
+            }
+        };
         match self.remote.workspace.take() {
             Some(mut ws) => {
                 self.file_web.retire_workspace();
@@ -1699,9 +1776,9 @@ impl App {
                     connection.set_auto_reconnect(false);
                 }
                 self.notify(message);
-                self.leave_host_folder_session();
+                self.commit_local_session_return(prepared);
             }
-            None => self.notify(t!("no remote workspace is open")),
+            None => unreachable!("remote workspace was checked above"),
         }
     }
 

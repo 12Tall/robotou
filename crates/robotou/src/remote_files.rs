@@ -532,6 +532,11 @@ impl Copies {
     }
 }
 
+pub(crate) struct OpenCopiesTakeover {
+    remove: Vec<PathBuf>,
+    reopen: Vec<PathBuf>,
+}
+
 impl App {
     fn copies(&mut self) -> Option<&mut Copies> {
         self.remote.workspace.as_mut().map(|ws| &mut ws.copies)
@@ -545,14 +550,14 @@ impl App {
             .and_then(|workspace| workspace.copies.local_path(path))
     }
 
-    /// Files already open here by another name of these copies, as when the data folder is behind
-    /// a link, are closed and returned by their own names, to be opened again from the host. Saved
-    /// text the host may not have is journaled first. Refused while one has unsaved changes, or
-    /// is not an editor's.
-    pub(crate) fn take_over_open_copies(
-        &mut self,
+    /// Prepares files already open here by another name of these copies, as when the data folder
+    /// is behind a link. Saved text the host may not have is journaled first. Refused while one has
+    /// unsaved changes, or is not an editor's. The aliases remain open until the prepared takeover
+    /// is committed after every other fallible opening step.
+    pub(crate) fn prepare_open_copies_takeover(
+        &self,
         copies: &mut Copies,
-    ) -> Result<Vec<PathBuf>, String> {
+    ) -> Result<OpenCopiesTakeover, String> {
         let unsaved: HashSet<PathBuf> = self
             .panes
             .values()
@@ -614,14 +619,26 @@ impl App {
         if changed {
             copies.save()?;
         }
-        let mut own = Vec::new();
+        let mut remove = Vec::new();
+        let mut reopen = Vec::new();
         for (path, local, _) in open {
-            self.broadcast(&PaneEvent::Removed(path));
-            if !own.contains(&local) {
-                own.push(local);
+            remove.push(path);
+            if !reopen.contains(&local) {
+                reopen.push(local);
             }
         }
-        Ok(own)
+        Ok(OpenCopiesTakeover { remove, reopen })
+    }
+
+    /// Closes prepared aliases only after every fallible workspace-opening step succeeded.
+    pub(crate) fn commit_open_copies_takeover(
+        &mut self,
+        takeover: OpenCopiesTakeover,
+    ) -> Vec<PathBuf> {
+        for path in takeover.remove {
+            self.broadcast(&PaneEvent::Removed(path));
+        }
+        takeover.reopen
     }
 
     /// Registers pane workers that are still using copies, including completed results not yet

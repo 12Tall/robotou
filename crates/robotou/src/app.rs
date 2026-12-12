@@ -285,10 +285,14 @@ pub struct App {
     pub detached: bool,
     /// Name of the session that is saved and autosaved.
     pub session_name: String,
+    /// OS-backed ownership of the current session while persistence is enabled.
+    pub(crate) session_lock: Option<crate::workspaces::SessionLock>,
     /// The host folder (key, root) this session reopens; `None` for a local one.
     pub session_place: Option<(String, String)>,
     /// The local session left when a host folder opened, to go back to when it closes.
     pub session_before_host: Option<String>,
+    /// Ownership of that parked local session.
+    pub(crate) session_before_host_lock: Option<crate::workspaces::SessionLock>,
     /// Size of the whole screen as of the last render or resize.
     pub screen: Rect,
     /// When true, the focused centre pane fills the body.
@@ -495,8 +499,10 @@ impl App {
             status: None,
             quit: false,
             session_name,
+            session_lock: None,
             session_place: None,
             session_before_host: None,
+            session_before_host_lock: None,
             screen: Rect::new(0, 0, 100, 30),
             zoomed: false,
             palette_recent: None,
@@ -2214,6 +2220,8 @@ impl App {
             || id.starts_with("preview.")
             || id == "otp.lock"
             || id == "mail.lock"
+            || id.starts_with("session.")
+            || id == "workspace.prune"
             || (id.starts_with("editor.") && id != "editor.open")
             || matches!(
                 id,
@@ -2427,31 +2435,47 @@ impl App {
             "context.open" => self.open_context_menu_by_key(),
             "session.save" => {
                 if let Some(name) = args.first() {
-                    robotou_core::session::session_path(name)
-                        .context(t!("invalid session name"))?;
-                }
-                if !self.persist {
-                    // Saving is off, e.g. the saved session is a remote workspace this build
-                    // cannot open: only an explicit new name turns it on.
-                    match args.first() {
-                        Some(name) if *name != self.session_name => self.persist = true,
-                        _ => bail!(t!(
+                    crate::workspaces::validate_named_session(name)?;
+                    let current_identity = name.eq_ignore_ascii_case(&self.session_name);
+                    if !self.persist && current_identity {
+                        bail!(t!(
                             "not saving over session {name}: use session save <new name>",
                             name = self.session_name
-                        )),
+                        ));
                     }
+                    if !current_identity {
+                        let lock = crate::workspaces::SessionLock::acquire(name)?;
+                        if crate::workspaces::resolve_session_name(name)?.is_some() {
+                            bail!(t!("session {name} already exists", name));
+                        }
+                        let text = serde_json::to_string_pretty(&self.capture())?;
+                        crate::workspaces::create_session(name, &lock, text.as_bytes())?;
+                        crate::workspaces::set_last_session(name)?;
+                        self.session_name = name.clone();
+                        self.session_lock = Some(lock);
+                        self.persist = true;
+                        // A session saved under a name reopens the place it was saved in.
+                        self.session_place = self
+                            .remote
+                            .workspace
+                            .as_ref()
+                            .map(|ws| (ws.key.clone(), ws.root.clone()));
+                        self.session_before_host = None;
+                        self.session_before_host_lock = None;
+                    } else {
+                        self.save_now()?;
+                        crate::workspaces::set_last_session(&self.session_name)?;
+                    }
+                } else {
+                    if !self.persist {
+                        bail!(t!(
+                            "not saving over session {name}: use session save <new name>",
+                            name = self.session_name
+                        ));
+                    }
+                    self.save_now()?;
+                    crate::workspaces::set_last_session(&self.session_name)?;
                 }
-                if let Some(name) = args.first() {
-                    self.session_name = name.clone();
-                    // A session saved under a name reopens the place it was saved in.
-                    self.session_place = self
-                        .remote
-                        .workspace
-                        .as_ref()
-                        .map(|ws| (ws.key.clone(), ws.root.clone()));
-                    self.session_before_host = None;
-                }
-                self.save_now()?;
                 self.notify(t!("session saved: {name}", name = self.session_name));
             }
             "remote.open" => match args.first() {
@@ -2476,6 +2500,18 @@ impl App {
             }
             "session.save_prompt" => {
                 self.run_command("cmdline.prefill", vec!["session save ".into()]);
+            }
+            "session.new_prompt" => {
+                self.run_command("cmdline.prefill", vec!["session new ".into()]);
+            }
+            "session.rename_prompt" => {
+                self.run_command(
+                    "cmdline.prefill",
+                    vec![format!("session rename {} ", self.session_name)],
+                );
+            }
+            "session.delete_prompt" => {
+                self.run_command("cmdline.prefill", vec!["session delete ".into()]);
             }
             "menu.main" => self.open_main_menu((0, 1)),
             "otp.lock" => {
@@ -2569,19 +2605,107 @@ impl App {
                 self.notify(text);
             }
             "session.load" => {
+                let name = args.first().context(t!("usage: session load <session>"))?;
+                self.session_load(name)?;
+            }
+            "session.new" => {
+                let name = args.first().context(t!("usage: session new <session>"))?;
+                self.session_new(name)?;
+            }
+            "session.rename" => {
+                let old = args
+                    .first()
+                    .context(t!("usage: session rename <old> <new>"))?;
+                let new = args
+                    .get(1)
+                    .context(t!("usage: session rename <old> <new>"))?;
+                let resolved = crate::workspaces::resolve_session_name(old)?.ok_or_else(|| {
+                    anyhow::anyhow!(t!("session {name} does not exist", name = old))
+                })?;
+                if resolved == self.session_name {
+                    let lock = self.session_lock.as_mut().context(t!(
+                        "session {name} is open in a running robotou",
+                        name = resolved
+                    ))?;
+                    crate::workspaces::rename_owned_session(&resolved, new, lock)?;
+                    self.session_name = new.clone();
+                } else if self.session_before_host.as_deref() == Some(resolved.as_str()) {
+                    let lock = self.session_before_host_lock.as_mut().context(t!(
+                        "session {name} is open in a running robotou",
+                        name = resolved
+                    ))?;
+                    crate::workspaces::rename_owned_session(&resolved, new, lock)?;
+                    self.session_before_host = Some(new.clone());
+                } else {
+                    crate::workspaces::rename_session(&resolved, new)?;
+                }
+                self.notify(t!("session {old} renamed to {new}", old, new));
+            }
+            "session.delete" => {
+                let confirmed = robotou_core::take_confirmed(&mut args);
                 let name = args
                     .first()
-                    .context(t!("usage: session load <session>"))?
+                    .context(t!("usage: session delete <session>"))?
                     .clone();
-                if self.replace_is_applying() {
-                    bail!(t!("replacements are still being applied"));
+                crate::workspaces::validate_named_session(&name)?;
+                if self.session_name == name
+                    || self.session_before_host.as_deref() == Some(name.as_str())
+                {
+                    bail!(t!("session {name} is open; it cannot be deleted", name));
                 }
-                if let Err(message) = self.remote_workspace_ready_to_replace() {
-                    self.notify(message);
+                if !confirmed {
+                    self.ask(robotou_core::Confirm {
+                        title: t!("Delete session {name}?", name),
+                        message: t!("The saved session will be permanently deleted."),
+                        items: vec![name.clone()],
+                        yes: t!("Delete session"),
+                        command: "session.delete".into(),
+                        args,
+                    });
                     return Ok(());
                 }
-                self.load_named(&name)?;
-                self.notify(t!("loaded session {name}", name));
+                let resolved = crate::workspaces::resolve_session_name(&name)?
+                    .ok_or_else(|| anyhow::anyhow!(t!("session {name} does not exist", name)))?;
+                if self.session_name == resolved
+                    || self.session_before_host.as_deref() == Some(resolved.as_str())
+                {
+                    bail!(t!(
+                        "session {name} is open; it cannot be deleted",
+                        name = resolved
+                    ));
+                }
+                crate::workspaces::delete_session(&resolved)?;
+                self.notify(t!("session {name} deleted", name));
+            }
+            "workspace.prune" => {
+                let confirmed = robotou_core::take_confirmed(&mut args);
+                if !confirmed {
+                    let plan = crate::workspaces::prune_plan()?;
+                    if plan.is_empty() {
+                        self.notify(t!("No missing workspaces to prune."));
+                        return Ok(());
+                    }
+                    let approved = serde_json::to_string(&plan)?;
+                    self.ask(robotou_core::Confirm {
+                        title: t!("Prune missing workspaces?"),
+                        message: t!(
+                            "Only the following confirmed-missing workspaces will be deleted."
+                        ),
+                        items: plan.labels(),
+                        yes: t!("Prune workspaces"),
+                        command: "workspace.prune".into(),
+                        args: vec![approved],
+                    });
+                    return Ok(());
+                }
+                let approved: crate::workspaces::PrunePlan =
+                    serde_json::from_str(args.first().context("missing approved prune plan")?)?;
+                let result = crate::workspaces::prune_workspaces(&approved)?;
+                self.notify(t!(
+                    "pruned {recent} recent workspace(s) and {sessions} folder session(s)",
+                    recent = result.recent_removed,
+                    sessions = result.sessions_removed
+                ));
             }
             "app.quit" | "app.detach" if self.replace_is_applying() => {
                 self.notify(t!("replacements are still being applied"));
@@ -3539,6 +3663,17 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("session.load", "Load session")
             .slash("session load")
             .args("<session>"),
+        CommandSpec::new("session.new", "New session")
+            .slash("session new")
+            .args("<session>"),
+        CommandSpec::new("session.rename", "Rename session")
+            .slash("session rename")
+            .args("<old> <new>"),
+        CommandSpec::new("session.delete", "Delete session")
+            .slash("session delete")
+            .args("<session>"),
+        CommandSpec::new("workspace.prune", "Workspaces: remove missing folders")
+            .slash("workspace prune"),
         CommandSpec::new(
             "remote.ports",
             "Remote: ports on the host — forward one here, or stop a forward",

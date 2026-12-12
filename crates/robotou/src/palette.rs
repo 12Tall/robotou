@@ -784,7 +784,11 @@ impl App {
             .find_map(|pane| pane.palette_value_work(id))
             .or_else(|| self.palette_argument_work(id))
             .or_else(|| {
-                matches!(id, "session.save" | "session.load").then(|| {
+                matches!(
+                    id,
+                    "session.save" | "session.load" | "session.rename" | "session.delete"
+                )
+                .then(|| {
                     Box::new(crate::workspaces::named_session_names)
                         as Box<dyn FnOnce() -> Vec<String> + Send>
                 })
@@ -1541,8 +1545,11 @@ fn value_argument(id: &str, rest: &str) -> Option<ValueArgument> {
         | "browser.open" | "term.rename" | "editor.open" | "editor.find" | "remote.forward"
         | "remote.unforward" | "ssh.connect" | "plugins.enable" | "plugins.disable"
         | "plugins.reload" | "plugins.test_mcp" | "plugins.picked" | "session.save"
-        | "session.load" | "menu.bar" | "sql.forget" | "sql.use" | "sql.go" | "sql.data"
-        | "sql.columns" | "sql.structure" | "sql.history" => Some(one()),
+        | "session.load" | "session.new" | "session.delete" | "menu.bar" | "sql.forget"
+        | "sql.use" | "sql.go" | "sql.data" | "sql.columns" | "sql.structure" | "sql.history" => {
+            Some(one())
+        }
+        "session.rename" => (parsed.len() <= 1 && !rest.ends_with(char::is_whitespace)).then(one),
         "sessions.job_rename" => {
             (parsed.len() <= 1 && !rest.ends_with(char::is_whitespace)).then(one)
         }

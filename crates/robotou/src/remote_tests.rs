@@ -3498,6 +3498,43 @@ fn open_paths(app: &App) -> Vec<PathBuf> {
 }
 
 #[test]
+fn an_injected_session_marker_failure_leaves_open_aliases_untouched() {
+    const CHILD: &str = "ROBOTOU_MARKER_FAILURE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("remote_tests::an_injected_session_marker_failure_leaves_open_aliases_untouched")
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "isolated marker regression ended {status}"
+        );
+        return;
+    }
+
+    let (_host, mut app, _own, other) = open_before_its_workspace("marker-failure-before-takeover");
+    let session_name = app.session_name.clone();
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(&session_name).unwrap();
+    app.persist = true;
+    app.session_lock = Some(lock);
+    app.save_now().unwrap();
+    app.remote.fail_session_marker = true;
+
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    settle(&mut app);
+
+    assert!(app.remote.workspace.is_none());
+    assert_eq!(app.session_name, session_name);
+    assert!(is_open(&app, &other));
+    assert_eq!(open_paths(&app), [other]);
+    assert!(message(&app).contains("injected last-session failure"));
+}
+
+#[test]
 fn a_file_open_before_its_workspace_opens_again_by_its_own_name() {
     let (host, mut app, own, _) = open_before_its_workspace("open-before");
     app.execute("debug.toggle_breakpoint", Vec::new()).unwrap();

@@ -6,15 +6,12 @@ use std::path::Path;
 
 use anyhow::Context;
 use robotou_core::keymap::{user_keymap_path, Keymap};
-use robotou_core::session::{
-    load_session, save_session, session_path, BoxRecord, PaneRecord, SessionFile,
-};
+use robotou_core::session::{load_session, session_path, BoxRecord, PaneRecord, SessionFile};
 use robotou_core::t;
 use robotou_core::{Pane, PaneId, PaneKind, Workspace};
 use robotou_lsp::{LspConfig, LspManager};
 
 use crate::app::{App, BoxArea, DockKind, DockPanes, Launcher};
-use crate::modes::Mode;
 use crate::panes::make_pane;
 
 /// Shows robotou's text in the language `[ui] language` of `config_text` picks (the system's
@@ -39,6 +36,7 @@ pub fn start(
     session_name: &str,
     fresh: bool,
     local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
+    session_lock: Option<crate::workspaces::SessionLock>,
 ) -> App {
     // First, so that every message from here on is in it.
     let config_text = user_config_text();
@@ -74,9 +72,12 @@ pub fn start(
         App::fresh(keymap, session_name)
     } else {
         match load_named_file(session_name) {
-            Ok(Some(file)) => match check_openable(&file, session_name) {
+            Ok(Some(mut file)) => match check_openable(&file, session_name) {
                 Ok(()) => {
                     reopen = file.reopen.clone();
+                    if reopen.is_some() {
+                        use_local_fallback_for_missing_remote_backdrop(&mut file);
+                    }
                     App::from_session(file, session_name, keymap)
                 }
                 Err(err) => {
@@ -94,6 +95,7 @@ pub fn start(
         }
     };
     app.persist = !keep_saved;
+    app.session_lock = session_lock;
     let (config, lsp_notice) = user_lsp_config();
     let root = app.files_root();
     app.local_link = local_link.clone();
@@ -203,7 +205,7 @@ pub fn start(
     // A new session is written at once, so `robotou --session <Tab>` in another shell offers it
     // while this one runs (not only after it quits).
     if session_path(session_name).is_some_and(|path| !path.exists()) {
-        if let Err(err) = app.save_now() {
+        if let Err(err) = app.save_new_now() {
             tracing::warn!("new session {session_name} not saved: {err:#}");
         }
     }
@@ -400,6 +402,7 @@ impl App {
     }
 
     /// Replaces the workspace and panes with a saved session.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn apply_session(&mut self, file: SessionFile) {
         if self.remote.workspace.is_some() {
             self.remote_close();
@@ -482,10 +485,17 @@ impl App {
         file
     }
 
-    /// Writes the session to `path`.
-    pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
-        save_session(path, &self.capture())?;
-        Ok(())
+    /// Creates the current session without replacing a file made concurrently.
+    fn save_new_now(&self) -> anyhow::Result<()> {
+        if !self.persist {
+            return Ok(());
+        }
+        let lock = self.session_lock.as_ref().context(t!(
+            "session {name} is open in a running robotou",
+            name = self.session_name
+        ))?;
+        let text = serde_json::to_string_pretty(&self.capture())?;
+        crate::workspaces::create_session(&self.session_name, lock, text.as_bytes())
     }
 
     /// Saves under the current session name. Does nothing when persistence is off.
@@ -493,27 +503,36 @@ impl App {
         if !self.persist {
             return Ok(());
         }
-        let path =
-            session_path(&self.session_name).context(t!("no home directory for sessions"))?;
-        self.save_to(&path)
+        let lock = self.session_lock.as_ref().context(t!(
+            "session {name} is open in a running robotou",
+            name = self.session_name
+        ))?;
+        let text = serde_json::to_string_pretty(&self.capture())?;
+        crate::workspaces::save_owned_session(&self.session_name, lock, text.as_bytes())
     }
+}
 
-    /// Loads the session `name` and makes it the current one.
-    pub fn load_named(&mut self, name: &str) -> anyhow::Result<()> {
-        if self.replace_is_applying() {
-            anyhow::bail!(t!("replacements are still being applied"));
+fn use_local_fallback_for_missing_remote_backdrop(file: &mut SessionFile) {
+    let Some(fallback) = std::env::current_dir().ok().filter(|path| path.is_dir()) else {
+        return;
+    };
+    for record in &mut file.panes {
+        if record.kind != PaneKind::Files {
+            continue;
         }
-        let path = session_path(name).context(t!("invalid session name"))?;
-        let file = load_session(&path).with_context(|| t!("cannot load session {name}", name))?;
-        check_openable(&file, name)?;
-        let replacing_remote = self.remote.workspace.is_some();
-        self.apply_session(file);
-        if replacing_remote && self.remote.workspace.is_some() {
-            return Ok(());
+        let missing = record
+            .state
+            .get("root")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|root| !Path::new(root).is_dir());
+        if missing {
+            if let Some(state) = record.state.as_object_mut() {
+                state.insert(
+                    "root".into(),
+                    serde_json::Value::String(fallback.to_string_lossy().into_owned()),
+                );
+            }
         }
-        self.session_name = name.to_string();
-        self.mode = Mode::Normal;
-        Ok(())
     }
 }
 

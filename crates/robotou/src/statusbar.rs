@@ -455,11 +455,26 @@ fn render_row1(
         (None, None) if message_shown => " ⌂ ".to_string(),
         (None, None) => format!(" ⌂ {} ", tr("local")),
     };
+    let place_width = place.width();
     left.push(Piece {
         text: place,
         style: bar,
         item: Some(StatusItem::Place),
     });
+    if app.persist && !crate::workspaces::is_folder_session(&app.session_name) && area.width >= 24 {
+        let budget = (area.width as usize / 4)
+            .max(8)
+            .min((area.width as usize).saturating_sub(place_width + 8));
+        if budget >= 5 {
+            let name = cut_to(&app.session_name, budget.saturating_sub(4));
+            left.push(sep());
+            left.push(Piece {
+                text: format!(" ◆ {name} "),
+                style: strong,
+                item: None,
+            });
+        }
+    }
     if let Some(files) = app.remote.files_status() {
         left.push(Piece {
             text: format!(" {files} "),

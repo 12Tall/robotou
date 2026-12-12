@@ -4,10 +4,13 @@
 //! workspaces are kept in `<data>/recent.json`, and `<data>/last-session` names the session a
 //! plain `robotou` starts with.
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use anyhow::Context as _;
 use robotou_core::i18n::tr;
+use robotou_core::session::{atomic_write, load_session, session_path, AtomicWrite, SessionFile};
 use robotou_core::t;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -66,16 +69,57 @@ fn read_recent() -> Vec<Recent> {
         .unwrap_or_default()
 }
 
-fn write_recent(list: &[Recent]) {
+fn write_recent(list: &[Recent]) -> anyhow::Result<()> {
     let Some(path) = data_file("recent.json") else {
-        return;
+        return Ok(());
     };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    write_recent_at(&path, list)
+}
+
+fn write_recent_at(path: &Path, list: &[Recent]) -> anyhow::Result<()> {
+    let text = serde_json::to_string_pretty(list)?;
+    atomic_write(path, text.as_bytes(), AtomicWrite::Replace)
+        .with_context(|| t!("cannot update recent workspaces"))?;
+    Ok(())
+}
+
+#[derive(Debug)]
+struct RegistryLock {
+    file: File,
+}
+
+impl Drop for RegistryLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
     }
-    if let Ok(text) = serde_json::to_string_pretty(list) {
-        let _ = std::fs::write(path, text);
+}
+
+impl RegistryLock {
+    fn acquire(data_dir: &Path) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(data_dir)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(data_dir.join("registry.lock"))?;
+        file.lock()?;
+        Ok(Self { file })
     }
+
+    fn acquire_current() -> anyhow::Result<Option<Self>> {
+        let Some(data_dir) = robotou_core::config::data_dir() else {
+            return Ok(None);
+        };
+        Self::acquire(&data_dir).map(Some)
+    }
+}
+
+fn read_recent_for_write() -> anyhow::Result<Vec<Recent>> {
+    let Some(path) = data_file("recent.json") else {
+        return Ok(Vec::new());
+    };
+    read_recent_at(&path)
 }
 
 /// Puts `place` first in the recent workspaces.
@@ -83,37 +127,77 @@ pub fn remember(place: Place) {
     let used = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let mut list = read_recent();
+    let _registry = match RegistryLock::acquire_current() {
+        Ok(lock) => lock,
+        Err(error) => {
+            tracing::warn!("recent workspaces not locked: {error:#}");
+            return;
+        }
+    };
+    let mut list = match read_recent_for_write() {
+        Ok(list) => list,
+        Err(error) => {
+            tracing::warn!("recent workspaces not updated: {error:#}");
+            return;
+        }
+    };
     list.retain(|r| r.place != place);
     list.insert(0, Recent { place, used });
     list.truncate(MAX_RECENT);
-    write_recent(&list);
+    if let Err(error) = write_recent(&list) {
+        tracing::warn!("recent workspaces not saved: {error:#}");
+    }
 }
 
 /// Takes `place` off the recent workspaces.
-pub fn forget(place: &Place) {
-    let mut list = read_recent();
+pub fn forget(place: &Place) -> anyhow::Result<()> {
+    let _registry = RegistryLock::acquire_current()?;
+    let mut list = read_recent_for_write()?;
     list.retain(|r| r.place != *place);
-    write_recent(&list);
+    write_recent(&list)
 }
 
 /// The session a plain `robotou` starts with: the last one used, else `default`.
 pub fn last_session() -> String {
-    data_file("last-session")
+    let Some(name) = data_file("last-session")
         .and_then(|path| std::fs::read_to_string(path).ok())
         .map(|text| text.trim().to_string())
         .filter(|name| robotou_core::session::session_path(name).is_some())
-        .unwrap_or_else(|| "default".to_string())
+    else {
+        return "default".to_string();
+    };
+    if is_folder_session(&name) && resolve_session_name(&name).ok().flatten().is_none() {
+        "default".to_string()
+    } else {
+        name
+    }
 }
 
 /// Notes `name` as the session to start with next time.
-pub fn set_last_session(name: &str) {
+pub fn set_last_session(name: &str) -> anyhow::Result<()> {
+    let _registry = RegistryLock::acquire_current()?;
     if let Some(path) = data_file("last-session") {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(path, name);
+        set_last_session_at(&path, name)?;
     }
+    Ok(())
+}
+
+fn set_last_session_at(path: &Path, name: &str) -> anyhow::Result<()> {
+    atomic_write(path, name.as_bytes(), AtomicWrite::Replace)
+        .with_context(|| t!("cannot update last-session"))?;
+    Ok(())
+}
+
+fn clear_last_session_if_at(path: &Path, name: &str) -> anyhow::Result<()> {
+    let matches = match std::fs::read_to_string(path) {
+        Ok(current) => current.trim().eq_ignore_ascii_case(name),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error).with_context(|| t!("cannot read last-session")),
+    };
+    if matches {
+        std::fs::remove_file(path).with_context(|| t!("cannot clear last-session"))?;
+    }
+    Ok(())
 }
 
 /// The session of a local folder: `folder-<name>-<hash of its path>`, a valid session name for
@@ -163,9 +247,300 @@ pub fn session_for_host_folder(key: &str, root: &str) -> String {
     format!("folder-{name}-{hex}")
 }
 
-/// Whether a session is a folder's own (rather than one saved under a name).
-fn is_folder_session(name: &str) -> bool {
-    name.starts_with("folder-")
+/// Whether a session is a folder's own (rather than one saved under a name). The comparison is
+/// case-insensitive so a named session cannot collide with these files on Windows.
+pub(crate) fn is_folder_session(name: &str) -> bool {
+    name.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("folder-"))
+}
+
+/// Checks a user-chosen session name. Folder session names belong to workspace management.
+pub(crate) fn validate_named_session(name: &str) -> anyhow::Result<()> {
+    if !robotou_core::session::valid_session_name(name) {
+        anyhow::bail!(t!("invalid session name: {name}", name));
+    }
+    if is_folder_session(name) {
+        anyhow::bail!(t!("session names cannot start with folder-"));
+    }
+    Ok(())
+}
+
+fn sessions_dir() -> anyhow::Result<PathBuf> {
+    session_path("x")
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .context(t!("no home directory for sessions"))
+}
+
+fn all_session_names() -> anyhow::Result<Vec<String>> {
+    let dir = sessions_dir()?;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| t!("cannot list sessions")),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| t!("cannot list sessions"))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
+            continue;
+        };
+        if robotou_core::session::valid_session_name(name) {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Resolves a portable, case-insensitive session identity to its one on-disk spelling.
+pub(crate) fn resolve_session_name(name: &str) -> anyhow::Result<Option<String>> {
+    if !robotou_core::session::valid_session_name(name) {
+        anyhow::bail!(t!("invalid session name: {name}", name));
+    }
+    let matches: Vec<String> = all_session_names()?
+        .into_iter()
+        .filter(|existing| existing.eq_ignore_ascii_case(name))
+        .collect();
+    match matches.as_slice() {
+        [] => Ok(None),
+        [resolved] => Ok(Some(resolved.clone())),
+        _ => anyhow::bail!(t!(
+            "session name {name} is ambiguous because files differ only by letter case",
+            name
+        )),
+    }
+}
+
+fn ownership_key(name: &str) -> anyhow::Result<String> {
+    if !robotou_core::session::valid_session_name(name) {
+        anyhow::bail!(t!("invalid session name: {name}", name));
+    }
+    Ok(name.to_ascii_lowercase())
+}
+
+fn lock_path(name: &str) -> anyhow::Result<PathBuf> {
+    let key = ownership_key(name)?;
+    let path = session_path(&key).context(t!("invalid session name"))?;
+    Ok(path.with_extension("lock"))
+}
+
+fn lock_path_at(data_dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
+    Ok(data_dir
+        .join("sessions")
+        .join(format!("{}.lock", ownership_key(name)?)))
+}
+
+/// The OS-backed ownership of one open session.
+#[derive(Debug)]
+pub(crate) struct SessionLock {
+    key: String,
+    _file: File,
+}
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
+}
+
+impl SessionLock {
+    pub(crate) fn acquire(name: &str) -> anyhow::Result<Self> {
+        let path = lock_path(name)?;
+        Self::acquire_path(name, path)
+    }
+
+    /// Owns the portable identity before selecting its current on-disk spelling.
+    pub(crate) fn acquire_resolved(name: &str) -> anyhow::Result<(String, Self)> {
+        let lock = Self::acquire(name)?;
+        let resolved = resolve_session_name(name)?.unwrap_or_else(|| name.to_string());
+        Ok((resolved, lock))
+    }
+
+    fn acquire_at(data_dir: &Path, name: &str) -> anyhow::Result<Self> {
+        let path = lock_path_at(data_dir, name)?;
+        Self::acquire_path(name, path)
+    }
+
+    fn acquire_path(name: &str, path: PathBuf) -> anyhow::Result<Self> {
+        let key = ownership_key(name)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { key, _file: file }),
+            Err(TryLockError::WouldBlock) => {
+                anyhow::bail!(t!("session {name} is open in a running robotou", name))
+            }
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    #[cfg(test)]
+    fn acquire_resolved_at(data_dir: &Path, name: &str) -> anyhow::Result<(String, Self)> {
+        let lock = Self::acquire_at(data_dir, name)?;
+        let resolved = resolve_session_name_at(data_dir, name)?.unwrap_or_else(|| name.to_string());
+        Ok((resolved, lock))
+    }
+
+    fn owns(&self, name: &str) -> bool {
+        self.key == name.to_ascii_lowercase()
+    }
+}
+
+pub(crate) fn create_session(name: &str, lock: &SessionLock, bytes: &[u8]) -> anyhow::Result<()> {
+    if !lock.owns(name) {
+        anyhow::bail!(t!("session {name} is open in a running robotou", name));
+    }
+    let _registry = RegistryLock::acquire_current()?;
+    if resolve_session_name(name)?.is_some() {
+        anyhow::bail!(t!("session {name} already exists", name));
+    }
+    let path = session_path(name).context(t!("invalid session name"))?;
+    atomic_write(&path, bytes, AtomicWrite::Replace)?;
+    Ok(())
+}
+
+pub(crate) fn save_owned_session(
+    name: &str,
+    lock: &SessionLock,
+    bytes: &[u8],
+) -> anyhow::Result<()> {
+    let data_dir =
+        robotou_core::config::data_dir().context(t!("no home directory for sessions"))?;
+    save_owned_session_at(&data_dir, name, lock, bytes)
+}
+
+fn save_owned_session_at(
+    data_dir: &Path,
+    name: &str,
+    lock: &SessionLock,
+    bytes: &[u8],
+) -> anyhow::Result<()> {
+    if !lock.owns(name) {
+        anyhow::bail!(t!("session {name} is open in a running robotou", name));
+    }
+    let path = data_dir.join("sessions").join(format!("{name}.json"));
+    if path.exists() {
+        atomic_write(&path, bytes, AtomicWrite::Replace)?;
+        return Ok(());
+    }
+    let _registry = RegistryLock::acquire(data_dir)?;
+    if resolve_session_name_at(data_dir, name)?.is_some() {
+        anyhow::bail!(t!("session {name} already exists", name));
+    }
+    atomic_write(&path, bytes, AtomicWrite::Replace)?;
+    Ok(())
+}
+
+/// Metadata shared by the CLI and the next pass's session picker/status UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct SessionMetadata {
+    pub name: String,
+    pub saved_unix_secs: u64,
+    pub pane_count: usize,
+    pub file_count: usize,
+    pub local_root: Option<PathBuf>,
+    pub missing_local_root: bool,
+    pub remote_target: Option<String>,
+    pub remote_root: Option<String>,
+}
+
+impl SessionMetadata {
+    pub(crate) fn saved_age(&self) -> Duration {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |age| age.as_secs());
+        Duration::from_secs(now.saturating_sub(self.saved_unix_secs))
+    }
+}
+
+fn root_from_file(file: &SessionFile) -> Option<PathBuf> {
+    file.panes
+        .iter()
+        .find(|record| record.kind == robotou_core::PaneKind::Files)
+        .and_then(|record| record.state.get("root")?.as_str().map(PathBuf::from))
+}
+
+fn metadata_for_path(name: String, path: &Path) -> anyhow::Result<SessionMetadata> {
+    let file = load_session(path).with_context(|| t!("cannot load session {name}", name))?;
+    let saved_unix_secs = std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_secs());
+    let remote_backed = file.reopen.is_some() || !file.target.is_local();
+    let local_root = file
+        .target
+        .is_local()
+        .then(|| root_from_file(&file))
+        .flatten();
+    let missing_local_root = !remote_backed
+        && local_root
+            .as_ref()
+            .is_some_and(|root| confirmed_absent(root));
+    let (remote_target, remote_root) = if let Some(remote) = &file.reopen {
+        (Some(remote.target.clone()), Some(remote.root.clone()))
+    } else if let robotou_core::WorkspaceTarget::Ssh { host, root } = &file.target {
+        (Some(host.clone()), Some(root.clone()))
+    } else {
+        (None, None)
+    };
+    let file_count = file
+        .panes
+        .iter()
+        .filter(|record| record.kind == robotou_core::PaneKind::Editor)
+        .filter_map(|record| record.state.get("files")?.as_array())
+        .map(Vec::len)
+        .sum();
+    Ok(SessionMetadata {
+        name,
+        saved_unix_secs,
+        pane_count: file.panes.len(),
+        file_count,
+        local_root,
+        missing_local_root,
+        remote_target,
+        remote_root,
+    })
+}
+
+/// Metadata for every named session, sorted by name. An unreadable or invalid session is returned
+/// as an error so CLI callers never silently present an incomplete list.
+pub(crate) fn session_metadata() -> Vec<anyhow::Result<SessionMetadata>> {
+    let names = named_session_names();
+    for (index, name) in names.iter().enumerate() {
+        if names[index + 1..]
+            .iter()
+            .any(|other| other.eq_ignore_ascii_case(name))
+        {
+            return vec![Err(anyhow::anyhow!(t!(
+                "session name {name} is ambiguous because files differ only by letter case",
+                name
+            )))];
+        }
+    }
+    names
+        .into_iter()
+        .map(|name| {
+            let path = session_path(&name).context(t!("invalid session name"))?;
+            metadata_for_path(name, &path)
+        })
+        .collect()
+}
+
+pub(crate) fn metadata_named(name: &str) -> anyhow::Result<SessionMetadata> {
+    validate_named_session(name)?;
+    let resolved = resolve_session_name(name)?
+        .ok_or_else(|| anyhow::anyhow!(t!("session {name} does not exist", name)))?;
+    let path = session_path(&resolved).context(t!("invalid session name"))?;
+    metadata_for_path(resolved, &path)
 }
 
 /// The user's home folder.
@@ -257,74 +632,391 @@ fn bounded_folder_names(
 
 /// The saved sessions with a name of their own (not a folder's).
 pub(crate) fn named_session_names() -> Vec<String> {
-    let Some(dir) =
-        robotou_core::session::session_path("x").and_then(|p| p.parent().map(Path::to_path_buf))
-    else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut sessions: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| {
-            let name = e
-                .file_name()
-                .to_string_lossy()
-                .strip_suffix(".json")?
-                .to_string();
-            (!is_folder_session(&name) && robotou_core::session::session_path(&name).is_some())
-                .then_some(name)
-        })
-        .collect();
-    sessions.sort();
-    sessions
-}
-
-/// The named sessions and the folder each shows.
-fn named_sessions() -> Vec<(String, Option<PathBuf>)> {
-    named_session_names()
+    all_session_names()
+        .unwrap_or_default()
         .into_iter()
-        .map(|name| {
-            let root = session_root(&name);
-            (name, root)
-        })
+        .filter(|name| !is_folder_session(name))
         .collect()
 }
 
-/// The folder a saved session shows in its files tree.
-fn session_root(name: &str) -> Option<PathBuf> {
-    let path = robotou_core::session::session_path(name)?;
-    let file = robotou_core::session::load_session(&path).ok()?;
-    file.panes
+fn metadata_for_place(place: &Place) -> Option<SessionMetadata> {
+    let name = match place {
+        Place::Local(root) => session_for_folder(root),
+        Place::Remote { target, root } => session_for_host_folder(target, root),
+    };
+    let path = session_path(&name)?;
+    path.is_file()
+        .then(|| metadata_for_path(name, &path).ok())
+        .flatten()
+}
+
+fn rename_session_locked(
+    old: &str,
+    new: &str,
+    owned: Option<&SessionLock>,
+) -> anyhow::Result<Option<SessionLock>> {
+    validate_named_session(old)?;
+    validate_named_session(new)?;
+    let same_identity = ownership_key(old)? == ownership_key(new)?;
+    let source_lock = match owned {
+        Some(lock) if lock.owns(old) => None,
+        Some(_) => anyhow::bail!(t!(
+            "session {name} is open in a running robotou",
+            name = old
+        )),
+        None => Some(SessionLock::acquire(old)?),
+    };
+    let destination_lock = if same_identity {
+        None
+    } else {
+        Some(SessionLock::acquire(new)?)
+    };
+    let _registry = RegistryLock::acquire_current()?;
+    let resolved = resolve_session_name(old)?
+        .ok_or_else(|| anyhow::anyhow!(t!("session {name} does not exist", name = old)))?;
+    if resolved == new {
+        return Ok(None);
+    }
+    if let Some(existing) = resolve_session_name(new)? {
+        if !existing.eq_ignore_ascii_case(&resolved) {
+            anyhow::bail!(t!("session {name} already exists", name = new));
+        }
+    }
+    let old_path = session_path(&resolved).context(t!("invalid session name"))?;
+    let new_path = session_path(new).context(t!("invalid session name"))?;
+    std::fs::rename(&old_path, &new_path)
+        .with_context(|| t!("cannot rename session {old} to {new}", old, new))?;
+    let marker_result = (|| -> anyhow::Result<()> {
+        if let Some(last) = data_file("last-session") {
+            let was_last = match std::fs::read_to_string(&last) {
+                Ok(name) => name.trim().eq_ignore_ascii_case(&resolved),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error).with_context(|| t!("cannot read last-session")),
+            };
+            if was_last {
+                set_last_session_at(&last, new)?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(marker_error) = marker_result {
+        if let Err(rollback_error) = std::fs::rename(&new_path, &old_path) {
+            return Err(marker_error).context(format!(
+                "{}; {}: {rollback_error}",
+                t!("cannot update last-session"),
+                t!("cannot restore the original session name")
+            ));
+        }
+        return Err(marker_error);
+    }
+    drop(source_lock);
+    Ok(destination_lock)
+}
+
+/// Renames an inactive named session without replacing another one.
+pub(crate) fn rename_session(old: &str, new: &str) -> anyhow::Result<()> {
+    drop(rename_session_locked(old, new, None)?);
+    Ok(())
+}
+
+pub(crate) fn rename_owned_session(
+    old: &str,
+    new: &str,
+    lock: &mut SessionLock,
+) -> anyhow::Result<()> {
+    if let Some(new_lock) = rename_session_locked(old, new, Some(lock))? {
+        *lock = new_lock;
+    }
+    Ok(())
+}
+
+/// Deletes an inactive named session and clears `last-session` when it named that session.
+pub(crate) fn delete_session(name: &str) -> anyhow::Result<()> {
+    validate_named_session(name)?;
+    let _lock = SessionLock::acquire(name)?;
+    let _registry = RegistryLock::acquire_current()?;
+    let resolved = resolve_session_name(name)?
+        .ok_or_else(|| anyhow::anyhow!(t!("session {name} does not exist", name)))?;
+    let path = session_path(&resolved).context(t!("invalid session name"))?;
+    if let Some(marker) = data_file("last-session") {
+        clear_last_session_if_at(&marker, &resolved)?;
+    }
+    std::fs::remove_file(&path).with_context(|| t!("cannot delete session {name}", name))?;
+    Ok(())
+}
+
+fn confirmed_absent(path: &Path) -> bool {
+    matches!(std::fs::metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        && path
+            .parent()
+            .is_some_and(|parent| std::fs::read_dir(parent).is_ok())
+}
+
+fn usable_local_root(path: &Path) -> bool {
+    path.is_dir() && std::fs::read_dir(path).is_ok()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PrunePlan {
+    pub recent: Vec<Place>,
+    pub sessions: Vec<String>,
+}
+
+impl PrunePlan {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.recent.is_empty() && self.sessions.is_empty()
+    }
+
+    pub(crate) fn labels(&self) -> Vec<String> {
+        self.recent
+            .iter()
+            .map(Place::label)
+            .chain(self.sessions.iter().cloned())
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct PruneResult {
+    pub recent_removed: usize,
+    pub sessions_removed: usize,
+}
+
+fn read_recent_at(path: &Path) -> anyhow::Result<Vec<Recent>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            serde_json::from_str(&text).with_context(|| t!("cannot read recent workspaces"))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error).with_context(|| t!("cannot read recent workspaces")),
+    }
+}
+
+fn prune_plan_at(data_dir: &Path) -> anyhow::Result<PrunePlan> {
+    let recent_path = data_dir.join("recent.json");
+    let recent = read_recent_at(&recent_path)?;
+    let recent = recent
+        .into_iter()
+        .filter_map(|entry| match entry.place {
+            Place::Local(root) if confirmed_absent(&root) => Some(Place::Local(root)),
+            _ => None,
+        })
+        .collect();
+    let mut sessions = Vec::new();
+    let mut all_names = Vec::new();
+    let sessions_dir = data_dir.join("sessions");
+    match std::fs::read_dir(&sessions_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                let Some(name) = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_suffix(".json"))
+                else {
+                    continue;
+                };
+                all_names.push(name.to_string());
+                if !is_folder_session(name) {
+                    continue;
+                }
+                let missing = load_session(&path).ok().is_some_and(|file| {
+                    file.target.is_local()
+                        && file.reopen.is_none()
+                        && root_from_file(&file).is_some_and(|root| confirmed_absent(&root))
+                });
+                if missing {
+                    sessions.push(name.to_string());
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    for (index, name) in all_names.iter().enumerate() {
+        if all_names[index + 1..]
+            .iter()
+            .any(|other| other.eq_ignore_ascii_case(name))
+        {
+            anyhow::bail!(t!(
+                "session name {name} is ambiguous because files differ only by letter case",
+                name
+            ));
+        }
+    }
+    sessions.sort();
+    Ok(PrunePlan { recent, sessions })
+}
+
+pub(crate) fn prune_plan() -> anyhow::Result<PrunePlan> {
+    let data = robotou_core::config::data_dir().context(t!("no home directory for sessions"))?;
+    prune_plan_at(&data)
+}
+
+fn resolve_session_name_at(data_dir: &Path, name: &str) -> anyhow::Result<Option<String>> {
+    let sessions = data_dir.join("sessions");
+    let entries = match std::fs::read_dir(sessions) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut matches = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Some(existing) = entry
+            .file_name()
+            .to_str()
+            .and_then(|file| file.strip_suffix(".json"))
+            .filter(|existing| existing.eq_ignore_ascii_case(name))
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        matches.push(existing);
+    }
+    match matches.as_slice() {
+        [] => Ok(None),
+        [resolved] => Ok(Some(resolved.clone())),
+        _ => anyhow::bail!(t!(
+            "session name {name} is ambiguous because files differ only by letter case",
+            name
+        )),
+    }
+}
+
+fn folder_session_is_prunable(path: &Path) -> bool {
+    load_session(path).ok().is_some_and(|file| {
+        file.target.is_local()
+            && file.reopen.is_none()
+            && root_from_file(&file).is_some_and(|root| confirmed_absent(&root))
+    })
+}
+
+fn prune_approved_at(data_dir: &Path, plan: &PrunePlan) -> anyhow::Result<PruneResult> {
+    let mut owned_names = plan.sessions.clone();
+    owned_names.extend(plan.recent.iter().filter_map(|place| match place {
+        Place::Local(root) => Some(session_for_folder(root)),
+        Place::Remote { .. } => None,
+    }));
+    owned_names.sort_by_key(|name| name.to_ascii_lowercase());
+    owned_names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    let _locks: Vec<SessionLock> = owned_names
         .iter()
-        .find(|r| r.kind == robotou_core::PaneKind::Files)
-        .and_then(|r| r.state.get("root")?.as_str().map(PathBuf::from))
+        .map(|name| SessionLock::acquire_at(data_dir, name))
+        .collect::<anyhow::Result<_>>()?;
+    let _registry = RegistryLock::acquire(data_dir)?;
+
+    let recent_path = data_dir.join("recent.json");
+    let mut recent = read_recent_at(&recent_path)?;
+    let before = recent.len();
+    recent.retain(|entry| {
+        !plan.recent.contains(&entry.place)
+            || !matches!(&entry.place, Place::Local(root) if confirmed_absent(root))
+    });
+    if recent.len() != before {
+        write_recent_at(&recent_path, &recent)?;
+    }
+
+    let mut sessions_removed = 0;
+    for approved in &plan.sessions {
+        let Some(name) = resolve_session_name_at(data_dir, approved)? else {
+            continue;
+        };
+        if !is_folder_session(&name) {
+            continue;
+        }
+        let path = data_dir.join("sessions").join(format!("{name}.json"));
+        if !folder_session_is_prunable(&path) {
+            continue;
+        }
+        clear_last_session_if_at(&data_dir.join("last-session"), &name)?;
+        std::fs::remove_file(&path)?;
+        sessions_removed += 1;
+    }
+    Ok(PruneResult {
+        recent_removed: before - recent.len(),
+        sessions_removed,
+    })
+}
+
+fn prune_at(data_dir: &Path) -> anyhow::Result<PruneResult> {
+    let plan = prune_plan_at(data_dir)?;
+    prune_approved_at(data_dir, &plan)
+}
+
+pub(crate) fn prune_workspaces(plan: &PrunePlan) -> anyhow::Result<PruneResult> {
+    let data = robotou_core::config::data_dir().context(t!("no home directory for sessions"))?;
+    prune_approved_at(&data, plan)
+}
+
+pub(crate) fn prune_current_workspaces() -> anyhow::Result<PruneResult> {
+    let data = robotou_core::config::data_dir().context(t!("no home directory for sessions"))?;
+    prune_at(&data)
+}
+
+fn saved_age_text(age: Duration) -> String {
+    match age.as_secs() {
+        0..60 => t!("saved just now"),
+        60..3600 => t!("saved {n} min ago", n = age.as_secs() / 60),
+        3600..86400 => t!("saved {n} h ago", n = age.as_secs() / 3600),
+        seconds => t!("saved {n} d ago", n = seconds / 86400),
+    }
+}
+
+fn metadata_text(metadata: &SessionMetadata) -> String {
+    let mut parts = Vec::new();
+    if let (Some(target), Some(root)) = (&metadata.remote_target, &metadata.remote_root) {
+        parts.push(format!("⇄ {target}:{root}"));
+    } else if let Some(root) = &metadata.local_root {
+        let missing = if metadata.missing_local_root {
+            format!("{} ", tr("[missing]"))
+        } else {
+            String::new()
+        };
+        parts.push(format!("{missing}{}", tilde(root)));
+    }
+    parts.extend([
+        saved_age_text(metadata.saved_age()),
+        t!("{n} panes", n = metadata.pane_count),
+        t!("{n} files", n = metadata.file_count),
+    ]);
+    parts.join(" · ")
 }
 
 /// One row of the workspace picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Choice {
+    SaveSessionAs,
+    NewSession,
     OpenFolder,
     ConnectHost,
     /// A recent workspace; `current` when it is the one open.
     Recent {
         place: Place,
         current: bool,
+        metadata: Option<SessionMetadata>,
     },
-    /// A saved session under a name of its own, and its folder.
+    /// A saved session under a name of its own.
     Session {
         name: String,
-        root: Option<PathBuf>,
+        open: bool,
+        metadata: Option<SessionMetadata>,
     },
 }
 
 impl Choice {
     pub fn label(&self) -> String {
         match self {
+            Choice::SaveSessionAs => format!("◆ {}", tr("Save session as…")),
+            Choice::NewSession => format!("＋ {}", tr("New session…")),
             Choice::OpenFolder => format!("🗀 {}", tr("Open folder…")),
             Choice::ConnectHost => format!("⇄ {}", tr("Connect to host…")),
-            Choice::Recent { place, current } => {
+            Choice::Recent {
+                place,
+                current,
+                metadata,
+            } => {
                 // The name first: a long path is cut at the popup's edge.
                 let (icon, name) = match place {
                     Place::Local(path) => (
@@ -334,18 +1026,36 @@ impl Choice {
                     ),
                     Place::Remote { target, root } => (
                         "⇄",
-                        root.rsplit('/')
+                        root.rsplit(['/', '\\'])
                             .find(|n| !n.is_empty())
                             .map_or_else(|| target.clone(), str::to_string),
                     ),
                 };
-                let now = if *current { " (open)" } else { "" };
-                format!("{icon} {name}{now}  {}", place.label())
+                let now = if *current {
+                    format!(" {}", tr("(open)"))
+                } else {
+                    String::new()
+                };
+                let details = metadata
+                    .as_ref()
+                    .map_or_else(|| place.label(), metadata_text);
+                format!("{icon} {name}{now}  · {details}")
             }
-            Choice::Session { name, root } => match root {
-                Some(root) => format!("◆ session {name}  · {}", tilde(root)),
-                None => format!("◆ session {name}"),
-            },
+            Choice::Session {
+                name,
+                open,
+                metadata,
+            } => {
+                let now = if *open {
+                    format!(" {}", tr("(open)"))
+                } else {
+                    String::new()
+                };
+                metadata.as_ref().map_or_else(
+                    || format!("◆ {name}{now}"),
+                    |metadata| format!("◆ {name}{now}  · {}", metadata_text(metadata)),
+                )
+            }
         }
     }
 }
@@ -356,8 +1066,6 @@ pub struct PickerState {
     pub query: String,
     pub selected: usize,
     pub choices: Vec<Choice>,
-    /// The row Delete was pressed on once: a second Delete removes it.
-    pub deleting: Option<usize>,
 }
 
 impl PickerState {
@@ -372,15 +1080,92 @@ impl PickerState {
 
 /// Where the app goes next when the main loop ends without quitting: the session to start, and
 /// the folder to start it in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Switch {
     pub session: String,
+    pub(crate) lock: Option<SessionLock>,
     pub folder: Option<PathBuf>,
+    /// Start a new workspace even if a session file exists.
+    pub fresh: bool,
     /// A folder to select in the new workspace's files panel.
     pub select: Option<PathBuf>,
 }
 
+fn switch_for_session(name: &str, path: &Path) -> anyhow::Result<Switch> {
+    let metadata = metadata_for_path(name.to_string(), path)?;
+    if metadata.remote_target.is_none()
+        && metadata
+            .local_root
+            .as_ref()
+            .is_some_and(|root| !usable_local_root(root))
+    {
+        anyhow::bail!(t!(
+            "session {name} cannot open because its folder is missing: {root}",
+            name,
+            root = metadata.local_root.as_ref().unwrap().display()
+        ));
+    }
+    let file = load_session(path).with_context(|| t!("cannot load session {name}", name))?;
+    crate::persist::check_openable(&file, name)?;
+    let folder = if metadata.remote_target.is_some() {
+        std::env::current_dir().ok().filter(|root| root.is_dir())
+    } else {
+        metadata.local_root
+    };
+    Ok(Switch {
+        session: name.to_string(),
+        lock: None,
+        folder,
+        fresh: false,
+        select: None,
+    })
+}
+
 impl App {
+    /// Validates and switches to a saved named session through the normal workspace lifecycle.
+    pub(crate) fn session_load(&mut self, name: &str) -> anyhow::Result<()> {
+        validate_named_session(name)?;
+        if name.eq_ignore_ascii_case(&self.session_name) {
+            let resolved = resolve_session_name(name)?
+                .ok_or_else(|| anyhow::anyhow!(t!("session {name} does not exist", name)))?;
+            self.notify(t!("session {name} is open", name = resolved));
+            return Ok(());
+        }
+        let (resolved, lock) = SessionLock::acquire_resolved(name)?;
+        if resolved == name && !session_path(&resolved).is_some_and(|path| path.exists()) {
+            anyhow::bail!(t!("session {name} does not exist", name));
+        }
+        // Read, validate and own the target before asking whether to leave this workspace.
+        let path = session_path(&resolved).context(t!("invalid session name"))?;
+        let mut switch = switch_for_session(&resolved, &path)?;
+        switch.lock = Some(lock);
+        self.switch_workspace(switch);
+        Ok(())
+    }
+
+    /// Starts a fresh named session, refusing to overwrite an existing name.
+    pub(crate) fn session_new(&mut self, name: &str) -> anyhow::Result<()> {
+        validate_named_session(name)?;
+        let lock = SessionLock::acquire(name)?;
+        if resolve_session_name(name)?.is_some() {
+            anyhow::bail!(t!("session {name} already exists", name));
+        }
+        let folder = if self.remote.workspace.is_none() {
+            Some(self.files_root())
+        } else {
+            std::env::current_dir().ok()
+        }
+        .filter(|root| root.is_dir());
+        self.switch_workspace(Switch {
+            session: name.to_string(),
+            lock: Some(lock),
+            folder,
+            fresh: true,
+            select: None,
+        });
+        Ok(())
+    }
+
     /// The workspace open now, for the picker and the recent list.
     pub(crate) fn workspace_place(&self) -> Place {
         match &self.remote.workspace {
@@ -395,19 +1180,29 @@ impl App {
     /// `workspaces` (Alt+O): the picker.
     pub(crate) fn open_workspace_picker(&mut self) {
         let current = self.workspace_place();
-        let mut choices = vec![Choice::OpenFolder, Choice::ConnectHost];
+        let mut choices = vec![
+            Choice::SaveSessionAs,
+            Choice::NewSession,
+            Choice::OpenFolder,
+            Choice::ConnectHost,
+        ];
         let mut places = recent();
         if !places.contains(&current) {
             places.insert(0, current.clone());
         }
         choices.extend(places.into_iter().map(|place| Choice::Recent {
             current: place == current,
+            metadata: metadata_for_place(&place),
             place,
         }));
         choices.extend(
-            named_sessions()
+            named_session_names()
                 .into_iter()
-                .map(|(name, root)| Choice::Session { name, root }),
+                .map(|name| Choice::Session {
+                    open: name == self.session_name,
+                    metadata: metadata_named(&name).ok(),
+                    name,
+                }),
         );
         self.overlay_scrollbar_content.changed();
         self.mode = Mode::Workspaces(PickerState {
@@ -420,6 +1215,12 @@ impl App {
     pub(crate) fn pick_workspace(&mut self, choice: Choice) {
         self.mode = Mode::Normal;
         match choice {
+            Choice::SaveSessionAs => {
+                self.run_command("cmdline.prefill", vec!["session save ".into()]);
+            }
+            Choice::NewSession => {
+                self.run_command("cmdline.prefill", vec!["session new ".into()]);
+            }
             Choice::OpenFolder => self.prompt_open_folder(),
             Choice::ConnectHost => self.open_host_picker(true),
             Choice::Recent { current: true, .. } => self.notify(t!("that workspace is open")),
@@ -433,21 +1234,19 @@ impl App {
             } => {
                 self.remote_open_at(&target, Some(root));
             }
-            Choice::Session { name, root } => {
+            Choice::Session { name, .. } => {
                 if name == self.session_name {
                     return self.notify(t!("session {name} is open", name));
                 }
-                self.switch_workspace(Switch {
-                    session: name,
-                    folder: root.filter(|r| r.is_dir()),
-                    select: None,
-                });
+                if let Err(error) = self.session_load(&name) {
+                    self.notify(error.to_string());
+                }
             }
         }
     }
 
-    /// Delete in the picker: a recent workspace is forgotten; a session, once Delete is
-    /// pressed again on it, is deleted. Returns whether the row went.
+    /// Delete in the picker: a recent workspace is forgotten; a session uses the same
+    /// confirmation dialog as `session delete`.
     pub(crate) fn delete_workspace_choice(&mut self, state: &mut PickerState, index: usize) {
         let Some(choice) = state.choices.get(index).cloned() else {
             return;
@@ -455,35 +1254,46 @@ impl App {
         match choice {
             Choice::Recent { current: true, .. } => self.notify(t!("that workspace is open")),
             Choice::Recent { place, .. } => {
-                forget(&place);
+                if let Err(error) = forget(&place) {
+                    self.notify(error.to_string());
+                    return;
+                }
                 state.choices.remove(index);
                 self.notify(t!(
                     "{place} taken off the recent list",
                     place = place.label()
                 ));
             }
-            Choice::Session { name, .. } if name == self.session_name => {
+            Choice::Session { name, .. }
+                if name == self.session_name
+                    || self.session_before_host.as_deref() == Some(name.as_str()) =>
+            {
                 self.notify(t!("session {name} is open; it cannot be deleted", name));
             }
-            Choice::Session { name, .. } if state.deleting != Some(index) => {
-                state.deleting = Some(index);
-                self.notify(t!("press Delete again to delete session {name}", name));
+            Choice::Session { name, .. } => {
+                self.mode = Mode::Normal;
+                self.run_command("session.delete", vec![name]);
                 return;
             }
-            Choice::Session { name, .. } => {
-                match robotou_core::session::session_path(&name).map(std::fs::remove_file) {
-                    Some(Ok(())) => {
-                        state.choices.remove(index);
-                        self.notify(t!("session {name} deleted", name));
-                    }
-                    Some(Err(e)) => self.notify(t!("session {name} not deleted: {e}", name, e)),
-                    None => {}
-                }
-            }
-            Choice::OpenFolder | Choice::ConnectHost => {}
+            Choice::SaveSessionAs
+            | Choice::NewSession
+            | Choice::OpenFolder
+            | Choice::ConnectHost => {}
         }
-        state.deleting = None;
         state.selected = state.selected.min(state.matches().len().saturating_sub(1));
+    }
+
+    pub(crate) fn rename_workspace_choice(&mut self, choice: &Choice) {
+        if let Choice::Session { name, .. } = choice {
+            self.mode = Mode::Normal;
+            self.run_command(
+                "cmdline.prefill",
+                vec![format!(
+                    "session rename {} ",
+                    robotou_core::cmdline::quote_arg(name)
+                )],
+            );
+        }
     }
 
     /// The parent folder of the current workspace. A relative local root is not enough to know
@@ -607,9 +1417,16 @@ impl App {
         if self.remote.workspace.is_none() && same_folder(&self.files_root(), &folder) {
             return self.notify(t!("{folder} is open", folder = tilde(&folder)));
         }
+        let session = session_for_folder(&folder);
+        let (session, lock) = match SessionLock::acquire_resolved(&session) {
+            Ok(owned) => owned,
+            Err(error) => return self.notify(error.to_string()),
+        };
         self.switch_workspace(Switch {
-            session: session_for_folder(&folder),
+            session,
+            lock: Some(lock),
             folder: Some(folder),
+            fresh: false,
             select: None,
         });
     }
@@ -653,6 +1470,14 @@ impl App {
             ));
             return;
         }
+        if let Err(err) = self.save_now() {
+            self.workspace_switch_armed = false;
+            self.notify(t!(
+                "cannot switch workspaces because the current session could not be saved: {err}",
+                err
+            ));
+            return;
+        }
         let deadline = Instant::now() + crate::remote::QUIT_WAIT;
         self.remote.cancel_opening();
         self.cancel_debug_start_before(deadline);
@@ -660,9 +1485,6 @@ impl App {
         self.prepare_panes_to_close();
         if let Some(connection) = self.remote.connection.as_mut() {
             connection.set_auto_reconnect(false);
-        }
-        if let Err(err) = self.save_now() {
-            self.notify(t!("session not saved: {err}", err));
         }
         if let Some(pane) = self.panes.get_mut(&self.docks.terminal) {
             pane.detach_host_terminals(deadline);
@@ -854,6 +1676,330 @@ mod tests {
     }
 
     #[test]
+    fn named_sessions_reject_reserved_and_nonportable_names() {
+        assert!(validate_named_session("work-1").is_ok());
+        assert!(validate_named_session("folder-project-1234").is_err());
+        assert!(validate_named_session("FOLDER-project-1234").is_err());
+        assert!(validate_named_session("../work").is_err());
+        assert!(validate_named_session("NUL").is_err());
+    }
+
+    #[test]
+    fn a_session_switch_is_planned_only_after_the_file_and_root_are_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let path = dir.path().join("work.json");
+        robotou_core::session::save_session(&path, &App::new_with_root(&root).capture()).unwrap();
+        let switch = switch_for_session("work", &path).unwrap();
+        assert_eq!(switch.session, "work");
+        assert_eq!(switch.folder.as_deref(), Some(root.as_path()));
+        assert!(!switch.fresh);
+
+        std::fs::remove_dir(&root).unwrap();
+        assert!(switch_for_session("work", &path)
+            .unwrap_err()
+            .to_string()
+            .contains("folder is missing"));
+
+        let unavailable_parent = dir.path().join("gone");
+        let unavailable = unavailable_parent.join("project");
+        std::fs::create_dir_all(&unavailable).unwrap();
+        robotou_core::session::save_session(&path, &App::new_with_root(&unavailable).capture())
+            .unwrap();
+        std::fs::remove_dir(&unavailable).unwrap();
+        std::fs::remove_dir(&unavailable_parent).unwrap();
+        assert!(switch_for_session("work", &path).is_err());
+
+        let file_root = dir.path().join("not-a-folder");
+        std::fs::create_dir(&file_root).unwrap();
+        robotou_core::session::save_session(&path, &App::new_with_root(&file_root).capture())
+            .unwrap();
+        std::fs::remove_dir(&file_root).unwrap();
+        std::fs::write(&file_root, "file").unwrap();
+        assert!(switch_for_session("work", &path).is_err());
+
+        let mut remote = App::new_with_root(&root).capture();
+        remote.reopen = Some(robotou_core::session::RemoteReopen {
+            target: "dev".into(),
+            root: "/srv/project".into(),
+            terminals: Vec::new(),
+        });
+        robotou_core::session::save_session(&path, &remote).unwrap();
+        let remote_switch = switch_for_session("work", &path).unwrap();
+        assert_ne!(remote_switch.folder.as_deref(), Some(root.as_path()));
+
+        std::fs::write(&path, "not json").unwrap();
+        assert!(switch_for_session("work", &path).is_err());
+    }
+
+    #[test]
+    fn startup_after_a_case_rename_loads_and_keeps_the_one_existing_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let original = App::new_with_root(&root).capture();
+        let bytes = serde_json::to_vec_pretty(&original).unwrap();
+        robotou_core::session::save_session(&sessions.join("Work.json"), &original).unwrap();
+
+        // Startup selected `Work`, then lost its timeslice before ownership acquisition. A CLI
+        // case-only rename completed meanwhile.
+        let rename_lock = SessionLock::acquire_at(dir.path(), "work").unwrap();
+        let registry = RegistryLock::acquire(dir.path()).unwrap();
+        std::fs::rename(sessions.join("Work.json"), sessions.join("work.json")).unwrap();
+        drop(registry);
+        drop(rename_lock);
+
+        let (resolved, lock) = SessionLock::acquire_resolved_at(dir.path(), "Work").unwrap();
+        assert_eq!(resolved, "work");
+        let loaded = load_session(&sessions.join(format!("{resolved}.json"))).unwrap();
+        assert_eq!(root_from_file(&loaded).as_deref(), Some(root.as_path()));
+
+        if !sessions.join("Work.json").exists() {
+            let stale_save = save_owned_session_at(dir.path(), "Work", &lock, &bytes).unwrap_err();
+            assert!(stale_save.to_string().contains("already exists"));
+        }
+        save_owned_session_at(dir.path(), &resolved, &lock, &bytes).unwrap();
+        drop(lock);
+
+        let (restarted, _lock) = SessionLock::acquire_resolved_at(dir.path(), "Work").unwrap();
+        assert_eq!(restarted, "work");
+        let reloaded = load_session(&sessions.join(format!("{restarted}.json"))).unwrap();
+        assert_eq!(root_from_file(&reloaded).as_deref(), Some(root.as_path()));
+        let json_names: Vec<_> = std::fs::read_dir(&sessions)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".json"))
+            .collect();
+        assert_eq!(json_names, [std::ffi::OsString::from("work.json")]);
+    }
+
+    #[test]
+    fn metadata_exposes_age_counts_roots_and_remote_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let mut file = App::new_with_root(&root).capture();
+        if let Some(editor) = file
+            .panes
+            .iter_mut()
+            .find(|record| record.kind == robotou_core::PaneKind::Editor)
+        {
+            editor.state = serde_json::json!({ "files": [
+                { "path": root.join("one.rs") },
+                { "path": root.join("two.rs") }
+            ] });
+        }
+        file.reopen = Some(robotou_core::session::RemoteReopen {
+            target: "dev".into(),
+            root: "/srv/app".into(),
+            terminals: vec![],
+        });
+        let path = dir.path().join("work.json");
+        robotou_core::session::save_session(&path, &file).unwrap();
+        let metadata = metadata_for_path("work".into(), &path).unwrap();
+        assert_eq!(metadata.local_root.as_deref(), Some(root.as_path()));
+        assert!(!metadata.missing_local_root);
+        assert_eq!(metadata.file_count, 2);
+        assert!(metadata.pane_count > 0);
+        assert_eq!(metadata.remote_target.as_deref(), Some("dev"));
+        assert_eq!(metadata.remote_root.as_deref(), Some("/srv/app"));
+        assert!(metadata.saved_age() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn prune_removes_missing_local_recents_and_orphan_folder_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        let missing = dir.path().join("missing");
+        std::fs::create_dir(&missing).unwrap();
+        let orphan_file = App::new_with_root(&missing).capture();
+        std::fs::remove_dir(&missing).unwrap();
+        let recent = vec![
+            Recent {
+                place: Place::Local(existing.clone()),
+                used: 2,
+            },
+            Recent {
+                place: Place::Local(missing.clone()),
+                used: 1,
+            },
+            Recent {
+                place: Place::Remote {
+                    target: "dev".into(),
+                    root: "/srv/app".into(),
+                },
+                used: 0,
+            },
+        ];
+        std::fs::write(
+            dir.path().join("recent.json"),
+            serde_json::to_string(&recent).unwrap(),
+        )
+        .unwrap();
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        let orphan = sessions.join("folder-gone-1234.json");
+        robotou_core::session::save_session(&orphan, &orphan_file).unwrap();
+        let named = sessions.join("named.json");
+        robotou_core::session::save_session(&named, &orphan_file).unwrap();
+        let mut remote_file = orphan_file.clone();
+        remote_file.reopen = Some(robotou_core::session::RemoteReopen {
+            target: "dev".into(),
+            root: "/srv/app".into(),
+            terminals: Vec::new(),
+        });
+        let remote = sessions.join("folder-remote-1234.json");
+        robotou_core::session::save_session(&remote, &remote_file).unwrap();
+        let unavailable_parent = dir.path().join("unmounted");
+        std::fs::create_dir(&unavailable_parent).unwrap();
+        let unavailable_root = unavailable_parent.join("project");
+        std::fs::create_dir(&unavailable_root).unwrap();
+        let unavailable_file = App::new_with_root(&unavailable_root).capture();
+        let unavailable = sessions.join("folder-unavailable-1234.json");
+        robotou_core::session::save_session(&unavailable, &unavailable_file).unwrap();
+        std::fs::remove_dir(&unavailable_root).unwrap();
+        std::fs::remove_dir(&unavailable_parent).unwrap();
+
+        let result = prune_at(dir.path()).unwrap();
+        assert_eq!(
+            result,
+            PruneResult {
+                recent_removed: 1,
+                sessions_removed: 1
+            }
+        );
+        assert!(!orphan.exists());
+        assert!(named.exists(), "named sessions are never pruned");
+        assert!(remote.exists(), "remote-backed sessions are never pruned");
+        assert!(
+            unavailable.exists(),
+            "a missing or unreadable parent is not confirmed absence"
+        );
+        let left: Vec<Recent> =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("recent.json")).unwrap())
+                .unwrap();
+        assert_eq!(left.len(), 2);
+        assert!(left
+            .iter()
+            .any(|entry| entry.place == Place::Local(existing.clone())));
+        assert!(left
+            .iter()
+            .any(|entry| matches!(entry.place, Place::Remote { .. })));
+    }
+
+    #[test]
+    fn prune_deletes_only_approved_candidates_that_are_still_eligible() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+
+        let first_root = dir.path().join("first");
+        std::fs::create_dir(&first_root).unwrap();
+        let first_file = App::new_with_root(&first_root).capture();
+        let first = sessions.join("folder-first-1234.json");
+        robotou_core::session::save_session(&first, &first_file).unwrap();
+        std::fs::remove_dir(&first_root).unwrap();
+        let approved = prune_plan_at(dir.path()).unwrap();
+        assert_eq!(approved.sessions, ["folder-first-1234"]);
+
+        std::fs::create_dir(&first_root).unwrap();
+        let second_root = dir.path().join("second");
+        std::fs::create_dir(&second_root).unwrap();
+        let second_file = App::new_with_root(&second_root).capture();
+        let second = sessions.join("folder-second-1234.json");
+        robotou_core::session::save_session(&second, &second_file).unwrap();
+        std::fs::remove_dir(&second_root).unwrap();
+
+        let result = prune_approved_at(dir.path(), &approved).unwrap();
+        assert_eq!(result.sessions_removed, 0);
+        assert!(
+            first.exists(),
+            "a repaired approved candidate is revalidated"
+        );
+        assert!(
+            second.exists(),
+            "a newly missing session was never approved"
+        );
+    }
+
+    #[test]
+    fn prune_never_replaces_an_invalid_recent_registry_with_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recent.json");
+        std::fs::write(&path, "not json").unwrap();
+        assert!(prune_at(dir.path()).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "not json");
+    }
+
+    #[test]
+    fn deleting_the_last_session_clears_the_marker_portably() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("last-session");
+        set_last_session_at(&path, "Work").unwrap();
+        clear_last_session_if_at(&path, "work").unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn registry_lock_serializes_marker_compare_and_recent_updates() {
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("last-session");
+        set_last_session_at(&marker, "A").unwrap();
+        let held = RegistryLock::acquire(dir.path()).unwrap();
+        let data = dir.path().to_path_buf();
+        let marker_worker = marker.clone();
+        let (started, waiting) = mpsc::channel();
+        let marker_thread = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            let _registry = RegistryLock::acquire(&data).unwrap();
+            clear_last_session_if_at(&marker_worker, "A").unwrap();
+        });
+        waiting.recv().unwrap();
+        set_last_session_at(&marker, "B").unwrap();
+        drop(held);
+        marker_thread.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "B");
+
+        let recent_path = dir.path().join("recent.json");
+        let first = Recent {
+            place: Place::Local(PathBuf::from("first")),
+            used: 1,
+        };
+        write_recent_at(&recent_path, std::slice::from_ref(&first)).unwrap();
+        let held = RegistryLock::acquire(dir.path()).unwrap();
+        let data = dir.path().to_path_buf();
+        let recent_worker = recent_path.clone();
+        let second = Recent {
+            place: Place::Local(PathBuf::from("second")),
+            used: 2,
+        };
+        let thread = std::thread::spawn(move || {
+            let _registry = RegistryLock::acquire(&data).unwrap();
+            let mut list = read_recent_at(&recent_worker).unwrap();
+            list.push(second);
+            write_recent_at(&recent_worker, &list).unwrap();
+        });
+        let mut current = read_recent_at(&recent_path).unwrap();
+        current.push(Recent {
+            place: Place::Local(PathBuf::from("third")),
+            used: 3,
+        });
+        write_recent_at(&recent_path, &current).unwrap();
+        drop(held);
+        thread.join().unwrap();
+        let final_list = read_recent_at(&recent_path).unwrap();
+        assert_eq!(final_list.len(), 3);
+        assert!(final_list.iter().any(|entry| entry.place == first.place));
+    }
+
+    #[test]
     fn the_picker_filters_its_rows() {
         let state = PickerState {
             choices: vec![
@@ -865,6 +2011,7 @@ mod tests {
                         root: "/srv/app".into(),
                     },
                     current: false,
+                    metadata: None,
                 },
             ],
             ..PickerState::default()

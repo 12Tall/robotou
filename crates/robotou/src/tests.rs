@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -486,7 +486,41 @@ fn save_without_a_new_name_refuses_while_saving_is_off() {
         .unwrap_err();
     assert!(same.to_string().contains("not saving over"));
     assert!(app.execute("session.save", vec!["../bad".into()]).is_err());
+    assert!(app
+        .execute("session.save", vec!["folder-reserved".into()])
+        .is_err());
+    assert!(app
+        .execute("session.save", vec!["FOLDER-reserved".into()])
+        .is_err());
     assert!(!app.persist, "a refused or invalid name leaves saving off");
+}
+
+#[test]
+fn session_commands_validate_names_and_confirm_deletion() {
+    let mut app = App::new_default();
+    assert!(app
+        .execute("session.new", vec!["folder-reserved".into()])
+        .is_err());
+    assert!(app
+        .execute(
+            "session.rename",
+            vec!["default".into(), "../invalid".into()]
+        )
+        .is_err());
+    let active = app
+        .execute("session.delete", vec!["default".into()])
+        .unwrap_err();
+    assert!(active.to_string().contains("cannot be deleted"));
+
+    app.session_before_host = Some("parked".into());
+    let parked = app
+        .execute("session.delete", vec!["parked".into()])
+        .unwrap_err();
+    assert!(parked.to_string().contains("cannot be deleted"));
+
+    app.execute("session.delete", vec!["another".into()])
+        .unwrap();
+    assert!(crate::confirm::asked(&app).contains("Delete session another?"));
 }
 
 #[test]
@@ -3443,15 +3477,19 @@ fn alt_o_opens_the_workspace_picker_and_open_folder_asks_for_one() {
         panic!("no picker: {:?}", app.mode.label());
     };
     let labels: Vec<String> = state.choices.iter().map(|c| c.label()).collect();
-    assert_eq!(labels[0], "🗀 Open folder…");
-    assert_eq!(labels[1], "⇄ Connect to host…");
+    assert_eq!(labels[0], "◆ Save session as…");
+    assert_eq!(labels[1], "＋ New session…");
+    assert_eq!(labels[2], "🗀 Open folder…");
+    assert_eq!(labels[3], "⇄ Connect to host…");
     assert!(
-        labels.iter().any(|l| l.contains(" (open)  ")),
+        labels.iter().any(|l| l.contains(" (open)  ·")),
         "the open workspace is listed: {labels:?}"
     );
     let text = screen(&mut app);
     assert!(text.contains("Open a workspace"), "{text}");
-    // Enter on the first row: the command line, ready for a folder next to this one.
+    // Enter on Open folder: the command line, ready for a folder next to this one.
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     let text = bar_text(&app);
     assert!(text.starts_with(">workspace open "), "{text}");
@@ -3486,13 +3524,16 @@ fn workspace_open_switches_to_the_folders_own_session() {
         vec![there.dir.to_string_lossy().into_owned()],
     )
     .unwrap();
-    let to = app.switch_to.clone().expect("switches");
+    let to = app.switch_to.as_ref().expect("switches");
     let folder = std::fs::canonicalize(&there.dir).unwrap();
     assert_eq!(
         to.session,
         crate::workspaces::session_for_folder(to.folder.as_deref().unwrap())
     );
-    assert_eq!(std::fs::canonicalize(to.folder.unwrap()).unwrap(), folder);
+    assert_eq!(
+        std::fs::canonicalize(to.folder.as_ref().unwrap()).unwrap(),
+        folder
+    );
     assert!(app.quit, "the main loop starts the folder");
 }
 
@@ -3547,8 +3588,12 @@ fn enter_on_parent_asks_cancel_is_chosen_first_and_y_goes_ahead() {
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
     assert_eq!(
-        app.switch_to.and_then(|switch| switch.folder),
-        Some(real_path(parent.path()))
+        app.switch_to
+            .as_ref()
+            .and_then(|switch| switch.folder.clone()),
+        Some(real_path(parent.path())),
+        "status: {:?}",
+        status_text(&app)
     );
 }
 
@@ -3691,6 +3736,114 @@ fn quit_from_the_menu_asks_and_the_box_answers_by_key_or_mouse() {
     }
 }
 
+fn picker_metadata(name: &str) -> crate::workspaces::SessionMetadata {
+    crate::workspaces::SessionMetadata {
+        name: name.into(),
+        saved_unix_secs: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+        pane_count: 4,
+        file_count: 2,
+        local_root: None,
+        missing_local_root: false,
+        remote_target: Some("dev".into()),
+        remote_root: Some("/日".into()),
+    }
+}
+
+#[test]
+fn workspace_picker_renders_session_metadata_and_quick_actions() {
+    let mut app = App::new_default();
+    let mut missing = picker_metadata("missing");
+    missing.local_root = Some(PathBuf::from("missing-folder"));
+    missing.missing_local_root = true;
+    missing.remote_target = None;
+    missing.remote_root = None;
+    app.mode = Mode::Workspaces(crate::workspaces::PickerState {
+        choices: vec![
+            crate::workspaces::Choice::SaveSessionAs,
+            crate::workspaces::Choice::NewSession,
+            crate::workspaces::Choice::Session {
+                name: "work".into(),
+                open: true,
+                metadata: Some(picker_metadata("work")),
+            },
+            crate::workspaces::Choice::Session {
+                name: "missing".into(),
+                open: false,
+                metadata: Some(missing),
+            },
+        ],
+        ..Default::default()
+    });
+    let (rows, _) = screen_rows(&mut app);
+    let screen = rows.join("\n");
+    assert!(screen.contains("Save session as…"), "{screen}");
+    assert!(screen.contains("New session…"), "{screen}");
+    assert!(screen.contains("(open)"), "{screen}");
+    assert!(screen.contains("4 panes · 2 files"), "{screen}");
+    assert!(screen.contains("⇄ dev:/"), "{screen}");
+    assert!(screen.contains('日'), "{screen}");
+    assert!(screen.contains("[missing] missing-folder"), "{screen}");
+
+    let mut terminal = Terminal::new(TestBackend::new(32, 10)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    assert_eq!(terminal.backend().buffer().area.width, 32);
+}
+
+#[test]
+fn workspace_picker_keys_run_quick_actions_rename_and_delete_confirmation() {
+    let mut app = App::new_default();
+    app.mode = Mode::Workspaces(crate::workspaces::PickerState {
+        choices: vec![crate::workspaces::Choice::SaveSessionAs],
+        ..Default::default()
+    });
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(palette(&app).text(), ">session save ");
+
+    app.mode = Mode::Workspaces(crate::workspaces::PickerState {
+        choices: vec![crate::workspaces::Choice::NewSession],
+        ..Default::default()
+    });
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(palette(&app).text(), ">session new ");
+
+    let session = crate::workspaces::Choice::Session {
+        name: "team-work".into(),
+        open: false,
+        metadata: Some(picker_metadata("team-work")),
+    };
+    app.mode = Mode::Workspaces(crate::workspaces::PickerState {
+        choices: vec![session.clone()],
+        ..Default::default()
+    });
+    press(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    assert_eq!(palette(&app).text(), ">session rename team-work ");
+
+    app.mode = Mode::Workspaces(crate::workspaces::PickerState {
+        choices: vec![session],
+        ..Default::default()
+    });
+    press(&mut app, KeyCode::Delete, KeyModifiers::NONE);
+    let asked = crate::confirm::asked(&app);
+    assert!(asked.contains("Delete session team-work?"), "{asked}");
+    assert!(asked.contains("permanently deleted"), "{asked}");
+}
+
+#[test]
+fn status_bar_shows_only_named_session_badges() {
+    let mut app = App::new_default();
+    app.persist = true;
+    app.session_name = "team-ja".into();
+    let (rows, _) = screen_rows(&mut app);
+    assert!(rows[28].contains("◆ team-ja"), "{}", rows[28]);
+
+    app.session_name = "folder-project-12345678".into();
+    let (rows, _) = screen_rows(&mut app);
+    assert!(!rows[28].contains('◆'), "{}", rows[28]);
+}
+
 #[test]
 fn a_workspace_switch_asks_and_the_box_answers_by_key_or_mouse() {
     for by_mouse in [false, true] {
@@ -3708,6 +3861,7 @@ fn a_workspace_switch_asks_and_the_box_answers_by_key_or_mouse() {
         let choice = crate::workspaces::Choice::Recent {
             place: crate::workspaces::Place::Local(other.clone()),
             current: false,
+            metadata: None,
         };
         app.mode = Mode::Workspaces(crate::workspaces::PickerState {
             choices: vec![choice.clone()],
@@ -3737,6 +3891,31 @@ fn a_workspace_switch_asks_and_the_box_answers_by_key_or_mouse() {
 }
 
 #[test]
+fn a_failed_session_save_keeps_the_current_workspace_running() {
+    let root = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let mut app = App::new_with_root(root.path());
+    app.persist = true;
+    app.session_name = "../cannot-save".into();
+    let active = app.ws.active;
+    let pane_count = app.panes.len();
+    app.switch_workspace(crate::workspaces::Switch {
+        session: "next".into(),
+        lock: None,
+        folder: Some(other.path().to_path_buf()),
+        fresh: true,
+        select: None,
+    });
+    assert!(!app.quit);
+    assert!(app.switch_to.is_none());
+    assert_eq!(app.ws.active, active);
+    assert_eq!(app.panes.len(), pane_count);
+    assert!(status_text(&app)
+        .unwrap_or_default()
+        .contains("could not be saved"));
+}
+
+#[test]
 fn quit_and_workspace_switch_questions_do_not_confirm_each_other() {
     let parent = tempfile::tempdir().unwrap();
     let child = parent.path().join("child");
@@ -3752,6 +3931,7 @@ fn quit_and_workspace_switch_questions_do_not_confirm_each_other() {
     let choice = crate::workspaces::Choice::Recent {
         place: crate::workspaces::Place::Local(other),
         current: false,
+        metadata: None,
     };
     app.mode = Mode::Workspaces(crate::workspaces::PickerState {
         choices: vec![choice.clone()],
