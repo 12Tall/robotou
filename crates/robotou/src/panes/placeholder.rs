@@ -28,7 +28,7 @@ impl PlaceholderPane {
         }
     }
 
-    /// A missing/disabled add-on page that losslessly retains its non-secret session state.
+    /// A missing/disabled add-on page that retains the parsed non-secret session state.
     pub fn unavailable_addon(
         kind: PaneKind,
         title: impl Into<String>,

@@ -1,6 +1,6 @@
 //! Settings are draft text until validated save; never hot-reload runtime configuration.
 pub(crate) mod form;
-mod storage;
+pub(crate) mod storage;
 #[cfg(test)]
 mod tests;
 pub(crate) mod wizard;
@@ -104,7 +104,7 @@ impl SettingsPane {
         name: &str,
         ctx: &mut Ctx,
     ) -> Result<()> {
-        self.change_setting(change, name)?;
+        self.change_setting(change, name, ctx)?;
         self.notify_ui_reload(ctx);
         Ok(())
     }
@@ -135,7 +135,7 @@ impl SettingsPane {
     }
 
     /// Makes a change from the form: config.toml as on disk with the change, checked, saved.
-    fn change_setting(&mut self, change: form::Change, name: &str) -> Result<()> {
+    fn change_setting(&mut self, change: form::Change, name: &str, ctx: &mut Ctx) -> Result<()> {
         if self
             .document
             .as_ref()
@@ -163,7 +163,8 @@ impl SettingsPane {
         }
         if updated != text {
             document.save(&updated)?;
-            self.restart_required = true;
+            self.restart_required |=
+                change.addon().is_none() || change.addon_enabled() == Some(false);
         }
         if self
             .document
@@ -174,7 +175,20 @@ impl SettingsPane {
             self.help = true;
         }
         self.form.reload(&updated);
+        if change.addon().is_some() {
+            ctx.run("addons.configure", vec![updated.clone()]);
+        }
+        let display_name = if change.addon().is_some() {
+            tr(name).to_string()
+        } else {
+            name.to_string()
+        };
         self.message = match &change {
+            _ if change.addon_enabled() == Some(false) => t!(
+                "Saved {name}. Restart robotou to turn this add-on off; running panes and services are unchanged.",
+                name = display_name
+            ),
+            _ if change.addon().is_some() => t!("Saved {name}.", name = display_name),
             form::Change::AddMcp(_) => {
                 self.form.select(&format!("mcp.{name}.enabled"));
                 t!(

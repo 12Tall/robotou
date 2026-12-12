@@ -17,11 +17,11 @@ fn session(root: &std::path::Path) -> SessionFile {
     let id = ws.tabs[0].layout.pane_ids()[0];
     SessionFile::capture(
         &ws,
-        vec![PaneRecord {
+        vec![PaneRecord::new(
             id,
-            kind: PaneKind::Files,
-            state: serde_json::json!({ "root": root.to_string_lossy() }),
-        }],
+            PaneKind::Files,
+            serde_json::json!({ "root": root.to_string_lossy() }),
+        )],
     )
 }
 

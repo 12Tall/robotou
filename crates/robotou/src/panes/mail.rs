@@ -888,6 +888,16 @@ fn safe_file_name(name: &str) -> String {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static CONSTRUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn constructions() -> usize {
+    CONSTRUCTIONS.with(std::cell::Cell::get)
+}
+
 impl MailPane {
     pub fn new() -> Self {
         // The app's tests never open the user's vault (nor ask the system for its passphrase).
@@ -899,6 +909,8 @@ impl MailPane {
     }
 
     pub fn with(path: Option<PathBuf>, cost: Cost, clipboard: Clipboard) -> Self {
+        #[cfg(test)]
+        CONSTRUCTIONS.with(|count| count.set(count.get() + 1));
         let (renewed_tx, renewed_rx) = channel();
         let mut pane = Self {
             part: Part::Whole,

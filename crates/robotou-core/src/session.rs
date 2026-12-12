@@ -5,7 +5,10 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::{Deserialize, Serialize};
+use serde::de::{MapAccess, Visitor};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::value::RawValue;
 use thiserror::Error;
 
 use crate::layout::Layout;
@@ -30,15 +33,136 @@ pub enum SessionError {
 }
 
 /// The saved state of one pane: its id, kind and whatever the pane chooses to store.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// For records read from JSON, the JSON text of `state` and of unknown future field values is
+/// retained verbatim. The host owns and may normalize the record object itself (field spacing,
+/// known-field order, and escaping of field names); only those JSON values are opaque bytes.
+#[derive(Debug, Clone)]
 pub struct PaneRecord {
     /// Pane id, matching the layout.
     pub id: PaneId,
     /// What kind of pane to recreate.
     pub kind: PaneKind,
     /// Pane-specific state (see `Pane::save_state`).
-    #[serde(default)]
     pub state: serde_json::Value,
+    raw_state: Option<Box<RawValue>>,
+    future_fields: Vec<(String, Box<RawValue>)>,
+}
+
+impl PartialEq for PaneRecord {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.kind == other.kind
+            && self.state == other.state
+            && self.future_fields.len() == other.future_fields.len()
+            && self.future_fields.iter().zip(&other.future_fields).all(
+                |((left_name, left), (right_name, right))| {
+                    left_name == right_name && left.get() == right.get()
+                },
+            )
+    }
+}
+
+impl PaneRecord {
+    /// Makes a host-owned record whose state will be serialized normally.
+    pub fn new(id: PaneId, kind: PaneKind, state: serde_json::Value) -> Self {
+        Self {
+            id,
+            kind,
+            state,
+            raw_state: None,
+            future_fields: Vec::new(),
+        }
+    }
+
+    /// Whether this record retains opaque JSON bytes loaded from a session.
+    pub fn has_opaque_json(&self) -> bool {
+        self.raw_state.is_some() || !self.future_fields.is_empty()
+    }
+}
+
+impl Serialize for PaneRecord {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(3 + self.future_fields.len()))?;
+        map.serialize_entry("id", &self.id)?;
+        map.serialize_entry("kind", &self.kind)?;
+        if let Some(raw) = &self.raw_state {
+            map.serialize_entry("state", raw)?;
+        } else {
+            map.serialize_entry("state", &self.state)?;
+        }
+        for (name, value) in &self.future_fields {
+            map.serialize_entry(name, value)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for PaneRecord {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct PaneRecordVisitor;
+
+        impl<'de> Visitor<'de> for PaneRecordVisitor {
+            type Value = PaneRecord;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a pane record")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut id = None;
+                let mut kind = None;
+                let mut raw_state: Option<Box<RawValue>> = None;
+                let mut future_fields = Vec::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    match name.as_str() {
+                        "id" => {
+                            if id.is_some() {
+                                return Err(serde::de::Error::duplicate_field("id"));
+                            }
+                            id = Some(map.next_value()?);
+                        }
+                        "kind" => {
+                            if kind.is_some() {
+                                return Err(serde::de::Error::duplicate_field("kind"));
+                            }
+                            kind = Some(map.next_value()?);
+                        }
+                        "state" => {
+                            if raw_state.is_some() {
+                                return Err(serde::de::Error::duplicate_field("state"));
+                            }
+                            raw_state = Some(map.next_value()?);
+                        }
+                        _ => future_fields.push((name, map.next_value()?)),
+                    }
+                }
+                let raw_state = raw_state.unwrap_or_else(|| {
+                    RawValue::from_string("null".into()).expect("valid null JSON")
+                });
+                let state =
+                    serde_json::from_str(raw_state.get()).map_err(serde::de::Error::custom)?;
+                Ok(PaneRecord {
+                    id: id.ok_or_else(|| serde::de::Error::missing_field("id"))?,
+                    kind: kind.ok_or_else(|| serde::de::Error::missing_field("kind"))?,
+                    state,
+                    raw_state: Some(raw_state),
+                    future_fields,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(PaneRecordVisitor)
+    }
 }
 
 /// A saved session: workspace layout plus pane records.
@@ -71,11 +195,101 @@ pub struct SessionFile {
 }
 
 /// A launcher's box as saved: its name (`db`), its layout and its focused pane.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Unknown future field values loaded from JSON are retained verbatim.
+#[derive(Debug, Clone)]
 pub struct BoxRecord {
     pub name: String,
     pub layout: Layout,
     pub focus: PaneId,
+    future_fields: Vec<(String, Box<RawValue>)>,
+}
+
+impl BoxRecord {
+    pub fn new(name: String, layout: Layout, focus: PaneId) -> Self {
+        Self {
+            name,
+            layout,
+            focus,
+            future_fields: Vec::new(),
+        }
+    }
+
+    pub fn has_opaque_json(&self) -> bool {
+        !self.future_fields.is_empty()
+    }
+}
+
+impl PartialEq for BoxRecord {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.layout == other.layout
+            && self.focus == other.focus
+            && self.future_fields.len() == other.future_fields.len()
+            && self.future_fields.iter().zip(&other.future_fields).all(
+                |((left_name, left), (right_name, right))| {
+                    left_name == right_name && left.get() == right.get()
+                },
+            )
+    }
+}
+
+impl Serialize for BoxRecord {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(3 + self.future_fields.len()))?;
+        map.serialize_entry("name", &self.name)?;
+        map.serialize_entry("layout", &self.layout)?;
+        map.serialize_entry("focus", &self.focus)?;
+        for (name, value) in &self.future_fields {
+            map.serialize_entry(name, value)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for BoxRecord {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct BoxRecordVisitor;
+
+        impl<'de> Visitor<'de> for BoxRecordVisitor {
+            type Value = BoxRecord;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a launcher box record")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut name = None;
+                let mut layout = None;
+                let mut focus = None;
+                let mut future_fields = Vec::new();
+                while let Some(field) = map.next_key::<String>()? {
+                    match field.as_str() {
+                        "name" => name = Some(map.next_value()?),
+                        "layout" => layout = Some(map.next_value()?),
+                        "focus" => focus = Some(map.next_value()?),
+                        _ => future_fields.push((field, map.next_value()?)),
+                    }
+                }
+                Ok(BoxRecord {
+                    name: name.ok_or_else(|| serde::de::Error::missing_field("name"))?,
+                    layout: layout.ok_or_else(|| serde::de::Error::missing_field("layout"))?,
+                    focus: focus.ok_or_else(|| serde::de::Error::missing_field("focus"))?,
+                    future_fields,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(BoxRecordVisitor)
+    }
 }
 
 /// A remote workspace to open again at start: what `remote open <target> <root>` opens, and the
@@ -251,16 +465,16 @@ mod tests {
         ws.tabs[0].docks.agent = false;
         ws.active = 1;
         let panes = vec![
-            PaneRecord {
-                id: first,
-                kind: PaneKind::Editor,
-                state: serde_json::json!({ "path": "src/main.rs", "cursor": [3, 4] }),
-            },
-            PaneRecord {
-                id: extra,
-                kind: PaneKind::Placeholder("sql".into()),
-                state: serde_json::Value::Null,
-            },
+            PaneRecord::new(
+                first,
+                PaneKind::Editor,
+                serde_json::json!({ "path": "src/main.rs", "cursor": [3, 4] }),
+            ),
+            PaneRecord::new(
+                extra,
+                PaneKind::Placeholder("sql".into()),
+                serde_json::Value::Null,
+            ),
         ];
         SessionFile::capture(&ws, panes)
     }

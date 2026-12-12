@@ -670,6 +670,7 @@ fn main() -> Result<()> {
     term_setup::install_panic_hook();
     update::clean_up();
     let mut fresh = next.fresh;
+    let mut initial_start = true;
     let (mut terminal, guard) = term_setup::enter()?;
     let mut detached = false;
     // Each workspace runs until it quits, or switches to another (`workspace open`, the picker).
@@ -689,11 +690,22 @@ fn main() -> Result<()> {
                 Err(error) => break Err(error),
             },
         };
-        let mut app = if initial_remote.is_some() {
-            persist::start_without_reopen(&next.session, fresh, local_link.clone(), Some(lock))
-        } else {
-            persist::start(&next.session, fresh, local_link.clone(), Some(lock))
+        let mut app = match (initial_start, initial_remote.is_some()) {
+            (true, true) => {
+                persist::start_without_reopen(&next.session, fresh, local_link.clone(), Some(lock))
+            }
+            (true, false) => persist::start(&next.session, fresh, local_link.clone(), Some(lock)),
+            (false, true) => persist::start_workspace_without_reopen(
+                &next.session,
+                fresh,
+                local_link.clone(),
+                Some(lock),
+            ),
+            (false, false) => {
+                persist::start_workspace(&next.session, fresh, local_link.clone(), Some(lock))
+            }
         };
+        initial_start = false;
         if let Some((target, root)) = initial_remote.take() {
             app.remote_open_at(&target, Some(root));
         }

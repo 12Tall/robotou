@@ -78,6 +78,8 @@ pub enum Button {
     TestMcp(String),
     /// Removes this MCP server, on the second ask.
     RemoveMcp(String),
+    /// Opens an add-on-owned settings contribution through the registry host.
+    AddonSettings { addon: String, view: String },
 }
 
 impl Button {
@@ -124,6 +126,29 @@ impl Change {
                 _ => None,
             },
             Change::AddMcp(words) => words.first().map(String::as_str),
+            _ => None,
+        }
+    }
+
+    pub fn addon(&self) -> Option<&str> {
+        match self {
+            Change::Set(at, _) | Change::Remove(at) => match &at[..] {
+                [Seg::Key(addons), Seg::Key(id), Seg::Key(enabled)]
+                    if addons == "addons" && enabled == "enabled" =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn addon_enabled(&self) -> Option<bool> {
+        self.addon()?;
+        match self {
+            Change::Set(_, value) => value.as_bool(),
+            Change::Remove(_) => Some(false),
             _ => None,
         }
     }
@@ -714,6 +739,9 @@ impl Form {
             Some(Row::Button(_, _, Button::TestMcp(name))) => {
                 Outcome::Run("plugins.test_mcp", vec![name])
             }
+            Some(Row::Button(_, _, Button::AddonSettings { addon, view })) => {
+                Outcome::Run("addon.settings", vec![addon, view])
+            }
             Some(Row::Button(_, _, Button::RemoveMcp(name))) => {
                 if !std::mem::replace(&mut self.armed, true) {
                     return Outcome::None;
@@ -1020,7 +1048,7 @@ fn field_line(
     let mut spans = vec![Span::styled(
         format!(
             " {}",
-            pad(&fit(&field.label, LABEL_WIDTH - 2), LABEL_WIDTH - 1)
+            pad(&fit(tr(&field.label), LABEL_WIDTH - 2), LABEL_WIDTH - 1)
         ),
         label_style,
     )];
@@ -1364,6 +1392,31 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
         }));
     }
 
+    out.push(Row::Heading("Add-ons"));
+    for descriptor in crate::addons::descriptors() {
+        let enabled_path = path(&["addons", descriptor.id.as_str(), "enabled"]);
+        let enabled = lookup(table, &enabled_path);
+        out.push(Row::Field(Field {
+            path: enabled_path,
+            label: descriptor.title.to_string(),
+            help: "Bundled add-on enabled for this profile",
+            control: Control::Toggle,
+            default: "false".into(),
+            value: enabled.map(shown),
+            on: enabled.and_then(toml::Value::as_bool).unwrap_or(false),
+        }));
+        for contribution in descriptor.settings {
+            out.push(Row::Button(
+                contribution.title,
+                String::new(),
+                Button::AddonSettings {
+                    addon: descriptor.id.to_string(),
+                    view: contribution.view.to_string(),
+                },
+            ));
+        }
+    }
+
     out.push(Row::Heading("Plugins"));
     out.push(Row::Button(
         "Plugins: list, enable, disable…",
@@ -1683,6 +1736,42 @@ mod tests {
             panic!()
         };
         assert!(names.iter().any(|n| n == "claude") && names.iter().any(|n| n == "ollama"));
+    }
+
+    #[test]
+    fn registered_addons_are_explicit_toggles_and_keep_unrelated_text() {
+        let form = Form::new("# mine\n[agent]\neffort = 'high'\n");
+        let mail = field(&form, "Mail");
+        assert!(!mail.on && mail.value.is_none());
+        let out = apply(
+            "# mine\n[agent]\neffort = 'high'\n",
+            &Change::Set(mail.path.clone(), Value::from(true)),
+        )
+        .unwrap();
+        assert!(out.starts_with("# mine\n"), "{out}");
+        assert!(out.contains("[addons.mail]\nenabled = true"), "{out}");
+        assert!(field(&Form::new(&out), "Mail").on);
+    }
+
+    #[test]
+    fn addon_descriptor_field_label_is_translated_when_rendered() {
+        let form = Form::new("[addons.mail]\nenabled = true\n");
+        let mail = field(&form, "Mail");
+        for (lang, translated) in [
+            (robotou_core::i18n::Lang::ZhCn, "邮件"),
+            (robotou_core::i18n::Lang::Ja, "メール"),
+        ] {
+            robotou_core::i18n::with_lang(lang, || {
+                let line = field_line(mail, false, false, None, 80);
+                let rendered: String = line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                assert!(rendered.contains(translated), "{rendered}");
+                assert!(!rendered.contains(" Mail "), "{rendered}");
+            });
+        }
     }
 
     #[test]

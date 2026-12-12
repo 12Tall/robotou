@@ -193,9 +193,9 @@ impl App {
                     self.toggle_modal(launcher);
                 }
             }
-            // Add-on launchers are resolved by the generic launcher host once rendered. None are
-            // rendered through this path until the Pass 02 UI move.
-            Some(Hit::AddonLauncher { .. }) => {}
+            Some(Hit::AddonLauncher { addon, launcher }) => {
+                self.toggle_addon_launcher(&addon, &launcher);
+            }
             Some(Hit::Backdrop) => self.close_modal(),
             Some(Hit::MainMenu) => self.open_main_menu((ev.column, ev.row + 1)),
             Some(Hit::Menu(index)) => self.open_menu(index),

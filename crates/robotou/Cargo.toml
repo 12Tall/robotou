@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = ["mail"]
-# Pass 01 registers the existing implementation; moving its code/dependency boundary is Pass 02.
+# Pass 01 routes the existing implementation through registration; its physical move is Pass 02.
 mail = []
 
 [[bin]]
