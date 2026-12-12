@@ -772,6 +772,8 @@ fn completion_executable(path: &Path, metadata: &std::fs::Metadata, extensions: 
     }
     #[cfg(not(unix))]
     {
+        // Windows has no executable bit: the extension list above decides.
+        let _ = metadata;
         true
     }
 }
