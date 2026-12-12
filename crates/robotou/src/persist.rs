@@ -497,10 +497,7 @@ pub fn preset_keymap(config_toml: &str) -> (Keymap, Option<String>) {
 
 /// The text of `config.toml` in the config directory, or an empty text when there is none.
 pub fn user_config_text() -> String {
-    robotou_core::config::config_path()
-        .filter(|path| path.exists())
-        .and_then(|path| fs::read_to_string(path).ok())
-        .unwrap_or_default()
+    robotou_core::config::user_config_text()
 }
 
 /// The language-server table: the defaults with the `[lsp.*]` tables of `config.toml` in the

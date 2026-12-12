@@ -3,7 +3,6 @@
 
 pub(crate) mod debug;
 mod list;
-pub mod mail;
 pub mod otp;
 pub mod placeholder;
 mod problems;
@@ -80,24 +79,39 @@ pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> 
 }
 
 pub(crate) fn addon_pane_has_factory(kind: &PaneKind) -> bool {
-    matches!(kind,
-        PaneKind::Addon { addon, view }
-            if addon.as_str() == "mail"
-                && crate::addons::is_enabled("mail")
-                && matches!(view.as_str(), "main" | "panel")
-    )
+    cfg!(feature = "mail")
+        && matches!(kind,
+            PaneKind::Addon { addon, view }
+                if addon.as_str() == "mail"
+                    && crate::addons::is_enabled("mail")
+                    && matches!(view.as_str(), "main" | "panel")
+        )
 }
 
 fn make_addon_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> {
     if addon_pane_has_factory(kind) {
-        let PaneKind::Addon { view, .. } = kind else {
-            unreachable!("checked add-on pane kind")
-        };
-        return match view.as_str() {
-            "panel" => Box::new(mail::MailPane::panel()),
-            "main" => Box::new(mail::MailPane::from_state(state)),
-            _ => unreachable!("checked Mail view"),
-        };
+        #[cfg(feature = "mail")]
+        {
+            let PaneKind::Addon { view, .. } = kind else {
+                unreachable!("checked add-on pane kind")
+            };
+            #[cfg(not(test))]
+            return match view.as_str() {
+                "panel" => Box::new(robotou_mail_addon::tui::MailPane::panel()),
+                "main" => Box::new(robotou_mail_addon::tui::MailPane::from_state(state)),
+                _ => unreachable!("checked Mail view"),
+            };
+            #[cfg(test)]
+            return match view.as_str() {
+                "panel" => Box::new(robotou_mail_addon::tui::MailPane::panel_for_test()),
+                "main" => Box::new(robotou_mail_addon::tui::MailPane::from_state_for_test(
+                    state,
+                )),
+                _ => unreachable!("checked Mail view"),
+            };
+        }
+        #[cfg(not(feature = "mail"))]
+        unreachable!("Mail factories are unavailable without the Mail feature");
     }
     unavailable_addon(kind, state)
 }

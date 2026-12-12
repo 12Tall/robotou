@@ -3,7 +3,8 @@
 
   python3 -I assets/icon/make_icon.py   (needs Pillow)
 writes robotou-<size>.png and robotou.ico next to this script, and the copy of
-robotou.ico that the robotou crate embeds (crates/robotou/assets/robotou.ico).
+robotou.ico that robotou embeds (crates/robotou-core/assets/robotou.ico, shared by
+the binary's Windows resource and the File and Mail web pages).
 """
 import shutil
 import os
@@ -28,7 +29,8 @@ def main():
         images[n].save(os.path.join(HERE, f"robotou-{n}.png"), optimize=True)
     images[256].save(os.path.join(HERE, "robotou.ico"), sizes=[(n, n) for n in sizes],
                      append_images=[images[n] for n in sizes[:-1]])
-    embedded = os.path.join(HERE, "..", "..", "crates", "robotou", "assets", "robotou.ico")
+    embedded = os.path.join(HERE, "..", "..", "crates", "robotou-core", "assets", "robotou.ico")
+    os.makedirs(os.path.dirname(embedded), exist_ok=True)
     shutil.copyfile(os.path.join(HERE, "robotou.ico"), embedded)
 
 

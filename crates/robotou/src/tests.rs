@@ -1906,6 +1906,7 @@ fn root_ratio(app: &App) -> f32 {
 }
 
 /// The text of the first row of `buf` that contains `needle`, as the cell where it starts.
+#[cfg(feature = "mail")]
 fn find_text_after(buf: &Buffer, needle: &str, min_x: u16, min_y: u16) -> Option<(u16, u16)> {
     let area = buf.area;
     for y in min_y..area.height {
@@ -1923,6 +1924,7 @@ fn find_text_after(buf: &Buffer, needle: &str, min_x: u16, min_y: u16) -> Option
     None
 }
 
+#[cfg(feature = "mail")]
 fn find_text_from(buf: &Buffer, needle: &str, min_x: u16) -> Option<(u16, u16)> {
     let area = buf.area;
     for y in 0..area.height {
@@ -2379,8 +2381,9 @@ fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
         &robotou_core::PaneEvent::SubTab(1),
         &mut robotou_core::Ctx::new(),
     );
+    #[cfg(feature = "mail")]
     let (mail_read_app, mail_read_id) = app_with_center(Box::new(
-        crate::panes::mail::MailPane::reading_for_test("mail body\n".repeat(100)),
+        robotou_mail_addon::tui::MailPane::reading_for_test("mail body\n".repeat(100)),
     ));
 
     let (git_changes_app, git_changes_id) = app_with_center(Box::new(git_changes));
@@ -2397,9 +2400,9 @@ fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
         sessions_app,
         git_log_app,
         git_changes_app,
-        mail_read_app,
     ];
-    let cases = [
+    #[cfg_attr(not(feature = "mail"), allow(unused_mut))]
+    let mut cases = vec![
         ("files", 0, files_id, robotou_core::ScrollbarPart::Files),
         ("SQL tree", 1, sql_id, robotou_core::ScrollbarPart::SqlTree),
         (
@@ -2453,13 +2456,18 @@ fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
             git_changes_id,
             robotou_core::ScrollbarPart::GitChanges,
         ),
-        (
+    ];
+    // Only the Mail case needs the add-on; the other panes keep their coverage without it.
+    #[cfg(feature = "mail")]
+    {
+        apps.push(mail_read_app);
+        cases.push((
             "open mail message",
-            11,
+            apps.len() - 1,
             mail_read_id,
             robotou_core::ScrollbarPart::MailRead,
-        ),
-    ];
+        ));
+    }
     for &(name, app_index, id, part) in &cases {
         let app = &mut apps[app_index];
         let mut exact_transition = None;
@@ -2703,11 +2711,15 @@ fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
         ),
     ];
     assert!(excluded.iter().all(|(_, reason)| !reason.is_empty()));
-    let covered: std::collections::HashSet<_> = cases
+    #[cfg_attr(feature = "mail", allow(unused_mut))]
+    let mut covered: std::collections::HashSet<_> = cases
         .iter()
         .map(|(_, _, _, part)| *part)
         .chain(excluded.iter().map(|(part, _)| *part))
         .collect();
+    // Without the Mail add-on there is no Mail reader to exercise.
+    #[cfg(not(feature = "mail"))]
+    covered.insert(robotou_core::ScrollbarPart::MailRead);
     assert_eq!(
         covered,
         robotou_core::ScrollbarPart::ALL.into_iter().collect(),
@@ -4532,6 +4544,7 @@ fn addon_launcher_palette_menu_and_settings_use_the_same_descriptor() {
     )));
 }
 
+#[cfg(feature = "mail")]
 #[test]
 fn mail_off_toggle_keeps_dirty_composer_and_running_services_until_restart() {
     crate::addons::set_runtime_enabled("mail", true).unwrap();
@@ -4539,9 +4552,9 @@ fn mail_off_toggle_keeps_dirty_composer_and_running_services_until_restart() {
     let mail = app.docks.mail;
     app.panes.insert(
         mail,
-        Box::new(crate::panes::mail::MailPane::composing_for_test()),
+        Box::new(robotou_mail_addon::tui::MailPane::composing_for_test()),
     );
-    let constructions = crate::panes::mail::constructions();
+    let constructions = robotou_mail_addon::tui::constructions();
     assert_eq!(app.panes[&mail].unsaved_files(), ["new message"]);
 
     app.execute(
@@ -4549,7 +4562,7 @@ fn mail_off_toggle_keeps_dirty_composer_and_running_services_until_restart() {
         vec!["[addons.mail]\nenabled = true\n".into()],
     )
     .unwrap();
-    assert_eq!(crate::panes::mail::constructions(), constructions);
+    assert_eq!(robotou_mail_addon::tui::constructions(), constructions);
     assert_eq!(app.panes[&mail].unsaved_files(), ["new message"]);
 
     app.execute(
@@ -4559,7 +4572,7 @@ fn mail_off_toggle_keeps_dirty_composer_and_running_services_until_restart() {
     .unwrap();
 
     assert!(crate::addons::is_enabled("mail"));
-    assert_eq!(crate::panes::mail::constructions(), constructions);
+    assert_eq!(robotou_mail_addon::tui::constructions(), constructions);
     assert_eq!(app.panes[&mail].unsaved_files(), ["new message"]);
     assert_eq!(app.panes[&mail].kind(), PaneKind::Mail);
 }
@@ -4582,12 +4595,13 @@ fn addon_enable_prompts_translate_descriptor_display_text() {
     }
 }
 
+#[cfg(feature = "mail")]
 #[test]
 fn disabled_mail_uses_inert_opaque_panes_and_reenables_without_losing_state() {
     crate::addons::set_runtime_enabled("mail", false).unwrap();
-    let before = crate::panes::mail::constructions();
+    let before = robotou_mail_addon::tui::constructions();
     let mut app = App::new_default();
-    assert_eq!(crate::panes::mail::constructions(), before);
+    assert_eq!(robotou_mail_addon::tui::constructions(), before);
     assert_eq!(
         app.panes[&app.docks.mail].kind(),
         crate::addons::mail_kind("panel")
@@ -4604,7 +4618,7 @@ fn disabled_mail_uses_inert_opaque_panes_and_reenables_without_losing_state() {
         .unwrap()
         .run_command("mail.web", &[], &mut ctx));
     assert!(ctx.take_requests().is_empty());
-    assert_eq!(crate::panes::mail::constructions(), before);
+    assert_eq!(robotou_mail_addon::tui::constructions(), before);
 
     // OTP remains independent of Mail enablement.
     app.execute("otp.open", Vec::new()).unwrap();
@@ -4632,7 +4646,7 @@ fn mail_compatibility_migration_uses_real_isolated_start_save_restart_sequences(
         crate::addons::set_runtime_enabled("mail", false).unwrap();
         const SESSION: &str = "mail-migration";
         let config_path = robotou_core::config::config_path().unwrap();
-        let vault_path = crate::panes::mail::vault_path().unwrap();
+        let vault_path = robotou_mail_addon::tui::vault_path().unwrap();
         let write_config = |text: &str| {
             std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
             std::fs::write(&config_path, text).unwrap();
@@ -5605,6 +5619,7 @@ fn missing_mail_build_restores_legacy_records_as_inert_opaque_panes() {
     );
 }
 
+#[cfg(feature = "mail")]
 #[test]
 fn mail_modal_dispatches_f6_to_its_measured_regions_without_claiming_shift_f6() {
     let mut app = App::new_default();
@@ -5616,7 +5631,7 @@ fn mail_modal_dispatches_f6_to_its_measured_regions_without_claiming_shift_f6() 
     let mail = app.focused_id();
     app.panes.insert(
         mail,
-        Box::new(crate::panes::mail::MailPane::reading_for_test(
+        Box::new(robotou_mail_addon::tui::MailPane::reading_for_test(
             "reader body remains visible".into(),
         )),
     );
@@ -5643,6 +5658,7 @@ fn mail_modal_dispatches_f6_to_its_measured_regions_without_claiming_shift_f6() 
     );
 }
 
+#[cfg(feature = "mail")]
 #[test]
 fn mail_app_routes_paste_to_agent_without_touching_composer_or_reader() {
     let mut app = App::new_default();
@@ -5654,7 +5670,7 @@ fn mail_app_routes_paste_to_agent_without_touching_composer_or_reader() {
     let mail = app.focused_id();
     app.panes.insert(
         mail,
-        Box::new(crate::panes::mail::MailPane::composing_for_test()),
+        Box::new(robotou_mail_addon::tui::MailPane::composing_for_test()),
     );
     let before = screen_sized(&mut app, 180, 50);
     assert!(before.contains("Composer remains unchanged"), "{before}");
@@ -5668,7 +5684,7 @@ fn mail_app_routes_paste_to_agent_without_touching_composer_or_reader() {
 
     app.panes.insert(
         mail,
-        Box::new(crate::panes::mail::MailPane::reading_for_test(
+        Box::new(robotou_mail_addon::tui::MailPane::reading_for_test(
             "reader remains".into(),
         )),
     );
@@ -5680,6 +5696,7 @@ fn mail_app_routes_paste_to_agent_without_touching_composer_or_reader() {
     assert!(reader.contains("reader remains"), "{reader}");
 }
 
+#[cfg(feature = "mail")]
 #[test]
 fn mail_app_field_suggestions_use_pane_local_clicks() {
     let mut app = App::new_default();
@@ -5691,7 +5708,7 @@ fn mail_app_field_suggestions_use_pane_local_clicks() {
     let mail = app.focused_id();
     app.panes.insert(
         mail,
-        Box::new(crate::panes::mail::MailPane::composing_for_test()),
+        Box::new(robotou_mail_addon::tui::MailPane::composing_for_test()),
     );
     let base = draw_sized(&mut app, 180, 50);
     let min_x = app.pane_inner(mail).unwrap().x + 40;
@@ -5713,6 +5730,7 @@ fn mail_app_field_suggestions_use_pane_local_clicks() {
     assert!(!accepted.contains("kept@example.com"), "{accepted}");
 }
 
+#[cfg(feature = "mail")]
 #[test]
 fn mail_app_mouse_suggestion_does_not_edit_sending_composer() {
     let mut app = App::new_default();
@@ -5724,7 +5742,7 @@ fn mail_app_mouse_suggestion_does_not_edit_sending_composer() {
     let mail = app.focused_id();
     app.panes.insert(
         mail,
-        Box::new(crate::panes::mail::MailPane::sending_composer_for_test()),
+        Box::new(robotou_mail_addon::tui::MailPane::sending_composer_for_test()),
     );
     let shown = draw_sized(&mut app, 180, 50);
     let min_x = app.pane_inner(mail).unwrap().x + 40;
@@ -5746,6 +5764,7 @@ fn mail_app_mouse_suggestion_does_not_edit_sending_composer() {
     );
 }
 
+#[cfg(feature = "mail")]
 #[test]
 fn mail_modal_mouse_uses_pane_local_geometry_before_and_after_resize() {
     let mut app = App::new_default();
@@ -5757,7 +5776,7 @@ fn mail_modal_mouse_uses_pane_local_geometry_before_and_after_resize() {
     let mail = app.focused_id();
     app.panes.insert(
         mail,
-        Box::new(crate::panes::mail::MailPane::reading_for_test(
+        Box::new(robotou_mail_addon::tui::MailPane::reading_for_test(
             "reader".into(),
         )),
     );
@@ -5799,6 +5818,7 @@ fn mail_modal_mouse_uses_pane_local_geometry_before_and_after_resize() {
         .contains(ratatui::style::Modifier::REVERSED));
 }
 
+#[cfg(feature = "mail")]
 #[test]
 fn mail_app_cjk_agent_controls_click_their_visible_display_cells() {
     robotou_core::i18n::with_lang(robotou_core::i18n::Lang::ZhCn, || {
@@ -5812,7 +5832,7 @@ fn mail_app_cjk_agent_controls_click_their_visible_display_cells() {
             let mail = app.focused_id();
             app.panes.insert(
                 mail,
-                Box::new(crate::panes::mail::MailPane::agent_controls_for_test()),
+                Box::new(robotou_mail_addon::tui::MailPane::agent_controls_for_test()),
             );
             app
         };
@@ -5841,6 +5861,7 @@ fn mail_app_cjk_agent_controls_click_their_visible_display_cells() {
     });
 }
 
+#[cfg(feature = "mail")]
 #[test]
 fn mail_app_compact_selector_and_hidden_hints_keep_questions_visible() {
     let mut app = App::new_default();
@@ -5853,7 +5874,7 @@ fn mail_app_compact_selector_and_hidden_hints_keep_questions_visible() {
     let mail = app.focused_id();
     app.panes.insert(
         mail,
-        Box::new(crate::panes::mail::MailPane::reading_for_test(
+        Box::new(robotou_mail_addon::tui::MailPane::reading_for_test(
             "reader".into(),
         )),
     );

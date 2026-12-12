@@ -45,6 +45,15 @@ pub fn data_dir() -> Option<PathBuf> {
 pub fn config_path() -> Option<PathBuf> {
     config_dir().map(|p| p.join("config.toml"))
 }
+
+/// The text of `config.toml`, or empty text when it does not exist or cannot be read.
+pub fn user_config_text() -> String {
+    config_path()
+        .filter(|path| path.exists())
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default()
+}
+
 pub fn keymap_path() -> Option<PathBuf> {
     config_dir().map(|p| p.join("keymap.toml"))
 }

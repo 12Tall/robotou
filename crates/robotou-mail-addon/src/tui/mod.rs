@@ -3,7 +3,7 @@
 //!
 //! The accounts and their passwords or tokens are kept in a sealed vault
 //! (`<data dir>/mail/accounts.json`, see `robotou_mail::vault`) with the 2FA tab's passphrase,
-//! asked once per run or remembered (see `crate::remember`); the tab locks again after
+//! asked once per run or remembered through `robotou-vault`; the tab locks again after
 //! [`AUTO_LOCK`] without genuine shared Mail/OTP/Web activity (deferred while a Mail Agent task
 //! owns an activity lease), or with `L`. Each account's network work runs on its own thread
 //! (`robotou_mail::Worker`).
@@ -48,7 +48,7 @@ use zeroize::Zeroizing;
 
 use self::agent_panel::{AgentPanelAction, MailAgentPanel};
 use self::fields::{Field, Form, FormField};
-use super::list::{
+use robotou_core::list::{
     enter, render_rows, render_text, rows_from, set_first, ListCursor, ListMouse, WHEEL_STEP,
 };
 
@@ -66,7 +66,7 @@ const SIGN_IN_WAIT: Duration = Duration::from_secs(5 * 60);
 
 /// The vault file under the data dir.
 pub fn vault_path() -> Option<PathBuf> {
-    robotou_core::config::data_dir().map(|d| d.join("mail").join("accounts.json"))
+    robotou_vault::mail_vault_path()
 }
 
 /// Opens `url` in the system's browser; false when there is no way to.
@@ -117,7 +117,7 @@ const STARTTLS: &str = "STARTTLS";
 const PLAIN: &str = "plain (this machine only)";
 
 /// Text the tab draws through `tr` without a literal at the call: form labels and choices.
-#[cfg(test)]
+#[doc(hidden)]
 pub fn texts() -> Vec<&'static str> {
     vec![
         ADDRESS,
@@ -765,9 +765,9 @@ pub struct MailPane {
     /// The token endpoints of sign-ins (replaced in tests).
     endpoints: fn(Provider) -> oauth::Endpoints,
     /// Loopback Web Mail server, kept alive while the vault remains unlocked.
-    web_server: Option<crate::mail_web::MailWebServer>,
+    web_server: Option<crate::web::MailWebServer>,
     /// Suspended Web Agent approval retained until replacement server startup succeeds.
-    parked_web_agent: Option<crate::mail_agent::MailAgentSession>,
+    parked_web_agent: Option<crate::agent::MailAgentSession>,
     #[cfg(test)]
     fail_web_start: bool,
     #[cfg(test)]
@@ -776,7 +776,7 @@ pub struct MailPane {
     before_web_restore: fn(&Arc<Keyring>),
     /// GUI detector and browser launcher hooks, replaced by tests so they never spawn programs.
     detect_gui: fn() -> bool,
-    launch_web: fn(&str) -> crate::mail_web::LaunchMode,
+    launch_web: fn(&str) -> crate::web::LaunchMode,
     /// Channel receiving OAuth2-refreshed account snapshots from `WorkerMailBackend` instances.
     renewed_tx: std::sync::mpsc::Sender<Account>,
     renewed_rx: Receiver<Account>,
@@ -785,7 +785,7 @@ pub struct MailPane {
     /// Exact rectangles measured during the last Whole render, used for mouse routing.
     whole_layout: WholeLayout,
     /// Non-sensitive Agent mutation outcomes retained when private open state is discarded.
-    agent_outcomes: crate::mail_agent::MutationOutcomeTracker,
+    agent_outcomes: crate::agent::MutationOutcomeTracker,
     /// A waiting confirmation survives locking without retaining unlocked mailbox workers.
     parked_agent: Option<MailAgentPanel>,
 }
@@ -888,13 +888,12 @@ fn safe_file_name(name: &str) -> String {
     }
 }
 
-#[cfg(test)]
 thread_local! {
     static CONSTRUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
-pub(crate) fn constructions() -> usize {
+#[doc(hidden)]
+pub fn constructions() -> usize {
     CONSTRUCTIONS.with(std::cell::Cell::get)
 }
 
@@ -905,11 +904,10 @@ impl MailPane {
             return Self::with(None, Cost::MIN, Clipboard::internal_only());
         }
         Self::with(vault_path(), Cost::MODERATE, Clipboard::new())
-            .sharing(Keyring::shared(), super::otp::vault_path())
+            .sharing(Keyring::shared(), robotou_vault::otp_vault_path())
     }
 
     pub fn with(path: Option<PathBuf>, cost: Cost, clipboard: Clipboard) -> Self {
-        #[cfg(test)]
         CONSTRUCTIONS.with(|count| count.set(count.get() + 1));
         let (renewed_tx, renewed_rx) = channel();
         let mut pane = Self {
@@ -942,25 +940,25 @@ impl MailPane {
             detect_gui: if cfg!(test) {
                 || false
             } else {
-                crate::mail_web::detect_gui_available
+                crate::web::detect_gui_available
             },
             launch_web: if cfg!(test) {
-                |_| crate::mail_web::LaunchMode::Unavailable("disabled in tests".into())
+                |_| crate::web::LaunchMode::Unavailable("disabled in tests".into())
             } else {
-                crate::mail_web::launch_mail_window
+                crate::web::launch_mail_window
             },
             renewed_tx,
             renewed_rx,
             region: MailRegion::List,
             whole_layout: WholeLayout::default(),
-            agent_outcomes: crate::mail_agent::MutationOutcomeTracker::default(),
+            agent_outcomes: crate::agent::MutationOutcomeTracker::default(),
             parked_agent: None,
         };
         pane.state = pane.start();
         pane
     }
 
-    fn account_renewed_callback(&self) -> crate::mail_agent::AccountRenewedCallback {
+    fn account_renewed_callback(&self) -> crate::agent::AccountRenewedCallback {
         let tx = Arc::new(std::sync::Mutex::new(self.renewed_tx.clone()));
         Arc::new(move |account: Account| {
             if let Ok(guard) = tx.lock() {
@@ -1000,10 +998,24 @@ impl MailPane {
         pane
     }
 
+    #[doc(hidden)]
+    pub fn panel_for_test() -> Self {
+        let mut pane = Self::with(None, Cost::MIN, Clipboard::internal_only());
+        pane.part = Part::Panel;
+        pane
+    }
+
     /// The tab, from its saved state: `{"account": …, "folder": …}`. (Older sessions had a tab for
     /// each folder, message and draft; those go to the folder.)
     pub fn from_state(state: &serde_json::Value) -> Self {
         let mut pane = Self::new();
+        pane.set_state(state);
+        pane
+    }
+
+    #[doc(hidden)]
+    pub fn from_state_for_test(state: &serde_json::Value) -> Self {
+        let mut pane = Self::with(None, Cost::MIN, Clipboard::internal_only());
         pane.set_state(state);
         pane
     }
@@ -1190,7 +1202,7 @@ impl MailPane {
                 .get(open.current)
                 .map(|account| account.address.clone());
             let on_renewed = self.account_renewed_callback();
-            let worker_backend = crate::mail_agent::WorkerMailBackend::new(accounts, active)
+            let worker_backend = crate::agent::WorkerMailBackend::new(accounts, active)
                 .with_generation(Arc::clone(&self.keyring), self.seen)
                 .with_on_account_renewed(on_renewed);
             #[cfg(test)]
@@ -1198,7 +1210,7 @@ impl MailPane {
                 Some(probe) => worker_backend.with_drop_probe(Arc::clone(probe)),
                 None => worker_backend,
             };
-            let backend: Arc<Mutex<dyn crate::mail_agent::MailBackend>> =
+            let backend: Arc<Mutex<dyn crate::agent::MailBackend>> =
                 Arc::new(Mutex::new(worker_backend));
             #[cfg(test)]
             (self.before_web_restore)(&self.keyring);
@@ -1214,17 +1226,15 @@ impl MailPane {
                 );
                 Some(pending)
             } else {
-                crate::mail_agent::MailAgentConfig::from_user_config()
+                crate::agent::MailAgentConfig::from_user_config()
                     .ok()
-                    .map(|config| {
-                        crate::mail_agent::MailAgentSession::new(config, Arc::clone(&backend))
-                    })
+                    .map(|config| crate::agent::MailAgentSession::new(config, Arc::clone(&backend)))
             };
             #[cfg(test)]
             if self.fail_web_start {
-                crate::mail_web::MailWebServer::fail_next_recovering_start();
+                crate::web::MailWebServer::fail_next_recovering_start();
             }
-            match crate::mail_web::MailWebServer::start_shared_recovering_agent(
+            match crate::web::MailWebServer::start_shared_recovering_agent(
                 backend,
                 agent,
                 Arc::clone(&self.keyring),
@@ -1245,12 +1255,11 @@ impl MailPane {
         }
         let url = self.web_server.as_ref().expect("started above").app_url();
         match (self.launch_web)(&url) {
-            crate::mail_web::LaunchMode::AppWindow(_)
-            | crate::mail_web::LaunchMode::SystemBrowser(_) => {
+            crate::web::LaunchMode::AppWindow(_) | crate::web::LaunchMode::SystemBrowser(_) => {
                 self.say(t!("Mail opened in web window"));
                 true
             }
-            crate::mail_web::LaunchMode::Unavailable(reason) => {
+            crate::web::LaunchMode::Unavailable(reason) => {
                 self.warn(t!(
                     "Web Mail unavailable: {reason}; using the terminal view",
                     reason
@@ -1325,7 +1334,7 @@ impl MailPane {
                     outcomes.retain_external(
                         action_kind.clone(),
                         account.clone(),
-                        crate::mail_agent::MutationOutcomeCode::Unknown,
+                        crate::agent::MutationOutcomeCode::Unknown,
                     );
                 }
             }
@@ -1333,7 +1342,7 @@ impl MailPane {
                 outcomes.retain_external(
                     pending.action_kind.clone(),
                     pending.account.clone(),
-                    crate::mail_agent::MutationOutcomeCode::Unknown,
+                    crate::agent::MutationOutcomeCode::Unknown,
                 );
             }
             if open.agent.session.pending_action().is_some() {
@@ -3478,7 +3487,7 @@ impl MailPane {
                 retained_outcomes.retain_external(
                     action_kind.clone(),
                     account.clone(),
-                    crate::mail_agent::MutationOutcomeCode::Unknown,
+                    crate::agent::MutationOutcomeCode::Unknown,
                 );
             }
             bulk.pending_actions.remove(at);
@@ -3602,8 +3611,8 @@ impl MailPane {
             retained_outcomes.retain_external_with_copy(
                 "send message",
                 account_address.clone(),
-                crate::mail_agent::MutationOutcomeCode::Succeeded,
-                Some(crate::mail_agent::MailCopyOutcome::Unknown),
+                crate::agent::MutationOutcomeCode::Succeeded,
+                Some(crate::agent::MailCopyOutcome::Unknown),
             );
         }
         if let Some(action_kind) = settled_kind {
@@ -3922,7 +3931,7 @@ impl MailPane {
                         retained_outcomes.retain_external(
                             "send message",
                             account_address,
-                            crate::mail_agent::MutationOutcomeCode::Unknown,
+                            crate::agent::MutationOutcomeCode::Unknown,
                         );
                         b.worker.send(Request::Folders);
                         self.warn(t!(
@@ -3941,7 +3950,7 @@ impl MailPane {
                         retained_outcomes.retain_external(
                             action_kind,
                             account_address,
-                            crate::mail_agent::MutationOutcomeCode::Unknown,
+                            crate::agent::MutationOutcomeCode::Unknown,
                         );
                     }
                     b.worker.send(Request::Folders);
@@ -4237,8 +4246,8 @@ impl MailPane {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn reading_for_test(text: String) -> Self {
+    #[doc(hidden)]
+    pub fn reading_for_test(text: String) -> Self {
         let dir = tempfile::tempdir().expect("mail test directory");
         let path = dir.path().join("accounts.json");
         let key = robotou_otp::SealKey::new("test passphrase", Cost::MIN).expect("mail test key");
@@ -4322,8 +4331,8 @@ impl MailPane {
         pane
     }
 
-    #[cfg(test)]
-    pub(crate) fn agent_controls_for_test() -> Self {
+    #[doc(hidden)]
+    pub fn agent_controls_for_test() -> Self {
         let mut pane = Self::reading_for_test("reader fixture".into());
         if let Some(open) = pane.open_mut() {
             open.agent.session.seed_controls_for_test();
@@ -4335,8 +4344,8 @@ impl MailPane {
         pane
     }
 
-    #[cfg(test)]
-    pub(crate) fn composing_for_test() -> Self {
+    #[doc(hidden)]
+    pub fn composing_for_test() -> Self {
         let mut pane = Self::reading_for_test("reader fixture".into());
         pane.compose(
             0,
@@ -4351,8 +4360,8 @@ impl MailPane {
         pane
     }
 
-    #[cfg(test)]
-    pub(crate) fn sending_composer_for_test() -> Self {
+    #[doc(hidden)]
+    pub fn sending_composer_for_test() -> Self {
         let mut pane = Self::composing_for_test();
         if let Some(open) = pane.open_mut() {
             if let View::Compose(compose) = &mut open.view {
@@ -4394,8 +4403,8 @@ fn follow_accounts(
     open: &mut Open,
     fresh: Vault,
     part: Part,
-    on_account_renewed: Option<crate::mail_agent::AccountRenewedCallback>,
-    lifecycle: (Arc<Keyring>, u64, crate::mail_agent::MutationOutcomeTracker),
+    on_account_renewed: Option<crate::agent::AccountRenewedCallback>,
+    lifecycle: (Arc<Keyring>, u64, crate::agent::MutationOutcomeTracker),
 ) {
     let accounts_changed = serde_json::to_string(&open.vault.accounts).ok()
         != serde_json::to_string(&fresh.accounts).ok();
@@ -5990,7 +5999,7 @@ impl MailPane {
         true
     }
 
-    fn compose_agent_draft(&mut self, draft: crate::mail_agent::ComposedDraft) {
+    fn compose_agent_draft(&mut self, draft: crate::agent::ComposedDraft) {
         if self.has_dirty_compose() {
             self.warn(t!(
                 "Save or discard the current draft before loading the Agent draft."
@@ -6031,10 +6040,7 @@ impl MailPane {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_agent_session_for_test(
-        &mut self,
-        session: crate::mail_agent::MailAgentSession,
-    ) {
+    pub(crate) fn set_agent_session_for_test(&mut self, session: crate::agent::MailAgentSession) {
         if let State::Open(open) = &mut self.state {
             open.agent = MailAgentPanel::with_bound_session(
                 session,

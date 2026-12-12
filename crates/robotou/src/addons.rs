@@ -3,24 +3,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
-#[cfg(feature = "mail")]
-use robotou_addon_api::{
-    AddonDescriptor, AddonLifecycle, AddonRegistration, LauncherDescriptor, LauncherId,
-    SettingsContribution, SettingsId,
-};
 use robotou_addon_api::{AddonId, Enablement, Registry, ViewId};
 use robotou_core::t;
-
-#[cfg(feature = "mail")]
-#[derive(Default)]
-struct ExistingMailLifecycle;
-
-#[cfg(feature = "mail")]
-impl AddonLifecycle for ExistingMailLifecycle {
-    fn start(&self) -> Result<(), String> {
-        Ok(())
-    }
-}
 
 pub fn registry() -> &'static Mutex<Registry> {
     static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
@@ -47,32 +31,9 @@ fn bundled_registry() -> Registry {
 #[cfg(feature = "mail")]
 fn register_mail(registry: &mut Registry) {
     let _prompts = addon_prompts("Mail");
-    let mail = AddonId::new("mail").expect("static add-on ID");
-    registry
-        .register(AddonRegistration {
-            descriptor: AddonDescriptor {
-                id: mail,
-                title: "Mail",
-                icon: "✉",
-                command_namespace: "mail",
-                launchers: vec![LauncherDescriptor {
-                    id: LauncherId::new("mail").expect("static launcher ID"),
-                    view: ViewId::new("main").expect("static view ID"),
-                    title: "Mail",
-                    description: "Open Mail",
-                    command: "mail.open",
-                }],
-                settings: vec![SettingsContribution {
-                    id: SettingsId::new("accounts").expect("static settings ID"),
-                    title: "Mail settings",
-                    view: ViewId::new("settings").expect("static view ID"),
-                }],
-            },
-            lifecycle: std::sync::Arc::new(ExistingMailLifecycle),
-        })
-        .expect("Mail is registered once");
+    robotou_mail_addon::register(registry).expect("Mail is registered once");
 
-    if let Some(path) = crate::panes::mail::vault_path() {
+    if let Some(path) = robotou_mail_addon::tui::vault_path() {
         static MAIL_VAULT: OnceLock<robotou_vault::VaultRegistration> = OnceLock::new();
         let _ = MAIL_VAULT.set(robotou_vault::register_vault(path));
     }

@@ -405,7 +405,7 @@ impl ControlApi {
             "/favicon.ico" => HttpResponse::new(
                 200,
                 "image/x-icon",
-                include_bytes!("../../assets/robotou.ico").to_vec(),
+                include_bytes!("../../../robotou-core/assets/robotou.ico").to_vec(),
                 ResponsePolicy::TRUSTED,
             ),
             _ => unreachable!(),
@@ -1209,7 +1209,7 @@ mod tests {
         assert!(headers.contains("Content-Type: image/x-icon"));
         assert_eq!(
             &response[split..],
-            include_bytes!("../../assets/robotou.ico")
+            include_bytes!("../../../robotou-core/assets/robotou.ico")
         );
     }
 

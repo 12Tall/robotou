@@ -19,8 +19,6 @@ mod host_metrics;
 mod jobs;
 mod logging;
 mod lsp;
-mod mail_agent;
-mod mail_web;
 mod mentions;
 mod menubar;
 mod modes;
@@ -35,7 +33,6 @@ mod ports;
 mod preview;
 mod project;
 mod publication_gate;
-mod remember;
 mod remote;
 mod remote_dirs;
 mod remote_file_ops;
@@ -664,8 +661,8 @@ fn main() -> Result<()> {
     }
     // The vaults' passphrase is remembered in the system's credential store, unless
     // `[vault] remember = false`.
-    if remember::enabled(&persist::user_config_text()) {
-        robotou_otp::Keyring::shared().set_store(std::sync::Arc::new(remember::SystemStore));
+    if robotou_vault::remember_enabled(&persist::user_config_text()) {
+        robotou_otp::Keyring::shared().set_store(std::sync::Arc::new(robotou_vault::SystemStore));
     }
     term_setup::install_panic_hook();
     update::clean_up();

@@ -47,7 +47,7 @@ const MIN_PASSPHRASE: usize = 8;
 
 /// The vault file under the data dir.
 pub fn vault_path() -> Option<PathBuf> {
-    robotou_core::config::data_dir().map(|d| d.join("otp").join("codes.json"))
+    robotou_vault::otp_vault_path()
 }
 
 type Opened = Result<(Vault, Vec<(usize, UriError)>), VaultError>;
@@ -3253,6 +3253,7 @@ mod tests {
     }
 
     /// Ticks `pane` until it is no longer unlocking.
+    #[cfg(feature = "mail")]
     fn settled(pane: &mut dyn Pane) -> String {
         for _ in 0..500 {
             pane.tick();
@@ -3465,6 +3466,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "mail")]
     #[test]
     fn one_passphrase_unlocks_and_locks_both_tabs() {
         let dir = tempfile::tempdir().unwrap();
@@ -3474,7 +3476,7 @@ mod tests {
         );
         let keyring = Keyring::new();
         let mut otp = pane(dir.path()).sharing(keyring.clone(), Some(accounts.clone()));
-        let mut mail = super::super::mail::MailPane::with(
+        let mut mail = robotou_mail_addon::tui::MailPane::with(
             Some(accounts.clone()),
             Cost::MIN,
             Clipboard::internal_only(),

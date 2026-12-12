@@ -2151,13 +2151,14 @@ impl App {
         Ok(())
     }
 
-    /// What the mail panel or a command asks for (see [`crate::panes::mail::Go`]), in the Mail
+    /// What the mail panel or a command asks for, in the Mail
     /// box's one folder, message or draft pane: made beside the panel when there is none.
+    #[cfg(feature = "mail")]
     fn open_mail_tab(&mut self, id: &str, args: &[String]) -> anyhow::Result<()> {
         if !crate::addons::is_enabled("mail") {
             bail!(t!("The Mail add-on is disabled."));
         }
-        if let Err(e) = crate::panes::mail::Go::parse(id, args) {
+        if let Err(e) = robotou_mail_addon::tui::Go::parse(id, args) {
             bail!(e);
         }
         let panel = self.docks.mail;
@@ -2191,6 +2192,14 @@ impl App {
         }
         self.process_requests(ctx.take_requests());
         Ok(())
+    }
+
+    #[cfg(not(feature = "mail"))]
+    fn open_mail_tab(&mut self, _id: &str, _args: &[String]) -> anyhow::Result<()> {
+        bail!(t!(
+            "The {addon} add-on is not included in this build.",
+            addon = "Mail"
+        ))
     }
 
     /// The browser pane, created (and configured from `[browser]`) the first time it is needed.
