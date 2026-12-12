@@ -167,7 +167,9 @@ impl App {
             Some(Hit::Pane(id) | Hit::StackTab(id) | Hit::StackClose(id) | Hit::Tool(id, _)) => {
                 *id != self.focused_id()
             }
-            Some(Hit::DockToggle(_) | Hit::Launcher(_) | Hit::Backdrop) => true,
+            Some(
+                Hit::DockToggle(_) | Hit::Launcher(_) | Hit::AddonLauncher { .. } | Hit::Backdrop,
+            ) => true,
             _ => false,
         };
         if leaving && !self.allow_leave_focused() {
@@ -191,6 +193,9 @@ impl App {
                     self.toggle_modal(launcher);
                 }
             }
+            // Add-on launchers are resolved by the generic launcher host once rendered. None are
+            // rendered through this path until the Pass 02 UI move.
+            Some(Hit::AddonLauncher { .. }) => {}
             Some(Hit::Backdrop) => self.close_modal(),
             Some(Hit::MainMenu) => self.open_main_menu((ev.column, ev.row + 1)),
             Some(Hit::Menu(index)) => self.open_menu(index),

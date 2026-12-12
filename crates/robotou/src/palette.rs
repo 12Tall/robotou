@@ -645,7 +645,8 @@ impl App {
     /// Commands (`>`): the matches of what is typed, or once a command is typed out, values
     /// for its argument.
     fn command_rows(&mut self, st: &mut PaletteState, query: &str) {
-        let scope = self.focused_kind().scope();
+        let focused_kind = self.focused_kind();
+        let scope = focused_kind.scope();
         let words: Vec<String> = words(query).into_iter().map(|word| word.value).collect();
         // A name that a longer one starts with (`git` of `git commit`) is still a search.
         let typed = query.trim();
@@ -1732,7 +1733,8 @@ impl App {
             return;
         };
         let words: Vec<String> = std::iter::once(name.clone()).chain(args).collect();
-        let scope = self.focused_kind().scope();
+        let focused_kind = self.focused_kind();
+        let scope = focused_kind.scope();
         let (id, raw, used) = match self.registry.resolve(&words, scope) {
             Resolved::Found { spec, words: used } => (spec.id.0.clone(), spec.raw, used),
             Resolved::Unknown(names) => {

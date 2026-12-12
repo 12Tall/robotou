@@ -1,0 +1,14 @@
+[package]
+name = "robotou-addon-api"
+description = "Small in-process add-on registration contract for robotou"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+toml.workspace = true

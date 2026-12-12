@@ -428,8 +428,11 @@ fn unix_now() -> u64 {
 
 impl OtpPane {
     pub fn new() -> Self {
-        Self::with(vault_path(), Cost::MODERATE, Clipboard::new())
-            .sharing(Keyring::shared(), super::mail::vault_path())
+        let path = vault_path();
+        let sibling = robotou_vault::registered_vaults(path.as_deref())
+            .into_iter()
+            .next();
+        Self::with(path, Cost::MODERATE, Clipboard::new()).sharing(Keyring::shared(), sibling)
     }
 
     /// Shares the passphrase through `keyring` with the vault at `sibling`.

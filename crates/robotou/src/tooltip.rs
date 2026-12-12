@@ -313,6 +313,16 @@ impl App {
                 };
                 return Some(vec![tr(launcher.word()).to_string(), action.to_string()]);
             }
+            Hit::AddonLauncher { addon, launcher } => {
+                let addon = robotou_addon_api::AddonId::new(addon.clone()).ok()?;
+                let registry = crate::addons::registry().lock().ok()?;
+                let descriptor = registry.descriptor(&addon)?;
+                let contribution = descriptor
+                    .launchers
+                    .iter()
+                    .find(|item| item.id.as_str() == launcher)?;
+                return Some(vec![tr(contribution.title).to_string()]);
+            }
             Hit::Backdrop => tr("Click closes the box").to_string(),
             Hit::MainMenu | Hit::Menu(_) => return None,
         };

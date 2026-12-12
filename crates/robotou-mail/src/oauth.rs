@@ -137,10 +137,9 @@ pub fn now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Compatibility wrapper for the neutral local-capability primitive.
 pub fn random_text(bytes: usize) -> String {
-    let mut buf = vec![0u8; bytes];
-    getrandom::getrandom(&mut buf).expect("the OS gives random bytes");
-    URL_SAFE_NO_PAD.encode(buf)
+    robotou_core::capability::random_text(bytes)
 }
 
 /// A sign-in under way: the browser has (or will be) sent to [`SignIn::url`], and

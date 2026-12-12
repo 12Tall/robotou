@@ -30,6 +30,8 @@ pub use usages::UsagesPane;
 
 /// Creates the pane for `kind`. `state` is the pane's saved state (`Value::Null` when new).
 pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> {
+    // Registration is composition-root work; individual panes never import sibling add-ons.
+    let _ = crate::addons::registry();
     let (title, lines): (String, Vec<String>) = match kind {
         PaneKind::Editor => return Box::new(EditorPane::from_state(state)),
         PaneKind::Files => return Box::new(FilesPane::from_state(state)),
@@ -56,6 +58,23 @@ pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> 
         PaneKind::Sessions => return Box::new(sessions::SessionsPane::new()),
         PaneKind::Otp => return Box::new(otp::OtpPane::new()),
         PaneKind::Mail => return Box::new(mail::MailPane::from_state(state)),
+        PaneKind::Addon { addon, view } => {
+            let title = t!("Add-on unavailable: {addon}", addon = addon.as_str());
+            let lines = vec![
+                t!(
+                    "The {addon} add-on is disabled or is not included in this build.",
+                    addon = addon.as_str()
+                ),
+                t!("Enable the add-on in Settings, or install a build that includes it."),
+                format!("{} / {}", addon.as_str(), view.as_str()),
+            ];
+            return Box::new(PlaceholderPane::unavailable_addon(
+                kind.clone(),
+                title,
+                lines,
+                state,
+            ));
+        }
         PaneKind::Usages => return Box::new(UsagesPane::from_state(state)),
         PaneKind::Replace => return Box::new(ReplacePane::expired()),
         PaneKind::Preview => ("preview".into(), vec![t!("This preview was not restored.")]),

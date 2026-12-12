@@ -10,8 +10,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
+use robotou_core::capability::random_text;
 use robotou_core::scoped_fs::{EndpointPlatform, ScopedFsError, ScopedPath, ScopedRoot};
-use robotou_mail::oauth::random_text;
 
 pub const DEFAULT_ASSET_COUNT: usize = 128;
 pub const DEFAULT_ASSET_BYTES: usize = 512 * 1024 * 1024;

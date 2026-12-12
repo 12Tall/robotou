@@ -16,7 +16,7 @@ Decisions taken with the user:
 | Pass | Deliverable | Status |
 |---:|---|---|
 | 00 | Freeze contracts; deterministic Mail fixtures | Done |
-| 01 | Neutral host seams and optional registration | Not started |
+| 01 | Neutral host seams and optional registration | In review |
 | 02 | Move Mail behind the add-on crate boundary | Not started |
 | 03 | Single service owner, stable IDs, versioned sealed storage | Not started |
 | 04 | Identities, aliases, and signatures | Not started |

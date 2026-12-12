@@ -48,8 +48,10 @@ pub enum Hit {
     StackClose(PaneId),
     /// A button of a pane's toolbar: the pane and the button's place.
     Tool(PaneId, usize),
-    /// A launcher of the top row (`otp`, `db`, `mail`, `settings`): opens or closes its box.
+    /// A built-in launcher of the top row: opens or closes its box.
     Launcher(&'static str),
+    /// A registered add-on launcher. Both IDs are opaque to generic mouse/tooltip code.
+    AddonLauncher { addon: String, launcher: String },
     /// Around an open box: a click there closes it.
     Backdrop,
 }

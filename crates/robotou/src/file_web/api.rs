@@ -369,7 +369,7 @@ impl ControlApi {
         }
         let response = match request.target.as_str() {
             "/app" => {
-                let nonce = robotou_mail::oauth::random_text(18);
+                let nonce = robotou_core::capability::random_text(18);
                 let dictionary = super::i18n::dictionary(self.inner.config.language);
                 let bootstrap = serde_json::to_string(&json!({
                     "language": self.inner.config.language.code(),

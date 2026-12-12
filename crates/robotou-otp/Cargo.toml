@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 tracing.workspace = true
 robotou-core = { path = "../robotou-core" }
+robotou-vault = { path = "../robotou-vault" }
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -17,10 +18,6 @@ hmac = "0.12"
 sha1 = "0.10"
 data-encoding = "2"
 base64 = "0.22"
-argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
-crypto_secretstream = "0.2"
-getrandom = "0.2"
-rand_core = { version = "0.6", features = ["getrandom"] }
 zeroize = "1"
 
 [dev-dependencies]

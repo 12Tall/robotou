@@ -5,6 +5,11 @@ edition.workspace = true
 description = "A terminal workspace for coding, agents and SQL"
 publish = false
 
+[features]
+default = ["mail"]
+# Pass 01 registers the existing implementation; moving its code/dependency boundary is Pass 02.
+mail = []
+
 [[bin]]
 name = "robotou"
 path = "src/main.rs"
@@ -12,6 +17,8 @@ path = "src/main.rs"
 [dependencies]
 similar = "2"
 serde.workspace = true
+robotou-addon-api = { path = "../robotou-addon-api" }
+robotou-vault = { path = "../robotou-vault" }
 robotou-agent = { path = "../robotou-agent" }
 robotou-browser = { path = "../robotou-browser" }
 robotou-core = { path = "../robotou-core" }

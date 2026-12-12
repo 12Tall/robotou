@@ -8,6 +8,7 @@
 pub const RECONNECT_TRIES: u32 = 3;
 
 pub mod branding;
+pub mod capability;
 pub mod caret;
 pub mod cells;
 pub mod clipboard;

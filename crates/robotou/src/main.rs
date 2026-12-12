@@ -1,5 +1,6 @@
 //! robotou: a terminal workspace for coding, agents and SQL.
 
+mod addons;
 mod agent;
 mod agent_remote;
 mod agent_tools;
