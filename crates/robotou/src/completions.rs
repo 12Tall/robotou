@@ -172,7 +172,13 @@ fn safe(text: &str) -> bool {
 }
 
 fn runtime_data(words: &[String], position: usize, current: &str) -> CompletionData {
-    let sessions = if word_before(words, position) == Some("--session") {
+    let sessions = if word_before(words, position) == Some("--session")
+        || (words.first().is_some_and(|word| word == "session")
+            && position == 2
+            && words
+                .get(1)
+                .is_some_and(|command| matches!(command.as_str(), "rename" | "delete")))
+    {
         workspaces::named_session_names()
             .into_iter()
             .map(|name| {
@@ -242,7 +248,7 @@ fn needs_folders(words: &[String], position: usize, current: &str) -> bool {
         .then(|| words.first().map(String::as_str))
         .flatten()
     {
-        Some("update" | "completions") => false,
+        Some("update" | "completions" | "session") => false,
         Some("server") => matches!(word_before(words, position), Some("--dir" | "--cwd")),
         _ if word_before(words, position) == Some("--session") => false,
         _ => {
@@ -319,6 +325,7 @@ fn candidates(words: &[String], position: usize, data: &CompletionData) -> Vec<C
         .flatten();
     let mut found = match command {
         Some("update") => update_candidates(words, position, current),
+        Some("session") => session_command_candidates(words, position, current, data),
         Some("server") => server_candidates(words, position, current, data),
         Some("completions") => completions_candidates(words, position, current),
         _ => root_candidates(words, position, current, data),
@@ -370,6 +377,7 @@ fn root_candidates(
     if position == 0 && other.is_empty() {
         found.extend([
             Candidate::new("update", t!("install the newest build")),
+            Candidate::new("session", t!("manage saved sessions")),
             Candidate::new("server", t!("kept terminal server")),
             Candidate::new("completions", t!("shell completion")),
         ]);
@@ -430,6 +438,49 @@ fn saved_age(saved: SystemTime) -> String {
         60..3600 => t!("saved {n} min ago", n = seconds / 60),
         3600..86400 => t!("saved {n} h ago", n = seconds / 3600),
         _ => t!("saved {n} d ago", n = seconds / 86400),
+    }
+}
+
+fn session_command_candidates(
+    words: &[String],
+    position: usize,
+    current: &str,
+    data: &CompletionData,
+) -> Vec<Candidate> {
+    let other = other_words(words, position);
+    if position == 1 {
+        return [
+            ("list", t!("list saved sessions")),
+            ("rename", t!("rename a saved session")),
+            ("delete", t!("delete a saved session")),
+            ("prune", t!("remove missing workspaces")),
+            ("--help", t!("show help")),
+            ("-h", t!("show help")),
+        ]
+        .into_iter()
+        .map(|(value, description)| Candidate::new(value, description))
+        .collect();
+    }
+    match words.get(1).map(String::as_str) {
+        Some("rename" | "delete") if position == 2 && !current.starts_with('-') => {
+            session_candidates(data)
+        }
+        Some("list") if position == 2 && current.starts_with('-') => {
+            vec![Candidate::new("--json", t!("machine-readable output"))]
+        }
+        Some("prune") if position >= 2 && current.starts_with('-') => [
+            ("--json", t!("machine-readable output")),
+            ("--yes", t!("confirm pruning missing workspaces")),
+        ]
+        .into_iter()
+        .filter(|(flag, _)| !other.iter().any(|word| word == flag))
+        .map(|(flag, description)| Candidate::new(flag, description))
+        .collect(),
+        _ if current.starts_with('-') && !has_any(&other, &["--help", "-h"]) => vec![
+            Candidate::new("--help", t!("show help")),
+            Candidate::new("-h", t!("show help")),
+        ],
+        _ => Vec::new(),
     }
 }
 
@@ -1298,6 +1349,7 @@ mod tests {
             found.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(),
             [
                 "update",
+                "session",
                 "server",
                 "completions",
                 "/recent/app",
@@ -1305,8 +1357,8 @@ mod tests {
                 "a space/"
             ]
         );
-        assert_eq!(found[3].group, Group::Recent);
-        assert_eq!(found[4].group, Group::Folders);
+        assert_eq!(found[4].group, Group::Recent);
+        assert_eq!(found[5].group, Group::Folders);
     }
 
     fn values(words: &[&str], position: usize) -> Vec<String> {
@@ -1327,6 +1379,7 @@ mod tests {
     fn each_command_position_offers_only_arguments_it_accepts() {
         let first = values(&[""], 0);
         assert!(first.contains(&"update".into()));
+        assert!(first.contains(&"session".into()));
         assert!(first.contains(&"server".into()));
         assert!(first.contains(&"completions".into()));
         assert!(first.contains(&"/recent/app".into()));
@@ -1337,6 +1390,10 @@ mod tests {
         assert!(!values(&["--version", "-"], 1).contains(&"-V".into()));
         assert!(!values(&["alpha/", "-"], 1).contains(&"--session".into()));
         assert!(values(&["update", "-"], 1).contains(&"--check".into()));
+        assert!(values(&["session", ""], 1).contains(&"list".into()));
+        assert_eq!(values(&["session", "delete", ""], 2), ["work", "plain"]);
+        assert_eq!(values(&["session", "rename", ""], 2), ["work", "plain"]);
+        assert!(values(&["session", "list", "-"], 2).contains(&"--json".into()));
         assert!(!values(&["update", "--check", "-"], 2).contains(&"--check".into()));
         assert!(values(&["server", ""], 1).contains(&"attach".into()));
         assert!(values(&["server", ""], 1).contains(&"stdio".into()));

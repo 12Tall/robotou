@@ -32,7 +32,9 @@ Alt+4 (or Alt+F12) for the terminal. Panes are separated by a line; the focused 
 | What you changed: this file (unsaved edits, then since the last commit), or everything | Alt+D (`changes`); again on the diff for every file |
 | Commit / push (the palette asks or waits for Enter before doing it) | Ctrl+K / Ctrl+Shift+K; both stay in the shell in a terminal. If Shift is not reported, open the palette, type `git push`, then press Enter |
 | Zoom the focused pane / show the last messages | Alt+Z / Alt+M |
-| Save session | `session save [session]` |
+| Save / load a session | `session save [session]` / `session load <session>` |
+| New / rename / delete a session | `session new <name>` / `session rename <old> <new>` / `session delete <name>` |
+| Remove missing recent folders and their orphaned folder sessions | `workspace prune` |
 | Quit, ending its terminals | Alt+Q (also Ctrl+Shift+Q); Ctrl+Q shows documentation in the editor and goes to the pane elsewhere |
 | Quit, leaving its terminals running (`robotou` resumes) | `detach` (Ctrl+Alt+D) |
 | Show bindings | Alt+K (`keys`) |
@@ -268,8 +270,15 @@ lines are clickable), or Alt+O, which lists:
   there as you type). `~/…` and relative folders are in the home folder; a folder that is not there
   is reported, not opened. In a remote workspace **Open folder…** offers a folder on the same
   host;
+- **Save session as…** and **New session…** quick actions;
 - the recent workspaces, local and remote, newest first; Del takes one off the list;
-- the sessions saved under a name (`session save <name>`); Del twice deletes one.
+- the sessions saved under a name (`session save <name>`); the active one is marked `(open)`,
+  remote-backed sessions show `⇄ target:root`, F2 starts a rename, and Del opens the same permanent
+  deletion confirmation as `session delete`.
+
+Recent and named-session rows include compact save age and open pane/file counts when a saved
+session is available. Missing local folders are marked `[missing]`. The bottom status bar shows the
+active named session; automatic `folder-*` workspace sessions are omitted.
 
 Each folder, local or on a host, has a session of its own, so its tabs, open files and panels
 come back when it is opened again. A session saved under a name keeps reopening the folder it
@@ -280,6 +289,30 @@ one you leave (unsaved files are asked about first, as on quit). `robotou <folde
 workspace; `robotou --session <name>` with a named session (a new name is saved as it starts, so
 Tab offers it in another shell while it runs). The recent list is kept in
 `<data>/recent.json`.
+
+Named sessions cannot start with the reserved `folder-` prefix. Names are unique without regard to
+ASCII letter case on every platform; if old files differ only by case, robotou reports the ambiguity
+instead of choosing one. `session load` uses the same safe workspace switch as opening a folder: it
+asks before losing unsaved changes, saves the session being left, changes the working folder,
+restarts language servers, and reopens a saved remote workspace. A local-only session is refused
+before the current workspace is left unless its root is an existing, readable directory; a
+remote-backed session still loads and uses a valid local fallback while reconnecting.
+
+A running robotou owns its current session (and a local session parked behind a remote workspace)
+with an OS file lock named from the lowercase session identity, so every case spelling and a
+not-yet-created destination share one lock. Other robotou processes refuse to rename, delete, prune,
+or concurrently open that session. Session contents use atomic sibling-file replacement. A separate
+short-held registry lock serializes changes to session filenames, recent workspaces, and
+`last-session` across app and CLI processes.
+
+Outside the UI, `robotou session list [--json]` lists saved sessions with their save age, pane and
+open-file counts, local folder, and remote target/root. `robotou session rename <old> <new>` and
+`robotou session delete <name>` manage them. `robotou session prune [--json]` previews local folders
+confirmed absent while their parent is readable. `robotou session prune --yes` deletes the current
+eligible set at the time that command runs; it is a fresh scan, not a promise to reuse an earlier
+preview. It never prunes remote-backed sessions and keeps entries on permission or I/O errors. The
+in-app `workspace prune` command binds confirmation to exactly the shown identities, then rechecks
+each one while locked and deletes only those still eligible.
 
 ### Files panel
 

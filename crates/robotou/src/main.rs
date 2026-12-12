@@ -79,6 +79,10 @@ use robotou_core::t;
 
 const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--version]
        robotou update [--check] [--force] [--from <archive>]
+       robotou session list [--json]
+       robotou session rename <old> <new>
+       robotou session delete <name>
+       robotou session prune [--json] [--yes]
        robotou completions bash|zsh|fish|powershell|install [shell]
        robotou server run|attach|list|kill|stop|status
 
@@ -91,6 +95,9 @@ const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--v
     --force         install it even over a local build, or the same build
     --from <archive>  install a release archive copied here (no internet); checked
                     against the SHA256SUMS beside it when there is one
+  session           list, rename, delete or prune saved sessions and workspaces
+    --json           machine-readable output for list and prune
+    --yes            delete the currently eligible prune candidates
   completions       print or install shell completion
   server            the server that keeps terminals running (started when needed);
                     `robotou server` alone lists its commands";
@@ -120,6 +127,7 @@ struct Options {
 #[derive(Debug, PartialEq, Eq)]
 enum Parsed {
     Run(Options),
+    Session(SessionCommand),
     Update {
         check: bool,
         force: bool,
@@ -129,6 +137,14 @@ enum Parsed {
     Completions(Vec<String>),
     Complete(Vec<String>),
     Print(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SessionCommand {
+    List { json: bool },
+    Rename { old: String, new: String },
+    Delete { name: String },
+    Prune { json: bool, yes: bool },
 }
 
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> {
@@ -145,6 +161,71 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
     if iter.peek().is_some_and(|a| a == "__complete") {
         iter.next();
         return Ok(Parsed::Complete(iter.collect()));
+    }
+    if iter.peek().is_some_and(|a| a == "session") {
+        iter.next();
+        let command = iter
+            .next()
+            .ok_or_else(|| format!("{}\n{USAGE}", t!("session needs a command")))?;
+        let rest: Vec<String> = iter.collect();
+        if rest.as_slice() == ["--help"] || rest.as_slice() == ["-h"] {
+            return Ok(Parsed::Print(USAGE.to_string()));
+        }
+        let parsed = match command.as_str() {
+            "list" => {
+                let json = match rest.as_slice() {
+                    [] => false,
+                    [flag] if flag == "--json" => true,
+                    _ => {
+                        return Err(format!(
+                            "{}\n{USAGE}",
+                            t!("invalid session command arguments")
+                        ))
+                    }
+                };
+                SessionCommand::List { json }
+            }
+            "prune" => {
+                let json = rest.iter().any(|arg| arg == "--json");
+                let yes = rest.iter().any(|arg| arg == "--yes");
+                if rest.iter().any(|arg| arg != "--json" && arg != "--yes") {
+                    return Err(format!(
+                        "{}\n{USAGE}",
+                        t!("invalid session command arguments")
+                    ));
+                }
+                SessionCommand::Prune { json, yes }
+            }
+            "rename" => match rest.as_slice() {
+                [old, new] => SessionCommand::Rename {
+                    old: old.clone(),
+                    new: new.clone(),
+                },
+                _ => {
+                    return Err(format!(
+                        "{}\n{USAGE}",
+                        t!("usage: robotou session rename <old> <new>")
+                    ))
+                }
+            },
+            "delete" => match rest.as_slice() {
+                [name] => SessionCommand::Delete { name: name.clone() },
+                _ => {
+                    return Err(format!(
+                        "{}\n{USAGE}",
+                        t!("usage: robotou session delete <name>")
+                    ))
+                }
+            },
+            "-h" | "--help" => return Ok(Parsed::Print(USAGE.to_string())),
+            _ => {
+                return Err(format!(
+                    "{}\n{USAGE}",
+                    t!("unknown session command: {command}", command)
+                ))
+            }
+        };
+        return Ok(Parsed::Session(parsed));
     }
     if iter.peek().is_some_and(|a| a == "update") {
         iter.next();
@@ -190,6 +271,91 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
     Ok(Parsed::Run(opts))
 }
 
+fn run_session_cli(command: SessionCommand) -> Result<()> {
+    match command {
+        SessionCommand::List { json } => {
+            let sessions: Vec<workspaces::SessionMetadata> = workspaces::session_metadata()
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&sessions)?);
+            } else if sessions.is_empty() {
+                println!("{}", t!("No saved sessions."));
+            } else {
+                println!(
+                    "{:<24} {:>8} {:>7} {:>10}  {}",
+                    t!("NAME"),
+                    t!("PANES"),
+                    t!("FILES"),
+                    t!("AGE"),
+                    t!("WORKSPACE")
+                );
+                for session in sessions {
+                    let workspace = match (
+                        &session.remote_target,
+                        &session.remote_root,
+                        &session.local_root,
+                    ) {
+                        (Some(target), Some(root), _) => format!("{target}:{root}"),
+                        (_, _, Some(root)) if session.missing_local_root => {
+                            format!("{} ({})", root.display(), t!("missing"))
+                        }
+                        (_, _, Some(root)) => root.display().to_string(),
+                        _ => "-".into(),
+                    };
+                    println!(
+                        "{:<24} {:>8} {:>7} {:>9}s  {}",
+                        session.name,
+                        session.pane_count,
+                        session.file_count,
+                        session.saved_age().as_secs(),
+                        workspace
+                    );
+                }
+            }
+        }
+        SessionCommand::Rename { old, new } => {
+            workspaces::rename_session(&old, &new)?;
+            println!("{}", t!("session {old} renamed to {new}", old, new));
+        }
+        SessionCommand::Delete { name } => {
+            workspaces::delete_session(&name)?;
+            println!("{}", t!("session {name} deleted", name));
+        }
+        SessionCommand::Prune { json, yes } => {
+            if !yes {
+                let plan = workspaces::prune_plan()?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&plan)?);
+                } else if plan.is_empty() {
+                    println!("{}", t!("No missing workspaces to prune."));
+                } else {
+                    println!("{}", t!("The following workspaces would be pruned:"));
+                    for item in plan.labels() {
+                        println!("  {item}");
+                    }
+                    println!("{}", t!("Run again with --yes to delete them."));
+                }
+            } else {
+                let result = workspaces::prune_current_workspaces()?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&result)?);
+                } else {
+                    println!(
+                        "{}",
+                        t!(
+                            "pruned {recent} recent workspace(s) and {sessions} folder session(s)",
+                            recent = result.recent_removed,
+                            sessions = result.sessions_removed
+                        )
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     // Started by `ssh` to ask for a host's password (see `robotou_remote::askpass`).
     if let Some(code) = robotou_remote::askpass::help() {
@@ -206,6 +372,13 @@ fn main() -> Result<()> {
         Ok(Parsed::Run(opts)) => opts,
         Ok(Parsed::Print(text)) => {
             println!("{text}");
+            return Ok(());
+        }
+        Ok(Parsed::Session(command)) => {
+            if let Err(message) = run_session_cli(command) {
+                eprintln!("{message:#}");
+                std::process::exit(2);
+            }
             return Ok(());
         }
         Ok(Parsed::Update {
@@ -267,24 +440,36 @@ fn main() -> Result<()> {
             }
             workspaces::Switch {
                 session: workspaces::session_for_folder(&folder),
+                lock: None,
                 folder: Some(folder),
+                fresh: opts.fresh,
                 select: None,
             }
         }
-        (None, Some(session)) => workspaces::Switch {
-            session: session.clone(),
-            folder: None,
-            select: None,
-        },
+        (None, Some(session)) => {
+            workspaces::validate_named_session(session)?;
+            workspaces::Switch {
+                session: session.clone(),
+                lock: None,
+                folder: None,
+                fresh: opts.fresh,
+                select: None,
+            }
+        }
         (None, None) => workspaces::Switch {
             session: workspaces::last_session(),
+            lock: None,
             folder: None,
+            fresh: opts.fresh,
             select: None,
         },
     };
     if session_path(&next.session).is_none() {
         bail!(t!("invalid session name: {name}", name = next.session));
     }
+    let (resolved, lock) = workspaces::SessionLock::acquire_resolved(&next.session)?;
+    next.session = resolved;
+    next.lock = Some(lock);
 
     let _log = logging::init();
     // Connected while the first screen is made: a language server is started from the UI's thread,
@@ -303,7 +488,7 @@ fn main() -> Result<()> {
     }
     term_setup::install_panic_hook();
     update::clean_up();
-    let mut fresh = opts.fresh;
+    let mut fresh = next.fresh;
     let (mut terminal, guard) = term_setup::enter()?;
     let mut detached = false;
     // Each workspace runs until it quits, or switches to another (`workspace open`, the picker).
@@ -313,18 +498,32 @@ fn main() -> Result<()> {
                 tracing::warn!("cannot enter {}: {e}", folder.display());
             }
         }
-        let mut app = persist::start(&next.session, fresh, local_link.clone());
+        let lock = match next.lock.take() {
+            Some(lock) => lock,
+            None => match workspaces::SessionLock::acquire_resolved(&next.session) {
+                Ok((resolved, lock)) => {
+                    next.session = resolved;
+                    lock
+                }
+                Err(error) => break Err(error),
+            },
+        };
+        let mut app = persist::start(&next.session, fresh, local_link.clone(), Some(lock));
         if let Some(path) = next.select.take() {
             app.broadcast(&robotou_core::PaneEvent::FilesChanged(Some(path)));
         }
-        fresh = false;
-        workspaces::set_last_session(&next.session);
+        if let Err(error) = workspaces::set_last_session(&next.session) {
+            app.notify(error.to_string());
+        }
         workspaces::remember(workspaces::Place::Local(app.files_root()));
         if let Err(err) = run::run(&mut terminal, &mut app) {
             break Err(err);
         }
         match app.switch_to.take() {
-            Some(to) => next = to,
+            Some(to) => {
+                fresh = to.fresh;
+                next = to;
+            }
             None => {
                 detached = app.detached;
                 break Ok(());
@@ -393,6 +592,39 @@ mod main_tests {
         let server = USAGE.find("robotou server").unwrap();
         assert!(update < completions && completions < server);
         assert!(!USAGE.contains("__complete"));
+    }
+
+    #[test]
+    fn parses_session_commands() {
+        let args = |list: &[&str]| parse_args(list.iter().map(|s| s.to_string()));
+        assert_eq!(
+            args(&["session", "list", "--json"]),
+            Ok(Parsed::Session(SessionCommand::List { json: true }))
+        );
+        assert_eq!(
+            args(&["session", "rename", "old", "new"]),
+            Ok(Parsed::Session(SessionCommand::Rename {
+                old: "old".into(),
+                new: "new".into()
+            }))
+        );
+        assert_eq!(
+            args(&["session", "delete", "work"]),
+            Ok(Parsed::Session(SessionCommand::Delete {
+                name: "work".into()
+            }))
+        );
+        assert_eq!(
+            args(&["session", "prune"]),
+            Ok(Parsed::Session(SessionCommand::Prune {
+                json: false,
+                yes: false
+            }))
+        );
+        assert!(args(&["session"]).is_err());
+        assert!(args(&["session", "list", "extra"]).is_err());
+        assert!(args(&["session", "rename", "only-one"]).is_err());
+        assert!(args(&["session", "unknown"]).is_err());
     }
 
     #[test]

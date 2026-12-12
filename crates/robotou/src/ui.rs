@@ -681,7 +681,7 @@ fn render_workspace_picker(
     render_popup(
         frame,
         screen,
-        " Open a workspace (Del removes) ",
+        " Open a workspace — F2 rename · Del remove ",
         &state.query,
         &rows,
         state.selected,

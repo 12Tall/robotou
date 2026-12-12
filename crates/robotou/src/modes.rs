@@ -129,7 +129,9 @@ impl Mode {
                 ]
             }
             Mode::Ports(_) => vec![("Enter", "forward / stop"), ("type", "8080:3000")],
-            Mode::Workspaces(_) => vec![("Enter", "open"), ("Del", "remove")],
+            Mode::Workspaces(_) => {
+                vec![("Enter", "open"), ("F2", "rename"), ("Del", "remove")]
+            }
         };
         keys.extend(list);
         keys.push(("Esc", "close"));
@@ -385,9 +387,6 @@ impl App {
         };
         let matches = st.matches();
         let count = matches.len();
-        if key.code != KeyCode::Delete {
-            st.deleting = None;
-        }
         match key.code {
             KeyCode::Esc => return,
             KeyCode::Enter => {
@@ -399,6 +398,17 @@ impl App {
             KeyCode::Delete => {
                 if let Some(&index) = matches.get(st.selected) {
                     self.delete_workspace_choice(&mut st, index);
+                    if !matches!(self.mode, Mode::Normal) {
+                        return;
+                    }
+                }
+            }
+            KeyCode::F(2) => {
+                if let Some(choice) = matches.get(st.selected).map(|&i| st.choices[i].clone()) {
+                    self.rename_workspace_choice(&choice);
+                    if !matches!(self.mode, Mode::Normal) {
+                        return;
+                    }
                 }
             }
             KeyCode::Up => st.selected = st.selected.saturating_sub(1),

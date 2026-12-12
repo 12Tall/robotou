@@ -42,6 +42,10 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 ("Recent workspaces and sessions…", "workspace.pick", Always),
                 ("Save", "editor.save", Text),
                 ("Save session as…", "session.save_prompt", Always),
+                ("New session…", "session.new_prompt", Always),
+                ("Rename session…", "session.rename_prompt", Always),
+                ("Delete session…", "session.delete_prompt", Always),
+                ("Prune missing workspaces", "workspace.prune", Always),
                 ("Terminal sessions…", "sessions.open", Always),
             ];
             if app.remote.connection.is_some() {
