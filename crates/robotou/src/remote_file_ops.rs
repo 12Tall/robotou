@@ -6,13 +6,19 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use robotou_core::scoped_fs::ScopedPath;
 use robotou_core::t;
 use robotou_core::workspace_fs::{write_local, DirEntry, FileSystemBackend, RelPath};
-use robotou_remote::{Base, Fetched, RemoteFiles, StoreError, Version};
+use robotou_core::{TransferJobRef, TransferTargetVersion};
+use robotou_remote::{
+    Base, Fetched, RemoteFiles, ScopedCapabilities, ScopedError, ScopedListing, ScopedMetadata,
+    ScopedMkdir, StoreError, Version,
+};
 use serde_json::Value;
 
 use crate::remote_files::{connection_lost, DATABASE_FETCH_LIMIT, FETCH_LIMIT};
@@ -77,6 +83,77 @@ impl From<std::io::Error> for OpError {
 pub(crate) type FetchError = OpError;
 pub(crate) type FetchResult = Result<Fetched, FetchError>;
 
+#[derive(Debug, Clone)]
+pub(crate) struct FileWebPreviewRead {
+    pub bytes: Vec<u8>,
+    pub version: Version,
+}
+
+struct FileWebPermitState {
+    workspace_generation: u64,
+    session_generation: u64,
+    active: AtomicBool,
+}
+
+/// A host-only FileWeb acquisition capability. It never exposes the cache root or a local path.
+#[derive(Clone)]
+pub(crate) struct FileWebPreviewPermit {
+    id: u64,
+    parent: RelPath,
+    files: Arc<dyn RemoteFiles>,
+    state: Arc<FileWebPermitState>,
+    registry: Arc<Mutex<HashMap<u64, Arc<FileWebPermitState>>>>,
+}
+
+impl FileWebPreviewPermit {
+    pub(crate) fn read(&self, path: &ScopedPath, limit: u64) -> Result<FileWebPreviewRead, String> {
+        if self.state.workspace_generation == 0
+            || self.state.session_generation == 0
+            || !self.state.active.load(Ordering::Acquire)
+        {
+            return Err("the FileWeb preview permit was revoked".into());
+        }
+        let relative_text = path
+            .to_path_buf()
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        let relative = RelPath::parse(&relative_text)
+            .map_err(|error| format!("invalid host preview path: {error}"))?;
+        if !self.parent.is_root() && !is_under(&relative, &self.parent) && relative != self.parent {
+            return Err("the host preview asset is outside the permitted parent".into());
+        }
+        let fetched = self
+            .files
+            .scoped_fetch(path, limit)
+            .map_err(|error| format!("cannot read host preview asset: {error}"))?;
+        if !self.state.active.load(Ordering::Acquire) {
+            return Err("the FileWeb preview permit was revoked during acquisition".into());
+        }
+        Ok(FileWebPreviewRead {
+            bytes: fetched.data,
+            version: fetched.version,
+        })
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.state.active.store(false, Ordering::Release);
+        self.registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.id);
+    }
+}
+
+impl Drop for FileWebPreviewPermit {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.state) == 2 {
+            self.revoke();
+        }
+    }
+}
+
 pub(crate) enum ReplaceFetchPurpose {
     Candidate {
         allowed: Option<BTreeSet<usize>>,
@@ -125,6 +202,64 @@ pub(crate) struct CheckedTool {
     pub call_id: String,
     pub name: String,
     pub input: Value,
+}
+
+/// Identity attached to every recursive-transfer request and completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RemoteTransferRef {
+    pub workspace_generation: u64,
+    pub job: TransferJobRef,
+    pub entry: u64,
+    pub entry_generation: u64,
+}
+
+/// One confined host operation. Paths are workspace-root-relative and have already been checked
+/// by [`ScopedPath`]; no cache or SSH path is exposed in this contract.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) enum RemoteTransferRequest {
+    Capabilities,
+    List {
+        dir: ScopedPath,
+        cap: usize,
+    },
+    Stat {
+        path: ScopedPath,
+    },
+    Read {
+        path: ScopedPath,
+        limit: u64,
+    },
+    Mkdir {
+        path: ScopedPath,
+    },
+    Write {
+        path: ScopedPath,
+        data: Vec<u8>,
+        observed: Option<TransferTargetVersion>,
+        limit: u64,
+    },
+}
+
+/// Typed answer to a confined host operation. The lifecycle permit remains held until the app
+/// reconciles this answer with the matching job/entry generation.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) enum RemoteTransferResult {
+    Capabilities(Result<ScopedCapabilities, ScopedError>),
+    List(Result<ScopedListing, ScopedError>),
+    Stat(Result<Option<ScopedMetadata>, ScopedError>),
+    Read(Result<Fetched, ScopedError>),
+    Mkdir(Result<ScopedMkdir, ScopedError>),
+    Write(Result<Version, ScopedError>),
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct RemoteTransferCompletion {
+    permit: u64,
+    pub operation: RemoteTransferRef,
+    pub result: RemoteTransferResult,
 }
 
 /// One result delivered to the app.
@@ -211,6 +346,7 @@ pub(crate) enum Finished {
         operation: u64,
         batch: u64,
     },
+    Transfer(RemoteTransferCompletion),
 }
 
 /// A path held by an operation. A subtree hold also covers every descendant.
@@ -285,6 +421,7 @@ enum RunningKind {
     Write,
     ReplaceFetch,
     ReplaceWrite,
+    Transfer(RemoteTransferRef),
     Move(MoveState),
     /// The host says whether a path stays in the workspace.
     Check,
@@ -296,6 +433,7 @@ enum WorkerResult {
     Finished(u64, Finished),
     ReplaceItem(u64, Finished),
     ReplaceDone(u64, Finished),
+    Transfer(u64, RemoteTransferRef, RemoteTransferResult),
     Move(u64, Result<(), OpError>),
     MoveProbe(u64, Result<(bool, bool), OpError>),
 }
@@ -360,9 +498,11 @@ pub(crate) struct RemoteFileOps {
     generated_holds: Vec<HeldPath>,
     databases: HashSet<PathBuf>,
     pending_saves: HashMap<PathBuf, PendingSave>,
+    next_save_generation: u64,
     next_id: u64,
     /// Jobs started since [`RemoteFileOps::take_jobs`], for the jobs list.
     new_jobs: Vec<robotou_core::jobs::JobWatch>,
+    file_web_permits: Arc<Mutex<HashMap<u64, Arc<FileWebPermitState>>>>,
 }
 
 impl RemoteFileOps {
@@ -382,9 +522,54 @@ impl RemoteFileOps {
             generated_holds: Vec::new(),
             databases: HashSet::new(),
             pending_saves: HashMap::new(),
+            next_save_generation: 0,
             next_id: 1,
             new_jobs: Vec::new(),
+            file_web_permits: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub(crate) fn issue_file_web_preview(
+        &mut self,
+        workspace_generation: u64,
+        session_generation: u64,
+        root: &RelPath,
+    ) -> Result<FileWebPreviewPermit, String> {
+        let wanted = HeldPath::file(root.clone());
+        if self
+            .running
+            .values()
+            .flat_map(|running| &running.holds)
+            .chain(self.copy_operations.values())
+            .chain(&self.generated_holds)
+            .any(|held| held.overlaps(&wanted))
+        {
+            return Err("another host operation is using the preview source".into());
+        }
+        let parent = root
+            .as_str()
+            .rsplit_once('/')
+            .map_or_else(RelPath::root, |(parent, _)| {
+                RelPath::parse(parent).expect("a relative path parent remains valid")
+            });
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let state = Arc::new(FileWebPermitState {
+            workspace_generation,
+            session_generation,
+            active: AtomicBool::new(true),
+        });
+        self.file_web_permits
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(id, Arc::clone(&state));
+        Ok(FileWebPreviewPermit {
+            id,
+            parent,
+            files: Arc::clone(&self.files),
+            state,
+            registry: Arc::clone(&self.file_web_permits),
+        })
     }
 
     /// A job for the jobs list, which shows it until the worker drops it.
@@ -417,7 +602,8 @@ impl RemoteFileOps {
                 RunningKind::Upload(_, _) | RunningKind::Write | RunningKind::ReplaceWrite => {
                     uploading += 1
                 }
-                RunningKind::Move(_)
+                RunningKind::Transfer(_)
+                | RunningKind::Move(_)
                 | RunningKind::Check
                 | RunningKind::Delete
                 | RunningKind::Other => {}
@@ -575,22 +761,35 @@ impl RemoteFileOps {
             .any(|database| database.starts_with(&path))
     }
 
-    pub(crate) fn note_save(&mut self, path: &Path, wait: Option<AgentWait>) -> u64 {
-        let path = crate::remote_files::normalize_local_path(path);
-        let pending = self.pending_saves.entry(path).or_default();
-        pending.generation += 1;
-        if let Some(wait) = wait {
-            pending.waits.push((pending.generation, wait));
-        }
-        pending.generation
+    fn next_save_generation(&mut self) -> u64 {
+        self.next_save_generation = self.next_save_generation.wrapping_add(1).max(1);
+        self.next_save_generation
     }
 
-    pub(crate) fn ensure_save(&mut self, path: &Path) {
+    pub(crate) fn note_save(&mut self, path: &Path, wait: Option<AgentWait>) -> u64 {
         let path = crate::remote_files::normalize_local_path(path);
+        let generation = self.next_save_generation();
         let pending = self.pending_saves.entry(path).or_default();
-        if pending.generation == 0 {
-            pending.generation = 1;
+        pending.generation = generation;
+        if let Some(wait) = wait {
+            pending.waits.push((generation, wait));
         }
+        generation
+    }
+
+    pub(crate) fn ensure_save(&mut self, path: &Path) -> u64 {
+        let path = crate::remote_files::normalize_local_path(path);
+        if let Some(generation) = self
+            .pending_saves
+            .get(&path)
+            .map(|pending| pending.generation)
+            .filter(|generation| *generation != 0)
+        {
+            return generation;
+        }
+        let generation = self.next_save_generation();
+        self.pending_saves.entry(path).or_default().generation = generation;
+        generation
     }
 
     pub(crate) fn pending_generation(&self, path: &Path) -> Option<u64> {
@@ -735,6 +934,55 @@ impl RemoteFileOps {
             id,
             answers: self.answers.clone(),
         })
+    }
+
+    /// Starts one confined transfer operation. A completion does not release its hold; callers
+    /// must first reconcile it and then call [`RemoteFileOps::finish_transfer`].
+    #[allow(dead_code)]
+    pub(crate) fn start_transfer(
+        &mut self,
+        operation: RemoteTransferRef,
+        request: RemoteTransferRequest,
+    ) -> Result<(), String> {
+        let holds = transfer_holds(&request)?;
+        for local in self.pending_saves.keys().chain(self.databases.iter()) {
+            let Ok(rel) = RelPath::from_local(&self.cache_root, local) else {
+                continue;
+            };
+            let protected = HeldPath::file(rel);
+            if holds.iter().any(|wanted| wanted.overlaps(&protected)) {
+                return Err(robotou_core::t!(
+                    "{path}: wait for the operation to finish first",
+                    path = protected.path.as_str()
+                ));
+            }
+        }
+        let permit = self
+            .reserve(holds, None, RunningKind::Transfer(operation))
+            .map_err(|busy| {
+                robotou_core::t!(
+                    "{path}: wait for the operation to finish first",
+                    path = busy.path.as_str()
+                )
+            })?;
+        let files = Arc::clone(&self.files);
+        spawn_worker(permit, move |id| {
+            let result = run_transfer_request(&*files, request);
+            WorkerResult::Transfer(id, operation, result)
+        });
+        Ok(())
+    }
+
+    /// Releases exactly the generation-qualified completion that the coordinator reconciled.
+    #[allow(dead_code)]
+    pub(crate) fn finish_transfer(&mut self, completion: &RemoteTransferCompletion) -> bool {
+        let matches = self.running.get(&completion.permit).is_some_and(|running| {
+            matches!(running.kind, RunningKind::Transfer(operation) if operation == completion.operation)
+        });
+        if matches {
+            self.running.remove(&completion.permit);
+        }
+        matches
     }
 
     pub(crate) fn start_replace_fetches(
@@ -887,12 +1135,12 @@ impl RemoteFileOps {
 
     pub(crate) fn start_overwrite(&mut self, path: PathBuf, rel: RelPath) -> Result<(), Busy> {
         let path = crate::remote_files::normalize_local_path(&path);
-        let generation = self.pending_generation(&path).unwrap_or(0);
         let permit = self.reserve(
             vec![HeldPath::file(rel.clone())],
             Some(path.clone()),
             RunningKind::Upload(path.clone(), false),
         )?;
+        let generation = self.ensure_save(&path);
         let files = Arc::clone(&self.files);
         spawn_finished(permit, move || Finished::Overwrite {
             path: path.clone(),
@@ -1131,7 +1379,9 @@ impl RemoteFileOps {
             };
             let replace = matches!(
                 &result,
-                WorkerResult::ReplaceItem(_, _) | WorkerResult::ReplaceDone(_, _)
+                WorkerResult::ReplaceItem(_, _)
+                    | WorkerResult::ReplaceDone(_, _)
+                    | WorkerResult::Transfer(_, _, _)
             );
             self.apply_result(result, &mut finished, &mut lost_connection);
             // Other results choose names or move copies as they are applied. Keep later operations
@@ -1162,6 +1412,17 @@ impl RemoteFileOps {
             WorkerResult::ReplaceDone(id, result) if self.running.contains_key(&id) => {
                 finished.push(result);
             }
+            WorkerResult::Transfer(id, operation, result)
+                if self.running.get(&id).is_some_and(|running| {
+                    matches!(running.kind, RunningKind::Transfer(expected) if expected == operation)
+                }) =>
+            {
+                finished.push(Finished::Transfer(RemoteTransferCompletion {
+                    permit: id,
+                    operation,
+                    result,
+                }));
+            }
             WorkerResult::Move(id, result) if self.running.contains_key(&id) => {
                 self.move_answer(id, result, finished, lost_connection);
             }
@@ -1170,6 +1431,7 @@ impl RemoteFileOps {
             }
             WorkerResult::ReplaceItem(_, _)
             | WorkerResult::ReplaceDone(_, _)
+            | WorkerResult::Transfer(_, _, _)
             | WorkerResult::Move(_, _)
             | WorkerResult::MoveProbe(_, _) => {}
         }
@@ -1303,6 +1565,77 @@ impl RemoteFileOps {
 }
 
 const MOVE_RETRY: Duration = Duration::from_millis(250);
+
+fn transfer_rel(path: &ScopedPath) -> Result<RelPath, String> {
+    let wire = path.components().collect::<Vec<_>>().join("/");
+    RelPath::parse(&wire).map_err(|error| {
+        robotou_core::t!(
+            "{path}: the host name cannot be represented safely by this client: {error}",
+            path = path.to_string(),
+            error = error.to_string()
+        )
+    })
+}
+
+fn transfer_holds(request: &RemoteTransferRequest) -> Result<Vec<HeldPath>, String> {
+    Ok(match request {
+        RemoteTransferRequest::Capabilities => Vec::new(),
+        RemoteTransferRequest::List { dir, .. } => vec![HeldPath::subtree(transfer_rel(dir)?)],
+        RemoteTransferRequest::Stat { path }
+        | RemoteTransferRequest::Read { path, .. }
+        | RemoteTransferRequest::Write { path, .. } => vec![HeldPath::file(transfer_rel(path)?)],
+        RemoteTransferRequest::Mkdir { path } => vec![HeldPath::subtree(transfer_rel(path)?)],
+    })
+}
+
+fn run_transfer_request(
+    files: &dyn RemoteFiles,
+    request: RemoteTransferRequest,
+) -> RemoteTransferResult {
+    match request {
+        RemoteTransferRequest::Capabilities => {
+            RemoteTransferResult::Capabilities(files.scoped_capabilities())
+        }
+        RemoteTransferRequest::List { dir, cap } => {
+            RemoteTransferResult::List(files.scoped_list(&dir, cap))
+        }
+        RemoteTransferRequest::Stat { path } => {
+            RemoteTransferResult::Stat(files.scoped_stat(&path))
+        }
+        RemoteTransferRequest::Read { path, limit } => {
+            RemoteTransferResult::Read(files.scoped_fetch(&path, limit))
+        }
+        RemoteTransferRequest::Mkdir { path } => {
+            RemoteTransferResult::Mkdir(files.scoped_create_dir(&path))
+        }
+        RemoteTransferRequest::Write {
+            path,
+            data,
+            observed,
+            limit,
+        } => {
+            let result = if data.len() as u64 > limit {
+                Err(ScopedError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("file exceeded the {limit}-byte limit"),
+                )))
+            } else {
+                let base = match observed {
+                    None => Ok(Base::New),
+                    Some(version) => Version::from_transfer_target(version)
+                        .map(Base::Version)
+                        .ok_or_else(|| {
+                            ScopedError::Conflict(
+                                "destination version cannot be checked by this host".into(),
+                            )
+                        }),
+                };
+                base.and_then(|base| files.scoped_store(&path, &data, base))
+            };
+            RemoteTransferResult::Write(result)
+        }
+    }
+}
 
 fn parent_and_name(path: &RelPath) -> (RelPath, &str) {
     match path.as_str().rsplit_once('/') {
@@ -1440,6 +1773,19 @@ fn spawn_replace_writes(
     });
 }
 
+impl Drop for RemoteFileOps {
+    fn drop(&mut self) {
+        for state in self
+            .file_web_permits
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+        {
+            state.active.store(false, Ordering::Release);
+        }
+    }
+}
+
 /// A path's last part, for a job's title.
 fn shown_name(path: &Path) -> String {
     path.file_name()
@@ -1455,4 +1801,256 @@ fn spawn_worker(permit: Permit, work: impl FnOnce(u64) -> WorkerResult + Send + 
 
 fn spawn_finished(permit: Permit, work: impl FnOnce() -> Finished + Send + 'static) {
     spawn_worker(permit, move |id| WorkerResult::Finished(id, work()));
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+    use robotou_core::scoped_fs::EndpointPlatform;
+    use robotou_core::workspace_fs::FileSystemBackend;
+    use robotou_core::{TransferJobGeneration, TransferJobId};
+    use robotou_remote::{ScopedEntryKind, ScopedMetadata};
+    use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FakeFiles {
+        writes: AtomicUsize,
+        fail_read: bool,
+    }
+
+    impl FileSystemBackend for FakeFiles {
+        fn list_dir(&self, _dir: &RelPath) -> io::Result<Vec<DirEntry>> {
+            Ok(Vec::new())
+        }
+
+        fn list_files(&self, _cap: usize) -> io::Result<Vec<RelPath>> {
+            Ok(Vec::new())
+        }
+    }
+
+    impl RemoteFiles for FakeFiles {
+        fn fetch(&self, _path: &RelPath, _limit: u64) -> io::Result<Fetched> {
+            unreachable!("transfer reads use scoped_fetch")
+        }
+
+        fn store(&self, _path: &RelPath, _data: &[u8], _base: Base) -> Result<Version, StoreError> {
+            unreachable!("transfer writes use scoped_store")
+        }
+
+        fn check_inside(&self, _path: &RelPath, _writing: bool) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn scoped_stat(&self, _path: &ScopedPath) -> Result<Option<ScopedMetadata>, ScopedError> {
+            Ok(Some(ScopedMetadata {
+                kind: ScopedEntryKind::File,
+                size: 3,
+                mtime: Some(4),
+                actual_name: None,
+            }))
+        }
+
+        fn scoped_fetch(&self, _path: &ScopedPath, limit: u64) -> Result<Fetched, ScopedError> {
+            if self.fail_read {
+                return Err(ScopedError::PermissionDenied("denied".into()));
+            }
+            if limit < 3 {
+                return Err(ScopedError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "limit",
+                )));
+            }
+            Ok(Fetched {
+                data: b"abc".to_vec(),
+                version: Version::of(b"abc", Some(4)),
+            })
+        }
+
+        fn scoped_store(
+            &self,
+            _path: &ScopedPath,
+            data: &[u8],
+            base: Base,
+        ) -> Result<Version, ScopedError> {
+            assert!(!matches!(base, Base::Any));
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(Version::of(data, Some(5)))
+        }
+    }
+
+    fn path(name: &str) -> ScopedPath {
+        ScopedPath::from_names([name], EndpointPlatform::Unix, 1024).unwrap()
+    }
+
+    fn operation(workspace_generation: u64, entry_generation: u64) -> RemoteTransferRef {
+        RemoteTransferRef {
+            workspace_generation,
+            job: TransferJobRef {
+                id: TransferJobId(7),
+                generation: TransferJobGeneration(8),
+            },
+            entry: 9,
+            entry_generation,
+        }
+    }
+
+    fn completion(ops: &mut RemoteFileOps) -> RemoteTransferCompletion {
+        for _ in 0..100 {
+            let (mut finished, _) = ops.poll();
+            if let Some(Finished::Transfer(completion)) = finished.pop() {
+                return completion;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("transfer worker did not answer")
+    }
+
+    fn ops(fail_read: bool) -> RemoteFileOps {
+        RemoteFileOps::new(
+            Arc::new(FakeFiles {
+                writes: AtomicUsize::new(0),
+                fail_read,
+            }),
+            PathBuf::from("/private/cache/not-exposed"),
+        )
+    }
+
+    #[test]
+    fn file_web_preview_permit_is_scoped_versioned_bounded_and_revocable() {
+        let mut ops = ops(false);
+        let permit = ops
+            .issue_file_web_preview(7, 9, &RelPath::parse("docs/page.html").unwrap())
+            .unwrap();
+        let nested = ScopedPath::parse(Path::new("docs/pic.png"), EndpointPlatform::Unix).unwrap();
+        let read = permit.read(&nested, 3).unwrap();
+        assert_eq!(read.bytes, b"abc");
+        assert_eq!(read.version, Version::of(b"abc", Some(4)));
+        assert!(permit.read(&path("outside.png"), 3).is_err());
+        assert!(permit.read(&nested, 2).is_err());
+        permit.revoke();
+        assert!(permit.read(&nested, 3).is_err());
+    }
+
+    #[test]
+    fn transfer_completion_keeps_generation_and_hold_until_reconciled() {
+        let mut ops = ops(false);
+        let identity = operation(11, 12);
+        ops.start_transfer(
+            identity,
+            RemoteTransferRequest::Read {
+                path: path("file"),
+                limit: 3,
+            },
+        )
+        .unwrap();
+        assert!(ops.held(&RelPath::parse("file").unwrap()));
+        assert!(ops
+            .start_delete(
+                PathBuf::from("/private/cache/not-exposed/file"),
+                RelPath::parse("file").unwrap(),
+                None,
+            )
+            .is_err());
+
+        let answer = completion(&mut ops);
+        assert_eq!(answer.operation, identity);
+        assert!(
+            matches!(answer.result, RemoteTransferResult::Read(Ok(ref fetched)) if fetched.data == b"abc")
+        );
+        assert!(ops.held(&RelPath::parse("file").unwrap()));
+        assert!(ops.finish_transfer(&answer));
+        assert!(!ops.held(&RelPath::parse("file").unwrap()));
+    }
+
+    #[test]
+    fn stale_generation_cannot_release_successor_permit() {
+        let mut ops = ops(false);
+        ops.start_transfer(
+            operation(2, 3),
+            RemoteTransferRequest::Stat { path: path("file") },
+        )
+        .unwrap();
+        let mut answer = completion(&mut ops);
+        answer.operation.entry_generation += 1;
+        assert!(!ops.finish_transfer(&answer));
+        assert!(ops.held(&RelPath::parse("file").unwrap()));
+    }
+
+    #[test]
+    fn errors_stay_typed_and_release_after_reconciliation() {
+        let mut ops = ops(true);
+        ops.start_transfer(
+            operation(1, 1),
+            RemoteTransferRequest::Read {
+                path: path("secret"),
+                limit: 3,
+            },
+        )
+        .unwrap();
+        let answer = completion(&mut ops);
+        assert!(matches!(
+            answer.result,
+            RemoteTransferResult::Read(Err(ScopedError::PermissionDenied(_)))
+        ));
+        assert!(ops.held(&RelPath::parse("secret").unwrap()));
+        assert!(ops.finish_transfer(&answer));
+        assert!(!ops.held(&RelPath::parse("secret").unwrap()));
+    }
+
+    #[test]
+    fn failed_save_retry_gets_a_fresh_attempt_identity() {
+        let mut ops = ops(false);
+        let path = Path::new("/private/cache/not-exposed/file");
+        assert_eq!(ops.note_save(path, None), 1);
+        assert_eq!(ops.note_save(path, None), 2);
+        assert!(ops.finish_save(path, 1, true).again);
+        assert!(!ops.finish_save(path, 2, false).again);
+        assert_eq!(ops.ensure_save(path), 3);
+    }
+
+    #[test]
+    fn pending_save_protects_transfer_destination() {
+        let mut ops = ops(false);
+        ops.note_save(Path::new("/private/cache/not-exposed/file"), None);
+        let refused = ops.start_transfer(
+            operation(1, 1),
+            RemoteTransferRequest::Write {
+                path: path("file"),
+                data: b"new".to_vec(),
+                observed: None,
+                limit: 3,
+            },
+        );
+        assert!(refused.is_err());
+    }
+
+    #[test]
+    fn host_names_outside_rel_path_contract_are_reported_without_panicking() {
+        let scoped =
+            ScopedPath::from_names(["x:"], robotou_core::scoped_fs::EndpointPlatform::Unix, 100)
+                .unwrap();
+        let error = transfer_holds(&RemoteTransferRequest::Stat { path: scoped }).unwrap_err();
+        assert!(error.contains("cannot be represented safely"), "{error}");
+    }
+
+    #[test]
+    fn checked_write_enforces_limit_and_never_uses_unconditional_base() {
+        let mut ops = ops(false);
+        ops.start_transfer(
+            operation(1, 2),
+            RemoteTransferRequest::Write {
+                path: path("file"),
+                data: b"toolarge".to_vec(),
+                observed: None,
+                limit: 3,
+            },
+        )
+        .unwrap();
+        let answer = completion(&mut ops);
+        assert!(matches!(
+            answer.result,
+            RemoteTransferResult::Write(Err(ScopedError::Io(_)))
+        ));
+        assert!(ops.finish_transfer(&answer));
+    }
 }

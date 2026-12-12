@@ -13,10 +13,12 @@
 //! SFTP has no compare-and-swap: between the last check and the rename a change on the host can
 //! still be overwritten. The window is a few milliseconds and is documented.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use robotou_core::i18n::tr;
+use robotou_core::scoped_fs::EndpointPlatform;
 use robotou_core::t;
 use robotou_core::workspace_fs::RelPath;
 use robotou_core::{PaneEvent, PaneKind, WorkspaceFileOperation};
@@ -26,8 +28,8 @@ use serde::{Deserialize, Serialize};
 use crate::app::App;
 use crate::remote::RemoteWorkspace;
 use crate::remote_file_ops::{
-    AgentWait, FetchError, FetchPurpose as Purpose, FetchResult, Finished, OpError,
-    TreeUploadOptions,
+    AgentWait, FetchError, FetchPurpose as Purpose, FetchResult, FileWebPreviewPermit, Finished,
+    OpError, RemoteTransferCompletion, RemoteTransferRef, RemoteTransferRequest, TreeUploadOptions,
 };
 use crate::workspaces::strip_verbatim;
 
@@ -41,6 +43,7 @@ pub const DATABASE_FETCH_LIMIT: u64 = 512 * 1024 * 1024;
 pub(crate) struct RemoteFileBatches {
     next: u64,
     batches: HashMap<u64, RemoteFileBatch>,
+    transfer_completions: VecDeque<RemoteTransferCompletion>,
 }
 
 struct RemoteFileBatch {
@@ -1264,6 +1267,68 @@ impl App {
         false
     }
 
+    pub(crate) fn issue_file_web_preview_permit(
+        &mut self,
+        session_generation: u64,
+        path: &Path,
+    ) -> Result<(FileWebPreviewPermit, RelPath, EndpointPlatform), String> {
+        let workspace = self
+            .remote
+            .workspace
+            .as_mut()
+            .ok_or_else(|| t!("the remote workspace is closed"))?;
+        let rel = workspace
+            .copies
+            .rel(path)
+            .ok_or_else(|| "the preview source is outside the host workspace".to_string())?;
+        let permit = workspace.file_ops.issue_file_web_preview(
+            self.workspace_generation,
+            session_generation,
+            &rel,
+        )?;
+        let platform = if workspace.windows {
+            EndpointPlatform::Windows
+        } else {
+            EndpointPlatform::Unix
+        };
+        Ok((permit, rel, platform))
+    }
+
+    /// Starts one generation-qualified confined host operation for the app-owned transfer
+    /// coordinator. The completion remains reserved until [`App::finish_remote_transfer`].
+    #[allow(dead_code)]
+    pub(crate) fn start_remote_transfer(
+        &mut self,
+        operation: RemoteTransferRef,
+        request: RemoteTransferRequest,
+    ) -> Result<(), String> {
+        if operation.workspace_generation != self.workspace_generation {
+            return Err(t!("the remote workspace changed during the transfer"));
+        }
+        let Some(workspace) = self.remote.workspace.as_mut() else {
+            return Err(t!("the remote workspace is closed"));
+        };
+        workspace.file_ops.start_transfer(operation, request)
+    }
+
+    /// Takes typed transfer answers without releasing their lifecycle permits.
+    #[allow(dead_code)]
+    pub(crate) fn take_remote_transfer_completions(&mut self) -> Vec<RemoteTransferCompletion> {
+        self.remote_file_batches
+            .transfer_completions
+            .drain(..)
+            .collect()
+    }
+
+    /// Releases a transfer permit only after the coordinator has reconciled the exact answer.
+    #[allow(dead_code)]
+    pub(crate) fn finish_remote_transfer(&mut self, completion: &RemoteTransferCompletion) -> bool {
+        self.remote
+            .workspace
+            .as_mut()
+            .is_some_and(|workspace| workspace.file_ops.finish_transfer(completion))
+    }
+
     /// `files.rename` and `files.move`: the files pane parses the paths; the workspace owner
     /// starts the host operation after checking every held path.
     pub(crate) fn relocate_entry(&mut self, id: &str, args: &[String]) {
@@ -1721,9 +1786,12 @@ impl App {
     }
 
     fn queue_remote_save(&mut self, path: &Path, mut wait: Option<AgentWait>) {
+        let web_saved_epoch = self.file_web_saved_epoch(path);
         let mut agent_answer = None;
         let mut notice = None;
         let save_error;
+        let web_save_state;
+        let web_upload_generation;
         {
             let Some(ws) = self.remote.workspace.as_mut() else {
                 return;
@@ -1745,6 +1813,7 @@ impl App {
                 return;
             };
             if let CopyState::Conflict { why } = &entry.state {
+                web_save_state = "conflict";
                 let message = t!(
                     "{rel}: saved here, not on the host ({why}); remote overwrite or remote revert",
                     rel = rel.as_str(),
@@ -1757,6 +1826,7 @@ impl App {
                     notice = Some(message);
                 }
             } else {
+                web_save_state = "sending";
                 entry.state = CopyState::Unsent {
                     why: tr("wait for the operation to finish first").into(),
                 };
@@ -1770,6 +1840,7 @@ impl App {
                     ws.file_ops.note_save(&path, wait.take());
                 }
             }
+            web_upload_generation = ws.file_ops.pending_generation(&path);
             save_error = ws.copies.save().err();
         }
         if let Some((wait, ok, message)) = agent_answer {
@@ -1781,6 +1852,13 @@ impl App {
         if let Some(message) = save_error {
             self.notify(message);
         }
+        self.file_web.update_remote_save_state(
+            path,
+            web_save_state,
+            false,
+            web_upload_generation,
+            web_saved_epoch,
+        );
         self.flush_remote_uploads();
     }
 
@@ -1792,7 +1870,7 @@ impl App {
 
     /// `remote push`: queues every unsent copy; held ones go when their operation finishes.
     pub(crate) fn remote_push(&mut self) {
-        let Some(ws) = self.remote.workspace.as_mut() else {
+        let Some(ws) = self.remote.workspace.as_ref() else {
             self.notify(t!("no remote workspace is open"));
             return;
         };
@@ -1813,8 +1891,37 @@ impl App {
             .values()
             .filter(|entry| matches!(entry.state, CopyState::Conflict { .. }))
             .count();
-        for path in &unsent {
-            ws.file_ops.ensure_save(path);
+        let saved_epochs = unsent
+            .iter()
+            .map(|path| {
+                let epoch = self
+                    .file_web_saved_epoch(path)
+                    .or_else(|| self.file_web.saved_epoch_for_preview_path(path));
+                (path.clone(), epoch)
+            })
+            .collect::<Vec<_>>();
+        let admissions = {
+            let ws = self
+                .remote
+                .workspace
+                .as_mut()
+                .expect("workspace was checked");
+            saved_epochs
+                .into_iter()
+                .map(|(path, epoch)| {
+                    let generation = ws.file_ops.ensure_save(&path);
+                    (path, generation, epoch)
+                })
+                .collect::<Vec<_>>()
+        };
+        for (path, generation, epoch) in admissions {
+            self.file_web.update_remote_save_state(
+                &path,
+                "sending",
+                false,
+                Some(generation),
+                epoch,
+            );
         }
         let started = unsent.len();
         self.flush_remote_uploads();
@@ -1864,6 +1971,15 @@ impl App {
             .any(|text| Some(&text) != on_disk.as_ref())
     }
 
+    fn file_web_saved_epoch(&self, path: &Path) -> Option<robotou_core::web_edit::EditEpoch> {
+        let document = self.file_web.document_for_preview_path(path)?;
+        self.panes
+            .values()
+            .find_map(|pane| pane.web_document_snapshot(document))
+            .filter(|snapshot| !snapshot.dirty)
+            .map(|snapshot| snapshot.epoch)
+    }
+
     /// `remote overwrite`: replaces the host's file with the open copy, whatever it is now.
     pub(crate) fn remote_overwrite(&mut self) {
         let Some((path, rel)) = self.active_remote_copy() else {
@@ -1873,12 +1989,14 @@ impl App {
             self.notify(t!("{rel}: save it first", rel = rel.as_str()));
             return;
         }
-        let started = self
-            .remote
-            .workspace
-            .as_mut()
-            .is_some_and(|ws| ws.file_ops.start_overwrite(path, rel.clone()).is_ok());
-        if !started {
+        let web_saved_epoch = self.file_web_saved_epoch(&path);
+        let upload_generation = self.remote.workspace.as_mut().and_then(|ws| {
+            ws.file_ops
+                .start_overwrite(path.clone(), rel.clone())
+                .ok()
+                .and_then(|()| ws.file_ops.pending_generation(&path))
+        });
+        if upload_generation.is_none() {
             self.notify(format!(
                 "{}: {}",
                 rel.as_str(),
@@ -1886,6 +2004,13 @@ impl App {
             ));
             return;
         }
+        self.file_web.update_remote_save_state(
+            &path,
+            "sending",
+            false,
+            upload_generation,
+            web_saved_epoch,
+        );
         self.notify(t!("{rel}: replacing the host's file", rel = rel.as_str()));
     }
 
@@ -1961,6 +2086,45 @@ impl App {
         self.start_fetch(path, rel, Purpose::Follow { base, text });
     }
 
+    fn update_file_web_remote_save_state(
+        &mut self,
+        path: &Path,
+        upload_generation: u64,
+        upload_confirmed: bool,
+    ) {
+        let connected = self.remote.connection.as_ref().is_some_and(|connection| {
+            matches!(
+                connection.state(),
+                robotou_remote::connection::ConnectionState::Connected(_)
+            )
+        });
+        let state = self.remote.workspace.as_ref().and_then(|workspace| {
+            let rel = workspace.copies.rel(path)?;
+            let entry = workspace.copies.entries.get(rel.as_str())?;
+            Some(match &entry.state {
+                CopyState::OnHost => "saved_host",
+                CopyState::Unsent { .. }
+                    if workspace.file_ops.pending_generation(path).is_some()
+                        || workspace.file_ops.uploading(path) =>
+                {
+                    "sending"
+                }
+                CopyState::Unsent { .. } if connected => "failed",
+                CopyState::Unsent { .. } => "offline",
+                CopyState::Conflict { .. } => "conflict",
+            })
+        });
+        if let Some(state) = state {
+            self.file_web.update_remote_save_state(
+                path,
+                state,
+                upload_confirmed,
+                Some(upload_generation),
+                None,
+            );
+        }
+    }
+
     /// Reads the copy at `path` again in every editor that has it open.
     fn reload_in_editors(&mut self, path: &Path) {
         let arg = path.to_string_lossy().into_owned();
@@ -2027,21 +2191,49 @@ impl App {
                         Purpose::OpenBatch { batch, index } => Some((*batch, *index)),
                         _ => None,
                     };
+                    let opened = matches!(purpose, Purpose::Open);
                     let success = self.fetch_done(&path, purpose, generation, result);
                     if let Some((batch, index)) = batch {
                         self.remote_file_batch_finished(batch, index, success);
+                    }
+                    if opened {
+                        let pending = self.pending_web_previews.iter().find_map(
+                            |(pending, workspace_generation)| {
+                                (*workspace_generation == self.workspace_generation
+                                    && robotou_core::same_file(pending, &path))
+                                .then(|| pending.clone())
+                            },
+                        );
+                        if let Some(pending) = pending {
+                            self.pending_web_previews.remove(&pending);
+                            if success {
+                                if let Err(message) = self
+                                    .preview_web_command(&[pending.to_string_lossy().into_owned()])
+                                {
+                                    self.notify(message);
+                                }
+                            }
+                        }
                     }
                 }
                 Finished::Upload {
                     path,
                     generation,
                     result,
-                } => self.upload_done(&path, Some(generation), result),
+                } => {
+                    let confirmed = result.is_ok();
+                    self.upload_done(&path, Some(generation), result);
+                    self.update_file_web_remote_save_state(&path, generation, confirmed);
+                }
                 Finished::Overwrite {
                     path,
                     generation,
                     result,
-                } => self.upload_done(&path, Some(generation), result),
+                } => {
+                    let confirmed = result.is_ok();
+                    self.upload_done(&path, Some(generation), result);
+                    self.update_file_web_remote_save_state(&path, generation, confirmed);
+                }
                 Finished::Diff { path, result } => self.diff_done(&path, result),
                 Finished::MoveUncertain {
                     from,
@@ -2131,6 +2323,11 @@ impl App {
                     if let Some(ws) = self.remote.workspace.as_mut() {
                         ws.file_ops.finish_replace_batch(batch);
                     }
+                }
+                Finished::Transfer(completion) => {
+                    self.remote_file_batches
+                        .transfer_completions
+                        .push_back(completion);
                 }
             }
         }
@@ -2301,6 +2498,9 @@ impl App {
                     self.answer_agent(wait.chat_id, wait.call_id, false, message.clone());
                 }
                 self.reload_in_editors(path);
+                let epoch = self.file_web_saved_epoch(path);
+                self.file_web
+                    .update_remote_save_state(path, "saved_host", true, None, epoch);
                 self.notify(message);
                 false
             }
@@ -2853,9 +3053,11 @@ fn remove_empty_dirs(dir: &Path) {
     let _ = std::fs::remove_dir(dir);
 }
 
-/// Writes next to `path`, then renames into place, so a reader never sees half a file.
+/// Writes and synchronizes next to `path`, then renames into place, so a reader never sees half a
+/// file and a successful journal publication has reached the local filesystem's durable boundary.
 pub(crate) fn write_atomically(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
+    let parent = path.parent();
+    if let Some(dir) = parent {
         std::fs::create_dir_all(dir)?;
     }
     let name = path
@@ -2863,6 +3065,14 @@ pub(crate) fn write_atomically(path: &Path, data: &[u8]) -> std::io::Result<()> 
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let temp = path.with_file_name(format!(".{name}.robotou-write"));
-    std::fs::write(&temp, data)?;
-    std::fs::rename(&temp, path)
+    let mut file = std::fs::File::create(&temp)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temp, path)?;
+    #[cfg(unix)]
+    if let Some(parent) = parent {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }

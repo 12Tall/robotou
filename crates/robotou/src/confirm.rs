@@ -22,6 +22,43 @@ use crate::workspaces::Switch;
 const MAX_ITEMS: usize = 8;
 const WIDTH: u16 = 64;
 
+/// Shared visual and placement helpers for modal decision boxes. Transfer conflicts reuse these
+/// without changing the existing boolean confirmation contract.
+pub(crate) fn dialog_area(screen: Rect, wanted_width: u16, wanted_height: u16) -> Rect {
+    let width = screen.width.min(wanted_width);
+    let height = screen.height.min(wanted_height);
+    Rect {
+        x: screen.x + screen.width.saturating_sub(width) / 2,
+        y: screen.y + screen.height.saturating_sub(height) / 2,
+        width,
+        height,
+    }
+}
+
+pub(crate) fn dialog_block(title: String, informational: bool) -> Block<'static> {
+    Block::bordered()
+        .border_style(Style::default().fg(if informational {
+            Color::Cyan
+        } else {
+            Color::Yellow
+        }))
+        .title(Span::styled(
+            format!(" {title} "),
+            Style::default().add_modifier(Modifier::BOLD),
+        ))
+}
+
+pub(crate) fn selected_style() -> Style {
+    Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+}
+
+pub(crate) fn point_in(rect: Rect, column: u16, row: u16) -> bool {
+    column >= rect.x
+        && column < rect.x.saturating_add(rect.width)
+        && row >= rect.y
+        && row < rect.y.saturating_add(rect.height)
+}
+
 /// What happens when the user agrees.
 #[derive(Debug)]
 pub enum Then {
@@ -110,12 +147,7 @@ fn place(screen: Rect, state: &ConfirmState) -> Placed {
     // Border, message, blank, items (and a blank), buttons, border.
     let wanted = 2 + message_rows + 1 + if items.is_empty() { 0 } else { item_rows + 1 } + 1;
     let height = screen.height.min(wanted);
-    let area = Rect {
-        x: screen.x + (screen.width - width) / 2,
-        y: screen.y + (screen.height - height) / 2,
-        width,
-        height,
-    };
+    let area = dialog_area(screen, width, height);
     let [cancel, yes] = state.buttons();
     let row = area.y + area.height.saturating_sub(2);
     let yes_width = yes.width() as u16;
@@ -159,16 +191,7 @@ pub fn render(frame: &mut Frame, screen: Rect, state: &ConfirmState) {
     let placed = place(screen, state);
     let area = placed.area;
     frame.render_widget(Clear, area);
-    let block = Block::bordered()
-        .border_style(Style::default().fg(if state.info() {
-            Color::Cyan
-        } else {
-            Color::Yellow
-        }))
-        .title(Span::styled(
-            format!(" {} ", state.confirm.title),
-            Style::default().add_modifier(Modifier::BOLD),
-        ));
+    let block = dialog_block(state.confirm.title.clone(), state.info());
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let text = Rect {
@@ -183,7 +206,7 @@ pub fn render(frame: &mut Frame, screen: Rect, state: &ConfirmState) {
     }
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), text);
     let [cancel, yes] = state.buttons();
-    let chosen = Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
+    let chosen = selected_style();
     let plain = Style::default();
     let (cancel_style, yes_style) = if state.info() {
         (plain, chosen)
@@ -275,12 +298,7 @@ impl App {
             return;
         };
         let placed = place(screen, state);
-        let inside = |r: Rect| {
-            ev.column >= r.x
-                && ev.column < r.x + r.width
-                && ev.row >= r.y
-                && ev.row < r.y + r.height
-        };
+        let inside = |r: Rect| point_in(r, ev.column, ev.row);
         if inside(placed.yes) {
             self.answer_confirm(true);
         } else if inside(placed.cancel) || !inside(placed.area) {

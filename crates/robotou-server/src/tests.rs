@@ -820,6 +820,167 @@ fn files_go_both_ways_through_the_server_with_their_checks() {
 }
 
 #[test]
+fn scoped_host_files_are_confined_bounded_and_checked_over_the_wire() {
+    use crate::proto::{Op, ScopedFileKind, ScopedIssueCode, ScopedListItem, WriteBase};
+
+    let server = TestServer::start();
+    let client = server.client();
+    assert!(client.supports_scoped_files());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    std::fs::create_dir(dir.path().join("empty")).unwrap();
+    std::fs::create_dir(dir.path().join("nested")).unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    std::fs::create_dir(dir.path().join("ignored")).unwrap();
+    std::fs::write(dir.path().join(".gitignore"), "ignored/\n").unwrap();
+    std::fs::write(dir.path().join(".hidden"), b"hidden").unwrap();
+    std::fs::write(dir.path().join("ignored/kept"), b"ignored but transferred").unwrap();
+    #[cfg(unix)]
+    let _special = std::os::unix::net::UnixListener::bind(dir.path().join("special")).unwrap();
+    let bytes: Vec<u8> = (0..700_000u32).map(|n| (n % 251) as u8).collect();
+    std::fs::write(dir.path().join("nested/data.bin"), &bytes).unwrap();
+
+    let listing = client.scoped_list(&root, "", 20).unwrap();
+    assert!(listing.complete);
+    assert!(listing.items.iter().any(|item| matches!(item,
+        ScopedListItem::Entry { name, metadata } if name == ".hidden" && metadata.kind == ScopedFileKind::File)));
+    assert!(listing.items.iter().any(|item| matches!(item,
+        ScopedListItem::Entry { name, metadata } if name == "ignored" && metadata.kind == ScopedFileKind::Directory)));
+    assert!(listing.items.iter().any(|item| matches!(item,
+        ScopedListItem::Error { name: Some(name), code: ScopedIssueCode::Excluded, .. } if name == ".git")));
+    #[cfg(unix)]
+    assert!(listing.items.iter().any(|item| matches!(item,
+        ScopedListItem::Entry { name, metadata } if name == "special" && metadata.kind == ScopedFileKind::Other)));
+    assert!(client
+        .scoped_list(&root, "empty", 1)
+        .unwrap()
+        .items
+        .is_empty());
+    let truncated = client.scoped_list(&root, "", 1).unwrap();
+    assert!(!truncated.complete);
+    assert!(truncated.items.iter().any(|item| matches!(
+        item,
+        ScopedListItem::Error {
+            code: ScopedIssueCode::LimitExceeded,
+            ..
+        }
+    )));
+
+    let (back, version) = client
+        .scoped_read(&root, "nested/data.bin", bytes.len() as u64)
+        .unwrap();
+    assert_eq!(back, bytes);
+    assert_eq!(version.hash, crate::proto::fnv1a(&back));
+    assert_eq!(
+        client
+            .scoped_read(&root, "nested/data.bin", 10)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::FileTooLarge
+    );
+    // A reader disappearing while the sender is held at its credit window releases the channel;
+    // the same server remains usable and shuts down normally at the end of the test.
+    let abandoned = server.client();
+    let (unread, _) = abandoned
+        .open(Op::ScopedRead {
+            root: root.clone(),
+            path: "nested/data.bin".into(),
+            limit: bytes.len() as u64,
+        })
+        .unwrap();
+    drop(unread);
+    drop(abandoned);
+    assert!(server
+        .client()
+        .scoped_stat(&root, "nested/data.bin")
+        .unwrap()
+        .is_some());
+    assert_eq!(client.scoped_stat(&root, "missing").unwrap(), None);
+    assert!(client.scoped_mkdir(&root, "made").unwrap().created);
+    assert!(!client.scoped_mkdir(&root, "made").unwrap().created);
+    std::fs::write(dir.path().join("not-dir"), b"x").unwrap();
+    assert_eq!(
+        client.scoped_mkdir(&root, "not-dir").unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+
+    let v1 = client
+        .scoped_write(&root, "new.bin", WriteBase::New, b"one")
+        .unwrap()
+        .unwrap();
+    assert!(client
+        .scoped_write(&root, "new.bin", WriteBase::New, b"other")
+        .unwrap()
+        .is_err());
+    let v2 = client
+        .scoped_write(&root, "new.bin", WriteBase::Version(v1), b"two")
+        .unwrap()
+        .unwrap();
+    assert!(client
+        .scoped_write(&root, "new.bin", WriteBase::Version(v1), b"late")
+        .unwrap()
+        .is_err());
+    assert_eq!(client.scoped_read(&root, "new.bin", 10).unwrap().1, v2);
+    assert_eq!(std::fs::read(dir.path().join("new.bin")).unwrap(), b"two");
+
+    for unsafe_path in ["../escape", "/absolute", "a//b"] {
+        assert_eq!(
+            client.scoped_stat(&root, unsafe_path).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), b"secret").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+        assert_eq!(
+            client.scoped_stat(&root, "link").unwrap().unwrap().kind,
+            ScopedFileKind::Link
+        );
+        assert_eq!(
+            client.scoped_stat(&root, "special").unwrap().unwrap().kind,
+            ScopedFileKind::Other
+        );
+        assert_eq!(
+            client
+                .scoped_read(&root, "link/secret", 100)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(client
+            .scoped_write(&root, "link/new", WriteBase::New, b"bad")
+            .is_err());
+    }
+
+    // Ending the connection before channel close drops staging and leaves the destination intact.
+    let interrupted = server.client();
+    let (channel, _) = interrupted
+        .open(Op::ScopedWrite {
+            root: root.clone(),
+            path: "new.bin".into(),
+            base: WriteBase::Any,
+        })
+        .unwrap();
+    channel.send(b"partial").unwrap();
+    drop(channel);
+    drop(interrupted);
+    wait_for("scoped upload staging was not cleaned", || {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .all(|entry| !entry.file_name().to_string_lossy().contains(".robotou-"))
+    });
+    assert_eq!(std::fs::read(dir.path().join("new.bin")).unwrap(), b"two");
+}
+
+#[test]
 fn a_watch_sends_what_changes_under_its_root_until_it_is_dropped() {
     use robotou_core::watch::Changed;
     let server = TestServer::start();
@@ -2026,11 +2187,19 @@ fn older_server_without_metrics_capability_degrades_gracefully() {
     let client = Client::over(client_in, client_out).unwrap();
     assert!(!client.supports_metrics());
     assert_eq!(client.metrics().unwrap(), None);
+    assert!(!client.supports_scoped_files());
+    let error = client.scoped_stat("/root", "file").unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    assert!(error.to_string().contains("host robotou is too old"));
     drop(client);
 
     let seen_ops = mock_server.join().unwrap();
     assert!(
         !seen_ops.iter().any(|op| op == "metrics"),
         "must not send Op::Metrics to an older server; saw {seen_ops:?}"
+    );
+    assert!(
+        !seen_ops.iter().any(|op| op.starts_with("scoped_")),
+        "must not send scoped operations to an older server; saw {seen_ops:?}"
     );
 }

@@ -38,6 +38,9 @@ pub const CAN_LSP_INSTALL: &str = "lsp-install";
 /// [`Welcome::can`]: there is [`Op::Metrics`].
 pub const CAN_METRICS: &str = "metrics";
 
+/// [`Welcome::can`]: confined host file operations are available for previews and transfers.
+pub const CAN_SCOPED_FILES: &str = "scoped-files";
+
 /// What is between the paths of [`Op::FsWalk`]'s joined answer. No path holds it: they are relative
 /// and have no empty part.
 pub const BETWEEN_PATHS: &str = "//";
@@ -51,6 +54,7 @@ pub const CAN: &[&str] = &[
     CAN_KEEP_PROCESS,
     CAN_LSP_INSTALL,
     CAN_METRICS,
+    CAN_SCOPED_FILES,
 ];
 
 /// A whole environment, for a program to run as if the client had started it. It can hold keys:
@@ -570,6 +574,33 @@ pub enum Op {
         pattern: String,
         max: usize,
     },
+    /// Unfiltered entries of `dir` below an explicit root, without following links. `.git` is
+    /// reported as excluded. At most `cap` directory entries are examined; a partial answer has
+    /// `complete: false` and must not be used as a complete inventory.
+    ScopedList {
+        root: String,
+        dir: String,
+        cap: usize,
+    },
+    /// Metadata for a root-relative path, without following its final component or any parent
+    /// link. Missing paths answer `null`.
+    ScopedStat { root: String, path: String },
+    /// A confined regular file on a channel, refused past `limit`. The opening reply includes the
+    /// [`FileVersion`] computed from exactly the bytes sent.
+    ScopedRead {
+        root: String,
+        path: String,
+        limit: u64,
+    },
+    /// Makes one confined directory. Existing directories are successful and distinguished from
+    /// newly created ones; an existing non-directory is an error.
+    ScopedMkdir { root: String, path: String },
+    /// Stages bytes beside a confined destination and commits them only if it is still `base`.
+    ScopedWrite {
+        root: String,
+        path: String,
+        base: WriteBase,
+    },
 }
 
 /// How [`Op::Signal`] stops a process.
@@ -600,6 +631,77 @@ pub struct FileStat {
     pub size: u64,
     /// Seconds since the epoch.
     pub mtime: Option<u32>,
+}
+
+/// The kind of a confined filesystem entry. Links are never followed by scoped operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopedFileKind {
+    File,
+    Directory,
+    Link,
+    Other,
+}
+
+/// Metadata returned by confined inventory and stat operations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedMetadata {
+    pub kind: ScopedFileKind,
+    pub size: u64,
+    /// Seconds since the epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<u32>,
+    /// Leaf spelling stored by the filesystem for stat results; absent in listings and answers
+    /// from older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_name: Option<String>,
+}
+
+/// A stable category for an entry that could not be inventoried or is intentionally excluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopedIssueCode {
+    InvalidName,
+    PermissionDenied,
+    Io,
+    Excluded,
+    LimitExceeded,
+}
+
+/// One result in a confined directory listing. Entry failures do not discard successful peers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ScopedListItem {
+    Entry {
+        name: String,
+        metadata: ScopedMetadata,
+    },
+    Error {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        code: ScopedIssueCode,
+        message: String,
+    },
+}
+
+/// A bounded confined listing. `complete == false` is never a successful complete inventory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedListReply {
+    pub items: Vec<ScopedListItem>,
+    pub complete: bool,
+}
+
+/// Result of confined mkdir. `created == false` means a directory already existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedMkdirReply {
+    pub created: bool,
+}
+
+/// Opening reply for a confined file read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedReadOpened {
+    pub channel: u32,
+    pub version: FileVersion,
 }
 
 /// Which version of a file a copy was made from (robotou-remote's `Version`).
@@ -864,6 +966,93 @@ mod tests {
         assert_eq!(Reply::ok(2, ()).opened(), Vec::<u32>::new());
         let spawned = Reply::ok(3, serde_json::json!({ "channel": 6, "stderr": 7 }));
         assert_eq!(spawned.opened(), [6, 7]);
+    }
+
+    #[test]
+    fn scoped_file_wire_shapes_are_typed_and_round_trip() {
+        assert!(CAN.contains(&CAN_SCOPED_FILES));
+        let operations = [
+            Op::ScopedList {
+                root: "/workspace".into(),
+                dir: "docs".into(),
+                cap: 17,
+            },
+            Op::ScopedStat {
+                root: "/workspace".into(),
+                path: "docs/a.md".into(),
+            },
+            Op::ScopedRead {
+                root: "/workspace".into(),
+                path: "docs/a.md".into(),
+                limit: 1024,
+            },
+            Op::ScopedMkdir {
+                root: "/workspace".into(),
+                path: "new".into(),
+            },
+            Op::ScopedWrite {
+                root: "/workspace".into(),
+                path: "docs/a.md".into(),
+                base: WriteBase::Version(FileVersion {
+                    size: 3,
+                    mtime: Some(4),
+                    hash: 5,
+                }),
+            },
+        ];
+        for op in operations {
+            let request = Request { id: 41, op };
+            let value = serde_json::to_value(&request).unwrap();
+            assert!(value["op"].as_str().unwrap().starts_with("scoped_"));
+            assert_eq!(serde_json::from_value::<Request>(value).unwrap(), request);
+        }
+
+        let reply = ScopedListReply {
+            complete: false,
+            items: vec![
+                ScopedListItem::Entry {
+                    name: ".hidden".into(),
+                    metadata: ScopedMetadata {
+                        kind: ScopedFileKind::File,
+                        size: 9,
+                        mtime: None,
+                        actual_name: None,
+                    },
+                },
+                ScopedListItem::Error {
+                    name: Some(".git".into()),
+                    code: ScopedIssueCode::Excluded,
+                    message: "excluded".into(),
+                },
+                ScopedListItem::Error {
+                    name: None,
+                    code: ScopedIssueCode::LimitExceeded,
+                    message: "bounded".into(),
+                },
+            ],
+        };
+        let value = serde_json::to_value(&reply).unwrap();
+        assert_eq!(value["complete"], false);
+        assert_eq!(value["items"][1]["code"], "excluded");
+        assert_eq!(
+            serde_json::from_value::<ScopedListReply>(value).unwrap(),
+            reply
+        );
+
+        let opened = ScopedReadOpened {
+            channel: 7,
+            version: FileVersion {
+                size: 2,
+                mtime: None,
+                hash: fnv1a(b"hi"),
+            },
+        };
+        let value = serde_json::to_value(opened).unwrap();
+        assert_eq!(value["version"]["hash"], fnv1a(b"hi"));
+        assert_eq!(
+            serde_json::from_value::<ScopedReadOpened>(value).unwrap(),
+            opened
+        );
     }
 
     #[test]

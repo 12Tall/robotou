@@ -411,8 +411,10 @@ impl App {
         self.cancel_debug_start();
         // Only now: this stops running SQL.
         self.prepare_panes_to_close();
+        self.file_web.retire_workspace();
         self.workspace_changed();
-        let (ws, panes, docks, boxes) = restore_parts(file);
+        let (ws, mut panes, docks, boxes) = restore_parts(file);
+        App::attach_publication_hooks(&self.local_publication_gate, panes.values_mut());
         self.ws = ws;
         self.panes = panes;
         self.docks = docks;

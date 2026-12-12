@@ -24,6 +24,7 @@ pub mod lsp;
 pub mod marking;
 pub mod pane;
 pub mod path_complete;
+pub mod scoped_fs;
 pub mod scrollbar;
 pub mod session;
 pub mod sessions;
@@ -31,7 +32,9 @@ pub mod suggest;
 pub mod tabstrip;
 pub mod text_search;
 pub mod theme;
+pub mod transfer;
 pub mod watch;
+pub mod web_edit;
 pub mod workspace;
 pub mod workspace_fs;
 
@@ -48,12 +51,25 @@ pub use lsp::{
 };
 pub use marking::Marking;
 pub use pane::{
-    is_text_field_key, take_confirmed, Confirm, Ctx, Handled, MenuItem, PageLoad, PageSnapshot,
-    Pane, PaneEvent, PaneId, PaneKind, Request, SqlSnapshot, Tool, WorkspaceFileOperation,
-    CONFIRMED,
+    is_text_field_key, take_confirmed, Confirm, Ctx, DirtyPathHook, Handled, MenuItem, PageLoad,
+    PageSnapshot, Pane, PaneEvent, PaneId, PaneKind, Request, SqlSnapshot, Tool,
+    WorkspaceFileOperation, CONFIRMED,
 };
 pub use scrollbar::{ScrollPosition, Scrollbar, ScrollbarPart, ScrollbarRegion};
 pub use session::{PaneRecord, SessionError, SessionFile};
+pub use transfer::{
+    LocalPublicationGate, LocalPublicationGuard, TransferCollisionPolicy, TransferConflict,
+    TransferConflictDecision, TransferConflictGeneration, TransferConflictId, TransferConflictRef,
+    TransferConflictReply, TransferCounts, TransferDestinationIntent, TransferEntry,
+    TransferEntryKind, TransferFileOutcome, TransferInventory, TransferJobGeneration,
+    TransferJobId, TransferJobRef, TransferOperation, TransferPaneEvent, TransferPath,
+    TransferPhase, TransferRequest, TransferRequestId, TransferSkipReason, TransferStatus,
+    TransferTargetKind, TransferTargetVersion,
+};
+pub use web_edit::{
+    DocumentApply, DocumentApplyResult, DocumentGeneration, DocumentId, DocumentRef, DocumentSave,
+    DocumentSaveResult, DocumentSnapshot, EditEpoch, EditOperationId, SaveLocation, SaveStage,
+};
 pub use workspace::{DockSizes, DockVisibility, Tab, Workspace, WorkspaceTarget};
 
 /// True when `a` and `b` name the same file: equal as written, or equal once both are

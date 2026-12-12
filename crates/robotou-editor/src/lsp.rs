@@ -223,7 +223,11 @@ impl EditorPane {
                 version,
                 edits,
             } => self.lsp_format(path, *version, edits, ctx),
-            LspReply::WorkspaceEdit { edits } => self.apply_files(edits),
+            LspReply::WorkspaceEdit { edits } => {
+                if self.apply_files(edits).is_err() {
+                    ctx.notify(t!("file publication is finishing; try editing again"));
+                }
+            }
             LspReply::CodeActions { items } => self.lsp_actions(items, ctx),
             LspReply::Triggers {
                 language,

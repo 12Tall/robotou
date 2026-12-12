@@ -17,9 +17,10 @@ use serde_json::Value;
 use crate::place::Place;
 use crate::proto::{
     read_frame, write_frame, Closed, Environment, FileEntry, FileStat, FileVersion, Frame, Hello,
-    HostInfo, HostMetrics, Kind, Op, Opened, Reply, Request, SessionInfo, Signal, Welcome,
-    WriteBase, BETWEEN_PATHS, CAN_ENVIRONMENT, CAN_METRICS, CAN_WRITE_IN_PLACE, CHUNK, MAX_BODY,
-    MAX_REPLY, VERSION,
+    HostInfo, HostMetrics, Kind, Op, Opened, Reply, Request, ScopedListReply, ScopedMetadata,
+    ScopedMkdirReply, ScopedReadOpened, SessionInfo, Signal, Welcome, WriteBase, BETWEEN_PATHS,
+    CAN_ENVIRONMENT, CAN_METRICS, CAN_SCOPED_FILES, CAN_WRITE_IN_PLACE, CHUNK, MAX_BODY, MAX_REPLY,
+    VERSION,
 };
 use crate::window::{Taken, Window};
 use robotou_core::workspace_fs::RelPath;
@@ -606,6 +607,22 @@ impl Client {
         self.can(CAN_METRICS)
     }
 
+    /// Whether the server supports confined host files for previews and recursive transfers.
+    pub fn supports_scoped_files(&self) -> bool {
+        self.can(CAN_SCOPED_FILES)
+    }
+
+    fn require_scoped_files(&self) -> io::Result<()> {
+        if self.supports_scoped_files() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the host robotou is too old for scoped file previews or folder transfers",
+            ))
+        }
+    }
+
     /// Live host telemetry from the server, paired with the measured RPC round-trip duration.
     ///
     /// Returns `Ok(None)` without sending a request when talking to an older server that does not
@@ -776,6 +793,61 @@ impl Client {
         })
     }
 
+    /// Unfiltered entries under an explicit host root. A reply with `complete == false` must not
+    /// be treated as a complete transfer inventory.
+    pub fn scoped_list(&self, root: &str, dir: &str, cap: usize) -> io::Result<ScopedListReply> {
+        self.require_scoped_files()?;
+        self.typed(Op::ScopedList {
+            root: root.into(),
+            dir: dir.into(),
+            cap,
+        })
+    }
+
+    /// Confined no-follow metadata under an explicit host root.
+    pub fn scoped_stat(&self, root: &str, path: &str) -> io::Result<Option<ScopedMetadata>> {
+        self.require_scoped_files()?;
+        self.typed(Op::ScopedStat {
+            root: root.into(),
+            path: path.into(),
+        })
+    }
+
+    /// Makes one confined directory. `created == false` means it already existed as a directory.
+    pub fn scoped_mkdir(&self, root: &str, path: &str) -> io::Result<ScopedMkdirReply> {
+        self.require_scoped_files()?;
+        self.typed(Op::ScopedMkdir {
+            root: root.into(),
+            path: path.into(),
+        })
+    }
+
+    /// Reads a confined regular file and returns the version of exactly the returned bytes.
+    pub fn scoped_read(
+        &self,
+        root: &str,
+        path: &str,
+        limit: u64,
+    ) -> io::Result<(Vec<u8>, FileVersion)> {
+        self.require_scoped_files()?;
+        let (channel, reply) = self.open(Op::ScopedRead {
+            root: root.into(),
+            path: path.into(),
+            limit,
+        })?;
+        let opened: ScopedReadOpened = serde_json::from_value(reply).map_err(io::Error::other)?;
+        let data = read_bounded_channel(&channel, limit, path)?;
+        if data.len() as u64 != opened.version.size
+            || crate::proto::fnv1a(&data) != opened.version.hash
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the scoped read version does not match its bytes",
+            ));
+        }
+        Ok((data, opened.version))
+    }
+
     /// The regular file `path` and its modification time; refused past `limit` bytes.
     pub fn fs_read(&self, path: &str, limit: u64) -> io::Result<(Vec<u8>, Option<u32>)> {
         let (channel, reply) = self.open(Op::FsRead {
@@ -855,38 +927,25 @@ impl Client {
             base,
             in_place,
         })?;
-        // A failed send is explained by the channel's end, read below.
-        if channel.send(data).is_ok() {
-            let _ = channel.close();
-        }
-        loop {
-            match channel.recv()? {
-                Some(ChannelEvent::Data(_)) => {}
-                Some(ChannelEvent::Closed(how)) => {
-                    if let Some(why) = how
-                        .result
-                        .as_ref()
-                        .and_then(|r| r.get("conflict"))
-                        .and_then(Value::as_str)
-                    {
-                        return Ok(Err(why.to_string()));
-                    }
-                    if how.code == Some(0) {
-                        let version = how.result.ok_or_else(|| other("no version"))?;
-                        return serde_json::from_value(version)
-                            .map(Ok)
-                            .map_err(io::Error::other);
-                    }
-                    return Err(other(how.error.unwrap_or_else(|| "cut off".into())));
-                }
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        "the server went",
-                    ))
-                }
-            }
-        }
+        finish_write_channel(&channel, data)
+    }
+
+    /// Checked commit to a confined destination. Unknown outcomes are returned as connection
+    /// errors; callers must reconcile read-only and must not blindly replay them.
+    pub fn scoped_write(
+        &self,
+        root: &str,
+        path: &str,
+        base: WriteBase,
+        data: &[u8],
+    ) -> io::Result<Result<FileVersion, String>> {
+        self.require_scoped_files()?;
+        let (channel, _) = self.open(Op::ScopedWrite {
+            root: root.into(),
+            path: path.into(),
+            base,
+        })?;
+        finish_write_channel(&channel, data)
     }
 
     /// Shows the session `name` (made in `cwd` with `shell`, the default shell when empty, if it
@@ -919,6 +978,79 @@ impl Client {
     }
 }
 
+fn read_bounded_channel(channel: &Channel, limit: u64, path: &str) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    loop {
+        match channel.recv()? {
+            Some(ChannelEvent::Data(bytes)) => {
+                data.extend_from_slice(&bytes);
+                if data.len() as u64 > limit {
+                    let _ = channel.close();
+                    return Err(io::Error::new(
+                        io::ErrorKind::FileTooLarge,
+                        format!("{path} grew past the limit of {limit} bytes"),
+                    ));
+                }
+            }
+            Some(ChannelEvent::Closed(Closed { code: Some(0), .. })) => return Ok(data),
+            Some(ChannelEvent::Closed(how)) => {
+                return Err(other(how.error.unwrap_or_else(|| "cut off".into())))
+            }
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "the server went",
+                ))
+            }
+        }
+    }
+}
+
+fn finish_write_channel(channel: &Channel, data: &[u8]) -> io::Result<Result<FileVersion, String>> {
+    // A failed send is explained by the channel's end, read below. Never reopen or replay here.
+    if channel.send(data).is_ok() {
+        let _ = channel.close();
+    }
+    loop {
+        match channel.recv()? {
+            Some(ChannelEvent::Data(_)) => {}
+            Some(ChannelEvent::Closed(how)) => {
+                if let Some(why) = how
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.get("conflict"))
+                    .and_then(Value::as_str)
+                {
+                    return Ok(Err(why.to_string()));
+                }
+                if how.code == Some(0) {
+                    let version = how.result.ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "the write may have committed but its version acknowledgement is missing",
+                        )
+                    })?;
+                    return serde_json::from_value(version).map(Ok).map_err(|error| {
+                        io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            format!(
+                                "the write may have committed but its version acknowledgement is invalid: {error}"
+                            ),
+                        )
+                    });
+                }
+                return Err(other(how.error.unwrap_or_else(|| "cut off".into())));
+            }
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "the server went",
+                ))
+            }
+        }
+    }
+}
+
 /// The error kind of a reply's error code.
 fn kind_of(code: &str) -> io::ErrorKind {
     match code {
@@ -927,6 +1059,7 @@ fn kind_of(code: &str) -> io::ErrorKind {
         "too_large" => io::ErrorKind::FileTooLarge,
         "denied" => io::ErrorKind::PermissionDenied,
         "invalid" => io::ErrorKind::InvalidInput,
+        "changed" => io::ErrorKind::InvalidData,
         // A request the server does not know (it is older).
         "unsupported" => io::ErrorKind::Unsupported,
         _ => io::ErrorKind::Other,

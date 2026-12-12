@@ -12,14 +12,22 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use robotou_core::scoped_fs::{EndpointPlatform, ScopedPath};
 use robotou_core::t;
 use robotou_core::workspace_fs::{DirEntry, FileSystemBackend, RelPath};
 use robotou_server::files::TextFiles;
-use robotou_server::proto::{FileVersion, WriteBase};
+use robotou_server::proto::{
+    FileVersion, ScopedFileKind, ScopedIssueCode, ScopedListItem as WireScopedListItem,
+    ScopedMetadata as WireScopedMetadata, WriteBase,
+};
 use robotou_server::Client;
 
 use crate::askpass::RunEnd;
 use crate::backend::{Base, Fetched, RemoteFiles, StoreError, Version};
+use crate::scoped_files::{
+    wire_path, ScopedCapabilities, ScopedEntryKind, ScopedError, ScopedIssueKind, ScopedListItem,
+    ScopedListing, ScopedMetadata, ScopedMkdir,
+};
 use crate::ssh::{unanswered_authentication, OpenSsh, SshError};
 
 /// One connection to a host's server: the client and the `ssh` behind it.
@@ -814,6 +822,7 @@ pub struct ServerFiles {
     link: Arc<HostLink>,
     /// The root as the host names it (`/home/me/p`, or `C:/p` on Windows).
     root: String,
+    platform: EndpointPlatform,
 }
 
 impl ServerFiles {
@@ -824,9 +833,15 @@ impl ServerFiles {
 
     /// The files of `root` through `link`, shared with whatever else uses the host's server.
     pub fn on(link: Arc<HostLink>, root: &str) -> ServerFiles {
+        let platform = if is_drive_path(root) || is_native_drive_path(root) {
+            EndpointPlatform::Windows
+        } else {
+            EndpointPlatform::Unix
+        };
         ServerFiles {
             link,
             root: host_root(root),
+            platform,
         }
     }
 
@@ -874,6 +889,11 @@ pub fn is_drive_path(root: &str) -> bool {
     b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':'
 }
 
+fn is_native_drive_path(root: &str) -> bool {
+    let b = root.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
+}
+
 /// The root as the host's server takes it: `/C:/p` becomes `C:/p`.
 pub fn host_root(root: &str) -> String {
     if is_drive_path(root) {
@@ -890,6 +910,72 @@ fn entries(list: Vec<robotou_server::proto::FileEntry>) -> Vec<DirEntry> {
             is_dir: e.is_dir,
         })
         .collect()
+}
+
+fn scoped_metadata(metadata: WireScopedMetadata) -> ScopedMetadata {
+    ScopedMetadata {
+        kind: match metadata.kind {
+            ScopedFileKind::File => ScopedEntryKind::File,
+            ScopedFileKind::Directory => ScopedEntryKind::Directory,
+            ScopedFileKind::Link => ScopedEntryKind::Link,
+            ScopedFileKind::Other => ScopedEntryKind::Other,
+        },
+        size: metadata.size,
+        mtime: metadata.mtime,
+        actual_name: metadata.actual_name,
+    }
+}
+
+fn scoped_listing(list: robotou_server::proto::ScopedListReply) -> ScopedListing {
+    let items = list
+        .items
+        .into_iter()
+        .map(|item| match item {
+            WireScopedListItem::Entry { name, metadata } => ScopedListItem::Entry {
+                name,
+                metadata: scoped_metadata(metadata),
+            },
+            WireScopedListItem::Error {
+                name,
+                code,
+                message,
+            } => ScopedListItem::Issue {
+                name,
+                kind: match code {
+                    ScopedIssueCode::InvalidName => ScopedIssueKind::InvalidName,
+                    ScopedIssueCode::PermissionDenied => ScopedIssueKind::PermissionDenied,
+                    ScopedIssueCode::Io => ScopedIssueKind::Io,
+                    ScopedIssueCode::Excluded => ScopedIssueKind::Excluded,
+                    ScopedIssueCode::LimitExceeded => ScopedIssueKind::LimitExceeded,
+                },
+                message,
+            },
+        })
+        .collect();
+    ScopedListing {
+        items,
+        complete: list.complete,
+    }
+}
+
+fn wire_base(base: Base) -> WriteBase {
+    match base {
+        Base::New => WriteBase::New,
+        Base::Any => WriteBase::Any,
+        Base::Version(version) => WriteBase::Version(FileVersion {
+            size: version.size,
+            mtime: version.mtime,
+            hash: version.hash,
+        }),
+    }
+}
+
+fn version(version: FileVersion) -> Version {
+    Version {
+        size: version.size,
+        mtime: version.mtime,
+        hash: version.hash,
+    }
 }
 
 impl FileSystemBackend for ServerFiles {
@@ -1036,6 +1122,87 @@ impl RemoteFiles for ServerFiles {
         }
     }
 
+    fn scoped_capabilities(&self) -> Result<ScopedCapabilities, ScopedError> {
+        let fallback = self.platform;
+        let platform = self
+            .link
+            .with(|client| {
+                if !client.supports_scoped_files() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "the host does not advertise scoped files",
+                    ));
+                }
+                Ok(
+                    match client.welcome().info.as_ref().map(|info| info.os.as_str()) {
+                        Some(os) if os.eq_ignore_ascii_case("windows") => EndpointPlatform::Windows,
+                        Some(_) => EndpointPlatform::Unix,
+                        None => fallback,
+                    },
+                )
+            })
+            .map_err(|error| ScopedError::from_io(error, false))?;
+        Ok(ScopedCapabilities {
+            platform,
+            available: true,
+        })
+    }
+
+    fn scoped_list(&self, dir: &ScopedPath, cap: usize) -> Result<ScopedListing, ScopedError> {
+        let dir = wire_path(dir);
+        self.link
+            .with(|client| client.scoped_list(&self.root, &dir, cap))
+            .map(scoped_listing)
+            .map_err(|error| ScopedError::from_io(error, false))
+    }
+
+    fn scoped_stat(&self, path: &ScopedPath) -> Result<Option<ScopedMetadata>, ScopedError> {
+        let path = wire_path(path);
+        self.link
+            .with(|client| client.scoped_stat(&self.root, &path))
+            .map(|metadata| metadata.map(scoped_metadata))
+            .map_err(|error| ScopedError::from_io(error, false))
+    }
+
+    fn scoped_fetch(&self, path: &ScopedPath, limit: u64) -> Result<Fetched, ScopedError> {
+        let path = wire_path(path);
+        self.link
+            .with(|client| client.scoped_read(&self.root, &path, limit))
+            .map(|(data, wire_version)| Fetched {
+                data,
+                version: version(wire_version),
+            })
+            .map_err(|error| ScopedError::from_io(error, false))
+    }
+
+    fn scoped_create_dir(&self, path: &ScopedPath) -> Result<ScopedMkdir, ScopedError> {
+        let path = wire_path(path);
+        self.link
+            .with_once(|client| client.scoped_mkdir(&self.root, &path))
+            .map(|reply| ScopedMkdir {
+                created: reply.created,
+            })
+            .map_err(|error| ScopedError::from_io(error, false))
+    }
+
+    fn scoped_store(
+        &self,
+        path: &ScopedPath,
+        data: &[u8],
+        base: Base,
+    ) -> Result<Version, ScopedError> {
+        let path = wire_path(path);
+        // A lost acknowledgement may mean the checked commit happened. Never reconnect and replay.
+        match self
+            .link
+            .with_once(|client| client.scoped_write(&self.root, &path, wire_base(base), data))
+        {
+            Ok(Ok(wire_version)) => Ok(version(wire_version)),
+            Ok(Err(message)) => Err(ScopedError::Conflict(message)),
+            Err(error) => Err(ScopedError::from_io(error, true)),
+        }
+    }
+
     fn search(&self, dir: &RelPath, pattern: &str, max: usize) -> Option<io::Result<String>> {
         Some(
             self.link
@@ -1054,6 +1221,55 @@ mod tests {
 
     struct OneWrite(bool);
 
+    fn scripted_client(
+        can: &[&str],
+        script: impl FnOnce(std::io::PipeReader, std::io::PipeWriter) + Send + 'static,
+    ) -> Client {
+        let (client_read, mut server_write) = std::io::pipe().unwrap();
+        let (mut server_read, client_write) = std::io::pipe().unwrap();
+        let can = can.iter().map(|item| (*item).to_owned()).collect();
+        std::thread::spawn(move || {
+            let hello = robotou_server::proto::read_frame(&mut server_read)
+                .unwrap()
+                .unwrap();
+            assert_eq!(hello.kind, robotou_server::proto::Kind::Hello);
+            let welcome = robotou_server::proto::Welcome {
+                commit: None,
+                version: robotou_server::proto::VERSION,
+                server: String::new(),
+                error: None,
+                info: None,
+                can,
+            };
+            robotou_server::proto::write_frame(
+                &mut server_write,
+                &robotou_server::proto::Frame::json(robotou_server::proto::Kind::Welcome, &welcome),
+            )
+            .unwrap();
+            script(server_read, server_write);
+        });
+        Client::over(client_read, client_write).unwrap()
+    }
+
+    fn next_request(input: &mut impl std::io::Read) -> robotou_server::proto::Request {
+        loop {
+            let frame = robotou_server::proto::read_frame(input)
+                .unwrap()
+                .expect("client request");
+            if frame.kind == robotou_server::proto::Kind::Request {
+                return frame.parse().unwrap();
+            }
+        }
+    }
+
+    fn reply(output: &mut impl std::io::Write, reply: &robotou_server::proto::Reply) {
+        robotou_server::proto::write_frame(
+            output,
+            &robotou_server::proto::Frame::json(robotou_server::proto::Kind::Reply, reply),
+        )
+        .unwrap();
+    }
+
     impl std::io::Write for OneWrite {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             if std::mem::replace(&mut self.0, true) {
@@ -1066,6 +1282,261 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    fn scoped_path(names: &[&str], platform: EndpointPlatform) -> ScopedPath {
+        ScopedPath::from_names(names, platform, ScopedPath::DEFAULT_MAX_BYTES).unwrap()
+    }
+
+    #[test]
+    fn scoped_adapter_maps_windows_root_relative_path_and_metadata() {
+        let (seen, request) = std::sync::mpsc::channel();
+        let client = scripted_client(
+            &[robotou_server::proto::CAN_SCOPED_FILES],
+            move |mut input, mut output| {
+                let asked = next_request(&mut input);
+                seen.send(asked.clone()).unwrap();
+                reply(
+                    &mut output,
+                    &robotou_server::proto::Reply::ok(
+                        asked.id,
+                        robotou_server::proto::ScopedMetadata {
+                            kind: robotou_server::proto::ScopedFileKind::File,
+                            size: 12,
+                            mtime: Some(34),
+                            actual_name: None,
+                        },
+                    ),
+                );
+            },
+        );
+        let files = ServerFiles::new(
+            HostLink::new(move || Ok(Link::client(client.clone()))),
+            "/C:/Work/Tree",
+        );
+        let path = scoped_path(&["Docs", "a.md"], EndpointPlatform::Windows);
+        let capabilities = files.scoped_capabilities().unwrap();
+
+        let metadata = files.scoped_stat(&path).unwrap().unwrap();
+
+        assert_eq!(capabilities.platform, EndpointPlatform::Windows);
+        assert_eq!(
+            metadata,
+            ScopedMetadata {
+                kind: ScopedEntryKind::File,
+                size: 12,
+                mtime: Some(34),
+                actual_name: None,
+            }
+        );
+        let asked = request.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            asked.op,
+            robotou_server::proto::Op::ScopedStat {
+                root: "C:/Work/Tree".into(),
+                path: "Docs/a.md".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn scoped_fetch_maps_the_version_of_the_returned_bytes() {
+        let client = scripted_client(
+            &[robotou_server::proto::CAN_SCOPED_FILES],
+            move |mut input, mut output| {
+                let asked = next_request(&mut input);
+                let version = FileVersion {
+                    size: 3,
+                    mtime: Some(9),
+                    hash: robotou_server::proto::fnv1a(b"new"),
+                };
+                reply(
+                    &mut output,
+                    &robotou_server::proto::Reply::ok(
+                        asked.id,
+                        robotou_server::proto::ScopedReadOpened {
+                            channel: 7,
+                            version,
+                        },
+                    ),
+                );
+                robotou_server::proto::write_frame(
+                    &mut output,
+                    &robotou_server::proto::Frame::data(7, b"new"),
+                )
+                .unwrap();
+                robotou_server::proto::write_frame(
+                    &mut output,
+                    &robotou_server::proto::Frame::close(
+                        7,
+                        &robotou_server::proto::Closed {
+                            code: Some(0),
+                            ..Default::default()
+                        },
+                    ),
+                )
+                .unwrap();
+                // Keep the wire alive until the client consumed the data and returned credit;
+                // otherwise dropping this synthetic server can race its queued Close frame.
+                loop {
+                    let frame = robotou_server::proto::read_frame(&mut input)
+                        .unwrap()
+                        .unwrap();
+                    if frame.kind == robotou_server::proto::Kind::Credit {
+                        break;
+                    }
+                }
+            },
+        );
+        let files = ServerFiles::new(
+            HostLink::new(move || Ok(Link::client(client.clone()))),
+            "/project",
+        );
+
+        let fetched = files
+            .scoped_fetch(&scoped_path(&["note.txt"], EndpointPlatform::Unix), 10)
+            .unwrap();
+
+        assert_eq!(fetched.data, b"new");
+        assert_eq!(fetched.version, Version::of(b"new", Some(9)));
+    }
+
+    #[test]
+    fn missing_scoped_capability_has_upgrade_guidance() {
+        let client = scripted_client(&[], move |mut input, _| {
+            let goodbye = next_request(&mut input);
+            assert_eq!(goodbye.op, robotou_server::proto::Op::Bye);
+        });
+        let files = ServerFiles::new(
+            HostLink::new(move || Ok(Link::client(client.clone()))),
+            "/project",
+        );
+
+        let error = files
+            .scoped_stat(&scoped_path(&["a"], EndpointPlatform::Unix))
+            .unwrap_err();
+
+        assert!(matches!(error, ScopedError::HostTooOld(_)));
+        assert!(error
+            .to_string()
+            .contains("remote server install upgrades it"));
+    }
+
+    #[test]
+    fn scoped_write_conflict_is_typed_and_not_a_connection_failure() {
+        let client = scripted_client(
+            &[robotou_server::proto::CAN_SCOPED_FILES],
+            move |mut input, mut output| {
+                let asked = next_request(&mut input);
+                reply(
+                    &mut output,
+                    &robotou_server::proto::Reply::ok(
+                        asked.id,
+                        serde_json::json!({ "channel": 11 }),
+                    ),
+                );
+                loop {
+                    let frame = robotou_server::proto::read_frame(&mut input)
+                        .unwrap()
+                        .unwrap();
+                    if frame.kind == robotou_server::proto::Kind::Close {
+                        break;
+                    }
+                }
+                robotou_server::proto::write_frame(
+                    &mut output,
+                    &robotou_server::proto::Frame::close(
+                        11,
+                        &robotou_server::proto::Closed {
+                            result: Some(serde_json::json!({ "conflict": "destination changed" })),
+                            ..Default::default()
+                        },
+                    ),
+                )
+                .unwrap();
+            },
+        );
+        let files = ServerFiles::new(
+            HostLink::new(move || Ok(Link::client(client.clone()))),
+            "/project",
+        );
+
+        let error = files
+            .scoped_store(
+                &scoped_path(&["a"], EndpointPlatform::Unix),
+                b"new",
+                Base::New,
+            )
+            .unwrap_err();
+
+        assert!(
+            matches!(error, ScopedError::Conflict(ref message) if message == "destination changed")
+        );
+    }
+
+    #[test]
+    fn scoped_write_connection_loss_is_unknown_and_is_not_retried() {
+        let client = scripted_client(
+            &[robotou_server::proto::CAN_SCOPED_FILES],
+            move |mut input, mut output| {
+                let asked = next_request(&mut input);
+                reply(
+                    &mut output,
+                    &robotou_server::proto::Reply::ok(
+                        asked.id,
+                        serde_json::json!({ "channel": 13 }),
+                    ),
+                );
+                loop {
+                    let frame = robotou_server::proto::read_frame(&mut input)
+                        .unwrap()
+                        .unwrap();
+                    if frame.kind == robotou_server::proto::Kind::Close {
+                        return;
+                    }
+                }
+            },
+        );
+        let opens = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&opens);
+        let files = ServerFiles::new(
+            HostLink::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(Link::client(client.clone()))
+            }),
+            "/project",
+        );
+
+        let error = files
+            .scoped_store(
+                &scoped_path(&["a"], EndpointPlatform::Unix),
+                b"new",
+                Base::Any,
+            )
+            .unwrap_err();
+
+        assert!(matches!(error, ScopedError::UnknownCommit(_)));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn scoped_read_connection_loss_is_typed_separately() {
+        let client = scripted_client(
+            &[robotou_server::proto::CAN_SCOPED_FILES],
+            move |mut input, _| {
+                let _ = next_request(&mut input);
+            },
+        );
+        let files = ServerFiles::new(
+            HostLink::new(move || Ok(Link::client(client.clone()))),
+            "/project",
+        );
+
+        let error = files
+            .scoped_stat(&scoped_path(&["a"], EndpointPlatform::Unix))
+            .unwrap_err();
+
+        assert!(matches!(error, ScopedError::ConnectionLost(_)));
     }
 
     #[test]

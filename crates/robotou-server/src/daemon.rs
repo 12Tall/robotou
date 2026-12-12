@@ -955,7 +955,14 @@ fn welcome(server: &Server, conn: &Conn) -> bool {
             commit: option_env!("ROBOTOU_COMMIT").map(str::to_string),
             error,
             info,
-            can: crate::proto::CAN.iter().map(|c| c.to_string()).collect(),
+            can: crate::proto::CAN
+                .iter()
+                .filter(|capability| {
+                    **capability != crate::proto::CAN_SCOPED_FILES
+                        || crate::scoped_files::supported()
+                })
+                .map(|c| c.to_string())
+                .collect(),
         },
     ));
     !refused
@@ -1175,22 +1182,49 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                 crate::files::Upload::start(&path, base)
             };
             let upload = match upload {
-                Ok(upload) => upload,
+                Ok(upload) => ReceiveUpload::Plain(upload),
                 Err(e) => return conn.reply(&io_error(rid, &e)),
             };
-            let (parts, rx) = channel();
-            let channel = conn.open_channel(Chan::Upload(parts));
-            conn.reply(&Reply::ok(
-                rid,
-                Opened {
-                    channel,
-                    created: false,
-                    snapshot_bytes: None,
-                },
-            ))?;
-            let conn = Arc::clone(conn);
-            std::thread::spawn(move || receive(&conn, channel, upload, &rx));
+            open_upload(conn, rid, upload)
+        }
+        Op::ScopedList { root, dir, cap } => {
+            in_background(conn, rid, move || {
+                crate::scoped_files::list(&root, &dir, cap)
+            });
             Ok(())
+        }
+        Op::ScopedStat { root, path } => {
+            let conn = Arc::downgrade(conn);
+            std::thread::spawn(move || {
+                let result = crate::scoped_files::stat_interruptible(&root, &path, &|| {
+                    conn.upgrade().is_none()
+                });
+                let Some(conn) = conn.upgrade() else {
+                    return;
+                };
+                let reply = match result {
+                    Ok(value) => Reply::ok(rid, value),
+                    Err(error) => io_error(rid, &error),
+                };
+                let _ = conn.reply(&reply);
+            });
+            Ok(())
+        }
+        Op::ScopedRead { root, path, limit } => {
+            let conn = Arc::clone(conn);
+            std::thread::spawn(move || scoped_download(&conn, rid, &root, &path, limit));
+            Ok(())
+        }
+        Op::ScopedMkdir { root, path } => {
+            in_background(conn, rid, move || crate::scoped_files::mkdir(&root, &path));
+            Ok(())
+        }
+        Op::ScopedWrite { root, path, base } => {
+            let upload = match crate::scoped_files::ScopedUpload::start(&root, &path, base) {
+                Ok(upload) => ReceiveUpload::Scoped(upload),
+                Err(e) => return conn.reply(&io_error(rid, &e)),
+            };
+            open_upload(conn, rid, upload)
         }
         Op::Spawn {
             argv,
@@ -1786,6 +1820,8 @@ fn io_error(rid: u64, e: &io::Error) -> Reply {
         io::ErrorKind::FileTooLarge => "too_large",
         io::ErrorKind::PermissionDenied => "denied",
         io::ErrorKind::InvalidInput => "invalid",
+        io::ErrorKind::InvalidData => "changed",
+        io::ErrorKind::Unsupported => "unsupported",
         _ => "io",
     };
     Reply::error(rid, code, e.to_string())
@@ -1912,9 +1948,92 @@ fn download(conn: &Arc<Conn>, rid: u64, path: &str, limit: u64) {
     }
 }
 
-/// `FsWrite`: writes what arrives on `channel`, handing each part back as credit, and once the
-/// client has closed the channel replaces the file and says how it went.
-fn receive(conn: &Conn, channel: u32, mut upload: crate::files::Upload, parts: &Receiver<Part>) {
+/// `ScopedRead`: sends bytes whose version was computed after a stable no-follow bounded read.
+fn scoped_download(conn: &Arc<Conn>, rid: u64, root: &str, path: &str, limit: u64) {
+    let (data, version) = match crate::scoped_files::read(root, path, limit) {
+        Ok(read) => read,
+        Err(e) => {
+            let _ = conn.reply(&io_error(rid, &e));
+            return;
+        }
+    };
+    let window = Arc::new(Window::default());
+    let channel = conn.open_channel(Chan::Download(Arc::clone(&window)));
+    let opened = crate::proto::ScopedReadOpened { channel, version };
+    if conn.reply(&Reply::ok(rid, opened)).is_err() {
+        conn.drop_channel(channel);
+        return;
+    }
+    for chunk in data.chunks(CHUNK) {
+        let why = match window.take(chunk.len(), Some(STUCK_CLIENT)) {
+            Taken::Yes => match conn.send(&Frame::data(channel, chunk)) {
+                Ok(()) => continue,
+                Err(_) => "the connection ended",
+            },
+            Taken::Closed => "closed",
+            Taken::TimedOut => "too far behind",
+        };
+        if conn.drop_channel(channel).is_some() {
+            let _ = conn.send(&Frame::close(
+                channel,
+                &Closed {
+                    error: Some(why.into()),
+                    ..Closed::default()
+                },
+            ));
+        }
+        return;
+    }
+    if conn.drop_channel(channel).is_some() {
+        let _ = conn.send(&Frame::close(
+            channel,
+            &Closed {
+                code: Some(0),
+                ..Closed::default()
+            },
+        ));
+    }
+}
+
+enum ReceiveUpload {
+    Plain(crate::files::Upload),
+    Scoped(crate::scoped_files::ScopedUpload),
+}
+
+impl ReceiveUpload {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            ReceiveUpload::Plain(upload) => upload.write(bytes),
+            ReceiveUpload::Scoped(upload) => upload.write(bytes),
+        }
+    }
+
+    fn commit(self) -> Result<crate::proto::FileVersion, crate::files::NotWritten> {
+        match self {
+            ReceiveUpload::Plain(upload) => upload.commit(),
+            ReceiveUpload::Scoped(upload) => upload.commit(),
+        }
+    }
+}
+
+fn open_upload(conn: &Arc<Conn>, rid: u64, upload: ReceiveUpload) -> io::Result<()> {
+    let (parts, rx) = channel();
+    let channel = conn.open_channel(Chan::Upload(parts));
+    conn.reply(&Reply::ok(
+        rid,
+        Opened {
+            channel,
+            created: false,
+            snapshot_bytes: None,
+        },
+    ))?;
+    let conn = Arc::clone(conn);
+    std::thread::spawn(move || receive(&conn, channel, upload, &rx));
+    Ok(())
+}
+
+/// A checked write: accepts channel data with credit and commits only after the client closes it.
+fn receive(conn: &Conn, channel: u32, mut upload: ReceiveUpload, parts: &Receiver<Part>) {
     use crate::files::NotWritten;
     for part in parts {
         match part {

@@ -75,6 +75,10 @@ impl App {
             self.handle_confirm_mouse(ev, self.screen);
             return;
         }
+        if matches!(self.mode, Mode::TransferConfirm(_)) {
+            self.handle_transfer_confirm_mouse(ev, self.screen);
+            return;
+        }
         if matches!(self.mode, Mode::Jobs(_)) {
             self.handle_jobs_mouse(ev);
             return;

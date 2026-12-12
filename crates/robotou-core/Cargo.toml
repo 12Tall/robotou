@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 arboard.workspace = true
+libc.workspace = true
 ignore.workspace = true
 notify.workspace = true
 regex.workspace = true

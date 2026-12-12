@@ -13,6 +13,7 @@ pub mod login;
 pub mod lsp_install;
 pub mod probe;
 pub mod quote;
+pub mod scoped_files;
 pub mod server_files;
 pub mod server_process;
 pub mod sftp;
@@ -24,6 +25,10 @@ pub use backend::{Base, Fetched, RemoteFiles, StoreError, Version};
 pub use connection::{Connection, ConnectionState};
 pub use hosts::HostProfile;
 pub use probe::Capabilities;
+pub use scoped_files::{
+    ScopedCapabilities, ScopedEntryKind, ScopedError, ScopedIssueKind, ScopedListItem,
+    ScopedListing, ScopedMetadata, ScopedMkdir,
+};
 pub use server_files::{HostLink, ServerFiles};
 pub use sftp::{Sftp, SftpClient, SftpError};
 pub use ssh::{OpenSsh, RunOutput, SshError, SshOptions, Transport};

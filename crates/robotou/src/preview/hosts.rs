@@ -23,7 +23,6 @@ pub(super) struct Source {
     pub read: ReadFile,
     pub size: Option<u64>,
     pub remote: bool,
-    pub host_windows: bool,
     pub unsaved: bool,
 }
 
@@ -41,7 +40,6 @@ impl Source {
             read: Arc::new(move |limit| read_limited(&read_path, limit)),
             size,
             remote: false,
-            host_windows: cfg!(windows),
             unsaved: false,
         }
     }
@@ -114,7 +112,6 @@ impl crate::app::App {
                     read,
                     size: None,
                     remote: true,
-                    host_windows: windows,
                     unsaved: false,
                 });
             }
@@ -214,7 +211,6 @@ pub(super) fn remote_source(
         read,
         size: None,
         remote: true,
-        host_windows: false,
         unsaved: false,
     }
 }

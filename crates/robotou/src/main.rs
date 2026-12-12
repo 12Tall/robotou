@@ -10,6 +10,8 @@ mod completions;
 mod confirm;
 mod context_menu;
 mod debug;
+#[allow(dead_code, unused_imports)]
+mod file_web;
 mod find_files;
 mod hintbar;
 mod host_metrics;
@@ -31,6 +33,7 @@ mod plugins;
 mod ports;
 mod preview;
 mod project;
+mod publication_gate;
 mod remember;
 mod remote;
 mod remote_dirs;
@@ -44,9 +47,13 @@ mod statusbar;
 mod term_sessions;
 mod term_setup;
 mod tooltip;
+mod transfer;
+mod transfer_confirm;
 mod ui;
 mod update;
 mod update_box;
+#[allow(dead_code)]
+mod web_local;
 mod workspaces;
 
 #[cfg(test)]

@@ -84,26 +84,41 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 ("Rename", "lsp.rename", Editor),
             ]
         }
-        2 => vec![
-            ("Files panel", "panel.toggle_files", Always),
-            ("Git panel", "panel.toggle_git", Always),
-            ("Database box", "panel.toggle_db", Always),
-            ("Mail box", "panel.toggle_mail", Always),
-            ("Terminal panel", "panel.toggle_terminal", Always),
-            ("Agent panel", "panel.toggle_agent", Always),
-            ("Problems", "problems.open", Always),
-            ("Debug", "debug.open", Always),
-            ("Hide all panels", "panel.hide_all", Always),
-            ("Show hidden files", "files.toggle_hidden", Always),
-            ("Preview file as text", "file.preview", Always),
-            ("Open file in desktop program", "file.open_outside", Always),
-            ("Split right", "pane.split_right", Always),
-            ("Split down", "pane.split_down", Always),
-            ("Zoom", "pane.zoom", Always),
-            ("Close pane", "pane.close", Always),
-            ("Next workspace", "tab.next", Always),
-            ("Previous workspace", "tab.prev", Always),
-        ],
+        2 => {
+            let files_focused = app
+                .panes
+                .get(&app.focused_id())
+                .is_some_and(|pane| pane.kind() == PaneKind::Files);
+            vec![
+                ("Files panel", "panel.toggle_files", Always),
+                ("Git panel", "panel.toggle_git", Always),
+                ("Database box", "panel.toggle_db", Always),
+                ("Mail box", "panel.toggle_mail", Always),
+                ("Terminal panel", "panel.toggle_terminal", Always),
+                ("Agent panel", "panel.toggle_agent", Always),
+                ("Problems", "problems.open", Always),
+                ("Debug", "debug.open", Always),
+                ("Hide all panels", "panel.hide_all", Always),
+                ("Show hidden files", "files.toggle_hidden", Always),
+                ("Preview file as text", "file.preview", Always),
+                (
+                    "Preview in web view",
+                    if files_focused {
+                        "files.preview_web"
+                    } else {
+                        "file.preview_web"
+                    },
+                    Always,
+                ),
+                ("Open file in desktop program", "file.open_outside", Always),
+                ("Split right", "pane.split_right", Always),
+                ("Split down", "pane.split_down", Always),
+                ("Zoom", "pane.zoom", Always),
+                ("Close pane", "pane.close", Always),
+                ("Next workspace", "tab.next", Always),
+                ("Previous workspace", "tab.prev", Always),
+            ]
+        }
         3 => vec![
             ("Search everywhere", "goto.file", Always),
             ("Actions", "palette.open", Always),
