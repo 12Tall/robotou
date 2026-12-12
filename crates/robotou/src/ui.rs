@@ -221,6 +221,32 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         }
     }
 
+    // This belongs to the welcome view rather than the editor pane so modal overlays never leave
+    // pieces of the mascot visible around their edges.
+    if app.modal.is_none() && matches!(app.mode, Mode::Normal) {
+        let empty_editor = app
+            .panes
+            .get(&focused)
+            .is_some_and(|pane| pane.shows_welcome());
+        if empty_editor {
+            if let Some((_, rect)) = rects.iter().find(|(id, _)| *id == focused) {
+                let inner = chrome(*rect, r.body).inner;
+                if inner.width >= 43
+                    && inner.height >= robotou_core::branding::CARROT_ART.len() as u16
+                {
+                    let art = Rect::new(
+                        inner.x + 32,
+                        inner.y,
+                        9,
+                        robotou_core::branding::CARROT_ART.len() as u16,
+                    );
+                    frame
+                        .render_widget(Paragraph::new(robotou_core::branding::carrot_lines()), art);
+                }
+            }
+        }
+    }
+
     let mut words = Vec::new();
     for (rect, hit) in render_tab_bar(frame, r.tabs, app) {
         if let Hit::Menu(_) = hit {

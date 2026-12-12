@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon/robotou.png" width="128" alt="robotou 胡萝卜工程师标志">
+</p>
+
 # robotou
 
 [English](README.md) | 简体中文 | [日本語](README.ja.md)

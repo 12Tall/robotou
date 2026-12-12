@@ -1,4 +1,12 @@
+<p align="center">
+  <img src="../assets/icon/robotou.png" width="128" alt="robotou carrot engineer logo">
+</p>
+
 # Usage and configuration
+
+The carrot engineer also appears on the empty welcome screen and on interactive
+`robotou --version` output. The terminal title is `🥕 robotou — <workspace>` while the app runs;
+local preview and edit pages use the same icon as their favicon.
 
 ## Navigation
 

@@ -893,6 +893,27 @@ fn default_screen() {
 }
 
 #[test]
+fn welcome_mascot_is_coloured_and_hidden_on_a_narrow_screen() {
+    let mut app = App::new_default();
+    let wide = draw_sized(&mut app, 100, 30);
+    assert!((0..wide.area.height).any(|y| {
+        (0..wide.area.width).any(|x| {
+            let cell = &wide[(x, y)];
+            cell.symbol() == "o" && cell.fg == ratatui::style::Color::Yellow
+        })
+    }));
+
+    let narrow = draw_sized(&mut app, 60, 20);
+    let has_hat = (0..narrow.area.height).any(|y| {
+        let row = (0..narrow.area.width)
+            .map(|x| narrow[(x, y)].symbol())
+            .collect::<String>();
+        row.contains("( o-o )")
+    });
+    assert!(!has_hat);
+}
+
+#[test]
 fn palette_open_screen() {
     let mut app = App::new_default();
     open_actions(&mut app);

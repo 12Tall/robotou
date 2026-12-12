@@ -72,6 +72,11 @@ mod remote_tests;
 mod sql_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "../build/windows_icon.rs"]
+mod windows_icon_build_tests;
+
+use std::io::IsTerminal as _;
 
 use anyhow::{bail, Context as _, Result};
 use robotou_core::session::session_path;
@@ -113,6 +118,20 @@ fn version_line() -> String {
         ),
         None => format!("robotou {}", env!("CARGO_PKG_VERSION")),
     }
+}
+
+fn version_output(terminal: bool, color: bool) -> String {
+    let mut output = version_line();
+    if !terminal {
+        return output;
+    }
+    output.push('\n');
+    if color {
+        output.push_str(&robotou_core::branding::carrot_ansi());
+    } else {
+        output.push_str(&robotou_core::branding::carrot_text());
+    }
+    output
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -251,7 +270,11 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
     }
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--version" | "-V" => return Ok(Parsed::Print(version_line())),
+            "--version" | "-V" => {
+                let terminal = std::io::stdout().is_terminal();
+                let color = terminal && std::env::var_os("NO_COLOR").is_none();
+                return Ok(Parsed::Print(version_output(terminal, color)));
+            }
             "-h" | "--help" => return Ok(Parsed::Print(USAGE.to_string())),
             "--fresh" => opts.fresh = true,
             "--session" => {
@@ -269,6 +292,23 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String>
         }
     }
     Ok(Parsed::Run(opts))
+}
+
+fn workspace_title(root: &std::path::Path) -> String {
+    let label = root
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(root.as_os_str())
+        .to_string_lossy();
+    let clean: String = label
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
+    if clean.is_empty() {
+        "workspace".to_string()
+    } else {
+        clean
+    }
 }
 
 fn run_session_cli(command: SessionCommand) -> Result<()> {
@@ -556,6 +596,29 @@ mod main_tests {
         let line = version_line();
         assert!(line.starts_with("robotou "));
         assert!(line.contains(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn version_art_is_only_added_for_a_terminal() {
+        assert_eq!(version_output(false, false), version_line());
+        let plain = version_output(true, false);
+        assert_eq!(plain.lines().next(), Some(version_line().as_str()));
+        assert!(plain.contains("( o-o )") && !plain.contains("\x1b["));
+        let coloured = version_output(true, true);
+        assert_eq!(coloured.lines().next(), Some(version_line().as_str()));
+        assert!(coloured.contains("\x1b[92m") && coloured.contains("\x1b[33mo-o"));
+    }
+
+    #[test]
+    fn workspace_title_uses_the_last_safe_path_component() {
+        assert_eq!(
+            workspace_title(std::path::Path::new("/tmp/project")),
+            "project"
+        );
+        assert_eq!(
+            workspace_title(std::path::Path::new("bad\nname")),
+            "badname"
+        );
     }
 
     #[test]

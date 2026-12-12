@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon/robotou.png" width="128" alt="robotou のニンジンエンジニアロゴ">
+</p>
+
 # robotou
 
 [English](README.md) | [简体中文](README.zh-CN.md) | 日本語
