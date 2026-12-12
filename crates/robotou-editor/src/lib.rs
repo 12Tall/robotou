@@ -3419,7 +3419,7 @@ mod find_tests {
         drop(publication);
         command(&mut pane, "editor.insert_text", &["y"]);
         assert!(pane.active_buffer().unwrap().dirty());
-        assert!(gate.is_dirty(&path));
+        assert!(gate.is_dirty_normalized(&path));
         assert_eq!(
             dirty_calls.load(std::sync::atomic::Ordering::SeqCst),
             3,
