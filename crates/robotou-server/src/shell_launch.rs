@@ -1,6 +1,7 @@
 //! Explicit planning for robotou-owned interactive shell launches.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::fs;
 #[cfg(unix)]
 use std::fs::{File, OpenOptions};
@@ -11,8 +12,11 @@ use std::path::{Path, PathBuf};
 
 use robotou_core::shell_integration::{LaunchToken, ShellKind};
 
-const VERSION: &str = "v1-pass2a-fix5-1";
+#[cfg(unix)]
+const VERSION: &str = "v1-pass2a-2";
+#[cfg(unix)]
 const BASH_SCRIPT: &str = include_str!("shell_integration/bash.sh");
+#[cfg(unix)]
 const BASH_RC: &str = r#"# robotou private interactive Bash wrapper v1
 if [[ -r ${HOME-}/.bashrc ]]; then . "${HOME}/.bashrc"; fi
 if [[ -r ${ROBOTOU_BASH_INTEGRATION-} ]]; then

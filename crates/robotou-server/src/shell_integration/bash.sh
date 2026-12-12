@@ -120,7 +120,7 @@ __robotou_remove_owned_bindings() {
     if __robotou_function_bound '\e[777~' redraw-current-line; then
         bind -m emacs-standard -r '\e[777~' 2>/dev/null || :
     fi
-    if __robotou_binding_line_exact "$bind_x" '\e[778~' '"\e[778~": "__robotou_report"'; then
+    if __robotou_report_binding_owned "$bind_x"; then
         bind -m emacs-standard -r '\e[778~' 2>/dev/null || :
     fi
     if __robotou_binding_line_exact "$macros" '\e[779~' '"\e[779~": "\e[777~"'; then
@@ -181,15 +181,29 @@ __robotou_editing_policy_safe() {
     __robotou_function_bound '\e[H' beginning-of-line &&
     __robotou_function_bound '\e[F' end-of-line
 }
+# True when exactly one listed line names the sequence and that line is one of the expected forms.
 __robotou_binding_line_exact() {
-    local text=${1-} sequence=${2-} expected=${3-} line found=0
+    local text=${1-} sequence=${2-} line expected matched found=0
+    shift 2
     while IFS= read -r line; do
         if [[ $line == *"\"$sequence\""* ]]; then
-            [[ $line == "$expected" ]] || return 1
+            matched=0
+            for expected in "$@"; do
+                if [[ $line == "$expected" ]]; then
+                    matched=1
+                    break
+                fi
+            done
+            (( matched )) || return 1
             ((found += 1))
         fi
     done <<< "$text"
     (( found == 1 ))
+}
+# `bind -X` prints `"seq": "command"` up to Bash 5.2 and `"seq" "command"` from 5.3.
+__robotou_report_binding_owned() {
+    __robotou_binding_line_exact "${1-}" '\e[778~' \
+        '"\e[778~": "__robotou_report"' '"\e[778~" "__robotou_report"'
 }
 __robotou_private_installed() {
     local functions macros bind_x
@@ -197,7 +211,7 @@ __robotou_private_installed() {
     macros=$(bind -m emacs-standard -s 2>/dev/null || :)
     bind_x=$(bind -m emacs-standard -X 2>/dev/null || :)
     __robotou_binding_line_exact "$functions" '\e[777~' 'redraw-current-line can be found on "\e[777~".' &&
-    __robotou_binding_line_exact "$bind_x" '\e[778~' '"\e[778~": "__robotou_report"' &&
+    __robotou_report_binding_owned "$bind_x" &&
     __robotou_binding_line_exact "$macros" '\e[779~' '"\e[779~": "\e[777~"'
 }
 __robotou_prompt_ready() {
