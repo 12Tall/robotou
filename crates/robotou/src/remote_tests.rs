@@ -1609,18 +1609,13 @@ fn only_the_newest_remote_open_can_switch_the_workspace() {
 }
 
 #[test]
-fn a_session_keeps_the_host_folder_it_was_saved_with() {
+fn named_sessions_follow_remote_workspace_changes() {
     let (_host, mut app) = test_workspace("session-per-host-folder");
     let root = app.remote.workspace.as_ref().unwrap().root.clone();
-    // The local session left for the host folder, and the folder's own session.
-    assert_eq!(
-        app.session_name,
-        crate::workspaces::session_for_host_folder("dev", &root)
-    );
-    assert_eq!(app.session_before_host.as_deref(), Some("default"));
+    assert_eq!(app.session_name, "default");
+    assert!(app.session_before_host.is_none());
 
-    // As if `--session robotou` had reopened this folder: another folder opened from it goes
-    // on under that folder's own session, and `robotou` still reopens this one.
+    // As if `--session robotou` had reopened this folder: the name follows the window.
     app.session_name = "robotou".into();
     app.remote.open_files = open_host_or_subfolder;
     app.remote_open_at("dev", Some(format!("{root}/src")));
@@ -1629,10 +1624,7 @@ fn a_session_keeps_the_host_folder_it_was_saved_with() {
         app.remote.workspace.as_ref().unwrap().root,
         format!("{root}/src")
     );
-    assert_eq!(
-        app.session_name,
-        crate::workspaces::session_for_host_folder("dev", &format!("{root}/src"))
-    );
+    assert_eq!(app.session_name, "robotou");
     assert_eq!(
         app.session_place,
         Some(("dev".to_string(), format!("{root}/src")))
@@ -1640,7 +1632,7 @@ fn a_session_keeps_the_host_folder_it_was_saved_with() {
 
     app.execute("remote.close", Vec::new()).unwrap();
     assert!(app.remote.workspace.is_none());
-    assert_eq!(app.session_name, "default");
+    assert_eq!(app.session_name, "robotou");
     assert_eq!(app.session_place, None);
 }
 
@@ -1652,6 +1644,522 @@ fn reopening_a_sessions_own_host_folder_keeps_its_name() {
     app.remote_open_at("dev", Some(root.clone()));
     settle(&mut app);
     assert_eq!(app.session_name, "robotou");
+}
+
+#[test]
+fn named_session_persists_remote_parent_child_cross_host_and_close() {
+    const CHILD: &str = "ROBOTOU_NAMED_REMOTE_FOLLOWS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("remote_tests::named_session_persists_remote_parent_child_cross_host_and_close")
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "isolated named-session regression ended {status}"
+        );
+        return;
+    }
+
+    const NAME: &str = "follows-window";
+    let (_host, mut app) = test_workspace("named-follows-window");
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(NAME).unwrap();
+    app.persist = true;
+    app.session_name = NAME.into();
+    app.session_lock = Some(lock);
+    app.session_before_host = None;
+    app.session_before_host_lock = None;
+    app.session_place = app
+        .remote
+        .workspace
+        .as_ref()
+        .map(|ws| (ws.key.clone(), ws.root.clone()));
+
+    app.remote.open_files = open_host_or_subfolder;
+    app.remote_open_at("dev", Some("/home/deb/p/src".into()));
+    settle(&mut app);
+    app.execute("workspace.parent", Vec::new()).unwrap();
+    settle(&mut app);
+    assert_eq!(app.session_name, NAME);
+    assert_eq!(app.remote.workspace.as_ref().unwrap().root, "/home/deb/p");
+    app.save_now().unwrap();
+    drop(app);
+
+    let path = robotou_core::session::session_path(NAME).unwrap();
+    let parent = robotou_core::session::load_session(&path).unwrap();
+    assert_eq!(parent.reopen.as_ref().unwrap().root, "/home/deb/p");
+
+    // A startup reopen that is still waiting (or has failed) survives every intervening save.
+    let mut waiting = App::from_session(
+        parent.clone(),
+        NAME,
+        robotou_core::keymap::Keymap::defaults(),
+    );
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(NAME).unwrap();
+    waiting.persist = true;
+    waiting.session_lock = Some(lock);
+    waiting.session_reopen = parent.reopen.clone();
+    waiting.session_place = parent
+        .reopen
+        .as_ref()
+        .map(|reopen| (reopen.target.clone(), reopen.root.clone()));
+    waiting.save_now().unwrap();
+    drop(waiting);
+    let parent = robotou_core::session::load_session(&path).unwrap();
+    assert_eq!(parent.reopen.as_ref().unwrap().root, "/home/deb/p");
+
+    let mut app = App::from_session(
+        parent.clone(),
+        NAME,
+        robotou_core::keymap::Keymap::defaults(),
+    );
+    let (configured, transport) = app_with(probe_ok());
+    app.remote.transport = transport;
+    app.remote.hosts = configured.remote.hosts;
+    app.remote.open_files = open_host_or_subfolder;
+    app.remote.cache_base = Some(scratch("named-follows-reload-cache"));
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(NAME).unwrap();
+    app.persist = true;
+    app.session_lock = Some(lock);
+    app.session_reopen = parent.reopen.clone();
+    let reopen = parent.reopen.unwrap();
+    app.session_place = Some((reopen.target.clone(), reopen.root.clone()));
+    app.remote_open_at(&reopen.target, Some(reopen.root));
+    settle(&mut app);
+    assert_eq!(app.remote.workspace.as_ref().unwrap().root, "/home/deb/p");
+
+    app.remote_open_at("dev", Some("/home/deb/p/src".into()));
+    settle(&mut app);
+    app.save_now().unwrap();
+    assert_eq!(
+        robotou_core::session::load_session(&path)
+            .unwrap()
+            .reopen
+            .unwrap()
+            .root,
+        "/home/deb/p/src"
+    );
+
+    app.remote.open_files = open_host_files_at_any_root;
+    app.remote_open_at("someone@elsewhere", Some("/home/deb/other".into()));
+    settle(&mut app);
+    assert_eq!(app.session_name, NAME);
+    assert_eq!(
+        app.remote.workspace.as_ref().unwrap().destination,
+        "someone@elsewhere"
+    );
+    app.save_now().unwrap();
+    let cross = robotou_core::session::load_session(&path).unwrap();
+    assert_eq!(cross.reopen.as_ref().unwrap().target, "someone@elsewhere");
+
+    app.execute("remote.close", Vec::new()).unwrap();
+    app.save_now().unwrap();
+    assert_eq!(app.session_name, NAME);
+    assert!(robotou_core::session::load_session(&path)
+        .unwrap()
+        .reopen
+        .is_none());
+}
+
+#[test]
+fn failed_startup_save_as_carries_the_reopen_and_writes_the_real_marker() {
+    const CHILD: &str = "ROBOTOU_SAVE_AS_PENDING_REOPEN_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("remote_tests::failed_startup_save_as_carries_the_reopen_and_writes_the_real_marker")
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated regression ended {status}");
+        return;
+    }
+
+    const OLD: &str = "pending-old";
+    const NEW: &str = "pending-new";
+    let data = tempfile::tempdir().unwrap();
+    let _data = crate::workspaces::test_data_dir(data.path());
+    let (_host, mut saved) = test_workspace("pending-save-as");
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(OLD).unwrap();
+    saved.persist = true;
+    saved.session_name = OLD.into();
+    saved.session_lock = Some(lock);
+    saved.session_place = Some(("dev".into(), "/home/deb/p".into()));
+    saved.save_now().unwrap();
+    drop(saved);
+
+    let (configured, transport) = app_with(Err(SshError::Failed("offline".into())));
+    let hosts = configured.remote.hosts;
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(OLD).unwrap();
+    let mut app = crate::persist::start_for_test(OLD, false, Some(lock), move |app| {
+        app.remote.hosts = hosts;
+        app.remote.transport = transport;
+        app.remote.cache_base = Some(scratch("pending-save-as-cache"));
+    });
+    settle(&mut app);
+    assert!(app.remote.workspace.is_none());
+    assert!(app.session_reopen.is_some());
+
+    app.execute("session.save", vec![NEW.into()]).unwrap();
+    assert_eq!(app.session_name, NEW);
+    assert!(app.session_reopen.is_some());
+    app.save_now().unwrap();
+    drop(app);
+
+    let saved =
+        robotou_core::session::load_session(&robotou_core::session::session_path(NEW).unwrap())
+            .unwrap();
+    assert_eq!(saved.reopen.as_ref().unwrap().target, "dev");
+    assert_eq!(saved.reopen.as_ref().unwrap().root, "/home/deb/p");
+    assert_eq!(
+        std::fs::read_to_string(data.path().join("last-session")).unwrap(),
+        NEW
+    );
+}
+
+#[test]
+fn opening_the_displayed_local_folder_cancels_a_held_startup_reopen() {
+    const CHILD: &str = "ROBOTOU_PENDING_REOPEN_LOCAL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("remote_tests::opening_the_displayed_local_folder_cancels_a_held_startup_reopen")
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated regression ended {status}");
+        return;
+    }
+
+    const NAME: &str = "pending-to-local";
+    let data = tempfile::tempdir().unwrap();
+    let _data = crate::workspaces::test_data_dir(data.path());
+    let (host, mut saved) = test_workspace("pending-to-local");
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(NAME).unwrap();
+    saved.persist = true;
+    saved.session_name = NAME.into();
+    saved.session_lock = Some(lock);
+    saved.session_place = Some(("dev".into(), "/home/deb/p".into()));
+    saved.save_now().unwrap();
+    drop(saved);
+
+    host.list_started.store(false, Ordering::SeqCst);
+    host.hold_lists.store(true, Ordering::SeqCst);
+    let (configured, transport) = app_with(probe_ok());
+    let hosts = configured.remote.hosts;
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(NAME).unwrap();
+    let mut app = crate::persist::start_for_test(NAME, false, Some(lock), move |app| {
+        app.remote.hosts = hosts;
+        app.remote.transport = transport;
+        app.remote.open_files = open_host_files;
+        app.remote.cache_base = Some(scratch("pending-to-local-cache"));
+    });
+    wait_until(&mut app, "startup listing did not begin", |_| {
+        host.list_started.load(Ordering::SeqCst)
+    });
+    let local = app.files_root();
+    app.execute("workspace.open", vec![local.to_string_lossy().into_owned()])
+        .unwrap();
+    let mut next = app.switch_to.take().expect("explicit local transition");
+    assert!(robotou_core::session::load_session(
+        &robotou_core::session::session_path(NAME).unwrap(),
+    )
+    .unwrap()
+    .reopen
+    .is_none());
+
+    host.hold_lists.store(false, Ordering::SeqCst);
+    for _ in 0..10 {
+        app.tick();
+    }
+    assert!(
+        app.remote.workspace.is_none(),
+        "a late listing moved the old app"
+    );
+    drop(app);
+
+    std::env::set_current_dir(next.folder.as_ref().unwrap()).unwrap();
+    let app = crate::persist::start(NAME, next.fresh, None, next.lock.take());
+    assert!(app.remote.workspace.is_none());
+    assert!(app.session_reopen.is_none());
+    drop(app);
+}
+
+#[test]
+fn opening_the_same_local_folder_cancels_a_fresh_named_remote_open() {
+    const CHILD: &str = "ROBOTOU_FRESH_PENDING_TO_LOCAL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("remote_tests::opening_the_same_local_folder_cancels_a_fresh_named_remote_open")
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated regression ended {status}");
+        return;
+    }
+
+    const NAME: &str = "fresh-pending-to-local";
+    let data = robotou_core::config::data_dir().unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let _data = crate::workspaces::test_data_dir(&data);
+    let host = new_host("fresh-pending-to-local");
+    host.hold_lists.store(true, Ordering::SeqCst);
+    let local = scratch("fresh-pending-to-local-local");
+    let mut app = App::new_with_root(&local);
+    let (configured, transport) = app_with(probe_ok());
+    app.remote.transport = transport;
+    app.remote.hosts = configured.remote.hosts;
+    app.remote.open_files = open_host_files;
+    app.remote.cache_base = Some(scratch("fresh-pending-to-local-cache"));
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(NAME).unwrap();
+    app.persist = true;
+    app.session_name = NAME.into();
+    app.session_lock = Some(lock);
+    app.save_now().unwrap();
+
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    wait_until(&mut app, "the root listing did not start", |_| {
+        host.list_started.load(Ordering::SeqCst)
+    });
+    app.execute("workspace.open", vec![local.to_string_lossy().into_owned()])
+        .unwrap();
+    let mut next = app.switch_to.take().expect("explicit local transition");
+
+    host.hold_lists.store(false, Ordering::SeqCst);
+    for _ in 0..10 {
+        app.tick();
+    }
+    assert!(
+        app.remote.workspace.is_none(),
+        "a late listing moved the window"
+    );
+    drop(app);
+
+    std::env::set_current_dir(next.folder.as_ref().unwrap()).unwrap();
+    let app = crate::persist::start(NAME, next.fresh, None, next.lock.take());
+    assert!(app.remote.workspace.is_none());
+    assert!(app.session_reopen.is_none());
+    app.save_now().unwrap();
+    drop(app);
+
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(NAME).unwrap();
+    let app = crate::persist::start(NAME, false, None, Some(lock));
+    assert!(app.remote.workspace.is_none());
+    assert!(app.session_reopen.is_none());
+    assert_eq!(
+        std::fs::canonicalize(app.files_root()).unwrap(),
+        std::fs::canonicalize(local).unwrap()
+    );
+}
+
+#[test]
+fn opening_the_same_folder_cancels_a_remote_open_in_its_own_automatic_session() {
+    const CHILD: &str = "ROBOTOU_AUTOMATIC_PENDING_TO_LOCAL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(
+                "remote_tests::opening_the_same_folder_cancels_a_remote_open_in_its_own_automatic_session",
+            )
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated regression ended {status}");
+        return;
+    }
+
+    let data = robotou_core::config::data_dir().unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let _data = crate::workspaces::test_data_dir(&data);
+    let host = new_host("automatic-pending-to-local");
+    host.hold_lists.store(true, Ordering::SeqCst);
+    let local = scratch("automatic-pending-to-local-local");
+    let real = std::fs::canonicalize(&local).unwrap();
+    let mut app = App::new_with_root(&local);
+    let (configured, transport) = app_with(probe_ok());
+    app.remote.transport = transport;
+    app.remote.hosts = configured.remote.hosts;
+    app.remote.open_files = open_host_files;
+    app.remote.cache_base = Some(scratch("automatic-pending-to-local-cache"));
+    let requested =
+        crate::workspaces::session_for_folder(&crate::workspaces::strip_verbatim(real.clone()));
+    let (name, lock) = crate::workspaces::SessionLock::acquire_resolved(&requested).unwrap();
+    app.persist = true;
+    app.session_name = name.clone();
+    app.session_lock = Some(lock);
+    app.save_now().unwrap();
+
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    wait_until(&mut app, "the root listing did not start", |_| {
+        host.list_started.load(Ordering::SeqCst)
+    });
+    app.execute("workspace.open", vec![local.to_string_lossy().into_owned()])
+        .unwrap();
+    assert!(
+        app.switch_to.is_none(),
+        "the window stays in its own session"
+    );
+    assert!(
+        !app.remote.opening_outstanding(),
+        "the remote open was called off"
+    );
+
+    host.hold_lists.store(false, Ordering::SeqCst);
+    for _ in 0..10 {
+        app.tick();
+    }
+    assert!(
+        app.remote.workspace.is_none(),
+        "a late listing moved the window"
+    );
+    assert_eq!(app.session_name, name);
+    assert!(
+        crate::workspaces::SessionLock::acquire_resolved(&name).is_err(),
+        "the window still owns its session"
+    );
+    app.save_now().unwrap();
+    drop(app);
+
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(&name).unwrap();
+    std::env::set_current_dir(&real).unwrap();
+    let app = crate::persist::start(&name, false, None, Some(lock));
+    assert!(app.remote.workspace.is_none());
+    assert!(app.session_reopen.is_none());
+}
+
+#[test]
+fn closing_a_failed_automatic_startup_returns_to_the_local_folder_session() {
+    const CHILD: &str = "ROBOTOU_AUTO_PENDING_CLOSE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("remote_tests::closing_a_failed_automatic_startup_returns_to_the_local_folder_session")
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated regression ended {status}");
+        return;
+    }
+
+    let data = tempfile::tempdir().unwrap();
+    let _data = crate::workspaces::test_data_dir(data.path());
+    let (_host, mut saved) = test_workspace("automatic-pending-close");
+    let remote_name = crate::workspaces::session_for_host_folder("dev", "/home/deb/p");
+    let local_root = saved.local_root();
+    let local_name = crate::workspaces::session_for_folder(&local_root);
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(&remote_name).unwrap();
+    saved.persist = true;
+    saved.session_name = remote_name.clone();
+    saved.session_lock = Some(lock);
+    saved.session_place = Some(("dev".into(), "/home/deb/p".into()));
+    saved.save_now().unwrap();
+    drop(saved);
+
+    let (configured, transport) = app_with(Err(SshError::Failed("offline".into())));
+    let hosts = configured.remote.hosts;
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(&remote_name).unwrap();
+    let mut app = crate::persist::start_for_test(&remote_name, false, Some(lock), move |app| {
+        app.remote.hosts = hosts;
+        app.remote.transport = transport;
+        app.remote.cache_base = Some(scratch("automatic-pending-close-cache"));
+    });
+    settle(&mut app);
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert_eq!(app.session_name, local_name);
+    assert!(app.session_reopen.is_none());
+    app.save_now().unwrap();
+
+    let remote = robotou_core::session::load_session(
+        &robotou_core::session::session_path(&remote_name).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(remote.reopen.unwrap().target, "dev");
+    let local = robotou_core::session::load_session(
+        &robotou_core::session::session_path(&local_name).unwrap(),
+    )
+    .unwrap();
+    assert!(local.reopen.is_none());
+    assert_eq!(
+        std::fs::read_to_string(data.path().join("last-session")).unwrap(),
+        local_name
+    );
+}
+
+#[test]
+fn failed_automatic_close_preparation_keeps_the_opening_running() {
+    const CHILD: &str = "ROBOTOU_AUTO_CLOSE_PREP_FAILURE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("remote_tests::failed_automatic_close_preparation_keeps_the_opening_running")
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated regression ended {status}");
+        return;
+    }
+
+    let data = robotou_core::config::data_dir().unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let _data = crate::workspaces::test_data_dir(&data);
+    let (host, mut saved) = test_workspace("automatic-close-preparation");
+    let remote_name = crate::workspaces::session_for_host_folder("dev", "/home/deb/p");
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(&remote_name).unwrap();
+    saved.persist = true;
+    saved.session_name = remote_name.clone();
+    saved.session_lock = Some(lock);
+    saved.session_place = Some(("dev".into(), "/home/deb/p".into()));
+    saved.save_now().unwrap();
+    drop(saved);
+
+    let marker = data.join("last-session");
+    std::fs::create_dir(&marker).unwrap();
+    host.list_started.store(false, Ordering::SeqCst);
+    host.hold_lists.store(true, Ordering::SeqCst);
+    let (configured, transport) = app_with(probe_ok());
+    let hosts = configured.remote.hosts;
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(&remote_name).unwrap();
+    let mut app = crate::persist::start_for_test(&remote_name, false, Some(lock), move |app| {
+        app.remote.hosts = hosts;
+        app.remote.transport = transport;
+        app.remote.open_files = open_host_files;
+        app.remote.cache_base = Some(scratch("automatic-close-preparation-cache"));
+    });
+    wait_until(&mut app, "startup listing did not begin", |_| {
+        host.list_started.load(Ordering::SeqCst)
+    });
+
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert!(message(&app).contains("cannot update last-session"));
+    assert!(app.remote.opening_workspace());
+    assert_eq!(app.session_name, remote_name);
+    assert!(app.session_lock.is_some());
+    assert!(app.session_reopen.is_some());
+
+    std::fs::remove_dir(&marker).unwrap();
+    host.hold_lists.store(false, Ordering::SeqCst);
+    settle(&mut app);
+    assert_eq!(
+        app.remote.workspace.as_ref().unwrap().destination,
+        "deb@dev"
+    );
 }
 
 #[test]
@@ -1667,6 +2175,115 @@ fn host_folder_sessions_are_valid_and_apart() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn failed_cross_host_preparation_keeps_the_named_workspace_connection_and_marker() {
+    const CHILD: &str = "ROBOTOU_CROSS_HOST_ATOMIC_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("remote_tests::failed_cross_host_preparation_keeps_the_named_workspace_connection_and_marker")
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated regression ended {status}");
+        return;
+    }
+
+    const NAME: &str = "atomic-cross-host";
+    let data = robotou_core::config::data_dir().unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let _data = crate::workspaces::test_data_dir(&data);
+    crate::workspaces::set_last_session("before-marker-failure").unwrap();
+    let marker = data.join("last-session");
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::create_dir(&marker).unwrap();
+
+    let (_host, mut app) = test_workspace("atomic-cross-host");
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(NAME).unwrap();
+    app.persist = true;
+    app.session_name = NAME.into();
+    app.session_lock = Some(lock);
+    app.session_place = Some(("dev".into(), "/home/deb/p".into()));
+    app.save_now().unwrap();
+
+    let original_root = app.remote.workspace.as_ref().unwrap().root.clone();
+    app.remote.open_files = open_host_files_at_any_root;
+    assert!(!app.remote_open_at("someone@elsewhere", Some("/home/deb/other".into())));
+
+    assert!(message(&app).contains("cannot update last-session"));
+    assert!(marker.is_dir());
+    assert!(app.remote.pending_open.is_none());
+    let workspace = app.remote.workspace.as_ref().unwrap();
+    assert_eq!(workspace.destination, "deb@dev");
+    assert_eq!(workspace.root, original_root);
+    assert_eq!(app.session_name, NAME);
+    assert!(app.session_lock.is_some());
+    assert!(crate::workspaces::SessionLock::acquire("ATOMIC-CROSS-HOST").is_err());
+    assert_eq!(
+        app.remote.connection.as_ref().unwrap().destination(),
+        "deb@dev"
+    );
+    let saved =
+        robotou_core::session::load_session(&robotou_core::session::session_path(NAME).unwrap())
+            .unwrap();
+    assert_eq!(saved.reopen.unwrap().target, "dev");
+}
+
+#[test]
+fn failed_cross_host_connection_keeps_the_named_reopen() {
+    const CHILD: &str = "ROBOTOU_CROSS_HOST_CONNECT_FAILURE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("remote_tests::failed_cross_host_connection_keeps_the_named_reopen")
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated regression ended {status}");
+        return;
+    }
+
+    const NAME: &str = "cross-host-connect-failure";
+    let data = robotou_core::config::data_dir().unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let _data = crate::workspaces::test_data_dir(&data);
+    let (_, mut app) = test_workspace("cross-host-connect-failure");
+    let original_root = app.remote.workspace.as_ref().unwrap().root.clone();
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(NAME).unwrap();
+    app.persist = true;
+    app.session_name = NAME.into();
+    app.session_lock = Some(lock);
+    app.session_place = Some(("dev".into(), original_root.clone()));
+    app.save_now().unwrap();
+    app.remote.transport = Arc::new(FakeSsh {
+        answer: Err(SshError::Failed("refused".into())),
+        destinations: Mutex::new(Vec::new()),
+    });
+
+    assert!(app.remote_open_at("someone@elsewhere", Some("/".into())));
+    settle(&mut app);
+
+    assert!(app.remote.workspace.is_none());
+    assert_eq!(app.session_name, NAME);
+    assert!(app.session_lock.is_some());
+    assert!(crate::workspaces::SessionLock::acquire("CROSS-HOST-CONNECT-FAILURE").is_err());
+    assert_eq!(
+        app.remote.connection.as_ref().unwrap().destination(),
+        "someone@elsewhere"
+    );
+    let reopen = app.session_reopen.as_ref().unwrap();
+    assert_eq!(reopen.target, "dev");
+    assert_eq!(reopen.root, original_root);
+    let saved =
+        robotou_core::session::load_session(&robotou_core::session::session_path(NAME).unwrap())
+            .unwrap();
+    assert_eq!(saved.reopen.as_ref(), app.session_reopen.as_ref());
 }
 
 #[test]
@@ -3517,6 +4134,7 @@ fn an_injected_session_marker_failure_leaves_open_aliases_untouched() {
     }
 
     let (_host, mut app, _own, other) = open_before_its_workspace("marker-failure-before-takeover");
+    app.session_name = crate::workspaces::session_for_folder(&app.files_root());
     let session_name = app.session_name.clone();
     let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(&session_name).unwrap();
     app.persist = true;

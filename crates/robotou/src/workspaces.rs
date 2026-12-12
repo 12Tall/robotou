@@ -49,12 +49,44 @@ struct Recent {
     used: u64,
 }
 
-/// A file of ours in the data folder; none in tests, which never touch the real one.
-pub(crate) fn data_file(name: &str) -> Option<PathBuf> {
-    if cfg!(test) {
-        return None;
+#[cfg(test)]
+thread_local! {
+    static TEST_DATA_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+fn data_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = TEST_DATA_DIR.with(|data| data.borrow().clone()) {
+        return Some(path);
     }
-    robotou_core::config::data_dir().map(|d| d.join(name))
+    if cfg!(test) {
+        None
+    } else {
+        robotou_core::config::data_dir()
+    }
+}
+
+/// Restores the previous persisted registry location when a test ends.
+#[cfg(test)]
+pub(crate) struct TestDataDir(Option<PathBuf>);
+
+#[cfg(test)]
+impl Drop for TestDataDir {
+    fn drop(&mut self) {
+        TEST_DATA_DIR.with(|data| *data.borrow_mut() = self.0.take());
+    }
+}
+
+/// Overrides the persisted registry location for one test thread.
+#[cfg(test)]
+pub(crate) fn test_data_dir(path: &Path) -> TestDataDir {
+    let previous = TEST_DATA_DIR.with(|data| data.borrow_mut().replace(path.to_path_buf()));
+    TestDataDir(previous)
+}
+
+/// A file of ours in the data folder; tests use only an explicitly injected directory.
+pub(crate) fn data_file(name: &str) -> Option<PathBuf> {
+    data_dir().map(|d| d.join(name))
 }
 
 /// The recent workspaces, newest first.
@@ -108,7 +140,7 @@ impl RegistryLock {
     }
 
     fn acquire_current() -> anyhow::Result<Option<Self>> {
-        let Some(data_dir) = robotou_core::config::data_dir() else {
+        let Some(data_dir) = data_dir() else {
             return Ok(None);
         };
         Self::acquire(&data_dir).map(Some)
@@ -1087,6 +1119,8 @@ pub struct Switch {
     pub folder: Option<PathBuf>,
     /// Start a new workspace even if a session file exists.
     pub fresh: bool,
+    /// Keep the current named identity and transfer its lock after the save succeeds.
+    pub(crate) follow_named: bool,
     /// A folder to select in the new workspace's files panel.
     pub select: Option<PathBuf>,
 }
@@ -1117,6 +1151,7 @@ fn switch_for_session(name: &str, path: &Path) -> anyhow::Result<Switch> {
         lock: None,
         folder,
         fresh: false,
+        follow_named: false,
         select: None,
     })
 }
@@ -1161,6 +1196,7 @@ impl App {
             lock: Some(lock),
             folder,
             fresh: true,
+            follow_named: false,
             select: None,
         });
         Ok(())
@@ -1414,26 +1450,49 @@ impl App {
             }
         };
         let folder = strip_verbatim(folder);
-        if self.remote.workspace.is_none() && same_folder(&self.files_root(), &folder) {
+        if self.remote.workspace.is_none()
+            && self.session_reopen.is_none()
+            && !self.remote.opening_outstanding()
+            && same_folder(&self.files_root(), &folder)
+        {
             return self.notify(t!("{folder} is open", folder = tilde(&folder)));
         }
-        let session = session_for_folder(&folder);
-        let (session, lock) = match SessionLock::acquire_resolved(&session) {
-            Ok(owned) => owned,
-            Err(error) => return self.notify(error.to_string()),
+        let named = !is_folder_session(&self.session_name);
+        // This window already owns the folder's own session: a remote open still on its way is
+        // simply called off, without taking the lock this window holds.
+        if !named
+            && self.remote.workspace.is_none()
+            && self.session_reopen.is_none()
+            && same_folder(&self.files_root(), &folder)
+            && self
+                .session_name
+                .eq_ignore_ascii_case(&session_for_folder(&folder))
+        {
+            self.remote.cancel_opening();
+            return self.notify(t!("{folder} is open", folder = tilde(&folder)));
+        }
+        let (session, lock) = if named {
+            (self.session_name.clone(), None)
+        } else {
+            let requested = session_for_folder(&folder);
+            match SessionLock::acquire_resolved(&requested) {
+                Ok((session, lock)) => (session, Some(lock)),
+                Err(error) => return self.notify(error.to_string()),
+            }
         };
         self.switch_workspace(Switch {
             session,
-            lock: Some(lock),
+            lock,
             folder: Some(folder),
-            fresh: false,
+            fresh: named,
+            follow_named: named,
             select: None,
         });
     }
 
     /// Leaves this workspace for `to`: like quitting (unsaved files are asked about first, and
     /// the session is saved), after which the main loop starts `to`.
-    pub(crate) fn switch_workspace(&mut self, to: Switch) {
+    pub(crate) fn switch_workspace(&mut self, mut to: Switch) {
         self.quit_armed = false;
         if self.replace_is_applying() {
             self.notify(t!("replacements are still being applied"));
@@ -1470,13 +1529,29 @@ impl App {
             ));
             return;
         }
+        let leaving_pending_remote =
+            to.follow_named && self.remote.workspace.is_none() && self.session_reopen.is_some();
+        let reopen = leaving_pending_remote
+            .then(|| self.session_reopen.take())
+            .flatten();
+        let place = leaving_pending_remote
+            .then(|| self.session_place.take())
+            .flatten();
         if let Err(err) = self.save_now() {
+            if leaving_pending_remote {
+                self.session_reopen = reopen;
+                self.session_place = place;
+            }
             self.workspace_switch_armed = false;
             self.notify(t!(
                 "cannot switch workspaces because the current session could not be saved: {err}",
                 err
             ));
             return;
+        }
+        if to.follow_named {
+            to.session = self.session_name.clone();
+            to.lock = self.session_lock.take();
         }
         let deadline = Instant::now() + crate::remote::QUIT_WAIT;
         self.remote.cancel_opening();

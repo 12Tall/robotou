@@ -41,6 +41,8 @@ pub(crate) fn open_on_server(
 /// A workspace to open once the connection is up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingOpen {
+    /// The SSH destination this request is bound to.
+    pub(crate) destination: String,
     /// Names the cache directory: a profile id, or the destination.
     key: String,
     /// The root on the host; the home directory when `None`.
@@ -76,6 +78,7 @@ struct LocalSessionReturn {
     name: String,
     lock: Option<crate::workspaces::SessionLock>,
     parked: bool,
+    named: bool,
 }
 
 /// How long quitting waits for work on the host to stop.
@@ -337,6 +340,10 @@ impl RemoteState {
         self.pending_open = None;
         self.opening = None;
         self.deploy.open_after = None;
+    }
+
+    pub(crate) fn opening_outstanding(&self) -> bool {
+        self.pending_open.is_some() || self.opening.is_some() || self.deploy.open_after.is_some()
     }
 
     #[cfg(test)]
@@ -902,6 +909,7 @@ impl App {
             Some(profile) => (
                 profile.destination.clone(),
                 PendingOpen {
+                    destination: profile.destination.clone(),
                     key: profile.id.clone(),
                     root: Some(profile.root.clone()),
                     select: select.clone(),
@@ -911,6 +919,7 @@ impl App {
             None => (
                 target.to_string(),
                 PendingOpen {
+                    destination: target.to_string(),
                     key: target.to_string(),
                     root: None,
                     select,
@@ -928,8 +937,8 @@ impl App {
             if let Some(connection) = self.remote.connection.as_mut() {
                 connection.set_auto_reconnect(true);
             }
-        } else {
-            self.ssh_connect(&destination);
+        } else if !self.ssh_connect(&destination) {
+            return false;
         }
         self.remote.pending_open = Some(pending);
         self.open_pending_workspace();
@@ -946,9 +955,22 @@ impl App {
         self.remote_open_with_selection(target, Some(root), Some(child))
     }
 
+    fn new_connection(&self, destination: &str) -> Connection {
+        let conn = Connection::new(destination, Arc::clone(&self.remote.transport));
+        // The real `ssh` probes and links in one login; a fake transport, or a test's own linker,
+        // keeps the two steps.
+        match (self.remote.linker.clone(), self.remote.transport.open_ssh()) {
+            (Some(linker), _) => conn.with_linker(linker),
+            (None, Some(ssh)) => conn.with_ssh(ssh.clone()),
+            (None, None) => conn.with_linker(robotou_remote::connection::ssh_linker(
+                self.remote.ssh.clone(),
+            )),
+        }
+    }
+
     /// Connects to `destination`, replacing (and cancelling) any earlier connection. A remote
-    /// workspace on another host is closed.
-    pub(crate) fn ssh_connect(&mut self, destination: &str) {
+    /// workspace on another host is closed. Returns false when that workspace refused to close.
+    pub(crate) fn ssh_connect(&mut self, destination: &str) -> bool {
         self.remote.cancel_opening();
         let workspace_stays = self
             .remote
@@ -956,27 +978,19 @@ impl App {
             .as_ref()
             .is_some_and(|ws| ws.destination == destination);
         if self.remote.workspace.is_some() && !workspace_stays {
-            self.remote_close();
+            self.remote_close_inner(false);
             if self.remote.workspace.is_some() {
-                return;
+                return false;
             }
         }
         if !workspace_stays {
             self.stop_forwards();
         }
-        let conn = Connection::new(destination, Arc::clone(&self.remote.transport));
-        // The real `ssh` probes and links in one login; a fake transport, or a test's own linker,
-        // keeps the two steps.
-        let mut conn = match (self.remote.linker.clone(), self.remote.transport.open_ssh()) {
-            (Some(linker), _) => conn.with_linker(linker),
-            (None, Some(ssh)) => conn.with_ssh(ssh.clone()),
-            (None, None) => conn.with_linker(robotou_remote::connection::ssh_linker(
-                self.remote.ssh.clone(),
-            )),
-        };
+        let mut conn = self.new_connection(destination);
         conn.connect();
         // The status line shows the connection from now on, so no separate message.
         self.remote.connection = Some(conn);
+        true
     }
 
     /// Disconnects, cancelling an attempt or retry in progress, and closes the remote workspace.
@@ -1007,7 +1021,20 @@ impl App {
         if self.server_check_holds_open() {
             return;
         }
-        let Some(conn) = self.remote.connection.as_ref() else {
+        let Some(destination) = self
+            .remote
+            .pending_open
+            .as_ref()
+            .map(|pending| pending.destination.as_str())
+        else {
+            return;
+        };
+        let Some(conn) = self
+            .remote
+            .connection
+            .as_ref()
+            .filter(|connection| connection.destination() == destination)
+        else {
             return;
         };
         let caps = match conn.state() {
@@ -1087,6 +1114,7 @@ impl App {
             server,
             root,
             windows,
+            connection_generation,
             files,
             ..
         } = opening;
@@ -1100,6 +1128,14 @@ impl App {
             return Err(t!("replacements are still being applied"));
         }
         self.remote_workspace_ready_to_replace()?;
+        let connection_matches = self.remote.connection.as_ref().is_some_and(|connection| {
+            connection.destination() == destination
+                && connection.generation() == connection_generation
+                && matches!(connection.state(), ConnectionState::Connected(_))
+        });
+        if !connection_matches {
+            return Err(t!("not connected to the host; ssh status says why"));
+        }
         // Only the host knows where `..` leads (links), and its copies would be kept in the
         // cache of another folder.
         if root.split('/').any(|part| part == "..") {
@@ -1114,15 +1150,9 @@ impl App {
             .ok_or_else(|| t!("no data directory for the remote cache"))?;
         private_dir(&base)
             .map_err(|e| t!("cannot create {base}: {e}", base = base.display(), e))?;
-        let generation = files.host_link().map_or_else(
-            || {
-                self.remote
-                    .connection
-                    .as_ref()
-                    .map_or(0, Connection::generation)
-            },
-            |link| link.generation(),
-        );
+        let generation = files
+            .host_link()
+            .map_or(connection_generation, |link| link.generation());
         let cache_root = cache_dir(&base, &key, &root);
         let mut same_host_keys: Vec<String> = self
             .remote
@@ -1241,6 +1271,10 @@ impl App {
             local_panes: previous,
             copies,
         });
+        self.session_reopen = None;
+        if !crate::workspaces::is_folder_session(&self.session_name) {
+            self.session_place = Some((key.to_string(), root.to_string()));
+        }
         let message = if kept > 0 {
             t!(
                 "remote workspace {destination}:{root} · {kept} not on host: remote push",
@@ -1528,17 +1562,19 @@ impl App {
 
     /// The remote workspace to open again at the next start, with its terminals.
     pub(crate) fn remote_reopen(&self) -> Option<robotou_core::session::RemoteReopen> {
-        let ws = self.remote.workspace.as_ref()?;
-        Some(robotou_core::session::RemoteReopen {
-            target: ws.key.clone(),
-            root: ws.root.clone(),
-            terminals: ws
-                .terminals
-                .iter()
-                .filter(|name| self.terminal_has(name))
-                .filter_map(|name| terminal_extra(&ws.key, name))
-                .collect(),
-        })
+        if let Some(ws) = self.remote.workspace.as_ref() {
+            return Some(robotou_core::session::RemoteReopen {
+                target: ws.key.clone(),
+                root: ws.root.clone(),
+                terminals: ws
+                    .terminals
+                    .iter()
+                    .filter(|name| self.terminal_has(name))
+                    .filter_map(|name| terminal_extra(&ws.key, name))
+                    .collect(),
+            });
+        }
+        self.session_reopen.clone()
     }
 
     /// `quit` in a remote workspace: its terminals on the host end too (best effort, through
@@ -1649,6 +1685,13 @@ impl App {
         key: &str,
         root: &str,
     ) -> anyhow::Result<Option<HostSessionChange>> {
+        if !crate::workspaces::is_folder_session(&self.session_name) {
+            self.save_now()?;
+            if self.persist {
+                crate::workspaces::set_last_session(&self.session_name)?;
+            }
+            return Ok(None);
+        }
         if self
             .session_place
             .as_ref()
@@ -1708,11 +1751,19 @@ impl App {
         if self.persist {
             crate::workspaces::set_last_session(&name)?;
         }
-        Ok(LocalSessionReturn { name, lock, parked })
+        Ok(LocalSessionReturn {
+            name,
+            lock,
+            parked,
+            named: false,
+        })
     }
 
     fn commit_local_session_return(&mut self, prepared: LocalSessionReturn) {
         self.session_place = None;
+        if prepared.named {
+            return;
+        }
         self.session_name = prepared.name;
         self.session_lock = if prepared.parked {
             self.session_before_host_lock.take()
@@ -1723,7 +1774,10 @@ impl App {
     }
 
     pub(crate) fn remote_close(&mut self) {
-        self.remote.cancel_opening();
+        self.remote_close_inner(true);
+    }
+
+    fn remote_close_inner(&mut self, explicit: bool) {
         if self.replace_is_applying() {
             self.notify(t!("replacements are still being applied"));
             return;
@@ -1733,10 +1787,57 @@ impl App {
             return;
         }
         if self.remote.workspace.is_none() {
+            if explicit && self.session_reopen.is_some() {
+                if crate::workspaces::is_folder_session(&self.session_name) {
+                    let prepared = match self.prepare_local_session_return() {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            self.notify(t!(
+                                "cannot close the remote workspace because the local session could not be prepared: {err}",
+                                err = error
+                            ));
+                            return;
+                        }
+                    };
+                    self.remote.cancel_opening();
+                    self.commit_local_session_return(prepared);
+                    self.session_reopen = None;
+                    self.notify(t!("no remote workspace is open"));
+                    return;
+                }
+                let reopen = self.session_reopen.take();
+                let place = self.session_place.take();
+                if let Err(error) = self.save_now() {
+                    self.session_reopen = reopen;
+                    self.session_place = place;
+                    self.notify(error.to_string());
+                    return;
+                }
+                self.remote.cancel_opening();
+                self.notify(t!("no remote workspace is open"));
+                return;
+            }
+            self.remote.cancel_opening();
             self.notify(t!("no remote workspace is open"));
             return;
         }
-        let prepared = match self.prepare_local_session_return() {
+        let named = !crate::workspaces::is_folder_session(&self.session_name);
+        let reopen_after_close = (named && !explicit).then(|| self.remote_reopen()).flatten();
+        let prepared = match if named {
+            self.save_now().and_then(|()| {
+                if self.persist {
+                    crate::workspaces::set_last_session(&self.session_name)?;
+                }
+                Ok(LocalSessionReturn {
+                    name: self.session_name.clone(),
+                    lock: None,
+                    parked: false,
+                    named: true,
+                })
+            })
+        } else {
+            self.prepare_local_session_return()
+        } {
             Ok(prepared) => prepared,
             Err(error) => {
                 self.notify(t!(
@@ -1746,6 +1847,10 @@ impl App {
                 return;
             }
         };
+        if let Some(reopen) = reopen_after_close {
+            self.session_reopen = Some(reopen);
+        }
+        self.remote.cancel_opening();
         match self.remote.workspace.take() {
             Some(mut ws) => {
                 self.file_web.retire_workspace();
@@ -1777,6 +1882,9 @@ impl App {
                 }
                 self.notify(message);
                 self.commit_local_session_return(prepared);
+                if named && explicit {
+                    self.session_reopen = None;
+                }
             }
             None => unreachable!("remote workspace was checked above"),
         }

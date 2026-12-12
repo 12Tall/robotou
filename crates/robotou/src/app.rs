@@ -289,6 +289,8 @@ pub struct App {
     pub(crate) session_lock: Option<crate::workspaces::SessionLock>,
     /// The host folder (key, root) this session reopens; `None` for a local one.
     pub session_place: Option<(String, String)>,
+    /// A saved remote reopen kept until its workspace opens or is explicitly left.
+    pub(crate) session_reopen: Option<robotou_core::session::RemoteReopen>,
     /// The local session left when a host folder opened, to go back to when it closes.
     pub session_before_host: Option<String>,
     /// Ownership of that parked local session.
@@ -501,6 +503,7 @@ impl App {
             session_name,
             session_lock: None,
             session_place: None,
+            session_reopen: None,
             session_before_host: None,
             session_before_host_lock: None,
             screen: Rect::new(0, 0, 100, 30),
@@ -2448,7 +2451,9 @@ impl App {
                         if crate::workspaces::resolve_session_name(name)?.is_some() {
                             bail!(t!("session {name} already exists", name));
                         }
-                        let text = serde_json::to_string_pretty(&self.capture())?;
+                        let captured = self.capture();
+                        let carried_reopen = captured.reopen.clone();
+                        let text = serde_json::to_string_pretty(&captured)?;
                         crate::workspaces::create_session(name, &lock, text.as_bytes())?;
                         crate::workspaces::set_last_session(name)?;
                         self.session_name = name.clone();
@@ -2459,7 +2464,13 @@ impl App {
                             .remote
                             .workspace
                             .as_ref()
-                            .map(|ws| (ws.key.clone(), ws.root.clone()));
+                            .map(|ws| (ws.key.clone(), ws.root.clone()))
+                            .or_else(|| {
+                                carried_reopen
+                                    .as_ref()
+                                    .map(|reopen| (reopen.target.clone(), reopen.root.clone()))
+                            });
+                        self.session_reopen = carried_reopen;
                         self.session_before_host = None;
                         self.session_before_host_lock = None;
                     } else {
@@ -2593,7 +2604,9 @@ impl App {
             "remote.server_remove" => self.remote_server_remove(args.first().map(String::as_str)),
             "remote.ports" => self.open_ports(),
             "ssh.connect" => match args.first() {
-                Some(destination) => self.ssh_connect(destination),
+                Some(destination) => {
+                    self.ssh_connect(destination);
+                }
                 None => self.open_host_picker(false),
             },
             "ssh.disconnect" => self.ssh_disconnect(),

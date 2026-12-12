@@ -38,6 +38,26 @@ pub fn start(
     local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
     session_lock: Option<crate::workspaces::SessionLock>,
 ) -> App {
+    start_with_setup(session_name, fresh, local_link, session_lock, |_| {})
+}
+
+#[cfg(test)]
+pub(crate) fn start_for_test(
+    session_name: &str,
+    fresh: bool,
+    session_lock: Option<crate::workspaces::SessionLock>,
+    setup: impl FnOnce(&mut App),
+) -> App {
+    start_with_setup(session_name, fresh, None, session_lock, setup)
+}
+
+fn start_with_setup(
+    session_name: &str,
+    fresh: bool,
+    local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
+    session_lock: Option<crate::workspaces::SessionLock>,
+    setup: impl FnOnce(&mut App),
+) -> App {
     // First, so that every message from here on is in it.
     let config_text = user_config_text();
     let language_notice = set_language(&config_text);
@@ -96,6 +116,7 @@ pub fn start(
     };
     app.persist = !keep_saved;
     app.session_lock = session_lock;
+    app.session_reopen = reopen.clone();
     let (config, lsp_notice) = user_lsp_config();
     let root = app.files_root();
     app.local_link = local_link.clone();
@@ -202,6 +223,7 @@ pub fn start(
     {
         app.notify(message);
     }
+    setup(&mut app);
     // A new session is written at once, so `robotou --session <Tab>` in another shell offers it
     // while this one runs (not only after it quits).
     if session_path(session_name).is_some_and(|path| !path.exists()) {
@@ -211,7 +233,7 @@ pub fn start(
     }
     // Resume: the remote workspace that was open, and its terminals on the host.
     if let Some(reopen) = reopen {
-        app.remote.reopen_terminals = reopen.terminals;
+        app.remote.reopen_terminals = reopen.terminals.clone();
         app.session_place = Some((reopen.target.clone(), reopen.root.clone()));
         app.remote_open_at(&reopen.target, Some(reopen.root));
     }
