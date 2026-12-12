@@ -288,10 +288,12 @@ Recent and named-session rows include compact save age and open pane/file counts
 session is available. Missing local folders are marked `[missing]`. The bottom status bar shows the
 active named session; automatic `folder-*` workspace sessions are omitted.
 
-Each folder, local or on a host, has a session of its own, so its tabs, open files and panels
-come back when it is opened again. A session saved under a name keeps reopening the folder it
-was saved in: opening another folder from it goes on under that folder's own session, and closing
-a host folder returns to the local session you left. `workspace parent` opens the folder above the current local or remote workspace;
+Automatic `folder-*` sessions are one per local or remote folder, so each folder's tabs, open
+files and panels come back when that folder is opened again. A session saved under a name instead
+**follows the window**: `workspace parent`, `workspace open`, `remote open`, and `remote close`
+keep that name and make it remember the new local or remote place.
+
+`workspace parent` opens the folder above the current local or remote workspace;
 the same action is the `..` row at the top of the files panel. Switching saves the session of the
 one you leave (unsaved files are asked about first, as on quit). `robotou <folder>` starts in a folder; a plain `robotou` starts with the last
 workspace; `robotou --session <name>` with a named session (a new name is saved as it starts, so

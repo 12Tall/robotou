@@ -3522,6 +3522,7 @@ fn workspace_open_switches_to_the_folders_own_session() {
     let here = TempFile::new("a.txt", "");
     let there = TempFile::new("b.txt", "");
     let mut app = App::new_with_root(&here.dir);
+    app.session_name = crate::workspaces::session_for_folder(&app.files_root());
     app.execute(
         "workspace.open",
         vec![here.dir.to_string_lossy().into_owned()],
@@ -3561,6 +3562,86 @@ fn workspace_open_switches_to_the_folders_own_session() {
 /// `path` as robotou names a folder it opens: Windows also has short names (`RUNNER~1`).
 fn real_path(path: &std::path::Path) -> PathBuf {
     crate::workspaces::strip_verbatim(std::fs::canonicalize(path).unwrap())
+}
+
+#[test]
+fn named_session_persists_local_parent_and_child() {
+    const CHILD_PROCESS: &str = "ROBOTOU_NAMED_LOCAL_FOLLOWS_CHILD";
+    if std::env::var_os(CHILD_PROCESS).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("tests::named_session_persists_local_parent_and_child")
+            .args(["--exact", "--nocapture"])
+            .env(CHILD_PROCESS, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "isolated named local session regression ended {status}"
+        );
+        return;
+    }
+
+    const NAME: &str = "local-follows-window";
+    let parent = tempfile::tempdir().unwrap();
+    let child = parent.path().join("child");
+    std::fs::create_dir(&child).unwrap();
+    let child = real_path(&child);
+    let parent_path = real_path(parent.path());
+
+    let mut app = App::new_with_root(&child);
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(NAME).unwrap();
+    app.persist = true;
+    app.session_name = NAME.into();
+    app.session_lock = Some(lock);
+    app.save_now().unwrap();
+    app.execute("workspace.parent", Vec::new()).unwrap();
+    let mut next = app.switch_to.take().expect("parent switch");
+    assert_eq!(next.session, NAME);
+    assert!(next.lock.is_some());
+    drop(app);
+
+    std::env::set_current_dir(next.folder.as_ref().unwrap()).unwrap();
+    let app = crate::persist::start(NAME, next.fresh, None, next.lock.take());
+    assert_eq!(real_path(&app.files_root()), parent_path);
+    app.save_now().unwrap();
+    drop(app);
+
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(NAME).unwrap();
+    let mut app = crate::persist::start(NAME, false, None, Some(lock));
+    assert_eq!(real_path(&app.files_root()), parent_path);
+    app.execute("workspace.open", vec![child.to_string_lossy().into_owned()])
+        .unwrap();
+    let mut next = app.switch_to.take().expect("child switch");
+    assert_eq!(next.session, NAME);
+    drop(app);
+
+    std::env::set_current_dir(next.folder.as_ref().unwrap()).unwrap();
+    let app = crate::persist::start(NAME, next.fresh, None, next.lock.take());
+    assert_eq!(real_path(&app.files_root()), child);
+    app.save_now().unwrap();
+    drop(app);
+
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(NAME).unwrap();
+    let app = crate::persist::start(NAME, false, None, Some(lock));
+    assert_eq!(real_path(&app.files_root()), child);
+    drop(app);
+
+    // Automatic sessions still change identity with the folder.
+    let automatic = crate::workspaces::session_for_folder(&parent_path);
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(&automatic).unwrap();
+    let mut app = App::new_with_root(&parent_path);
+    app.persist = true;
+    app.session_name = automatic.clone();
+    app.session_lock = Some(lock);
+    app.save_now().unwrap();
+    app.execute("workspace.open", vec![child.to_string_lossy().into_owned()])
+        .unwrap();
+    let next = app.switch_to.as_ref().expect("automatic child switch");
+    assert_ne!(next.session, automatic);
+    assert_eq!(next.session, crate::workspaces::session_for_folder(&child));
+    assert!(next.lock.is_some());
 }
 
 #[test]
@@ -3925,6 +4006,7 @@ fn a_failed_session_save_keeps_the_current_workspace_running() {
         lock: None,
         folder: Some(other.path().to_path_buf()),
         fresh: true,
+        follow_named: false,
         select: None,
     });
     assert!(!app.quit);

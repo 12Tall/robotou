@@ -516,6 +516,7 @@ fn main() -> Result<()> {
                 lock: None,
                 folder: Some(folder),
                 fresh: opts.fresh,
+                follow_named: false,
                 select: None,
             }
         }
@@ -526,6 +527,7 @@ fn main() -> Result<()> {
                 lock: None,
                 folder: None,
                 fresh: opts.fresh,
+                follow_named: false,
                 select: None,
             }
         }
@@ -534,6 +536,7 @@ fn main() -> Result<()> {
             lock: None,
             folder: None,
             fresh: opts.fresh,
+            follow_named: false,
             select: None,
         },
     };

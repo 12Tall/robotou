@@ -216,7 +216,21 @@ impl App {
         if self.remote.deploy.checking.is_some() {
             return true;
         }
-        let Some(conn) = self.remote.connection.as_ref() else {
+        let Some(destination) = self
+            .remote
+            .pending_open
+            .as_ref()
+            .map(|pending| pending.destination.as_str())
+        else {
+            return false;
+        };
+        let Some(conn) = self
+            .remote
+            .connection
+            .as_ref()
+            .filter(|connection| connection.destination() == destination)
+        else {
+            // A pending open is valid only for the connection to its own destination.
             return false;
         };
         let ConnectionState::Connected(caps) = conn.state() else {
