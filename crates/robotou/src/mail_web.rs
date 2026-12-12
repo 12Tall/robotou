@@ -5888,6 +5888,196 @@ mod tests {
         }
     }
 
+    fn javascript_function(name: &str) -> &str {
+        let async_marker = format!("async function {name}(");
+        let marker = format!("function {name}(");
+        let start = SPA_HTML
+            .find(&async_marker)
+            .or_else(|| SPA_HTML.find(&marker))
+            .expect("JavaScript function exists");
+        let body = &SPA_HTML[start..];
+        let open = body.find('{').expect("function body starts");
+        let mut depth = 0usize;
+        for (offset, ch) in body[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &body[..open + offset + 1];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unterminated JavaScript function {name}")
+    }
+
+    #[test]
+    fn spa_characterizes_dirty_draft_navigation_and_lock_clearing() {
+        assert!(SPA_HTML.contains("function canLeaveDirtyDraft()"));
+        assert!(SPA_HTML.contains("if (!canLeaveDirtyDraft()) return;"));
+        assert!(SPA_HTML.contains("state.selectedMessageKeys.clear();"));
+
+        let node = match std::process::Command::new("node").arg("--version").output() {
+            Ok(output) if output.status.success() => "node",
+            Ok(output) => panic!(
+                "node --version failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            Err(error) if std::env::var_os("CI").is_none() => {
+                eprintln!(
+                    "skipping Web Mail JavaScript execution because node is unavailable: {error}"
+                );
+                return;
+            }
+            Err(error) => panic!("node is required for Web Mail JavaScript tests in CI: {error}"),
+        };
+
+        let script = format!(
+            r#"
+'use strict';
+let confirmResult = false;
+global.window = {{ confirm: () => confirmResult }};
+global.t = (text) => text;
+const elements = new Map();
+global.$ = (id) => {{
+  if (!elements.has(id)) elements.set(id, {{
+    textContent: 'private-dom', value: 'private-value', checked: true, disabled: false,
+    style: {{}}, className: '', inert: false,
+    classList: {{ add() {{}}, remove() {{}} }}, focus() {{}}
+  }});
+  return elements.get(id);
+}};
+global.clearTimeout = () => {{}};
+global.clearInterval = () => {{}};
+global.requestAnimationFrame = (callback) => callback();
+global.renderAccountTree = () => {{}};
+global.renderMessages = () => {{}};
+global.renderCenterTop = () => {{}};
+global.setCompactView = () => {{}};
+global.loadMessages = async () => {{ global.loaded = true; }};
+global.mutationApi = async () => {{}};
+global.api = async () => {{ global.apiCalls += 1; return {{ uid: 7, subject: 'opened' }}; }};
+global.showToast = () => {{}};
+global.showPrivacyOverlay = () => {{ global.overlayShown = true; }};
+global.renderLockedMutationOutcomes = () => {{}};
+global.setServiceStatus = () => {{}};
+let state = {{
+  mode: 'composer', compose: {{ subject: 'private-subject' }}, draftDirty: true,
+  activeAccount: 'old@example.test', activeFolder: 'INBOX', navigationEpoch: 0,
+  composeSeq: 0, listSeq: 0, msgSeq: 0, sessionEpoch: 0,
+  folderCache: new Map([['new@example.test', [{{ name: 'Archive' }}]]]),
+  selectedMessageKeys: new Set(['private-selection']), expandedAccounts: new Set(['private-account']),
+  folderLoadSeq: new Map([['private', 1]]), messages: [{{ subject: 'private-message' }}],
+  accounts: [{{ address: 'private@example.test' }}], folders: [{{ name: 'private-folder' }}],
+  activeMessage: {{ subject: 'private-active' }}, currentThread: {{ subject: 'private-thread' }},
+  focusedMessageKey: 'private-key', agent: {{ private: true }}, lockedMutationOutcomes: [],
+  mutationUnknown: null, sse: null
+}};
+function expect(condition, message) {{ if (!condition) throw new Error(message); }}
+function seedDirty(subject) {{
+  state.mode = 'composer';
+  state.compose = {{ subject }};
+  state.draftDirty = true;
+}}
+{can_leave}
+{activate_folder}
+{open_message}
+{start_compose}
+{stop_work}
+{clear_sensitive}
+{enter_lock}
+(async () => {{
+  confirmResult = false;
+  seedDirty('folder-decline');
+  await activateFolder('new@example.test', {{ name: 'Archive' }});
+  expect(state.compose.subject === 'folder-decline' && state.activeFolder === 'INBOX',
+    'activateFolder decline did not preserve the dirty composer');
+  confirmResult = true;
+  await activateFolder('new@example.test', {{ name: 'Archive' }});
+  expect(state.compose === null && state.activeFolder === 'Archive' && global.loaded,
+    'activateFolder accept did not navigate through the real entry point');
+
+  confirmResult = false;
+  global.apiCalls = 0;
+  seedDirty('message-decline');
+  state.activeMessage = {{ subject: 'old-message' }};
+  await openMessage(7, 'new@example.test', 'Archive', 9);
+  expect(state.compose.subject === 'message-decline' && state.activeMessage.subject === 'old-message' && global.apiCalls === 0,
+    'openMessage decline did not preserve the dirty composer');
+  confirmResult = true;
+  await openMessage(7, 'new@example.test', 'Archive', 9);
+  expect(state.compose === null && state.mode === 'reader' && state.activeMessage.uid === 7 && global.apiCalls === 1,
+    'openMessage accept did not open through the real entry point');
+
+  confirmResult = false;
+  seedDirty('compose-decline');
+  expect(startCompose({{ subject: 'replacement' }}) === false && state.compose.subject === 'compose-decline',
+    'startCompose decline did not preserve the dirty composer');
+  confirmResult = true;
+  expect(startCompose({{ subject: 'replacement' }}) === true && state.compose.subject === 'replacement',
+    'startCompose accept did not replace through the real entry point');
+
+  // Seed every private state/DOM surface immediately before invoking the real lock transition.
+  state.accounts = [{{ address: 'private@example.test' }}];
+  state.folders = [{{ name: 'private-folder' }}];
+  state.folderCache = new Map([['private@example.test', [{{ name: 'cached-folder' }}]]]);
+  state.expandedAccounts = new Set(['private@example.test']);
+  state.folderLoadSeq = new Map([['private@example.test', 4]]);
+  state.messages = [{{ subject: 'cached-private-message' }}];
+  state.threads = [{{ subject: 'cached-private-thread' }}];
+  state.currentThread = {{ subject: 'private-current-thread' }};
+  state.compose = {{ subject: 'private-lock-subject' }};
+  state.activeMessage = {{ subject: 'private-lock-message' }};
+  state.selectedMessageKeys = new Set(['private-lock-selection']);
+  state.focusedMessageKey = 'private-focus';
+  state.agent = {{ timeline: ['private-agent-event'], state: 'private-agent-state' }};
+  for (const id of ['centerTop', 'msgList', 'accountTree', 'agentTimeline']) $(id).textContent = 'private-' + id;
+  $('searchInput').value = 'private-search';
+  $('agentInput').value = 'private-agent-input';
+  enterConfirmedLock();
+  expect(state.locked, 'confirmed lock was not entered');
+  expect(state.compose === null, 'lock retained composer state');
+  expect(state.activeMessage === null, 'lock retained active message');
+  expect(state.selectedMessageKeys.size === 0, 'lock retained message selection');
+  expect(state.accounts.length === 0, 'lock retained accounts');
+  expect(state.folders.length === 0 && state.folderCache.size === 0 && state.expandedAccounts.size === 0 && state.folderLoadSeq.size === 0,
+    'lock retained folder/account caches');
+  expect(state.messages.length === 0 && state.threads === null, 'lock retained cached messages');
+  expect(state.currentThread === null, 'lock retained current thread');
+  expect(state.agent === null, 'lock retained Agent state');
+  expect($('centerTop').textContent === '', 'lock retained reader DOM');
+  expect($('msgList').textContent === '', 'lock retained message-list DOM');
+  expect($('accountTree').textContent === '', 'lock retained account-tree DOM');
+  expect($('agentTimeline').textContent === '', 'lock retained Agent timeline DOM');
+  expect($('searchInput').value === '' && $('agentInput').value === '', 'lock retained private input values');
+  expect(global.overlayShown, 'lock did not show the privacy overlay');
+}})().catch((error) => {{ console.error(error.stack || error); process.exit(1); }});
+"#,
+            can_leave = javascript_function("canLeaveDirtyDraft"),
+            activate_folder = javascript_function("activateFolder"),
+            open_message = javascript_function("openMessage"),
+            start_compose = javascript_function("startCompose"),
+            stop_work = javascript_function("stopLifecycleWork"),
+            clear_sensitive = javascript_function("clearSensitiveClientState"),
+            enter_lock = javascript_function("enterConfirmedLock"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail-web-characterization.js");
+        std::fs::write(&path, script).unwrap();
+        let output = std::process::Command::new(node)
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "Web Mail JavaScript characterization failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn spa_binds_reader_actions_to_active_message_and_uses_sequence_counters() {
         // Active message tracking with account/folder/uid.

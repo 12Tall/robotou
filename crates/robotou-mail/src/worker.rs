@@ -199,6 +199,15 @@ impl Worker {
     pub fn recv(&self) -> Option<Reply> {
         self.rx.recv().ok()
     }
+
+    /// Waits up to `timeout` while preserving timeout versus worker-disconnection diagnostics.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Reply, std::sync::mpsc::RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
 }
 
 /// Whether the server keeps sent mail itself (so a copy would be a duplicate).
@@ -1052,11 +1061,18 @@ mod tests {
 
     #[test]
     fn lost_sent_copy_append_response_reports_partial_unknown_once() {
-        use crate::testing::{fake_smtp, stateful_imap_losing_responses, MockImapState};
+        use crate::testing::{
+            fake_smtp_server, stateful_imap_server_losing_responses, MockImapState,
+        };
 
-        let (imap, state, imap_log) =
-            stateful_imap_losing_responses(MockImapState::default(), &["APPEND "]);
-        let (smtp, _) = fake_smtp("PLAIN", true);
+        let imap_fixture =
+            stateful_imap_server_losing_responses(MockImapState::default(), &["APPEND "]);
+        let smtp_fixture = fake_smtp_server("PLAIN", true);
+        let state = imap_fixture.state();
+        let imap_log = imap_fixture.log();
+        let smtp_log = smtp_fixture.log();
+        let imap = imap_fixture.server();
+        let smtp = smtp_fixture.server();
         let account = Account {
             address: "me@example.com".into(),
             display_name: String::new(),
@@ -1096,6 +1112,19 @@ mod tests {
                 .count(),
             1
         );
+        assert_eq!(
+            smtp_log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line.as_str() == ".")
+                .count(),
+            1,
+            "Sent-copy uncertainty must not dispatch SMTP DATA again"
+        );
+        drop(worker);
+        drop(imap_fixture);
+        drop(smtp_fixture);
     }
 
     #[test]

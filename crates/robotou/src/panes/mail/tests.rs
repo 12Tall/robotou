@@ -2,7 +2,10 @@ use std::io::Write as _;
 use std::net::TcpStream;
 use std::sync::OnceLock;
 
-use robotou_mail::testing::{fake_imap, fake_smtp, fake_token_server};
+use robotou_mail::testing::{
+    fake_imap, fake_imap_server, fake_smtp, fake_smtp_server, fake_token_server, FakeImapServer,
+    FakeSmtpServer,
+};
 use url::Url;
 
 use super::*;
@@ -42,6 +45,37 @@ fn text(p: &MailPane) -> String {
         .map(|l| l.to_string())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn wait_for_folders(worker: &robotou_mail::Worker, context: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .unwrap_or_default();
+        assert!(
+            !remaining.is_zero(),
+            "{context}: Folders reply did not arrive before the failure deadline"
+        );
+        match worker.recv_timeout(remaining) {
+            Ok(Reply::Folders(_)) => return,
+            Ok(Reply::Failed { request, error }) => {
+                panic!("{context}: worker failed {request:?}: {error}")
+            }
+            Ok(other) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{context}: received unrelated replies until the failure deadline; last: {other:?}"
+                );
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("{context}: Folders reply timed out")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("{context}: worker disconnected before the Folders reply")
+            }
+        }
+    }
 }
 
 /// Ticks until `done` holds (the accounts' threads answer), for up to ten seconds.
@@ -343,6 +377,95 @@ fn marked_mail_pane_server(
         .collect();
     open.boxes.push(box_);
     (pane, log)
+}
+
+/// Owned counterpart used by Pass 00 characterization tests. The legacy tuple helpers above are
+/// retained for older tests, but these guards keep both fixture runtimes and the temporary vault
+/// alive until the pane and its workers have been dropped.
+fn marked_mail_pane_owned() -> (
+    MailPane,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    FakeImapServer,
+    FakeSmtpServer,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let imap_fixture = fake_imap_server(|command| {
+        if command.starts_with("SELECT") {
+            vec!["* 3 EXISTS".into(), "* OK [UIDVALIDITY 9] ok".into()]
+        } else if command.starts_with("CAPABILITY") {
+            vec!["* CAPABILITY IMAP4rev1 MOVE".into()]
+        } else if command.starts_with("UID FETCH 2 ") {
+            let raw = b"From: sender2@example.test\r\nSubject: message 2\r\n\r\nbody 2\r\n";
+            vec![format!(
+                "* 2 FETCH (UID 2 FLAGS () BODY[] {{{}}}\r\n{})",
+                raw.len(),
+                String::from_utf8_lossy(raw)
+            )]
+        } else {
+            Vec::new()
+        }
+    });
+    let smtp_fixture = fake_smtp_server("PLAIN", true);
+    let log = imap_fixture.log();
+    let account = Account {
+        address: "me@example.com".into(),
+        display_name: String::new(),
+        login: "me@example.com".into(),
+        imap: imap_fixture.server(),
+        smtp: smtp_fixture.server(),
+        auth: Auth::Password {
+            password: Zeroizing::new("pw".into()),
+        },
+    };
+    let mut pane = opened(dir.path());
+    let open = pane.open_mut().unwrap();
+    open.vault.accounts.push(account.clone());
+    let mut box_ = Mailbox::open_on(account, "INBOX", false, false);
+    box_.uid_validity = 9;
+    box_.total = 3;
+    box_.folders = vec![
+        Folder {
+            name: "INBOX".into(),
+            shown: "INBOX".into(),
+            delimiter: Some("/".into()),
+            special_use: false,
+            role: Some(Role::Inbox),
+        },
+        Folder {
+            name: "Archive".into(),
+            shown: "Archive".into(),
+            delimiter: Some("/".into()),
+            special_use: false,
+            role: Some(Role::Archive),
+        },
+        Folder {
+            name: "Trash".into(),
+            shown: "Trash".into(),
+            delimiter: Some("/".into()),
+            special_use: false,
+            role: Some(Role::Trash),
+        },
+    ];
+    box_.messages = (1..=3)
+        .rev()
+        .map(|uid| Summary {
+            uid,
+            from: format!("sender {uid}"),
+            subject: format!("message {uid}"),
+            date: 0,
+            seen: uid == 1,
+            flagged: false,
+            answered: false,
+            size: 10,
+            preview: message::MessagePreview::available(format!(
+                "Real preview body {uid} with 中文 cells"
+            )),
+            ..Summary::default()
+        })
+        .collect();
+    open.boxes.push(box_);
+    (pane, log, imap_fixture, smtp_fixture, dir)
 }
 
 /// A pane with a new, open vault in `dir`.
@@ -978,7 +1101,7 @@ fn compact_regions_cycle_and_resize_back_without_losing_state() {
 
 #[test]
 fn mouse_selection_does_not_read_but_double_click_does() {
-    let (mut pane, log) = marked_mail_pane();
+    let (mut pane, log, imap_fixture, smtp_fixture, dir) = marked_mail_pane_owned();
     draw_reading(&mut pane, Rect::new(0, 0, 120, 30));
     let second = pane.whole_layout.list_hits[1].0;
     let event = MouseEvent {
@@ -989,30 +1112,49 @@ fn mouse_selection_does_not_read_but_double_click_does() {
     };
     pane.handle_mouse(event, &mut Ctx::new());
     assert_eq!(pane.open_mut().unwrap().boxes[0].cursor.selected, 1);
-    assert!(log
-        .lock()
-        .unwrap()
-        .iter()
-        .all(|command| !command.starts_with("UID FETCH")));
+
+    // An interactive Folders request is a FIFO completion boundary for any read accidentally
+    // queued by the single click; do not use an immediate negative assertion or a sleep.
+    let worker = &pane.open_mut().unwrap().boxes[0].worker;
+    assert!(worker.send(Request::Folders));
+    wait_for_folders(worker, "single-click completion boundary");
+    let after_selection = log.lock().unwrap();
+    assert_eq!(
+        after_selection
+            .iter()
+            .filter(|command| command.starts_with("UID FETCH"))
+            .count(),
+        0,
+        "single-click selection must not enqueue a read"
+    );
+    assert!(
+        after_selection
+            .iter()
+            .all(|command| { !(command.starts_with("UID STORE") && command.contains("\\Seen")) }),
+        "single-click selection must not mark a message Seen: {after_selection:?}"
+    );
+    drop(after_selection);
 
     let mut ctx = Ctx::new();
     ctx.set_double_click(true);
     pane.handle_mouse(event, &mut ctx);
-    for _ in 0..100 {
-        if log
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|command| command.starts_with("UID FETCH"))
-        {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    panic!(
-        "double click did not issue a read: {:?}",
-        log.lock().unwrap()
-    );
+    let worker = &pane.open_mut().unwrap().boxes[0].worker;
+    assert!(worker.send(Request::Folders));
+    wait_for_folders(worker, "double-click completion boundary");
+    let reads = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|command| command.starts_with("UID FETCH"))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(reads.len(), 1, "explicit open must issue exactly one read");
+    assert!(reads[0].starts_with("UID FETCH 2 "), "{reads:?}");
+
+    drop(pane);
+    drop(imap_fixture);
+    drop(smtp_fixture);
+    drop(dir);
 }
 
 #[test]
@@ -1122,6 +1264,38 @@ fn composer_scroll_is_independent_and_keeps_focused_body_and_controls_reachable(
     );
     assert!(!redrawn.contains("body line 39"), "{redrawn}");
     assert_eq!(pane.open_mut().unwrap().boxes[0].cursor.selected, 0);
+}
+
+#[test]
+fn lock_drops_dirty_composer_content_from_the_tui() {
+    let (mut pane, _, imap_fixture, smtp_fixture, dir) = marked_mail_pane_owned();
+    pane.compose(
+        0,
+        Draft {
+            to: "private-recipient@example.test".into(),
+            subject: "private dirty subject".into(),
+            body: "private dirty body".into(),
+            ..Draft::default()
+        },
+        None,
+    );
+    assert!(text(&pane).contains("private dirty subject"));
+
+    pane.lock();
+
+    assert!(!matches!(pane.state, State::Open(_)));
+    let locked = text(&pane);
+    assert!(
+        locked.contains("unsaved draft changes were not saved"),
+        "{locked}"
+    );
+    assert!(!locked.contains("private dirty subject"), "{locked}");
+    assert!(!locked.contains("private dirty body"), "{locked}");
+    assert!(!locked.contains("private-recipient"), "{locked}");
+    drop(pane);
+    drop(imap_fixture);
+    drop(smtp_fixture);
+    drop(dir);
 }
 
 #[test]
