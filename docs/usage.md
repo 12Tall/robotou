@@ -1058,7 +1058,8 @@ While a remote workspace is open:
 files workspaces. robotou notices a host without `sh` and asks it again as Windows. Give the root as
 `C:\work\app`, `~\src` or a folder under your profile. The files tree, editing and saving,
 `remote server install` (`%USERPROFILE%\.robotou\bin\robotou.exe`, Windows x86_64) and
-`remote server remove` work as above. The terminal is kept by robotou's server. The files go through the server, and the git panel, language servers (found on the
+`remote server remove` work as above. The terminal is kept by robotou's server and runs PowerShell
+7 (`pwsh`) when it is installed there, `cmd` otherwise. The files go through the server, and the git panel, language servers (found on the
 host's PATH, `<name>.cmd` too), the debugger, and the agent's `search_text`, `git_status` and
 `git_diff` work too, and the agent's `run_command` runs its command in `cmd` there (the agent is
 told so). A host whose default shell is PowerShell is not supported yet.
