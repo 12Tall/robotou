@@ -85,6 +85,7 @@ pub fn attach_command(name: &str, cwd: &Path, shell: &str) -> Option<(String, Ve
         &cwd.to_string_lossy(),
         "--shell",
         shell,
+        "--robotou-shell-integration",
         "--dir",
         &server.place.dir().to_string_lossy(),
     ];

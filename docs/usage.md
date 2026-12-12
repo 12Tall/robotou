@@ -269,6 +269,16 @@ working; install again to get the current contexts and groups. Dynamic completio
 bounded deadline, so a slow or unusual filesystem can yield fewer suggestions; executable and OS
 startup latency is outside that deadline.
 
+For terminal line integration (the base for history suggestions), robotou supports Bash 5.1 or
+later in the default Emacs editing mode. Older Bash, Vi mode, and setups whose key bindings robotou
+cannot verify are left untouched, with integration off. robotou adds its own steps next to your
+`PROMPT_COMMAND` hooks and fixed, invisible markers to your prompt. Your hooks still see each
+command's real exit status, and robotou never changes your shell options. If `errexit` (`set -e`) is
+on when the shell starts, integration stays off. If you turn it on later, robotou restores your
+original `PS0`, `PS1` and `PROMPT_COMMAND` at the next prompt and switches itself off. A prompt
+framework that rewrites `PS1` and drops robotou's marker also turns integration off. Design details:
+[terminal shell integration](architecture/terminal-shell-integration.md).
+
 ### Workspaces
 
 A workspace is a local folder or a folder on a host, as in a desktop editor. Open one from the

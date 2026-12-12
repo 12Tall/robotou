@@ -534,7 +534,25 @@ pub struct TermSession {
 impl TermSession {
     /// Starts `program` in a new PTY of `size`, in `cwd`.
     pub fn spawn(name: &str, cwd: &Path, size: Size, program: &str) -> Result<TermSession> {
-        TermSession::spawn_argv(name, cwd, size, program, &[])
+        let data_dir = robotou_core::config::data_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join("robotou"));
+        let plan = robotou_server::shell_launch::ShellLaunch::plan(
+            robotou_server::shell_launch::ShellLaunchOptions {
+                shell: program,
+                data_dir: &data_dir,
+                integration: true,
+                load_bash_completion: true,
+            },
+        );
+        TermSession::spawn_argv_with_host_env(
+            name,
+            cwd,
+            size,
+            &plan.program,
+            &plan.args,
+            None,
+            &plan.env,
+        )
     }
 
     /// Starts `program` with `args` in a new PTY of `size`, in `cwd`.
@@ -556,6 +574,26 @@ impl TermSession {
         args: &[String],
         host: Option<&HostDialer>,
     ) -> Result<TermSession> {
+        TermSession::spawn_argv_with_host_env(
+            name,
+            cwd,
+            size,
+            program,
+            args,
+            host,
+            &std::collections::BTreeMap::new(),
+        )
+    }
+
+    fn spawn_argv_with_host_env(
+        name: &str,
+        cwd: &Path,
+        size: Size,
+        program: &str,
+        args: &[String],
+        host: Option<&HostDialer>,
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> Result<TermSession> {
         if program == HOST_PROGRAM {
             return TermSession::on_host(name, cwd, size, args, host.cloned());
         }
@@ -569,6 +607,9 @@ impl TermSession {
             cmd.cwd(cwd);
         }
         cmd.env("TERM", "xterm-256color");
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
         // robotou may itself run inside tmux, but what runs in this terminal does not.
         cmd.env_remove("TMUX");
         let child = pair

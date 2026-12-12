@@ -19,10 +19,13 @@ pub mod place;
 pub mod process;
 pub mod proto;
 pub mod scoped_files;
+pub mod shell_launch;
 pub mod stdio;
 pub mod window;
 
-pub use client::{Attached, Channel, ChannelEvent, Client, Incoming, KeptProcess, Process, Ran};
+pub use client::{
+    AttachOptions, Attached, Channel, ChannelEvent, Client, Incoming, KeptProcess, Process, Ran,
+};
 pub use daemon::{default_shell, take_queries};
 pub use place::Place;
 pub use proto::{
