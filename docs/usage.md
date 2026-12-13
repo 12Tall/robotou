@@ -361,7 +361,12 @@ in-app command; an empty path (`user@host:`) means the host account's home folde
 IPv6 is accepted (`user@[2001:db8::1]:/srv/app`). An existing local path wins when it contains a
 colon, Windows drive paths such as `C:\\work` are always local, and UNC paths are local.
 A plain `robotou` starts with the last workspace; `robotou --session <name>` starts with a named
-session (a new name is saved as it starts, so Tab offers it in another shell while it runs).
+session (a new name is saved as it starts, so Tab offers it in another shell while it runs). When
+another running robotou has the last session open (including one parked behind its remote
+workspace), a plain `robotou` opens the current folder's session instead, says so in the status
+line, and leaves the last session as the one to start with later. `--fresh` never falls back, so
+it cannot reset a session that was not asked for; a folder or `--session` that is open elsewhere is
+refused too. Each refusal ends with a hint.
 `--session NAME host:path` is also accepted: the named session starts normally, then opens that
 remote folder and follows the window as usual. A direct remote operand without `--session` first
 starts the current local folder's automatic session exactly as `robotou .` does, then performs the
