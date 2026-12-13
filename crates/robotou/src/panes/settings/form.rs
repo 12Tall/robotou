@@ -2040,6 +2040,22 @@ mod tests {
         let root = field(&form, "dev · root").path.clone();
         let out = apply(&out, &Change::Set(root, Value::from("/srv/q"))).unwrap();
         assert!(out.contains("root = \"/srv/q\""), "{out}");
+        assert!(
+            !out.contains("usb"),
+            "an absent usb key must remain absent: {out}"
+        );
+
+        let with_usb =
+            "[[remote.hosts]]\nid='dev'\ndestination='me@box'\nroot='/srv/p'\nusb=['0483:374b']\n";
+        let form = Form::new(with_usb);
+        let root = field(&form, "dev · root").path.clone();
+        let edited = apply(with_usb, &Change::Set(root, Value::from("/srv/q"))).unwrap();
+        assert!(edited.contains("usb=['0483:374b']"), "{edited}");
+        assert_eq!(
+            robotou_remote::hosts::profiles_from_toml(&edited).unwrap()[0].usb,
+            ["0483:374b"]
+        );
+
         let out = apply(&out, &Change::RemoveHost(0)).unwrap();
         assert!(!out.contains("hosts"), "{out}");
     }

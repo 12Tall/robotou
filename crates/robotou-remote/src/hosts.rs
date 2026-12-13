@@ -11,10 +11,12 @@
 //! root = "/home/deb/project"   # absolute path on the host
 //! name = "Debian dev box"      # optional label
 //! forwards = ["8080", "15432:db:5432"]   # optional: ports forwarded while it is open
+//! usb = ["0483:374b", "2341:0043"]        # optional: approved USB selectors
 //! ```
 
 use robotou_core::t;
-use serde::Deserialize;
+use robotou_usb::UsbId;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -22,7 +24,7 @@ use std::time::{Duration, Instant};
 use crate::ssh::check_destination;
 
 /// One configured remote workspace.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostProfile {
     /// Stable identifier, unique among the profiles.
@@ -38,6 +40,9 @@ pub struct HostProfile {
     /// `8080`, `8080:3000` or `8080:db:5432`. Always on the loopback address.
     #[serde(default)]
     pub forwards: Vec<String>,
+    /// USB VID:PID selectors approved for an attach attempt when this host connects.
+    #[serde(default)]
+    pub usb: Vec<String>,
 }
 
 impl HostProfile {
@@ -64,9 +69,9 @@ struct RemoteSection {
 /// profile is an error naming it.
 pub fn profiles_from_toml(text: &str) -> Result<Vec<HostProfile>, String> {
     let file: ConfigFile = toml::from_str(text).map_err(|e| format!("[remote]: {e}"))?;
-    let hosts = file.remote.unwrap_or_default().hosts;
+    let mut hosts = file.remote.unwrap_or_default().hosts;
     let mut seen = HashSet::new();
-    for host in &hosts {
+    for host in &mut hosts {
         let id_ok = !host.id.is_empty()
             && host
                 .id
@@ -103,6 +108,25 @@ pub fn profiles_from_toml(text: &str) -> Result<Vec<HostProfile>, String> {
                     port = rule.local
                 ));
             }
+        }
+        let mut usb_ids = HashSet::new();
+        for value in &mut host.usb {
+            let parsed = UsbId::parse(value).map_err(|_| {
+                t!(
+                    "remote host {host}: usb entry {value} must be four hex digits:four hex digits",
+                    host = host.id,
+                    value = value
+                )
+            })?;
+            let normalized = parsed.to_string();
+            if !usb_ids.insert(parsed) {
+                return Err(t!(
+                    "remote host {host}: usb entry {value} is used twice",
+                    host = host.id,
+                    value = value
+                ));
+            }
+            *value = normalized;
         }
     }
     Ok(hosts)
@@ -195,6 +219,7 @@ id = "dev"
 destination = "deb@dev"
 root = "/home/deb/project"
 name = "Debian dev box"
+usb = ["0483:374B", "2341:0043"]
 
 [[remote.hosts]]
 id = "pi"
@@ -204,7 +229,12 @@ root = "/srv/app"
         let hosts = profiles_from_toml(text).unwrap();
         assert_eq!(hosts.len(), 2);
         assert_eq!(hosts[0].label(), "Debian dev box");
+        assert_eq!(hosts[0].usb, ["0483:374b", "2341:0043"]);
         assert_eq!(hosts[1].label(), "pi");
+        assert!(hosts[1].usb.is_empty());
+        let encoded = toml::to_string(&hosts[0]).unwrap();
+        let decoded: HostProfile = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded, hosts[0]);
         assert!(profiles_from_toml("").unwrap().is_empty());
         assert!(profiles_from_toml("[agent]\nprovider='claude'")
             .unwrap()
@@ -257,6 +287,14 @@ root = "/srv/app"
             ),
             (
                 host("id='a'\ndestination='dev'\nroot='/x'\nforwards=['8080', '8080:3000']"),
+                "twice",
+            ),
+            (
+                host("id='a'\ndestination='dev'\nroot='/x'\nusb=['123:4567']"),
+                "four hex digits",
+            ),
+            (
+                host("id='a'\ndestination='dev'\nroot='/x'\nusb=['ABCD:0001', 'abcd:0001']"),
                 "twice",
             ),
             (

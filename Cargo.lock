@@ -3144,6 +3144,7 @@ dependencies = [
  "robotou-git",
  "robotou-lsp",
  "robotou-server",
+ "robotou-usb",
  "serde",
  "serde_json",
  "sha2",
@@ -3203,6 +3204,17 @@ dependencies = [
  "tempfile",
  "tracing",
  "vt100",
+]
+
+[[package]]
+name = "robotou-usb"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

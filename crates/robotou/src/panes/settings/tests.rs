@@ -115,6 +115,46 @@ fn save_creates_only_on_request_and_preserves_exact_text() {
 }
 
 #[test]
+fn host_form_edit_save_and_reload_preserves_usb_presence() {
+    use super::form::{apply, Change, Seg};
+    use toml_edit::Value;
+
+    for (source, expected_usb) in [
+        (
+            "[[remote.hosts]]\nid='dev'\ndestination='me@box'\nroot='/srv/p'\n",
+            Vec::<String>::new(),
+        ),
+        (
+            "[[remote.hosts]]\nid='dev'\ndestination='me@box'\nroot='/srv/p'\nusb=['0483:374b']\n",
+            vec!["0483:374b".to_owned()],
+        ),
+    ] {
+        let edited = apply(
+            source,
+            &Change::Set(
+                vec![
+                    Seg::Key("remote".into()),
+                    Seg::Key("hosts".into()),
+                    Seg::Index(0),
+                    Seg::Key("root".into()),
+                ],
+                Value::from("/srv/q"),
+            ),
+        )
+        .unwrap();
+        let dir = TempDir::new().unwrap();
+        let (mut document, _) = Document::load(dir.path(), FileKind::Config).unwrap();
+        document.save(&edited).unwrap();
+        let (_, reloaded) = Document::load(dir.path(), FileKind::Config).unwrap();
+        assert_eq!(reloaded, edited);
+        let profiles = robotou_remote::hosts::profiles_from_toml(&reloaded).unwrap();
+        assert_eq!(profiles[0].root, "/srv/q");
+        assert_eq!(profiles[0].usb, expected_usb);
+        assert_eq!(reloaded.contains("usb"), !profiles[0].usb.is_empty());
+    }
+}
+
+#[test]
 fn external_creation_modification_and_deletion_all_conflict() {
     let dir = TempDir::new().unwrap();
     let (mut document, _) = Document::load(dir.path(), FileKind::Config).unwrap();
