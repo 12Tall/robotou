@@ -281,36 +281,69 @@ fn a_new_session_is_completed_while_it_runs() {
     let session = format!("pty-new-{}", std::process::id());
     let mut app = App::start(&project, &home, &session, false);
     app.wait_for("there.txt");
-    let mut completion = std::process::Command::new(env!("CARGO_BIN_EXE_robotou"));
-    completion
-        .args(["__complete", "--groups", "1", "--", "--session", ""])
-        .env_remove(robotou_core::config::HOME_ENV)
-        .env_remove("ROBOTOU_SERVER_DIR")
-        .env(robotou_core::config::HOME_ENV, &home)
-        .env("ROBOTOU_SERVER_DIR", home.join("run"))
-        .env("TMPDIR", home.join("tmp"));
-    #[cfg(windows)]
-    completion
-        .env("TEMP", home.join("tmp"))
-        .env("TMP", home.join("tmp"));
-    let offered = match run_command_bounded(&mut completion, Instant::now() + TIMEOUT) {
-        CommandOutcome::Complete(output) => output,
-        CommandOutcome::Uncertain => {
-            home.mark_uncertain();
-            panic!("completion command did not complete before its deadline");
+    // The file is written as the session starts. Checked apart from completion, so a failure
+    // says which of the two went wrong.
+    let saved = home
+        .join("data")
+        .join("sessions")
+        .join(format!("{session}.json"));
+    let since = Instant::now();
+    while !saved.is_file() && since.elapsed() < TIMEOUT {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let written = saved.is_file();
+    // Completion gives the filesystem a fixed 50 ms, by design: on a busy machine (a CI runner
+    // starting robotou at the same time) one request can run out of it and offer nothing. Each
+    // attempt has its own budget; the session must be offered while robotou runs.
+    let mut attempts = Vec::new();
+    if written {
+        for _ in 0..5 {
+            let mut completion = std::process::Command::new(env!("CARGO_BIN_EXE_robotou"));
+            completion
+                .args(["__complete", "--groups", "1", "--", "--session", ""])
+                .env_remove(robotou_core::config::HOME_ENV)
+                .env_remove("ROBOTOU_SERVER_DIR")
+                .env(robotou_core::config::HOME_ENV, &home)
+                .env("ROBOTOU_SERVER_DIR", home.join("run"))
+                .env("TMPDIR", home.join("tmp"));
+            #[cfg(windows)]
+            completion
+                .env("TEMP", home.join("tmp"))
+                .env("TMP", home.join("tmp"));
+            let output = match run_command_bounded(&mut completion, Instant::now() + TIMEOUT) {
+                CommandOutcome::Complete(output) => output,
+                CommandOutcome::Uncertain => {
+                    home.mark_uncertain();
+                    panic!("completion command did not complete before its deadline");
+                }
+            };
+            assert!(output.status.success(), "{output:?}");
+            let offered = String::from_utf8_lossy(&output.stdout).into_owned();
+            let found = offered
+                .lines()
+                .any(|line| line.split('\t').next() == Some(session.as_str()));
+            attempts.push(offered);
+            if found {
+                break;
+            }
+            thread::sleep(Duration::from_millis(200));
         }
-    };
-    assert!(offered.status.success(), "{offered:?}");
-    let offered = String::from_utf8_lossy(&offered.stdout).into_owned();
+    }
     app.send(b"\x1bq");
     let succeeded = app.wait_exit();
     let screen = app.contents();
     drop(app);
     assert!(succeeded, "robotou exited with an error:\n{screen}");
     assert!(
-        offered
+        written,
+        "{} was not written while robotou runs:\n{screen}",
+        saved.display()
+    );
+    assert!(
+        attempts.last().is_some_and(|offered| offered
             .lines()
-            .any(|line| line.split('\t').next() == Some(session.as_str())),
-        "{session} is not offered: {offered:?}"
+            .any(|line| line.split('\t').next() == Some(session.as_str()))),
+        "{session} is not offered in {} attempts: {attempts:?}",
+        attempts.len()
     );
 }
