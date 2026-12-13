@@ -1012,8 +1012,10 @@ fn catalog_reports_a_server_found_on_path_before_it_is_started() {
         project("catalog-path"),
         Box::new(|_, _, _, _| panic!("catalog does not start a server")),
     );
+    // An empty data folder: a pyright installed by this machine's robotou must not count.
+    let data = tempfile::tempdir().unwrap();
     let python = manager
-        .catalog()
+        .catalog_in(Some(data.path()))
         .into_iter()
         .find(|(language, _, _)| language == "python")
         .unwrap();

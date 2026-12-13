@@ -569,7 +569,14 @@ impl LspManager {
 
     /// Every configured language and the state of its default server.
     pub fn catalog(&self) -> Vec<(String, Vec<String>, CatalogState)> {
-        let data = robotou_core::config::data_dir();
+        self.catalog_in(robotou_core::config::data_dir().as_deref())
+    }
+
+    /// [`Self::catalog`], with servers installed by robotou looked for under `data`.
+    pub(crate) fn catalog_in(
+        &self,
+        data: Option<&Path>,
+    ) -> Vec<(String, Vec<String>, CatalogState)> {
         self.config
             .languages()
             .map(|(language, command)| {
@@ -585,7 +592,7 @@ impl LspManager {
                     {
                         CatalogState::Installing
                     } else if self.remote_executables.contains_key(language)
-                        || data.as_ref().is_some_and(|data| {
+                        || data.is_some_and(|data| {
                             crate::install::spec(language).is_some_and(|spec| {
                                 crate::install::installed_executable(data, spec).is_file()
                             })
