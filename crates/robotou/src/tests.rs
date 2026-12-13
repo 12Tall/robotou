@@ -3224,6 +3224,12 @@ fn fixture_server() -> String {
 fn web_tab_shows_a_fixture_page() {
     let base = fixture_server();
     let mut app = App::new_default();
+    // The page loads while the app ticks, which also samples this machine's metrics into the
+    // status line: the snapshot is of the page, not of how fast that sample came.
+    app.apply_status_metrics_config(crate::host_metrics::StatusMetricsConfig {
+        enabled: false,
+        ..Default::default()
+    });
     app.execute("browser.open", vec![format!("{base}/")])
         .expect("browser.open");
     wait_for(&mut app, |app| screen(app).contains("Fixture page"));
