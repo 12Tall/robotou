@@ -47,6 +47,49 @@ fn run_git(
     })
 }
 
+fn run_git_completion(
+    link: &HostLink,
+    cwd: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> std::io::Result<GitOutput> {
+    let mut argv = vec![
+        "git".to_string(),
+        "-c".to_string(),
+        "core.fsmonitor=false".to_string(),
+    ];
+    argv.extend(args.iter().map(|arg| (*arg).to_string()));
+    let mut env = std::collections::BTreeMap::from([
+        ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
+        ("GIT_OPTIONAL_LOCKS".to_string(), "0".to_string()),
+        ("GIT_PAGER".to_string(), "cat".to_string()),
+    ]);
+    for name in [
+        "GIT_TRACE",
+        "GIT_TRACE_SETUP",
+        "GIT_TRACE_PACKET",
+        "GIT_TRACE_PACK_ACCESS",
+        "GIT_TRACE_PERFORMANCE",
+        "GIT_TRACE_CURL",
+        "GIT_TRACE_SHALLOW",
+        "GIT_TRACE_FSMONITOR",
+        "GIT_TRACE_REFS",
+        "GIT_TRACE2",
+        "GIT_TRACE2_EVENT",
+        "GIT_TRACE2_PERF",
+    ] {
+        env.insert(name.to_string(), "0".to_string());
+    }
+    let ran = link
+        .with_once(|client| client.spawn(&argv, cwd, &env))?
+        .finish(b"", timeout)?;
+    Ok(GitOutput {
+        code: ran.code.map(|code| code as i32),
+        stdout: ran.stdout,
+        stderr: ran.stderr,
+    })
+}
+
 /// Git on this machine, through its robotou server (M10): paths are the same on both sides.
 pub struct LocalServerGit {
     link: Arc<HostLink>,
@@ -66,6 +109,44 @@ impl GitHost for LocalServerGit {
             std::io::Error::other(format!("{} is not valid Unicode", dir.display()))
         })?;
         run_git(&self.link, cwd, args, LOCAL_GIT_TIMEOUT)
+    }
+
+    fn local_branches_bounded(&self, dir: &Path, limit: usize, timeout: Duration) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Ok(dir) = std::path::absolute(dir) else {
+            return Vec::new();
+        };
+        let Some(cwd) = dir.to_str() else {
+            return Vec::new();
+        };
+        let count = format!("--count={limit}");
+        let Ok(out) = run_git_completion(
+            &self.link,
+            cwd,
+            &[
+                "for-each-ref",
+                count.as_str(),
+                "--format=%(refname:short)",
+                "refs/heads",
+                "refs/remotes",
+            ],
+            timeout,
+        ) else {
+            return Vec::new();
+        };
+        if out.code != Some(0) || out.stdout.len() > 1024 * 1024 || out.stderr.len() > 1024 * 1024 {
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|line| {
+                !line.is_empty() && line.len() <= 1024 && !line.chars().any(char::is_control)
+            })
+            .take(limit)
+            .map(str::to_string)
+            .collect()
     }
 
     fn null_device(&self) -> &'static str {
@@ -194,6 +275,106 @@ impl GitHost for HostGit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn completion_runner_disables_environment_and_configured_git_traces() {
+        use std::process::Command;
+        use std::sync::mpsc::channel;
+
+        if !Command::new("git")
+            .arg("--version")
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args([
+                "-c",
+                "user.name=Completion Test",
+                "-c",
+                "user.email=completion@example.invalid",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args(["branch", "known-completion-branch"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let event_trace = dir.path().join("configured-event.trace");
+        let normal_trace = dir.path().join("configured-normal.trace");
+        let inherited_trace = dir.path().join("inherited-event.trace");
+        let config = dir.path().join("gitconfig");
+        std::fs::write(
+            &config,
+            format!(
+                "[trace2]\n\teventTarget = {}\n\tnormalTarget = {}\n",
+                event_trace.display(),
+                normal_trace.display()
+            ),
+        )
+        .unwrap();
+
+        let place = robotou_server::Place::at(dir.path().join("run"));
+        let (ready_tx, ready_rx) = channel();
+        let server_place = place.clone();
+        let server = std::thread::spawn(move || {
+            robotou_server::daemon::serve(&server_place, Duration::from_secs(600), move || {
+                let _ = ready_tx.send(());
+            })
+        });
+        ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut values = std::env::vars().collect::<std::collections::BTreeMap<_, _>>();
+        values.insert(
+            "GIT_CONFIG_GLOBAL".into(),
+            config.to_string_lossy().into_owned(),
+        );
+        values.insert(
+            "GIT_TRACE2_EVENT".into(),
+            inherited_trace.to_string_lossy().into_owned(),
+        );
+        let client = robotou_server::Client::connect(&place)
+            .unwrap()
+            .with_environment(robotou_server::proto::Environment(values))
+            .unwrap();
+        let git = LocalServerGit::new(Arc::new(HostLink::new(move || {
+            Ok(crate::server_files::Link::client(client.clone()))
+        })));
+        let branches = git.local_branches_bounded(&repo, 200, Duration::from_secs(5));
+        assert!(
+            branches
+                .iter()
+                .any(|branch| branch == "known-completion-branch"),
+            "the completion Git query did not succeed: {branches:?}"
+        );
+        assert!(!event_trace.exists());
+        assert!(!normal_trace.exists());
+        assert!(!inherited_trace.exists());
+        robotou_server::Client::connect(&place)
+            .unwrap()
+            .stop()
+            .unwrap();
+        server.join().unwrap().unwrap();
+    }
 
     #[test]
     fn paths_map_between_the_cache_and_the_host() {

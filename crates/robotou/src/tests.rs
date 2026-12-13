@@ -2069,6 +2069,33 @@ fn find_text_from(buf: &Buffer, needle: &str, min_x: u16) -> Option<(u16, u16)> 
     None
 }
 
+struct AppMouseProbe {
+    notices: Arc<Mutex<Vec<MouseEvent>>>,
+}
+
+impl Pane for AppMouseProbe {
+    fn kind(&self) -> PaneKind {
+        PaneKind::Editor
+    }
+
+    fn title(&self) -> String {
+        "app mouse probe".into()
+    }
+
+    fn render(
+        &mut self,
+        _area: Rect,
+        _buf: &mut Buffer,
+        _focused: bool,
+        _scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
+    }
+
+    fn app_mouse(&mut self, event: MouseEvent) {
+        self.notices.lock().unwrap().push(event);
+    }
+}
+
 fn find_text(buf: &Buffer, needle: &str) -> Option<(u16, u16)> {
     let area = buf.area;
     for y in 0..area.height {
@@ -2134,6 +2161,73 @@ fn clicking_inside_a_pane_focuses_it() {
         app.focused_id(),
         editor,
         "the border still focuses the pane"
+    );
+}
+
+#[test]
+fn every_press_outside_focused_content_notifies_without_changing_routing() {
+    let mut app = App::new_default();
+    app.run_command("pane.split_right", Vec::new());
+    let focused = app.focused_id();
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    app.panes.insert(
+        focused,
+        Box::new(AppMouseProbe {
+            notices: Arc::clone(&notices),
+        }),
+    );
+    draw(&mut app);
+    let pane = rect_of(&app, &Hit::Pane(focused));
+    click(&mut app, pane.x + 3, pane.y);
+    assert_eq!(app.focused_id(), focused);
+    assert_eq!(notices.lock().unwrap().len(), 1);
+
+    draw(&mut app);
+    let divider = DividerId::Split {
+        path: Vec::new(),
+        dir: SplitDir::Right,
+    };
+    let boundary = rect_of(&app, &Hit::Divider(divider));
+    let before = root_ratio(&app);
+    click(&mut app, boundary.x, boundary.y + 2);
+    assert_eq!(app.focused_id(), focused);
+    assert_eq!(root_ratio(&app), before, "a click still does not resize");
+    assert_eq!(notices.lock().unwrap().len(), 2);
+
+    app.handle_mouse_at(
+        mouse(
+            MouseEventKind::Down(MouseButton::Middle),
+            boundary.x,
+            boundary.y + 2,
+        ),
+        Instant::now(),
+    );
+    assert_eq!(notices.lock().unwrap().len(), 3);
+
+    app.handle_mouse_at(
+        mouse(
+            MouseEventKind::Down(MouseButton::Right),
+            0,
+            app.screen.height.saturating_sub(1),
+        ),
+        Instant::now(),
+    );
+    assert_eq!(notices.lock().unwrap().len(), 4, "status/hint press");
+
+    draw(&mut app);
+    let pane = rect_of(&app, &Hit::Pane(focused));
+    app.handle_mouse_at(
+        mouse(
+            MouseEventKind::Down(MouseButton::Middle),
+            pane.x + 3,
+            pane.y + 2,
+        ),
+        Instant::now(),
+    );
+    assert_eq!(
+        notices.lock().unwrap().len(),
+        4,
+        "press delivered to focused content is not an app notification"
     );
 }
 

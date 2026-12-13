@@ -1553,6 +1553,9 @@ impl App {
                 self.dispatch_to_pane(key);
                 return;
             }
+            if let Some(pane) = self.panes.get_mut(&self.focused_id()) {
+                pane.app_key(key);
+            }
             // Ctrl+F4 closes the file tab while the editor has several; with one file it closes
             // the pane, as it always did.
             if id == "editor.close_tab" && self.focused_sub_tab_count() <= 1 {

@@ -3084,3 +3084,5 @@
 "configuration directory is unavailable" = "配置目录不可用"
 "terminal input queue is full (4 MiB); user input was sent without a probe" = "终端输入队列已满（4 MiB）；用户输入已发送，但未发送探测"
 "terminal write failed: writer stopped" = "终端写入失败：写入线程已停止"
+"no matches" = "无匹配项"
+"completion unavailable" = "补全不可用"

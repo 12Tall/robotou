@@ -156,6 +156,62 @@ impl GitHost for FakeHost {
     }
 }
 
+#[test]
+fn completion_branch_query_is_fixed_counted_and_output_bounded() {
+    struct BranchHost {
+        asked: std::sync::Mutex<Vec<String>>,
+        oversized: bool,
+    }
+    impl GitHost for BranchHost {
+        fn run(&self, _dir: &Path, args: &[&str]) -> std::io::Result<GitOutput> {
+            self.asked.lock().unwrap().push(args.join(" "));
+            Ok(GitOutput {
+                code: Some(0),
+                stdout: if self.oversized {
+                    vec![b'x'; 1024 * 1024 + 1]
+                } else {
+                    b"main\nfeature/x\n".to_vec()
+                },
+                stderr: Vec::new(),
+            })
+        }
+        fn null_device(&self) -> &'static str {
+            "/dev/null"
+        }
+        fn available(&self) -> bool {
+            true
+        }
+    }
+
+    let host = BranchHost {
+        asked: std::sync::Mutex::new(Vec::new()),
+        oversized: false,
+    };
+    assert_eq!(
+        host.local_branches_bounded(
+            Path::new("/workspace"),
+            2,
+            std::time::Duration::from_millis(1)
+        ),
+        ["main", "feature/x"]
+    );
+    assert_eq!(
+        host.asked.lock().unwrap().as_slice(),
+        ["for-each-ref --count=2 --format=%(refname:short) refs/heads refs/remotes"]
+    );
+    let oversized = BranchHost {
+        asked: std::sync::Mutex::new(Vec::new()),
+        oversized: true,
+    };
+    assert!(oversized
+        .local_branches_bounded(
+            Path::new("/workspace"),
+            2,
+            std::time::Duration::from_millis(1)
+        )
+        .is_empty());
+}
+
 struct ReviewGitHost {
     root: PathBuf,
     fail_path: Option<&'static str>,

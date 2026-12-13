@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 #[cfg(any(test, feature = "testing"))]
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use robotou_core::t;
@@ -123,11 +124,52 @@ pub trait GitHost: Send + Sync {
         (!text.is_empty()).then(|| PathBuf::from(text))
     }
 
+    /// Bounded local branch names for completion. This is a fixed read-only ref query: it does
+    /// not fetch, invoke hooks, use a pager, or interpolate command text.
+    fn local_branches(&self, dir: &Path, limit: usize) -> Vec<String> {
+        self.local_branches_bounded(dir, limit, Duration::from_secs(24 * 60 * 60))
+    }
+
+    /// Completion-only branch query. Implementations owning a process must stop it at `timeout`.
+    fn local_branches_bounded(&self, dir: &Path, limit: usize, _timeout: Duration) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let count = format!("--count={limit}");
+        let Ok(out) = self.run(
+            dir,
+            &[
+                "for-each-ref",
+                count.as_str(),
+                "--format=%(refname:short)",
+                "refs/heads",
+                "refs/remotes",
+            ],
+        ) else {
+            return Vec::new();
+        };
+        parse_local_branches(out, limit)
+    }
+
     /// The empty file for `git diff --no-index`.
     fn null_device(&self) -> &'static str;
 
     /// Whether a `git` program can be run at all.
     fn available(&self) -> bool;
+}
+
+fn parse_local_branches(out: GitOutput, limit: usize) -> Vec<String> {
+    if out.code != Some(0) || out.stdout.len() > 1024 * 1024 || out.stderr.len() > 1024 * 1024 {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| {
+            !line.is_empty() && line.len() <= 1024 && !line.chars().any(char::is_control)
+        })
+        .take(limit)
+        .map(str::to_string)
+        .collect()
 }
 
 /// Git on this machine, as robotou set it at its start.

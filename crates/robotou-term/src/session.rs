@@ -90,6 +90,7 @@ struct Snapshot {
     revision: u64,
     cursor: usize,
     line: String,
+    cwd: PathBuf,
     eligible: bool,
     store: Arc<WorkspaceHistory>,
     store_generation: u64,
@@ -98,10 +99,10 @@ struct Snapshot {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SuggestionIdentity {
-    epoch: u64,
-    sequence: u64,
-    revision: u64,
-    store_generation: u64,
+    pub(crate) epoch: u64,
+    pub(crate) sequence: u64,
+    pub(crate) revision: u64,
+    pub(crate) store_generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -522,9 +523,12 @@ impl ProbeState {
         self.refresh_anchor();
     }
 
-    fn history_spec(&self) -> Option<(PathBuf, WorkspaceIdentity)> {
-        (self.history.is_none() && self.eligible_epoch().is_some())
-            .then(|| (self.data_dir.clone(), self.identity.clone()))
+    fn history_spec(&self) -> Option<(u64, PathBuf, WorkspaceIdentity)> {
+        self.eligible_epoch().and_then(|epoch| {
+            self.history
+                .is_none()
+                .then(|| (epoch, self.data_dir.clone(), self.identity.clone()))
+        })
     }
 
     fn editor_safe_epoch(&self) -> Option<u64> {
@@ -754,10 +758,8 @@ impl ProbeState {
     }
 
     fn prompt_end(&mut self) {
-        if self.ready_serial == Some(self.prompt_serial) {
-            self.prompt_end_serial = Some(self.prompt_serial);
-            self.refresh_anchor();
-        }
+        self.prompt_end_serial = Some(self.prompt_serial);
+        self.refresh_anchor();
     }
 
     fn event(&mut self, event: IntegrationEvent, now: Instant) -> Option<PendingHistory> {
@@ -893,6 +895,7 @@ impl ProbeState {
             revision,
             cursor: report.cursor,
             line: report.line,
+            cwd: PathBuf::from(report.cwd),
             eligible: true,
             store_generation: store.generation(),
             disk_generation: store.disk_generation(),
@@ -1201,6 +1204,25 @@ fn probe_lock(integration: &Mutex<ProbeState>) -> MutexGuard<'_, ProbeState> {
     integration.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn attach_history_if_unchanged(
+    integration: &Mutex<ProbeState>,
+    spec: (u64, PathBuf, WorkspaceIdentity),
+    now: Instant,
+) {
+    let (epoch, data_dir, identity) = spec;
+    let history = WorkspaceHistory::open(&data_dir, identity.clone());
+    let mut state = probe_lock(integration);
+    if state.history.is_none()
+        && state.eligible_epoch() == Some(epoch)
+        && state.prompt_serial == epoch
+        && state.data_dir == data_dir
+        && state.identity == identity
+    {
+        state.history = Some(history);
+        state.trailing_due = Some(now);
+    }
+}
+
 /// Returns whether visible parser state was updated and any cursor-query answers to send back.
 fn process_output(
     parser: &Mutex<Parser>,
@@ -1244,12 +1266,8 @@ fn process_shell_output(
                     state.prompt_end();
                     state.history_spec()
                 };
-                if let Some((data_dir, identity)) = spec {
-                    let history = WorkspaceHistory::open(&data_dir, identity);
-                    let mut state = probe_lock(integration);
-                    if state.history.is_none() && state.eligible_epoch().is_some() {
-                        state.history = Some(history);
-                    }
+                if let Some(spec) = spec {
+                    attach_history_if_unchanged(integration, spec, now);
                 }
             }
             OscPart::CommandStart(bytes) => {
@@ -1272,13 +1290,16 @@ fn process_shell_output(
                 answers.extend(part_answers);
             }
             OscPart::Event(event) => {
-                let (commit, refresh) = {
+                let (commit, refresh, history_spec) = {
                     let mut state = probe_lock(integration);
                     let commit = state.event(event, now);
-                    (commit, state.refresh_history.take())
+                    (commit, state.refresh_history.take(), state.history_spec())
                 };
                 if let Some(history) = refresh {
                     history.refresh();
+                }
+                if let Some(spec) = history_spec {
+                    attach_history_if_unchanged(integration, spec, now);
                 }
                 if let Some(pending) = commit {
                     pending.store.commit(
@@ -2595,6 +2616,77 @@ impl TermSession {
             .map(|(_, _, suffix)| suffix)
     }
 
+    #[cfg(test)]
+    pub(crate) fn admit_completion_for_test(
+        &mut self,
+        line: &str,
+        cwd: &Path,
+        history: Arc<WorkspaceHistory>,
+    ) {
+        use robotou_core::shell_integration::{
+            IntegrationMetadata, KeymapClass, PathFlavor, ShellKind,
+        };
+
+        let token = LaunchToken::new("abc123".into()).unwrap();
+        let mut state = ProbeState::new(
+            true,
+            Some(token.clone()),
+            cwd.to_path_buf(),
+            WorkspaceIdentity::local(cwd, "bash-test"),
+        );
+        let now = Instant::now();
+        for event in [
+            IntegrationEvent::Handshake(IntegrationMetadata {
+                token: token.clone(),
+                shell: ShellKind::Bash,
+                shell_version: "test".into(),
+                path_flavor: PathFlavor::Unix,
+                phase: ShellPhase::Suspended,
+                prompt_epoch: 0,
+                ready: false,
+                keymap: None,
+            }),
+            IntegrationEvent::Phase {
+                token: token.clone(),
+                phase: ShellPhase::Prompt,
+                prompt_epoch: 1,
+            },
+            IntegrationEvent::Phase {
+                token: token.clone(),
+                phase: ShellPhase::Editable,
+                prompt_epoch: 1,
+            },
+            IntegrationEvent::Ready {
+                token: token.clone(),
+                prompt_epoch: 1,
+                keymap: KeymapClass::Emacs,
+                safe: true,
+                queued: false,
+            },
+        ] {
+            let _ = state.event(event, now);
+        }
+        state.set_focused(true);
+        state.prompt_end();
+        state.history = Some(Arc::clone(&history));
+        let item = state.input(UserInputKind::SafeEdit, true, now).unwrap();
+        assert!(state.admit_probe(item, now));
+        let _ = state.event(
+            IntegrationEvent::Report(LineReport {
+                token,
+                prompt_epoch: 1,
+                sequence: 1,
+                cursor: line.len(),
+                line: line.into(),
+                cwd: cwd.to_string_lossy().into_owned(),
+                privacy: Privacy::Eligible,
+            }),
+            now,
+        );
+        lock(&self.parser).process(line.as_bytes());
+        self.integration = Arc::new(Mutex::new(state));
+    }
+
     /// Runs `f` while the parser and suggestion state are one coherent capture.
     pub(crate) fn screen_with_suggestion<R>(
         &self,
@@ -2605,6 +2697,151 @@ impl TermSession {
         let state = probe_lock(&self.integration);
         let suggestion = displayed_suggestion(&state, parser.screen(), size);
         f(parser.screen(), suggestion)
+    }
+
+    /// A popup request from the same accepted, displayed presentation used by history suggestions.
+    pub(crate) fn completion_context(&self) -> Option<crate::completion::Context> {
+        if self.host.is_some() || cfg!(windows) {
+            return None;
+        }
+        let parser = lock(&self.parser);
+        let state = probe_lock(&self.integration);
+        let snapshot = state.snapshot.as_ref()?;
+        if state.eligible_epoch() != Some(snapshot.epoch)
+            || snapshot.revision != state.revision
+            || snapshot.cursor != snapshot.line.len()
+            || snapshot.line.contains(['\r', '\n'])
+        {
+            return None;
+        }
+        let cursor = parser.screen().cursor_position();
+        if parser.screen().hide_cursor()
+            || parser.screen().scrollback() != 0
+            || cursor.0 >= self.size.0
+            || cursor.1 >= self.size.1
+            || !presentation_agrees(parser.screen(), &snapshot.line, cursor)
+        {
+            return None;
+        }
+        Some(crate::completion::Context {
+            identity: SuggestionIdentity {
+                epoch: snapshot.epoch,
+                sequence: snapshot.sequence,
+                revision: snapshot.revision,
+                store_generation: snapshot.store_generation,
+            },
+            line: snapshot.line.clone(),
+            cwd: snapshot.cwd.clone(),
+            cursor,
+            history: Arc::clone(&snapshot.store),
+        })
+    }
+
+    pub(crate) fn completion_context_matches(&self, context: &crate::completion::Context) -> bool {
+        self.screen_with_completion(context, |_| ()).is_some()
+    }
+
+    /// Runs `f` over the screen only while the popup context and presentation agree in this one
+    /// parser/state capture.
+    pub(crate) fn screen_with_completion<R>(
+        &self,
+        context: &crate::completion::Context,
+        f: impl FnOnce(&vt100::Screen) -> R,
+    ) -> Option<R> {
+        let parser = lock(&self.parser);
+        let state = probe_lock(&self.integration);
+        let snapshot = state.snapshot.as_ref()?;
+        let cursor = parser.screen().cursor_position();
+        if state.eligible_epoch() != Some(snapshot.epoch)
+            || snapshot.revision != state.revision
+            || snapshot.cursor != snapshot.line.len()
+            || context.identity
+                != (SuggestionIdentity {
+                    epoch: snapshot.epoch,
+                    sequence: snapshot.sequence,
+                    revision: snapshot.revision,
+                    store_generation: snapshot.store_generation,
+                })
+            || context.line != snapshot.line
+            || context.cwd != snapshot.cwd
+            || context.cursor != cursor
+            || parser.screen().hide_cursor()
+            || parser.screen().scrollback() != 0
+            || cursor.0 >= self.size.0
+            || cursor.1 >= self.size.1
+            || !presentation_agrees(parser.screen(), &snapshot.line, cursor)
+        {
+            return None;
+        }
+        Some(f(parser.screen()))
+    }
+
+    /// Revalidates the exact displayed popup item and transitions the arbiter atomically.
+    pub(crate) fn accept_completion(
+        &mut self,
+        context: &crate::completion::Context,
+        displayed: &crate::completion::DisplayedCompletion,
+    ) -> Result<bool, String> {
+        let insertion = &displayed.item.insertion;
+        if insertion.is_empty()
+            || insertion.bytes().any(|byte| byte.is_ascii_control())
+            || displayed.identity != context.identity
+            || !displayed.item.live_under_policy()
+        {
+            return Ok(false);
+        }
+        {
+            let parser = lock(&self.parser);
+            let mut state = probe_lock(&self.integration);
+            let Some(snapshot) = state.snapshot.as_ref() else {
+                return Ok(false);
+            };
+            let cursor = parser.screen().cursor_position();
+            let identity = SuggestionIdentity {
+                epoch: snapshot.epoch,
+                sequence: snapshot.sequence,
+                revision: snapshot.revision,
+                store_generation: snapshot.store_generation,
+            };
+            if state.eligible_epoch() != Some(snapshot.epoch)
+                || snapshot.revision != state.revision
+                || snapshot.cursor != snapshot.line.len()
+                || identity != context.identity
+                || snapshot.line != context.line
+                || snapshot.cwd != context.cwd
+                || cursor != context.cursor
+                || parser.screen().hide_cursor()
+                || parser.screen().scrollback() != 0
+                || !presentation_agrees(parser.screen(), &snapshot.line, cursor)
+                || !displayed.item.live_under_policy()
+            {
+                return Ok(false);
+            }
+            let _ = state.input(UserInputKind::Unsafe, false, Instant::now());
+            state.enqueue_write();
+        }
+        let bytes = insertion.as_bytes();
+        if let Some(input) = self.local_input() {
+            if input
+                .send(LocalWrite::User {
+                    bytes: bytes.to_vec(),
+                    kind: UserInputKind::Unsafe,
+                })
+                .is_err()
+            {
+                probe_lock(&self.integration).write_failed();
+                return Err(t!("terminal write failed: writer stopped"));
+            }
+            return Ok(true);
+        }
+        if self.host.is_some() {
+            return Ok(false);
+        }
+        probe_lock(&self.integration).begin_write(UserInputKind::Unsafe, bytes);
+        self.unsent.extend_from_slice(bytes);
+        lock(&self.parser).process(bytes);
+        self.dirty.store(true, Ordering::Relaxed);
+        Ok(true)
     }
 
     /// Revalidates the exact last-drawn suffix and queues it through the ordinary input path.
@@ -4243,6 +4480,137 @@ mod probe_tests {
     }
 
     #[test]
+    fn ready_after_prompt_end_attaches_history_and_accepts_the_next_report() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut state, token) = ready_state();
+        let now = Instant::now();
+        for event in [
+            IntegrationEvent::Phase {
+                token: token.clone(),
+                phase: ShellPhase::Prompt,
+                prompt_epoch: 2,
+            },
+            IntegrationEvent::Phase {
+                token: token.clone(),
+                phase: ShellPhase::Editable,
+                prompt_epoch: 2,
+            },
+        ] {
+            assert!(state.event(event, now).is_none());
+        }
+        state.history = None;
+        let parser = Mutex::new(new_parser((24, 80)));
+        let sync = Mutex::new(SyncStream::default());
+        let integration = Mutex::new(state);
+
+        let _ = process_shell_output(&parser, &sync, &integration, b"\x1b]133;B\x07", now);
+        assert!(probe_lock(&integration).history.is_none());
+        let ready = frame(&IntegrationEvent::Ready {
+            token: token.clone(),
+            prompt_epoch: 2,
+            keymap: KeymapClass::Emacs,
+            safe: true,
+            queued: false,
+        });
+        let _ = process_shell_output(&parser, &sync, &integration, &ready, now);
+
+        {
+            let mut state = probe_lock(&integration);
+            assert!(state.history.is_some());
+            assert_eq!(state.trailing_due, Some(now));
+            let item = state
+                .take_due_probe(now)
+                .expect("an immediate probe is due");
+            assert!(state.admit_probe(item, now));
+        }
+        let line = "echo late-ready";
+        let report = frame(&IntegrationEvent::Report(LineReport {
+            token,
+            prompt_epoch: 2,
+            sequence: 9,
+            cursor: line.len(),
+            line: line.into(),
+            cwd: "/workspace".into(),
+            privacy: Privacy::Eligible,
+        }));
+        let _ = process_shell_output(&parser, &sync, &integration, &report, now);
+        assert_eq!(
+            probe_lock(&integration)
+                .snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.line.as_str()),
+            Some(line)
+        );
+    }
+
+    #[test]
+    fn history_attachment_rejects_changed_epoch_lost_eligibility_and_existing_store() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        // A spec captured for prompt 1 must not attach once prompt 2 has become eligible.
+        let (_dir, mut state, token) = ready_state();
+        state.history = None;
+        let spec = state.history_spec().unwrap();
+        let now = Instant::now();
+        for event in [
+            IntegrationEvent::Phase {
+                token: token.clone(),
+                phase: ShellPhase::Prompt,
+                prompt_epoch: 2,
+            },
+            IntegrationEvent::Phase {
+                token: token.clone(),
+                phase: ShellPhase::Editable,
+                prompt_epoch: 2,
+            },
+            IntegrationEvent::Ready {
+                token,
+                prompt_epoch: 2,
+                keymap: KeymapClass::Emacs,
+                safe: true,
+                queued: false,
+            },
+        ] {
+            let _ = state.event(event, now);
+        }
+        state.prompt_end();
+        assert_eq!(state.eligible_epoch(), Some(2));
+        state.trailing_due = None;
+        let integration = Mutex::new(state);
+        attach_history_if_unchanged(&integration, spec, Instant::now());
+        assert!(probe_lock(&integration).history.is_none());
+        assert!(probe_lock(&integration).trailing_due.is_none());
+
+        let (_dir, mut state, _) = ready_state();
+        state.history = None;
+        let spec = state.history_spec().unwrap();
+        state.set_focused(false);
+        let integration = Mutex::new(state);
+        attach_history_if_unchanged(&integration, spec, Instant::now());
+        assert!(probe_lock(&integration).history.is_none());
+
+        let (_dir, mut state, _) = ready_state();
+        state.history = None;
+        let spec = state.history_spec().unwrap();
+        let existing = WorkspaceHistory::open(&state.data_dir, state.identity.clone());
+        state.history = Some(Arc::clone(&existing));
+        state.trailing_due = None;
+        let integration = Mutex::new(state);
+        attach_history_if_unchanged(&integration, spec, Instant::now());
+        assert!(Arc::ptr_eq(
+            probe_lock(&integration).history.as_ref().unwrap(),
+            &existing
+        ));
+        // Opening the same identity returns the same interned store, so the pointer alone cannot
+        // tell rejection from reattachment; a rejected attachment also schedules no probe.
+        assert!(probe_lock(&integration).trailing_due.is_none());
+    }
+
+    #[test]
     fn attachment_id_failure_leaves_kept_terminal_probe_disabled() {
         let _policy = crate::history::TEST_POLICY_LOCK
             .lock()
@@ -4747,7 +5115,7 @@ mod probe_tests {
         }
     }
 
-    fn reported_suggestion_session(redisplay: bool) -> (DataDir, TermSession) {
+    fn reported_line_session(line: &str, redisplay: bool) -> (DataDir, TermSession) {
         let (dir, mut state, token) = ready_state();
         let store = state.history.clone().unwrap();
         store.seed_for_test(&["echo hello"]);
@@ -4761,8 +5129,8 @@ mod probe_tests {
             token,
             prompt_epoch: 1,
             sequence: 17,
-            cursor: "echo h".len(),
-            line: "echo h".into(),
+            cursor: line.len(),
+            line: line.into(),
             cwd: "/workspace".into(),
             privacy: Privacy::Eligible,
         }));
@@ -4774,15 +5142,200 @@ mod probe_tests {
             now,
         );
         if redisplay {
+            let redraw = format!("\r\x1b[2K$ {line}");
             let _ = process_shell_output(
                 &session.parser,
                 &session.sync,
                 &session.integration,
-                b"\r\x1b[2K$ echo h",
+                redraw.as_bytes(),
                 now,
             );
         }
         (dir, session)
+    }
+
+    fn reported_suggestion_session(redisplay: bool) -> (DataDir, TermSession) {
+        reported_line_session("echo h", redisplay)
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "the completion popup is disabled on Windows")]
+    fn conservative_completion_words_fail_closed_through_report_ingress() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use robotou_core::{Ctx, Pane as _};
+
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for line in ["cat a''b", "cat ~/f", "cat !x"] {
+            let (_dir, session) = reported_line_session(line, true);
+            assert!(
+                session.completion_context().is_some(),
+                "report ingress: {line}"
+            );
+            let mut pane = crate::TerminalPane::new_detached();
+            pane.size = (4, 20);
+            pane.sessions.push(session);
+            pane.active = 0;
+            pane.assistance_focused = true;
+            assert_eq!(
+                pane.handle_key(
+                    KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+                    &mut Ctx::new(),
+                ),
+                robotou_core::Handled::Yes
+            );
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                pane.tick();
+                if pane
+                    .completion_popup
+                    .as_ref()
+                    .is_some_and(|popup| matches!(popup.status, crate::completion::Status::Error))
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "worker did not reject {line}");
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "the completion popup is disabled on Windows")]
+    fn popup_enter_and_mouse_accept_append_only_bytes_without_cr() {
+        use ratatui::crossterm::event::{
+            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        use robotou_core::{Ctx, Pane as _};
+
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for mouse in [false, true] {
+            let (_dir, session) = reported_suggestion_session(true);
+            let context = session.completion_context().unwrap();
+            let mut pane = crate::TerminalPane::new_detached();
+            pane.sessions.push(session);
+            pane.active = 0;
+            pane.size = (4, 20);
+            pane.assistance_focused = true;
+            pane.completion_popup = Some(crate::completion::Popup {
+                context: context.clone(),
+                generation: 1,
+                deadline: Instant::now() + crate::completion::PROVIDER_DEADLINE,
+                status: crate::completion::Status::Ready(vec![crate::completion::Item {
+                    value: "echo hello".into(),
+                    insertion: "ello".into(),
+                    kind: crate::completion::Kind::Command,
+                    history_line: None,
+                }]),
+                selected: 0,
+                first: 0,
+                area: Some(ratatui::layout::Rect::new(0, 1, 20, 1)),
+                hit_area: Some(ratatui::layout::Rect::new(0, 1, 20, 1)),
+                displayed: None,
+                visible_indices: Vec::new(),
+                viewport_rows: 0,
+            });
+            let area = ratatui::layout::Rect::new(0, 0, 20, 5);
+            let mut buffer = ratatui::buffer::Buffer::empty(area);
+            pane.render(area, &mut buffer, true, &mut Vec::new());
+            assert!(pane
+                .completion_popup
+                .as_ref()
+                .and_then(crate::completion::Popup::displayed_selection)
+                .is_some());
+            let mut ctx = Ctx::new();
+            if mouse {
+                let hit = pane.completion_popup.as_ref().unwrap().hit_area.unwrap();
+                pane.handle_mouse(
+                    MouseEvent {
+                        kind: MouseEventKind::Down(MouseButton::Left),
+                        column: hit.x,
+                        row: hit.y,
+                        modifiers: KeyModifiers::NONE,
+                    },
+                    &mut ctx,
+                );
+            } else {
+                pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut ctx);
+            }
+            assert_eq!(pane.sessions[0].unsent(), b"ello");
+            assert!(!pane.sessions[0].unsent().contains(&b'\r'));
+            assert!(pane.completion_popup.is_none());
+        }
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "the completion popup is disabled on Windows")]
+    fn popup_never_accepts_before_draw_or_after_atomic_invalidation() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use robotou_core::{Ctx, Pane as _};
+
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let popup = |context: crate::completion::Context| crate::completion::Popup {
+            context,
+            generation: 1,
+            deadline: Instant::now() + crate::completion::PROVIDER_DEADLINE,
+            status: crate::completion::Status::Ready(vec![crate::completion::Item {
+                value: "echo hello".into(),
+                insertion: "ello".into(),
+                kind: crate::completion::Kind::Command,
+                history_line: None,
+            }]),
+            selected: 0,
+            first: 0,
+            area: None,
+            hit_area: None,
+            displayed: None,
+            visible_indices: Vec::new(),
+            viewport_rows: 0,
+        };
+
+        let (_dir, session) = reported_suggestion_session(true);
+        let context = session.completion_context().unwrap();
+        let mut pane = crate::TerminalPane::new_detached();
+        pane.size = (4, 20);
+        pane.sessions.push(session);
+        pane.active = 0;
+        pane.assistance_focused = true;
+        pane.completion_popup = Some(popup(context));
+        pane.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut Ctx::new(),
+        );
+        assert_eq!(pane.sessions[0].unsent(), b"\r");
+
+        let (_dir, session) = reported_suggestion_session(true);
+        let context = session.completion_context().unwrap();
+        let mut pane = crate::TerminalPane::new_detached();
+        pane.size = (4, 20);
+        pane.sessions.push(session);
+        pane.active = 0;
+        pane.assistance_focused = true;
+        pane.completion_popup = Some(popup(context));
+        let area = ratatui::layout::Rect::new(0, 0, 20, 5);
+        pane.render(
+            area,
+            &mut ratatui::buffer::Buffer::empty(area),
+            true,
+            &mut Vec::new(),
+        );
+        process_shell_output(
+            &pane.sessions[0].parser,
+            &pane.sessions[0].sync,
+            &pane.sessions[0].integration,
+            b"notice",
+            Instant::now(),
+        );
+        pane.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut Ctx::new(),
+        );
+        assert_eq!(pane.sessions[0].unsent(), b"\r");
     }
 
     #[test]
@@ -5640,6 +6193,7 @@ mod probe_tests {
             revision: state.revision,
             cursor,
             line: prefix.to_string(),
+            cwd: PathBuf::from("/workspace"),
             eligible: true,
             store_generation: store.generation(),
             disk_generation: store.disk_generation(),
@@ -5744,6 +6298,89 @@ mod probe_tests {
         crate::history::configure_policy(true, Vec::new()).unwrap();
         crate::history::wait_service();
         drop(dir);
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "the completion popup is disabled on Windows")]
+    fn popup_history_commands_use_live_policy_while_scrub_is_held() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use robotou_core::{Ctx, Pane as _};
+
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        crate::history::configure_policy(true, Vec::new()).unwrap();
+        crate::history::wait_service();
+        let (_dir, session) = reported_suggestion_session(true);
+        let context = session.completion_context().unwrap();
+        let lock_path = context.history.path().with_extension("lock");
+        std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let lock_file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)
+            .unwrap();
+        lock_file.lock().unwrap();
+        crate::history::configure_policy(true, vec!["echo hidden".into()]).unwrap();
+
+        let mut pane = crate::TerminalPane::new_detached();
+        pane.size = (4, 20);
+        pane.sessions.push(session);
+        pane.active = 0;
+        pane.assistance_focused = true;
+        pane.completion_popup = Some(crate::completion::Popup {
+            context,
+            generation: 1,
+            deadline: Instant::now() + crate::completion::PROVIDER_DEADLINE,
+            status: crate::completion::Status::Ready(vec![
+                crate::completion::Item {
+                    value: "echo hidden".into(),
+                    insertion: "idden".into(),
+                    kind: crate::completion::Kind::Command,
+                    history_line: Some("echo hidden".into()),
+                },
+                crate::completion::Item {
+                    value: "echo hello".into(),
+                    insertion: "ello".into(),
+                    kind: crate::completion::Kind::Command,
+                    history_line: Some("echo hello".into()),
+                },
+            ]),
+            selected: 0,
+            first: 0,
+            area: None,
+            hit_area: None,
+            displayed: None,
+            visible_indices: Vec::new(),
+            viewport_rows: 0,
+        });
+        let area = ratatui::layout::Rect::new(0, 0, 20, 5);
+        pane.render(
+            area,
+            &mut ratatui::buffer::Buffer::empty(area),
+            true,
+            &mut Vec::new(),
+        );
+        assert_eq!(
+            pane.completion_popup
+                .as_ref()
+                .and_then(crate::completion::Popup::displayed_selection)
+                .unwrap()
+                .item
+                .value,
+            "echo hello"
+        );
+        pane.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut Ctx::new(),
+        );
+        assert_eq!(pane.pending_writes(), b"ello");
+
+        lock_file.unlock().unwrap();
+        crate::history::configure_policy(true, Vec::new()).unwrap();
+        crate::history::wait_service();
     }
 
     #[test]
@@ -6224,6 +6861,57 @@ mod probe_tests {
         );
     }
 
+    #[test]
+    #[cfg_attr(windows, ignore = "the completion popup is disabled on Windows")]
+    fn kept_transport_accepts_popup_suffix_through_its_relay_writer() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use robotou_core::{Ctx, Pane};
+
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut pane) = suggestion_pane();
+        let context = pane.sessions[0].completion_context().unwrap();
+        let (written_tx, written_rx) = std::sync::mpsc::channel();
+        let input = spawn_local_writer(
+            Box::new(ReportingWriter(written_tx)),
+            Arc::clone(&pane.sessions[0].integration),
+            ProbeTransport::Kept(unavailable_kept_transport()),
+        );
+        pane.sessions[0].test_input = Some(input);
+        pane.sessions[0].kept = Some("kept-popup-fixture".into());
+        pane.size = (3, 20);
+        pane.completion_popup = Some(crate::completion::Popup {
+            context: context.clone(),
+            generation: 1,
+            deadline: Instant::now() + crate::completion::PROVIDER_DEADLINE,
+            status: crate::completion::Status::Ready(vec![crate::completion::Item {
+                value: "echo hello".into(),
+                insertion: "ello".into(),
+                kind: crate::completion::Kind::Command,
+                history_line: None,
+            }]),
+            selected: 0,
+            first: 0,
+            area: None,
+            hit_area: None,
+            displayed: None,
+            visible_indices: Vec::new(),
+            viewport_rows: 0,
+        });
+        let area = ratatui::layout::Rect::new(0, 0, 20, 4);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        pane.render(area, &mut buffer, true, &mut Vec::new());
+        pane.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut Ctx::new(),
+        );
+        assert_eq!(
+            written_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            b"ello"
+        );
+    }
+
     struct FailFirstWriter {
         first: bool,
         delivered: Arc<Mutex<Vec<u8>>>,
@@ -6245,6 +6933,45 @@ mod probe_tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "the completion popup is disabled on Windows")]
+    fn accept_completion_failure_suspends_and_preserves_later_user_bytes() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut session) = reported_suggestion_session(true);
+        let context = session.completion_context().unwrap();
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let (completed_tx, completed_rx) = std::sync::mpsc::channel();
+        session.test_input = Some(spawn_local_writer(
+            Box::new(FailFirstWriter {
+                first: true,
+                delivered: Arc::clone(&delivered),
+                completed: completed_tx,
+            }),
+            Arc::clone(&session.integration),
+            ProbeTransport::Direct,
+        ));
+        let displayed = crate::completion::DisplayedCompletion {
+            identity: context.identity,
+            index: 0,
+            item: crate::completion::Item {
+                value: "echo hello".into(),
+                insertion: "ello".into(),
+                kind: crate::completion::Kind::Command,
+                history_line: None,
+            },
+        };
+        assert!(session.accept_completion(&context, &displayed).unwrap());
+        session
+            .write_user(b"x", UserInputKind::Unsafe, false)
+            .unwrap();
+        assert!(!completed_rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        assert!(completed_rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        assert_eq!(&*delivered.lock().unwrap(), b"x");
+        assert!(probe_lock(&session.integration).write_failed);
     }
 
     #[test]

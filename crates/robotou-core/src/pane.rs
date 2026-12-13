@@ -803,6 +803,10 @@ pub trait Pane {
     fn popup_key(&mut self, _key: KeyEvent, _ctx: &mut Ctx) -> Handled {
         Handled::No
     }
+    /// Notifies the pane that an app key binding consumed this key instead of dispatching it.
+    fn app_key(&mut self, _key: KeyEvent) {}
+    /// Notifies the focused pane that the app consumed a mouse event outside its content.
+    fn app_mouse(&mut self, _event: MouseEvent) {}
     /// Lets an open text field take pasted text before the pane behind it.
     fn popup_paste(&mut self, _text: &str, _ctx: &mut Ctx) -> Handled {
         Handled::No

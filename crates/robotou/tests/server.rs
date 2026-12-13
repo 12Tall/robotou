@@ -1343,6 +1343,144 @@ fn real_bash_pane_draws_and_accepts_a_history_suggestion() {
     drop(pane);
 }
 
+#[cfg(unix)]
+#[test]
+#[ignore = "starts real Bash in a PTY; run explicitly"]
+fn real_bash_ctrl_space_completes_a_path_without_running_it() {
+    use ratatui::buffer::Buffer;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::layout::Rect;
+    use robotou_core::{Ctx, Pane as _};
+
+    const CHILD: &str = "ROBOTOU_REAL_BASH_POPUP_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let owner = tempfile::Builder::new()
+            .prefix("robotou-real-bash-popup-")
+            .tempdir_in(std::env::temp_dir())
+            .unwrap();
+        let workspace = owner.path().join("workspace");
+        let home = owner.path().join("home");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("with space.txt"), "popup-ok\n").unwrap();
+        std::fs::create_dir_all(home.join("data")).unwrap();
+        std::fs::create_dir_all(owner.path().join("tmp")).unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(home.join("data"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "real_bash_ctrl_space_completes_a_path_without_running_it",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, &workspace)
+            .env(robotou_core::config::HOME_ENV, &home)
+            .env("HOME", &home)
+            .env("SHELL", "/bin/bash")
+            .env("TMPDIR", owner.path().join("tmp"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated real-Bash popup test failed");
+        return;
+    }
+
+    let workspace = PathBuf::from(std::env::var_os(CHILD).unwrap());
+    assert!(robotou_term::default_shell().ends_with("bash"));
+    let data_dir = robotou_core::config::data_dir().unwrap();
+    let launch = robotou_server::shell_launch::ShellLaunch::plan(
+        robotou_server::shell_launch::ShellLaunchOptions {
+            shell: &robotou_term::default_shell(),
+            data_dir: &data_dir,
+            integration: true,
+            load_bash_completion: true,
+            history_exclude: &[],
+        },
+    );
+    assert!(launch.integration.is_ok(), "launch plan: {launch:?}");
+    let area = Rect::new(0, 0, 120, 24);
+    let mut pane = robotou_term::TerminalPane::new(workspace);
+    let mut ctx = Ctx::new();
+    pane.run_command("term.configure_suggestions", &["on".into()], &mut ctx);
+    let render = |pane: &mut robotou_term::TerminalPane| {
+        pane.tick();
+        let mut buffer = Buffer::empty(area);
+        pane.render(area, &mut buffer, true, &mut Vec::new());
+        buffer
+    };
+    let wait =
+        |what: &str,
+         pane: &mut robotou_term::TerminalPane,
+         condition: &mut dyn FnMut(&mut robotou_term::TerminalPane, &Buffer) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(25);
+            loop {
+                let buffer = render(pane);
+                if condition(pane, &buffer) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {what}: {:?}",
+                    pane.recent_output(24)
+                );
+                std::thread::yield_now();
+            }
+        };
+    wait("Bash prompt", &mut pane, &mut |pane, _| {
+        pane.assistance_ready()
+    });
+    for character in "cat with".chars() {
+        pane.handle_key(
+            KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+            &mut ctx,
+        );
+        wait("settled edit", &mut pane, &mut |pane, _| {
+            pane.assistance_ready()
+        });
+    }
+    wait(
+        "completion presentation agreement",
+        &mut pane,
+        &mut |pane, _| {
+            pane.assistance_report_matches("cat with") && pane.assistance_completion_ready()
+        },
+    );
+    pane.handle_key(
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+        &mut ctx,
+    );
+    wait("path popup row", &mut pane, &mut |_, buffer| {
+        (0..area.height).any(|row| {
+            (0..area.width)
+                .map(|column| buffer[(column, row)].symbol())
+                .collect::<String>()
+                .contains("with space.txt")
+        })
+    });
+    pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut ctx);
+    let completed = r"cat with\ space.txt";
+    wait("Bash exact repaint", &mut pane, &mut |_, buffer| {
+        robotou_core::caret::position(buffer, area).is_some_and(|caret| {
+            let Some(start) = caret.x.checked_sub(completed.len() as u16) else {
+                return false;
+            };
+            (start..caret.x)
+                .map(|x| buffer[(x, caret.y)].symbol())
+                .collect::<String>()
+                == completed
+        })
+    });
+    pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut ctx);
+    wait("cat output", &mut pane, &mut |pane, _| {
+        pane.recent_output(20)
+            .is_some_and(|text| text.lines().any(|line| line.trim() == "popup-ok"))
+    });
+    drop(pane);
+}
+
 #[test]
 #[ignore = "starts a detached server process; run explicitly"]
 fn kept_shells_outlive_their_pane_and_are_not_shared() {
