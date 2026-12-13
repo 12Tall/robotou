@@ -21,7 +21,7 @@ impl LineEnding {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RawLine {
     pub content: Range<usize>,
     pub terminator: Range<usize>,
@@ -29,7 +29,7 @@ pub struct RawLine {
     pub line_number: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Directive {
     pub line: usize,
     pub full: Range<usize>,
@@ -50,7 +50,7 @@ pub enum BlockKind {
     Match,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Block {
     pub kind: BlockKind,
     pub header: Option<usize>,
@@ -61,7 +61,7 @@ pub struct Block {
     pub directives: Vec<usize>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RawDocument {
     bytes: Vec<u8>,
     pub bom_len: usize,
@@ -69,6 +69,67 @@ pub struct RawDocument {
     pub directives: Vec<Directive>,
     pub blocks: Vec<Block>,
     pub reliable: bool,
+}
+
+impl std::fmt::Debug for RawLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawLine")
+            .field("content_len", &(self.content.end - self.content.start))
+            .field(
+                "terminator_len",
+                &(self.terminator.end - self.terminator.start),
+            )
+            .field("ending", &self.ending)
+            .field("line_number", &self.line_number)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Directive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Directive")
+            .field("line", &self.line)
+            .field("full_len", &(self.full.end - self.full.start))
+            .field("indent_len", &(self.indent.end - self.indent.start))
+            .field("keyword_len", &(self.keyword.end - self.keyword.start))
+            .field(
+                "separator_len",
+                &(self.separator.end - self.separator.start),
+            )
+            .field("argument_len", &(self.argument.end - self.argument.start))
+            .field("has_comment", &self.comment.is_some())
+            .field(
+                "decoded_argument_count",
+                &self.decoded_arguments.as_ref().map(Vec::len),
+            )
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Block {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Block")
+            .field("kind", &self.kind)
+            .field("has_header", &self.header.is_some())
+            .field("byte_len", &(self.end - self.start))
+            .field("owned_len", &(self.owned_end - self.start))
+            .field("first_line", &self.first_line)
+            .field("directive_count", &self.directives.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for RawDocument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawDocument")
+            .field("bytes_len", &self.bytes.len())
+            .field("bom_len", &self.bom_len)
+            .field("line_count", &self.lines.len())
+            .field("directive_count", &self.directives.len())
+            .field("block_count", &self.blocks.len())
+            .field("reliable", &self.reliable)
+            .finish()
+    }
 }
 
 impl RawDocument {
