@@ -5,6 +5,7 @@ use std::time::Duration;
 
 /// Full ownership identity carried by every asynchronous completion.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LeaseKey {
     pub instance: String,
     pub destination: String,
@@ -15,6 +16,7 @@ pub struct LeaseKey {
 
 /// Identity of one reducer-emitted operation. Sequence numbers are unique within an owner.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OpId {
     pub owner: LeaseKey,
     pub sequence: u64,
@@ -221,6 +223,7 @@ impl EffectKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GenerationCoverage {
     pub local: u64,
     pub remote: u64,

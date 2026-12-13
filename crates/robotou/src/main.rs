@@ -510,11 +510,23 @@ fn run_session_cli(command: SessionCommand) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Reserved USB helpers are dispatched before askpass or any ordinary startup work. A
+    // malformed reserved invocation is still consumed here and never becomes a workspace path.
+    if let Some(result) = robotou_usb::helper::dispatch_internal(&args) {
+        match result {
+            Ok(reply) => println!("{}", serde_json::to_string(&reply)?),
+            Err(error) => {
+                eprintln!("{}", serde_json::to_string(&error)?);
+                std::process::exit(2);
+            }
+        }
+        return Ok(());
+    }
     // Started by `ssh` to ask for a host's password (see `robotou_remote::askpass`).
     if let Some(code) = robotou_remote::askpass::help() {
         std::process::exit(code);
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
     // Completion must not wait for ordinary startup configuration or start any daemon.
     if args.first().is_some_and(|a| a == "__complete") {
         completions::hidden(&args[1..]);

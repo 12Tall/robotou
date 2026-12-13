@@ -2874,6 +2874,7 @@ dependencies = [
  "robotou-server",
  "robotou-sql",
  "robotou-term",
+ "robotou-usb",
  "robotou-vault",
  "serde",
  "serde_json",

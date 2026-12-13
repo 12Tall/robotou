@@ -131,7 +131,7 @@ impl LinuxSysfs {
             else {
                 continue;
             };
-            let Some(device) = self.inspect_device(
+            let Some(inspection) = self.inspect_device(
                 &entries,
                 &bus,
                 &device_rel,
@@ -143,9 +143,137 @@ impl LinuxSysfs {
             ) else {
                 continue;
             };
-            devices.push(device);
+            devices.push(inspection.device);
         }
         Ok(devices)
+    }
+
+    pub(crate) fn pin_device(&self, busid: &BusId) -> Result<PinnedDevice, UsbError> {
+        let device = self
+            .inventory_inner()?
+            .into_iter()
+            .find(|device| &device.busid == busid)
+            .ok_or_else(|| UsbError::new(UsbErrorKind::DeviceGone, "USB device is not present"))?;
+        let sys = open_directory_path(&self.sys_root).map_err(inventory_error)?;
+        let bus_rel = confined_relative(&self.bus_root, &self.sys_root).map_err(inventory_error)?;
+        let device_rel =
+            confined_relative(&self.device_root, &self.sys_root).map_err(inventory_error)?;
+        let bus = open_relative_directory(&sys, &bus_rel).map_err(inventory_error)?;
+        let device_root = open_relative_directory(&sys, &device_rel).map_err(inventory_error)?;
+        let usb_bus =
+            open_relative_directory(&sys, Path::new("bus/usb")).map_err(inventory_error)?;
+        let opened = self
+            .open_entry(
+                &bus,
+                &device_root,
+                &device_rel,
+                busid.as_str(),
+                &sys,
+                &usb_bus,
+            )
+            .map_err(|error| {
+                UsbError::new(
+                    UsbErrorKind::DeviceGone,
+                    format!("cannot pin USB device: {}", error.reason()),
+                )
+            })?;
+        let metadata = opened.directory.metadata().map_err(inventory_error)?;
+        let object = KernelObjectIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        };
+        if object != device.incarnation.kernel_object {
+            return Err(UsbError::new(
+                UsbErrorKind::IncarnationChanged,
+                "USB device changed while it was being pinned",
+            ));
+        }
+        Ok(PinnedDevice {
+            directory: opened.directory,
+            relative: opened.relative,
+            incarnation: device.incarnation,
+        })
+    }
+
+    fn inspect_pinned_device(&self, pinned: &PinnedDevice) -> Result<DeviceInspection, UsbError> {
+        let sys = open_directory_path(&self.sys_root).map_err(inventory_error)?;
+        let bus_rel = confined_relative(&self.bus_root, &self.sys_root).map_err(inventory_error)?;
+        let device_rel =
+            confined_relative(&self.device_root, &self.sys_root).map_err(inventory_error)?;
+        let bus = open_relative_directory(&sys, &bus_rel).map_err(inventory_error)?;
+        let device_root = open_relative_directory(&sys, &device_rel).map_err(inventory_error)?;
+        let usb_bus =
+            open_relative_directory(&sys, Path::new("bus/usb")).map_err(inventory_error)?;
+        let drivers =
+            open_relative_directory(&sys, Path::new("bus/usb/drivers")).map_err(inventory_error)?;
+        let entries = directory_names(&bus).map_err(inventory_error)?;
+        let opened = OpenedEntry {
+            directory: pinned.directory.try_clone().map_err(inventory_error)?,
+            relative: pinned.relative.clone(),
+        };
+        let device = self
+            .inspect_device(
+                &entries,
+                &bus,
+                &device_rel,
+                &sys,
+                &usb_bus,
+                &drivers,
+                pinned.incarnation.busid.clone(),
+                opened,
+            )
+            .ok_or_else(|| {
+                UsbError::new(
+                    UsbErrorKind::DeviceGone,
+                    "USB device disappeared during binding inspection",
+                )
+            })?;
+        if device.device.incarnation != pinned.incarnation {
+            return Err(UsbError::new(
+                UsbErrorKind::IncarnationChanged,
+                "USB device changed during binding inspection",
+            ));
+        }
+
+        // The binding observation above came from the pinned object. Re-open the current bus
+        // entry only to prove that the same object still occupies this busid after those reads.
+        let current = self
+            .open_entry(
+                &bus,
+                &device_root,
+                &device_rel,
+                pinned.incarnation.busid.as_str(),
+                &sys,
+                &usb_bus,
+            )
+            .map_err(|error| {
+                UsbError::new(
+                    UsbErrorKind::DeviceGone,
+                    format!(
+                        "USB device changed after binding inspection: {}",
+                        error.reason()
+                    ),
+                )
+            })?;
+        let metadata = current.directory.metadata().map_err(inventory_error)?;
+        let current_object = KernelObjectIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        };
+        if current_object != pinned.incarnation.kernel_object {
+            return Err(UsbError::new(
+                UsbErrorKind::IncarnationChanged,
+                "USB device was replaced during binding inspection",
+            ));
+        }
+        Ok(device)
+    }
+
+    pub(crate) fn revalidate_incarnation(
+        &self,
+        pinned: &PinnedDevice,
+    ) -> Result<DeviceIncarnation, UsbError> {
+        revalidate_incarnation(self, pinned)
     }
 
     fn open_entry(
@@ -218,7 +346,7 @@ impl LinuxSysfs {
         drivers: &File,
         busid: BusId,
         opened: OpenedEntry,
-    ) -> Option<UsbDevice> {
+    ) -> Option<DeviceInspection> {
         let path = self.sys_root.join(&opened.relative);
         let mut unknown = Vec::new();
         let vendor = required_u16_hex(self, &opened.directory, &path, "idVendor", &mut unknown)?;
@@ -326,57 +454,127 @@ impl LinuxSysfs {
         }
 
         let metadata = opened.directory.metadata().ok()?;
+        let incomplete_reason = (!unknown.is_empty()).then(|| unknown.join("; "));
         let safety = if driver.as_deref() == Some("usbip-host") {
             Safety::ForeignExport
-        } else if !unknown.is_empty() {
-            Safety::Unknown(unknown.join("; "))
+        } else if let Some(reason) = &incomplete_reason {
+            Safety::Unknown(reason.clone())
         } else {
             Safety::Eligible
         };
-        Some(UsbDevice {
-            busid: busid.clone(),
-            busnum: busnum.unwrap_or_default(),
-            devnum: devnum.unwrap_or_default(),
-            id,
-            product,
-            manufacturer,
-            serial_display,
-            device_class,
-            driver,
-            interfaces,
-            safety,
-            incarnation: DeviceIncarnation {
-                boot: self.boot.clone(),
-                topology_path: opened
-                    .relative
-                    .strip_prefix(device_rel)
-                    .unwrap_or(&opened.relative)
-                    .to_string_lossy()
-                    .into_owned(),
-                busid,
+        Some(DeviceInspection {
+            device: UsbDevice {
+                busid: busid.clone(),
                 busnum: busnum.unwrap_or_default(),
                 devnum: devnum.unwrap_or_default(),
                 id,
-                serial: serial_raw,
-                serial_truncated,
-                descriptors: DescriptorEvidence {
-                    bcd_device: bcd_device.unwrap_or_default(),
-                    device_class: device_class.unwrap_or_default(),
-                    configuration_count: configuration_count.unwrap_or_default(),
-                },
-                kernel_object: KernelObjectIdentity {
-                    device: metadata.dev(),
-                    inode: metadata.ino(),
+                product,
+                manufacturer,
+                serial_display,
+                device_class,
+                driver,
+                interfaces,
+                safety,
+                incarnation: DeviceIncarnation {
+                    boot: self.boot.clone(),
+                    topology_path: opened
+                        .relative
+                        .strip_prefix(device_rel)
+                        .unwrap_or(&opened.relative)
+                        .to_string_lossy()
+                        .into_owned(),
+                    busid,
+                    busnum: busnum.unwrap_or_default(),
+                    devnum: devnum.unwrap_or_default(),
+                    id,
+                    serial: serial_raw,
+                    serial_truncated,
+                    descriptors: DescriptorEvidence {
+                        bcd_device: bcd_device.unwrap_or_default(),
+                        device_class: device_class.unwrap_or_default(),
+                        configuration_count: configuration_count.unwrap_or_default(),
+                    },
+                    kernel_object: KernelObjectIdentity {
+                        device: metadata.dev(),
+                        inode: metadata.ino(),
+                    },
                 },
             },
+            incomplete_reason,
         })
     }
+}
+
+struct DeviceInspection {
+    device: UsbDevice,
+    incomplete_reason: Option<String>,
 }
 
 impl SysfsRead for LinuxSysfs {
     fn inventory(&self) -> Result<Vec<UsbDevice>, UsbError> {
         self.inventory_inner()
     }
+
+    fn snapshot(&self, busid: &BusId) -> Result<crate::DriverSnapshot, UsbError> {
+        let pinned = self.pin_device(busid)?;
+        self.revalidate_incarnation(&pinned)?;
+        let inspection = self.inspect_pinned_device(&pinned)?;
+        if let Some(reason) = inspection.incomplete_reason {
+            return Err(UsbError::new(
+                UsbErrorKind::Unavailable,
+                format!("USB bindings could not be inspected completely: {reason}"),
+            ));
+        }
+        let device = inspection.device;
+        if device.interfaces.len() > crate::MAX_INTERFACES_PER_DEVICE {
+            return Err(UsbError::new(
+                UsbErrorKind::Unavailable,
+                "USB device has too many interfaces for a complete snapshot",
+            ));
+        }
+        Ok(crate::DriverSnapshot {
+            busid: Some(device.busid),
+            device_driver: device.driver,
+            interfaces: device.interfaces,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct PinnedDevice {
+    directory: File,
+    relative: PathBuf,
+    pub(crate) incarnation: DeviceIncarnation,
+}
+
+pub(crate) fn revalidate_incarnation(
+    sysfs: &LinuxSysfs,
+    pinned: &PinnedDevice,
+) -> Result<DeviceIncarnation, UsbError> {
+    let metadata = pinned.directory.metadata().map_err(inventory_error)?;
+    let pinned_object = KernelObjectIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    };
+    if pinned_object != pinned.incarnation.kernel_object {
+        return Err(UsbError::new(
+            UsbErrorKind::IncarnationChanged,
+            "pinned USB kernel object changed",
+        ));
+    }
+    let current = sysfs
+        .inventory_inner()?
+        .into_iter()
+        .find(|device| device.busid == pinned.incarnation.busid)
+        .ok_or_else(|| UsbError::new(UsbErrorKind::DeviceGone, "USB device is not present"))?
+        .incarnation;
+    if current != pinned.incarnation {
+        return Err(UsbError::new(
+            UsbErrorKind::IncarnationChanged,
+            "USB device incarnation changed",
+        ));
+    }
+    Ok(current)
 }
 
 struct OpenedEntry {
@@ -796,10 +994,8 @@ fn read_driver(
 ) -> Option<String> {
     let target = match read_link_at(directory, "driver") {
         Ok(target) => target,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            unknown.push("missing driver data".into());
-            return None;
-        }
+        // An absent driver link is the kernel's verified representation of an unbound object.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
         Err(error) => {
             unknown.push(format!("cannot inspect driver: {error}"));
             return None;

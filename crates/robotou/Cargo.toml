@@ -35,6 +35,7 @@ robotou-sql = { path = "../robotou-sql" }
 robotou-plugin = { path = "../robotou-plugin" }
 zeroize = "1"
 robotou-remote = { path = "../robotou-remote" }
+robotou-usb = { path = "../robotou-usb" }
 regex.workspace = true
 nucleo-matcher.workspace = true
 ratatui.workspace = true
