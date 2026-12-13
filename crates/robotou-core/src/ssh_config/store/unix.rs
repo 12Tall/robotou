@@ -434,11 +434,17 @@ fn openat_path(_parent: RawFd, _name: &CStr) -> io::Result<File> {
     ))
 }
 
+/// `fchmodat2(2)` (Linux 6.6). Syscalls added since Linux 5.1 share one number on every
+/// architecture robotou builds for (the x32 ABI, which it does not, adds a flag), and `libc`
+/// does not define this one for every target (aarch64 musl lacks it).
+#[cfg(target_os = "linux")]
+const SYS_FCHMODAT2: libc::c_long = 452;
+
 #[cfg(target_os = "linux")]
 fn establish_directory_mode(dir: &File, mode: u32) -> Result<(), ConfigError> {
     let result = unsafe {
         libc::syscall(
-            libc::SYS_fchmodat2,
+            SYS_FCHMODAT2,
             dir.as_raw_fd(),
             c"".as_ptr(),
             mode,
@@ -1181,13 +1187,16 @@ fn entry_identity(parent: RawFd, name: &CStr) -> io::Result<Option<UnixFileIdent
     };
     if result == 0 {
         let stat = unsafe { stat.assume_init() };
+        // `st_nlink` is 64-bit on x86_64 but 32-bit on aarch64.
+        #[allow(clippy::useless_conversion)]
+        let nlink = u64::from(stat.st_nlink);
         return Ok(Some(UnixFileIdentity {
             dev: stat.st_dev,
             ino: stat.st_ino,
             uid: stat.st_uid,
             gid: stat.st_gid,
             mode: stat.st_mode & 0o7777,
-            nlink: stat.st_nlink,
+            nlink,
         }));
     }
     let error = io::Error::last_os_error();
