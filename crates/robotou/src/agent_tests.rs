@@ -233,6 +233,12 @@ fn the_agent_dock_screen() {
         "# robotou\n\nA **terminal** workspace with an `agent` dock.\n\n- editor\n- terminal",
     ]));
     let mut app = agent_app(&fixture, &fake);
+    // Waiting for the reply ticks the app, which also samples this machine's metrics into the
+    // status line: the snapshot is of the dock, not of how fast that sample came.
+    app.apply_status_metrics_config(crate::host_metrics::StatusMetricsConfig {
+        enabled: false,
+        ..Default::default()
+    });
     type_text(&mut app, "What is robotou?");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     wait_idle(&mut app);
