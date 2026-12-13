@@ -293,10 +293,19 @@ Linux and macOS they persist in a private 0700 directory/0600 file under robotou
 `terminal-history/<workspace-sha256>.json`; terminal history is not included in saved session JSON.
 Windows terminal integration is fail-closed and does not record this history yet, and neither do
 terminals on remote hosts.
-Set `[terminal] suggestions = false` or run `term.suggestions` to stop probing and recording
-immediately without deleting the file. Run `term.history_clear` for the current workspace or
-`term.history_clear all` for every workspace. The feature is unavailable in unintegrated panes and
-unsupported shells/keymaps.
+At a supported, focused Bash prompt, typing a non-empty prefix of a recorded command shows the
+newest exact history match as a dim grey suffix. The suffix is only an overlay: it is not written to
+the terminal or added to Bash's edit line until you accept it. It appears only after Bash's visible
+line and cursor agree with the report, and it stops before existing output instead of covering it.
+Press unmodified **Right** or **End** to insert the whole suffix that was actually displayed (even if
+the pane clipped its visible end) without running the command; Tab always remains Bash's native
+completion key. Suggestions are hidden while the cursor is in the middle of the line, in scrollback,
+during a selection, after unrelated output, or whenever the prompt report is stale or unsafe.
+
+Set `[terminal] suggestions = false` or run `term.suggestions` to hide suggestions and stop probing
+and recording immediately without deleting the file. Run `term.history_clear` for the current
+workspace or `term.history_clear all` for every workspace. The feature is unavailable in
+unintegrated panes and unsupported shells/keymaps.
 
 Design details: [terminal shell integration](architecture/terminal-shell-integration.md).
 

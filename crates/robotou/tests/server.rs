@@ -1128,6 +1128,221 @@ fn kept_pane(state: Option<&serde_json::Value>, root: &Path) -> robotou_term::Te
     pane
 }
 
+#[cfg(unix)]
+#[test]
+#[ignore = "starts real Bash in a PTY; run explicitly"]
+fn real_bash_pane_draws_and_accepts_a_history_suggestion() {
+    use ratatui::buffer::Buffer;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::layout::Rect;
+    use ratatui::style::{Color, Modifier};
+    use robotou_core::{Ctx, Pane as _};
+
+    const CHILD: &str = "ROBOTOU_REAL_BASH_GHOST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let owner = tempfile::Builder::new()
+            .prefix("robotou-real-bash-ghost-")
+            .tempdir_in(std::env::temp_dir())
+            .unwrap();
+        let workspace = owner.path().join("workspace");
+        let home = owner.path().join("home");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(home.join("data")).unwrap();
+        std::fs::create_dir_all(owner.path().join("tmp")).unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(home.join("data"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "real_bash_pane_draws_and_accepts_a_history_suggestion",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, &workspace)
+            .env(robotou_core::config::HOME_ENV, &home)
+            .env("HOME", &home)
+            .env("SHELL", "/bin/bash")
+            .env("TMPDIR", owner.path().join("tmp"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated real-Bash pane test failed");
+        return;
+    }
+
+    let workspace = PathBuf::from(std::env::var_os(CHILD).unwrap());
+    assert!(robotou_term::default_shell().ends_with("bash"));
+    let data_dir = robotou_core::config::data_dir().unwrap();
+    let launch = robotou_server::shell_launch::ShellLaunch::plan(
+        robotou_server::shell_launch::ShellLaunchOptions {
+            shell: &robotou_term::default_shell(),
+            data_dir: &data_dir,
+            integration: true,
+            load_bash_completion: true,
+            history_exclude: &[],
+        },
+    );
+    assert!(launch.integration.is_ok(), "launch plan: {launch:?}");
+    let area = Rect::new(0, 0, 120, 24);
+    let mut pane = robotou_term::TerminalPane::new(workspace);
+    let mut ctx = Ctx::new();
+    pane.run_command("term.configure_suggestions", &["on".into()], &mut ctx);
+
+    type PaneCondition = dyn FnMut(&mut robotou_term::TerminalPane, &Buffer) -> bool;
+
+    let render = |pane: &mut robotou_term::TerminalPane| {
+        pane.tick();
+        let mut buffer = Buffer::empty(area);
+        pane.render(area, &mut buffer, true, &mut Vec::new());
+        buffer
+    };
+    let wait =
+        |what: &str, pane: &mut robotou_term::TerminalPane, mut condition: Box<PaneCondition>| {
+            let deadline = Instant::now() + Duration::from_secs(25);
+            loop {
+                let buffer = render(pane);
+                if condition(pane, &buffer) {
+                    return buffer;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {what}: recent={:?}, buffer={buffer:?}",
+                    pane.recent_output(24)
+                );
+                std::thread::yield_now();
+            }
+        };
+    let type_text = |pane: &mut robotou_term::TerminalPane, text: &str, ctx: &mut Ctx| {
+        let mut typed = String::new();
+        for character in text.chars() {
+            assert_eq!(
+                pane.handle_key(
+                    KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                    ctx
+                ),
+                robotou_core::Handled::Yes
+            );
+            typed.push(character);
+            let deadline = Instant::now() + Duration::from_secs(25);
+            while !pane.assistance_ready() {
+                let _ = render(pane);
+                assert!(
+                    Instant::now() < deadline,
+                    "input did not settle for {typed:?}"
+                );
+                std::thread::yield_now();
+            }
+        }
+    };
+
+    let _ = wait(
+        "Bash's first prompt",
+        &mut pane,
+        Box::new(|pane, _| pane.assistance_ready()),
+    );
+    let command = "printf 'ok-%s\\n' ghost-accept";
+    type_text(&mut pane, command, &mut ctx);
+    let _ = wait(
+        "Bash to repaint the recorded command",
+        &mut pane,
+        Box::new(move |_, buffer| {
+            robotou_core::caret::position(buffer, area).is_some_and(|caret| {
+                let row: String = (0..area.width)
+                    .map(|x| buffer[(x, caret.y)].symbol())
+                    .collect();
+                row.contains(command)
+            })
+        }),
+    );
+    let _ = wait(
+        "the report for the command to be accepted",
+        &mut pane,
+        Box::new(move |pane, _| pane.assistance_report_matches(command)),
+    );
+    pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut ctx);
+    let _ = wait(
+        "the first command output and next prompt",
+        &mut pane,
+        Box::new(|pane, _| {
+            pane.assistance_ready()
+                && pane
+                    .recent_output(12)
+                    .is_some_and(|text| text.matches("ok-ghost-accept").count() >= 1)
+        }),
+    );
+    let _ = wait(
+        "the command to enter the filtered history ring",
+        &mut pane,
+        Box::new(move |pane, _| pane.assistance_history_contains(command)),
+    );
+
+    let prefix = "printf ";
+    let suffix = &command[prefix.len()..];
+    type_text(&mut pane, prefix, &mut ctx);
+    // The whole suffix, in grey, from the cursor on, and nothing grey after it. The caret stays on
+    // the cursor cell, which is not dimmed.
+    let ghost_at_cursor = move |buffer: &Buffer| {
+        robotou_core::caret::position(buffer, area).is_some_and(|caret| {
+            let end = caret.x + suffix.len() as u16;
+            end < area.width
+                && (caret.x..end).all(|x| buffer[(x, caret.y)].fg == Color::DarkGray)
+                && (caret.x + 1..end).all(|x| buffer[(x, caret.y)].modifier.contains(Modifier::DIM))
+                && (caret.x..end)
+                    .map(|x| buffer[(x, caret.y)].symbol())
+                    .collect::<String>()
+                    == suffix
+                && (end..area.width).all(|x| buffer[(x, caret.y)].symbol() == " ")
+        })
+    };
+    let _ = wait(
+        "the exact grey history suffix at the cursor",
+        &mut pane,
+        Box::new(move |_, buffer| ghost_at_cursor(buffer)),
+    );
+
+    pane.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), &mut ctx);
+    // Bash repaints the line as the whole command with the cursor right after it: one extra byte
+    // would move the cursor or show on the row.
+    let _ = wait(
+        "Bash's repaint of exactly the accepted bytes",
+        &mut pane,
+        Box::new(move |_, buffer| {
+            // Compared by cells, so whatever the prompt looks like does not matter: the command
+            // (ASCII, one cell per byte) ends at the cursor, and nothing follows it.
+            robotou_core::caret::position(buffer, area).is_some_and(|caret| {
+                let Some(start) = caret.x.checked_sub(command.len() as u16) else {
+                    return false;
+                };
+                (start..caret.x)
+                    .map(|x| buffer[(x, caret.y)].symbol())
+                    .collect::<String>()
+                    == command
+                    && (caret.x..area.width).all(|x| buffer[(x, caret.y)].symbol() == " ")
+                    && (start..area.width).all(|x| buffer[(x, caret.y)].fg != Color::DarkGray)
+            })
+        }),
+    );
+    pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut ctx);
+    let _ = wait(
+        "the accepted command's own output line",
+        &mut pane,
+        Box::new(|pane, _| {
+            pane.recent_output(20).is_some_and(|text| {
+                text.lines()
+                    .filter(|line| line.trim_end() == "ok-ghost-accept")
+                    .count()
+                    >= 2
+            })
+        }),
+    );
+
+    // Dropping a direct pane owns and terminates its Bash child.
+    drop(pane);
+}
+
 #[test]
 #[ignore = "starts a detached server process; run explicitly"]
 fn kept_shells_outlive_their_pane_and_are_not_shared() {

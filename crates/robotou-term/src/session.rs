@@ -88,11 +88,28 @@ struct Snapshot {
     epoch: u64,
     sequence: u64,
     revision: u64,
+    cursor: usize,
     line: String,
     eligible: bool,
     store: Arc<WorkspaceHistory>,
     store_generation: u64,
     disk_generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SuggestionIdentity {
+    epoch: u64,
+    sequence: u64,
+    revision: u64,
+    store_generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DisplayedSuggestion {
+    pub(crate) identity: SuggestionIdentity,
+    pub(crate) suffix: String,
+    pub(crate) shown: String,
+    pub(crate) cursor: (u16, u16),
 }
 
 struct PendingHistory {
@@ -874,12 +891,36 @@ impl ProbeState {
             epoch: report.prompt_epoch,
             sequence: report.sequence,
             revision,
+            cursor: report.cursor,
             line: report.line,
             eligible: true,
             store_generation: store.generation(),
             disk_generation: store.disk_generation(),
             store,
         });
+    }
+
+    fn suggestion(&self) -> Option<(SuggestionIdentity, &str, String)> {
+        let snapshot = self.snapshot.as_ref()?;
+        if self.eligible_epoch() != Some(snapshot.epoch)
+            || snapshot.revision != self.revision
+            || snapshot.cursor != snapshot.line.len()
+            || snapshot.line.is_empty()
+            || snapshot.line.contains(['\r', '\n'])
+        {
+            return None;
+        }
+        let suffix = snapshot.store.newest_extension(&snapshot.line)?;
+        Some((
+            SuggestionIdentity {
+                epoch: snapshot.epoch,
+                sequence: snapshot.sequence,
+                revision: snapshot.revision,
+                store_generation: snapshot.store_generation,
+            },
+            &snapshot.line,
+            suffix,
+        ))
     }
 
     fn accept_ack(&mut self, ack: HistoryAck) -> Option<PendingHistory> {
@@ -1253,6 +1294,123 @@ fn process_shell_output(
     (changed, answers)
 }
 
+fn previous_screen_cell(
+    screen: &vt100::Screen,
+    row: &mut u16,
+    col: &mut u16,
+) -> Option<(u16, u16)> {
+    if *col > 0 {
+        *col -= 1;
+        return Some((*row, *col));
+    }
+    if *row == 0 || !screen.row_wrapped(*row - 1) {
+        return None;
+    }
+    *row -= 1;
+    *col = screen.size().1.get();
+    *col -= 1;
+    Some((*row, *col))
+}
+
+fn presentation_agrees(screen: &vt100::Screen, line: &str, cursor: (u16, u16)) -> bool {
+    let (mut row, mut col) = cursor;
+    for cluster in crate::view::clusters(line).into_iter().rev() {
+        match robotou_core::cells::width(cluster) {
+            1 => {
+                let Some(at) = previous_screen_cell(screen, &mut row, &mut col) else {
+                    return false;
+                };
+                let Some(cell) = screen.cell(at.0, at.1) else {
+                    return false;
+                };
+                if cell.is_wide_continuation() || cell.contents() != cluster {
+                    return false;
+                }
+            }
+            2 => {
+                let Some(tail) = previous_screen_cell(screen, &mut row, &mut col) else {
+                    return false;
+                };
+                if !screen
+                    .cell(tail.0, tail.1)
+                    .is_some_and(|cell| cell.is_wide_continuation())
+                {
+                    return false;
+                }
+                let Some(lead) = previous_screen_cell(screen, &mut row, &mut col) else {
+                    return false;
+                };
+                let Some(cell) = screen.cell(lead.0, lead.1) else {
+                    return false;
+                };
+                if !cell.is_wide() || cell.contents() != cluster {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn safe_ghost_prefix(
+    screen: &vt100::Screen,
+    suffix: &str,
+    cursor: (u16, u16),
+    width: u16,
+) -> String {
+    if cursor.1 >= width {
+        return String::new();
+    }
+    let mut shown = String::new();
+    let mut col = cursor.1;
+    for cluster in crate::view::clusters(suffix) {
+        let cluster_width = robotou_core::cells::width(cluster) as u16;
+        if cluster_width == 0 || col.saturating_add(cluster_width) > width {
+            break;
+        }
+        let safe = (col..col + cluster_width).all(|at| {
+            screen.cell(cursor.0, at).is_some_and(|cell| {
+                !cell.has_contents() && !cell.is_wide() && !cell.is_wide_continuation()
+            })
+        });
+        if !safe {
+            break;
+        }
+        shown.push_str(cluster);
+        col += cluster_width;
+    }
+    shown
+}
+
+fn displayed_suggestion(
+    state: &ProbeState,
+    screen: &vt100::Screen,
+    size: Size,
+) -> Option<DisplayedSuggestion> {
+    if screen.hide_cursor() || screen.scrollback() != 0 {
+        return None;
+    }
+    let cursor = screen.cursor_position();
+    if cursor.0 >= size.0 || cursor.1 >= size.1 {
+        return None;
+    }
+    let (identity, line, suffix) = state.suggestion()?;
+    if !presentation_agrees(screen, line, cursor) {
+        return None;
+    }
+    let shown = safe_ghost_prefix(screen, &suffix, cursor, size.1);
+    if shown.is_empty() {
+        return None;
+    }
+    Some(DisplayedSuggestion {
+        identity,
+        suffix,
+        shown,
+        cursor,
+    })
+}
+
 fn update_probe_modes(parser: &Mutex<Parser>, integration: &Mutex<ProbeState>) {
     let modes = {
         let parser = lock(parser);
@@ -1555,9 +1713,14 @@ enum ProbeTransport {
 }
 
 enum LocalWrite {
-    User { bytes: Vec<u8>, kind: UserInputKind },
+    User {
+        bytes: Vec<u8>,
+        kind: UserInputKind,
+    },
     Reply(Vec<u8>),
     Probe(ProbeItem),
+    #[cfg(test)]
+    Barrier(std::sync::mpsc::Sender<()>),
 }
 
 fn spawn_local_writer(
@@ -1594,6 +1757,10 @@ fn spawn_local_writer(
                         } else if matches!(transport, ProbeTransport::Kept(_)) {
                             probe_lock(&integration).relay_write_succeeded(bytes.len());
                         }
+                    }
+                    #[cfg(test)]
+                    LocalWrite::Barrier(done) => {
+                        let _ = done.send(());
                     }
                     LocalWrite::Probe(item) => match &transport {
                         ProbeTransport::Direct => {
@@ -1750,6 +1917,8 @@ pub struct TermSession {
     /// Directory the session was started in.
     pub cwd: PathBuf,
     pty: Option<Pty>,
+    #[cfg(test)]
+    test_input: Option<std::sync::mpsc::Sender<LocalWrite>>,
     host: Option<OnHost>,
     parser: Arc<Mutex<Parser>>,
     sync: Arc<Mutex<SyncStream>>,
@@ -1965,6 +2134,8 @@ impl TermSession {
                 input,
                 child,
             }),
+            #[cfg(test)]
+            test_input: None,
             host: None,
             parser,
             sync,
@@ -2057,6 +2228,8 @@ impl TermSession {
             scroll_content: robotou_core::scrollbar::ScrollContent::new(),
             cwd: cwd.to_path_buf(),
             pty: None,
+            #[cfg(test)]
+            test_input: None,
             host: Some(OnHost { shared, dialer }),
             parser,
             sync,
@@ -2084,6 +2257,8 @@ impl TermSession {
             scroll_content: robotou_core::scrollbar::ScrollContent::new(),
             cwd: cwd.to_path_buf(),
             pty: None,
+            #[cfg(test)]
+            test_input: None,
             host: None,
             parser: Arc::new(Mutex::new(new_parser(size))),
             sync: Arc::new(Mutex::new(SyncStream::default())),
@@ -2322,6 +2497,20 @@ impl TermSession {
         }
     }
 
+    fn local_input(&self) -> Option<&std::sync::mpsc::Sender<LocalWrite>> {
+        if let Some(pty) = &self.pty {
+            return Some(&pty.input);
+        }
+        #[cfg(test)]
+        {
+            self.test_input.as_ref()
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+
     /// Queues user bytes and a separately cancellable private probe in strict order.
     pub fn write_user(
         &mut self,
@@ -2342,15 +2531,15 @@ impl TermSession {
                 .map_err(|()| t!("terminal input queue is full (4 MiB); nothing was sent"))?;
             return Ok(());
         }
-        if let Some(pty) = &self.pty {
-            pty.input
+        if let Some(input) = self.local_input() {
+            input
                 .send(LocalWrite::User {
                     bytes: bytes.to_vec(),
                     kind,
                 })
                 .map_err(|_| t!("terminal write failed: writer stopped"))?;
             if let Some(item) = probe {
-                let _ = pty.input.send(LocalWrite::Probe(item));
+                let _ = input.send(LocalWrite::Probe(item));
             }
             return Ok(());
         }
@@ -2378,6 +2567,89 @@ impl TermSession {
         lock(&self.parser).process(&echo);
         self.dirty.store(true, Ordering::Relaxed);
         Ok(())
+    }
+
+    pub(crate) fn assistance_ready(&self) -> bool {
+        probe_lock(&self.integration).eligible_epoch().is_some()
+    }
+
+    pub(crate) fn assistance_history_contains(&self, line: &str) -> bool {
+        probe_lock(&self.integration)
+            .history
+            .as_ref()
+            .is_some_and(|history| history.entries().iter().any(|entry| entry == line))
+    }
+
+    pub(crate) fn assistance_report_matches(&self, line: &str) -> bool {
+        let state = probe_lock(&self.integration);
+        state
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.revision == state.revision && snapshot.line == line)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_suggestion(&self) -> Option<String> {
+        probe_lock(&self.integration)
+            .suggestion()
+            .map(|(_, _, suffix)| suffix)
+    }
+
+    /// Runs `f` while the parser and suggestion state are one coherent capture.
+    pub(crate) fn screen_with_suggestion<R>(
+        &self,
+        size: Size,
+        f: impl FnOnce(&vt100::Screen, Option<DisplayedSuggestion>) -> R,
+    ) -> R {
+        let parser = lock(&self.parser);
+        let state = probe_lock(&self.integration);
+        let suggestion = displayed_suggestion(&state, parser.screen(), size);
+        f(parser.screen(), suggestion)
+    }
+
+    /// Revalidates the exact last-drawn suffix and queues it through the ordinary input path.
+    pub(crate) fn accept_suggestion(
+        &mut self,
+        displayed: &DisplayedSuggestion,
+    ) -> Result<bool, String> {
+        if displayed.suffix.is_empty() {
+            return Ok(false);
+        }
+        {
+            let parser = lock(&self.parser);
+            let mut state = probe_lock(&self.integration);
+            let Some(current) = displayed_suggestion(&state, parser.screen(), self.size) else {
+                return Ok(false);
+            };
+            if current != *displayed {
+                return Ok(false);
+            }
+            let _ = state.input(UserInputKind::Unsafe, false, Instant::now());
+            state.enqueue_write();
+        }
+        let bytes = displayed.suffix.as_bytes();
+        if let Some(input) = self.local_input() {
+            if input
+                .send(LocalWrite::User {
+                    bytes: bytes.to_vec(),
+                    kind: UserInputKind::Unsafe,
+                })
+                .is_err()
+            {
+                probe_lock(&self.integration).write_failed();
+                return Err(t!("terminal write failed: writer stopped"));
+            }
+            return Ok(true);
+        }
+        if self.host.is_some() {
+            // Remote sessions cannot have suggestions in Pass 2.
+            return Ok(false);
+        }
+        probe_lock(&self.integration).begin_write(UserInputKind::Unsafe, bytes);
+        self.unsent.extend_from_slice(bytes);
+        lock(&self.parser).process(bytes);
+        self.dirty.store(true, Ordering::Relaxed);
+        Ok(true)
     }
 
     pub fn tick_probe(&self, now: Instant) {
@@ -4475,6 +4747,354 @@ mod probe_tests {
         }
     }
 
+    fn reported_suggestion_session(redisplay: bool) -> (DataDir, TermSession) {
+        let (dir, mut state, token) = ready_state();
+        let store = state.history.clone().unwrap();
+        store.seed_for_test(&["echo hello"]);
+        let now = Instant::now();
+        let item = state.input(UserInputKind::SafeEdit, true, now).unwrap();
+        assert!(state.admit_probe(item, now));
+        let mut session = TermSession::detached("reported", Path::new("/workspace"), (4, 20));
+        session.integration = Arc::new(Mutex::new(state));
+        lock(&session.parser).process(b"$ ");
+        let wire = frame(&IntegrationEvent::Report(LineReport {
+            token,
+            prompt_epoch: 1,
+            sequence: 17,
+            cursor: "echo h".len(),
+            line: "echo h".into(),
+            cwd: "/workspace".into(),
+            privacy: Privacy::Eligible,
+        }));
+        let _ = process_shell_output(
+            &session.parser,
+            &session.sync,
+            &session.integration,
+            &wire,
+            now,
+        );
+        if redisplay {
+            let _ = process_shell_output(
+                &session.parser,
+                &session.sync,
+                &session.integration,
+                b"\r\x1b[2K$ echo h",
+                now,
+            );
+        }
+        (dir, session)
+    }
+
+    #[test]
+    fn report_waits_for_redisplay_before_the_ghost_is_presented() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, session) = reported_suggestion_session(false);
+        assert!(session
+            .screen_with_suggestion((4, 20), |_, suggestion| suggestion)
+            .is_none());
+        let _ = process_shell_output(
+            &session.parser,
+            &session.sync,
+            &session.integration,
+            b"\r\x1b[2K$ echo h",
+            Instant::now(),
+        );
+        let ghost = session
+            .screen_with_suggestion((4, 20), |_, suggestion| suggestion)
+            .unwrap();
+        assert_eq!(ghost.cursor, (0, 8));
+        assert_eq!(ghost.shown, "ello");
+    }
+
+    #[test]
+    fn output_cannot_land_between_suggestion_capture_and_composition() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, session) = reported_suggestion_session(true);
+        let parser = Arc::clone(&session.parser);
+        let sync = Arc::clone(&session.sync);
+        let integration = Arc::clone(&session.integration);
+        let mut worker = None;
+        let captured = session.screen_with_suggestion((4, 20), |_, suggestion| {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            worker = Some(std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                process_shell_output(&parser, &sync, &integration, b"notice", Instant::now());
+            }));
+            started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            suggestion
+        });
+        assert_eq!(captured.unwrap().shown, "ello");
+        worker.unwrap().join().unwrap();
+        assert!(session
+            .screen_with_suggestion((4, 20), |_, suggestion| suggestion)
+            .is_none());
+    }
+
+    #[test]
+    fn presentation_changes_hide_without_destroying_a_restorable_snapshot() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for output in [
+            b"notice".as_slice(),
+            b"\r\x1b[2Knotice".as_slice(),
+            b"\x1b[3D".as_slice(),
+        ] {
+            let (_dir, mut session) = reported_suggestion_session(true);
+            let displayed = session
+                .screen_with_suggestion((4, 20), |_, suggestion| suggestion)
+                .unwrap();
+            let _ = process_shell_output(
+                &session.parser,
+                &session.sync,
+                &session.integration,
+                output,
+                Instant::now(),
+            );
+            assert!(!session.accept_suggestion(&displayed).unwrap());
+            assert!(session.unsent().is_empty());
+            let _ = process_shell_output(
+                &session.parser,
+                &session.sync,
+                &session.integration,
+                b"\r\x1b[2K$ echo h",
+                Instant::now(),
+            );
+            assert_eq!(
+                session
+                    .screen_with_suggestion((4, 20), |_, suggestion| suggestion)
+                    .unwrap()
+                    .shown,
+                "ello"
+            );
+        }
+    }
+
+    #[test]
+    fn presentation_changes_forward_right_and_end_natively() {
+        use ratatui::buffer::Buffer;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::layout::Rect;
+        use robotou_core::{Ctx, Pane};
+
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for output in [
+            b"notice".as_slice(),
+            b"\r\x1b[2Knotice".as_slice(),
+            b"\x1b[3D".as_slice(),
+        ] {
+            for code in [KeyCode::Right, KeyCode::End] {
+                let (_dir, session) = reported_suggestion_session(true);
+                let mut pane = crate::TerminalPane::new_detached();
+                pane.sessions.push(session);
+                pane.active = 0;
+                let area = Rect::new(0, 0, 20, 5);
+                pane.render(area, &mut Buffer::empty(area), true, &mut Vec::new());
+                assert!(pane.displayed_suggestion.is_some());
+                let session = &pane.sessions[0];
+                let _ = process_shell_output(
+                    &session.parser,
+                    &session.sync,
+                    &session.integration,
+                    output,
+                    Instant::now(),
+                );
+                pane.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &mut Ctx::new());
+                let native = if code == KeyCode::Right {
+                    b"\x1b[C".as_slice()
+                } else {
+                    b"\x1b[F".as_slice()
+                };
+                assert!(pane.pending_writes().starts_with(native));
+                assert!(!pane
+                    .pending_writes()
+                    .windows(4)
+                    .any(|bytes| bytes == b"ello"));
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_reported_lines_require_real_wrap_boundaries_and_visible_start() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        let (_dir, state) = state_with_suggestion("abcdefgh", 8, &["abcdefghij"]);
+        let mut wrapped = TermSession::detached("wrapped", Path::new("/workspace"), (3, 6));
+        wrapped.integration = Arc::new(Mutex::new(state));
+        lock(&wrapped.parser).process(b"abcdefgh");
+        let ghost = wrapped
+            .screen_with_suggestion((3, 6), |_, suggestion| suggestion)
+            .unwrap();
+        assert_eq!(ghost.cursor, (1, 2));
+        assert_eq!(ghost.shown, "ij");
+
+        let (_dir, state) = state_with_suggestion("abcdef gh", "abcdef gh".len(), &["abcdef ghij"]);
+        let mut nonwrapped = TermSession::detached("nonwrapped", Path::new("/workspace"), (3, 6));
+        nonwrapped.integration = Arc::new(Mutex::new(state));
+        lock(&nonwrapped.parser).process(b"abcdef\r\n gh");
+        assert!(nonwrapped
+            .screen_with_suggestion((3, 6), |_, suggestion| suggestion)
+            .is_none());
+
+        let (_dir, state) =
+            state_with_suggestion("abcdefghijklm", "abcdefghijklm".len(), &["abcdefghijklmn"]);
+        let mut above = TermSession::detached("above", Path::new("/workspace"), (2, 6));
+        above.integration = Arc::new(Mutex::new(state));
+        lock(&above.parser).process(b"abcdefghijklm");
+        assert!(above
+            .screen_with_suggestion((2, 6), |_, suggestion| suggestion)
+            .is_none());
+    }
+
+    #[test]
+    fn agreement_handles_combining_wrap_prompt_repetition_and_transformed_text() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        let combining = "printf e\u{301}";
+        let (_dir, state) =
+            state_with_suggestion(combining, combining.len(), &["printf e\u{301}x"]);
+        let mut session = TermSession::detached("combining", Path::new("/workspace"), (2, 20));
+        session.integration = Arc::new(Mutex::new(state));
+        lock(&session.parser).process(combining.as_bytes());
+        assert_eq!(
+            session
+                .screen_with_suggestion((2, 20), |_, suggestion| suggestion)
+                .unwrap()
+                .shown,
+            "x"
+        );
+
+        let (_dir, state) = state_with_suggestion("abcdefg", 7, &["abcdefgh"]);
+        let mut session = TermSession::detached("column-zero", Path::new("/workspace"), (2, 6));
+        session.integration = Arc::new(Mutex::new(state));
+        lock(&session.parser).process(b"abcdefg");
+        let ghost = session
+            .screen_with_suggestion((2, 6), |_, suggestion| suggestion)
+            .unwrap();
+        assert_eq!(ghost.cursor, (1, 1));
+        assert_eq!(ghost.shown, "h");
+
+        let (_dir, state) = state_with_suggestion("echo hi", 7, &["echo hi there"]);
+        let mut session = TermSession::detached("repeated-tail", Path::new("/workspace"), (2, 30));
+        session.integration = Arc::new(Mutex::new(state));
+        lock(&session.parser).process(b"echo hi echo hi");
+        assert_eq!(
+            session
+                .screen_with_suggestion((2, 30), |_, suggestion| suggestion)
+                .unwrap()
+                .shown,
+            " there"
+        );
+
+        let (_dir, mut state, token) = ready_state();
+        state
+            .history
+            .as_ref()
+            .unwrap()
+            .seed_for_test(&["echo \tthere"]);
+        let now = Instant::now();
+        let item = state.input(UserInputKind::SafeEdit, true, now).unwrap();
+        assert!(state.admit_probe(item, now));
+        let parser = Mutex::new(new_parser((2, 30)));
+        lock(&parser).process(b"echo     ");
+        let integration = Mutex::new(state);
+        let report = frame(&IntegrationEvent::Report(LineReport {
+            token,
+            prompt_epoch: 1,
+            sequence: 41,
+            cursor: "echo \t".len(),
+            line: "echo \t".into(),
+            cwd: "/workspace".into(),
+            privacy: Privacy::Eligible,
+        }));
+        let sync = Mutex::new(SyncStream::default());
+        let _ = process_shell_output(&parser, &sync, &integration, &report, now);
+        assert!(probe_lock(&integration).snapshot.is_none());
+        let state = probe_lock(&integration);
+        let parser = lock(&parser);
+        assert!(displayed_suggestion(&state, parser.screen(), (2, 30)).is_none());
+    }
+
+    #[test]
+    fn ghost_composition_uses_only_blank_complete_screen_cells() {
+        use ratatui::buffer::{Buffer, CellDiffOption};
+        use ratatui::layout::Rect;
+
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        let (_dir, state) = state_with_suggestion("a中", "a中".len(), &["a中x"]);
+        let mut wide_before = TermSession::detached("wide", Path::new("/workspace"), (1, 8));
+        wide_before.integration = Arc::new(Mutex::new(state));
+        lock(&wide_before.parser).process("a中".as_bytes());
+        let area = Rect::new(0, 0, 8, 1);
+        let mut base = Buffer::empty(area);
+        let mut overlay = Buffer::empty(area);
+        wide_before.screen_with_suggestion((1, 8), |screen, suggestion| {
+            crate::view::draw_screen(area, &mut base, screen, true, None);
+            crate::view::draw_screen(area, &mut overlay, screen, true, None);
+            let ghost = suggestion.unwrap();
+            crate::view::draw_ghost(area, &mut overlay, ghost.cursor, &ghost.shown);
+        });
+        assert_eq!(overlay[(1, 0)].symbol(), "中");
+        assert_eq!(overlay[(2, 0)].diff_option, CellDiffOption::Skip);
+        assert_eq!(overlay[(3, 0)].symbol(), "x");
+        assert!(base
+            .diff(&overlay)
+            .iter()
+            .all(|(x, _, _)| *x != 1 && *x != 2));
+
+        let (_dir, state) = state_with_suggestion("a", 1, &["ax"]);
+        let mut continuation =
+            TermSession::detached("continuation", Path::new("/workspace"), (1, 8));
+        continuation.integration = Arc::new(Mutex::new(state));
+        lock(&continuation.parser).process("a中\x1b[3G".as_bytes());
+        let mut continuation_base = Buffer::empty(area);
+        let mut continuation_overlay = Buffer::empty(area);
+        continuation.screen_with_suggestion((1, 8), |screen, suggestion| {
+            crate::view::draw_screen(area, &mut continuation_base, screen, true, None);
+            crate::view::draw_screen(area, &mut continuation_overlay, screen, true, None);
+            assert!(suggestion.is_none());
+        });
+        assert!(continuation_base.diff(&continuation_overlay).is_empty());
+        assert_eq!(continuation_overlay[(1, 0)].symbol(), "中");
+        assert_eq!(
+            continuation_overlay[(2, 0)].diff_option,
+            CellDiffOption::Skip
+        );
+
+        let (_dir, state) = state_with_suggestion("echo h", 6, &["echo hello"]);
+        let mut occupied = TermSession::detached("occupied", Path::new("/workspace"), (1, 12));
+        occupied.integration = Arc::new(Mutex::new(state));
+        lock(&occupied.parser).process(b"echo h\x1b[9GZ\x1b[7G");
+        assert_eq!(
+            occupied
+                .screen_with_suggestion((1, 12), |_, suggestion| suggestion)
+                .unwrap()
+                .shown,
+            "el"
+        );
+
+        let (_dir, state) = state_with_suggestion("echo h", 6, &["echo hello"]);
+        let mut last = TermSession::detached("last", Path::new("/workspace"), (1, 6));
+        last.integration = Arc::new(Mutex::new(state));
+        lock(&last.parser).process(b"echo h");
+        assert!(last
+            .screen_with_suggestion((1, 6), |_, suggestion| suggestion)
+            .is_none());
+    }
+
     #[test]
     fn separately_delivered_prompt_end_after_ready_keeps_the_prompt_clean() {
         let _policy = crate::history::TEST_POLICY_LOCK
@@ -5004,5 +5624,676 @@ mod probe_tests {
         state.set_focused(true);
         state.prompt_end();
         assert!(state.eligible_epoch().is_none());
+    }
+
+    fn state_with_suggestion(
+        prefix: &str,
+        cursor: usize,
+        entries: &[&str],
+    ) -> (DataDir, ProbeState) {
+        let (dir, mut state, _) = ready_state();
+        let store = state.history.clone().unwrap();
+        store.seed_for_test(entries);
+        state.snapshot = Some(Snapshot {
+            epoch: 1,
+            sequence: 9,
+            revision: state.revision,
+            cursor,
+            line: prefix.to_string(),
+            eligible: true,
+            store_generation: store.generation(),
+            disk_generation: store.disk_generation(),
+            store,
+        });
+        (dir, state)
+    }
+
+    #[test]
+    fn suggestion_is_the_newest_exact_extension_of_a_current_eol_report() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, state) = state_with_suggestion(
+            "echo h",
+            "echo h".len(),
+            &["echo hello", "echo hi", "Echo hello"],
+        );
+        assert_eq!(
+            state.suggestion().map(|(_, _, suffix)| suffix),
+            Some("ello".into())
+        );
+
+        let (_dir, midline) = state_with_suggestion("echo h", 4, &["echo hello"]);
+        assert!(midline.suggestion().is_none());
+        let (_dir, missing) = state_with_suggestion("echo z", "echo z".len(), &["echo hello"]);
+        assert!(missing.suggestion().is_none());
+    }
+
+    #[test]
+    fn live_exclusions_skip_stale_ring_entries_for_draw_and_acceptance() {
+        use ratatui::buffer::Buffer;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::layout::Rect;
+        use robotou_core::{Ctx, Pane};
+
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        crate::history::configure_policy(true, Vec::new()).unwrap();
+        crate::history::wait_service();
+        let (dir, mut state, token) = ready_state();
+        let store = state.history.clone().unwrap();
+        assert!(store.commit(
+            "echo disk-marker".into(),
+            store.generation(),
+            store.disk_generation()
+        ));
+        crate::history::wait_service();
+        store.seed_for_test(&["echo hidden", "echo hello"]);
+
+        let lock_path = store.path().with_extension("lock");
+        let lock_file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)
+            .unwrap();
+        lock_file.lock().unwrap();
+        crate::history::configure_policy(true, vec!["echo hidden".into()]).unwrap();
+
+        let now = Instant::now();
+        let item = state.input(UserInputKind::SafeEdit, true, now).unwrap();
+        assert!(state.admit_probe(item, now));
+        let mut session = TermSession::detached("live-policy", Path::new("/workspace"), (3, 20));
+        session.integration = Arc::new(Mutex::new(state));
+        lock(&session.parser).process(b"\r\x1b[2K$ echo h");
+        let report = frame(&IntegrationEvent::Report(LineReport {
+            token,
+            prompt_epoch: 1,
+            sequence: 31,
+            cursor: "echo h".len(),
+            line: "echo h".into(),
+            cwd: "/workspace".into(),
+            privacy: Privacy::Eligible,
+        }));
+        let _ = process_shell_output(
+            &session.parser,
+            &session.sync,
+            &session.integration,
+            &report,
+            now,
+        );
+        let mut pane = crate::TerminalPane::new_detached();
+        pane.sessions.push(session);
+        pane.active = 0;
+        pane.assistance_focused = true;
+        let area = Rect::new(0, 0, 20, 4);
+        let mut buf = Buffer::empty(area);
+        pane.render(area, &mut buf, true, &mut Vec::new());
+        assert_eq!(buf[(8, 1)].symbol(), "e");
+        assert_eq!(pane.displayed_suggestion.as_ref().unwrap().1.suffix, "ello");
+
+        pane.handle_key(
+            KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            &mut Ctx::new(),
+        );
+        assert_eq!(pane.pending_writes(), b"ello");
+
+        lock_file.unlock().unwrap();
+        crate::history::configure_policy(true, Vec::new()).unwrap();
+        crate::history::wait_service();
+        drop(dir);
+    }
+
+    #[test]
+    fn stale_suspended_and_disabled_snapshots_have_no_suggestion() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut stale) = state_with_suggestion("echo h", "echo h".len(), &["echo hello"]);
+        let _ = stale.input(UserInputKind::SafeEdit, true, Instant::now());
+        assert!(stale.suggestion().is_none());
+
+        let (_dir, mut suspended) =
+            state_with_suggestion("echo h", "echo h".len(), &["echo hello"]);
+        suspended.suspend(false);
+        assert!(suspended.suggestion().is_none());
+
+        let (_dir, mut disabled) = state_with_suggestion("echo h", "echo h".len(), &["echo hello"]);
+        disabled.enabled = false;
+        assert!(disabled.suggestion().is_none());
+    }
+
+    fn suggestion_pane() -> (DataDir, crate::TerminalPane) {
+        let (dir, state) = state_with_suggestion("echo h", "echo h".len(), &["echo hello"]);
+        let mut session = TermSession::detached("test", Path::new("/workspace"), (3, 20));
+        session.integration = Arc::new(Mutex::new(state));
+        lock(&session.parser).process(b"\x1b[31m$ \x1b[0mecho h");
+        let mut pane = crate::TerminalPane::new_detached();
+        pane.size = (3, 20);
+        pane.sessions.push(session);
+        pane.active = 0;
+        pane.assistance_focused = true;
+        (dir, pane)
+    }
+
+    #[test]
+    fn right_and_end_accept_only_the_suffix_as_ordinary_input() {
+        use ratatui::buffer::Buffer;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::layout::Rect;
+        use ratatui::style::{Color, Modifier};
+        use robotou_core::{Ctx, Handled, Pane};
+
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for code in [KeyCode::Right, KeyCode::End] {
+            let (_dir, mut pane) = suggestion_pane();
+            let area = Rect::new(0, 0, 20, 4);
+            let mut buf = Buffer::empty(area);
+            pane.render(area, &mut buf, true, &mut Vec::new());
+            assert_eq!(buf[(8, 1)].symbol(), "e", "grey suffix was not drawn");
+            assert_eq!(buf[(8, 1)].fg, Color::DarkGray);
+            assert!(
+                !buf[(8, 1)].modifier.contains(Modifier::DIM),
+                "the cursor cell"
+            );
+            assert!(buf[(8, 1)].modifier.contains(Modifier::REVERSED));
+            assert!(buf[(9, 1)].modifier.contains(Modifier::DIM));
+
+            let mut ctx = Ctx::new();
+            assert_eq!(
+                pane.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &mut ctx),
+                Handled::Yes
+            );
+            assert_eq!(pane.pending_writes(), b"ello");
+            assert!(!pane.pending_writes().contains(&b'\r'));
+            assert!(pane.sessions[0].current_suggestion().is_none());
+            assert!(ctx.is_empty());
+        }
+    }
+
+    #[test]
+    fn composed_suggestion_keeps_the_terminal_caret_at_the_cursor_cell() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::{Position, Rect};
+        use robotou_core::Pane;
+
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut pane) = suggestion_pane();
+        let area = Rect::new(0, 0, 20, 4);
+        let mut buf = Buffer::empty(area);
+        pane.render(area, &mut buf, true, &mut Vec::new());
+        assert_eq!(
+            robotou_core::caret::take(&mut buf, area),
+            Some(Position::new(8, 1))
+        );
+        assert_eq!(buf[(8, 1)].symbol(), "e");
+    }
+
+    #[test]
+    fn a_suggestion_starting_with_the_caret_bar_glyph_stays_visible_after_caret_extraction() {
+        use ratatui::buffer::Buffer;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::layout::{Position, Rect};
+        use robotou_core::{Ctx, Handled, Pane};
+
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (dir, state) = state_with_suggestion("echo ", "echo ".len(), &["echo \u{258f}x"]);
+        let mut session = TermSession::detached("test", Path::new("/workspace"), (3, 20));
+        session.integration = Arc::new(Mutex::new(state));
+        lock(&session.parser).process(b"$ echo ");
+        let mut pane = crate::TerminalPane::new_detached();
+        pane.size = (3, 20);
+        pane.sessions.push(session);
+        pane.active = 0;
+        pane.assistance_focused = true;
+
+        let area = Rect::new(0, 0, 20, 4);
+        let mut buf = Buffer::empty(area);
+        pane.render(area, &mut buf, true, &mut Vec::new());
+        assert_eq!(
+            robotou_core::caret::take(&mut buf, area),
+            Some(Position::new(7, 1))
+        );
+        assert_eq!(
+            buf[(7, 1)].symbol(),
+            "\u{258f}",
+            "the suffix's first character was erased"
+        );
+        assert_eq!(buf[(8, 1)].symbol(), "x");
+
+        let mut ctx = Ctx::new();
+        assert_eq!(
+            pane.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), &mut ctx),
+            Handled::Yes
+        );
+        assert_eq!(pane.pending_writes(), "\u{258f}x".as_bytes());
+        drop(dir);
+    }
+
+    #[test]
+    fn accepted_robotou_text_is_unsafe_and_does_not_schedule_a_followup_probe() {
+        use robotou_core::Pane;
+
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut pane) = suggestion_pane();
+        let area = ratatui::layout::Rect::new(0, 0, 20, 4);
+        pane.render(
+            area,
+            &mut ratatui::buffer::Buffer::empty(area),
+            true,
+            &mut Vec::new(),
+        );
+        let displayed = pane.displayed_suggestion.as_ref().unwrap().1.clone();
+        assert!(pane.sessions[0].accept_suggestion(&displayed).unwrap());
+        let state = probe_lock(&pane.sessions[0].integration);
+        assert!(state.snapshot.is_none());
+        assert!(state.scheduled.is_none());
+        assert!(state.outstanding.is_none());
+        assert!(state.eligible_epoch().is_none());
+    }
+
+    #[test]
+    fn report_after_last_draw_is_not_accepted_before_it_is_displayed() {
+        use ratatui::buffer::Buffer;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::layout::Rect;
+        use robotou_core::{Ctx, Pane};
+
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (dir, mut state, token) = ready_state();
+        state
+            .history
+            .as_ref()
+            .unwrap()
+            .seed_for_test(&["echo hello"]);
+        let now = Instant::now();
+        let item = state.input(UserInputKind::SafeEdit, true, now).unwrap();
+        assert!(state.admit_probe(item, now));
+        let mut session = TermSession::detached("reported", Path::new("/workspace"), (3, 20));
+        session.integration = Arc::new(Mutex::new(state));
+        lock(&session.parser).process(b"\r\x1b[2K$ echo h");
+        let mut pane = crate::TerminalPane::new_detached();
+        pane.sessions.push(session);
+        pane.active = 0;
+        pane.assistance_focused = true;
+        let area = Rect::new(0, 0, 20, 4);
+        pane.render(area, &mut Buffer::empty(area), true, &mut Vec::new());
+        assert!(pane.displayed_suggestion.is_none());
+
+        let report = frame(&IntegrationEvent::Report(LineReport {
+            token,
+            prompt_epoch: 1,
+            sequence: 23,
+            cursor: "echo h".len(),
+            line: "echo h".into(),
+            cwd: "/workspace".into(),
+            privacy: Privacy::Eligible,
+        }));
+        let session = &pane.sessions[0];
+        let _ = process_shell_output(
+            &session.parser,
+            &session.sync,
+            &session.integration,
+            &report,
+            now,
+        );
+        pane.handle_key(
+            KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            &mut Ctx::new(),
+        );
+        assert!(pane.pending_writes().starts_with(b"\x1b[F"));
+        assert!(!pane
+            .pending_writes()
+            .windows(4)
+            .any(|bytes| bytes == b"ello"));
+        drop(dir);
+    }
+
+    #[test]
+    fn ring_replacement_after_draw_forwards_the_original_key() {
+        use ratatui::buffer::Buffer;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::layout::Rect;
+        use robotou_core::{Ctx, Pane};
+
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut pane) = suggestion_pane();
+        let area = Rect::new(0, 0, 20, 4);
+        pane.render(area, &mut Buffer::empty(area), true, &mut Vec::new());
+        let store = probe_lock(&pane.sessions[0].integration)
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .store
+            .clone();
+        store.seed_for_test(&["echo howdy"]);
+
+        pane.handle_key(
+            KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            &mut Ctx::new(),
+        );
+        assert!(pane.pending_writes().starts_with(b"\x1b[F"));
+        assert!(!pane
+            .pending_writes()
+            .windows(4)
+            .any(|bytes| bytes == b"ello"));
+        assert!(!pane
+            .pending_writes()
+            .windows(4)
+            .any(|bytes| bytes == b"owdy"));
+    }
+
+    #[test]
+    fn unicode_suggestion_acceptance_keeps_the_exact_utf8_suffix() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, state) = state_with_suggestion("echo ", "echo ".len(), &["echo 中e\u{0301}😀"]);
+        let mut session = TermSession::detached("unicode", Path::new("/workspace"), (3, 20));
+        session.integration = Arc::new(Mutex::new(state));
+        lock(&session.parser).process(b"echo ");
+        let displayed = session
+            .screen_with_suggestion((3, 20), |_, suggestion| suggestion)
+            .unwrap();
+        assert_eq!(displayed.suffix, "中e\u{0301}😀");
+        assert!(session.accept_suggestion(&displayed).unwrap());
+        assert_eq!(session.unsent(), displayed.suffix.as_bytes());
+    }
+
+    #[test]
+    fn absent_suggestions_forward_right_and_end_natively() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use robotou_core::{Ctx, Pane};
+
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for code in [KeyCode::Right, KeyCode::End] {
+            let (_dir, mut pane) = suggestion_pane();
+            probe_lock(&pane.sessions[0].integration).snapshot = None;
+            let mut ctx = Ctx::new();
+            pane.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &mut ctx);
+            let native = if code == KeyCode::Right {
+                b"\x1b[C".as_slice()
+            } else {
+                b"\x1b[F"
+            };
+            let mut expected = native.to_vec();
+            expected.extend_from_slice(REPORT_PROBE);
+            assert_eq!(pane.pending_writes(), expected);
+        }
+    }
+
+    #[test]
+    fn every_ineligible_snapshot_draws_nothing_and_forwards_both_keys() {
+        use ratatui::buffer::Buffer;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::layout::Rect;
+        use ratatui::style::Color;
+        use robotou_core::{Ctx, Pane};
+
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for condition in ["midline", "missing", "stale", "suspended", "off"] {
+            for code in [KeyCode::Right, KeyCode::End] {
+                let (_dir, mut pane) = suggestion_pane();
+                {
+                    let mut state = probe_lock(&pane.sessions[0].integration);
+                    match condition {
+                        "midline" => state.snapshot.as_mut().unwrap().cursor = 2,
+                        "missing" => state.snapshot.as_mut().unwrap().line = "echo z".into(),
+                        "stale" => {
+                            let _ = state.input(UserInputKind::SafeEdit, true, Instant::now());
+                        }
+                        "suspended" => state.suspend(false),
+                        "off" => state.enabled = false,
+                        _ => unreachable!(),
+                    }
+                }
+                let area = Rect::new(0, 0, 20, 4);
+                let mut buf = Buffer::empty(area);
+                pane.render(area, &mut buf, true, &mut Vec::new());
+                assert_ne!(buf[(8, 1)].fg, Color::DarkGray, "{condition}");
+
+                let mut ctx = Ctx::new();
+                pane.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &mut ctx);
+                let native = if code == KeyCode::Right {
+                    b"\x1b[C".as_slice()
+                } else {
+                    b"\x1b[F"
+                };
+                assert!(
+                    pane.pending_writes().starts_with(native),
+                    "{condition}: {code:?}"
+                );
+                assert!(!pane
+                    .pending_writes()
+                    .windows(b"ello".len())
+                    .any(|bytes| bytes == b"ello"));
+            }
+        }
+    }
+
+    #[test]
+    fn selection_scrollback_hidden_cursor_and_application_mode_hide_the_ghost() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use robotou_core::{Ctx, Pane};
+
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        let area = ratatui::layout::Rect::new(0, 0, 20, 4);
+        let (_dir, mut selected) = suggestion_pane();
+        selected.selection = Some(crate::selection::Selection::at((0, 0)));
+        selected.render(
+            area,
+            &mut ratatui::buffer::Buffer::empty(area),
+            true,
+            &mut Vec::new(),
+        );
+        assert!(selected.displayed_suggestion.is_none());
+
+        let (_dir, mut scrolled) = suggestion_pane();
+        {
+            let mut parser = lock(&scrolled.sessions[0].parser);
+            parser.process(b"\r\n1\r\n2\r\n3\r\n4");
+            parser.screen_mut().set_scrollback(1);
+        }
+        scrolled.render(
+            area,
+            &mut ratatui::buffer::Buffer::empty(area),
+            true,
+            &mut Vec::new(),
+        );
+        assert!(scrolled.displayed_suggestion.is_none());
+
+        let (_dir, mut hidden) = suggestion_pane();
+        lock(&hidden.sessions[0].parser).process(b"\x1b[?25l");
+        hidden.render(
+            area,
+            &mut ratatui::buffer::Buffer::empty(area),
+            true,
+            &mut Vec::new(),
+        );
+        assert!(hidden.displayed_suggestion.is_none());
+
+        for code in [KeyCode::Right, KeyCode::End] {
+            let (_dir, mut application) = suggestion_pane();
+            {
+                let mut state = probe_lock(&application.sessions[0].integration);
+                state.application_cursor = true;
+                state.snapshot = None;
+            }
+            lock(&application.sessions[0].parser).process(b"\x1b[?1h");
+            let mut ctx = Ctx::new();
+            application.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &mut ctx);
+            assert_eq!(
+                application.pending_writes(),
+                if code == KeyCode::Right {
+                    b"\x1bOC".as_slice()
+                } else {
+                    b"\x1bOF"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn tab_is_never_intercepted_when_a_suggestion_is_visible() {
+        use ratatui::buffer::Buffer;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::layout::Rect;
+        use robotou_core::{Ctx, Pane};
+
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut pane) = suggestion_pane();
+        let area = Rect::new(0, 0, 20, 4);
+        pane.render(area, &mut Buffer::empty(area), true, &mut Vec::new());
+        assert!(pane.displayed_suggestion.is_some());
+        let mut ctx = Ctx::new();
+        pane.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut ctx);
+        assert_eq!(pane.pending_writes(), b"\t");
+        assert!(!pane
+            .pending_writes()
+            .windows(b"ello".len())
+            .any(|bytes| bytes == b"ello"));
+    }
+
+    struct ReportingWriter(std::sync::mpsc::Sender<Vec<u8>>);
+
+    impl Write for ReportingWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.send(bytes.to_vec()).unwrap();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn kept_transport_accepts_the_displayed_suffix_through_its_relay_writer() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use robotou_core::{Ctx, Pane};
+
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, mut pane) = suggestion_pane();
+        let (written_tx, written_rx) = std::sync::mpsc::channel();
+        let input = spawn_local_writer(
+            Box::new(ReportingWriter(written_tx)),
+            Arc::clone(&pane.sessions[0].integration),
+            ProbeTransport::Kept(unavailable_kept_transport()),
+        );
+        pane.sessions[0].test_input = Some(input);
+        pane.sessions[0].kept = Some("kept-fixture".into());
+        let area = ratatui::layout::Rect::new(0, 0, 20, 4);
+        pane.render(
+            area,
+            &mut ratatui::buffer::Buffer::empty(area),
+            true,
+            &mut Vec::new(),
+        );
+        pane.handle_key(
+            KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            &mut Ctx::new(),
+        );
+        assert_eq!(
+            written_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            b"ello"
+        );
+    }
+
+    struct FailFirstWriter {
+        first: bool,
+        delivered: Arc<Mutex<Vec<u8>>>,
+        completed: std::sync::mpsc::Sender<bool>,
+    }
+
+    impl Write for FailFirstWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.first {
+                self.first = false;
+                self.completed.send(false).unwrap();
+                return Err(std::io::Error::other("fixture failure"));
+            }
+            self.delivered.lock().unwrap().extend_from_slice(bytes);
+            self.completed.send(true).unwrap();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn accept_suggestion_failure_suspends_and_preserves_later_user_bytes() {
+        let _policy = crate::history::TEST_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_dir, state) = state_with_suggestion("echo h", "echo h".len(), &["echo hello"]);
+        let mut session = TermSession::detached("failure", Path::new("/workspace"), (3, 20));
+        session.integration = Arc::new(Mutex::new(state));
+        lock(&session.parser).process(b"echo h");
+        let displayed = session
+            .screen_with_suggestion((3, 20), |_, suggestion| suggestion)
+            .unwrap();
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let (completed_tx, completed_rx) = std::sync::mpsc::channel();
+        session.test_input = Some(spawn_local_writer(
+            Box::new(FailFirstWriter {
+                first: true,
+                delivered: Arc::clone(&delivered),
+                completed: completed_tx,
+            }),
+            Arc::clone(&session.integration),
+            ProbeTransport::Direct,
+        ));
+
+        assert!(session.accept_suggestion(&displayed).unwrap());
+        assert!(!completed_rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        let (barrier_tx, barrier_rx) = std::sync::mpsc::channel();
+        session
+            .test_input
+            .as_ref()
+            .unwrap()
+            .send(LocalWrite::Barrier(barrier_tx))
+            .unwrap();
+        barrier_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(probe_lock(&session.integration).write_failed);
+        session
+            .write_user(b"later", UserInputKind::Unsafe, false)
+            .unwrap();
+        assert!(completed_rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        let (barrier_tx, barrier_rx) = std::sync::mpsc::channel();
+        session
+            .test_input
+            .as_ref()
+            .unwrap()
+            .send(LocalWrite::Barrier(barrier_tx))
+            .unwrap();
+        barrier_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(&*delivered.lock().unwrap(), b"later");
     }
 }

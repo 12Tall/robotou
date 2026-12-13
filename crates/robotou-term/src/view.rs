@@ -9,6 +9,109 @@ use ratatui::widgets::{Paragraph, Widget};
 use crate::keys::map_color;
 use crate::selection::Selection;
 
+fn is_cluster_extension(c: char) -> bool {
+    c == '\u{200d}'
+        || matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}')
+        || char_width(c) == 0
+}
+
+fn is_regional_indicator(c: char) -> bool {
+    matches!(c, '\u{1f1e6}'..='\u{1f1ff}')
+}
+
+pub(crate) fn clusters(text: &str) -> Vec<&str> {
+    let mut starts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+    starts.push(text.len());
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at + 1 < starts.len() {
+        let start = starts[at];
+        let first = text[start..].chars().next().expect("character boundary");
+        at += 1;
+        if is_regional_indicator(first) && at + 1 < starts.len() {
+            let next = text[starts[at]..]
+                .chars()
+                .next()
+                .expect("character boundary");
+            at += usize::from(is_regional_indicator(next));
+        }
+        let mut join_next = false;
+        while at + 1 < starts.len() {
+            let c = text[starts[at]..]
+                .chars()
+                .next()
+                .expect("character boundary");
+            if join_next {
+                join_next = false;
+                at += 1;
+                continue;
+            }
+            if c == '\u{200d}' {
+                join_next = true;
+                at += 1;
+                continue;
+            }
+            if is_cluster_extension(c) {
+                at += 1;
+                continue;
+            }
+            break;
+        }
+        out.push(&text[start..starts[at]]);
+    }
+    out
+}
+
+/// The complete leading clusters that fit without wrapping or splitting a wide symbol.
+pub(crate) fn ghost_slice(text: &str, available: u16) -> String {
+    let mut remaining = usize::from(available);
+    let mut out = String::new();
+    for cluster in clusters(text) {
+        let width = robotou_core::cells::width(cluster);
+        if width == 0 || width > remaining {
+            break;
+        }
+        out.push_str(cluster);
+        remaining -= width;
+    }
+    out
+}
+
+/// Draws an already validated, one-row history suffix at the cursor.
+pub(crate) fn draw_ghost(area: Rect, buf: &mut Buffer, cursor: (u16, u16), shown: &str) {
+    if cursor.0 >= area.height || cursor.1 >= area.width {
+        return;
+    }
+    let shown = ghost_slice(shown, area.width - cursor.1);
+    let style = Style::default()
+        .fg(Color::DarkGray)
+        .add_modifier(Modifier::DIM);
+    let mut col = cursor.1;
+    for cluster in clusters(&shown) {
+        let width = robotou_core::cells::width(cluster) as u16;
+        let Some(lead) = buf.cell_mut((area.x + col, area.y + cursor.0)) else {
+            break;
+        };
+        // The cursor cell keeps the caret, and is not dimmed: the app puts the real cursor there.
+        let cursor_style = (col == cursor.1).then(|| {
+            style
+                .remove_modifier(Modifier::DIM)
+                .add_modifier(robotou_core::caret::mark() | Modifier::REVERSED)
+        });
+        lead.reset();
+        lead.set_symbol(cluster)
+            .set_style(cursor_style.unwrap_or(style))
+            .set_diff_option(CellDiffOption::None);
+        for tail in 1..width {
+            if let Some(cell) = buf.cell_mut((area.x + col + tail, area.y + cursor.0)) {
+                cell.reset();
+                cell.set_diff_option(CellDiffOption::Skip);
+            }
+        }
+        col += width;
+    }
+}
+
 /// Draws the visible part of `screen` into `area`. When `focused` and the program has not hidden
 /// the cursor, the cursor cell is drawn reversed. The cursor is not shown while scrolled back.
 /// Selected cells are drawn reversed too.

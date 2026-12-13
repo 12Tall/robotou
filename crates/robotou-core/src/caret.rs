@@ -13,6 +13,11 @@ const MARK: Modifier = Modifier::RAPID_BLINK;
 /// The cursor after typed text, where no character is under it.
 const BAR: &str = "▏";
 
+/// Marks a cell that holds [`BAR`] only because it stands for the cursor, so that a real `▏` that
+/// the cursor happens to be on keeps its glyph when the mark is taken. Nothing else is drawn with
+/// it.
+const BAR_MARK: Modifier = Modifier::SLOW_BLINK;
+
 /// `style` for the cell the cursor is on: reversed, until the app puts the real cursor there.
 pub fn on(style: Style) -> Style {
     style.add_modifier(MARK | Modifier::REVERSED)
@@ -25,7 +30,7 @@ pub fn mark() -> Modifier {
 
 /// The cursor at the end of typed text.
 pub fn bar(style: Style) -> Span<'static> {
-    Span::styled(BAR, on(style))
+    Span::styled(BAR, on(style).add_modifier(BAR_MARK))
 }
 
 /// Whether the cursor is in `span`.
@@ -51,8 +56,11 @@ pub fn take(buf: &mut Buffer, area: Rect) -> Option<Position> {
         }
         cell.modifier.remove(MARK);
         cell.modifier.toggle(Modifier::REVERSED);
-        if cell.symbol() == BAR {
-            cell.set_symbol(" ");
+        if cell.modifier.contains(BAR_MARK) {
+            cell.modifier.remove(BAR_MARK);
+            if cell.symbol() == BAR {
+                cell.set_symbol(" ");
+            }
         }
         first = first.or(Some(at));
     }
@@ -75,5 +83,27 @@ mod tests {
         assert_eq!(buf[(2, 1)].symbol(), " ");
         assert_eq!(buf[(2, 1)].modifier, Modifier::empty());
         assert_eq!(take(&mut buf, area), None);
+    }
+
+    #[test]
+    fn a_real_bar_glyph_under_the_cursor_is_kept() {
+        let area = Rect::new(0, 0, 4, 1);
+        let mut buf = Buffer::empty(area);
+        buf.set_line(
+            0,
+            0,
+            &Line::from(Span::styled(BAR, on(Style::default()))),
+            4,
+        );
+        buf[(1, 0)]
+            .set_symbol(BAR)
+            .set_style(Style::default().add_modifier(mark()));
+        assert_eq!(take(&mut buf, area), Some(Position::new(0, 0)));
+        assert_eq!(buf[(0, 0)].symbol(), BAR, "text drawn with `on`");
+        assert_eq!(
+            buf[(1, 0)].symbol(),
+            BAR,
+            "a terminal cell drawn with `mark`"
+        );
     }
 }

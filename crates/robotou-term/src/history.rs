@@ -411,6 +411,33 @@ impl WorkspaceHistory {
         lock(&self.ring).entries.iter().cloned().collect()
     }
 
+    /// The newest live-policy-eligible entry that extends this exact, non-empty prefix.
+    pub fn newest_extension(&self, prefix: &str) -> Option<String> {
+        if prefix.is_empty() {
+            return None;
+        }
+        self.touch();
+        loop {
+            // Take the policy before the ring lock. The service can replace a ring after taking
+            // file locks, so suggestion lookup must never establish the opposite lock order.
+            let live = policy();
+            let suffix = lock(&self.ring)
+                .entries
+                .iter()
+                .find(|entry| {
+                    entry.len() > prefix.len()
+                        && entry.starts_with(prefix)
+                        && eligible_under(entry, &live)
+                })
+                .map(|entry| entry[prefix.len()..].to_string());
+            // Linearize the decision against a policy version. If policy changed while the ring
+            // was inspected, retry every candidate under the replacement policy.
+            if policy().version == live.version {
+                return suffix;
+            }
+        }
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
@@ -456,6 +483,16 @@ impl WorkspaceHistory {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_for_test(&self, entries: &[&str]) {
+        wait_service();
+        self.load_generation.fetch_add(1, Ordering::AcqRel);
+        set_ring(
+            self,
+            entries.iter().map(|entry| (*entry).to_string()).collect(),
+        );
     }
 
     fn touch(&self) {

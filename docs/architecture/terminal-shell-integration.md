@@ -100,6 +100,42 @@ whose newest native history entry exactly equals the last exported line. The ack
 text-free. The client additionally requires the same report sequence, ordinary Enter provenance,
 and observed command start.
 
+## History suffix overlay and acceptance
+
+A suggestion exists only for a current accepted report: its prompt epoch and input revision still
+match the arbiter, its byte cursor is at the end of a non-empty single line, and the prompt remains
+focused, local, editable, unsuspended and policy-enabled. The filtered workspace ring is searched
+newest first for an exact, case-sensitive byte prefix; no screen text, raw shell history or fuzzy
+match participates. The report snapshot retains the authoritative cursor offset. Host sessions and
+Windows remain suggestion-off in Pass 2; a local kept session uses the same state after its admitted
+probe report.
+
+Rendering is a ratatui-only overlay. Under one coherent parser/arbiter capture, robotou first checks
+that the visible vt100 cells ending immediately left of the cursor contain the reported edit line.
+The check walks backwards across real wrapped-row boundaries only, compares complete cell contents,
+and preserves combining marks and wide-cell continuations. A report received before Bash's
+redisplay, unrelated output, a non-wrapped boundary, or text beginning above the visible screen
+therefore draws nothing without destroying the report snapshot; a later matching redisplay can make
+it visible again.
+
+The suffix starts at the live vt100 cursor cell and uses dim dark grey styling. It is clipped at the
+body's right edge, before the first occupied screen cell, and before any wide continuation; neither
+an existing cell nor half of a wide suffix is overwritten. Combining decorations and emoji join
+sequences stay with their base. The vt100 parser and PTY are unchanged. Hidden/out-of-area cursors,
+scrollback and selection suppress the overlay, as does any stale or ineligible snapshot.
+
+Each frame records the exact full suffix it actually drew together with the report epoch, report
+sequence, input revision and history-store generation. The record is cleared by a frame without a
+suggestion and when the pane loses focus or stops being shown. Only unmodified Right and End may
+accept that recorded suffix. At the key press robotou requires the same snapshot identity, an
+identical fresh history lookup, and current screen agreement; clipped display still inserts the full
+suffix. Otherwise the original key keeps its native normal/application-cursor encoding. Successful
+acceptance invalidates the snapshot and enqueues the literal UTF-8 bytes on the existing ordered
+writer path, with no CR/LF, paste marker, shell wrapper or optimistic screen edit. A failed writer
+follows the existing suspension path without discarding later user items. Tab is never intercepted.
+Suggestions add no persistence, logging or saved-session fields; their source remains the already
+filtered history ring.
+
 ## History service and storage
 
 One lazily started process-wide service thread owns all history disk IO. User control operations use
