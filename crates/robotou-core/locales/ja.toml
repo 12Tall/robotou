@@ -23,6 +23,8 @@
 "cannot remove pane from its box" = "ボックスからペインを削除できません"
 "session name {name} is ambiguous because files differ only by letter case" = "大文字小文字だけが異なるファイルがあるため、セッション名 {name} は曖昧です"
 "session {name} is open in a running robotou" = "セッション {name} は実行中の robotou で開かれています"
+"session {name} is open in another robotou, so this one opened the folder {folder}" = "セッション {name} は別の robotou で開かれているため、フォルダー {folder} を開きました"
+"hint: use robotou --session NAME to open another session" = "ヒント: 別のセッションは robotou --session NAME で開けます"
 # Text not listed here is shown in English. Keep every {name} place of the English text.
 "hosts" = "ホスト"
 "jobs" = "ジョブ"

@@ -389,6 +389,163 @@ fn lock_path_at(data_dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
         .join(format!("{}.lock", ownership_key(name)?)))
 }
 
+/// Another running robotou owns the session's lock.
+#[derive(Debug)]
+pub(crate) struct SessionBusy {
+    name: String,
+}
+
+impl std::fmt::Display for SessionBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&t!(
+            "session {name} is open in a running robotou",
+            name = self.name
+        ))
+    }
+}
+
+impl std::error::Error for SessionBusy {}
+
+/// Whether `error` is a session lock held by another running robotou.
+pub(crate) fn is_session_busy(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<SessionBusy>().is_some()
+}
+
+/// The hint shown when the session robotou would start with is open elsewhere.
+pub(crate) fn busy_session_hint() -> String {
+    t!("hint: use robotou --session NAME to open another session")
+}
+
+/// `error` followed by [`busy_session_hint`] on its own line.
+pub(crate) fn with_busy_hint(error: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!("{error}\n{}", busy_session_hint())
+}
+
+/// How robotou was asked to start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartRequest {
+    /// No folder and no `--session`: the last session.
+    Plain,
+    /// A local folder operand or `--session`.
+    Named,
+    /// A `host:path` operand without `--session`: the current folder's session, then the host.
+    RemoteOperand,
+}
+
+/// The session the first workspace opens, already owned.
+#[derive(Debug)]
+pub(crate) struct Start {
+    pub(crate) session: String,
+    pub(crate) lock: SessionLock,
+    /// The folder to start in, when a plain start opens the current folder because another
+    /// running robotou has the last session open.
+    pub(crate) folder: Option<PathBuf>,
+    /// Said once the first workspace is open.
+    pub(crate) notice: Option<String>,
+}
+
+/// Owns the session robotou starts with. `name` is the requested session (the last one for a
+/// plain start); `cwd` is the canonical current folder. A plain start whose last session is open
+/// in another running robotou (for example parked behind that robotou's remote workspace) opens
+/// the current folder's session instead, unless `fresh` asks to reset the session.
+pub(crate) fn acquire_start(
+    request: StartRequest,
+    name: &str,
+    fresh: bool,
+    cwd: Option<PathBuf>,
+) -> anyhow::Result<Start> {
+    let data_dir =
+        robotou_core::config::data_dir().context(t!("no home directory for sessions"))?;
+    acquire_start_at(&data_dir, request, name, fresh, cwd)
+}
+
+fn acquire_start_at(
+    data_dir: &Path,
+    request: StartRequest,
+    name: &str,
+    fresh: bool,
+    cwd: Option<PathBuf>,
+) -> anyhow::Result<Start> {
+    let owned = |name: &str, lock: SessionLock| -> anyhow::Result<Start> {
+        let session = resolve_session_name_at(data_dir, name)?.unwrap_or_else(|| name.to_string());
+        Ok(Start {
+            session,
+            lock,
+            folder: None,
+            notice: None,
+        })
+    };
+    let busy = match request {
+        StartRequest::RemoteOperand => {
+            let lock =
+                SessionLock::acquire_path_with_busy_hint(name, lock_path_at(data_dir, name)?)?;
+            return owned(name, lock);
+        }
+        StartRequest::Named => {
+            return match SessionLock::acquire_at(data_dir, name) {
+                Ok(lock) => owned(name, lock),
+                Err(error) if is_session_busy(&error) => Err(with_busy_hint(error)),
+                Err(error) => Err(error),
+            };
+        }
+        StartRequest::Plain => match SessionLock::acquire_at(data_dir, name) {
+            Ok(lock) => return owned(name, lock),
+            Err(error) if is_session_busy(&error) => error,
+            Err(error) => return Err(error),
+        },
+    };
+    // Resetting a session the user did not name is not a fallback.
+    let Some(folder) = cwd.filter(|folder| !fresh && folder.is_dir()) else {
+        return Err(with_busy_hint(busy));
+    };
+    let fallback = session_for_folder(&folder);
+    if fallback.eq_ignore_ascii_case(name) {
+        return Err(with_busy_hint(busy));
+    }
+    let lock = match SessionLock::acquire_at(data_dir, &fallback) {
+        Ok(lock) => lock,
+        Err(error) if is_session_busy(&error) => return Err(with_busy_hint(busy)),
+        Err(error) => return Err(error),
+    };
+    let mut start = owned(&fallback, lock)?;
+    start.notice = Some(t!(
+        "session {name} is open in another robotou, so this one opened the folder {folder}",
+        name,
+        folder = folder.display()
+    ));
+    start.folder = Some(folder);
+    Ok(start)
+}
+
+/// Writes `last-session` each time a workspace opens, except once after a plain start opened the
+/// current folder in place of a busy last session: that session stays the one to start with.
+pub(crate) struct LastSessionMarker {
+    skip_next: bool,
+}
+
+impl LastSessionMarker {
+    pub(crate) fn new(start: &Start) -> Self {
+        Self {
+            skip_next: start.folder.is_some(),
+        }
+    }
+
+    pub(crate) fn opened(&mut self, name: &str) -> anyhow::Result<()> {
+        match data_dir() {
+            Some(data_dir) => self.opened_at(&data_dir, name),
+            None => Ok(()),
+        }
+    }
+
+    fn opened_at(&mut self, data_dir: &Path, name: &str) -> anyhow::Result<()> {
+        if std::mem::take(&mut self.skip_next) {
+            return Ok(());
+        }
+        let _registry = RegistryLock::acquire(data_dir)?;
+        set_last_session_at(&data_dir.join("last-session"), name)
+    }
+}
+
 /// The OS-backed ownership of one open session.
 #[derive(Debug)]
 pub(crate) struct SessionLock {
@@ -411,14 +568,6 @@ impl SessionLock {
     /// Owns the portable identity before selecting its current on-disk spelling.
     pub(crate) fn acquire_resolved(name: &str) -> anyhow::Result<(String, Self)> {
         let lock = Self::acquire(name)?;
-        let resolved = resolve_session_name(name)?.unwrap_or_else(|| name.to_string());
-        Ok((resolved, lock))
-    }
-
-    /// Acquires the current folder before a direct remote operand. Its accepted limitation is
-    /// explained with the named-session form that avoids sharing that folder session.
-    pub(crate) fn acquire_resolved_for_remote_start(name: &str) -> anyhow::Result<(String, Self)> {
-        let lock = Self::acquire_path_with_busy_hint(name, lock_path(name)?)?;
         let resolved = resolve_session_name(name)?.unwrap_or_else(|| name.to_string());
         Ok((resolved, lock))
     }
@@ -454,9 +603,10 @@ impl SessionLock {
                 t!("session {name} is open in a running robotou", name),
                 t!("hint: use robotou --session NAME host:path")
             ),
-            Err(TryLockError::WouldBlock) => {
-                anyhow::bail!(t!("session {name} is open in a running robotou", name))
+            Err(TryLockError::WouldBlock) => Err(SessionBusy {
+                name: name.to_string(),
             }
+            .into()),
             Err(TryLockError::Error(error)) => Err(error.into()),
         }
     }
@@ -1839,6 +1989,193 @@ fn same_folder(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A data folder with `sessions/`, and a project folder to start in.
+    fn start_fixture() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sessions")).unwrap();
+        let folder = dir.path().join("project");
+        std::fs::create_dir(&folder).unwrap();
+        (dir, folder)
+    }
+
+    fn busy_with_hint(name: &str) -> String {
+        format!(
+            "{}\n{}",
+            SessionBusy {
+                name: name.to_string()
+            },
+            busy_session_hint()
+        )
+    }
+
+    fn assert_free(data_dir: &Path, name: &str) {
+        drop(SessionLock::acquire_at(data_dir, name).unwrap());
+    }
+
+    fn assert_busy(data_dir: &Path, name: &str) {
+        assert!(is_session_busy(
+            &SessionLock::acquire_at(data_dir, name).unwrap_err()
+        ));
+    }
+
+    #[test]
+    fn a_plain_start_owns_the_last_session_when_it_is_free() {
+        let (dir, folder) = start_fixture();
+        std::fs::write(dir.path().join("sessions/LastWork.json"), "{}").unwrap();
+
+        let start = acquire_start_at(
+            dir.path(),
+            StartRequest::Plain,
+            "lastwork",
+            false,
+            Some(folder),
+        )
+        .unwrap();
+        assert_eq!(start.session, "LastWork");
+        assert!(start.folder.is_none() && start.notice.is_none());
+        assert_busy(dir.path(), "LASTWORK");
+
+        // Opening it notes it at once.
+        let mut marker = LastSessionMarker::new(&start);
+        marker.opened_at(dir.path(), &start.session).unwrap();
+        let last = dir.path().join("last-session");
+        assert_eq!(std::fs::read_to_string(&last).unwrap(), "LastWork");
+    }
+
+    #[test]
+    fn a_plain_start_opens_the_current_folder_and_keeps_the_busy_last_session_for_later() {
+        let (dir, folder) = start_fixture();
+        let last = dir.path().join("last-session");
+        std::fs::write(&last, "lastwork").unwrap();
+        // Another robotou keeps it parked behind its remote workspace, in another case spelling.
+        let other = SessionLock::acquire_at(dir.path(), "LastWork").unwrap();
+
+        let start = acquire_start_at(
+            dir.path(),
+            StartRequest::Plain,
+            "lastwork",
+            false,
+            Some(folder.clone()),
+        )
+        .unwrap();
+        let fallback = session_for_folder(&folder);
+        assert_eq!(start.session, fallback);
+        assert_eq!(start.folder.as_deref(), Some(folder.as_path()));
+        assert_eq!(
+            start.notice.as_deref(),
+            Some(
+                t!(
+                    "session {name} is open in another robotou, so this one opened the folder {folder}",
+                    name = "lastwork",
+                    folder = folder.display()
+                )
+                .as_str()
+            )
+        );
+        assert_busy(dir.path(), &fallback);
+        drop(other);
+        assert_busy(dir.path(), &fallback);
+
+        // The first workspace leaves the marker; the next workspace opened updates it.
+        let mut marker = LastSessionMarker::new(&start);
+        marker.opened_at(dir.path(), &start.session).unwrap();
+        assert_eq!(std::fs::read_to_string(&last).unwrap(), "lastwork");
+        marker.opened_at(dir.path(), "next").unwrap();
+        assert_eq!(std::fs::read_to_string(&last).unwrap(), "next");
+    }
+
+    #[test]
+    fn a_plain_start_refuses_with_the_last_sessions_message_when_it_cannot_fall_back() {
+        let (dir, folder) = start_fixture();
+        let _last = SessionLock::acquire_at(dir.path(), "LastWork").unwrap();
+        let expected = busy_with_hint("lastwork");
+        let refuse = |cwd: Option<PathBuf>, fresh: bool| {
+            acquire_start_at(dir.path(), StartRequest::Plain, "lastwork", fresh, cwd)
+                .err()
+                .unwrap()
+                .to_string()
+        };
+
+        // `--fresh` does not reset a folder session the user did not name.
+        assert_eq!(refuse(Some(folder.clone()), true), expected);
+        assert_free(dir.path(), &session_for_folder(&folder));
+        assert_eq!(refuse(None, false), expected);
+        assert_eq!(refuse(Some(dir.path().join("gone")), false), expected);
+
+        // The folder's session is open elsewhere too.
+        let _folder = SessionLock::acquire_at(dir.path(), &session_for_folder(&folder)).unwrap();
+        assert_eq!(refuse(Some(folder.clone()), false), expected);
+
+        // The last session is this folder's own session, in another case spelling.
+        let own = session_for_folder(&folder).to_ascii_uppercase();
+        let error = acquire_start_at(dir.path(), StartRequest::Plain, &own, false, Some(folder))
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), busy_with_hint(&own));
+    }
+
+    #[test]
+    fn named_and_remote_starts_refuse_a_busy_session_without_falling_back() {
+        let (dir, folder) = start_fixture();
+        let _work = SessionLock::acquire_at(dir.path(), "work").unwrap();
+        let fallback = session_for_folder(&folder);
+
+        let named = acquire_start_at(
+            dir.path(),
+            StartRequest::Named,
+            "Work",
+            false,
+            Some(folder.clone()),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(named.to_string(), busy_with_hint("Work"));
+        assert_free(dir.path(), &fallback);
+
+        let remote = acquire_start_at(
+            dir.path(),
+            StartRequest::RemoteOperand,
+            "Work",
+            false,
+            Some(folder),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            remote.to_string(),
+            format!(
+                "{}\n{}",
+                SessionBusy {
+                    name: "Work".into()
+                },
+                t!("hint: use robotou --session NAME host:path")
+            )
+        );
+        assert_free(dir.path(), &fallback);
+
+        let named = acquire_start_at(dir.path(), StartRequest::Named, "free", false, None).unwrap();
+        assert!(named.folder.is_none() && named.notice.is_none());
+        assert_busy(dir.path(), "free");
+    }
+
+    #[test]
+    fn only_a_held_lock_counts_as_a_busy_session() {
+        let (dir, folder) = start_fixture();
+        assert!(!is_session_busy(
+            &SessionLock::acquire_at(dir.path(), "bad/name").unwrap_err()
+        ));
+        let error = acquire_start_at(
+            dir.path(),
+            StartRequest::Plain,
+            "bad/name",
+            false,
+            Some(folder),
+        )
+        .err()
+        .unwrap();
+        assert!(!error.to_string().contains(&busy_session_hint()), "{error}");
+    }
 
     #[test]
     fn a_folders_session_is_named_after_it_and_its_path() {

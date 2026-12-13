@@ -157,6 +157,18 @@ enum WorkspaceOperand {
     Remote { target: String, root: String },
 }
 
+/// Which kind of start the command line asks for.
+fn start_request(
+    workspace: Option<&WorkspaceOperand>,
+    session: Option<&str>,
+) -> workspaces::StartRequest {
+    match (workspace, session) {
+        (None, None) => workspaces::StartRequest::Plain,
+        (Some(WorkspaceOperand::Remote { .. }), None) => workspaces::StartRequest::RemoteOperand,
+        _ => workspaces::StartRequest::Named,
+    }
+}
+
 fn workspace_operand_with(
     text: &str,
     exists: impl FnOnce(&std::path::Path) -> bool,
@@ -645,13 +657,18 @@ fn main() -> Result<()> {
     if session_path(&next.session).is_none() {
         bail!(t!("invalid session name: {name}", name = next.session));
     }
-    let (resolved, lock) = if initial_remote.is_some() && opts.session.is_none() {
-        workspaces::SessionLock::acquire_resolved_for_remote_start(&next.session)?
-    } else {
-        workspaces::SessionLock::acquire_resolved(&next.session)?
-    };
-    next.session = resolved;
-    next.lock = Some(lock);
+    let request = start_request(workspace.as_ref(), opts.session.as_deref());
+    // Canonical, as for `robotou .`, so a folder reached through a link has one session.
+    let cwd = std::env::current_dir().and_then(std::fs::canonicalize).ok();
+    let start = workspaces::acquire_start(request, &next.session, opts.fresh, cwd)?;
+    let mut last_session = workspaces::LastSessionMarker::new(&start);
+    // Said once the first workspace is open.
+    let mut start_notice = start.notice;
+    if start.folder.is_some() {
+        next.folder = start.folder;
+    }
+    next.session = start.session;
+    next.lock = Some(start.lock);
 
     let _log = logging::init();
     // Connected while the first screen is made: a language server is started from the UI's thread,
@@ -713,7 +730,10 @@ fn main() -> Result<()> {
         if let Some(path) = next.select.take() {
             app.broadcast(&robotou_core::PaneEvent::FilesChanged(Some(path)));
         }
-        if let Err(error) = workspaces::set_last_session(&next.session) {
+        if let Some(notice) = start_notice.take() {
+            app.notify(notice);
+        }
+        if let Err(error) = last_session.opened(&next.session) {
             app.notify(error.to_string());
         }
         workspaces::remember(workspaces::Place::Local(app.files_root()));
@@ -751,6 +771,21 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod main_tests {
     use super::*;
+
+    #[test]
+    fn only_a_start_without_folder_or_session_is_a_plain_start() {
+        use workspaces::StartRequest::{Named, Plain, RemoteOperand};
+        let local = WorkspaceOperand::Local(".".into());
+        let remote = WorkspaceOperand::Remote {
+            target: "dev".into(),
+            root: "/srv".into(),
+        };
+        assert_eq!(start_request(None, None), Plain);
+        assert_eq!(start_request(Some(&local), None), Named);
+        assert_eq!(start_request(None, Some("work")), Named);
+        assert_eq!(start_request(Some(&remote), None), RemoteOperand);
+        assert_eq!(start_request(Some(&remote), Some("work")), Named);
+    }
 
     #[test]
     fn version_line_has_name_and_version() {

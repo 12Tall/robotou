@@ -23,6 +23,8 @@
 "cannot remove pane from its box" = "无法从框中移除窗格"
 "session name {name} is ambiguous because files differ only by letter case" = "会话名称 {name} 不明确，因为存在仅字母大小写不同的文件"
 "session {name} is open in a running robotou" = "会话 {name} 已在运行中的 robotou 中打开"
+"session {name} is open in another robotou, so this one opened the folder {folder}" = "会话 {name} 已在另一个 robotou 中打开，本次改为打开文件夹 {folder}"
+"hint: use robotou --session NAME to open another session" = "提示：可用 robotou --session NAME 打开其他会话"
 # Text not listed here is shown in English. Keep every {name} place of the English text.
 "hosts" = "主机"
 "jobs" = "任务"

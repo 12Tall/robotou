@@ -1512,9 +1512,15 @@ fn busy_cwd_session_refuses_direct_remote_start_with_hint_and_no_write() {
     let path = robotou_core::session::session_path(&name).unwrap();
     let before = std::fs::read(&path).unwrap();
 
-    let error = crate::workspaces::SessionLock::acquire_resolved_for_remote_start(&name)
-        .unwrap_err()
-        .to_string();
+    let error = crate::workspaces::acquire_start(
+        crate::workspaces::StartRequest::RemoteOperand,
+        &name,
+        false,
+        None,
+    )
+    .err()
+    .unwrap()
+    .to_string();
     assert!(error.contains("open in a running robotou"), "{error}");
     assert!(
         error.contains("robotou --session NAME host:path"),
