@@ -8,6 +8,7 @@ mod identity;
 mod inventory;
 mod protocol;
 mod state;
+pub mod sudo;
 mod unsupported;
 
 #[cfg(target_os = "linux")]
@@ -15,13 +16,16 @@ pub mod linux;
 
 pub use backend::{
     Clock, CommandOutput, CommandRunner, ConnectedSocketPair, FakeCommandRunner, FakeSysfs,
-    HelperProcess, HelperSpawner, JournalStore, LeaseLocks, Privilege, RunningCommand, SafetyProbe,
-    SocketFactory, SocketStream, StrictFakeHelperSpawner, StrictFakeJournalStore,
-    StrictFakeLeaseLocks, StrictFakeSafetyProbe, StrictFakeSocketFactory, StrictFakeUsbKernel,
-    SystemCommand, UsbKernel, VirtualClock, LOOPBACK_ANY_PORT,
+    HelperPollFds, HelperProcess, HelperSpawner, JournalStore, LeaseLocks, Privilege,
+    ProcessSettlement, RealClock, RunningCommand, SafetyProbe, SocketFactory, SocketStream,
+    SpawnBinding, StrictFakeJournalStore, StrictFakeLeaseLocks, StrictFakeSafetyProbe,
+    StrictFakeSocketFactory, StrictFakeUsbKernel, SystemCommand, UsbKernel, VirtualClock,
+    LOOPBACK_ANY_PORT,
 };
 pub use codec::{read_helper_frame, write_helper_frame, FrameDecoder, FrameEncoder};
-pub use error::{UsbError, UsbErrorKind};
+pub use error::{
+    FailureReason, SafeLabel, UsbError, UsbErrorKind, UsbFailureDetail, MAX_FAILURE_LABEL_BYTES,
+};
 pub use helper::{dispatch_internal, parse_internal_request, InternalRequest};
 pub use identity::{
     BootIdentity, BootIdentityValue, BusId, DescriptorEvidence, DeviceIncarnation,
@@ -42,7 +46,16 @@ pub use state::{
     PreparedObligation, ReconcileOutcome, RemoteDetachOutcome, RemoteObligation, StopReason,
     SudoFailure, SudoOutcome, UnexpectedAcquisition, UsbState,
 };
+pub use sudo::{
+    AttemptCanceller, AttemptTicket, CredentialScope, GrantedSudoSession, SettlementStatus,
+    SudoAnswer, SudoAnswerSource, SudoAttempt, SudoAttemptState, SudoBroker, SudoChallenge,
+    SudoLaunchOutcome, SudoRunResult, SudoSecret, CHALLENGE_LIFETIME, MAX_SUDO_SECRET,
+    STARTUP_LIFETIME, SUDO_PROMPT_MARKER,
+};
 pub use unsupported::UnsupportedSysfs;
+
+#[cfg(test)]
+pub use backend::StrictFakeHelperSpawner;
 
 #[cfg(test)]
 mod tests;
