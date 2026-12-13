@@ -672,7 +672,7 @@ fn main() -> Result<()> {
     let request = start_request(workspace.as_ref(), opts.session.as_deref());
     // Canonical, as for `robotou .`, so a folder reached through a link has one session.
     let cwd = std::env::current_dir().and_then(std::fs::canonicalize).ok();
-    let start = workspaces::acquire_start(request, &next.session, opts.fresh, cwd)?;
+    let start = workspaces::acquire_start(request, &next.session, cwd)?;
     let mut last_session = workspaces::LastSessionMarker::new(&start);
     // Said once the first workspace is open.
     let mut start_notice = start.notice;

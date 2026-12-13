@@ -142,6 +142,103 @@ fn a_remote_session_is_refused_and_left_as_it_was() {
     assert_eq!(after, remote, "the remote session was written over");
 }
 
+/// `robotou --fresh` while another robotou has the last session open: the current folder's
+/// session starts fresh, and the busy session and the last-session marker are left as they were.
+#[test]
+#[ignore = "starts the binary in a pseudo terminal; run explicitly"]
+fn a_fresh_start_beside_a_busy_last_session_resets_the_folder_session() {
+    let project = scratch_dir("fresh-project");
+    let home = scratch_dir("fresh-home");
+    fs::write(project.join("seeded.txt"), "seeded-tab-marker\n").unwrap();
+    let sessions = home.join("data").join("sessions");
+    // A session's tabs and panes, from its saved file.
+    let layout = |text: &str| -> serde_json::Value {
+        let json: serde_json::Value = serde_json::from_str(text).expect("a session file");
+        serde_json::json!([json["tabs"], json["panes"]])
+    };
+    let folder_file = || {
+        fs::read_dir(&sessions)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.starts_with("folder-") && name.ends_with(".json")
+            })
+            .expect("the folder's session was saved")
+    };
+
+    // A new workspace in the folder, as the fresh start below should give again.
+    let mut app = App::start_args(&project, &home, &["."], &[]);
+    app.wait_for("seeded.txt");
+    app.send(b"\x1bq");
+    assert!(app.wait_exit(), "first run failed:\n{}", app.contents());
+    drop(app);
+    let new_layout = layout(&fs::read_to_string(folder_file()).unwrap());
+
+    // The folder's own session, saved with seeded.txt open.
+    let mut app = App::start_args(&project, &home, &["."], &[]);
+    app.wait_for("seeded.txt");
+    app.send(b"\x1bn");
+    app.wait_for("Search everywhere");
+    app.send(b"seeded");
+    app.wait_gone("loading");
+    app.send(b"\r");
+    app.wait_for("seeded-tab-marker");
+    app.send(b"\x1bq");
+    assert!(app.wait_exit(), "seeding run failed:\n{}", app.contents());
+    drop(app);
+    let folder_file = folder_file();
+    let seeded = fs::read_to_string(&folder_file).unwrap();
+    assert!(seeded.contains("seeded.txt"), "{seeded}");
+    assert_ne!(
+        layout(&seeded),
+        new_layout,
+        "the seeded editor was not saved"
+    );
+
+    // The last session, `busy`, is held open by another robotou.
+    let busy_file = sessions.join("busy.json");
+    fs::write(&busy_file, &seeded).unwrap();
+    let marker = home.join("data").join("last-session");
+    fs::write(&marker, "busy").unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(sessions.join("busy.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+
+    let mut app = App::start_args(&project, &home, &["--fresh"], &[]);
+    app.wait_for("session busy is open in another robotou");
+    app.wait_for("seeded.txt");
+    let started = app.contents();
+    assert!(
+        !started.contains("seeded-tab-marker"),
+        "the old editor was restored:\n{started}"
+    );
+    app.send(b"\x1bq");
+    let succeeded = app.wait_exit();
+    let screen = app.contents();
+    drop(app);
+    assert!(succeeded, "robotou --fresh exited with an error:\n{screen}");
+
+    let fresh = fs::read_to_string(&folder_file).unwrap();
+    assert!(
+        !fresh.contains("seeded.txt"),
+        "the folder session was not reset:\n{fresh}"
+    );
+    assert_eq!(layout(&fresh), new_layout, "not a new workspace:\n{fresh}");
+    assert_eq!(
+        fs::read_to_string(&busy_file).unwrap(),
+        seeded,
+        "the busy session was written"
+    );
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "busy");
+    drop(lock);
+}
+
 /// The tree of the folder robotou was started in shows files made by other programs, also after
 /// the robotou server, which watches for it, was stopped and had to be started again.
 #[test]

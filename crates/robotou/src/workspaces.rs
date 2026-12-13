@@ -447,23 +447,21 @@ pub(crate) struct Start {
 /// Owns the session robotou starts with. `name` is the requested session (the last one for a
 /// plain start); `cwd` is the canonical current folder. A plain start whose last session is open
 /// in another running robotou (for example parked behind that robotou's remote workspace) opens
-/// the current folder's session instead, unless `fresh` asks to reset the session.
+/// the current folder's session instead; with `--fresh`, that folder session is the one reset.
 pub(crate) fn acquire_start(
     request: StartRequest,
     name: &str,
-    fresh: bool,
     cwd: Option<PathBuf>,
 ) -> anyhow::Result<Start> {
     let data_dir =
         robotou_core::config::data_dir().context(t!("no home directory for sessions"))?;
-    acquire_start_at(&data_dir, request, name, fresh, cwd)
+    acquire_start_at(&data_dir, request, name, cwd)
 }
 
 fn acquire_start_at(
     data_dir: &Path,
     request: StartRequest,
     name: &str,
-    fresh: bool,
     cwd: Option<PathBuf>,
 ) -> anyhow::Result<Start> {
     let owned = |name: &str, lock: SessionLock| -> anyhow::Result<Start> {
@@ -494,8 +492,7 @@ fn acquire_start_at(
             Err(error) => return Err(error),
         },
     };
-    // Resetting a session the user did not name is not a fallback.
-    let Some(folder) = cwd.filter(|folder| !fresh && folder.is_dir()) else {
+    let Some(folder) = cwd.filter(|folder| folder.is_dir()) else {
         return Err(with_busy_hint(busy));
     };
     let fallback = session_for_folder(&folder);
@@ -2024,14 +2021,8 @@ mod tests {
         let (dir, folder) = start_fixture();
         std::fs::write(dir.path().join("sessions/LastWork.json"), "{}").unwrap();
 
-        let start = acquire_start_at(
-            dir.path(),
-            StartRequest::Plain,
-            "lastwork",
-            false,
-            Some(folder),
-        )
-        .unwrap();
+        let start =
+            acquire_start_at(dir.path(), StartRequest::Plain, "lastwork", Some(folder)).unwrap();
         assert_eq!(start.session, "LastWork");
         assert!(start.folder.is_none() && start.notice.is_none());
         assert_busy(dir.path(), "LASTWORK");
@@ -2055,7 +2046,6 @@ mod tests {
             dir.path(),
             StartRequest::Plain,
             "lastwork",
-            false,
             Some(folder.clone()),
         )
         .unwrap();
@@ -2090,26 +2080,23 @@ mod tests {
         let (dir, folder) = start_fixture();
         let _last = SessionLock::acquire_at(dir.path(), "LastWork").unwrap();
         let expected = busy_with_hint("lastwork");
-        let refuse = |cwd: Option<PathBuf>, fresh: bool| {
-            acquire_start_at(dir.path(), StartRequest::Plain, "lastwork", fresh, cwd)
+        let refuse = |cwd: Option<PathBuf>| {
+            acquire_start_at(dir.path(), StartRequest::Plain, "lastwork", cwd)
                 .err()
                 .unwrap()
                 .to_string()
         };
 
-        // `--fresh` does not reset a folder session the user did not name.
-        assert_eq!(refuse(Some(folder.clone()), true), expected);
-        assert_free(dir.path(), &session_for_folder(&folder));
-        assert_eq!(refuse(None, false), expected);
-        assert_eq!(refuse(Some(dir.path().join("gone")), false), expected);
+        assert_eq!(refuse(None), expected);
+        assert_eq!(refuse(Some(dir.path().join("gone"))), expected);
 
         // The folder's session is open elsewhere too.
         let _folder = SessionLock::acquire_at(dir.path(), &session_for_folder(&folder)).unwrap();
-        assert_eq!(refuse(Some(folder.clone()), false), expected);
+        assert_eq!(refuse(Some(folder.clone())), expected);
 
         // The last session is this folder's own session, in another case spelling.
         let own = session_for_folder(&folder).to_ascii_uppercase();
-        let error = acquire_start_at(dir.path(), StartRequest::Plain, &own, false, Some(folder))
+        let error = acquire_start_at(dir.path(), StartRequest::Plain, &own, Some(folder))
             .err()
             .unwrap();
         assert_eq!(error.to_string(), busy_with_hint(&own));
@@ -2125,7 +2112,6 @@ mod tests {
             dir.path(),
             StartRequest::Named,
             "Work",
-            false,
             Some(folder.clone()),
         )
         .err()
@@ -2137,7 +2123,6 @@ mod tests {
             dir.path(),
             StartRequest::RemoteOperand,
             "Work",
-            false,
             Some(folder),
         )
         .err()
@@ -2154,7 +2139,7 @@ mod tests {
         );
         assert_free(dir.path(), &fallback);
 
-        let named = acquire_start_at(dir.path(), StartRequest::Named, "free", false, None).unwrap();
+        let named = acquire_start_at(dir.path(), StartRequest::Named, "free", None).unwrap();
         assert!(named.folder.is_none() && named.notice.is_none());
         assert_busy(dir.path(), "free");
     }
@@ -2165,15 +2150,9 @@ mod tests {
         assert!(!is_session_busy(
             &SessionLock::acquire_at(dir.path(), "bad/name").unwrap_err()
         ));
-        let error = acquire_start_at(
-            dir.path(),
-            StartRequest::Plain,
-            "bad/name",
-            false,
-            Some(folder),
-        )
-        .err()
-        .unwrap();
+        let error = acquire_start_at(dir.path(), StartRequest::Plain, "bad/name", Some(folder))
+            .err()
+            .unwrap();
         assert!(!error.to_string().contains(&busy_session_hint()), "{error}");
     }
 
