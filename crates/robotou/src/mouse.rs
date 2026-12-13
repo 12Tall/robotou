@@ -71,6 +71,9 @@ impl App {
         } else {
             self.hide_tooltip();
         }
+        if matches!(ev.kind, MouseEventKind::Down(_)) {
+            self.notify_outside_focused_content(ev);
+        }
         if matches!(self.mode, Mode::Confirm(_)) {
             self.handle_confirm_mouse(ev, self.screen);
             return;
@@ -153,6 +156,22 @@ impl App {
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => self.mouse_scroll(ev),
             _ => {}
+        }
+    }
+
+    /// Notifies the focused pane before routing a press that will not reach its content.
+    fn notify_outside_focused_content(&mut self, ev: MouseEvent) {
+        let focused = self.focused_id();
+        let delivered = matches!(self.mode, Mode::Normal)
+            && matches!(self.hitmap.hit(ev.column, ev.row), Some(Hit::Pane(id)) if *id == focused)
+            && self
+                .pane_inner(focused)
+                .is_some_and(|inner| contains(inner, ev.column, ev.row))
+            && self.bar_at(focused, ev.column, ev.row).is_none();
+        if !delivered {
+            if let Some(pane) = self.panes.get_mut(&focused) {
+                pane.app_mouse(ev);
+            }
         }
     }
 

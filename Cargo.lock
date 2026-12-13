@@ -3195,6 +3195,7 @@ dependencies = [
  "portable-pty",
  "ratatui",
  "robotou-core",
+ "robotou-git",
  "robotou-server",
  "serde",
  "serde_json",

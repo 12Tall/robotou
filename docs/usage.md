@@ -302,7 +302,22 @@ the pane clipped its visible end) without running the command; Tab always remain
 completion key. Suggestions are hidden while the cursor is in the middle of the line, in scrollback,
 during a selection, after unrelated output, or whenever the prompt report is stale or unsafe.
 
-Set `[terminal] suggestions = false` or run `term.suggestions` to hide suggestions and stop probing
+At the same eligible local Bash prompt, **Ctrl+Space** opens an explicit completion popup. It offers
+commands from the `PATH` with which robotou launched Bash and filtered robotou history, paths
+relative to Bash's reported directory, local Git branches in the supported `git` contexts, and literal aliases from `~/.ssh/config` for the
+first `ssh`, `scp`, or `sftp` argument. Providers run in the background with bounded results and a
+short deadline. Up/Down selects, Enter inserts without running the line, Esc closes, and a mouse
+click accepts an item. Tab and Shift+Tab always close the popup and go to Bash exactly once. Any
+other key closes it and then behaves normally. At an eligible prompt Ctrl+Space is therefore owned
+by robotou and no longer reaches Readline's `set-mark`; when eligibility fails it is forwarded as
+NUL exactly as before. Relative and empty inherited `PATH` entries are resolved against the reported
+directory; if the user changes `PATH` inside Bash, command results can therefore differ from Bash's
+current executable set. Completion deliberately refuses words containing quotes, expansions, glob
+or brace syntax, `~`, history expansion, or any spelling beyond plain safe characters and
+backslash-escaped characters. The popup is available in direct and kept local panes on Linux and macOS,
+not remote panes or Windows.
+
+Set `[terminal] suggestions = false` or run `term.suggestions` to hide suggestions and the popup, and stop probing
 and recording immediately without deleting the file. Run `term.history_clear` for the current
 workspace or `term.history_clear all` for every workspace. The feature is unavailable in
 unintegrated panes and unsupported shells/keymaps.

@@ -3084,3 +3084,5 @@
 "configuration directory is unavailable" = "設定ディレクトリを利用できません"
 "terminal input queue is full (4 MiB); user input was sent without a probe" = "ターミナル入力キューが上限（4 MiB）に達したため、ユーザー入力だけを送信しました"
 "terminal write failed: writer stopped" = "ターミナルへの書き込みに失敗しました: 書き込みスレッドが停止しました"
+"no matches" = "一致なし"
+"completion unavailable" = "補完を利用できません"

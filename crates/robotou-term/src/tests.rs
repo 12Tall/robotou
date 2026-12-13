@@ -11,6 +11,10 @@ use ratatui::style::{Color, Modifier, Style};
 use robotou_core::{Ctx, Handled, Pane, PaneEvent, PaneKind};
 use serde_json::json;
 
+use crate::completion::{
+    Item as CompletionItem, Kind as CompletionKind, Popup as CompletionPopup,
+    Status as CompletionStatus,
+};
 use crate::keys::{encode_key, map_color, paste_bytes};
 use crate::session::TermSession;
 use crate::TerminalPane;
@@ -81,6 +85,248 @@ fn enter_tab_backspace_escape() {
         bytes(KeyCode::BackTab, KeyModifiers::SHIFT, false),
         Some(b"\x1b[Z".to_vec())
     );
+}
+
+#[test]
+fn ineligible_ctrl_space_forwards_native_nul() {
+    let mut pane = TerminalPane::new_detached();
+    pane.sessions.push(TermSession::detached(
+        "bash",
+        std::path::Path::new("/workspace"),
+        (4, 20),
+    ));
+    pane.active = 0;
+    pane.assistance_focused = true;
+    assert_eq!(
+        pane.handle_key(
+            key(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            &mut Ctx::new()
+        ),
+        Handled::Yes
+    );
+    assert_eq!(pane.sessions[0].unsent(), [0]);
+
+    pane.handle_key(
+        key(KeyCode::Char('2'), KeyModifiers::CONTROL),
+        &mut Ctx::new(),
+    );
+    assert_eq!(pane.sessions[0].unsent(), [0, 0]);
+}
+
+fn popup_fixture(status: CompletionStatus) -> (tempfile::TempDir, TerminalPane) {
+    let dir = tempfile::tempdir().unwrap();
+    let history = crate::history::WorkspaceHistory::open(
+        dir.path(),
+        crate::history::WorkspaceIdentity::local(dir.path(), "bash"),
+    );
+    crate::history::wait_service();
+    let mut session = TermSession::detached("bash", dir.path(), (4, 20));
+    session.admit_completion_for_test("cat w", dir.path(), history);
+    let context = session
+        .completion_context()
+        .expect("the popup fixture is a live admitted presentation");
+    let mut pane = TerminalPane::new_detached();
+    pane.sessions.push(session);
+    pane.active = 0;
+    pane.assistance_focused = true;
+    pane.completion_popup = Some(CompletionPopup {
+        context,
+        generation: 1,
+        deadline: Instant::now() + crate::completion::PROVIDER_DEADLINE,
+        status,
+        selected: 0,
+        first: 0,
+        area: None,
+        hit_area: None,
+        displayed: None,
+        visible_indices: Vec::new(),
+        viewport_rows: 0,
+    });
+    (dir, pane)
+}
+
+#[test]
+fn eligible_ctrl_2_forwards_native_nul_without_opening_completion() {
+    let _policy = crate::history::TEST_POLICY_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::history::configure_policy(true, Vec::new()).unwrap();
+    let (_dir, mut pane) = popup_fixture(CompletionStatus::Loading);
+    pane.dismiss_completion();
+    assert_eq!(
+        pane.handle_key(
+            key(KeyCode::Char('2'), KeyModifiers::CONTROL),
+            &mut Ctx::new()
+        ),
+        Handled::Yes
+    );
+    assert!(pane.completion_popup.is_none());
+    assert_eq!(pane.sessions[0].unsent(), [0]);
+}
+
+#[test]
+fn remote_pane_never_opens_popup_and_keeps_native_ctrl_space() {
+    let mut pane = TerminalPane::new_detached();
+    pane.remote = true;
+    pane.sessions.push(TermSession::detached(
+        "remote",
+        std::path::Path::new("/host"),
+        (4, 20),
+    ));
+    pane.active = 0;
+    pane.assistance_focused = true;
+    pane.handle_key(
+        key(KeyCode::Char(' '), KeyModifiers::CONTROL),
+        &mut Ctx::new(),
+    );
+    assert!(pane.completion_popup.is_none());
+    assert_eq!(pane.sessions[0].unsent(), [0]);
+}
+
+#[test]
+fn popup_tab_and_backtab_forward_exactly_once_in_every_state() {
+    let _policy = crate::history::TEST_POLICY_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::history::configure_policy(true, Vec::new()).unwrap();
+    let selected = CompletionItem {
+        value: "with one.txt".into(),
+        insertion: "ith\\ one.txt".into(),
+        kind: CompletionKind::File,
+        history_line: None,
+    };
+    let states = [
+        (CompletionStatus::Loading, false),
+        (CompletionStatus::Ready(Vec::new()), false),
+        (
+            CompletionStatus::Ready(vec![CompletionItem {
+                value: "with space.txt".into(),
+                insertion: "ith\\ space.txt".into(),
+                kind: CompletionKind::File,
+                history_line: None,
+            }]),
+            false,
+        ),
+        (
+            CompletionStatus::Ready(vec![
+                selected.clone(),
+                CompletionItem {
+                    value: "with two.txt".into(),
+                    insertion: "ith\\ two.txt".into(),
+                    kind: CompletionKind::File,
+                    history_line: None,
+                },
+            ]),
+            true,
+        ),
+    ];
+    for (status, has_drawn_selection) in states {
+        for (code, expected) in [
+            (KeyCode::Tab, b"\t".as_slice()),
+            (KeyCode::BackTab, b"\x1b[Z".as_slice()),
+        ] {
+            let (_dir, mut pane) = popup_fixture(status.clone());
+            assert!(pane.completion_popup_is_live());
+            if has_drawn_selection {
+                let popup = pane.completion_popup.as_mut().unwrap();
+                popup.displayed = Some(crate::completion::DisplayedCompletion {
+                    identity: popup.context.identity,
+                    index: 0,
+                    item: selected.clone(),
+                });
+            }
+            assert_eq!(
+                pane.handle_key(key(code, NONE), &mut Ctx::new()),
+                Handled::Yes
+            );
+            assert!(pane.completion_popup.is_none());
+            assert_eq!(pane.sessions[0].unsent(), expected);
+        }
+    }
+}
+
+#[test]
+fn popup_navigation_escape_other_key_and_mouse_close_follow_policy() {
+    let _policy = crate::history::TEST_POLICY_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::history::configure_policy(true, Vec::new()).unwrap();
+    let ready = || {
+        CompletionStatus::Ready(vec![
+            CompletionItem {
+                value: "one".into(),
+                insertion: "ne".into(),
+                kind: CompletionKind::File,
+                history_line: None,
+            },
+            CompletionItem {
+                value: "two".into(),
+                insertion: "wo".into(),
+                kind: CompletionKind::File,
+                history_line: None,
+            },
+        ])
+    };
+    let (_dir, mut pane) = popup_fixture(ready());
+    pane.handle_key(key(KeyCode::Down, NONE), &mut Ctx::new());
+    assert_eq!(pane.completion_popup.as_ref().unwrap().selected, 1);
+    assert!(pane.sessions[0].unsent().is_empty());
+
+    let (_dir, mut pane) = popup_fixture(ready());
+    pane.handle_key(key(KeyCode::Char('x'), NONE), &mut Ctx::new());
+    assert!(pane.completion_popup.is_none());
+    assert_eq!(pane.sessions[0].unsent(), b"x");
+
+    let (_dir, mut pane) = popup_fixture(CompletionStatus::Loading);
+    pane.handle_key(key(KeyCode::Enter, NONE), &mut Ctx::new());
+    assert!(pane.completion_popup.is_none());
+    assert_eq!(pane.sessions[0].unsent(), b"\r");
+
+    let (_dir, mut pane) = popup_fixture(ready());
+    pane.completion_popup.as_mut().unwrap().hit_area = Some(Rect::new(2, 2, 8, 2));
+    let event = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 0,
+        row: 1,
+        modifiers: NONE,
+    };
+    pane.handle_mouse(event, &mut Ctx::new());
+    assert!(pane.completion_popup.is_none());
+}
+
+#[test]
+fn app_owned_keys_and_non_left_mouse_events_dismiss_the_popup() {
+    let _policy = crate::history::TEST_POLICY_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::history::configure_policy(true, Vec::new()).unwrap();
+    let (_dir, mut pane) = popup_fixture(CompletionStatus::Loading);
+    Pane::app_key(&mut pane, key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    assert!(pane.completion_popup.is_none());
+
+    let (_dir, mut pane) = popup_fixture(CompletionStatus::Loading);
+    Pane::app_mouse(
+        &mut pane,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: NONE,
+        },
+    );
+    assert!(pane.completion_popup.is_none());
+
+    let (_dir, mut pane) = popup_fixture(CompletionStatus::Loading);
+    pane.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: 2,
+            row: 2,
+            modifiers: NONE,
+        },
+        &mut Ctx::new(),
+    );
+    assert!(pane.completion_popup.is_none());
 }
 
 #[test]

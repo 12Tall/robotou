@@ -136,6 +136,36 @@ follows the existing suspension path without discarding later user items. Tab is
 Suggestions add no persistence, logging or saved-session fields; their source remains the already
 filtered history ring.
 
+## Explicit completion popup
+
+Ctrl+Space is intercepted only for the same current, focused, local Bash report and presentation
+agreement used by the history overlay, with the cursor at logical end-of-line and the live master
+suggestions policy enabled. Otherwise its original NUL is forwarded. Direct and kept local panes
+share this rule; host panes and Windows remain completion-off. Opening the popup records the report
+identity and Bash-reported cwd. Any input, resize, focus loss, suspension, policy-off, or presentation
+change closes it, and provider replies carry a request generation so late work cannot resurrect it.
+
+A dedicated worker owns provider work; the UI performs no filesystem or Git scan. The append-only
+lexer accepts only ASCII letters, digits and `._+-/,:@%=` plus backslash escapes of one non-newline
+character; quotes, expansions, `~`, history expansion, globs, braces and every other spelling fail
+closed. Command position uses bounded executable names from robotou's launch `PATH` plus command names
+from the filtered ring. Relative and empty `PATH` components resolve against the report cwd, which is
+part of the cache key when needed; a `PATH` changed inside Bash is intentionally not reported and can
+differ. Later words and words containing `/` use one bounded directory read relative to the report
+cwd. Fixed Git branch-taking contexts use `GitHost::local_branches_bounded`, a bounded
+read-only `for-each-ref` query. The first argument of `ssh`, `scp`, and `sftp` uses the existing
+bounded SSH-config Include parser and never connects. Results are capped and have a 300 ms caller
+deadline; stale results are dropped rather than inserted.
+
+Each frame records the exact visible rows and selected item. Acceptance revalidates that displayed
+item, the report identity, presentation, and live exclusion policy in one parser/arbiter capture, then
+inserts only the suffix needed to extend the current word. Bash metacharacters and spaces in that
+suffix are backslash-escaped, and candidates that would require replacing text are omitted. CR, LF, NUL and every control byte are forbidden. The suffix
+uses the same ordinary ordered writer as history acceptance, classified as an unsafe batch, and
+follows the same failure/suspension path. Enter never executes the line. Tab and BackTab close the
+popup and are forwarded exactly once in loading, empty, error, and populated states. Popup values are
+never logged, persisted, put in history, or serialized with the pane.
+
 ## History service and storage
 
 One lazily started process-wide service thread owns all history disk IO. User control operations use

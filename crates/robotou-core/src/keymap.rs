@@ -223,6 +223,10 @@ impl Keymap {
             km.push_parsed(key, "pane.key", Some("terminal"))
                 .expect("built-in key table must parse");
         }
+        for key in ["ctrl+space", "ctrl+@"] {
+            km.push_parsed(key, "term.complete", Some("terminal"))
+                .expect("built-in key table must parse");
+        }
         // The git panel keeps the shortcuts it handled before the global additions.
         for (key, command) in [
             ("ctrl+k", "git.commit --prompt"),

@@ -5,6 +5,7 @@
 //! nothing until it is shown. A detached pane ([`TerminalPane::new_detached`]) never starts a
 //! shell; it is what the tests use.
 
+mod completion;
 pub mod history;
 pub mod kept;
 mod keys;
@@ -34,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vt100::MouseProtocolMode;
 
+use completion::{Engine as CompletionEngine, Popup as CompletionPopup};
 use selection::Selection;
 use session::{clamp_size, DisplayedSuggestion, KeptSpawn, Size, TermSession, UserInputKind};
 
@@ -209,6 +211,8 @@ pub struct TerminalPane {
     history_exclude: Vec<String>,
     assistance_focused: bool,
     displayed_suggestion: Option<(usize, DisplayedSuggestion)>,
+    completion_engine: CompletionEngine,
+    completion_popup: Option<CompletionPopup>,
 }
 
 impl TerminalPane {
@@ -238,6 +242,8 @@ impl TerminalPane {
             history_exclude,
             assistance_focused: false,
             displayed_suggestion: None,
+            completion_engine: CompletionEngine::default(),
+            completion_popup: None,
         }
     }
 
@@ -310,6 +316,20 @@ impl TerminalPane {
             .is_some_and(TermSession::assistance_ready)
     }
 
+    /// Whether Ctrl+Space would open completion from the current presented report.
+    #[doc(hidden)]
+    pub fn assistance_completion_ready(&self) -> bool {
+        self.suggestions
+            && self.assistance_focused
+            && self.selection.is_none()
+            && !self.remote
+            && self
+                .sessions
+                .get(self.active)
+                .and_then(TermSession::completion_context)
+                .is_some()
+    }
+
     /// Whether the active shell's filtered history ring contains `line`.
     #[doc(hidden)]
     pub fn assistance_history_contains(&self, line: &str) -> bool {
@@ -330,7 +350,11 @@ impl TerminalPane {
 
     /// Updates the terminal body size and every existing sub-tab.
     fn resize(&mut self, size: Size) {
-        self.size = clamp_size(size);
+        let size = clamp_size(size);
+        if self.size != size {
+            self.dismiss_completion();
+        }
+        self.size = size;
         for session in &mut self.sessions {
             session.resize(self.size);
         }
@@ -468,6 +492,7 @@ impl TerminalPane {
 
     fn activate(&mut self, index: usize) {
         self.displayed_suggestion = None;
+        self.dismiss_completion();
         for (at, session) in self.sessions.iter().enumerate() {
             session.set_assistance_focus(self.assistance_focused && at == index && !self.hide);
         }
@@ -478,9 +503,70 @@ impl TerminalPane {
         self.assistance_focused = focused;
         if !focused {
             self.displayed_suggestion = None;
+            self.dismiss_completion();
         }
         for (index, session) in self.sessions.iter().enumerate() {
             session.set_assistance_focus(focused && index == self.active && !self.hide);
+        }
+    }
+
+    fn completion_popup_is_live(&self) -> bool {
+        self.completion_popup.as_ref().is_some_and(|popup| {
+            self.sessions
+                .get(self.active)
+                .is_some_and(|session| session.completion_context_matches(&popup.context))
+        })
+    }
+
+    fn dismiss_completion(&mut self) {
+        if let Some(popup) = self.completion_popup.take() {
+            self.completion_engine.cancel(popup.generation);
+        }
+    }
+
+    fn open_completion(&mut self) -> bool {
+        if !self.suggestions || !self.assistance_focused || self.selection.is_some() || self.remote
+        {
+            return false;
+        }
+        let Some(context) = self
+            .sessions
+            .get(self.active)
+            .and_then(TermSession::completion_context)
+        else {
+            return false;
+        };
+        self.displayed_suggestion = None;
+        self.dismiss_completion();
+        self.completion_popup = Some(CompletionPopup::open(&mut self.completion_engine, context));
+        true
+    }
+
+    fn accept_completion_item(
+        &mut self,
+        displayed: completion::DisplayedCompletion,
+        ctx: &mut Ctx,
+    ) -> bool {
+        let Some(popup) = self.completion_popup.as_ref() else {
+            return false;
+        };
+        if popup.context.identity != displayed.identity || !displayed.item.live_under_policy() {
+            self.dismiss_completion();
+            return false;
+        }
+        let context = popup.context.clone();
+        let result = self
+            .sessions
+            .get_mut(self.active)
+            .map(|session| session.accept_completion(&context, &displayed));
+        self.dismiss_completion();
+        match result {
+            Some(Ok(true)) => true,
+            Some(Err(message)) => {
+                ctx.notify(message);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -930,6 +1016,7 @@ impl TerminalPane {
 
     /// Types `text` and Enter into the active session, starting one if there is none.
     fn run_text(&mut self, text: &str) -> Result<(), String> {
+        self.dismiss_completion();
         self.open_if_empty()?;
         let mut line = text.as_bytes().to_vec();
         line.push(b'\r');
@@ -943,6 +1030,7 @@ impl TerminalPane {
     /// Types `line` and Enter into the session called `name`, creating it in the files root when
     /// it does not exist, and makes it the active session.
     fn type_into_named(&mut self, name: &str, line: &str) -> Result<(), String> {
+        self.dismiss_completion();
         self.ensure_started();
         let index = match self.sessions.iter().position(|s| s.name == name) {
             Some(index) => index,
@@ -1056,6 +1144,7 @@ impl TerminalPane {
     }
 
     fn paste(&mut self, text: &str) -> Result<(), String> {
+        self.dismiss_completion();
         self.open_if_empty()?;
         self.selection = None;
         if let Some(session) = self.sessions.get_mut(self.active) {
@@ -1107,6 +1196,21 @@ impl TerminalPane {
     fn mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
         if self.sessions.is_empty() {
             return Handled::No;
+        }
+        if self.completion_popup.is_some() {
+            if self.completion_popup_is_live() && ev.kind == MouseEventKind::Down(MouseButton::Left)
+            {
+                if let Some(displayed) = self
+                    .completion_popup
+                    .as_ref()
+                    .and_then(|popup| popup.item_at(ev.column, ev.row))
+                {
+                    if self.accept_completion_item(displayed, ctx) {
+                        return Handled::Yes;
+                    }
+                }
+            }
+            self.dismiss_completion();
         }
         if ev.row == 0 {
             if ev.kind == MouseEventKind::Down(MouseButton::Left) {
@@ -1328,18 +1432,41 @@ impl Pane for TerminalPane {
         // Background sub-tabs must format output at the same width as the visible one.
         self.resize((body.height, body.width));
         let selection = self.selection;
+        let mut popup = self.completion_popup.take();
+        if !focused || selection.is_some() {
+            if let Some(open) = popup.take() {
+                self.completion_engine.cancel(open.generation);
+            }
+        }
         if let Some(session) = self.sessions.get_mut(self.active) {
             session.unread = false;
-            let may_suggest = focused && selection.is_none();
-            let drawn = session.screen_with_suggestion(self.size, |screen, suggestion| {
-                view::draw_screen(body, buf, screen, focused, selection.as_ref());
-                let suggestion = suggestion.filter(|_| may_suggest);
-                if let Some(ghost) = &suggestion {
-                    view::draw_ghost(body, buf, ghost.cursor, &ghost.shown);
+            if let Some(mut open) = popup {
+                let context = open.context.clone();
+                if session
+                    .screen_with_completion(&context, |screen| {
+                        view::draw_screen(body, buf, screen, focused, selection.as_ref());
+                        completion::draw_popup(body, buf, &mut open);
+                    })
+                    .is_some()
+                {
+                    self.completion_popup = Some(open);
+                } else {
+                    self.completion_engine.cancel(open.generation);
+                    session.screen_with(|screen| {
+                        view::draw_screen(body, buf, screen, focused, selection.as_ref())
+                    });
                 }
-                suggestion
-            });
-            self.displayed_suggestion = drawn.map(|suggestion| (self.active, suggestion));
+            } else {
+                let drawn = session.screen_with_suggestion(self.size, |screen, suggestion| {
+                    view::draw_screen(body, buf, screen, focused, selection.as_ref());
+                    let suggestion = suggestion.filter(|_| focused && selection.is_none());
+                    if let Some(ghost) = &suggestion {
+                        view::draw_ghost(body, buf, ghost.cursor, &ghost.shown);
+                    }
+                    suggestion
+                });
+                self.displayed_suggestion = drawn.map(|suggestion| (self.active, suggestion));
+            }
             let scrollback = session.scrollback();
             let mouse = session.screen_with(|screen| screen.mouse_protocol_mode());
             if scrollback > 0 && mouse == MouseProtocolMode::None {
@@ -1367,6 +1494,10 @@ impl Pane for TerminalPane {
         if key.kind == KeyEventKind::Release || self.sessions.is_empty() {
             return Handled::No;
         }
+        // Every event not consumed by a live popup dismisses it before retaining normal behavior.
+        if self.completion_popup.is_some() && !self.completion_popup_is_live() {
+            self.dismiss_completion();
+        }
         // Ctrl+Shift+C and Ctrl+Shift+V copy and paste, as in other terminals; the program never
         // sees them (it could not tell them from Ctrl+C and Ctrl+V).
         if key
@@ -1375,10 +1506,12 @@ impl Pane for TerminalPane {
         {
             match key.code {
                 KeyCode::Char('c' | 'C') => {
+                    self.dismiss_completion();
                     self.copy_selection(ctx);
                     return Handled::Yes;
                 }
                 KeyCode::Char('v' | 'V') => {
+                    self.dismiss_completion();
                     if let Err(message) = self.paste_clipboard() {
                         ctx.notify(message);
                     }
@@ -1389,6 +1522,7 @@ impl Pane for TerminalPane {
         }
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         if shift && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            self.dismiss_completion();
             let page = self.size.0.max(1) as isize;
             let delta = if key.code == KeyCode::PageUp {
                 page
@@ -1396,6 +1530,45 @@ impl Pane for TerminalPane {
                 -page
             };
             self.scroll(delta);
+            return Handled::Yes;
+        }
+        if self.completion_popup.is_some() {
+            if key.modifiers.is_empty() {
+                match key.code {
+                    KeyCode::Up => {
+                        self.completion_popup.as_mut().unwrap().move_by(-1);
+                        return Handled::Yes;
+                    }
+                    KeyCode::Down => {
+                        self.completion_popup.as_mut().unwrap().move_by(1);
+                        return Handled::Yes;
+                    }
+                    KeyCode::Enter => {
+                        let displayed = self
+                            .completion_popup
+                            .as_ref()
+                            .and_then(CompletionPopup::displayed_selection);
+                        if let Some(displayed) = displayed {
+                            if self.accept_completion_item(displayed, ctx) {
+                                return Handled::Yes;
+                            }
+                        }
+                        self.dismiss_completion();
+                    }
+                    KeyCode::Esc => {
+                        self.dismiss_completion();
+                        return Handled::Yes;
+                    }
+                    KeyCode::Tab | KeyCode::BackTab => self.dismiss_completion(),
+                    _ => self.dismiss_completion(),
+                }
+            } else {
+                self.dismiss_completion();
+            }
+        }
+        let ctrl_space =
+            key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char(' ' | '@'));
+        if ctrl_space && self.open_completion() {
             return Handled::Yes;
         }
         if key.modifiers.is_empty()
@@ -1443,6 +1616,14 @@ impl Pane for TerminalPane {
         }
         self.selection = None;
         Handled::Yes
+    }
+
+    fn app_key(&mut self, _key: KeyEvent) {
+        self.dismiss_completion();
+    }
+
+    fn app_mouse(&mut self, _event: MouseEvent) {
+        self.dismiss_completion();
     }
 
     fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
@@ -1649,6 +1830,9 @@ impl Pane for TerminalPane {
     fn tick_ctx(&mut self, ctx: &mut Ctx) -> bool {
         let now = Instant::now();
         let mut changed = self.relaunch_due(now, ctx);
+        if let Some(popup) = &mut self.completion_popup {
+            changed |= popup.poll(&mut self.completion_engine);
+        }
         for session in &self.sessions {
             session.tick_probe(now);
             changed |= session.flush_stale_sync(now);
@@ -1746,6 +1930,20 @@ impl Pane for TerminalPane {
                 self.keep = args.first().is_some_and(|a| a == "on");
                 Ok(())
             }
+            "term.complete" => {
+                let opened = self.open_completion();
+                self.selection = None;
+                if let Some(session) = self.sessions.get(self.active) {
+                    session.set_scrollback(0);
+                }
+                if opened {
+                    Ok(())
+                } else if let Some(session) = self.sessions.get_mut(self.active) {
+                    session.write_user(&[0], UserInputKind::Unsafe, false)
+                } else {
+                    Ok(())
+                }
+            }
             "term.configure_suggestions" => {
                 self.suggestions = args.first().is_none_or(|value| value == "on");
                 self.history_exclude = args.get(1..).unwrap_or_default().to_vec();
@@ -1756,6 +1954,7 @@ impl Pane for TerminalPane {
                     Ok(_) => {
                         if !self.suggestions {
                             crate::history::drop_all_rings();
+                            self.dismiss_completion();
                         }
                         for session in &self.sessions {
                             session.configure_suggestions(self.suggestions);
@@ -1774,6 +1973,7 @@ impl Pane for TerminalPane {
                     Ok(_) => {
                         if !self.suggestions {
                             crate::history::drop_all_rings();
+                            self.dismiss_completion();
                         }
                         for session in &self.sessions {
                             session.configure_suggestions(self.suggestions);
