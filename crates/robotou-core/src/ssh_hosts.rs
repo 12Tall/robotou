@@ -500,7 +500,7 @@ fn split_args(text: &str) -> Option<Vec<String>> {
 /// glob(7) on one name: `*`, `?`, `[a-z]`, `[!a]` (or `[^a]`) and ASCII POSIX classes. A name
 /// starting with `.` is matched only by a pattern that starts with `.`. With `escapes`, `\` makes
 /// the next character literal.
-fn glob_match(pattern: &str, name: &str, escapes: bool) -> bool {
+pub(crate) fn glob_match(pattern: &str, name: &str, escapes: bool) -> bool {
     if name.starts_with('.') && !pattern.starts_with('.') {
         return false;
     }

@@ -1394,14 +1394,22 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir(temp.path().join("a")).unwrap();
         let root = ScopedRoot::open(temp.path()).unwrap();
-        let before = std::fs::read_dir("/proc/self/fd").unwrap().count();
+        // Only descriptors open on this test's own folder: other tests in this binary open and
+        // close files in parallel, which would change a count of every descriptor.
+        let canonical = temp.path().canonicalize().unwrap();
+        let ours = || {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+                .filter(|target| target.starts_with(&canonical))
+                .count()
+        };
+        let before = ours();
+        assert!(before >= 1, "the scoped root itself is not open");
         for _ in 0..100 {
             assert!(root.read(&rel(&["a", "missing"]), 10).is_err());
         }
-        let after = std::fs::read_dir("/proc/self/fd").unwrap().count();
-        assert!(
-            after <= before + 1,
-            "descriptor leak: before={before}, after={after}"
-        );
+        let after = ours();
+        assert_eq!(after, before, "descriptor leak in {}", canonical.display());
     }
 }
