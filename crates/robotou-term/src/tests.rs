@@ -146,6 +146,7 @@ fn popup_fixture(status: CompletionStatus) -> (tempfile::TempDir, TerminalPane) 
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "the completion popup is disabled on Windows")]
 fn eligible_ctrl_2_forwards_native_nul_without_opening_completion() {
     let _policy = crate::history::TEST_POLICY_LOCK
         .lock()
@@ -184,6 +185,7 @@ fn remote_pane_never_opens_popup_and_keeps_native_ctrl_space() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "the completion popup is disabled on Windows")]
 fn popup_tab_and_backtab_forward_exactly_once_in_every_state() {
     let _policy = crate::history::TEST_POLICY_LOCK
         .lock()
@@ -246,6 +248,7 @@ fn popup_tab_and_backtab_forward_exactly_once_in_every_state() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "the completion popup is disabled on Windows")]
 fn popup_navigation_escape_other_key_and_mouse_close_follow_policy() {
     let _policy = crate::history::TEST_POLICY_LOCK
         .lock()
@@ -295,6 +298,7 @@ fn popup_navigation_escape_other_key_and_mouse_close_follow_policy() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "the completion popup is disabled on Windows")]
 fn app_owned_keys_and_non_left_mouse_events_dismiss_the_popup() {
     let _policy = crate::history::TEST_POLICY_LOCK
         .lock()

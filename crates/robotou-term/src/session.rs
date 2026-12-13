@@ -5159,6 +5159,7 @@ mod probe_tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the completion popup is disabled on Windows")]
     fn conservative_completion_words_fail_closed_through_report_ingress() {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         use robotou_core::{Ctx, Pane as _};
@@ -5201,6 +5202,7 @@ mod probe_tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the completion popup is disabled on Windows")]
     fn popup_enter_and_mouse_accept_append_only_bytes_without_cr() {
         use ratatui::crossterm::event::{
             KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -5266,6 +5268,7 @@ mod probe_tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the completion popup is disabled on Windows")]
     fn popup_never_accepts_before_draw_or_after_atomic_invalidation() {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         use robotou_core::{Ctx, Pane as _};
@@ -6298,6 +6301,7 @@ mod probe_tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the completion popup is disabled on Windows")]
     fn popup_history_commands_use_live_policy_while_scrub_is_held() {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         use robotou_core::{Ctx, Pane as _};
@@ -6858,6 +6862,7 @@ mod probe_tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the completion popup is disabled on Windows")]
     fn kept_transport_accepts_popup_suffix_through_its_relay_writer() {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         use robotou_core::{Ctx, Pane};
@@ -6931,6 +6936,7 @@ mod probe_tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the completion popup is disabled on Windows")]
     fn accept_completion_failure_suspends_and_preserves_later_user_bytes() {
         let _policy = crate::history::TEST_POLICY_LOCK
             .lock()
