@@ -9,6 +9,7 @@ publish = false
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+zeroize = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true

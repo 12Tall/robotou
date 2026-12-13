@@ -75,6 +75,8 @@ mod test_temp;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod usb_messages;
+#[cfg(test)]
 #[path = "../build/windows_icon.rs"]
 mod windows_icon_build_tests;
 

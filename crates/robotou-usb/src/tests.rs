@@ -492,7 +492,21 @@ fn request_ledger_replays_identical_results_and_rejects_id_reuse() {
 
 #[test]
 fn strict_backend_fakes_refuse_unscripted_root_work() {
-    assert!(StrictFakeHelperSpawner.spawn(HelperRole::Export).is_err());
+    let clock = VirtualClock::default();
+    let mut broker = SudoBroker::new(clock);
+    let operation = OpId {
+        owner: lease(),
+        sequence: 99,
+    };
+    let challenge = broker.challenge(
+        CredentialScope::Local {
+            effective_user: "test".into(),
+        },
+        operation,
+    );
+    assert!(StrictFakeHelperSpawner
+        .spawn(challenge.ticket(), HelperRole::Export)
+        .is_err());
     let journal = JournalId::parse("0123456789abcdef0123456789abcdef").unwrap();
     assert!(StrictFakeJournalStore.read(&journal).is_err());
     assert!(StrictFakeLeaseLocks.acquire_export().is_err());

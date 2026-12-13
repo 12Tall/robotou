@@ -1,6 +1,6 @@
 pub use crate::protocol::HelperCapabilities;
 #[cfg(target_os = "linux")]
-use crate::HelperRole;
+use crate::{linux::resolve_system_tool, linux::SystemTool, HelperRole};
 use crate::{HelperReply, JournalId, UsbError, UsbErrorKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,28 +65,15 @@ fn probe_capabilities() -> Result<HelperCapabilities, UsbError> {
         HelperRole::Import,
         HelperRole::Recover,
     ]);
-    capabilities.sudo_available = any_tool(&["/usr/bin/sudo", "/bin/sudo"]);
-    capabilities.usbip_available = any_tool(&[
-        "/usr/bin/usbip",
-        "/usr/sbin/usbip",
-        "/bin/usbip",
-        "/sbin/usbip",
-    ]);
-    capabilities.modprobe_available =
-        any_tool(&["/usr/sbin/modprobe", "/sbin/modprobe", "/usr/bin/modprobe"]);
+    capabilities.sudo_available = resolve_system_tool(SystemTool::Sudo).is_ok();
+    capabilities.usbip_available = resolve_system_tool(SystemTool::Usbip).is_ok();
+    capabilities.modprobe_available = resolve_system_tool(SystemTool::Modprobe).is_ok();
     Ok(capabilities)
 }
 
 #[cfg(not(target_os = "linux"))]
 fn probe_capabilities() -> Result<HelperCapabilities, UsbError> {
     Err(UsbError::unsupported())
-}
-
-#[cfg(target_os = "linux")]
-fn any_tool(paths: &[&str]) -> bool {
-    paths
-        .iter()
-        .any(|path| std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()))
 }
 
 #[cfg(target_os = "linux")]
