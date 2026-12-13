@@ -5,6 +5,7 @@ use std::str::FromStr;
 
 /// A normalized USB vendor/product selector.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UsbId {
     pub vendor: u16,
     pub product: u16,
@@ -122,6 +123,7 @@ impl fmt::Debug for BusId {
 
 /// Boot evidence is separate from inventory. Missing evidence forbids identity reuse.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum BootIdentityValue {
     Known(String),
     Uncertain,
@@ -134,6 +136,7 @@ pub trait BootIdentity: Send + Sync {
 
 /// Descriptor evidence kept independently from display strings.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DescriptorEvidence {
     pub bcd_device: u16,
     pub device_class: u8,
@@ -142,6 +145,7 @@ pub struct DescriptorEvidence {
 
 /// Identity of the opened kernel object, used to revalidate continuity before mutation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KernelObjectIdentity {
     pub device: u64,
     pub inode: u64,
@@ -149,6 +153,7 @@ pub struct KernelObjectIdentity {
 
 /// Facts that distinguish the current occupant of a topology location.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeviceIncarnation {
     pub boot: BootIdentityValue,
     pub topology_path: String,

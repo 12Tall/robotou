@@ -1,9 +1,9 @@
-//! USB forwarding's portable model and read-only inventory boundary.
-//!
-//! This crate deliberately contains no binding, elevation, or forwarding implementation yet.
+//! USB forwarding's portable model, framing, helper entry points, and backend seams.
 
 mod backend;
+mod codec;
 mod error;
+pub mod helper;
 mod identity;
 mod inventory;
 mod protocol;
@@ -14,17 +14,27 @@ mod unsupported;
 pub mod linux;
 
 pub use backend::{
-    Clock, CommandOutput, CommandRunner, FakeCommandRunner, FakeSysfs, Privilege, RunningCommand,
-    SystemCommand, VirtualClock,
+    Clock, CommandOutput, CommandRunner, ConnectedSocketPair, FakeCommandRunner, FakeSysfs,
+    HelperProcess, HelperSpawner, JournalStore, LeaseLocks, Privilege, RunningCommand, SafetyProbe,
+    SocketFactory, SocketStream, StrictFakeHelperSpawner, StrictFakeJournalStore,
+    StrictFakeLeaseLocks, StrictFakeSafetyProbe, StrictFakeSocketFactory, StrictFakeUsbKernel,
+    SystemCommand, UsbKernel, VirtualClock, LOOPBACK_ANY_PORT,
 };
+pub use codec::{read_helper_frame, write_helper_frame, FrameDecoder, FrameEncoder};
 pub use error::{UsbError, UsbErrorKind};
+pub use helper::{dispatch_internal, parse_internal_request, InternalRequest};
 pub use identity::{
     BootIdentity, BootIdentityValue, BusId, DescriptorEvidence, DeviceIncarnation,
     KernelObjectIdentity, UsbId,
 };
 pub use inventory::{DriverSnapshot, InterfaceDriver, Safety, SysfsRead, UsbDevice, VhciPort};
 pub use protocol::{
-    ControlFrame, Endpoint, HelperFrame, HelperRole, OperationId, MAX_CONTROL_FRAME, MAX_DATA_FRAME,
+    request_allowed, validate_lease_key, ControlFrame, Endpoint, FailureDetail, Hello,
+    HelperCapabilities, HelperFrame, HelperPhase, HelperReply, HelperRequest, HelperRole,
+    JournalId, LeaseHandle, LeaseNotice, LedgerDecision, Operation, OperationId, Renew,
+    RequestLedger, ResultEnvelope, SessionId, StopLease, HELPER_PROTOCOL, MAX_CONTROL_FRAME,
+    MAX_DATA_FRAME, MAX_DESTINATION_BYTES, MAX_INTERFACES_PER_DEVICE, MAX_LEASES_PER_SESSION,
+    MAX_PROFILE_BYTES, MAX_SERIAL_BYTES, MAX_TOPOLOGY_BYTES,
 };
 pub use state::{
     reduce, AcquisitionScope, Effect, EffectKind, Event, GenerationCoverage, LeaseKey, Lifecycle,

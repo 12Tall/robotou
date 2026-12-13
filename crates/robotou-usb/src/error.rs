@@ -30,6 +30,7 @@ pub enum UsbErrorKind {
 
 /// A typed, secret-free USB failure.
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[error("{kind:?}: {message}")]
 pub struct UsbError {
     pub kind: UsbErrorKind,

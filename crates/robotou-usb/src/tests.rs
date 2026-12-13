@@ -1,5 +1,5 @@
 use crate::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
 fn error(kind: UsbErrorKind) -> UsbError {
@@ -155,6 +155,400 @@ fn identities_busid_serde_and_evidence_are_strict() {
         ..base
     };
     assert!(!uncertain.reusable());
+}
+
+fn hello_frame() -> HelperFrame {
+    HelperFrame::Control(Box::new(ControlFrame::Hello(Hello {
+        protocol: HELPER_PROTOCOL,
+        role: HelperRole::Export,
+        session_id: SessionId::parse("0123456789abcdef0123456789abcdef").unwrap(),
+        capabilities: HelperCapabilities::current(vec![HelperRole::Export]),
+    })))
+}
+
+fn raw_control(payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.push(1);
+    frame.extend_from_slice(payload);
+    frame
+}
+
+fn operation_frame() -> HelperFrame {
+    let owner = lease();
+    HelperFrame::Control(Box::new(ControlFrame::Operation(Operation {
+        session_id: SessionId::parse("0123456789abcdef0123456789abcdef").unwrap(),
+        op: OpId {
+            owner: owner.clone(),
+            sequence: 1,
+        },
+        covers: GenerationCoverage {
+            local: 0,
+            remote: 0,
+        },
+        request: HelperRequest::PrepareExport {
+            key: owner,
+            profile: "profile".into(),
+        },
+    })))
+}
+
+fn failure_frame() -> HelperFrame {
+    let owner = lease();
+    HelperFrame::Control(Box::new(ControlFrame::Result(ResultEnvelope {
+        session_id: SessionId::parse("0123456789abcdef0123456789abcdef").unwrap(),
+        op: OpId { owner, sequence: 2 },
+        covers: GenerationCoverage {
+            local: 0,
+            remote: 0,
+        },
+        reply: HelperReply::Failed(FailureDetail {
+            error: UsbError::new(UsbErrorKind::Unavailable, "unavailable"),
+            recovery_required: false,
+        }),
+    })))
+}
+
+fn control_payload(frame: &HelperFrame) -> Vec<u8> {
+    FrameEncoder::encode(frame).unwrap()[5..].to_vec()
+}
+
+fn assert_control_payload_decodes(payload: &[u8]) {
+    let frames = FrameDecoder::new().push(&raw_control(payload)).unwrap();
+    assert_eq!(frames.len(), 1);
+}
+
+#[test]
+fn codec_round_trips_arbitrary_chunk_splits_and_data_handles() {
+    let frames = [
+        hello_frame(),
+        HelperFrame::Data {
+            lease: LeaseHandle([7; 16]),
+            bytes: (0..=255).collect(),
+        },
+    ];
+    let encoded = frames
+        .iter()
+        .flat_map(|frame| FrameEncoder::encode(frame).unwrap())
+        .collect::<Vec<_>>();
+    for seed in 0..64_u64 {
+        let mut decoder = FrameDecoder::new();
+        let mut decoded = Vec::new();
+        let mut offset = 0;
+        let mut state = seed + 1;
+        while offset < encoded.len() {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let width = 1 + ((state >> 32) as usize % 31);
+            let end = (offset + width).min(encoded.len());
+            decoded.extend(decoder.push(&encoded[offset..end]).unwrap());
+            offset = end;
+        }
+        decoder.finish().unwrap();
+        assert_eq!(decoded, frames);
+    }
+}
+
+#[test]
+fn codec_rejects_unknown_fields_at_every_control_record_layer() {
+    for frame in [hello_frame(), operation_frame(), failure_frame()] {
+        assert_control_payload_decodes(&control_payload(&frame));
+    }
+
+    let mut envelope: serde_json::Value =
+        serde_json::from_slice(&control_payload(&hello_frame())).unwrap();
+    envelope
+        .as_object_mut()
+        .unwrap()
+        .insert("unknown".into(), serde_json::Value::Bool(true));
+
+    let mut usb_id: serde_json::Value =
+        serde_json::from_slice(&control_payload(&operation_frame())).unwrap();
+    usb_id["message"]["request"]["key"]["incarnation"]["id"]
+        .as_object_mut()
+        .unwrap()
+        .insert("unknown".into(), serde_json::Value::Bool(true));
+
+    let mut failure_error: serde_json::Value =
+        serde_json::from_slice(&control_payload(&failure_frame())).unwrap();
+    failure_error["message"]["reply"]["error"]
+        .as_object_mut()
+        .unwrap()
+        .insert("unknown".into(), serde_json::Value::Bool(true));
+
+    for invalid in [envelope, usb_id, failure_error] {
+        let payload = serde_json::to_vec(&invalid).unwrap();
+        assert!(FrameDecoder::new().push(&raw_control(&payload)).is_err());
+    }
+}
+
+#[test]
+fn codec_duplicate_guard_rejects_otherwise_valid_envelope_and_nested_record() {
+    let valid = String::from_utf8(control_payload(&hello_frame())).unwrap();
+    assert_control_payload_decodes(valid.as_bytes());
+
+    let duplicate_envelope = valid.replacen(
+        "\"type\":\"hello\"",
+        "\"type\":\"hello\",\"type\":\"hello\"",
+        1,
+    );
+    let duplicate_nested = valid.replacen("\"protocol\":1", "\"protocol\":1,\"protocol\":1", 1);
+    assert_ne!(duplicate_envelope, valid);
+    assert_ne!(duplicate_nested, valid);
+    assert!(FrameDecoder::new()
+        .push(&raw_control(duplicate_envelope.as_bytes()))
+        .is_err());
+    assert!(FrameDecoder::new()
+        .push(&raw_control(duplicate_nested.as_bytes()))
+        .is_err());
+}
+
+#[test]
+fn codec_rejects_truncation_oversize_invalid_tags_duplicates_unknowns_and_trailing_json() {
+    let encoded = FrameEncoder::encode(&hello_frame()).unwrap();
+    for end in 1..encoded.len() {
+        let mut decoder = FrameDecoder::new();
+        let _ = decoder.push(&encoded[..end]);
+        assert!(decoder.finish().is_err(), "accepted truncation at {end}");
+    }
+
+    let mut oversized = Vec::from(((MAX_CONTROL_FRAME + 1) as u32).to_be_bytes());
+    oversized.push(1);
+    assert!(FrameDecoder::new().push(&oversized).is_err());
+    crate::codec::reset_payload_allocation_count();
+    assert!(read_helper_frame(&mut std::io::Cursor::new(&oversized)).is_err());
+    assert_eq!(
+        crate::codec::payload_allocation_count(),
+        0,
+        "oversized declarations must be rejected before payload allocation"
+    );
+    let mut invalid_kind = vec![0, 0, 0, 0, 99];
+    assert!(FrameDecoder::new().push(&invalid_kind).is_err());
+    invalid_kind.clear();
+
+    for payload in [
+        br#"{"type":"bogus","message":{}}"#.as_slice(),
+        br#"{"type":"hello","type":"hello","message":{}}"#.as_slice(),
+        br#"{"type":"hello","message":{"protocol":1,"role":"export","session_id":"0123456789abcdef0123456789abcdef","capabilities":{"protocol":1,"os":"linux","roles":[],"sudo_available":false,"usbip_available":false,"modprobe_available":false,"max_leases":16,"max_control_frame":4096,"max_data_frame":65536},"unknown":true}}"#.as_slice(),
+        br#"{"type":"hello","message":{"protocol":1,"role":"export","session_id":"0123456789abcdef0123456789abcdef","capabilities":{"protocol":1,"os":"linux","roles":[],"sudo_available":false,"usbip_available":false,"modprobe_available":false,"max_leases":16,"max_control_frame":4096,"max_data_frame":65536}}}x"#.as_slice(),
+    ] {
+        assert!(FrameDecoder::new().push(&raw_control(payload)).is_err());
+    }
+}
+
+#[test]
+fn codec_deterministic_fuzz_inputs_never_escape_bounds_or_panic() {
+    for seed in 0..2_000_u64 {
+        let mut state = seed ^ 0xa5a5_5a5a_1234_5678;
+        let length = (seed as usize % 96) + 1;
+        let mut bytes = Vec::with_capacity(length);
+        for _ in 0..length {
+            state = state
+                .wrapping_mul(2862933555777941757)
+                .wrapping_add(3037000493);
+            bytes.push((state >> 24) as u8);
+        }
+        let mut decoder = FrameDecoder::new();
+        let result = decoder.push(&bytes);
+        if result.is_ok() {
+            let _ = decoder.finish();
+        }
+    }
+}
+
+#[test]
+fn helper_internal_grammar_is_exact_and_reserved_malformed_argv_is_consumed() {
+    let strings = |values: &[&str]| {
+        values
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        parse_internal_request(&strings(&["__usb-probe"])),
+        Some(Ok(InternalRequest::Probe))
+    );
+    assert!(matches!(
+        parse_internal_request(&strings(&[
+            "__usb-helper",
+            "recover",
+            "--lease",
+            "0123456789abcdef0123456789abcdef"
+        ])),
+        Some(Ok(InternalRequest::RecoverLease(_)))
+    ));
+    for malformed in [
+        strings(&["__usb-probe", "extra"]),
+        strings(&["__usb-helper"]),
+        strings(&["__usb-helper", "recover", "--lease", "ABC"]),
+        strings(&["__usb-unknown"]),
+    ] {
+        assert!(matches!(parse_internal_request(&malformed), Some(Err(_))));
+    }
+    assert_eq!(parse_internal_request(&strings(&["normal"])), None);
+    #[cfg(target_os = "linux")]
+    assert!(matches!(
+        dispatch_internal(&strings(&["__usb-probe"])),
+        Some(Ok(HelperReply::Capabilities(_)))
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn privileged_internal_stubs_require_root_before_reporting_unsupported() {
+    let strings = |values: &[&str]| {
+        values
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let commands = [
+        strings(&["__usb-helper", "export"]),
+        strings(&["__usb-helper", "import"]),
+        strings(&["__usb-helper", "recover", "--inspect"]),
+        strings(&[
+            "__usb-helper",
+            "recover",
+            "--lease",
+            "0123456789abcdef0123456789abcdef",
+        ]),
+    ];
+    // SAFETY: geteuid has no preconditions and no side effects.
+    let expected = if unsafe { libc::geteuid() } == 0 {
+        UsbErrorKind::Unsupported
+    } else {
+        UsbErrorKind::SudoRequired
+    };
+    for command in commands {
+        let error = dispatch_internal(&command).unwrap().unwrap_err();
+        assert_eq!(error.kind, expected);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn internal_probe_and_privileged_stubs_are_unsupported_off_linux() {
+    for command in [
+        vec!["__usb-probe".to_owned()],
+        vec!["__usb-helper".to_owned(), "export".to_owned()],
+    ] {
+        assert_eq!(
+            dispatch_internal(&command).unwrap().unwrap_err().kind,
+            UsbErrorKind::Unsupported
+        );
+    }
+}
+
+#[test]
+fn request_ledger_replays_identical_results_and_rejects_id_reuse() {
+    let key = lease();
+    let operation = Operation {
+        session_id: SessionId::parse("0123456789abcdef0123456789abcdef").unwrap(),
+        op: OpId {
+            owner: key.clone(),
+            sequence: 44,
+        },
+        covers: GenerationCoverage {
+            local: 2,
+            remote: 3,
+        },
+        request: HelperRequest::PrepareExport {
+            key,
+            profile: "profile".into(),
+        },
+    };
+    let mut ledger = RequestLedger::default();
+    assert_eq!(ledger.admit(&operation), LedgerDecision::Execute);
+    assert_eq!(ledger.admit(&operation), LedgerDecision::Pending);
+    assert!(request_allowed(
+        HelperRole::Export,
+        HelperPhase::Admitted,
+        &operation.request
+    ));
+    assert!(!request_allowed(
+        HelperRole::Import,
+        HelperPhase::Admitted,
+        &operation.request
+    ));
+    let result = ResultEnvelope {
+        session_id: operation.session_id.clone(),
+        op: operation.op.clone(),
+        covers: operation.covers,
+        reply: HelperReply::Failed(FailureDetail {
+            error: error(UsbErrorKind::Unavailable),
+            recovery_required: false,
+        }),
+    };
+    ledger.complete(result.clone()).unwrap();
+    assert_eq!(
+        ledger.admit(&operation),
+        LedgerDecision::Replay(Box::new(result))
+    );
+    let mut changed = operation;
+    changed.request = HelperRequest::BindOwned {
+        lease: LeaseHandle([1; 16]),
+    };
+    assert_eq!(ledger.admit(&changed), LedgerDecision::ProtocolViolation);
+}
+
+#[test]
+fn strict_backend_fakes_refuse_unscripted_root_work() {
+    assert!(StrictFakeHelperSpawner.spawn(HelperRole::Export).is_err());
+    let journal = JournalId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    assert!(StrictFakeJournalStore.read(&journal).is_err());
+    assert!(StrictFakeLeaseLocks.acquire_export().is_err());
+    assert!(StrictFakeSafetyProbe.check(&lease()).is_err());
+    assert!(StrictFakeSocketFactory
+        .connected_ipv4_pair(LOOPBACK_ANY_PORT)
+        .is_err());
+    assert!(StrictFakeUsbKernel
+        .bind_owned(LeaseHandle([0; 16]), &lease())
+        .is_err());
+}
+
+#[test]
+fn full_identity_projection_distinguishes_every_incarnation_field() {
+    let owner = lease();
+    let base = full_identity(&owner);
+    let mut variants = Vec::new();
+    macro_rules! changed {
+        ($field:ident, $value:expr) => {{
+            let mut value = owner.clone();
+            value.incarnation.$field = $value;
+            variants.push(full_identity(&value));
+        }};
+    }
+    changed!(boot, BootIdentityValue::Known("other-boot".into()));
+    changed!(topology_path, "other/topology".into());
+    changed!(busid, BusId::parse("2-9").unwrap());
+    changed!(busnum, 2);
+    changed!(devnum, 9);
+    changed!(id, UsbId::parse("1234:5678").unwrap());
+    changed!(serial, Some(b"other".to_vec()));
+    changed!(serial_truncated, true);
+    let mut bcd = owner.clone();
+    bcd.incarnation.descriptors.bcd_device ^= 1;
+    variants.push(full_identity(&bcd));
+    let mut class = owner.clone();
+    class.incarnation.descriptors.device_class = 0xff;
+    variants.push(full_identity(&class));
+    let mut configurations = owner.clone();
+    configurations.incarnation.descriptors.configuration_count = 2;
+    variants.push(full_identity(&configurations));
+    let mut object_device = owner.clone();
+    object_device.incarnation.kernel_object.device += 1;
+    variants.push(full_identity(&object_device));
+    let mut object_inode = owner.clone();
+    object_inode.incarnation.kernel_object.inode += 1;
+    variants.push(full_identity(&object_inode));
+
+    for variant in variants {
+        assert_ne!(base, variant);
+    }
+
+    let mut different_account = owner.clone();
+    different_account.instance = "different-instance".into();
+    assert_eq!(base, full_identity(&different_account));
+    assert_ne!(account_token(&owner), account_token(&different_account));
 }
 
 #[test]
@@ -498,6 +892,10 @@ struct FullIdentity {
     vendor: u16,
     product: u16,
     serial: Option<Vec<u8>>,
+    serial_truncated: bool,
+    bcd_device: u16,
+    device_class: u8,
+    configuration_count: u8,
     object_device: u64,
     object_inode: u64,
 }
@@ -516,6 +914,10 @@ fn full_identity(owner: &LeaseKey) -> FullIdentity {
         vendor: incarnation.id.vendor,
         product: incarnation.id.product,
         serial: incarnation.serial.clone(),
+        serial_truncated: incarnation.serial_truncated,
+        bcd_device: incarnation.descriptors.bcd_device,
+        device_class: incarnation.descriptors.device_class,
+        configuration_count: incarnation.descriptors.configuration_count,
         object_device: incarnation.kernel_object.device,
         object_inode: incarnation.kernel_object.inode,
     }
@@ -551,16 +953,22 @@ enum EvidenceKind {
 
 #[derive(Debug, Clone)]
 struct CleanupEvidence {
+    issuer: OpId,
+    emitted_kind: EffectKind,
+    issue_coverage: GenerationCoverage,
+    scope: BTreeSet<FullIdentity>,
     kind: EvidenceKind,
     observed_generation: u64,
     successful: bool,
     delivered: bool,
+    authoritative: bool,
 }
 
 #[derive(Debug, Clone)]
 struct Work {
     op: OpId,
     kind: EffectKind,
+    issue_coverage: GenerationCoverage,
     scope: BTreeSet<FullIdentity>,
     dispatched: bool,
     frozen: Option<Event>,
@@ -576,6 +984,7 @@ struct World {
     remote: BTreeMap<FullIdentity, Account>,
     work: BTreeMap<u64, Work>,
     evidence: BTreeMap<u64, CleanupEvidence>,
+    abandoned: HashSet<OpId>,
     retired: BTreeSet<u64>,
     emitted: BTreeSet<u64>,
     external_baseline: BTreeSet<(ResourceKind, FullIdentity)>,
@@ -594,6 +1003,10 @@ fn sentinel_identity(kind: ResourceKind) -> FullIdentity {
         vendor: 0xffff,
         product: kind as u16,
         serial: Some(vec![kind as u8]),
+        serial_truncated: false,
+        bcd_device: kind as u16,
+        device_class: kind as u8,
+        configuration_count: 1,
         object_device: 900 + kind as u64,
         object_inode: 1_900 + kind as u64,
     }
@@ -608,6 +1021,7 @@ impl Default for World {
             remote: BTreeMap::new(),
             work: BTreeMap::new(),
             evidence: BTreeMap::new(),
+            abandoned: HashSet::new(),
             retired: BTreeSet::new(),
             emitted: BTreeSet::new(),
             external_baseline: BTreeSet::new(),
@@ -844,6 +1258,10 @@ fn ingest_effects(world: &mut World, effects: Vec<Effect>) {
                     Work {
                         op: *op,
                         kind,
+                        issue_coverage: GenerationCoverage {
+                            local: world.local_generation,
+                            remote: world.remote_generation,
+                        },
                         scope,
                         dispatched: false,
                         frozen: None,
@@ -928,16 +1346,26 @@ fn execute(world: &mut World, sequence: u64, choice: usize) {
     };
     let evidence = match work.kind {
         EffectKind::RestoreLocal | EffectKind::Recover => Some(CleanupEvidence {
+            issuer: work.op.clone(),
+            emitted_kind: work.kind.clone(),
+            issue_coverage: work.issue_coverage,
+            scope: work.scope.clone(),
             kind: EvidenceKind::Local,
             observed_generation: world.local_generation,
             successful: successful_evidence(&event),
             delivered: false,
+            authoritative: false,
         }),
         EffectKind::DetachRemote { .. } | EffectKind::ReconcileRemote => Some(CleanupEvidence {
+            issuer: work.op.clone(),
+            emitted_kind: work.kind.clone(),
+            issue_coverage: work.issue_coverage,
+            scope: work.scope.clone(),
             kind: EvidenceKind::Remote,
             observed_generation: world.remote_generation,
             successful: successful_evidence(&event),
             delivered: false,
+            authoritative: false,
         }),
         _ => None,
     };
@@ -1102,9 +1530,36 @@ fn queued_can_acquire(world: &World, remote: bool) -> bool {
 
 fn evidence_covers(world: &World, kind: EvidenceKind, generation: u64) -> bool {
     world.evidence.values().any(|evidence| {
+        let expected_class = match kind {
+            EvidenceKind::Local => matches!(
+                evidence.emitted_kind,
+                EffectKind::RestoreLocal | EffectKind::Recover
+            ),
+            EvidenceKind::Remote => matches!(
+                evidence.emitted_kind,
+                EffectKind::DetachRemote { .. } | EffectKind::ReconcileRemote
+            ),
+        };
+        let issued_generation = match kind {
+            EvidenceKind::Local => evidence.issue_coverage.local,
+            EvidenceKind::Remote => evidence.issue_coverage.remote,
+        };
         evidence.kind == kind
+            && expected_class
             && evidence.successful
             && evidence.delivered
+            && evidence.authoritative
+            && world.emitted.contains(&evidence.issuer.sequence)
+            && !world.abandoned.contains(&evidence.issuer)
+            && world
+                .work
+                .get(&evidence.issuer.sequence)
+                .is_some_and(|work| {
+                    work.op == evidence.issuer
+                        && work.kind == evidence.emitted_kind
+                        && work.scope == evidence.scope
+                })
+            && issued_generation >= generation
             && evidence.observed_generation >= generation
     })
 }
@@ -1295,9 +1750,20 @@ fn deliver(
         if after.lease.is_none() {
             world.retired.extend(removed);
         }
+        let authoritative = result_op_for_test(&event).is_some_and(|event_op| {
+            event_op == &work.op
+                && world.emitted.contains(&sequence)
+                && !world.abandoned.contains(&work.op)
+                && before.outstanding.get(event_op).is_some_and(|record| {
+                    !record.abandoned
+                        && matching_result_for_test(&event, &record.kind)
+                        && record.kind == work.kind
+                })
+        });
         world.work.get_mut(&sequence).unwrap().delivered = true;
         if let Some(evidence) = world.evidence.get_mut(&sequence) {
             evidence.delivered = true;
+            evidence.authoritative = authoritative;
         }
     }
     *lifecycle = after;
@@ -1310,6 +1776,29 @@ fn deliver(
 }
 
 fn attempt_event(lifecycle: &mut Lifecycle, world: &mut World, event: Event) -> Result<(), String> {
+    // Deadline abandonment is world ground truth: the exact emitted, still-pending remote
+    // operation and the deadline event establish it before the reducer is consulted. A timer
+    // queued before delivery is stale once the world's result has been delivered.
+    let deadline_op = match &event {
+        Event::OperationDeadline { op, .. } => world.work.get(&op.sequence).and_then(|work| {
+            (world.emitted.contains(&op.sequence)
+                && work.op == *op
+                && !work.delivered
+                && matches!(
+                    work.kind,
+                    EffectKind::ConnectExport
+                        | EffectKind::AttachRemote
+                        | EffectKind::DetachRemote { .. }
+                        | EffectKind::ReconcileRemote
+                ))
+            .then(|| op.clone())
+        }),
+        _ => None,
+    };
+    if let Some(op) = &deadline_op {
+        world.abandoned.insert(op.clone());
+    }
+
     let expected = expected_validity(lifecycle, &event);
     let reduction = reduce(lifecycle, event.clone());
     if reduction.is_ok() != expected {
@@ -1319,11 +1808,324 @@ fn attempt_event(lifecycle: &mut Lifecycle, world: &mut World, event: Event) -> 
         ));
     }
     if let Ok((after, effects)) = reduction {
+        if let Some(op) = &deadline_op {
+            let reducer_abandoned = after
+                .outstanding
+                .get(op)
+                .is_some_and(|record| record.abandoned);
+            if !reducer_abandoned {
+                return Err(format!(
+                    "deadline abandonment disagreement for {op:?}: world=true reducer=false"
+                ));
+            }
+        }
         *lifecycle = after;
         ingest_effects(world, effects);
     }
     world.action_log.push(format!("event {event:?}"));
     Ok(())
+}
+
+fn corrupted_clean_fixture() -> (Lifecycle, World, OpId) {
+    let owner = lease_named("oracle", 901);
+    let op = OpId {
+        owner: owner.clone(),
+        sequence: 901,
+    };
+    let mut lifecycle = Lifecycle::default();
+    lifecycle.lease = Some(owner);
+    lifecycle.state = UsbState::Detaching;
+    lifecycle.prepared = PreparedObligation::Released;
+    lifecycle.local = LocalObligation::NotBound;
+    lifecycle.remote = RemoteObligation::Clean;
+    let mut world = World::default();
+    world.retired.insert(op.sequence);
+    (lifecycle, world, op)
+}
+
+fn insert_oracle_evidence(
+    world: &mut World,
+    issuer: OpId,
+    work_op: OpId,
+    emitted_kind: EffectKind,
+    emitted: bool,
+) {
+    let sequence = issuer.sequence;
+    if emitted {
+        world.emitted.insert(sequence);
+    }
+    world.work.insert(
+        sequence,
+        Work {
+            op: work_op,
+            kind: emitted_kind.clone(),
+            issue_coverage: GenerationCoverage {
+                local: 0,
+                remote: 0,
+            },
+            scope: BTreeSet::new(),
+            dispatched: true,
+            frozen: None,
+            delivered: true,
+            blocked: false,
+        },
+    );
+    world.evidence.insert(
+        sequence,
+        CleanupEvidence {
+            issuer,
+            emitted_kind,
+            issue_coverage: GenerationCoverage {
+                local: 0,
+                remote: 0,
+            },
+            scope: BTreeSet::new(),
+            kind: EvidenceKind::Remote,
+            observed_generation: 0,
+            successful: true,
+            delivered: true,
+            authoritative: true,
+        },
+    );
+}
+
+#[test]
+fn cleanup_oracle_rejects_abandoned_unsolicited_wrong_class_and_replayed_evidence() {
+    let (lifecycle, mut abandoned, op) = corrupted_clean_fixture();
+    insert_oracle_evidence(
+        &mut abandoned,
+        op.clone(),
+        op.clone(),
+        EffectKind::ReconcileRemote,
+        true,
+    );
+    abandoned.abandoned.insert(op.clone());
+    assert!(check_world(&lifecycle, &abandoned).is_err());
+
+    let (lifecycle, mut unsolicited, op) = corrupted_clean_fixture();
+    insert_oracle_evidence(
+        &mut unsolicited,
+        op.clone(),
+        op,
+        EffectKind::ReconcileRemote,
+        false,
+    );
+    assert!(check_world(&lifecycle, &unsolicited).is_err());
+
+    let (lifecycle, mut wrong_class, op) = corrupted_clean_fixture();
+    insert_oracle_evidence(
+        &mut wrong_class,
+        op.clone(),
+        op,
+        EffectKind::RestoreLocal,
+        true,
+    );
+    assert!(check_world(&lifecycle, &wrong_class).is_err());
+
+    let (lifecycle, mut replayed, op) = corrupted_clean_fixture();
+    let mut other = op.clone();
+    other.owner.instance = "replayed-owner".into();
+    insert_oracle_evidence(&mut replayed, op, other, EffectKind::ReconcileRemote, true);
+    assert!(check_world(&lifecycle, &replayed).is_err());
+
+    let (lifecycle, mut stale, op) = corrupted_clean_fixture();
+    insert_oracle_evidence(
+        &mut stale,
+        op.clone(),
+        op,
+        EffectKind::ReconcileRemote,
+        true,
+    );
+    stale.remote_generation = 1;
+    assert!(check_world(&lifecycle, &stale).is_err());
+}
+
+fn attached_simulator() -> (Lifecycle, World) {
+    let mut lifecycle = Lifecycle::default();
+    let mut world = World::default();
+    attempt_event(
+        &mut lifecycle,
+        &mut world,
+        Event::AttachRequested(lease_named("abandonment", 902)),
+    )
+    .unwrap();
+    for (sequence, choice) in [(1, 0), (2, 1), (3, 1), (4, 1)] {
+        run_work(&mut lifecycle, &mut world, sequence, choice).unwrap();
+    }
+    attempt_event(&mut lifecycle, &mut world, Event::DetachRequested).unwrap();
+    run_work(&mut lifecycle, &mut world, 5, 1).unwrap();
+    run_work(&mut lifecycle, &mut world, 6, 1).unwrap();
+    (lifecycle, world)
+}
+
+#[test]
+fn world_deadline_fact_detects_reducer_abandonment_disagreement() {
+    let owner = lease_named("deadline-disagreement", 903);
+    let op = OpId { owner, sequence: 1 };
+    let mut lifecycle = Lifecycle::default();
+    let mut world = World::default();
+    world.emitted.insert(op.sequence);
+    world.work.insert(
+        op.sequence,
+        Work {
+            op: op.clone(),
+            kind: EffectKind::ReconcileRemote,
+            issue_coverage: GenerationCoverage {
+                local: 0,
+                remote: 0,
+            },
+            scope: BTreeSet::new(),
+            dispatched: true,
+            frozen: None,
+            delivered: false,
+            blocked: false,
+        },
+    );
+    let result = attempt_event(
+        &mut lifecycle,
+        &mut world,
+        Event::OperationDeadline {
+            op: op.clone(),
+            deadline: Duration::from_secs(5),
+        },
+    );
+    assert!(result.is_err());
+    assert!(world.abandoned.contains(&op));
+}
+
+#[test]
+fn stale_deadlines_after_attach_and_detach_delivery_are_ignored() {
+    let mut attach_lifecycle = Lifecycle::default();
+    let mut attach_world = World::default();
+    attempt_event(
+        &mut attach_lifecycle,
+        &mut attach_world,
+        Event::AttachRequested(lease_named("stale-attach", 904)),
+    )
+    .unwrap();
+    for (sequence, choice) in [(1, 0), (2, 1), (3, 1), (4, 1)] {
+        run_work(&mut attach_lifecycle, &mut attach_world, sequence, choice).unwrap();
+    }
+    let attach = attach_world.work[&4].op.clone();
+    attempt_event(
+        &mut attach_lifecycle,
+        &mut attach_world,
+        Event::OperationDeadline {
+            op: attach.clone(),
+            deadline: Duration::from_secs(5),
+        },
+    )
+    .unwrap();
+    assert!(!attach_world.abandoned.contains(&attach));
+
+    let (mut detach_lifecycle, mut detach_world) = attached_simulator();
+    let detach = detach_world.work[&7].op.clone();
+    dispatch(&mut detach_world, 7);
+    execute(&mut detach_world, 7, 1);
+    deliver(&mut detach_lifecycle, &mut detach_world, 7, false).unwrap();
+    attempt_event(
+        &mut detach_lifecycle,
+        &mut detach_world,
+        Event::OperationDeadline {
+            op: detach.clone(),
+            deadline: Duration::from_secs(5),
+        },
+    )
+    .unwrap();
+    assert!(!detach_world.abandoned.contains(&detach));
+}
+
+#[test]
+fn real_detach_and_reconcile_deadlines_are_world_abandonment_facts() {
+    let (mut detach_lifecycle, mut detach_world) = attached_simulator();
+    let detach = detach_world.work.get(&7).unwrap().op.clone();
+    dispatch(&mut detach_world, 7);
+    execute(&mut detach_world, 7, 1);
+    attempt_event(
+        &mut detach_lifecycle,
+        &mut detach_world,
+        Event::OperationDeadline {
+            op: detach.clone(),
+            deadline: Duration::from_secs(5),
+        },
+    )
+    .unwrap();
+    assert!(detach_world.abandoned.contains(&detach));
+    assert!(detach_lifecycle.outstanding[&detach].abandoned);
+    deliver(&mut detach_lifecycle, &mut detach_world, 7, false).unwrap();
+    assert!(!detach_world.evidence[&7].authoritative);
+
+    let (mut reconcile_lifecycle, mut reconcile_world) = attached_simulator();
+    let detach = reconcile_world.work.get(&7).unwrap().op.clone();
+    dispatch(&mut reconcile_world, 7);
+    execute(&mut reconcile_world, 7, 1);
+    attempt_event(
+        &mut reconcile_lifecycle,
+        &mut reconcile_world,
+        Event::OperationDeadline {
+            op: detach,
+            deadline: Duration::from_secs(5),
+        },
+    )
+    .unwrap();
+    let reconcile_sequence = reconcile_world
+        .work
+        .iter()
+        .find_map(|(sequence, work)| {
+            matches!(work.kind, EffectKind::ReconcileRemote).then_some(*sequence)
+        })
+        .unwrap();
+    let reconcile = reconcile_world.work[&reconcile_sequence].op.clone();
+    dispatch(&mut reconcile_world, reconcile_sequence);
+    execute(&mut reconcile_world, reconcile_sequence, 1);
+    attempt_event(
+        &mut reconcile_lifecycle,
+        &mut reconcile_world,
+        Event::OperationDeadline {
+            op: reconcile.clone(),
+            deadline: Duration::from_secs(5),
+        },
+    )
+    .unwrap();
+    assert!(reconcile_world.abandoned.contains(&reconcile));
+    assert!(reconcile_lifecycle.outstanding[&reconcile].abandoned);
+    deliver(
+        &mut reconcile_lifecycle,
+        &mut reconcile_world,
+        reconcile_sequence,
+        false,
+    )
+    .unwrap();
+    assert!(!reconcile_world.evidence[&reconcile_sequence].authoritative);
+}
+
+#[test]
+fn duplicate_delivery_after_abandonment_does_not_authorize_evidence() {
+    let (mut lifecycle, mut world) = attached_simulator();
+    let detach = world.work.get(&7).unwrap().op.clone();
+    dispatch(&mut world, 7);
+    execute(&mut world, 7, 1);
+    attempt_event(
+        &mut lifecycle,
+        &mut world,
+        Event::OperationDeadline {
+            op: detach,
+            deadline: Duration::from_secs(5),
+        },
+    )
+    .unwrap();
+    deliver(&mut lifecycle, &mut world, 7, false).unwrap();
+    assert!(!world.evidence[&7].authoritative);
+    let mut corrupted_after_first = lifecycle.clone();
+    corrupted_after_first.remote = RemoteObligation::Clean;
+    let error = check_world(&corrupted_after_first, &world).unwrap_err();
+    assert!(error.contains("early-evidence"), "{error}");
+
+    deliver(&mut lifecycle, &mut world, 7, true).unwrap();
+    assert!(!world.evidence[&7].authoritative);
+    lifecycle.remote = RemoteObligation::Clean;
+    let error = check_world(&lifecycle, &world).unwrap_err();
+    assert!(error.contains("early-evidence"), "{error}");
 }
 
 fn unplug(world: &mut World, owner: &LeaseKey) {
@@ -1430,6 +2232,10 @@ fn delayed_early_detach_world_history_requires_post_attach_cleanup() {
             op: early_op,
             kind: EffectKind::DetachRemote {
                 deadline: Duration::from_secs(5),
+            },
+            issue_coverage: GenerationCoverage {
+                local: world.local_generation,
+                remote: world.remote_generation,
             },
             scope: scoped_identities(
                 &world,
@@ -1889,12 +2695,17 @@ mod linux_inventory {
         }
 
         fn interface(&self, busid: &str, suffix: &str, class: &str, driver: &str) -> PathBuf {
+            let path = self.interface_unbound(busid, suffix, class);
+            symlink(self.driver(driver), path.join("driver")).unwrap();
+            path
+        }
+
+        fn interface_unbound(&self, busid: &str, suffix: &str, class: &str) -> PathBuf {
             let name = format!("{busid}:{suffix}");
             let path = self.devices.join("pci0000/usb1").join(busid).join(&name);
             fs::create_dir_all(&path).unwrap();
             fs::write(path.join("bInterfaceClass"), class).unwrap();
             symlink(self.sys.join("bus/usb"), path.join("subsystem")).unwrap();
-            symlink(self.driver(driver), path.join("driver")).unwrap();
             self.entry(&name, &path);
             path
         }
@@ -2076,6 +2887,181 @@ mod linux_inventory {
         assert!(matches!(devices[1].safety, Safety::Unknown(_)));
         assert!(!devices[0].attachable());
         assert!(!devices[1].attachable());
+    }
+
+    #[test]
+    fn snapshot_captures_device_and_interface_bindings() {
+        let fixture = Fixture::new();
+        fixture.device("4-2", "3333", "0004", 5);
+        fixture.interface("4-2", "1.0", "ff\n", "serial_driver");
+        let snapshot = fixture
+            .backend()
+            .snapshot(&BusId::parse("4-2").unwrap())
+            .unwrap();
+        assert_eq!(snapshot.busid, Some(BusId::parse("4-2").unwrap()));
+        assert_eq!(snapshot.device_driver.as_deref(), Some("usb"));
+        assert_eq!(snapshot.interfaces.len(), 1);
+        assert_eq!(
+            snapshot.interfaces[0].driver.as_deref(),
+            Some("serial_driver")
+        );
+    }
+
+    #[test]
+    fn snapshot_accepts_verified_unbound_bindings() {
+        let fixture = Fixture::new();
+        let device = fixture.device("4-7", "3333", "0007", 8);
+        fs::remove_file(device.join("driver")).unwrap();
+        fixture.interface_unbound("4-7", "1.0", "ff\n");
+        let snapshot = fixture
+            .backend()
+            .snapshot(&BusId::parse("4-7").unwrap())
+            .unwrap();
+        assert_eq!(snapshot.device_driver, None);
+        assert_eq!(snapshot.interfaces.len(), 1);
+        assert_eq!(snapshot.interfaces[0].driver, None);
+    }
+
+    #[test]
+    fn foreign_export_snapshot_rejects_incomplete_interface_inspection() {
+        let fixture = Fixture::new();
+        let device = fixture.device("4-8", "3333", "0008", 9);
+        fs::remove_file(device.join("driver")).unwrap();
+        symlink(fixture.driver("usbip-host"), device.join("driver")).unwrap();
+        let interface = fixture.interface("4-8", "1.0", "ff\n", "broken_driver");
+        let driver = fs::read_link(interface.join("driver")).unwrap();
+        fs::remove_file(interface.join("driver")).unwrap();
+        fs::remove_dir(driver).unwrap();
+        symlink(
+            fixture.sys.join("bus/usb/drivers/missing"),
+            interface.join("driver"),
+        )
+        .unwrap();
+        assert_eq!(
+            fixture.backend().inventory().unwrap()[0].safety,
+            Safety::ForeignExport
+        );
+        assert_eq!(
+            fixture
+                .backend()
+                .snapshot(&BusId::parse("4-8").unwrap())
+                .unwrap_err()
+                .kind,
+            UsbErrorKind::Unavailable
+        );
+
+        let fixture = Fixture::new();
+        let device = fixture.device("4-9", "3333", "0009", 10);
+        fs::remove_file(device.join("driver")).unwrap();
+        symlink(fixture.driver("usbip-host"), device.join("driver")).unwrap();
+        fixture.interface("4-9", "1.0", "ff\n", "serial_driver");
+        fs::remove_file(fixture.bus.join("4-9:1.0")).unwrap();
+        symlink(
+            fixture.devices.join("pci0000/usb1/4-9"),
+            fixture.bus.join("4-9:1.0"),
+        )
+        .unwrap();
+        assert_eq!(
+            fixture.backend().inventory().unwrap()[0].safety,
+            Safety::ForeignExport
+        );
+        assert_eq!(
+            fixture
+                .backend()
+                .snapshot(&BusId::parse("4-9").unwrap())
+                .unwrap_err()
+                .kind,
+            UsbErrorKind::Unavailable
+        );
+    }
+
+    #[test]
+    fn snapshot_rejects_replacement_between_revalidation_and_binding_read() {
+        let fixture = Fixture::new();
+        let original = fixture.device("4-5", "3333", "0005", 11);
+        let replacement = fixture.device("4-6", "3333", "0006", 12);
+        fs::remove_file(fixture.bus.join("4-6")).unwrap();
+        let original_vendor = original.join("idVendor");
+        let bus_entry = fixture.bus.join("4-5");
+        let count = Arc::new(AtomicUsize::new(0));
+        let hook_count = count.clone();
+        let backend = fixture.backend().with_read_hook(Arc::new(move |path| {
+            if path == original_vendor && hook_count.fetch_add(1, Ordering::SeqCst) == 2 {
+                fs::remove_file(&bus_entry).unwrap();
+                symlink(&replacement, &bus_entry).unwrap();
+            }
+        }));
+        let error = backend.snapshot(&BusId::parse("4-5").unwrap()).unwrap_err();
+        assert!(matches!(
+            error.kind,
+            UsbErrorKind::IncarnationChanged | UsbErrorKind::DeviceGone
+        ));
+    }
+
+    #[test]
+    fn snapshot_enforces_interface_maximum_without_truncation() {
+        let fixture = Fixture::new();
+        fixture.device("5-1", "3333", "0010", 13);
+        for index in 0..MAX_INTERFACES_PER_DEVICE {
+            fixture.interface("5-1", &format!("1.{index}"), "ff\n", "serial_driver");
+        }
+        let exact = fixture
+            .backend()
+            .snapshot(&BusId::parse("5-1").unwrap())
+            .unwrap();
+        assert_eq!(exact.interfaces.len(), MAX_INTERFACES_PER_DEVICE);
+
+        fixture.interface("5-1", "2.0", "ff\n", "serial_driver");
+        assert_eq!(
+            fixture
+                .backend()
+                .snapshot(&BusId::parse("5-1").unwrap())
+                .unwrap_err()
+                .kind,
+            UsbErrorKind::Unavailable
+        );
+    }
+
+    #[test]
+    fn pinned_revalidation_rejects_descriptor_change_and_same_busid_replacement() {
+        let fixture = Fixture::new();
+        let original = fixture.device("4-3", "3333", "0005", 6);
+        let backend = fixture.backend();
+        let busid = BusId::parse("4-3").unwrap();
+        let pinned = backend.pin_device(&busid).unwrap();
+        fs::write(original.join("bcdDevice"), "0101\n").unwrap();
+        assert_eq!(
+            backend.revalidate_incarnation(&pinned).unwrap_err().kind,
+            UsbErrorKind::IncarnationChanged
+        );
+
+        fs::write(original.join("bcdDevice"), "0100\n").unwrap();
+        let pinned = backend.pin_device(&busid).unwrap();
+        let moved = original.with_file_name("4-3-old");
+        fs::rename(&original, &moved).unwrap();
+        fs::remove_file(fixture.bus.join("4-3")).unwrap();
+        fixture.device("4-3", "3333", "0005", 6);
+        assert_eq!(
+            backend.revalidate_incarnation(&pinned).unwrap_err().kind,
+            UsbErrorKind::IncarnationChanged
+        );
+    }
+
+    #[test]
+    fn unknown_boot_snapshot_is_read_only_but_incarnation_is_not_reusable() {
+        let fixture = Fixture::new();
+        fixture.device("4-4", "3333", "0006", 7);
+        let backend = crate::linux::LinuxSysfs::with_roots(
+            &fixture.bus,
+            &fixture.devices,
+            &fixture.sys,
+            BootIdentityValue::Uncertain,
+        );
+        let busid = BusId::parse("4-4").unwrap();
+        let pinned = backend.pin_device(&busid).unwrap();
+        let incarnation = backend.revalidate_incarnation(&pinned).unwrap();
+        assert!(!incarnation.reusable());
+        assert_eq!(backend.snapshot(&busid).unwrap().busid, Some(busid));
     }
 
     #[test]
