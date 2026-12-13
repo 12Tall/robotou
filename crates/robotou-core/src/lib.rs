@@ -32,6 +32,7 @@ pub mod scrollbar;
 pub mod session;
 pub mod sessions;
 pub mod shell_integration;
+pub mod ssh_config;
 pub mod ssh_hosts;
 pub mod suggest;
 pub mod tabstrip;
