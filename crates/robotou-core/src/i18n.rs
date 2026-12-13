@@ -188,11 +188,30 @@ pub fn tr(text: &str) -> &str {
 }
 
 /// [`tr`], then each `{name}` replaced by its value: the translation may put them elsewhere.
+/// Names are identifiers, as `t!` gives them. The text is read once, from left to right: a
+/// value goes in as it is, and nothing put in (or around it) is read again for places.
 pub fn trf(text: &str, args: &[(&str, &str)]) -> String {
-    let mut out = tr(text).to_string();
-    for (name, value) in args {
-        out = out.replace(&format!("{{{name}}}"), value);
+    let text = tr(text);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    // A place ends at a `}` and starts at the last `{` before it: a name has no braces.
+    while let Some(close) = rest.find('}') {
+        let before = &rest[..close];
+        let value = before.rfind('{').and_then(|open| {
+            let name = &before[open + 1..];
+            let value = args.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)?;
+            Some((open, value))
+        });
+        match value {
+            Some((open, value)) => {
+                out.push_str(&before[..open]);
+                out.push_str(value);
+            }
+            None => out.push_str(&rest[..=close]),
+        }
+        rest = &rest[close + 1..];
     }
+    out.push_str(rest);
     out
 }
 
@@ -286,6 +305,36 @@ mod tests {
         );
         assert_eq!(pad("関閉", 6), "関閉  ");
         assert_eq!(tr("close"), "close");
+    }
+
+    #[test]
+    fn a_value_is_put_in_as_it_is() {
+        // A value that looks like another place is not filled in again.
+        assert_eq!(
+            trf(
+                "cannot open {path}: {error}",
+                &[("path", "{error}"), ("error", "denied")]
+            ),
+            "cannot open {error}: denied"
+        );
+        assert_eq!(trf("{a}{b}", &[("a", "{b}"), ("b", "{a}")]), "{b}{a}");
+        // Repeated places, unknown places, stray braces and multi-byte text are kept as before.
+        assert_eq!(trf("{n} and {n}", &[("n", "x")]), "x and x");
+        assert_eq!(trf("{n} {other} {", &[("n", "x")]), "x {other} {");
+        assert_eq!(trf("{{n}}", &[("n", "x")]), "{x}");
+        assert_eq!(trf("{{a}}", &[("a", "b"), ("b", "X")]), "{b}");
+        assert_eq!(trf("{}{}", &[("", "x")]), "xx");
+        assert_eq!(trf("{a}{ab}", &[("ab", "2"), ("a", "1")]), "12");
+        // Many unmatched braces are read once, not once per brace.
+        let braces = "{".repeat(200_000) + "}";
+        assert_eq!(trf(&braces, &[("n", "x")]), braces);
+        assert_eq!(trf("関 {n} 閉}", &[("n", "値")]), "関 値 閉}");
+        with_lang(Lang::ZhCn, || {
+            assert_eq!(
+                trf("yes: new chats use {name}", &[("name", "{name}")]),
+                "是：新对话使用 {name}"
+            );
+        });
     }
 
     #[test]
