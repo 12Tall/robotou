@@ -188,29 +188,28 @@ pub fn tr(text: &str) -> &str {
 }
 
 /// [`tr`], then each `{name}` replaced by its value: the translation may put them elsewhere.
-/// The text is read once, so a value that itself contains `{other}` stays as it is.
+/// Names are identifiers, as `t!` gives them. The text is read once, from left to right: a
+/// value goes in as it is, and nothing put in (or around it) is read again for places.
 pub fn trf(text: &str, args: &[(&str, &str)]) -> String {
     let text = tr(text);
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        let value = after.find('}').and_then(|close| {
-            let name = &after[..close];
+    // A place ends at a `}` and starts at the last `{` before it: a name has no braces.
+    while let Some(close) = rest.find('}') {
+        let before = &rest[..close];
+        let value = before.rfind('{').and_then(|open| {
+            let name = &before[open + 1..];
             let value = args.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)?;
-            Some((value, close))
+            Some((open, value))
         });
         match value {
-            Some((value, close)) => {
+            Some((open, value)) => {
+                out.push_str(&before[..open]);
                 out.push_str(value);
-                rest = &after[close + 1..];
             }
-            None => {
-                out.push('{');
-                rest = after;
-            }
+            None => out.push_str(&rest[..=close]),
         }
+        rest = &rest[close + 1..];
     }
     out.push_str(rest);
     out
@@ -323,6 +322,12 @@ mod tests {
         assert_eq!(trf("{n} and {n}", &[("n", "x")]), "x and x");
         assert_eq!(trf("{n} {other} {", &[("n", "x")]), "x {other} {");
         assert_eq!(trf("{{n}}", &[("n", "x")]), "{x}");
+        assert_eq!(trf("{{a}}", &[("a", "b"), ("b", "X")]), "{b}");
+        assert_eq!(trf("{}{}", &[("", "x")]), "xx");
+        assert_eq!(trf("{a}{ab}", &[("ab", "2"), ("a", "1")]), "12");
+        // Many unmatched braces are read once, not once per brace.
+        let braces = "{".repeat(200_000) + "}";
+        assert_eq!(trf(&braces, &[("n", "x")]), braces);
         assert_eq!(trf("関 {n} 閉}", &[("n", "値")]), "関 値 閉}");
         with_lang(Lang::ZhCn, || {
             assert_eq!(
