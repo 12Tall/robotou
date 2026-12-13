@@ -68,6 +68,15 @@ impl App {
         fresh: bool,
         env: &[(&str, &Path)],
     ) -> App {
+        let mut args = vec!["--session", session];
+        if fresh {
+            args.push("--fresh");
+        }
+        App::start_args(project, home, &args, env)
+    }
+
+    /// Starts robotou in `project` with exactly `args`, its data under `home`.
+    pub fn start_args(project: &Path, home: &Path, args: &[&str], env: &[(&str, &Path)]) -> App {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: ROWS,
@@ -77,10 +86,7 @@ impl App {
             })
             .expect("open a pseudo terminal");
         let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_robotou"));
-        cmd.args(["--session", session]);
-        if fresh {
-            cmd.arg("--fresh");
-        }
+        cmd.args(args);
         let requested_server = env.iter().find_map(|(name, value)| {
             (*name == "ROBOTOU_SERVER_DIR").then(|| (*value).to_path_buf())
         });

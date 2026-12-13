@@ -364,9 +364,9 @@ A plain `robotou` starts with the last workspace; `robotou --session <name>` sta
 session (a new name is saved as it starts, so Tab offers it in another shell while it runs). When
 another running robotou has the last session open (including one parked behind its remote
 workspace), a plain `robotou` opens the current folder's session instead, says so in the status
-line, and leaves the last session as the one to start with later. `--fresh` never falls back, so
-it cannot reset a session that was not asked for; a folder or `--session` that is open elsewhere is
-refused too. Each refusal ends with a hint.
+line, and leaves the last session as the one to start with later. `robotou --fresh` falls back the
+same way and starts that folder's session fresh, leaving the busy last session as it is. A folder
+or `--session` that is open elsewhere is refused. Each refusal ends with a hint.
 `--session NAME host:path` is also accepted: the named session starts normally, then opens that
 remote folder and follows the window as usual. A direct remote operand without `--session` first
 starts the current local folder's automatic session exactly as `robotou .` does, then performs the

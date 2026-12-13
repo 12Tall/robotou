@@ -1515,7 +1515,6 @@ fn busy_cwd_session_refuses_direct_remote_start_with_hint_and_no_write() {
     let error = crate::workspaces::acquire_start(
         crate::workspaces::StartRequest::RemoteOperand,
         &name,
-        false,
         None,
     )
     .err()
