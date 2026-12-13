@@ -214,6 +214,63 @@ fn one_column_symbols_preserve_combining_marks_and_sanitize_mismatches() {
 }
 
 #[test]
+fn ghost_clipping_keeps_cjk_combining_and_emoji_clusters_whole() {
+    assert_eq!(
+        crate::view::ghost_slice("中e\u{0301}😀x", 6),
+        "中e\u{0301}😀x"
+    );
+    assert_eq!(crate::view::ghost_slice("中e\u{0301}😀x", 4), "中e\u{0301}");
+    assert_eq!(crate::view::ghost_slice("a中", 2), "a");
+    assert_eq!(crate::view::ghost_slice("🇯🇵x", 1), "");
+    assert_eq!(crate::view::ghost_slice("🇯🇵x", 2), "🇯🇵");
+
+    let area = Rect::new(0, 0, 6, 1);
+    let mut buf = Buffer::empty(area);
+    crate::view::draw_ghost(area, &mut buf, (0, 0), "中e\u{0301}😀x");
+    assert_eq!(buf[(0, 0)].symbol(), "中");
+    assert_eq!(buf[(1, 0)].diff_option, CellDiffOption::Skip);
+    assert_eq!(buf[(2, 0)].symbol(), "e\u{0301}");
+    assert_eq!(buf[(3, 0)].symbol(), "😀");
+    assert_eq!(buf[(4, 0)].diff_option, CellDiffOption::Skip);
+    assert_eq!(buf[(5, 0)].symbol(), "x");
+    for col in [0, 2, 3, 5] {
+        assert_eq!(buf[(col, 0)].fg, Color::DarkGray);
+    }
+    assert!(
+        !buf[(0, 0)].modifier.contains(Modifier::DIM),
+        "the cursor cell"
+    );
+    assert!(buf[(0, 0)].modifier.contains(Modifier::REVERSED));
+    for col in [2, 3, 5] {
+        assert!(buf[(col, 0)].modifier.contains(Modifier::DIM));
+    }
+}
+
+#[test]
+fn ghost_rendering_is_safe_in_one_two_and_three_column_panes_and_at_the_edge() {
+    for (width, expected) in [(1, " "), (2, "中"), (3, "中a")] {
+        let area = Rect::new(0, 0, width, 1);
+        let mut buf = Buffer::empty(area);
+        crate::view::draw_ghost(area, &mut buf, (0, 0), "中a");
+        let shown = (0..width)
+            .filter(|col| buf[(*col, 0)].diff_option != CellDiffOption::Skip)
+            .map(|col| buf[(col, 0)].symbol())
+            .collect::<String>();
+        assert_eq!(shown, expected, "width {width}");
+    }
+
+    let area = Rect::new(0, 0, 6, 1);
+    let mut buf = Buffer::empty(area);
+    crate::view::draw_ghost(area, &mut buf, (0, 4), "a中");
+    assert_eq!(buf[(4, 0)].symbol(), "a");
+    assert_eq!(
+        buf[(5, 0)].symbol(),
+        " ",
+        "wide suffix was split at the edge"
+    );
+}
+
+#[test]
 fn wide_table_cells_skip_continuations_without_erasing_them_on_the_next_diff() {
     let parser = parser_with("┌──────┐\r\n│ 中文 │\r\n└──────┘", 3, 8);
     let next = draw_parser(&parser, 3, 8);

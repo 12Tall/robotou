@@ -35,7 +35,7 @@ use serde_json::Value;
 use vt100::MouseProtocolMode;
 
 use selection::Selection;
-use session::{clamp_size, KeptSpawn, Size, TermSession, UserInputKind};
+use session::{clamp_size, DisplayedSuggestion, KeptSpawn, Size, TermSession, UserInputKind};
 
 fn input_kind(key: KeyEvent, application_cursor: bool) -> UserInputKind {
     if key.code == KeyCode::Enter && key.modifiers.is_empty() {
@@ -208,6 +208,7 @@ pub struct TerminalPane {
     suggestions: bool,
     history_exclude: Vec<String>,
     assistance_focused: bool,
+    displayed_suggestion: Option<(usize, DisplayedSuggestion)>,
 }
 
 impl TerminalPane {
@@ -236,6 +237,7 @@ impl TerminalPane {
             suggestions,
             history_exclude,
             assistance_focused: false,
+            displayed_suggestion: None,
         }
     }
 
@@ -298,6 +300,32 @@ impl TerminalPane {
             .get(self.active)
             .map(|s| s.unsent().to_vec())
             .unwrap_or_default()
+    }
+
+    /// Whether the active shell has reached a live prompt eligible for assistance.
+    #[doc(hidden)]
+    pub fn assistance_ready(&self) -> bool {
+        self.sessions
+            .get(self.active)
+            .is_some_and(TermSession::assistance_ready)
+    }
+
+    /// Whether the active shell's filtered history ring contains `line`.
+    #[doc(hidden)]
+    pub fn assistance_history_contains(&self, line: &str) -> bool {
+        self.sessions
+            .get(self.active)
+            .is_some_and(|session| session.assistance_history_contains(line))
+    }
+
+    /// Whether the active shell has a current accepted assistance report for `line`.
+    ///
+    /// This is exposed for end-to-end PTY verification; it contains no history candidate text.
+    #[doc(hidden)]
+    pub fn assistance_report_matches(&self, line: &str) -> bool {
+        self.sessions
+            .get(self.active)
+            .is_some_and(|session| session.assistance_report_matches(line))
     }
 
     /// Updates the terminal body size and every existing sub-tab.
@@ -439,6 +467,7 @@ impl TerminalPane {
     }
 
     fn activate(&mut self, index: usize) {
+        self.displayed_suggestion = None;
         for (at, session) in self.sessions.iter().enumerate() {
             session.set_assistance_focus(self.assistance_focused && at == index && !self.hide);
         }
@@ -447,6 +476,9 @@ impl TerminalPane {
 
     fn set_pane_focus(&mut self, focused: bool) {
         self.assistance_focused = focused;
+        if !focused {
+            self.displayed_suggestion = None;
+        }
         for (index, session) in self.sessions.iter().enumerate() {
             session.set_assistance_focus(focused && index == self.active && !self.hide);
         }
@@ -1254,6 +1286,7 @@ impl Pane for TerminalPane {
         focused: bool,
         scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
     ) {
+        self.displayed_suggestion = None;
         self.set_pane_focus(focused && !area.is_empty());
         if area.is_empty() {
             return;
@@ -1297,9 +1330,16 @@ impl Pane for TerminalPane {
         let selection = self.selection;
         if let Some(session) = self.sessions.get_mut(self.active) {
             session.unread = false;
-            session.screen_with(|screen| {
-                view::draw_screen(body, buf, screen, focused, selection.as_ref())
+            let may_suggest = focused && selection.is_none();
+            let drawn = session.screen_with_suggestion(self.size, |screen, suggestion| {
+                view::draw_screen(body, buf, screen, focused, selection.as_ref());
+                let suggestion = suggestion.filter(|_| may_suggest);
+                if let Some(ghost) = &suggestion {
+                    view::draw_ghost(body, buf, ghost.cursor, &ghost.shown);
+                }
+                suggestion
             });
+            self.displayed_suggestion = drawn.map(|suggestion| (self.active, suggestion));
             let scrollback = session.scrollback();
             let mouse = session.screen_with(|screen| screen.mouse_protocol_mode());
             if scrollback > 0 && mouse == MouseProtocolMode::None {
@@ -1357,6 +1397,34 @@ impl Pane for TerminalPane {
             };
             self.scroll(delta);
             return Handled::Yes;
+        }
+        if key.modifiers.is_empty()
+            && matches!(key.code, KeyCode::Right | KeyCode::End)
+            && self.assistance_focused
+            && self.selection.is_none()
+        {
+            if let Some((index, displayed)) = self.displayed_suggestion.clone() {
+                if index == self.active {
+                    let Some(session) = self.sessions.get_mut(self.active) else {
+                        return Handled::No;
+                    };
+                    session.set_scrollback(0);
+                    match session.accept_suggestion(&displayed) {
+                        Ok(true) => {
+                            self.displayed_suggestion = None;
+                            self.selection = None;
+                            return Handled::Yes;
+                        }
+                        Ok(false) => {}
+                        Err(message) => {
+                            self.displayed_suggestion = None;
+                            ctx.notify(message);
+                            self.selection = None;
+                            return Handled::Yes;
+                        }
+                    }
+                }
+            }
         }
         let Some(session) = self.sessions.get_mut(self.active) else {
             return Handled::No;
