@@ -188,11 +188,31 @@ pub fn tr(text: &str) -> &str {
 }
 
 /// [`tr`], then each `{name}` replaced by its value: the translation may put them elsewhere.
+/// The text is read once, so a value that itself contains `{other}` stays as it is.
 pub fn trf(text: &str, args: &[(&str, &str)]) -> String {
-    let mut out = tr(text).to_string();
-    for (name, value) in args {
-        out = out.replace(&format!("{{{name}}}"), value);
+    let text = tr(text);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let value = after.find('}').and_then(|close| {
+            let name = &after[..close];
+            let value = args.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)?;
+            Some((value, close))
+        });
+        match value {
+            Some((value, close)) => {
+                out.push_str(value);
+                rest = &after[close + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = after;
+            }
+        }
     }
+    out.push_str(rest);
     out
 }
 
@@ -286,6 +306,30 @@ mod tests {
         );
         assert_eq!(pad("関閉", 6), "関閉  ");
         assert_eq!(tr("close"), "close");
+    }
+
+    #[test]
+    fn a_value_is_put_in_as_it_is() {
+        // A value that looks like another place is not filled in again.
+        assert_eq!(
+            trf(
+                "cannot open {path}: {error}",
+                &[("path", "{error}"), ("error", "denied")]
+            ),
+            "cannot open {error}: denied"
+        );
+        assert_eq!(trf("{a}{b}", &[("a", "{b}"), ("b", "{a}")]), "{b}{a}");
+        // Repeated places, unknown places, stray braces and multi-byte text are kept as before.
+        assert_eq!(trf("{n} and {n}", &[("n", "x")]), "x and x");
+        assert_eq!(trf("{n} {other} {", &[("n", "x")]), "x {other} {");
+        assert_eq!(trf("{{n}}", &[("n", "x")]), "{x}");
+        assert_eq!(trf("関 {n} 閉}", &[("n", "値")]), "関 値 閉}");
+        with_lang(Lang::ZhCn, || {
+            assert_eq!(
+                trf("yes: new chats use {name}", &[("name", "{name}")]),
+                "是：新对话使用 {name}"
+            );
+        });
     }
 
     #[test]
