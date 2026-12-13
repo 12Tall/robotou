@@ -1,0 +1,17 @@
+[package]
+name = "robotou-usb"
+version.workspace = true
+edition.workspace = true
+description = "Portable USB forwarding model, inventory, and backend seams for robotou"
+publish = false
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

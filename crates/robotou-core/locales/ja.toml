@@ -1177,6 +1177,8 @@
 "remote host id {id}: use letters, digits, -, _ or ." = "リモートホスト id {id}：英字、数字、-、_、. を使ってください"
 "remote host {id}: forwards: local port {port} is used twice" = "リモートホスト {id}：forwards：ローカルポート {port} が重複しています"
 "remote host {id}: forwards: {e}" = "リモートホスト {id}：forwards：{e}"
+"remote host {host}: usb entry {value} must be four hex digits:four hex digits" = "リモートホスト {host}：USB エントリ {value} は4桁の16進数:4桁の16進数でなければなりません"
+"remote host {host}: usb entry {value} is used twice" = "リモートホスト {host}：USB エントリ {value} が重複しています"
 "remote host {id}: root must be an absolute path on the host, like /home/me/project" = "リモートホスト {id}：root はホスト上の絶対パスでなければなりません（例：/home/me/project）"
 "remote host {id}: {e}" = "リモートホスト {id}：{e}"
 "remote hosts ignored: {err}" = "リモートホストを無視しました：{err}"
@@ -3086,3 +3088,5 @@
 "terminal write failed: writer stopped" = "ターミナルへの書き込みに失敗しました: 書き込みスレッドが停止しました"
 "no matches" = "一致なし"
 "completion unavailable" = "補完を利用できません"
+
+"cleanup for this device is still in progress" = "このデバイスのクリーンアップはまだ進行中です"

@@ -10,6 +10,7 @@ robotou-core = { path = "../robotou-core" }
 robotou-git = { path = "../robotou-git" }
 robotou-lsp = { path = "../robotou-lsp" }
 robotou-server = { path = "../robotou-server" }
+robotou-usb = { path = "../robotou-usb" }
 directories.workspace = true
 getrandom = "0.2"
 serde.workspace = true

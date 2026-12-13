@@ -1177,6 +1177,8 @@
 "remote host id {id}: use letters, digits, -, _ or ." = "远程主机 id {id}：请使用字母、数字、-、_ 或 ."
 "remote host {id}: forwards: local port {port} is used twice" = "远程主机 {id}：forwards：本地端口 {port} 被使用了两次"
 "remote host {id}: forwards: {e}" = "远程主机 {id}：forwards：{e}"
+"remote host {host}: usb entry {value} must be four hex digits:four hex digits" = "远程主机 {host}：USB 条目 {value} 必须是四位十六进制数:四位十六进制数"
+"remote host {host}: usb entry {value} is used twice" = "远程主机 {host}：USB 条目 {value} 被使用了两次"
 "remote host {id}: root must be an absolute path on the host, like /home/me/project" = "远程主机 {id}：root 必须是主机上的绝对路径，例如 /home/me/project"
 "remote host {id}: {e}" = "远程主机 {id}：{e}"
 "remote hosts ignored: {err}" = "已忽略远程主机：{err}"
@@ -3086,3 +3088,5 @@
 "terminal write failed: writer stopped" = "终端写入失败：写入线程已停止"
 "no matches" = "无匹配项"
 "completion unavailable" = "补全不可用"
+
+"cleanup for this device is still in progress" = "此设备的清理仍在进行中"
