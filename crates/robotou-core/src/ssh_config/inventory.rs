@@ -57,7 +57,7 @@ pub enum DiagnosticKind {
     UnsupportedSyntax,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Diagnostic {
     pub path: PathBuf,
     pub line: Option<usize>,
@@ -65,14 +65,39 @@ pub struct Diagnostic {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+fn path_len(path: &Path) -> usize {
+    path.as_os_str().to_string_lossy().len()
+}
+
+impl std::fmt::Debug for Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Diagnostic")
+            .field("path_len", &path_len(&self.path))
+            .field("line", &self.line)
+            .field("kind", &self.kind)
+            .field("detail_len", &self.detail.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct IncludeFrame {
     pub parent: PathBuf,
     pub line: usize,
     pub scope: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl std::fmt::Debug for IncludeFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IncludeFrame")
+            .field("parent_len", &path_len(&self.parent))
+            .field("line", &self.line)
+            .field("scope_len", &self.scope.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct Provenance {
     pub file: PathBuf,
     pub line: usize,
@@ -86,7 +111,17 @@ pub enum InventoryKind {
     Match,
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for Provenance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Provenance")
+            .field("file_len", &path_len(&self.file))
+            .field("line", &self.line)
+            .field("include_chain", &self.include_chain)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct InventoryEntry {
     pub id: EntryId,
     pub kind: InventoryKind,
@@ -98,7 +133,90 @@ pub struct InventoryEntry {
     pub directives: Vec<(String, Vec<u8>)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl std::fmt::Debug for InventoryEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InventoryEntry")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("raw_header_len", &self.raw_header.len())
+            .field("alias_count", &self.aliases.len())
+            .field(
+                "alias_lengths",
+                &self.aliases.iter().map(String::len).collect::<Vec<_>>(),
+            )
+            .field("provenance", &self.provenance)
+            .field("eligibility", &self.eligibility)
+            .field("block_index", &self.block_index)
+            .field("directive_count", &self.directives.len())
+            .field(
+                "directive_lengths",
+                &self
+                    .directives
+                    .iter()
+                    .map(|(keyword, value)| (keyword.len(), value.len()))
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct DependencyProbe {
+    pub pattern: PathBuf,
+    pub matches: Vec<PathBuf>,
+}
+
+impl std::fmt::Debug for DependencyProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DependencyProbe")
+            .field("pattern_len", &path_len(&self.pattern))
+            .field("match_count", &self.matches.len())
+            .field(
+                "match_path_lengths",
+                &self
+                    .matches
+                    .iter()
+                    .map(|path| path_len(path))
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnixFileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+    pub nlink: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct DependencyState {
+    pub path: PathBuf,
+    pub existed: bool,
+    pub bytes: Vec<u8>,
+    #[cfg(unix)]
+    pub identity: Option<UnixFileIdentity>,
+}
+
+impl std::fmt::Debug for DependencyState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("DependencyState");
+        debug
+            .field("path_len", &path_len(&self.path))
+            .field("existed", &self.existed)
+            .field("bytes_len", &self.bytes.len());
+        #[cfg(unix)]
+        debug.field("identity", &self.identity);
+        debug.finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub home: PathBuf,
     pub path: PathBuf,
@@ -108,9 +226,30 @@ pub struct Snapshot {
     pub eligibility: Eligibility,
     #[cfg(unix)]
     pub mode: Option<u32>,
+    #[cfg(unix)]
+    pub(crate) identity: Option<UnixFileIdentity>,
+    #[cfg(unix)]
+    pub(crate) ssh_dir_identity: Option<UnixFileIdentity>,
+    pub(crate) dependency_states: Vec<DependencyState>,
+    pub(crate) dependency_probes: Vec<DependencyProbe>,
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Snapshot")
+            .field("home_len", &path_len(&self.home))
+            .field("path_len", &path_len(&self.path))
+            .field("existed", &self.existed)
+            .field("bytes_len", &self.bytes.len())
+            .field("generation", &self.generation)
+            .field("eligibility", &self.eligibility)
+            .field("dependency_states", &self.dependency_states)
+            .field("dependency_probes", &self.dependency_probes)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
 pub struct Inventory {
     pub main: Snapshot,
     pub document: RawDocument,
@@ -120,6 +259,21 @@ pub struct Inventory {
     pub add_allowed: bool,
     pub canonical_or_final: bool,
     pub dependencies: Vec<PathBuf>,
+}
+
+impl std::fmt::Debug for Inventory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Inventory")
+            .field("main", &self.main)
+            .field("document", &self.document)
+            .field("entries", &self.entries)
+            .field("diagnostic_count", &self.diagnostics.len())
+            .field("complete", &self.complete)
+            .field("add_allowed", &self.add_allowed)
+            .field("canonical_or_final", &self.canonical_or_final)
+            .field("dependency_count", &self.dependencies.len())
+            .finish()
+    }
 }
 
 pub fn load_inventory(
@@ -174,26 +328,16 @@ fn load_inventory_inner(
     if limits.max_files == 0 || limits.max_total_bytes == 0 {
         return Err(ConfigError::LimitsExceeded);
     }
-    let (bytes, existed, eligibility, _mode) = read_main(
+    let (bytes, existed, eligibility, _mode, _identity) = read_main(
         &main_path,
         limits.max_source_bytes.min(limits.max_total_bytes),
     )?;
     let generation = hash_bytes(&bytes, existed);
     let (document, parse_stop) =
         parse_document_for_inventory(&bytes, limits.max_entries, limits.deadline, clock);
-    let main = Snapshot {
-        home: home.to_path_buf(),
-        path: main_path.clone(),
-        existed,
-        bytes: bytes.clone(),
-        generation,
-        eligibility,
-        #[cfg(unix)]
-        mode: _mode,
-    };
     let mut walker = Walker {
         home,
-        ssh_dir,
+        ssh_dir: ssh_dir.clone(),
         env,
         limits,
         clock,
@@ -205,6 +349,8 @@ fn load_inventory_inner(
         entries: Vec::new(),
         diagnostics: Vec::new(),
         dependencies: Vec::new(),
+        dependency_states: Vec::new(),
+        dependency_probes: Vec::new(),
         canonical_or_final: false,
         generation,
         #[cfg(test)]
@@ -248,6 +394,22 @@ fn load_inventory_inner(
         .diagnostics
         .iter()
         .all(|d| d.kind == DiagnosticKind::Missing);
+    let main = Snapshot {
+        home: home.to_path_buf(),
+        path: main_path.clone(),
+        existed,
+        bytes: bytes.clone(),
+        generation,
+        eligibility,
+        #[cfg(unix)]
+        mode: _mode,
+        #[cfg(unix)]
+        identity: _identity,
+        #[cfg(unix)]
+        ssh_dir_identity: unix_path_identity(&ssh_dir),
+        dependency_states: walker.dependency_states.clone(),
+        dependency_probes: walker.dependency_probes.clone(),
+    };
     let add_allowed =
         complete && !walker.canonical_or_final && main.eligibility == Eligibility::Editable;
     Ok(Inventory {
@@ -263,15 +425,24 @@ fn load_inventory_inner(
 }
 
 #[cfg(unix)]
-fn read_main(
-    path: &Path,
-    limit: u64,
-) -> Result<(Vec<u8>, bool, Eligibility, Option<u32>), ConfigError> {
+type MainRead = (
+    Vec<u8>,
+    bool,
+    Eligibility,
+    Option<u32>,
+    Option<UnixFileIdentity>,
+);
+
+#[cfg(not(unix))]
+type MainRead = (Vec<u8>, bool, Eligibility, Option<u32>, Option<()>);
+
+#[cfg(unix)]
+fn read_main(path: &Path, limit: u64) -> Result<MainRead, ConfigError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), false, Eligibility::Editable, None));
+            return Ok((Vec::new(), false, Eligibility::Editable, None, None));
         }
         Err(source) => {
             return Err(ConfigError::Read {
@@ -286,6 +457,7 @@ fn read_main(
             true,
             Eligibility::ReadOnly(WriteBlock::NonRegular),
             Some(meta.permissions().mode()),
+            None,
         ));
     }
     if meta.len() > limit {
@@ -294,24 +466,31 @@ fn read_main(
     let mode = meta.permissions().mode() & 0o7777;
     let eligibility = if meta.uid() != unsafe { libc::geteuid() } {
         Eligibility::ReadOnly(WriteBlock::WrongOwner)
+    } else if mode & 0o7000 != 0 {
+        Eligibility::ReadOnly(WriteBlock::SpecialMode)
     } else if mode & 0o022 != 0 {
         Eligibility::ReadOnly(WriteBlock::UnsafeMode)
     } else {
         Eligibility::Editable
     };
     let bytes = read_limited(path, limit)?;
-    Ok((bytes, true, eligibility, Some(mode)))
+    let identity = UnixFileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        uid: meta.uid(),
+        gid: meta.gid(),
+        mode,
+        nlink: meta.nlink(),
+    };
+    Ok((bytes, true, eligibility, Some(mode), Some(identity)))
 }
 
 #[cfg(not(unix))]
-fn read_main(
-    path: &Path,
-    limit: u64,
-) -> Result<(Vec<u8>, bool, Eligibility, Option<u32>), ConfigError> {
+fn read_main(path: &Path, limit: u64) -> Result<MainRead, ConfigError> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), false, Eligibility::Editable, None));
+            return Ok((Vec::new(), false, Eligibility::Editable, None, None));
         }
         Err(source) => {
             return Err(ConfigError::Read {
@@ -326,6 +505,7 @@ fn read_main(
             true,
             Eligibility::ReadOnly(WriteBlock::NonRegular),
             None,
+            None,
         ));
     }
     if meta.len() > limit {
@@ -336,7 +516,51 @@ fn read_main(
         true,
         Eligibility::Editable,
         None,
+        None,
     ))
+}
+
+#[cfg(unix)]
+pub(crate) fn unix_path_identity(path: &Path) -> Option<UnixFileIdentity> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|meta| UnixFileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            uid: meta.uid(),
+            gid: meta.gid(),
+            mode: meta.permissions().mode() & 0o7777,
+            nlink: meta.nlink(),
+        })
+}
+
+#[cfg(unix)]
+fn dependency_state(path: &Path, bytes: Option<&[u8]>) -> DependencyState {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let identity = std::fs::metadata(path).ok().map(|meta| UnixFileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        uid: meta.uid(),
+        gid: meta.gid(),
+        mode: meta.permissions().mode() & 0o7777,
+        nlink: meta.nlink(),
+    });
+    DependencyState {
+        path: path.to_path_buf(),
+        existed: identity.is_some(),
+        bytes: bytes.unwrap_or_default().to_vec(),
+        identity,
+    }
+}
+
+#[cfg(not(unix))]
+fn dependency_state(path: &Path, bytes: Option<&[u8]>) -> DependencyState {
+    DependencyState {
+        path: path.to_path_buf(),
+        existed: path.exists(),
+        bytes: bytes.unwrap_or_default().to_vec(),
+    }
 }
 
 fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, ConfigError> {
@@ -371,6 +595,8 @@ struct Walker<'a> {
     entries: Vec<InventoryEntry>,
     diagnostics: Vec<Diagnostic>,
     dependencies: Vec<PathBuf>,
+    dependency_states: Vec<DependencyState>,
+    dependency_probes: Vec<DependencyProbe>,
     canonical_or_final: bool,
     generation: u64,
     #[cfg(test)]
@@ -603,6 +829,14 @@ impl Walker<'_> {
             return;
         }
         let (paths, enumeration_failed) = self.glob_paths(&expanded, source, line);
+        self.dependency_probes.push(DependencyProbe {
+            pattern: if expanded.is_absolute() {
+                expanded.clone()
+            } else {
+                self.ssh_dir.join(&expanded)
+            },
+            matches: paths.clone(),
+        });
         if paths.is_empty() && !enumeration_failed && !self.expired(source) {
             self.diagnostic(
                 &expanded,
@@ -612,6 +846,11 @@ impl Walker<'_> {
             );
         }
         for path in paths {
+            if !path.exists() {
+                self.dependency_states.push(dependency_state(&path, None));
+                self.admit_read(&path, depth + 1);
+                continue;
+            }
             if !self.admit_read(&path, depth + 1) {
                 continue;
             }
@@ -640,6 +879,8 @@ impl Walker<'_> {
                     );
                 }
                 Ok(_) => {
+                    self.dependency_states
+                        .push(dependency_state(&path, Some(&data)));
                     let (doc, stop) = parse_document_for_inventory(
                         &data,
                         self.limits.max_entries.saturating_sub(self.entries.len()),
@@ -942,6 +1183,41 @@ fn path_part_has_wildcard(normal: bool, part: &OsStr) -> bool {
             .as_encoded_bytes()
             .iter()
             .any(|byte| matches!(byte, b'*' | b'?' | b'['))
+}
+
+#[cfg(unix)]
+pub(crate) fn probe_matches(pattern: &Path) -> std::io::Result<Vec<PathBuf>> {
+    if !pattern.components().any(component_has_wildcard) {
+        return Ok(vec![pattern.to_path_buf()]);
+    }
+    let mut paths = vec![PathBuf::new()];
+    for component in pattern.components() {
+        if !component_has_wildcard(component) {
+            for base in &mut paths {
+                push_structural_component(base, component);
+            }
+            continue;
+        }
+        let part = component.as_os_str().to_str().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF-8 Include glob")
+        })?;
+        let mut next = Vec::new();
+        for base in &paths {
+            for entry in std::fs::read_dir(base)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if name
+                    .to_str()
+                    .is_some_and(|name| crate::ssh_hosts::glob_match(part, name, !cfg!(windows)))
+                {
+                    next.push(entry.path());
+                }
+            }
+        }
+        next.sort();
+        paths = next;
+    }
+    Ok(paths)
 }
 
 fn component_has_wildcard(component: Component<'_>) -> bool {

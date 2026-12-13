@@ -10,14 +10,14 @@ use std::ops::Range;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OccurrenceId(pub u64);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FreeOption {
     pub id: Option<OccurrenceId>,
     pub keyword: String,
     pub value: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EntryDraft {
     pub alias: String,
     pub host_name: Option<String>,
@@ -29,6 +29,34 @@ pub struct EntryDraft {
     /// Reasons that a named field cannot be edited because its first occurrence has multiple
     /// arguments. The occurrence remains available as a free row.
     pub disabled_fields: Vec<(Field, FieldBlockReason)>,
+}
+
+impl std::fmt::Debug for FreeOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FreeOption")
+            .field("id", &self.id)
+            .field("keyword_len", &self.keyword.len())
+            .field("value_len", &self.value.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for EntryDraft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn value_len(value: &Option<String>) -> Option<usize> {
+            value.as_ref().map(String::len)
+        }
+        f.debug_struct("EntryDraft")
+            .field("alias_len", &self.alias.len())
+            .field("host_name_len", &value_len(&self.host_name))
+            .field("user_len", &value_len(&self.user))
+            .field("port_len", &value_len(&self.port))
+            .field("identity_file_len", &value_len(&self.identity_file))
+            .field("proxy_jump_len", &value_len(&self.proxy_jump))
+            .field("options", &self.options)
+            .field("disabled_fields", &self.disabled_fields)
+            .finish()
+    }
 }
 
 impl EntryDraft {
@@ -76,19 +104,49 @@ impl EntryDraft {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Mutation {
     Add(EntryDraft),
     Update { id: EntryId, draft: EntryDraft },
     Delete { id: EntryId },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl std::fmt::Debug for Mutation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Add(draft) => f.debug_tuple("Add").field(draft).finish(),
+            Self::Update { id, draft } => f
+                .debug_struct("Update")
+                .field("id", id)
+                .field("draft", draft)
+                .finish(),
+            Self::Delete { id } => f.debug_struct("Delete").field("id", id).finish(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct PreparedChange {
     pub snapshot: Snapshot,
     pub bytes: Vec<u8>,
     pub mutation: Mutation,
     pub changed: bool,
+}
+
+impl std::fmt::Debug for PreparedChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mutation = match &self.mutation {
+            Mutation::Add(_) => "Add",
+            Mutation::Update { .. } => "Update",
+            Mutation::Delete { .. } => "Delete",
+        };
+        f.debug_struct("PreparedChange")
+            .field("snapshot", &self.snapshot)
+            .field("bytes_len", &self.bytes.len())
+            .field("mutation_kind", &mutation)
+            .field("changed", &self.changed)
+            .finish()
+    }
 }
 
 pub fn draft_for_entry(inventory: &Inventory, id: EntryId) -> Result<EntryDraft, ConfigError> {

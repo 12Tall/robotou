@@ -486,6 +486,29 @@ fn ssh_prepare_change_reparse_catches_a_wrong_span() {
 }
 
 #[test]
+fn ssh_update_refuses_an_occurrence_id_from_another_block_without_changing_bytes() {
+    let (_home, inv) = inventory_from(b"Host one\n    Foo one-key\nHost two\n    Foo two-key\n");
+    let one = entry(&inv, "one");
+    let two = entry(&inv, "two");
+    let mut one_draft = draft_for_entry(&inv, one.id).unwrap();
+    let two_draft = draft_for_entry(&inv, two.id).unwrap();
+    one_draft.options.push(two_draft.options[0].clone());
+    let before = inv.main.bytes.clone();
+    assert!(matches!(
+        prepare_change(
+            &inv.main,
+            &inv,
+            Mutation::Update {
+                id: one.id,
+                draft: one_draft,
+            },
+        ),
+        Err(ConfigError::OccurrenceIdNotAllowed)
+    ));
+    assert_eq!(inv.main.bytes, before);
+}
+
+#[test]
 fn ssh_free_validation_rejects_empty_arguments_and_bad_jump_hosts() {
     assert!(matches!(validate_free_option("X", "# only"), Err(ConfigError::MissingOptionValue)));
     assert!(matches!(validate_free_option("Port", "\"\""), Err(ConfigError::InvalidPort)));
@@ -1021,7 +1044,7 @@ fn ssh_chrome_covers_all_dynamic_labels_reasons_and_errors() {
         assert!(keys.contains(&field.name()));
     }
     assert!(keys.contains(&FieldBlockReason::MultipleArguments.message()));
-    for reason in [WriteBlock::IncludedFile, WriteBlock::PatternsOrMultipleNames, WriteBlock::MatchBlock, WriteBlock::GlobalOptions, WriteBlock::ContainsInclude, WriteBlock::DuplicateAlias, WriteBlock::UnsupportedSyntax, WriteBlock::WrongOwner, WriteBlock::UnsafeMode, WriteBlock::NonRegular] {
+    for reason in [WriteBlock::IncludedFile, WriteBlock::PatternsOrMultipleNames, WriteBlock::MatchBlock, WriteBlock::GlobalOptions, WriteBlock::ContainsInclude, WriteBlock::DuplicateAlias, WriteBlock::UnsupportedSyntax, WriteBlock::WrongOwner, WriteBlock::UnsafeMode, WriteBlock::NonRegular, WriteBlock::MultipleHardLinks, WriteBlock::ReadOnlyFile, WriteBlock::PosixAcl, WriteBlock::UnsafeParent] {
         assert!(keys.contains(&reason.message()));
     }
     let errors = [
@@ -1055,6 +1078,18 @@ fn ssh_chrome_covers_all_dynamic_labels_reasons_and_errors() {
             path: "config".into(),
             source: std::io::Error::other("test"),
         },
+        ConfigError::Save {
+            path: "config".into(),
+            source: std::io::Error::other("test"),
+        },
+        ConfigError::CannotPreserveMetadata,
+        ConfigError::TempIncluded,
+        ConfigError::ProfilesUsingAlias {
+            alias: "dev".into(),
+            profiles: "work".into(),
+        },
+        ConfigError::ProfileGuard,
+        ConfigError::Unsupported,
     ];
     for error in errors {
         assert!(keys.contains(&error.message_key()), "{}", error.message_key());

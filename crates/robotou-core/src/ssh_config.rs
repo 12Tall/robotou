@@ -6,6 +6,7 @@
 mod edit;
 mod inventory;
 pub mod parse;
+mod store;
 mod validation;
 
 pub use edit::{
@@ -19,6 +20,7 @@ pub use parse::{
     lex_arguments, parse_document, quote_ssh_token, Block, BlockKind, Directive, LineEnding,
     RawDocument, RawLine,
 };
+pub use store::{save_checked, SaveOutcome};
 pub use validation::{
     validate_alias, validate_free_option, validate_option_name, validate_port, validate_proxy_jump,
     validate_single_argument, validate_value,
@@ -51,6 +53,12 @@ pub enum WriteBlock {
     WrongOwner,
     UnsafeMode,
     NonRegular,
+    MultipleHardLinks,
+    ReadOnlyFile,
+    PosixAcl,
+    SpecialMode,
+    UnsafeParent,
+    UnsafeSshDirectory,
 }
 
 impl WriteBlock {
@@ -67,6 +75,14 @@ impl WriteBlock {
                 "SSH config must be owned by you and not writable by group or others."
             }
             Self::NonRegular => "Symlinks, reparse points and non-regular files are not edited.",
+            Self::MultipleHardLinks => "Files with multiple hard links are not edited.",
+            Self::ReadOnlyFile => "Read-only SSH config files are not edited.",
+            Self::PosixAcl => "SSH config files with a POSIX access ACL are not edited.",
+            Self::SpecialMode => "SSH config files with special permission bits are not edited.",
+            Self::UnsafeParent => "The SSH configuration directory must not be writable by others.",
+            Self::UnsafeSshDirectory => {
+                "The SSH configuration directory must be owned by you and not writable by group or others."
+            }
         }
     }
 }
@@ -109,7 +125,7 @@ impl Field {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum ConfigError {
     #[error("Alias must be 1–255 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit.")]
     InvalidAlias,
@@ -158,6 +174,122 @@ pub enum ConfigError {
         #[source]
         source: std::io::Error,
     },
+    #[error("Cannot save SSH configuration at {path}: {source}")]
+    Save {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("Cannot preserve SSH file ownership or permissions.")]
+    CannotPreserveMetadata,
+    #[error("An Include would read the temporary file; editing is disabled.")]
+    TempIncluded,
+    #[error("Cannot delete {alias}; used by profiles: {profiles}.")]
+    ProfilesUsingAlias { alias: String, profiles: String },
+    #[error("Cannot check host profiles; review config.toml before deleting an alias.")]
+    ProfileGuard,
+    #[error("Private ACLs and atomic replacement are unavailable on this filesystem.")]
+    Unsupported,
+    #[error("Cannot check SSH security metadata on this platform.")]
+    CannotCheckSecurityMetadata,
+    #[error(
+        "Cannot determine whether the save completed; reload {path} before retrying.{cleanup}"
+    )]
+    Indeterminate {
+        path: PathBuf,
+        cleanup: CleanupReport,
+    },
+    #[error("Cannot finish cleaning the SSH staging file at {path}: {cleanup}. Original error: {original}")]
+    StagingCleanup {
+        path: PathBuf,
+        cleanup: CleanupReport,
+        original: Box<ConfigError>,
+    },
+    #[error("The .ssh directory created for this save was replaced or is not empty; it was left in place at {path}.")]
+    CreatedDirectoryChanged { path: PathBuf },
+}
+
+#[derive(Default)]
+pub struct CleanupReport {
+    detail: Option<std::io::Error>,
+}
+
+impl CleanupReport {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn none() -> Self {
+        Self::default()
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn leftover(detail: std::io::Error) -> Self {
+        Self {
+            detail: Some(detail),
+        }
+    }
+
+    fn error_kind(&self) -> Option<std::io::ErrorKind> {
+        self.detail.as_ref().map(std::io::Error::kind)
+    }
+}
+
+impl std::fmt::Display for CleanupReport {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(detail) = &self.detail {
+            write!(
+                formatter,
+                " Staging cleanup also failed and a temporary entry may remain: {detail}"
+            )
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl std::fmt::Debug for CleanupReport {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CleanupReport")
+            .field("error_kind", &self.error_kind())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ConfigError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            Self::InvalidAlias => "InvalidAlias",
+            Self::InvalidOptionName => "InvalidOptionName",
+            Self::MissingOptionValue => "MissingOptionValue",
+            Self::InvalidControl { .. } => "InvalidControl",
+            Self::NotSingleArgument { .. } => "NotSingleArgument",
+            Self::InvalidQuoting { .. } => "InvalidQuoting",
+            Self::InvalidPort => "InvalidPort",
+            Self::InvalidProxyJump => "InvalidProxyJump",
+            Self::RenameNotAllowed => "RenameNotAllowed",
+            Self::OccurrenceIdNotAllowed => "OccurrenceIdNotAllowed",
+            Self::FieldDisabled { .. } => "FieldDisabled",
+            Self::InternalConsistency => "InternalConsistency",
+            Self::AliasExists { .. } => "AliasExists",
+            Self::IncompleteDiscovery => "IncompleteDiscovery",
+            Self::CanonicalFinal => "CanonicalFinal",
+            Self::LimitsExceeded => "LimitsExceeded",
+            Self::ReadOnly(_) => "ReadOnly",
+            Self::StaleEntry => "StaleEntry",
+            Self::SnapshotMismatch => "SnapshotMismatch",
+            Self::Read { .. } => "Read",
+            Self::Save { .. } => "Save",
+            Self::CannotPreserveMetadata => "CannotPreserveMetadata",
+            Self::TempIncluded => "TempIncluded",
+            Self::ProfilesUsingAlias { .. } => "ProfilesUsingAlias",
+            Self::ProfileGuard => "ProfileGuard",
+            Self::Unsupported => "Unsupported",
+            Self::CannotCheckSecurityMetadata => "CannotCheckSecurityMetadata",
+            Self::Indeterminate { .. } => "Indeterminate",
+            Self::StagingCleanup { .. } => "StagingCleanup",
+            Self::CreatedDirectoryChanged { .. } => "CreatedDirectoryChanged",
+        };
+        formatter.write_str(name)
+    }
 }
 
 /// English keys dynamically presented by the SSH configuration model.
@@ -184,6 +316,16 @@ impl ConfigError {
             Self::ReadOnly(_) => "Read-only: {reason}",
             Self::StaleEntry | Self::SnapshotMismatch => "SSH configuration changed on disk; reload before saving. Nothing was overwritten.",
             Self::Read { .. } => "Cannot read SSH configuration at {path}: {error}",
+            Self::Save { .. } => "Cannot save SSH configuration at {path}: {error}",
+            Self::CannotPreserveMetadata => "Cannot preserve SSH file ownership or permissions.",
+            Self::TempIncluded => "An Include would read the temporary file; editing is disabled.",
+            Self::ProfilesUsingAlias { .. } => "Cannot delete {alias}; used by profiles: {profiles}.",
+            Self::ProfileGuard => "Cannot check host profiles; review config.toml before deleting an alias.",
+            Self::Unsupported => "Private ACLs and atomic replacement are unavailable on this filesystem.",
+            Self::CannotCheckSecurityMetadata => "Cannot check SSH security metadata on this platform.",
+            Self::Indeterminate { .. } => "Cannot determine whether the save completed; reload {path} before retrying.",
+            Self::StagingCleanup { .. } => "Cannot finish cleaning the SSH staging file at {path}: {error}",
+            Self::CreatedDirectoryChanged { .. } => "The .ssh directory created for this save was replaced or is not empty; it was left in place at {path}.",
         }
     }
 }
@@ -210,6 +352,23 @@ pub fn chrome() -> &'static [&'static str] {
         "Cannot read SSH configuration at {path}: {error}",
         "SSH config must be owned by you and not writable by group or others.",
         "Symlinks, reparse points and non-regular files are not edited.",
+        "Files with multiple hard links are not edited.",
+        "Read-only SSH config files are not edited.",
+        "SSH config files with a POSIX access ACL are not edited.",
+        "SSH config files with special permission bits are not edited.",
+        "The SSH configuration directory must not be writable by others.",
+        "The SSH configuration directory must be owned by you and not writable by group or others.",
+        "Cannot preserve SSH file ownership or permissions.",
+        "An Include would read the temporary file; editing is disabled.",
+        "Private ACLs and atomic replacement are unavailable on this filesystem.",
+        "Cannot check SSH security metadata on this platform.",
+        "Cannot save SSH configuration at {path}: {error}",
+        "Saved, but durability could not be confirmed: {error}",
+        "Cannot determine whether the save completed; reload {path} before retrying.",
+        "Cannot finish cleaning the SSH staging file at {path}: {error}",
+        "The .ssh directory created for this save was replaced or is not empty; it was left in place at {path}.",
+        "Cannot delete {alias}; used by profiles: {profiles}.",
+        "Cannot check host profiles; review config.toml before deleting an alias.",
         "SSH configuration changed on disk; reload before saving. Nothing was overwritten.",
     ]
 }

@@ -130,6 +130,8 @@ jobs:
         run: cargo test -p robotou --test server -- --ignored
       - name: Real ssh client (no host needed)
         run: cargo test -p robotou-remote --test real_ssh -- --ignored --exact unresolvable_host_is_unreachable
+      - name: SSH config first-value differential suite
+        run: cargo test -p robotou-remote --test ssh_config -- --ignored
       - name: Real debugger (gdb's DAP adapter)
         if: runner.os == 'Linux'
         run: |
