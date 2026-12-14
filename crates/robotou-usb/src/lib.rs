@@ -16,11 +16,11 @@ pub mod linux;
 
 pub use backend::{
     Clock, CommandOutput, CommandRunner, ConnectedSocketPair, FakeCommandRunner, FakeSysfs,
-    HelperPollFds, HelperProcess, HelperSpawner, JournalStore, LeaseLocks, Privilege,
-    ProcessSettlement, RealClock, RunningCommand, SafetyProbe, SocketFactory, SocketStream,
-    SpawnBinding, StrictFakeJournalStore, StrictFakeLeaseLocks, StrictFakeSafetyProbe,
-    StrictFakeSocketFactory, StrictFakeUsbKernel, SystemCommand, UsbKernel, VirtualClock,
-    LOOPBACK_ANY_PORT,
+    HelperPollFds, HelperProcess, HelperSpawner, JournalStore, LeaseLockGuard, LeaseLocks,
+    Privilege, ProcessSettlement, RealClock, RunningCommand, SafetyProbe, SocketFactory,
+    SocketStream, SpawnBinding, StrictFakeJournalStore, StrictFakeLeaseLocks,
+    StrictFakeSafetyProbe, StrictFakeSocketFactory, StrictFakeUsbKernel, SystemCommand, UsbKernel,
+    VirtualClock, LOOPBACK_ANY_PORT,
 };
 pub use codec::{read_helper_frame, write_helper_frame, FrameDecoder, FrameEncoder};
 pub use error::{

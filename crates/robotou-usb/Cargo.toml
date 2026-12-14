@@ -12,6 +12,7 @@ thiserror.workspace = true
 zeroize = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+getrandom = "0.2"
 libc.workspace = true
 
 [dev-dependencies]

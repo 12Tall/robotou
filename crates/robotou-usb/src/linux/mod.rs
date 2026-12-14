@@ -1,7 +1,9 @@
 //! Linux USB inventory and fixed privileged process backends.
 
 mod command;
+pub mod journal;
 mod launcher;
+pub mod locks;
 pub(crate) mod process;
 mod sysfs;
 
@@ -10,7 +12,13 @@ pub use command::{
     classify_c_locale_diagnostic, probe_tools, LinuxCommandRunner, SystemTool, ToolDiagnostic,
     ToolProbe, COMMAND_TIMEOUT, TOOL_OUTPUT_LIMIT, TRUSTED_TOOL_PATH, VERSION_OUTPUT_LIMIT,
 };
+pub use journal::{
+    ConnectedSocketMetadata, DriverTargetEvidence, GuardianIdentity, JournalOperation,
+    JournalPhase, LeaseJournal, OwnedExportEvidence, RecoveryClass, RecoveryInspection,
+    RootJournalStore, VerifiedRecovery, JOURNAL_SCHEMA, MAX_JOURNAL_BYTES, ROOT_PATH,
+};
 pub use launcher::{HelperChild, LinuxHelperSpawner, SudoMode};
+pub use locks::{DeviceLock, ExporterLock, MutationLock, RootLeaseLocks};
 pub use sysfs::{LinuxSysfs, SystemBootIdentity};
 
 #[cfg(test)]

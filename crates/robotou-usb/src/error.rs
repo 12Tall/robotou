@@ -82,6 +82,7 @@ pub enum UsbErrorKind {
     NotConnected,
     HostUnsupported,
     Unavailable,
+    AlreadyExists,
     Busy,
     SudoRequired,
     SudoRejected,

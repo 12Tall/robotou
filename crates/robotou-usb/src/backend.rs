@@ -432,10 +432,13 @@ pub trait JournalStore: Send + Sync {
     fn remove(&self, journal: &JournalId) -> Result<(), UsbError>;
 }
 
+/// An owned advisory lock. Dropping the guard releases the flock while retaining its inode.
+pub trait LeaseLockGuard: Send {}
+
 pub trait LeaseLocks: Send + Sync {
-    fn acquire_export(&self) -> Result<(), UsbError>;
-    fn acquire_device(&self, busid: &BusId) -> Result<(), UsbError>;
-    fn release_device(&self, busid: &BusId) -> Result<(), UsbError>;
+    fn acquire_export(&self) -> Result<Box<dyn LeaseLockGuard>, UsbError>;
+    fn acquire_mutation(&self) -> Result<Box<dyn LeaseLockGuard>, UsbError>;
+    fn acquire_device(&self, busid: &BusId) -> Result<Box<dyn LeaseLockGuard>, UsbError>;
 }
 
 pub trait UsbKernel: Send + Sync {
@@ -505,14 +508,14 @@ impl JournalStore for StrictFakeJournalStore {
 #[derive(Debug, Default)]
 pub struct StrictFakeLeaseLocks;
 impl LeaseLocks for StrictFakeLeaseLocks {
-    fn acquire_export(&self) -> Result<(), UsbError> {
+    fn acquire_export(&self) -> Result<Box<dyn LeaseLockGuard>, UsbError> {
         Err(unscripted_fake("export lock"))
     }
-    fn acquire_device(&self, _busid: &BusId) -> Result<(), UsbError> {
-        Err(unscripted_fake("device lock"))
+    fn acquire_mutation(&self) -> Result<Box<dyn LeaseLockGuard>, UsbError> {
+        Err(unscripted_fake("mutation lock"))
     }
-    fn release_device(&self, _busid: &BusId) -> Result<(), UsbError> {
-        Err(unscripted_fake("device unlock"))
+    fn acquire_device(&self, _busid: &BusId) -> Result<Box<dyn LeaseLockGuard>, UsbError> {
+        Err(unscripted_fake("device lock"))
     }
 }
 
