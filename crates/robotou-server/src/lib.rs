@@ -25,6 +25,7 @@ pub mod window;
 
 pub use client::{
     AttachOptions, Attached, Channel, ChannelEvent, Client, Incoming, KeptProcess, Process, Ran,
+    RequestTicket,
 };
 pub use daemon::{default_shell, take_queries};
 pub use place::Place;
