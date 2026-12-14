@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 /// A device interface and its current driver, if any.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InterfaceDriver {
     pub interface: String,
     pub class: Option<u8>,
@@ -45,6 +46,7 @@ impl UsbDevice {
 
 /// Original bindings captured before mutation. Pass 1 only models this boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DriverSnapshot {
     pub busid: Option<BusId>,
     pub device_driver: Option<String>,
