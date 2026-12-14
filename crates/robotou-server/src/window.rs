@@ -1,5 +1,7 @@
 //! The sending side of a channel's flow control: how many bytes the reader still takes.
 
+#[cfg(test)]
+use std::sync::Arc;
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -21,6 +23,33 @@ pub enum Taken {
 pub struct Window {
     state: Mutex<State>,
     changed: Condvar,
+    #[cfg(test)]
+    hooks: TestHooks,
+}
+
+#[cfg(test)]
+struct TestHooks {
+    before_close: Arc<dyn Fn() + Send + Sync>,
+    before_give: Arc<dyn Fn() + Send + Sync>,
+    after_give: Arc<dyn Fn() + Send + Sync>,
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for TestHooks {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("TestHooks").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+impl Default for TestHooks {
+    fn default() -> Self {
+        Self {
+            before_close: Arc::new(|| {}),
+            before_give: Arc::new(|| {}),
+            after_give: Arc::new(|| {}),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -43,11 +72,29 @@ impl Default for Window {
                 closed: false,
             }),
             changed: Condvar::new(),
+            #[cfg(test)]
+            hooks: TestHooks::default(),
         }
     }
 }
 
 impl Window {
+    #[cfg(test)]
+    pub(crate) fn with_test_hooks(
+        before_close: Arc<dyn Fn() + Send + Sync>,
+        before_give: Arc<dyn Fn() + Send + Sync>,
+        after_give: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            hooks: TestHooks {
+                before_close,
+                before_give,
+                after_give,
+            },
+            ..Self::default()
+        }
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -84,10 +131,14 @@ impl Window {
 
     /// The reader took back `n` bytes.
     pub fn give(&self, n: u32) {
+        #[cfg(test)]
+        (self.hooks.before_give)();
         let mut state = self.state();
         state.available = state.available.saturating_add(u64::from(n));
         state.credited = state.credited.saturating_add(u64::from(n));
         self.changed.notify_all();
+        #[cfg(test)]
+        (self.hooks.after_give)();
     }
 
     /// Bytes taken since this channel opened.
@@ -125,6 +176,8 @@ impl Window {
 
     /// The channel ended: whoever waits stops waiting.
     pub fn close(&self) {
+        #[cfg(test)]
+        (self.hooks.before_close)();
         self.state().closed = true;
         self.changed.notify_all();
     }

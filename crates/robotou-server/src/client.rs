@@ -6,9 +6,11 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use interprocess::local_socket::{prelude::*, Stream};
@@ -24,6 +26,10 @@ use crate::proto::{
 };
 use crate::window::{Taken, Window};
 use robotou_core::workspace_fs::RelPath;
+
+mod deadline;
+pub use deadline::RequestTicket;
+use deadline::{DeadlineLane, DeadlineRuntime, TicketState, MAX_DEADLINE_REPLY};
 
 /// How long a server just started has to begin accepting.
 pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -125,6 +131,65 @@ enum ReadEvent {
     Frame(Frame),
     ReaderEnded,
     WriteFailed(Instant),
+    DeadlineChanged,
+}
+
+/// Ordinary requests retain channel-opening ordering; deadline requests are strictly unary.
+enum ReplyWaiter {
+    Legacy(Sender<Reply>),
+    Deadline(Weak<TicketState>),
+}
+
+enum DeadlineLaneSlot {
+    Uninit,
+    Running(Arc<DeadlineLane>),
+    Ended,
+}
+
+#[derive(Default)]
+struct PartialReplyAccounting {
+    #[cfg(test)]
+    bytes: AtomicUsize,
+    #[cfg(test)]
+    peak: AtomicUsize,
+}
+
+impl PartialReplyAccounting {
+    fn set(&self, bytes: usize) {
+        #[cfg(test)]
+        self.bytes.store(bytes, Ordering::Relaxed);
+        #[cfg(not(test))]
+        let _ = bytes;
+    }
+
+    fn add(&self, bytes: usize) {
+        #[cfg(test)]
+        {
+            let retained = self.bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+            self.peak.fetch_max(retained, Ordering::Relaxed);
+        }
+        #[cfg(not(test))]
+        let _ = bytes;
+    }
+
+    fn remove(&self, bytes: usize) {
+        #[cfg(test)]
+        {
+            self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        #[cfg(not(test))]
+        let _ = bytes;
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn peak(&self) -> usize {
+        self.peak.load(Ordering::Relaxed)
+    }
 }
 
 /// The connection, shared by the client's handles and its reading thread.
@@ -134,13 +199,18 @@ struct Shared {
     shutdown: Option<Box<dyn Fn() + Send + Sync>>,
     reads: SyncSender<ReadEvent>,
     next_id: AtomicU64,
-    replies: Mutex<HashMap<u64, Sender<Reply>>>,
+    replies: Mutex<HashMap<u64, ReplyWaiter>>,
     channels: Mutex<HashMap<u32, ChannelEnd>>,
     /// Channels a reply has opened, until the request that asked takes them.
     opened: Mutex<HashMap<u32, Receiver<ChannelEvent>>>,
     welcome: Welcome,
     /// Set once the connection has ended.
     ended: std::sync::atomic::AtomicBool,
+    write_failed: std::sync::atomic::AtomicBool,
+    write_failed_at: Mutex<Option<Instant>>,
+    deadline_lane: Mutex<DeadlineLaneSlot>,
+    deadline_runtime: DeadlineRuntime,
+    partial_replies: PartialReplyAccounting,
 }
 
 impl Shared {
@@ -154,11 +224,8 @@ impl Shared {
         }
         let sent = write_frame(&mut *writer, frame);
         // Leave replies and channels for the reader to finish handing on.
-        if sent.is_err()
-            && frame.body.len() <= MAX_BODY
-            && !self.ended.swap(true, Ordering::Release)
-        {
-            let _ = self.reads.try_send(ReadEvent::WriteFailed(Instant::now()));
+        if sent.is_err() {
+            self.note_write_failed(Instant::now(), frame.body.len());
         }
         sent
     }
@@ -172,7 +239,7 @@ impl Shared {
             if self.ended.load(Ordering::Relaxed) {
                 return Err(other("the connection ended"));
             }
-            replies.insert(id, waiter);
+            replies.insert(id, ReplyWaiter::Legacy(waiter));
         }
         let sent = self.send(&Frame::json(Kind::Request, &Request { id, op }));
         if sent.is_err() {
@@ -181,22 +248,102 @@ impl Shared {
         sent
     }
 
+    #[cfg(test)]
+    fn lock_channels_observed(&self) -> MutexGuard<'_, HashMap<u32, ChannelEnd>> {
+        match self.channels.try_lock() {
+            Ok(channels) => channels,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.deadline_runtime.channels_lock_contended();
+                lock(&self.channels)
+            }
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        }
+    }
+
     /// Stops delivering one channel locally. The server need not answer its close.
     fn forget_channel(&self, id: u32) {
+        #[cfg(not(test))]
         if let Some(end) = lock(&self.channels).remove(&id) {
+            self.deadline_runtime.legacy_before_window_close();
             end.window.close();
+        }
+        #[cfg(test)]
+        {
+            let mut channels = self.lock_channels_observed();
+            if let Some(end) = channels.remove(&id) {
+                self.deadline_runtime.legacy_before_window_close();
+                end.window.close();
+            }
         }
         lock(&self.opened).remove(&id);
     }
 
+    fn wake_reader(&self) {
+        let _ = self.reads.try_send(ReadEvent::DeadlineChanged);
+    }
+
+    fn note_write_failed(&self, at: Instant, body_len: usize) {
+        if body_len > MAX_BODY {
+            return;
+        }
+        let mut failed_at = lock(&self.write_failed_at);
+        if self.write_failed.load(Ordering::Acquire) {
+            return;
+        }
+        *failed_at = Some(at);
+        self.write_failed.store(true, Ordering::Release);
+        drop(failed_at);
+        self.ended.store(true, Ordering::Release);
+        let _ = self.reads.try_send(ReadEvent::WriteFailed(at));
+    }
+
+    fn write_failure(&self) -> Option<Instant> {
+        if !self.write_failed.load(Ordering::Acquire) {
+            return None;
+        }
+        *lock(&self.write_failed_at)
+    }
+
+    fn deadline_lane(&self) -> Option<Arc<DeadlineLane>> {
+        match &*lock(&self.deadline_lane) {
+            DeadlineLaneSlot::Running(lane) => Some(Arc::clone(lane)),
+            DeadlineLaneSlot::Uninit | DeadlineLaneSlot::Ended => None,
+        }
+    }
+
     /// The reader reached the connection's end: every waiter hears it.
     fn end(&self) {
-        self.ended.store(true, Ordering::Relaxed);
-        lock(&self.replies).clear();
+        self.ended.store(true, Ordering::Release);
+        let lane = {
+            let mut slot = lock(&self.deadline_lane);
+            match std::mem::replace(&mut *slot, DeadlineLaneSlot::Ended) {
+                DeadlineLaneSlot::Running(lane) => Some(lane),
+                DeadlineLaneSlot::Uninit | DeadlineLaneSlot::Ended => None,
+            }
+        };
+        if let Some(lane) = lane {
+            lane.stop();
+        }
+        for (_, waiter) in lock(&self.replies).drain() {
+            if let ReplyWaiter::Deadline(waiter) = waiter {
+                if let Some(ticket) = waiter.upgrade() {
+                    ticket.connection_ended();
+                }
+            }
+        }
+        #[cfg(not(test))]
         for (_, end) in lock(&self.channels).drain() {
             end.window.close();
         }
+        #[cfg(test)]
+        {
+            let mut channels = self.lock_channels_observed();
+            for (_, end) in channels.drain() {
+                end.window.close();
+            }
+        }
         lock(&self.opened).clear();
+        self.wake_reader();
     }
 
     fn shutdown(&self) {
@@ -326,6 +473,22 @@ impl Client {
         welcome: Welcome,
         shutdown: Option<Box<dyn Fn() + Send + Sync>>,
     ) -> Client {
+        Self::start_with_deadline_runtime(
+            reader,
+            writer,
+            welcome,
+            shutdown,
+            DeadlineRuntime::default(),
+        )
+    }
+
+    fn start_with_deadline_runtime(
+        reader: Box<dyn Read + Send>,
+        writer: Box<dyn Write + Send>,
+        welcome: Welcome,
+        shutdown: Option<Box<dyn Fn() + Send + Sync>>,
+        deadline_runtime: DeadlineRuntime,
+    ) -> Client {
         let (read_tx, read_rx) = sync_channel(1);
         let shared = Arc::new(Shared {
             writer: Mutex::new(writer),
@@ -337,6 +500,11 @@ impl Client {
             opened: Mutex::new(HashMap::new()),
             welcome,
             ended: std::sync::atomic::AtomicBool::new(false),
+            write_failed: std::sync::atomic::AtomicBool::new(false),
+            write_failed_at: Mutex::new(None),
+            deadline_lane: Mutex::new(DeadlineLaneSlot::Uninit),
+            deadline_runtime,
+            partial_replies: PartialReplyAccounting::default(),
         });
         {
             let shared = Arc::clone(&shared);
@@ -425,6 +593,46 @@ impl Client {
             (_, Some(error)) => Err(io::Error::new(kind_of(&error.code), error.message)),
             (ok, None) => Ok(ok.unwrap_or(Value::Null)),
         }
+    }
+
+    /// Starts a bounded unary request whose result is discarded at `deadline`.
+    ///
+    /// Only [`Op::Info`] and [`Op::Metrics`] are admitted. This never opens a channel and does
+    /// not add a timeout to existing request APIs.
+    pub fn request_deadline(&self, op: Op, deadline: Instant) -> io::Result<RequestTicket> {
+        if !matches!(op, Op::Info | Op::Metrics) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the operation is not allowed on the unary deadline lane",
+            ));
+        }
+        if self.shared.deadline_runtime.now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the request deadline elapsed",
+            ));
+        }
+        let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
+        let frame = Frame::json(Kind::Request, &Request { id, op });
+        let lane = {
+            let mut slot = lock(&self.shared.deadline_lane);
+            match &*slot {
+                DeadlineLaneSlot::Ended => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "the connection ended",
+                    ));
+                }
+                DeadlineLaneSlot::Running(lane) => Arc::clone(lane),
+                DeadlineLaneSlot::Uninit => {
+                    let lane = DeadlineLane::new(&self.shared);
+                    DeadlineLane::start_workers(&lane);
+                    *slot = DeadlineLaneSlot::Running(Arc::clone(&lane));
+                    lane
+                }
+            }
+        };
+        lane.admit(&self.shared, id, deadline, frame)
     }
 
     /// Sends `op` without waiting for the answer.
@@ -1193,18 +1401,147 @@ fn kind_of(code: &str) -> io::ErrorKind {
 }
 
 /// Gives `reply` to the one waiting for it.
-fn hand_on(shared: &Shared, reply: Reply) {
-    // Registered before the reply is handed on, so the channel's first data, which may come right
-    // behind it, has somewhere to go.
-    for id in reply.opened() {
-        let (tx, rx) = channel();
-        let window = Arc::new(Window::default());
-        lock(&shared.channels).insert(id, ChannelEnd { tx, window });
-        lock(&shared.opened).insert(id, rx);
+fn hand_on(shared: &Shared, reply: Reply, encoded_len: usize) {
+    let waiter = lock(&shared.replies).remove(&reply.id);
+    match waiter {
+        Some(ReplyWaiter::Legacy(waiter)) => {
+            // Registered before the reply is handed on, so the channel's first data, which may
+            // come right behind it, has somewhere to go.
+            for id in reply.opened() {
+                let (tx, rx) = channel();
+                let window = Arc::new(Window::default());
+                lock(&shared.channels).insert(id, ChannelEnd { tx, window });
+                lock(&shared.opened).insert(id, rx);
+            }
+            let _ = waiter.send(reply);
+        }
+        Some(ReplyWaiter::Deadline(waiter)) => {
+            if let Some(ticket) = waiter.upgrade() {
+                if encoded_len > MAX_DEADLINE_REPLY {
+                    ticket.invalid_data();
+                } else {
+                    ticket.accept_reply(reply, shared.deadline_runtime.now());
+                }
+            }
+        }
+        None => {}
     }
-    if let Some(waiter) = lock(&shared.replies).remove(&reply.id) {
-        let _ = waiter.send(reply);
+}
+
+#[derive(Clone)]
+enum ReplyOwner {
+    Legacy,
+    Deadline(Arc<TicketState>),
+    DeadlineGone,
+    Unowned,
+    Missing,
+}
+
+impl ReplyOwner {
+    fn limit(&self, shared: &Shared, id: u64) -> Option<usize> {
+        match self {
+            ReplyOwner::Legacy => {
+                matches!(lock(&shared.replies).get(&id), Some(ReplyWaiter::Legacy(_)))
+                    .then_some(MAX_REPLY)
+            }
+            ReplyOwner::Deadline(ticket) => {
+                let registered = matches!(
+                    lock(&shared.replies).get(&id),
+                    Some(ReplyWaiter::Deadline(waiter))
+                        if waiter.ptr_eq(&Arc::downgrade(ticket))
+                );
+                (registered
+                    && ticket.is_pending()
+                    && shared.deadline_runtime.now() < ticket.deadline)
+                    .then_some(MAX_DEADLINE_REPLY)
+            }
+            ReplyOwner::DeadlineGone | ReplyOwner::Unowned | ReplyOwner::Missing => None,
+        }
     }
+
+    fn is_isolated(&self) -> bool {
+        matches!(
+            self,
+            ReplyOwner::Deadline(_) | ReplyOwner::DeadlineGone | ReplyOwner::Unowned
+        )
+    }
+}
+
+struct PartialReply {
+    owner: ReplyOwner,
+    body: Vec<u8>,
+}
+
+fn classify_reply(shared: &Shared, id: u64) -> ReplyOwner {
+    enum Snapshot {
+        Legacy,
+        Deadline(Weak<TicketState>),
+        Missing,
+    }
+    let snapshot = {
+        let replies = lock(&shared.replies);
+        match replies.get(&id) {
+            Some(ReplyWaiter::Legacy(_)) => Snapshot::Legacy,
+            Some(ReplyWaiter::Deadline(waiter)) => Snapshot::Deadline(waiter.clone()),
+            None => Snapshot::Missing,
+        }
+    };
+    match snapshot {
+        Snapshot::Legacy => ReplyOwner::Legacy,
+        Snapshot::Deadline(waiter) => waiter
+            .upgrade()
+            .map_or(ReplyOwner::DeadlineGone, ReplyOwner::Deadline),
+        Snapshot::Missing => {
+            shared.deadline_runtime.classification_before_lane();
+            let ticket = shared.deadline_lane().and_then(|lane| lane.ticket(id));
+            ticket.map_or_else(
+                || {
+                    if id < shared.next_id.load(Ordering::Acquire) {
+                        ReplyOwner::Unowned
+                    } else {
+                        ReplyOwner::Missing
+                    }
+                },
+                ReplyOwner::Deadline,
+            )
+        }
+    }
+}
+
+fn reject_deadline_owner(shared: &Shared, id: u64, owner: &ReplyOwner) -> bool {
+    match owner {
+        ReplyOwner::Deadline(ticket) => {
+            ticket.invalid_data();
+            let mut replies = lock(&shared.replies);
+            if matches!(
+                replies.get(&id),
+                Some(ReplyWaiter::Deadline(waiter)) if waiter.ptr_eq(&Arc::downgrade(ticket))
+            ) {
+                replies.remove(&id);
+            }
+            true
+        }
+        ReplyOwner::DeadlineGone | ReplyOwner::Unowned => true,
+        ReplyOwner::Legacy | ReplyOwner::Missing => false,
+    }
+}
+
+fn reject_mismatched_envelope(
+    shared: &Shared,
+    envelope_id: u64,
+    envelope_owner: &ReplyOwner,
+    reply_id: u64,
+) -> bool {
+    if envelope_id == reply_id {
+        return false;
+    }
+    let reply_owner = classify_reply(shared, reply_id);
+    if !envelope_owner.is_isolated() && !reply_owner.is_isolated() {
+        return false;
+    }
+    reject_deadline_owner(shared, envelope_id, envelope_owner);
+    reject_deadline_owner(shared, reply_id, &reply_owner);
+    true
 }
 
 /// Reads complete frames without owning the waiters they will answer.
@@ -1219,55 +1556,127 @@ fn read_frames(reads: SyncSender<ReadEvent>, mut reader: Box<dyn Read + Send>) {
 
 /// Hands frames on until the connection or its write-failure drain ends.
 fn read_all(shared: &Shared, reads: Receiver<ReadEvent>) {
-    // Long answers on their way, by request.
-    let mut parts: HashMap<u64, Vec<u8>> = HashMap::new();
+    // Long answers on their way, by request. Their owner is fixed by the first envelope.
+    let mut parts: HashMap<u64, PartialReply> = HashMap::new();
     let mut write_failed: Option<Instant> = None;
     loop {
+        parts.retain(|id, partial| partial.owner.limit(shared, *id).is_some());
+        #[cfg(test)]
+        shared
+            .partial_replies
+            .set(parts.values().map(|partial| partial.body.len()).sum());
+        if write_failed.is_none() {
+            write_failed = shared.write_failure();
+        }
+        shared.deadline_runtime.reader_between_failure_and_end();
+        if write_failed.is_none() && shared.ended.load(Ordering::Acquire) {
+            // A failed writer publishes its flag before `ended`; recheck after observing end so
+            // that the failed-write drain cannot be mistaken for an explicit shutdown.
+            write_failed = shared.write_failure();
+            if write_failed.is_none() {
+                break;
+            }
+        }
         let event = if let Some(at) = write_failed {
             let left = FAILED_WRITE_DRAIN.saturating_sub(at.elapsed());
             if left.is_zero() {
                 break;
             }
+            shared.deadline_runtime.reader_before_receive();
             match reads.recv_timeout(left) {
                 Ok(event) => event,
                 Err(_) => break,
             }
         } else {
+            // Rechecked above under every coalesced wake before blocking again.
+            shared.deadline_runtime.reader_before_receive();
             match reads.recv() {
                 Ok(event) => event,
                 Err(_) => break,
             }
         };
         let frame = match event {
-            ReadEvent::Frame(frame) => frame,
+            ReadEvent::Frame(frame) => {
+                shared.deadline_runtime.reader_received_frame();
+                frame
+            }
             ReadEvent::ReaderEnded => break,
             ReadEvent::WriteFailed(at) => {
                 write_failed = Some(at);
                 continue;
             }
+            ReadEvent::DeadlineChanged => {
+                shared.deadline_runtime.reader_after_deadline_wake();
+                continue;
+            }
         };
         match frame.kind {
             Kind::Reply => {
-                let Ok(reply) = frame.parse::<Reply>() else {
-                    break;
+                let reply = match frame.parse::<Reply>() {
+                    Ok(reply) => reply,
+                    Err(_) => {
+                        let id = serde_json::from_slice::<Value>(&frame.body)
+                            .ok()
+                            .and_then(|value| value.get("id")?.as_u64());
+                        if id.is_some_and(|id| {
+                            let owner = classify_reply(shared, id);
+                            shared.deadline_runtime.reader_after_owner_classified();
+                            reject_deadline_owner(shared, id, &owner)
+                        }) {
+                            continue;
+                        }
+                        break;
+                    }
                 };
-                hand_on(shared, reply);
+                hand_on(shared, reply, frame.body.len());
             }
             Kind::Part => {
                 let Ok((id, last, bytes)) = frame.parse_part() else {
                     break;
                 };
-                let whole = parts.entry(id).or_default();
-                if whole.len() + bytes.len() > MAX_REPLY {
+                let owner = parts
+                    .get(&id)
+                    .map(|partial| partial.owner.clone())
+                    .unwrap_or_else(|| classify_reply(shared, id));
+                shared.deadline_runtime.reader_after_owner_classified();
+                let Some(limit) = owner.limit(shared, id) else {
+                    parts.remove(&id);
+                    continue;
+                };
+                let partial = parts.entry(id).or_insert_with(|| PartialReply {
+                    owner: owner.clone(),
+                    body: Vec::new(),
+                });
+                let Some(new_len) = partial.body.len().checked_add(bytes.len()) else {
+                    if reject_deadline_owner(shared, id, &partial.owner) {
+                        parts.remove(&id);
+                        continue;
+                    }
+                    break;
+                };
+                if new_len > limit {
+                    if reject_deadline_owner(shared, id, &partial.owner) {
+                        parts.remove(&id);
+                        continue;
+                    }
                     break;
                 }
-                whole.extend_from_slice(bytes);
+                partial.body.extend_from_slice(bytes);
+                shared.partial_replies.add(bytes.len());
                 if last {
-                    let whole = parts.remove(&id).unwrap_or_default();
-                    let Ok(reply) = serde_json::from_slice::<Reply>(&whole) else {
+                    let partial = parts.remove(&id).expect("part was inserted");
+                    shared.partial_replies.remove(partial.body.len());
+                    shared.deadline_runtime.reader_before_multipart_validation();
+                    let Ok(reply) = serde_json::from_slice::<Reply>(&partial.body) else {
+                        if reject_deadline_owner(shared, id, &partial.owner) {
+                            continue;
+                        }
                         break;
                     };
-                    hand_on(shared, reply);
+                    if reject_mismatched_envelope(shared, id, &partial.owner, reply.id) {
+                        continue;
+                    }
+                    hand_on(shared, reply, partial.body.len());
                 }
             }
             Kind::Data => {
@@ -1283,6 +1692,7 @@ fn read_all(shared: &Shared, reads: Receiver<ReadEvent>) {
                     break;
                 };
                 if let Some(end) = lock(&shared.channels).get(&id) {
+                    shared.deadline_runtime.legacy_before_credit_give();
                     end.window.give(n);
                 }
             }
@@ -1297,11 +1707,12 @@ fn read_all(shared: &Shared, reads: Receiver<ReadEvent>) {
             }
             _ => break,
         }
-        if write_failed.is_none() && shared.ended.load(Ordering::Acquire) {
+        if write_failed.is_none() {
             // The failure notice can lose a race with the one queued frame.
-            write_failed = Some(Instant::now());
+            write_failed = shared.write_failure();
         }
     }
+    shared.partial_replies.set(0);
     shared.end();
 }
 
@@ -1783,20 +2194,236 @@ mod tests {
         }
     }
 
+    fn welcome() -> Welcome {
+        Welcome {
+            commit: None,
+            can: Vec::new(),
+            version: VERSION,
+            server: String::new(),
+            error: None,
+            info: None,
+        }
+    }
+
     fn client_with_gone_writer(reader: impl Read + Send + 'static) -> Client {
-        Client::start(
-            Box::new(reader),
-            Box::new(Gone),
-            Welcome {
-                commit: None,
-                can: Vec::new(),
-                version: VERSION,
-                server: String::new(),
-                error: None,
-                info: None,
-            },
+        Client::start(Box::new(reader), Box::new(Gone), welcome(), None)
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for RecordingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            lock(&self.0).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct ReleaseHook(Option<SyncSender<()>>);
+
+    impl ReleaseHook {
+        fn release(&mut self) {
+            if let Some(release) = self.0.take() {
+                let _ = release.send(());
+            }
+        }
+    }
+
+    impl Drop for ReleaseHook {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RacePhase {
+        ChannelsContended,
+        Returned,
+    }
+
+    #[test]
+    fn concurrent_detach_cannot_return_before_the_removed_window_closes() {
+        let (client_in, _server_out) = std::io::pipe().unwrap();
+        let writer = RecordingWriter::default();
+        let written = Arc::clone(&writer.0);
+        let (parked_tx, parked_rx) = sync_channel(1);
+        let (release_tx, release_rx) = sync_channel(1);
+        let release_rx = Mutex::new(release_rx);
+        let (phase_tx, phase_rx) = channel();
+        let contended_tx = phase_tx.clone();
+        let runtime = DeadlineRuntime::default()
+            .with_legacy_channel_hooks(Arc::new(|| {}), Arc::new(|| {}))
+            .with_channels_contended_hook(Arc::new(move || {
+                let _ = contended_tx.send(RacePhase::ChannelsContended);
+            }));
+        let client = Client::start_with_deadline_runtime(
+            Box::new(client_in),
+            Box::new(writer),
+            welcome(),
             None,
-        )
+            runtime,
+        );
+        let (tx, rx) = channel();
+        let window = Arc::new(Window::with_test_hooks(
+            Arc::new(move || {
+                let _ = parked_tx.send(());
+                let _ = lock(&release_rx).recv();
+            }),
+            Arc::new(|| {}),
+            Arc::new(|| {}),
+        ));
+        lock(&client.shared.channels).insert(
+            41,
+            ChannelEnd {
+                tx,
+                window: Arc::clone(&window),
+            },
+        );
+        let attached = Attached {
+            channel: Channel {
+                client,
+                id: 41,
+                rx: Arc::new(Mutex::new(rx)),
+                window,
+            },
+            created: false,
+            snapshot_bytes: None,
+            integration: None,
+            attachment: None,
+            foreign_sequence: 0,
+            foreign_count: 0,
+        };
+        let mut release = ReleaseHook(Some(release_tx));
+
+        let first_detach = {
+            let attached = attached.clone();
+            std::thread::spawn(move || attached.detach())
+        };
+        parked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let channels_was_held = attached.channel.client.shared.channels.try_lock().is_err();
+        let second_detach = {
+            let attached = attached.clone();
+            std::thread::spawn(move || {
+                attached.detach();
+                let _ = phase_tx.send(RacePhase::Returned);
+            })
+        };
+        match phase_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            RacePhase::ChannelsContended => {
+                release.release();
+                assert_eq!(
+                    phase_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    RacePhase::Returned
+                );
+            }
+            RacePhase::Returned => {}
+        }
+
+        let input_failed = attached.input(b"must-not-be-data").is_err();
+        let _writer = lock(&attached.channel.client.shared.writer);
+        let bytes = lock(&written).clone();
+        let mut frames = std::io::Cursor::new(bytes);
+        let mut wrote_data = false;
+        while let Some(frame) = read_frame(&mut frames).unwrap() {
+            wrote_data |= frame.kind == Kind::Data;
+        }
+        drop(_writer);
+
+        release.release();
+        first_detach.join().unwrap();
+        second_detach.join().unwrap();
+        assert!(
+            input_failed,
+            "input succeeded when the second detach returned"
+        );
+        assert!(
+            !wrote_data,
+            "Data was written when the second detach returned"
+        );
+        assert!(channels_was_held);
+    }
+
+    #[test]
+    fn shutdown_and_incoming_credit_have_one_ordered_window_boundary() {
+        let (client_in, mut server_out) = std::io::pipe().unwrap();
+        let (parked_tx, parked_rx) = sync_channel(1);
+        let (release_tx, release_rx) = sync_channel(1);
+        let release_rx = Mutex::new(release_rx);
+        let (give_done_tx, give_done_rx) = sync_channel(1);
+        let (phase_tx, phase_rx) = channel();
+        let contended_tx = phase_tx.clone();
+        let runtime = DeadlineRuntime::default()
+            .with_legacy_channel_hooks(Arc::new(|| {}), Arc::new(|| {}))
+            .with_channels_contended_hook(Arc::new(move || {
+                let _ = contended_tx.send(RacePhase::ChannelsContended);
+            }));
+        let client = Client::start_with_deadline_runtime(
+            Box::new(client_in),
+            Box::new(io::sink()),
+            welcome(),
+            None,
+            runtime,
+        );
+        let (tx, rx) = channel();
+        let window = Arc::new(Window::with_test_hooks(
+            Arc::new(|| {}),
+            Arc::new(move || {
+                let _ = parked_tx.send(());
+                let _ = lock(&release_rx).recv();
+            }),
+            Arc::new(move || {
+                let _ = give_done_tx.send(());
+            }),
+        ));
+        lock(&client.shared.channels).insert(
+            42,
+            ChannelEnd {
+                tx,
+                window: Arc::clone(&window),
+            },
+        );
+        let channel = Channel {
+            client: client.clone(),
+            id: 42,
+            rx: Arc::new(Mutex::new(rx)),
+            window,
+        };
+        let mut release = ReleaseHook(Some(release_tx));
+
+        write_frame(&mut server_out, &Frame::credit(42, 1)).unwrap();
+        parked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let channels_was_held = client.shared.channels.try_lock().is_err();
+        let mut shutdown = Some(std::thread::spawn(move || {
+            client.shutdown();
+            let _ = phase_tx.send(RacePhase::Returned);
+        }));
+        match phase_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            RacePhase::ChannelsContended => {
+                release.release();
+                shutdown.take().unwrap().join().unwrap();
+            }
+            RacePhase::Returned => {}
+        }
+
+        let before = channel.wait_credited(1, Duration::from_millis(1));
+        release.release();
+        give_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the parked Credit was not applied");
+        if let Some(shutdown) = shutdown {
+            shutdown.join().unwrap();
+        }
+        let after = channel.wait_credited(1, Duration::from_millis(1));
+
+        assert_eq!(
+            before, after,
+            "wait_credited changed after shutdown returned"
+        );
+        assert!(channels_was_held);
     }
 
     #[test]

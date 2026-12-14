@@ -95,6 +95,15 @@ somewhere to go. `Input`/`Output` of version 1 are gone; `resize` names its chan
 connection (a client's reading thread would otherwise keep it open). A terminal whose client
 takes nothing back for 30 seconds is closed with `too far behind`.
 
+Deadline-aware unary client requests use a separate optional lane. It is lazy (one sender worker
+and one deadline worker per shared connection), admits only explicitly classified non-opening
+operations, and is bounded to 32 queued jobs, 64 live tickets, and 64 KiB per multipart reply.
+Expiry removes the waiter and partial body without closing the connection; late replies cannot
+open channels. Existing requests, including every operation that opens a channel, retain their
+unbounded wait and register-channels-before-delivery ordering. A deadline bounds delivery and
+memory, not a generic `Write` already blocked in the kernel; such transport backpressure may still
+delay ordinary traffic until the write returns.
+
 **Flow control.** Each channel has a window (256 KiB to start); a sender stops when it has used
 its credit, and the reader grants more as it consumes. A big file read or a chatty language
 server therefore cannot hold up a terminal's keystrokes. A `Data` body is at most 64 KiB, so
