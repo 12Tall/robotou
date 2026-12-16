@@ -48,6 +48,8 @@ pub struct Snapshot {
     pub dirty: bool,
     pub conflict: bool,
     pub devices: usize,
+    #[serde(default)]
+    pub labels: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -410,6 +412,8 @@ fn touch_device(state: &mut DocumentState, device: String, now: Instant) -> io::
 }
 
 fn snapshot(state: &DocumentState, text: Option<String>, conflict: bool) -> Snapshot {
+    let mut labels: Vec<_> = state.devices.keys().cloned().collect();
+    labels.sort_unstable();
     Snapshot {
         version: Version {
             generation: state.generation,
@@ -419,6 +423,7 @@ fn snapshot(state: &DocumentState, text: Option<String>, conflict: bool) -> Snap
         dirty: state.dirty,
         conflict: conflict || state.conflicted,
         devices: state.devices.len(),
+        labels,
     }
 }
 
@@ -445,6 +450,69 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> DocumentState {
+        DocumentState {
+            generation: [0; 16],
+            epoch: 0,
+            text: String::new(),
+            base: FileVersion {
+                size: 0,
+                mtime: None,
+                hash: 0,
+            },
+            dirty: false,
+            conflicted: false,
+            devices: HashMap::new(),
+            last_active: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn labels_are_deduplicated_sorted_and_expire_with_devices() {
+        let mut state = state();
+        let start = Instant::now();
+        touch_device(&mut state, "zeta".into(), start).unwrap();
+        touch_device(&mut state, "alpha".into(), start + DEVICE_AGE).unwrap();
+        touch_device(&mut state, "zeta".into(), start + DEVICE_AGE).unwrap();
+
+        let current = snapshot(&state, None, false);
+        assert_eq!(current.devices, 2);
+        assert_eq!(current.labels, ["alpha", "zeta"]);
+
+        touch_device(
+            &mut state,
+            "middle".into(),
+            start + DEVICE_AGE + Duration::from_nanos(1),
+        )
+        .unwrap();
+        let expired = snapshot(&state, None, false);
+        assert_eq!(expired.devices, 3);
+        assert_eq!(expired.labels, ["alpha", "middle", "zeta"]);
+
+        touch_device(
+            &mut state,
+            "last".into(),
+            start + DEVICE_AGE + DEVICE_AGE + Duration::from_nanos(1),
+        )
+        .unwrap();
+        let later = snapshot(&state, None, false);
+        assert_eq!(later.devices, 2);
+        assert_eq!(later.labels, ["last", "middle"]);
+    }
+
+    #[test]
+    fn snapshot_without_labels_deserializes_to_an_empty_list() {
+        let mut value = serde_json::to_value(snapshot(&state(), None, false)).unwrap();
+        value.as_object_mut().unwrap().remove("labels");
+        let decoded: Snapshot = serde_json::from_value(value).unwrap();
+        assert!(decoded.labels.is_empty());
+    }
 }
 
 #[cfg(all(test, not(windows)))]

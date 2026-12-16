@@ -107,6 +107,63 @@ fn open_edit_save_and_quit() {
 }
 
 #[test]
+#[ignore = "starts two independent hosted editors in pseudo terminals"]
+fn hosted_clients_browse_independently_and_restore_their_own_cursors() {
+    let project = scratch_dir("host-browser");
+    let home = scratch_dir("host-browser-home");
+    fs::create_dir(project.join("nested")).unwrap();
+    let alpha = project.join("alpha.txt");
+    let beta = project.join("nested/beta.txt");
+    fs::write(&alpha, "first-body\n").unwrap();
+    fs::write(&beta, "second-body\n").unwrap();
+    let join = |device: &str| {
+        App::start_args(
+            &project,
+            &home,
+            &["collab", "work", ".", "alpha.txt", "--device", device],
+            &[],
+        )
+    };
+    let mut desk = join("desk");
+    desk.wait_for("first-body");
+    let mut laptop = join("laptop");
+    desk.wait_for("Devices: 2");
+    desk.send(b"\x1bOQ");
+    desk.wait_for("You: desk");
+    desk.wait_for("laptop");
+    desk.send(b"\x1b");
+    desk.wait_gone("You: desk");
+    desk.send(b"from-");
+    laptop.wait_for("from-first-body");
+    desk.send(b"\x0f");
+    desk.wait_for("nested");
+    desk.send(b"nest\r");
+    desk.wait_for("beta.txt");
+    desk.send(b"beta\rother-");
+    desk.wait_for("other-second-body");
+    laptop.wait_for("from-first-body");
+    desk.send(b"\x13");
+    desk.wait_for("Saved");
+    assert_eq!(fs::read_to_string(&beta).unwrap(), "other-second-body\n");
+    assert_eq!(fs::read_to_string(&alpha).unwrap(), "first-body\n");
+    desk.send(b"\x1b[17~here-");
+    laptop.wait_for("from-here-first-body");
+    laptop.send(b"\x13");
+    desk.wait_for("Saved");
+    assert_eq!(
+        fs::read_to_string(&alpha).unwrap(),
+        "from-here-first-body\n"
+    );
+    assert_eq!(fs::read_to_string(&beta).unwrap(), "other-second-body\n");
+    for editor in [&mut desk, &mut laptop] {
+        editor.send(b"\x1bq");
+        editor.wait_for("Leave this view?");
+        editor.send(b"y");
+        assert!(editor.wait_exit());
+    }
+}
+
+#[test]
 #[ignore = "starts independent editors and a shared host daemon in pseudo terminals"]
 fn hosted_draft_survives_the_first_editor_and_can_be_saved_by_the_second() {
     let project = scratch_dir("host-project");

@@ -17,7 +17,12 @@ use robotou_core::{t, Ctx, Pane};
 use robotou_editor::EditorPane;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::{hosted::Status, Document, Reply, Request};
+use super::{
+    browser::Browser,
+    hosted::{self, Status},
+    merge::merge,
+    Document, Reply, Request,
+};
 #[cfg(target_os = "linux")]
 use super::{local::Generation, MAX_TEXT};
 #[cfg(target_os = "linux")]
@@ -62,55 +67,13 @@ impl Draft {
     }
 }
 
-// A single replacement per side. Multi-range edits conservatively cover the
-// whole intervening span. Endpoints are UTF-8 boundaries, not display columns.
-fn change<'a>(base: &str, text: &'a str) -> Option<(std::ops::Range<usize>, &'a str)> {
-    let prefix: usize = base
-        .chars()
-        .zip(text.chars())
-        .take_while(|(a, b)| a == b)
-        .map(|(c, _)| c.len_utf8())
-        .sum();
-    let suffix: usize = base[prefix..]
-        .chars()
-        .rev()
-        .zip(text[prefix..].chars().rev())
-        .take_while(|(a, b)| a == b)
-        .map(|(c, _)| c.len_utf8())
-        .sum();
-    // If we can extend the suffix into the common prefix, moving the edit
-    // left produces exactly the same text. A snapshot can't identify which
-    // occurrence was edited (e.g. deleting either half of `abcabc`).
-    if prefix > 0
-        && base[..base.len() - suffix].chars().next_back()
-            == text[..text.len() - suffix].chars().next_back()
-    {
-        return None;
-    }
-    Some((
-        prefix..base.len() - suffix,
-        &text[prefix..text.len() - suffix],
-    ))
-}
+const MAX_TABS: usize = 16;
 
-fn merge(base: &str, owner: &str, local: &str) -> Option<String> {
-    if owner == base || local == owner {
-        return Some(local.into());
-    }
-    let (a, first) = change(base, owner)?;
-    let (b, second) = change(base, local)?;
-    let mut merged = base.to_owned();
-    if a.end <= b.start {
-        // At a shared insertion point the owner's accepted text comes first.
-        merged.replace_range(b, second);
-        merged.replace_range(a, first);
-    } else if b.end <= a.start {
-        merged.replace_range(a, first);
-        merged.replace_range(b, second);
-    } else {
-        return None;
-    }
-    Some(merged)
+struct Parked {
+    generation: [u8; 16],
+    dirty: bool,
+    review_save: bool,
+    draft: Draft,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -169,7 +132,7 @@ fn head_with_ellipsis(text: &str, width: usize) -> String {
 }
 
 // Preserve both ends: files may share either a long prefix or a long suffix.
-fn compact_title(title: &str, width: usize) -> String {
+pub(super) fn compact_title(title: &str, width: usize) -> String {
     if UnicodeWidthStr::width(title) <= width || width < 6 {
         return tail_with_ellipsis(title, width);
     }
@@ -236,6 +199,15 @@ fn compact_switch_hint(switching: bool, width: usize) -> String {
 struct View {
     draft: Option<Draft>,
     host: Option<Status>,
+    browser: Option<Browser>,
+    devices_at: Option<usize>,
+    // Only acknowledged drafts can be parked. Reopening always asks the host
+    // for current text before the old view may accept input again.
+    parked: std::collections::HashMap<u64, Parked>,
+    opening: Option<Document>,
+    resume_original: bool,
+    offline: bool,
+    retry_now: bool,
     // Ctrl+S is permission for exactly the text visible at that moment.
     save: Option<String>,
     review_save: bool,
@@ -258,12 +230,22 @@ struct View {
 
 impl View {
     fn stop(&mut self, message: String) {
+        // A second failure (e.g. overlapping edits plus a disk conflict)
+        // must never drop the input barrier established by the first one.
+        self.switch_failed |= self.next.take().is_some()
+            || self.browser.as_ref().is_some_and(Browser::active)
+            || self.devices_at.is_some();
+        self.resume_original = false;
+        if let Some(browser) = &mut self.browser {
+            browser.close();
+        }
         self.save = None;
         self.saving = false;
-        self.switch_failed = self.next.take().is_some();
+        self.devices_at = None;
+        self.opening = None;
         self.draining_switch = self.switch_failed;
         self.switching = false;
-        self.stopped = Some(if self.switch_failed {
+        self.stopped = Some(if self.switch_failed && self.host.is_none() {
             t!("Switch failed. Input ignored. Esc to edit the original draft.")
         } else {
             message
@@ -271,9 +253,58 @@ impl View {
         self.notice_visible = true;
     }
 
+    fn select_file(&mut self, title: String) {
+        if let Some(doc) = self.documents.iter().find(|d| d.title == title) {
+            if self.draft.as_ref().is_some_and(|draft| draft.id != doc.id) {
+                self.next = Some(doc.id);
+            }
+            return;
+        }
+        let id = self.documents.len() as u64 + 1;
+        self.next = Some(id);
+        self.opening = Some(Document { id, title });
+        // Check capacity only after the previous exchange has completed.
+        // A file choice must not cancel or mask an in-flight save.
+    }
+
+    fn switch_error(&mut self, message: String) {
+        self.stop(message);
+        self.resume_original = true;
+    }
+
+    fn exchange_failed(&mut self, error: &io::Error) {
+        if self.host.is_some() && (self.saving || self.outstanding_edit) {
+            self.stop(t!(
+                "Result unknown. Check the host before retrying. Alt+Q to copy."
+            ));
+        } else {
+            self.read_failed(error);
+        }
+    }
+
+    fn read_failed(&mut self, error: &io::Error) {
+        if self.host.is_some() && self.switching {
+            // The worker did not commit the requested target. Do not forward
+            // any queued keys until the user acknowledges the original view.
+            self.switch_error(t!("Cannot open file. Esc to return to the original file."));
+        } else if self.host.is_some() && hosted::transient(error) {
+            self.offline = true;
+            self.review_save |= self.save.take().is_some();
+            if self.next.is_some()
+                || self.browser.as_ref().is_some_and(Browser::active)
+                || self.devices_at.is_some()
+            {
+                self.switch_error(t!("Offline. Esc to return to the original file."));
+            }
+        } else {
+            self.stop(t!("Disconnected. Copy your draft before leaving."));
+        }
+    }
+
     fn title(&self, id: u64) -> &str {
         self.documents
             .iter()
+            .chain(self.opening.iter())
             .find(|document| document.id == id)
             .map_or("", |document| document.title.as_str())
     }
@@ -292,6 +323,7 @@ impl View {
         self.has_unsynced_draft()
             || self
                 .host
+                .as_ref()
                 .is_some_and(|host| host.dirty || self.stopped.is_some())
     }
 
@@ -316,11 +348,18 @@ impl View {
             document: None,
             epoch: None,
             edit: None,
+            open: None,
         };
         if let Some(draft) = &self.draft {
-            req.edit = draft.local_edit();
-            if req.edit.is_none() && self.next.is_some() {
+            // Recovery is always a read against the last acknowledged epoch.
+            if !self.offline {
+                req.edit = draft.local_edit();
+            }
+            if req.edit.is_none() && self.next.is_some() && self.save.is_none() && !self.offline {
                 req.document = self.next;
+                if let Some(id) = self.next.filter(|_| self.host.is_some()) {
+                    req.open = Some(self.title(id).to_owned());
+                }
                 self.switching = true;
             } else {
                 req.document = Some(draft.id);
@@ -340,7 +379,7 @@ impl View {
             .and_then(|d| d.editor.active_buffer())
             .is_none_or(|b| b.rope != text)
         {
-            self.review_save = true;
+            self.reject_save();
             return false;
         }
         self.review_save = false;
@@ -348,17 +387,52 @@ impl View {
         true
     }
 
+    fn reject_save(&mut self) {
+        self.review_save = true;
+        if self.next.is_some()
+            || self.browser.as_ref().is_some_and(Browser::active)
+            || self.devices_at.is_some()
+        {
+            self.switch_error(t!(
+                "Not saved. Esc to review the original file before Ctrl+S."
+            ));
+        }
+    }
+
     fn delivered(&mut self, reply: Reply, sent: Option<String>, host: Option<Status>) {
         self.saving = false;
         self.outstanding_edit = false;
+        self.offline = false;
+        self.retry_now = false;
+        if self.switching
+            && self.host.is_some()
+            && matches!(&reply, Reply::View {id, text:Some(_), ..} if Some(*id) == self.next)
+        {
+            if let (Some(previous), Some(old)) = (&self.host, self.draft.take()) {
+                self.parked.insert(
+                    old.id,
+                    Parked {
+                        generation: previous.generation,
+                        dirty: previous.dirty,
+                        review_save: self.review_save,
+                        draft: old,
+                    },
+                );
+            }
+            if let Some(doc) = self.opening.take() {
+                self.documents.push(doc);
+            }
+            self.review_save = false;
+        }
         self.host = host;
         self.receive(reply, sent);
-        if let Some(host) = host {
-            self.review_save |= host.stale_save;
+        if let Some(host) = &self.host {
             if host.conflict {
                 self.stop(t!(
                     "File changed on disk. Not saved. Alt+Q to copy your draft."
                 ));
+            } else if host.stale_save && self.stopped.is_none() {
+                self.reject_save();
             }
         }
     }
@@ -369,8 +443,30 @@ impl View {
                 self.stop(t!("Edit not accepted. Copy your draft before leaving."));
                 return;
             }
-            self.next = None;
+            let parked = self.next.take().and_then(|id| self.parked.remove(&id));
             self.draft = None;
+            if let Some(old) = parked {
+                self.review_save = old.review_save;
+                if self
+                    .host
+                    .as_ref()
+                    .is_some_and(|s| s.generation == old.generation)
+                {
+                    self.draft = Some(old.draft);
+                } else if old.dirty
+                    && !matches!(&reply, Reply::View {text:Some(text), ..} if text == &old.draft.base)
+                {
+                    // A daemon restart may have lost the only other copy.
+                    // Never apply queued keys to a replacement generation.
+                    self.draft = Some(old.draft);
+                    self.switch_failed = true;
+                    self.stop(t!(
+                        "Host draft changed. Copy your previous draft before leaving."
+                    ));
+
+                    return;
+                }
+            }
         }
         match reply {
             Reply::Waiting => (),
@@ -407,7 +503,9 @@ impl View {
                         base,
                     });
                 }
-                self.documents = documents;
+                if self.host.is_none() || self.documents.is_empty() {
+                    self.documents = documents;
+                }
             }
         }
     }
@@ -492,6 +590,25 @@ impl View {
             // A queued Esc is not acknowledgement of a failure not yet shown.
             return false;
         }
+        if let Some(browser) = self.browser.as_mut().filter(|b| b.active()) {
+            if let Some(path) = browser.handle(event) {
+                self.select_file(path);
+            }
+            return false;
+        }
+        if let Some(at) = &mut self.devices_at {
+            if let Event::Key(k) = event {
+                if k.kind != KeyEventKind::Release {
+                    match k.code {
+                        KeyCode::Esc | KeyCode::F(2) => self.devices_at = None,
+                        KeyCode::Down => *at = at.saturating_add(1),
+                        KeyCode::Up => *at = at.saturating_sub(1),
+                        _ => (),
+                    }
+                }
+            }
+            return false;
+        }
         let mut ctx = Ctx::new();
         match event {
             Event::Key(k) if k.kind == KeyEventKind::Release => (),
@@ -514,7 +631,28 @@ impl View {
                 {
                     self.switch_failed = false;
                     self.notice_visible = false;
-                    self.stopped = Some(t!("Edit not accepted. Copy your draft before leaving."));
+                    if std::mem::take(&mut self.resume_original) {
+                        self.stopped = None;
+                    } else if self.host.is_none() {
+                        self.stopped =
+                            Some(t!("Edit not accepted. Copy your draft before leaving."));
+                    }
+                }
+            }
+            // The timeout may be processed one frame *before* a queued
+            // navigation key. Never interpret its filter/paste as draft input.
+            Event::Key(k)
+                if self.host.is_some()
+                    && (self.offline || self.stopped.is_some())
+                    && (matches!(k.code, KeyCode::F(2 | 6))
+                        || (k.code == KeyCode::Char('o')
+                            && k.modifiers == KeyModifiers::CONTROL)) =>
+            {
+                self.switch_failed = true;
+                self.draining_switch = true;
+                self.notice_visible = true;
+                if self.stopped.is_none() {
+                    self.switch_error(t!("Offline. Esc to return to the original file."));
                 }
             }
             Event::Key(k) if k.code == KeyCode::Esc && self.notice_visible => {
@@ -528,11 +666,43 @@ impl View {
                 self.notice_visible = false
             }
             Event::Key(k)
+                if self.offline
+                    && k.code == KeyCode::Char('r')
+                    && k.modifiers == KeyModifiers::CONTROL =>
+            {
+                self.retry_now = k.kind == KeyEventKind::Press;
+            }
+            Event::Key(k)
+                if self.host.is_some()
+                    && self.stopped.is_none()
+                    && !self.offline
+                    && k.code == KeyCode::F(2)
+                    && k.kind == KeyEventKind::Press =>
+            {
+                self.devices_at = Some(0);
+            }
+            Event::Key(k)
+                if self.host.is_some()
+                    && k.code == KeyCode::Char('o')
+                    && k.modifiers == KeyModifiers::CONTROL =>
+            {
+                if self.stopped.is_none() && !self.offline && k.kind == KeyEventKind::Press {
+                    let current = self.draft.as_ref().map(|d| self.title(d.id).to_owned());
+                    if let (Some(browser), Some(path)) = (&mut self.browser, current) {
+                        browser.open(&path);
+                    }
+                }
+            }
+            Event::Key(k)
                 if self.host.is_some()
                     && k.code == KeyCode::Char('s')
                     && k.modifiers == KeyModifiers::CONTROL =>
             {
-                if self.stopped.is_none() && !self.saving && k.kind == KeyEventKind::Press {
+                if self.stopped.is_none()
+                    && !self.offline
+                    && !self.saving
+                    && k.kind == KeyEventKind::Press
+                {
                     self.save = self
                         .draft
                         .as_ref()
@@ -540,7 +710,12 @@ impl View {
                         .map(|b| b.rope.to_string());
                 }
             }
-            Event::Key(k) if k.code == KeyCode::F(6) && self.stopped.is_none() => {
+            Event::Key(k)
+                if k.code == KeyCode::F(6)
+                    && self.stopped.is_none()
+                    && !self.offline
+                    && k.kind == KeyEventKind::Press =>
+            {
                 if let Some(doc) = &self.draft {
                     if let Some(i) = self.documents.iter().position(|d| d.id == doc.id) {
                         self.next = Some(self.documents[(i + 1) % self.documents.len()].id)
@@ -616,7 +791,9 @@ impl View {
             }
         } else if let Some(error) = &self.stopped {
             format!("{error}  Alt+Q")
-        } else if let Some(host) = self.host {
+        } else if self.offline {
+            t!("Offline · Ctrl+R retry · Alt+Q copy or leave")
+        } else if let Some(host) = &self.host {
             let state = if self.saving || self.save.is_some() {
                 t!("Saving…")
             } else if self.review_save {
@@ -629,9 +806,10 @@ impl View {
                 t!("Saved")
             };
             format!(
-                "{state} · {} · {}",
-                t!("Ctrl+S save · Alt+Q leave"),
-                t!("Devices: {count}", count = host.devices)
+                "{state} · {} · F2 {} · {}",
+                t!("Ctrl+O open · F6 next"),
+                t!("Devices: {count}", count = host.devices),
+                t!("Ctrl+S save · Alt+Q leave")
             )
         } else if let Some(feedback) = &self.feedback {
             format!("{feedback} · {}", t!("F6 next file · Alt+Q leave"))
@@ -646,6 +824,12 @@ impl View {
                 ..area
             },
         );
+        if let Some(browser) = &mut self.browser {
+            browser.render(frame);
+        }
+        if let (Some(host), Some(at)) = (&self.host, &mut self.devices_at) {
+            host.render_devices(frame, at);
+        }
         if self.notice_visible && !self.quitting {
             self.render_notice(frame);
         }
@@ -714,7 +898,9 @@ impl View {
             t!("Save not confirmed. Leave?")
         } else if unsynced {
             t!("Leave and lose unsynced edits?")
-        } else if self.host.is_some_and(|h| h.dirty) {
+        } else if self.parked.values().any(|p| p.dirty || p.review_save) {
+            t!("Other files may be unsaved. Leave?")
+        } else if self.host.as_ref().is_some_and(|h| h.dirty) {
             t!("Draft only in host memory. Leave?")
         } else {
             t!("Leave this view?")
@@ -839,7 +1025,7 @@ fn exchange_with_retry(
 #[cfg(target_os = "linux")]
 pub(crate) fn run_peer(name: &str, mut stream: UnixStream) -> anyhow::Result<()> {
     let generation = ipc::recv::<Generation>(&mut stream)?;
-    run(name, MAX_TEXT, move |req, _| {
+    run(name, MAX_TEXT, None, move |req, _| {
         exchange_with_retry(&mut stream, generation, &req, super::connect)
             .map(|reply| (reply, None))
     })
@@ -848,9 +1034,13 @@ pub(crate) fn run_peer(name: &str, mut stream: UnixStream) -> anyhow::Result<()>
 pub(super) fn run(
     name: &str,
     limit: usize,
+    browser: Option<Browser>,
     mut exchange: impl FnMut(Request, bool) -> io::Result<(Reply, Option<Status>)> + Send + 'static,
 ) -> anyhow::Result<()> {
-    let mut view = View::default();
+    let mut view = View {
+        browser,
+        ..View::default()
+    };
     // Verify that we have a live, matching protocol before entering raw mode.
     let (initial, host) = exchange(view.request(name), false)?;
     view.delivered(initial, None, host);
@@ -873,10 +1063,14 @@ pub(super) fn run(
     let mut next = Instant::now();
     let mut dirty = true;
     loop {
+        if let Some(browser) = &mut view.browser {
+            dirty |= browser.poll();
+        }
         if pending {
             match recv.try_recv() {
                 Ok(Ok((reply, host))) => {
                     dirty |= view.switching
+                        || view.offline
                         || host != view.host
                         || view.saving
                         || !matches!(reply, Reply::View { text: None, .. } | Reply::Waiting)
@@ -885,32 +1079,44 @@ pub(super) fn run(
                     pending = false;
                 }
                 Err(TryRecvError::Empty) => (),
-                _ => {
-                    let message = if view.host.is_some() && (view.saving || sent.is_some()) {
-                        t!("Result unknown. Check the host before retrying. Alt+Q to copy.")
-                    } else {
-                        t!("Disconnected. Copy your draft before leaving.")
-                    };
-                    view.saving = false;
-                    view.stop(message);
+                Ok(Err(error)) => {
+                    view.exchange_failed(&error);
+                    next = Instant::now() + Duration::from_secs(5);
+                    pending = false;
+                    dirty = true;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    view.exchange_failed(&io::Error::other("session worker stopped"));
                     pending = false;
                     dirty = true;
                 }
             }
         }
+        if !pending
+            && view.save.is_none()
+            && view.opening.is_some()
+            && view.documents.len() >= MAX_TABS
+        {
+            view.switch_error(t!("16 files open. Use F6 or start another view."));
+            dirty = true;
+        }
         // Do not dispatch a queued save while asking whether to cancel it.
         if view.stopped.is_none()
             && !pending
             && !(view.quitting && view.save.is_some())
-            && Instant::now() >= next
+            && (view.retry_now || Instant::now() >= next)
         {
+            view.retry_now = false;
             let was_switching = view.switching;
             let req = view.request(name);
             dirty |= view.switching != was_switching;
             sent = req.edit.clone();
             dirty |= view.save.is_some();
             let save = view.take_save();
-            if sent.as_ref().is_some_and(|s| s.len() > limit) {
+            if view.stopped.is_some() {
+                // take_save rejected a stale intent and interrupted a switch.
+                dirty = true;
+            } else if sent.as_ref().is_some_and(|s| s.len() > limit) {
                 view.stop(t!("Edit not accepted. Copy your draft before leaving."));
                 dirty = true;
             } else if send.try_send((req, save)).is_err() {
@@ -945,6 +1151,9 @@ pub(super) fn run(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod phase2_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1005,7 +1214,7 @@ mod tests {
             dirty: true,
             devices: 2,
             conflict: false,
-            stale_save: false,
+            ..Status::default()
         };
         view.delivered(snapshot(1, "text"), None, Some(host));
         let key = |c, m| Event::Key(event::KeyEvent::new(KeyCode::Char(c), m));
@@ -1033,9 +1242,9 @@ mod tests {
             dirty: true,
             devices: 2,
             conflict: false,
-            stale_save: false,
+            ..Status::default()
         };
-        view.delivered(snapshot(1, "a"), None, Some(host));
+        view.delivered(snapshot(1, "a"), None, Some(host.clone()));
         let save = || {
             Event::Key(event::KeyEvent::new(
                 KeyCode::Char('s'),

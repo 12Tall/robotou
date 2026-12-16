@@ -1,9 +1,11 @@
 //! Two ways to drive a draft editor: a local window, or the project host's daemon.
 use serde::{Deserialize, Serialize};
 
+mod browser;
 mod hosted;
 #[cfg(target_os = "linux")]
 mod local;
+mod merge;
 mod peer;
 
 pub(crate) use hosted::join;
@@ -21,6 +23,9 @@ struct Request {
     document: Option<u64>,
     epoch: Option<u64>,
     edit: Option<String>,
+    // An explicit selection in the hosted browser, never part of local IPC.
+    #[serde(skip)]
+    open: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

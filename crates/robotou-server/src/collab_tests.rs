@@ -93,6 +93,7 @@ fn clients_share_unicode_drafts_after_the_first_client_exits() {
     assert!(!opened.dirty);
     assert!(!opened.conflict);
     assert_eq!(opened.devices, 1);
+    assert_eq!(opened.labels, ["desktop-1"]);
 
     let observed = join(
         &second,
@@ -104,6 +105,7 @@ fn clients_share_unicode_drafts_after_the_first_client_exits() {
     assert_eq!(observed.version, opened.version);
     assert_eq!(observed.text.as_deref(), Some("start λ\n"));
     assert_eq!(observed.devices, 2);
+    assert_eq!(observed.labels, ["desktop-1", "phone_2"]);
 
     let edited_text = "你好, collaborators 🦀\n";
     let mut edit = request(
@@ -155,6 +157,7 @@ fn clients_share_unicode_drafts_after_the_first_client_exits() {
     assert_eq!(rejoined.text.as_deref(), Some(edited_text));
     assert!(rejoined.dirty);
     assert!(rejoined.devices >= 3);
+    assert_eq!(rejoined.labels, ["desktop-1", "phone_2", "rejoin-3"]);
     assert_eq!(
         std::fs::read_to_string(files.path().join(path)).unwrap(),
         "start λ\n"
@@ -177,6 +180,50 @@ fn clients_share_unicode_drafts_after_the_first_client_exits() {
         std::fs::read_to_string(files.path().join(path)).unwrap(),
         edited_text
     );
+}
+
+#[test]
+fn labels_are_isolated_by_document_and_deduplicated_for_real_clients() {
+    let server = TestServer::start();
+    let files = tempfile::tempdir().unwrap();
+    let root = root(&files);
+    std::fs::write(files.path().join("one.txt"), "one").unwrap();
+    std::fs::write(files.path().join("two.txt"), "two").unwrap();
+
+    let first = server.client();
+    let second = server.client();
+    let one = join(&first, &root, "shared", "one.txt", "zeta");
+    let one = second
+        .collaborate(request(
+            &root,
+            "shared",
+            "one.txt",
+            "alpha",
+            Some(one.version),
+        ))
+        .unwrap();
+    assert_eq!(one.devices, 2);
+    assert_eq!(one.labels, ["alpha", "zeta"]);
+
+    let repeated = first
+        .collaborate(request(
+            &root,
+            "shared",
+            "one.txt",
+            "zeta",
+            Some(one.version),
+        ))
+        .unwrap();
+    assert_eq!(repeated.devices, 2);
+    assert_eq!(repeated.labels, ["alpha", "zeta"]);
+
+    let other_path = join(&second, &root, "shared", "two.txt", "middle");
+    assert_eq!(other_path.devices, 1);
+    assert_eq!(other_path.labels, ["middle"]);
+
+    let other_session = join(&first, &root, "separate", "one.txt", "solo");
+    assert_eq!(other_session.devices, 1);
+    assert_eq!(other_session.labels, ["solo"]);
 }
 
 #[cfg(windows)]

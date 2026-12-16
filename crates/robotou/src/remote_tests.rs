@@ -8716,6 +8716,17 @@ impl OutageSshd {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn with_hosted_outage(
+    run: impl FnOnce(std::sync::Arc<robotou_remote::HostLink>, &std::path::Path, &dyn Fn(), &dyn Fn()),
+) {
+    let fixture = OutageSshd::start();
+    let (link, _) = robotou_remote::connection::link_once(&fixture.ssh(), "outage-host").unwrap();
+    run(link, &fixture.project, &|| fixture.relay.cut(), &|| {
+        fixture.relay.mend()
+    });
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs a built robotou and local OpenSSH server; uses an isolated loopback sshd"]
 fn hosted_document_outlives_the_first_ssh_link_and_rejoins_after_an_outage() {
