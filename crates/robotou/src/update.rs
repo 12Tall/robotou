@@ -1,5 +1,5 @@
-//! `robotou update`: replaces this binary with the newest one the `nightly` release has for this
-//! platform, which CI built from a commit that passed on `main`. The download is checked against
+//! `robotou update`: replaces this binary with the latest stable release for this
+//! platform. The download is checked against
 //! the SHA-256 digest GitHub lists for it, and the new binary must run (`--version`) before it
 //! takes the old one's place. At start, a release build also looks for a newer one once a day and
 //! says so (or, with `[update] auto = true`, installs it for the next start).
@@ -63,28 +63,55 @@ impl Release {
     }
 }
 
-/// Reads the release API answer (`/releases/tags/nightly`) for `target`'s asset.
-pub fn parse_release(json: &Value, target: &str) -> Result<Release> {
-    let commit = json["target_commitish"]
+fn stable_tag(json: &Value) -> Result<&str> {
+    let tag = json["tag_name"].as_str().unwrap_or_default();
+    let mut parts = tag.strip_prefix('v').unwrap_or_default().split('.');
+    if json["draft"] == true
+        || json["prerelease"] == true
+        || !(0..3).all(|_| {
+            parts
+                .next()
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        })
+        || parts.next().is_some()
+    {
+        bail!(t!("unreadable answer from GitHub"));
+    }
+    Ok(tag)
+}
+
+fn commit_sha(value: &Value) -> Option<&str> {
+    value
         .as_str()
-        .filter(|c| c.len() == 40 && c.chars().all(|c| c.is_ascii_hexdigit()))
-        .context(t!("the release names no commit"))?;
-    let prefix = format!("robotou-{target}.");
+        .filter(|c| c.len() == 40 && c.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Reads the stable release API answer for `target`'s asset.
+pub fn parse_release(json: &Value, target: &str) -> Result<Release> {
+    let tag = stable_tag(json)?;
+    let commit =
+        commit_sha(&json["target_commitish"]).context(t!("the release names no commit"))?;
+    let extension = if target.contains("-windows-") {
+        "zip"
+    } else {
+        "tar.gz"
+    };
+    let name = format!("robotou-{target}.{extension}");
     let asset = json["assets"]
         .as_array()
         .into_iter()
         .flatten()
-        .find(|a| a["name"].as_str().is_some_and(|n| n.starts_with(&prefix)))
+        .find(|a| a["name"] == name)
         .with_context(|| t!("the release has no build for {target}", target))?;
     let sha256 = asset["digest"]
         .as_str()
         .and_then(|d| d.strip_prefix("sha256:"))
         .filter(|d| d.len() == 64 && d.chars().all(|c| c.is_ascii_hexdigit()))
         .context(t!("the release lists no SHA-256 for its download"))?;
-    let url = asset["browser_download_url"]
-        .as_str()
-        .filter(|u| u.starts_with("https://github.com/"))
-        .context(t!("the release lists no download link"))?;
+    let url = format!("https://github.com/{REPO}/releases/download/{tag}/{name}");
+    if asset["browser_download_url"] != url {
+        bail!(t!("the release lists no download link"));
+    }
     let date = json["published_at"]
         .as_str()
         .or_else(|| json["created_at"].as_str())
@@ -93,8 +120,8 @@ pub fn parse_release(json: &Value, target: &str) -> Result<Release> {
         .map(str::to_string);
     Ok(Release {
         commit: commit.to_ascii_lowercase(),
-        asset: asset["name"].as_str().unwrap_or_default().to_string(),
-        url: url.to_string(),
+        asset: name,
+        url,
         sha256: sha256.to_ascii_lowercase(),
         date,
     })
@@ -219,29 +246,44 @@ fn agent() -> ureq::Agent {
     )
 }
 
-/// Asks GitHub for the newest nightly build of this platform.
+/// Asks GitHub for the latest stable release of this platform.
 pub fn latest() -> Result<Release> {
     latest_for(target().context(t!("no robotou build is published for this platform"))?)
 }
 
-/// Asks GitHub for the newest nightly build for `target` (a host's, say).
-pub fn latest_for(target: &str) -> Result<Release> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases/tags/nightly");
-    let json: Value = agent()
+fn release_json(path: &str) -> Result<Value> {
+    let url = format!("https://api.github.com/repos/{REPO}/{path}");
+    agent()
         .get(&url)
         .header("Accept", "application/vnd.github+json")
         .call()
         .with_context(|| t!("cannot reach {url}", url))?
         .body_mut()
         .read_json()
-        .context(t!("unreadable answer from GitHub"))?;
+        .context(t!("unreadable answer from GitHub"))
+}
+
+/// A release created from an existing tag can name a branch as its target.
+/// Resolve the immutable tag, never the current tip of that branch.
+fn latest_with(target: &str, get: impl Fn(&str) -> Result<Value>) -> Result<Release> {
+    let mut json = get("releases/latest")?;
+    let tag = stable_tag(&json)?;
+    if commit_sha(&json["target_commitish"]).is_none() {
+        let commit = get(&format!("commits/{tag}"))?;
+        json["target_commitish"] = commit["sha"].clone();
+    }
     parse_release(&json, target)
+}
+
+/// Shared by local updates and remote server installation.
+pub fn latest_for(target: &str) -> Result<Release> {
+    latest_with(target, release_json)
 }
 
 /// What `robotou update` printed, line by line, as it went.
 pub type Say<'a> = &'a mut dyn FnMut(&str);
 
-/// `robotou update`: installs the newest nightly over this binary unless it is the one running
+/// `robotou update`: installs the latest stable release unless it is the one running
 /// (or, without `force`, unless this is a local build). With `check`, only says what it would do.
 pub fn run(check: bool, force: bool, say: Say) -> Result<()> {
     let release = latest()?;
@@ -259,7 +301,7 @@ pub fn run(check: bool, force: bool, say: Say) -> Result<()> {
         }
         None if !force => {
             say(&format!(
-                "this robotou was built locally, not by a release; the newest nightly is {}. \
+                "this robotou was built locally, not by a release; the latest stable release is {}. \
                  robotou update --force installs it over this one",
                 release.short()
             ));
@@ -885,11 +927,10 @@ mod tests {
         assert!(exe_in_zip(b"not a zip", "robotou.exe").is_err());
     }
 
-    /// The real nightly for a host: downloaded, checked, unpacked to its binary. Needs the
-    /// network: `cargo test -p robotou -- --ignored the_nightly_for_a_linux_host`.
+    /// The real stable release for a host: downloaded, checked and unpacked.
     #[test]
-    #[ignore = "downloads the nightly from GitHub"]
-    fn the_nightly_for_a_linux_host_comes_unpacked_and_checked() {
+    #[ignore = "downloads the latest stable release from GitHub"]
+    fn the_stable_release_for_a_linux_host_comes_unpacked_and_checked() {
         let release = latest_for("x86_64-unknown-linux-gnu").unwrap();
         let (binary, digest) = binary_for_host_with(&release, &mut |_, _| true).unwrap();
         assert!(binary.starts_with(b"\x7fELF"), "an ELF binary");
@@ -926,20 +967,54 @@ mod tests {
 
     fn answer() -> Value {
         json!({
+            "tag_name": "v0.1.0",
+            "draft": false,
+            "prerelease": false,
             "target_commitish": "7248187dc0a4f7d3f675cfb92ade424bbe4f161e",
             "assets": [
                 {
                     "name": "robotou-x86_64-pc-windows-msvc.zip",
                     "digest": format!("sha256:{}", "a".repeat(64)),
-                    "browser_download_url": "https://github.com/12Tall/robotou/releases/download/nightly/robotou-x86_64-pc-windows-msvc.zip"
+                    "browser_download_url": "https://github.com/12Tall/robotou/releases/download/v0.1.0/robotou-x86_64-pc-windows-msvc.zip"
                 },
                 {
                     "name": "robotou-x86_64-unknown-linux-gnu.tar.gz",
                     "digest": format!("sha256:{}", "B".repeat(64)),
-                    "browser_download_url": "https://github.com/12Tall/robotou/releases/download/nightly/robotou-x86_64-unknown-linux-gnu.tar.gz"
+                    "browser_download_url": "https://github.com/12Tall/robotou/releases/download/v0.1.0/robotou-x86_64-unknown-linux-gnu.tar.gz"
                 }
             ]
         })
+    }
+
+    #[test]
+    fn stable_updates_resolve_the_tag_not_a_moving_branch() {
+        let release = latest_with("x86_64-pc-windows-msvc", |path| match path {
+            "releases/latest" => {
+                let mut data = answer();
+                data["target_commitish"] = json!("main");
+                Ok(data)
+            }
+            "commits/v0.1.0" => Ok(json!({ "sha": "a".repeat(40) })),
+            _ => panic!("unexpected request: {path}"),
+        })
+        .unwrap();
+        assert_eq!(release.short(), "aaaaaaa");
+        assert_eq!(release.asset, "robotou-x86_64-pc-windows-msvc.zip");
+    }
+
+    #[test]
+    fn unstable_or_mismatched_assets_are_not_installed() {
+        for (field, value) in [
+            ("tag_name", json!("nightly")),
+            ("tag_name", json!("v0.1.0-rc1")),
+            ("tag_name", json!("v0.1.1")),
+            ("prerelease", json!(true)),
+            ("draft", json!(true)),
+        ] {
+            let mut data = answer();
+            data[field] = value;
+            assert!(parse_release(&data, "x86_64-unknown-linux-gnu").is_err());
+        }
     }
 
     #[test]

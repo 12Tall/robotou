@@ -106,13 +106,14 @@ Windows (x86_64, PowerShell), into `%LOCALAPPDATA%\Programs\robotou`, added to y
 irm https://raw.githubusercontent.com/12Tall/robotou/main/install.ps1 | iex
 ```
 
-Both install the newest `nightly` build, check its SHA-256 first, and install shell completion.
+Both install the latest stable release, check its SHA-256 first, and install shell completion.
+If you have an old nightly build, run the installer once to switch to stable updates.
 
 [docs/install.md](docs/install.md) covers it all: what robotou downloads and how it asks first,
 and setting up robotou, a host's server and the language servers without internet.
 
 **Without internet:** on a machine that has it, download from the
-[release](https://github.com/12Tall/robotou/releases/tag/nightly) the archive for the offline
+[release](https://github.com/12Tall/robotou/releases/latest) the archive for the offline
 machine (`robotou-<target>.tar.gz`, or `.zip` on Windows), `SHA256SUMS` and the install script,
 copy them over together, and give the script the archive:
 
@@ -152,13 +153,13 @@ start. The first start after an update shows once what changed since the build t
 
 ## Releases
 
-Each commit to `main` that passes CI is built for Linux (x86_64) and Windows (x86_64), plus static Linux builds (`x86_64-unknown-linux-musl`,
-`aarch64-unknown-linux-musl`) that run whatever the system's libc, and published as the rolling [`nightly`](https://github.com/12Tall/robotou/releases/tag/nightly)
-pre-release, replacing the previous build. Its download links stay the same, for example:
+The [latest stable release](https://github.com/12Tall/robotou/releases/latest) includes Linux (x86_64),
+Windows (x86_64) and static Linux builds (x86_64 and aarch64). For example:
 
 ```sh
-curl -L https://github.com/12Tall/robotou/releases/download/nightly/robotou-x86_64-unknown-linux-gnu.tar.gz | tar xz
+curl -L https://github.com/12Tall/robotou/releases/latest/download/robotou-x86_64-unknown-linux-gnu.tar.gz | tar xz
 ./robotou-x86_64-unknown-linux-gnu/robotou
 ```
 
-Push a tag like `v0.1.0` for a versioned release: the same binaries, kept.
+Only version tags matching the workspace version (for example `v0.1.0`) publish a release.
+Pushing to `main` runs CI without publishing.

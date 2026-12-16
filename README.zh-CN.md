@@ -96,7 +96,8 @@ Windows（x86_64，PowerShell），安装到 `%LOCALAPPDATA%\Programs\robotou`�
 irm https://raw.githubusercontent.com/12Tall/robotou/main/install.ps1 | iex
 ```
 
-两者都会安装最新的 `nightly` 构建、先校验其 SHA-256，并安装 shell 补全。
+两者都会先校验 SHA-256，再安装最新正式版和 shell 补全。
+如果此前使用的是 nightly，请重新运行一次安装脚本，以后即可通过 `robotou update` 更新正式版。
 `ROBOTOU_INSTALL_DIR` 可安装到别处；`ROBOTOU_NO_MODIFY_PATH=1` 则不改动 PATH、补全和启动文件。
 `robotou update` 在其所在文件夹不在 PATH 中时，也会用同样的方式把它加入。之后：
 
@@ -113,14 +114,12 @@ robotou --version        # robotou 0.1.0 (7248187)：构建所用的提交
 
 ## 发布
 
-每个通过 CI 的 `main` 提交都会为 Linux（x86_64）和 Windows（x86_64）构建，另外还有不依赖系统 libc
-的静态 Linux 构建（`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`），并作为滚动的
-[`nightly`](https://github.com/12Tall/robotou/releases/tag/nightly) 预发布版发布，替换上一个构建。
-其下载链接保持不变，例如：
+[最新正式版](https://github.com/12Tall/robotou/releases/latest) 提供 Linux（x86_64）、Windows（x86_64）
+和不依赖系统 libc 的 Linux 静态构建（x86_64、aarch64）。例如：
 
 ```sh
-curl -L https://github.com/12Tall/robotou/releases/download/nightly/robotou-x86_64-unknown-linux-gnu.tar.gz | tar xz
+curl -L https://github.com/12Tall/robotou/releases/latest/download/robotou-x86_64-unknown-linux-gnu.tar.gz | tar xz
 ./robotou-x86_64-unknown-linux-gnu/robotou
 ```
 
-推送形如 `v0.1.0` 的标签即可发布带版本号的版本：二进制文件相同，且会被保留。
+仅推送与工作区版本一致的版本标签（如 `v0.1.0`）才会发布。推送到 `main` 只运行 CI，不自动发布。

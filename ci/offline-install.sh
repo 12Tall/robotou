@@ -26,3 +26,23 @@ fi
 grep -q "SHA-256 mismatch" "$work/bad.log"
 [ ! -e "$work/bad/robotou" ]
 echo "offline install: ok"
+
+# Exercise online selection without using the network or an existing GitHub release.
+mkdir "$work/bin"
+cat >"$work/bin/curl" <<'EOF'
+#!/bin/sh
+set -eu
+case "$*" in
+    '-fsSL https://api.github.com/repos/12Tall/robotou/releases/latest')
+        printf '{"tag_name":"v0.1.0","assets":[{"name":"%s","digest":"sha256:%s"}]}\n' \
+            "$(basename "$FIXTURE")" "$(sha256sum "$FIXTURE" | cut -d' ' -f1)" ;;
+    *)
+        test "$4" = "https://github.com/12Tall/robotou/releases/download/v0.1.0/$(basename "$FIXTURE")"
+        cp "$FIXTURE" "$3" ;;
+esac
+EOF
+chmod +x "$work/bin/curl"
+env -i PATH="$work/bin:/usr/bin:/bin" HOME="$work/home" ROBOTOU_INSTALL_DIR="$work/stable" \
+    ROBOTOU_NO_MODIFY_PATH=1 FIXTURE="$work/copy/$name.tar.gz" sh "$root/install.sh"
+"$work/stable/robotou" --version
+echo "stable install: ok"

@@ -95,7 +95,7 @@ or pick a model that supports tool calls.
 
 `crates/robotou/tests/pty_ssh.rs` drives the real binary in a terminal against a host you name,
 which must take non-interactive key login and already be in `known_hosts`. Its M8 gate installs
-robotou's server on the host from the UI (`remote server install`, the newest nightly), opens a
+robotou's server on the host from the UI (`remote server install`, the latest stable release), opens a
 workspace there and checks that the files tree follows the host, saving with its conflict check,
 an open file following a change made on the host,
 the git panel, a terminal that keeps running while the connection is lost and shows the same

@@ -13564,7 +13564,7 @@ fn a_console_under_the_resolved_cache_name_refuses_sql_during_a_delete() {
 static AUTO_UPDATES: AtomicUsize = AtomicUsize::new(0);
 static LEFT_ALONE_INSTALLS: AtomicUsize = AtomicUsize::new(0);
 
-/// An app whose host's server was built from `old` while the newest nightly is `new1234`, and
+/// An app whose host's server was built from `old` while the latest stable release is `new1234`, and
 /// runs `terminals` terminals.
 fn app_with_an_older_server(tag: &str, busy: bool) -> App {
     new_host(tag);
@@ -13690,7 +13690,7 @@ fn after_connecting_an_older_idle_server_is_updated_and_a_busy_one_offered() {
 }
 
 #[test]
-fn a_server_built_from_the_newest_nightly_or_locally_is_left_alone() {
+fn a_server_built_from_the_latest_release_or_locally_is_left_alone() {
     let newest: crate::remote_server::HostCommit = |_| Some("new1234abcdef".to_string());
     let local: crate::remote_server::HostCommit = |_| None;
     for host in [newest, local] {

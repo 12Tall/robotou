@@ -1,22 +1,15 @@
 name: Release
 
-# Two kinds of release, both built from a commit that passed CI:
-# - `nightly`: each time CI passes on a push to main, binaries of that commit replace the
-#   previous ones in a rolling pre-release, at fixed download links.
-# - `v*` tags: a versioned release.
+# Only release a stable version tag, never an ordinary branch push or CI rerun.
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
-    branches: [main]
   push:
-    tags: ["v*"]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: release-${{ github.event_name == 'push' && github.ref || 'nightly' }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -25,12 +18,6 @@ env:
 jobs:
   build:
     name: Build ${{ matrix.target }}
-    # For CI runs: only a push to main of this repository that passed.
-    if: >-
-      github.event_name == 'push' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -50,16 +37,11 @@ jobs:
             target: x86_64-pc-windows-msvc
             archive: zip
     env:
-      # The commit CI checked, or the tag's.
-      SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
-      # Built into the binary: `robotou --version` shows it and `robotou update` compares it.
-      ROBOTOU_COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
-      # Versioned names for tags; fixed names for nightly, so its links do not change.
-      NAME: ${{ github.event_name == 'push' && format('robotou-{0}-{1}', github.ref_name, matrix.target) || format('robotou-{0}', matrix.target) }}
+      ROBOTOU_COMMIT: ${{ github.sha }}
+      # The tag identifies the version. Fixed asset names work with /releases/latest/download/.
+      NAME: robotou-${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.SHA }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -98,15 +80,19 @@ jobs:
     name: Publish GitHub release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.SHA }}
           path: src
+      - name: Check tag against the binary version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("src/Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          test "$GITHUB_REF_NAME" = "v$version"
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -117,18 +103,7 @@ jobs:
         run: |
           cp src/install.sh src/install.ps1 dist/
           cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
-      - name: Publish the version
-        if: github.event_name == 'push'
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*
-          generate_release_notes: true
-      - name: Replace nightly
-        if: github.event_name == 'workflow_run'
+      - name: Publish the stable version
         run: |
-          gh release delete nightly --cleanup-tag --yes || true
-          gh release create nightly dist/* \
-            --target "$SHA" \
-            --prerelease \
-            --title "Nightly (${SHA::7})" \
-            --notes "Built from $SHA, which passed CI on main. Replaced by each newer commit that passes; for a fixed version, use a versioned release."
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --target "$GITHUB_SHA" \
+            --latest --title "robotou $GITHUB_REF_NAME" --generate-notes

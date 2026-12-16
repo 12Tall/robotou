@@ -101,7 +101,7 @@ fn server_connections(host: &str) -> Vec<u32> {
 /// The M8 gate through the real UI, in order, since every step uses the host's one server:
 ///
 /// 1. connecting to a host without robotou's server says so; `remote server install` (asked
-///    twice) downloads the nightly, puts it in `~/.robotou/bin` and reconnects through it;
+///    twice) downloads the latest stable release, puts it in `~/.robotou/bin` and reconnects through it;
 /// 2. a workspace on the host: its files tree follows a file made on the host, with no refresh;
 /// 3. a file opened from go-to-file is edited and saved to the host; a change made on the host
 ///    meanwhile stops a save; a save that fails keeps the text, and `remote push` sends it; then

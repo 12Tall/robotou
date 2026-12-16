@@ -2,7 +2,7 @@
 //! connected host, or takes it away, only when the user asks, and asks a second time before
 //! doing it. A remote workspace needs the server (M8-6): a host without one, or with one of
 //! another protocol, is told so, and `install` there installs or upgrades it (an upgrade stops
-//! the server running, whose terminals end; kept jobs go on). The binary is the newest nightly for the host's platform, checked against the
+//! the server running, whose terminals end; kept jobs go on). The binary is the latest stable release for the host's platform, checked against the
 //! release's SHA-256 here and again on the host (see `robotou_remote::deploy`).
 
 use std::sync::atomic::AtomicBool;
@@ -19,9 +19,9 @@ use robotou_core::jobs::{Job, Unit};
 /// How long opening a workspace waits for the check of the host's server; then it opens anyway.
 const CHECK_WAIT: Duration = Duration::from_secs(10);
 
-/// The newest nightly's commit for a platform, and its short form. The real one asks GitHub;
+/// The latest stable release's commit for a platform, and its short form. The real one asks GitHub;
 /// tests set a fake.
-pub type LatestNightly = fn(&'static str) -> Result<(String, String), String>;
+pub type LatestRelease = fn(&'static str) -> Result<(String, String), String>;
 
 /// What the host's server says: the commit it was built from (`None`: a local build, or an older
 /// server that does not say) and how many terminals it runs. Tests set fakes.
@@ -46,7 +46,7 @@ fn latest_from_release(target: &'static str) -> Result<(String, String), String>
     Ok((release.commit.clone(), release.short().to_string()))
 }
 
-/// What the check after connecting found: the host's server is older than the newest nightly
+/// What the check after connecting found: the host's server is older than the latest stable release
 /// (`short`), and runs `terminals` terminals that an update would end.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewerServer {
@@ -68,13 +68,13 @@ pub struct InstallJob {
     pub archive: Option<std::path::PathBuf>,
 }
 
-/// Installs the server for `job`; the installed path. The real one downloads the nightly and
+/// Installs the server for `job`; the installed path. The real one downloads the stable release and
 /// uploads it; tests set a fake.
 /// `progress` shows how far it is, and is cancelled when the user stops it in the jobs list.
 pub type InstallServer =
     fn(&InstallJob, &Arc<dyn Transport>, &OpenSsh, &Job) -> Result<String, String>;
 
-/// The newest nightly for the host, checked, then [`deploy::install`] over SFTP.
+/// The latest stable release for the host, checked, then [`deploy::install`] over SFTP.
 pub fn install_from_release(
     job: &InstallJob,
     transport: &Arc<dyn Transport>,
@@ -168,7 +168,7 @@ pub struct ServerDeploy {
     /// `[update] server`: after connecting, offer to update an older server on the host, update
     /// it (when it runs no terminals; else offer it), or leave it.
     pub auto: crate::update::ServerUpdates,
-    pub latest: LatestNightly,
+    pub latest: LatestRelease,
     pub host_commit: HostCommit,
     pub host_terminals: HostTerminals,
     /// Hosts whose server was checked in this run.
@@ -210,7 +210,7 @@ impl Default for ServerDeploy {
 
 impl App {
     /// Before a workspace opens on a newly connected host, once per host and run: whether its
-    /// server is older than the newest nightly. True while the check runs (the opening waits for
+    /// server is older than the latest stable release. True while the check runs (the opening waits for
     /// it, at most [`CHECK_WAIT`]). A server built locally (no commit) is left alone.
     pub(crate) fn server_check_holds_open(&mut self) -> bool {
         if self.remote.deploy.checking.is_some() {

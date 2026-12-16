@@ -1,6 +1,5 @@
 #!/bin/sh
-# Installs robotou from the rolling `nightly` release (a build of the newest commit on main that
-# passed CI), after checking its SHA-256 against the digest GitHub lists for it.
+# Installs the latest stable robotou release after checking its SHA-256 against GitHub.
 #
 #   curl -fsSL https://raw.githubusercontent.com/12Tall/robotou/main/install.sh | sh
 #
@@ -73,16 +72,18 @@ else
     fi
 
     # The digest of our asset: the first "digest" after its "name" in the release's JSON.
-    release="$(get "https://api.github.com/repos/$repo/releases/tags/nightly")" ||
+    release="$(get "https://api.github.com/repos/$repo/releases/latest")" ||
         fail "cannot reach GitHub (without internet: sh install.sh robotou-$target.tar.gz)"
+    tag="$(printf '%s' "$release" | tr ',{}' '\n\n\n' | awk -F '"' '$2 == "tag_name" {print $4; exit}')"
+    printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || fail "invalid stable release tag"
     expected="$(printf '%s' "$release" | tr ',{}' '\n\n\n' | awk -v name="\"name\": *\"$asset\"" '
         $0 ~ name { found = 1 }
         found && /"digest"/ { sub(/.*"sha256:/, ""); sub(/".*/, ""); print; exit }
     ')"
-    [ -n "$expected" ] || fail "the nightly release has no $asset with a SHA-256"
+    [ -n "$expected" ] || fail "the stable release has no $asset with a SHA-256"
 
     echo "downloading $asset..."
-    save "https://github.com/$repo/releases/download/nightly/$asset" "$work/$asset" ||
+    save "https://github.com/$repo/releases/download/$tag/$asset" "$work/$asset" ||
         fail "download failed"
     got="$(sha256 "$work/$asset")"
     [ "$got" = "$expected" ] || fail "SHA-256 mismatch (got $got, expected $expected); nothing installed"

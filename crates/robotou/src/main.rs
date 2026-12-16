@@ -104,7 +104,7 @@ const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--v
   --session <name>  session to load and save
   --fresh           ignore the saved session and start a new workspace
   --version         print the version and exit
-  update            install the newest build (the nightly release) over this one
+  update            install the latest stable release over this one
     --check         only say whether there is a newer one
     --force         install it even over a local build, or the same build
     --from <archive>  install a release archive copied here (no internet); checked

@@ -306,7 +306,7 @@ pub struct Welcome {
     #[serde(default)]
     pub server: String,
     /// The commit the server was built from, when a release workflow built it (`ROBOTOU_COMMIT`):
-    /// robotou compares it with the newest nightly to keep the host's server up to date.
+    /// robotou compares it with the latest stable release to keep the host's server up to date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     /// Set when the server refuses the client; the connection then ends.

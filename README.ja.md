@@ -98,8 +98,9 @@ Windows（x86_64、PowerShell）：`%LOCALAPPDATA%\Programs\robotou` にイン�
 irm https://raw.githubusercontent.com/12Tall/robotou/main/install.ps1 | iex
 ```
 
-どちらも最新の `nightly` ビルドをインストールし、その前に SHA-256 を確認して shell 補完も
-インストールします。`ROBOTOU_INSTALL_DIR` で別の場所にインストールでき、
+どちらも SHA-256 を確認してから、最新の安定版と shell 補完をインストールします。
+以前の nightly 版をお使いの場合は、安定版の更新に切り替えるためにインストーラーを一度実行してください。
+`ROBOTOU_INSTALL_DIR` で別の場所にインストールでき、
 `ROBOTOU_NO_MODIFY_PATH=1` で PATH、補完、起動ファイルには手を触れません。
 `robotou update` も、自分のフォルダーが PATH にないときは同じ方法で追加します。その後は：
 
@@ -116,14 +117,12 @@ robotou --version        # robotou 0.1.0 (7248187)：ビルド元のコミット
 
 ## リリース
 
-CI を通った `main` へのコミットはそれぞれ、Linux（x86_64）と Windows（x86_64）向けに加え、システムの
-libc に依存しない静的な Linux 向け（`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`）に
-ビルドされ、ローリングの [`nightly`](https://github.com/12Tall/robotou/releases/tag/nightly)
-プレリリースとして、前のビルドを置き換えて公開されます。ダウンロードリンクは変わりません。例：
+[最新の安定版](https://github.com/12Tall/robotou/releases/latest) には Linux（x86_64）、Windows（x86_64）、
+および静的 Linux ビルド（x86_64、aarch64）が含まれます。例：
 
 ```sh
-curl -L https://github.com/12Tall/robotou/releases/download/nightly/robotou-x86_64-unknown-linux-gnu.tar.gz | tar xz
+curl -L https://github.com/12Tall/robotou/releases/latest/download/robotou-x86_64-unknown-linux-gnu.tar.gz | tar xz
 ./robotou-x86_64-unknown-linux-gnu/robotou
 ```
 
-`v0.1.0` のようなタグをプッシュすると、バージョン付きのリリースになります。バイナリは同じもので、保持されます。
+ワークスペースのバージョンと一致するタグ（例：`v0.1.0`）でのみ公開します。`main` へのプッシュでは CI のみが実行されます。

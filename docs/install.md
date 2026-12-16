@@ -21,7 +21,7 @@ irm https://raw.githubusercontent.com/12Tall/robotou/main/install.ps1 | iex
 ```
 
 Both scripts:
-- install the newest `nightly` build, after checking its SHA-256;
+- install the latest stable release, after checking its SHA-256;
 - put robotou on your PATH, and install shell completion.
 
 `ROBOTOU_INSTALL_DIR=<folder>` installs elsewhere. `ROBOTOU_NO_MODIFY_PATH=1` leaves PATH,
@@ -62,7 +62,7 @@ install = "never"
 
 ### robotou
 
-From the [nightly release](https://github.com/12Tall/robotou/releases/tag/nightly), download:
+From the [latest stable release](https://github.com/12Tall/robotou/releases/latest), download:
 - the archive for the offline machine:
 
   | Platform | Archive |

@@ -1,5 +1,4 @@
-# Installs robotou on Windows from the rolling `nightly` release (a build of the newest commit on
-# main that passed CI), after checking its SHA-256 against the digest GitHub lists for it.
+# Installs the latest stable robotou release on Windows after checking its SHA-256 against GitHub.
 #
 #   irm https://raw.githubusercontent.com/12Tall/robotou/main/install.ps1 | iex
 #
@@ -57,15 +56,19 @@ try {
             Write-Host "note: no SHA256SUMS beside $name, so it is not checked against the release's sums"
         }
     } else {
-        $release = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/tags/nightly"
+        $release = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest"
+        $tag = $release.tag_name
+        if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw 'robotou install: invalid stable release tag'
+        }
         $entry = $release.assets | Where-Object { $_.name -eq $asset } | Select-Object -First 1
         if (-not $entry -or -not $entry.digest -or -not $entry.digest.StartsWith('sha256:')) {
-            throw "robotou install: the nightly release has no $asset with a SHA-256"
+            throw "robotou install: the stable release has no $asset with a SHA-256"
         }
         $expected = $entry.digest.Substring(7).ToLower()
         Write-Host "downloading $asset..."
         $zip = Join-Path $work $asset
-        Invoke-WebRequest "https://github.com/$repo/releases/download/nightly/$asset" -OutFile $zip -UseBasicParsing
+        Invoke-WebRequest "https://github.com/$repo/releases/download/$tag/$asset" -OutFile $zip -UseBasicParsing
         $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
         if ($got -ne $expected) {
             throw "robotou install: SHA-256 mismatch (got $got, expected $expected); nothing installed"

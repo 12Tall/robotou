@@ -32,3 +32,23 @@ if ($LASTEXITCODE -eq 0) { throw 'a mismatched archive did not fail the install'
 if ($log -notmatch 'SHA-256 mismatch') { throw 'a mismatched archive was not refused' }
 if (Test-Path (Join-Path $env:ROBOTOU_INSTALL_DIR 'robotou.exe')) { throw 'a mismatched archive was installed' }
 Write-Host 'offline install: ok'
+
+# Exercise online selection without using the network or an existing GitHub release.
+$fixtureArchive = $zip
+$fixtureDigest = $hash
+function Invoke-RestMethod($Uri) {
+    if ($Uri -cne 'https://api.github.com/repos/12Tall/robotou/releases/latest') { throw "Unexpected URL: $Uri" }
+    return @{ tag_name = 'v0.1.0'; assets = @(@{ name = 'robotou-x86_64-pc-windows-msvc.zip'; digest = "sha256:$fixtureDigest" }) }
+}
+function Invoke-WebRequest([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing) {
+    if ($Uri -cne 'https://github.com/12Tall/robotou/releases/download/v0.1.0/robotou-x86_64-pc-windows-msvc.zip') {
+        throw "Unexpected URL: $Uri"
+    }
+    Copy-Item -LiteralPath $fixtureArchive -Destination $OutFile
+}
+$env:ROBOTOU_ARCHIVE = ''
+$env:ROBOTOU_INSTALL_DIR = Join-Path $work 'stable'
+& (Join-Path $root 'install.ps1')
+& (Join-Path $env:ROBOTOU_INSTALL_DIR 'robotou.exe') --version
+if ($LASTEXITCODE -ne 0) { throw 'stable install failed' }
+Write-Host 'stable install: ok'

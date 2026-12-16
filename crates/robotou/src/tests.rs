@@ -765,7 +765,7 @@ fn fake_release() -> crate::update::Release {
     crate::update::Release {
         commit: "2995bae40f652e0048fa9a17781598df6c9ea744".into(),
         asset: "robotou-x86_64-unknown-linux-musl.tar.gz".into(),
-        url: "https://github.com/12Tall/robotou/releases/download/nightly/x".into(),
+        url: "https://github.com/12Tall/robotou/releases/download/v0.1.0/x".into(),
         sha256: "a".repeat(64),
         date: Some("2026-12-10".into()),
     }

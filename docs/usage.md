@@ -1101,14 +1101,14 @@ While a remote workspace is open:
   needs the server): the confirm box says what it will upload and where (`~/.robotou/bin/robotou`,
   no root), and it runs once you agree; it then shows as a job you can stop. An upgrade then stops the
   server running, so its terminals end; kept jobs go on. For a platform without a published
-  build, build robotou on the host and put it on the `PATH` or in `~/.robotou/bin`. It takes the newest nightly for the host (a static build for Linux x86_64 or arm64,
+  build, build robotou on the host and put it on the `PATH` or in `~/.robotou/bin`. It takes the latest stable release for the host (a static build for Linux x86_64 or arm64,
   or Windows x86_64, see below), checks its
   SHA-256 here and on the host and that it runs there, then reconnects so `ssh status` shows it.
   `remote server install --from <archive>` takes the build from a release archive copied here
   instead (the host's `robotou-<target>.tar.gz`, checked against the `SHA256SUMS` beside it), so
   neither this machine nor the host needs to reach GitHub.
   **Kept up to date:** before a folder opens on a host, robotou compares the commit its server was
-  built from with the newest nightly, once per host each time robotou runs. When they differ and
+  built from with the latest stable release, once per host each time robotou runs. When they differ and
   the confirm box offers the upgrade (saying when it would end terminals) and the folder opens
   either way; nothing is downloaded unless you agree, and a no is not asked again until robotou
   restarts. With `[update] server = "always"`, a server that runs no terminals is updated
