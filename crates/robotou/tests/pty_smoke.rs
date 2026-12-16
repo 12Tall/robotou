@@ -91,7 +91,7 @@ fn open_edit_save_and_quit() {
         );
         thread::sleep(Duration::from_millis(50));
     }
-    app.send(b"\x1bq");
+    app.quit();
     let succeeded = app.wait_exit();
     let screen = app.contents();
     drop(app);
@@ -104,6 +104,108 @@ fn open_edit_save_and_quit() {
     let session_saved = session_file.is_file();
     assert!(succeeded, "robotou exited with an error:\n{screen}");
     assert!(session_saved, "no session at {}", session_file.display());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "starts two instances of the binary in separate pseudo terminals"]
+fn named_peer_joins_unsaved_text_without_moving_the_owner_cursor_or_saving() {
+    let project = scratch_dir("live-project");
+    let home = scratch_dir("live-home");
+    let file = project.join("notes.txt");
+    fs::write(&file, "original-text\n").unwrap();
+    let mut owner = App::start(&project, &home, "LiveWork", true);
+    owner.wait_for("notes.txt");
+    owner.send(b"\x1bn");
+    owner.wait_for("Search everywhere");
+    owner.send(b"notes");
+    owner.wait_gone("loading");
+    owner.send(b"\r");
+    owner.wait_for("original-text");
+    owner.send(b"owner-");
+    owner.wait_for("owner-original-text");
+
+    let mut peer = App::start(&project, &home, "livework", false);
+    peer.wait_for("owner-original-text");
+    peer.wait_for("Save in the original window");
+    peer.send(b"peer-");
+    owner.wait_for("peer-owner-original-text");
+    // The owner's cursor still points to the start of the original text.
+    owner.send(b"here-");
+    peer.wait_for("peer-owner-here-original-text");
+    peer.send(b"\x1bq");
+    peer.wait_for("Leave this view?");
+    peer.send(b"y");
+    assert!(peer.wait_exit(), "{}", peer.contents());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "original-text\n");
+    owner.send(b"\x13");
+    let start = Instant::now();
+    while fs::read_to_string(&file).unwrap() != "peer-owner-here-original-text\n" {
+        assert!(start.elapsed() < TIMEOUT, "{}", owner.contents());
+        thread::sleep(Duration::from_millis(40));
+    }
+    owner.quit();
+    assert!(owner.wait_exit());
+    let sessions = home.join("data/sessions");
+    let files: Vec<_> = fs::read_dir(sessions)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(files[0].ends_with("LiveWork.json"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "starts two instances of the binary in separate pseudo terminals"]
+fn named_peer_keeps_input_after_f6_and_keeps_a_disconnected_draft() {
+    let project = scratch_dir("switch-project");
+    let home = scratch_dir("switch-home");
+    for name in ["alpha", "bravo"] {
+        fs::write(
+            project.join(format!("{name}.txt")),
+            format!("{name}-body\n"),
+        )
+        .unwrap();
+    }
+    let mut owner = App::start(&project, &home, "switch", true);
+    owner.wait_for("alpha.txt");
+    for name in ["alpha", "bravo"] {
+        owner.send(b"\x1bn");
+        owner.wait_for("Search everywhere");
+        owner.send(name.as_bytes());
+        owner.wait_gone("loading");
+        owner.send(b"\r");
+        owner.wait_for(&format!("{name}-body"));
+    }
+    let mut peer = App::start(&project, &home, "switch", false);
+    peer.wait_for("bravo-body");
+    // F6 and the immediately following text arrive in the same terminal read.
+    peer.send(b"\x1b[17~switch-");
+    peer.wait_for("switch-alpha-body");
+    peer.send(b"\x1b[17~");
+    peer.wait_for("bravo-body");
+    peer.send(b"\x1b[17~");
+    peer.wait_for("switch-alpha-body");
+    owner.quit();
+    assert!(owner.wait_exit());
+    peer.wait_for("Disconnected");
+    peer.send(b"local-");
+    peer.wait_for("local-switch-alpha-body");
+    peer.send(b"\x1bq");
+    peer.wait_for("lose unsynced edits?");
+    peer.send(b"\r");
+    peer.wait_for("Disconnected");
+    peer.wait_for("local-switch-alpha-body");
+    peer.send(b"\x1bq");
+    peer.wait_for("lose unsynced edits?");
+    peer.send(b"y");
+    assert!(peer.wait_exit());
+    assert_eq!(
+        fs::read_to_string(project.join("alpha.txt")).unwrap(),
+        "alpha-body\n"
+    );
 }
 
 #[test]
@@ -121,7 +223,7 @@ fn a_remote_session_is_refused_and_left_as_it_was() {
     // A real session file, then marked as a remote workspace.
     let mut app = App::start(&project, &home, &session, true);
     app.wait_for("local.txt");
-    app.send(b"\x1bq");
+    app.quit();
     assert!(app.wait_exit(), "first run failed:\n{}", app.contents());
     drop(app);
     let mut json: serde_json::Value =
@@ -133,7 +235,7 @@ fn a_remote_session_is_refused_and_left_as_it_was() {
     // Loading it must not show it as a local workspace, and quitting must not save over it.
     let mut app = App::start(&project, &home, &session, false);
     app.wait_for("remote workspace");
-    app.send(b"\x1bq");
+    app.quit();
     let succeeded = app.wait_exit();
     let screen = app.contents();
     drop(app);
@@ -170,7 +272,7 @@ fn a_fresh_start_beside_a_busy_last_session_resets_the_folder_session() {
     // A new workspace in the folder, as the fresh start below should give again.
     let mut app = App::start_args(&project, &home, &["."], &[]);
     app.wait_for("seeded.txt");
-    app.send(b"\x1bq");
+    app.quit();
     assert!(app.wait_exit(), "first run failed:\n{}", app.contents());
     drop(app);
     let new_layout = layout(&fs::read_to_string(folder_file()).unwrap());
@@ -184,7 +286,7 @@ fn a_fresh_start_beside_a_busy_last_session_resets_the_folder_session() {
     app.wait_gone("loading");
     app.send(b"\r");
     app.wait_for("seeded-tab-marker");
-    app.send(b"\x1bq");
+    app.quit();
     assert!(app.wait_exit(), "seeding run failed:\n{}", app.contents());
     drop(app);
     let folder_file = folder_file();
@@ -218,7 +320,7 @@ fn a_fresh_start_beside_a_busy_last_session_resets_the_folder_session() {
         !started.contains("seeded-tab-marker"),
         "the old editor was restored:\n{started}"
     );
-    app.send(b"\x1bq");
+    app.quit();
     let succeeded = app.wait_exit();
     let screen = app.contents();
     drop(app);
@@ -277,7 +379,7 @@ fn the_tree_follows_changes_also_after_the_server_went() {
         "the server did not stop"
     );
     shows_new(&mut app, "second");
-    app.send(b"\x1bq");
+    app.quit();
     let succeeded = app.wait_exit();
     drop(app);
     assert!(succeeded);
@@ -315,6 +417,9 @@ fn a_terminal_opens_where_no_server_can_run_apart() {
         thread::sleep(Duration::from_millis(50));
     }
     app.send(b"\x1bq");
+    app.wait_for("Temporary terminals will close.");
+    assert!(!app.contents().contains("Keep running"));
+    app.send(b"y");
     let succeeded = app.wait_exit();
     let screen = app.contents();
     // Make the deliberately invalid placement inspectable for teardown: a missing lock in this
@@ -323,6 +428,93 @@ fn a_terminal_opens_where_no_server_can_run_apart() {
     fs::create_dir_all(&nowhere).unwrap();
     drop(app);
     assert!(succeeded, "robotou exited with an error:\n{screen}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "starts a real Bash and a simulated inline agent in a pseudo terminal"]
+fn leaving_an_inline_agent_restores_the_shell_output() {
+    let project = scratch_dir("agent-project");
+    let home = scratch_dir("agent-home");
+    // Real readline, prompt hooks and terminal modes, without a model or credentials.
+    fs::write(
+        home.join(".bashrc"),
+        r#"
+PS1='fixture$ '
+pi() {
+    printf '\e[?2004h\e[?25l'
+    printf 'temporary-ui-%s\n' {1..50}
+    read -r reply
+    printf '\e[?25h\e[?2004l'
+}
+claude() { printf 'printed-result\n'; }
+"#,
+    )
+    .unwrap();
+    let env = [
+        ("SHELL", std::path::Path::new("/bin/bash")),
+        ("HOME", &*home),
+    ];
+    let mut app = App::start_with(&project, &home, "agent", true, &env);
+    app.send(b"\x1b[24;3~");
+    app.wait_for("fixture$");
+    app.send(b"claude -p hello\r");
+    app.wait_for("printed-result");
+    app.send(b"pi\r");
+    app.wait_for("temporary-ui-50");
+    app.send(b"\r");
+    app.wait_gone("temporary-ui-50");
+    app.wait_for("printed-result");
+    app.send(b"echo still-\"\"usable\r");
+    app.wait_for("still-usable");
+
+    // Detach while the agent is running. Keep the first test fixture alive:
+    // dropping it would stop the server that owns the checkpoint.
+    app.send(b"pi\r");
+    app.wait_for("temporary-ui-50");
+    app.send(b"\x1bq");
+    app.wait_for("Keep running");
+    app.send(b"k");
+    assert!(app.wait_exit());
+    let mut joined = App::start_with(&project, &home, "agent", false, &env);
+    joined.wait_for("temporary-ui-50");
+    // Restoring a workspace starts in the editor. Focus the visible terminal.
+    joined.send(b"\x1b[<0;48;23M\x1b[<0;48;23m");
+    joined.send(b"\r");
+    joined.wait_gone("temporary-ui-50");
+    joined.wait_for("still-usable");
+    joined.send(b"echo after-\"\"reattach\r");
+    joined.wait_for("after-reattach");
+    joined.quit();
+    assert!(joined.wait_exit());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "starts the binary in a pseudo terminal; run explicitly"]
+fn alt_q_does_not_leave_queued_mouse_motion_for_the_shell() {
+    use std::io::{BufRead, BufReader};
+    let project = scratch_dir("mouse-project");
+    let home = scratch_dir("mouse-home");
+    fs::write(project.join("ready.txt"), "").unwrap();
+    let mut app = App::start(&project, &home, "mouse", true);
+    app.wait_for("ready.txt");
+    let input = app.shell_input();
+    app.send(b"\x1bq");
+    app.wait_for("Quit robotou?");
+    app.send(b"\r");
+    app.wait_gone("Quit robotou?");
+    app.send(b"\x1bq");
+    app.wait_for("Quit robotou?");
+    // More than one crossterm read: some reports are still queued in the tty at Alt+Q.
+    app.send(format!("\x1bq{}", "\x1b[<35;165;41M".repeat(220)).as_bytes());
+    assert!(app.wait_exit());
+    app.send(b"next command\n");
+    let line =
+        common::run_cleanup_bounded("read-shell-input", Instant::now() + TIMEOUT, move || {
+            BufReader::new(input).lines().next().unwrap().unwrap()
+        });
+    assert_eq!(line.as_deref(), Some("next command"));
 }
 
 /// A program in the terminal that copies with OSC 52 (as Claude Code does after a selection)
@@ -352,7 +544,7 @@ fn a_copy_from_a_program_in_the_terminal_reaches_the_clipboard() {
     }
     app.wait_for("copied 21 characters");
     let copies = app.copies();
-    app.send(b"\x1bq");
+    app.quit();
     let succeeded = app.wait_exit();
     let screen = app.contents();
     drop(app);
@@ -426,7 +618,7 @@ fn a_new_session_is_completed_while_it_runs() {
             thread::sleep(Duration::from_millis(200));
         }
     }
-    app.send(b"\x1bq");
+    app.quit();
     let succeeded = app.wait_exit();
     let screen = app.contents();
     drop(app);

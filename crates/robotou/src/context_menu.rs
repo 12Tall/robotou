@@ -2,7 +2,7 @@
 //! from the keyboard. ↑↓ and Enter, an entry's letter, or a click run an entry; Esc, a click
 //! elsewhere or any other key close it.
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -87,6 +87,19 @@ impl ContextMenu {
         Rect::new(x, y, width, height)
     }
 
+    fn shown(&self, screen: Rect) -> usize {
+        usize::from(self.area(screen).height.saturating_sub(2))
+    }
+
+    /// First entry visible in the box, keeping the keyboard selection on screen.
+    fn first(&self, screen: Rect) -> usize {
+        let shown = self.shown(screen);
+        self.selected
+            .saturating_add(1)
+            .saturating_sub(shown)
+            .min(self.count().saturating_sub(shown))
+    }
+
     /// The entry at a screen cell: `Some(index)`, the palette being the last index.
     fn row_at(&self, screen: Rect, column: u16, row: u16) -> Option<usize> {
         let area = self.area(screen);
@@ -96,7 +109,9 @@ impl ContextMenu {
             area.width.saturating_sub(2),
             area.height.saturating_sub(2),
         );
-        contains(inner, column, row).then(|| usize::from(row - inner.y))
+        contains(inner, column, row)
+            .then(|| self.first(screen) + usize::from(row - inner.y))
+            .filter(|index| *index < self.count())
     }
 
     /// The widest entry letter, which every row is padded to.
@@ -118,10 +133,14 @@ pub fn render(frame: &mut Frame, screen: Rect, menu: &ContextMenu) {
     let area = menu.area(screen);
     let key_width = menu.key_width();
     let inner = area.width.saturating_sub(2) as usize;
+    let first = menu.first(screen);
+    let shown = menu.shown(screen);
     let lines: Vec<Line> = menu
         .rows()
         .into_iter()
         .enumerate()
+        .skip(first)
+        .take(shown)
         .map(|(i, (key, label, chord))| {
             let start = format!(" {key:<key_width$}  {label}");
             let gap = inner.saturating_sub(start.width() + chord.width() + 1);
@@ -146,6 +165,12 @@ pub fn render(frame: &mut Frame, screen: Rect, menu: &ContextMenu) {
     }
     if let Some(question) = &menu.question {
         block = block.title(format!(" {question} "));
+    }
+    if first > 0 {
+        block = block.title_top(Line::from(" ↑ ").right_aligned());
+    }
+    if first + shown < menu.count() {
+        block = block.title_bottom(Line::from(" ↓ ").right_aligned());
     }
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
@@ -297,13 +322,26 @@ impl App {
         }
     }
 
-    /// A left click with the menu open runs the entry under it, or closes the menu.
+    /// A click runs the visible entry under it; the wheel moves the selection and viewport.
     pub fn click_in_context_menu(&mut self, ev: MouseEvent) {
-        let Mode::Context(menu) = std::mem::take(&mut self.mode) else {
+        let Mode::Context(mut menu) = std::mem::take(&mut self.mode) else {
             return;
         };
-        if let Some(index) = menu.row_at(self.screen, ev.column, ev.row) {
-            self.run_context_entry(&menu, index);
+        match ev.kind {
+            MouseEventKind::ScrollUp => {
+                menu.selected = menu.selected.saturating_sub(1);
+                self.mode = Mode::Context(menu);
+            }
+            MouseEventKind::ScrollDown => {
+                menu.selected = (menu.selected + 1).min(menu.count().saturating_sub(1));
+                self.mode = Mode::Context(menu);
+            }
+            MouseEventKind::Down(_) => {
+                if let Some(index) = menu.row_at(self.screen, ev.column, ev.row) {
+                    self.run_context_entry(&menu, index);
+                }
+            }
+            _ => self.mode = Mode::Context(menu),
         }
     }
 }
@@ -349,5 +387,98 @@ mod tests {
         assert_eq!(m.row_at(screen, 12, 8), Some(2), "the palette entry");
         assert_eq!(m.row_at(screen, 12, 5), None, "the border");
         assert_eq!(m.row_at(screen, 40, 6), None);
+    }
+
+    #[test]
+    fn app_wheel_scrolls_to_a_clickable_last_item_at_all_four_corners() {
+        use ratatui::crossterm::event::KeyModifiers;
+        let mut app = App::new_default();
+        for (w, h) in [(120, 36), (80, 24), (60, 16), (40, 12)] {
+            app.screen = Rect::new(0, 0, w, h);
+            for at in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+                let mut m = menu(at);
+                m.items = m.items.iter().cycle().take(40).cloned().collect();
+                let area = m.area(app.screen);
+                assert_eq!(area.intersection(app.screen), area);
+                app.mode = Mode::Context(m);
+                for _ in 0..42 {
+                    app.handle_mouse(MouseEvent {
+                        kind: MouseEventKind::ScrollDown,
+                        column: area.x + 1,
+                        row: area.y + 1,
+                        modifiers: KeyModifiers::NONE,
+                    });
+                }
+                let Mode::Context(m) = &app.mode else {
+                    panic!("menu closed")
+                };
+                assert_eq!(m.selected, m.count() - 1);
+                assert_eq!(
+                    m.row_at(app.screen, area.x + 1, area.bottom() - 2),
+                    Some(m.selected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn short_menu_scrolls_hit_testing_with_the_selection() {
+        let screen = Rect::new(0, 0, 20, 3);
+        let mut m = menu((0, 0));
+        m.selected = 2;
+        assert_eq!(m.first(screen), 2);
+        assert_eq!(m.row_at(screen, 1, 1), Some(2));
+    }
+
+    #[test]
+    fn app_clicks_the_drawn_menu_row_before_enabled_or_hidden_hints() {
+        use crate::hintbar::{self, HintsMode};
+        use crate::ui;
+
+        for hints_mode in [HintsMode::Always, HintsMode::Off] {
+            let mut app = App::new_default();
+            app.screen = Rect::new(0, 0, 40, 12);
+            app.hint_learning.mode = hints_mode;
+            let mut m = menu((0, 0));
+            m.items = (0..20)
+                .map(|i| MenuItem {
+                    key: String::new(),
+                    label: format!("long menu action item number {i} / 选项"),
+                    command: CommandId::from(format!("palette.open :{i}").as_str()),
+                })
+                .collect();
+            app.mode = Mode::Context(m.clone());
+
+            let hint_area = ui::regions(app.screen, app.hint_row()).hint;
+            let (_, targets) = hintbar::spans(&app, hint_area, 0);
+            assert_eq!(targets.is_empty(), hints_mode == HintsMode::Off);
+            let row = ui::regions(app.screen, true).hint.y;
+            let mut columns = vec![2];
+            columns.extend(targets.iter().map(|(rect, _)| rect.x));
+            app.hint_targets = targets;
+            app.hitmap
+                .push(Rect::new(0, row, 40, 1), robotou_core::Hit::Menu(1));
+            for at in [(0, 0), (0, 11), (39, 0), (39, 11)] {
+                m.at = at;
+                for &column in &columns {
+                    let clicked = m.row_at(app.screen, column, row).unwrap();
+                    assert_ne!(clicked, m.selected);
+                    let mut keyboard = m.clone();
+                    keyboard.selected = clicked;
+                    app.mode = Mode::Context(keyboard);
+                    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                    let expected = format!(":{clicked}");
+                    assert!(matches!(&app.mode, Mode::Palette(p) if p.text() == expected));
+                    app.mode = Mode::Context(m.clone());
+                    app.handle_mouse(MouseEvent {
+                        kind: MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
+                        column,
+                        row,
+                        modifiers: KeyModifiers::NONE,
+                    });
+                    assert!(matches!(&app.mode, Mode::Palette(p) if p.text() == expected));
+                }
+            }
+        }
     }
 }

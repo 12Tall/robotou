@@ -509,7 +509,7 @@ impl App {
 
     pub(crate) fn handle_transfer_confirm_key(&mut self, key: ratatui::crossterm::event::KeyEvent) {
         let reply = match &mut self.mode {
-            crate::modes::Mode::TransferConfirm(state) => state.handle_key(key),
+            crate::modes::Mode::TransferConfirm(state) => state.handle_key_at(key, self.screen),
             _ => None,
         };
         if let Some(reply) = reply {
@@ -535,13 +535,13 @@ impl App {
 
     pub(crate) fn deliver_transfer_event(&mut self, event: TransferPaneEvent) {
         let mut requests = Vec::new();
-        for pane in self.panes.values_mut() {
+        for (id, pane) in &mut self.panes {
             let mut ctx = Ctx::new();
             pane.handle_transfer_event(&event, &mut ctx);
-            requests.extend(ctx.take_requests());
+            requests.push((*id, ctx.take_requests()));
         }
-        if !requests.is_empty() {
-            self.process_requests(requests);
+        for (id, batch) in requests {
+            self.process_pane_requests(id, batch);
         }
     }
 }

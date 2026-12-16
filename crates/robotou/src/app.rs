@@ -362,6 +362,7 @@ pub struct App {
     pub mode: Mode,
     /// Transient message and when it was set.
     pub status: Option<(String, Instant)>,
+    pub(crate) notices: crate::notices::Notices,
     /// Set by `app.quit`; the main loop stops.
     pub quit: bool,
     /// Set by `app.detach`: the terminals were left running.
@@ -432,8 +433,6 @@ pub struct App {
     pub palette_symbols: Option<(PathBuf, Option<Vec<robotou_core::SymbolC>>)>,
     /// The panels `panel.hide_all` hid, to bring back.
     pub hidden_docks: Vec<DockKind>,
-    /// The last messages, oldest first, for the status row's message list.
-    pub messages: std::collections::VecDeque<crate::statusbar::Message>,
     /// The git branch for the status row, asked for in the background.
     pub git_badge: crate::statusbar::GitPoll,
     /// Target-host telemetry for Row 2 of the status bar, polled in the background.
@@ -586,6 +585,7 @@ impl App {
             keymap,
             mode: Mode::Normal,
             status: None,
+            notices: Default::default(),
             quit: false,
             session_name,
             session_lock: None,
@@ -619,7 +619,6 @@ impl App {
             palette_remote_dirs: None,
             palette_symbols: None,
             hidden_docks: Vec::new(),
-            messages: std::collections::VecDeque::new(),
             git_badge: crate::statusbar::GitPoll::default(),
             metrics: crate::host_metrics::MetricsPoll::default(),
             status_targets: Vec::new(),
@@ -935,13 +934,13 @@ impl App {
             .get(&Launcher::History)
             .map(|area| area.layout.pane_ids())
             .unwrap_or_default();
-        let mut ctx = robotou_core::Ctx::new();
         for id in ids {
+            let mut ctx = robotou_core::Ctx::new();
             if let Some(pane) = self.panes.get_mut(&id) {
                 pane.run_command("git.history", args, &mut ctx);
             }
+            self.process_pane_requests(id, ctx.take_requests());
         }
-        self.process_requests(ctx.take_requests());
     }
 
     /// Closes the open box; the focus goes back where it was.
@@ -1062,7 +1061,7 @@ impl App {
         if let Some(pane) = self.panes.get_mut(&panel) {
             pane.run_command(command, args, &mut ctx);
         }
-        self.process_requests(ctx.take_requests());
+        self.process_pane_requests(panel, ctx.take_requests());
     }
 
     pub(crate) fn reconcile_addon_panes(&mut self) {
@@ -1288,13 +1287,6 @@ impl App {
         out
     }
 
-    /// Shows a message in the status line.
-    pub fn notify(&mut self, message: impl Into<String>) {
-        let message = message.into();
-        self.remember_message(&message);
-        self.status = Some((message, Instant::now()));
-    }
-
     /// Periodic work: pane ticks, status expiry and autosave. Returns true when the screen
     /// needs a redraw.
     pub fn tick(&mut self) -> bool {
@@ -1311,13 +1303,15 @@ impl App {
                 &mut ctx,
             );
         }
-        let mut requests = Vec::new();
-        for pane in self.panes.values_mut() {
+        let mut pane_requests = Vec::new();
+        for (id, pane) in &mut self.panes {
             let mut ctx = Ctx::new();
             dirty |= pane.tick_ctx(&mut ctx);
-            requests.extend(ctx.take_requests());
+            pane_requests.push((*id, ctx.take_requests()));
         }
-        self.process_requests(requests);
+        for (id, requests) in pane_requests {
+            self.process_pane_requests(id, requests);
+        }
         dirty |= self.poll_updates();
         if let Some(check) = &self.update_check {
             match check.try_recv() {
@@ -1374,6 +1368,7 @@ impl App {
         }
         dirty |= self.poll_outside_open();
         dirty |= self.poll_jobs();
+        dirty |= self.notices.expire(Instant::now());
         if self
             .status
             .as_ref()
@@ -1386,7 +1381,7 @@ impl App {
             self.last_save = Instant::now();
             if let Err(err) = self.save_now() {
                 tracing::warn!("autosave failed: {err:#}");
-                self.notify(t!("autosave failed: {err}", err));
+                self.alert(t!("autosave failed: {err}", err));
             } else {
                 self.changed = false;
             }
@@ -1514,7 +1509,7 @@ impl App {
             .get_mut(&id)
             .is_some_and(|pane| pane.popup_paste(text, &mut ctx) == Handled::Yes)
         {
-            self.process_requests(ctx.take_requests());
+            self.process_pane_requests(id, ctx.take_requests());
             self.refresh_replace_open_epochs();
             return;
         }
@@ -1529,7 +1524,7 @@ impl App {
             };
             pane.run_command(command, &[text.to_string()], &mut ctx);
         }
-        self.process_requests(ctx.take_requests());
+        self.process_pane_requests(id, ctx.take_requests());
     }
 
     /// Whether the hint row is shown (`[ui] hints` is not "off").
@@ -1590,7 +1585,7 @@ impl App {
             .panes
             .get_mut(&id)
             .map_or(Handled::No, |pane| pane.popup_key(key, &mut ctx));
-        self.process_requests(ctx.take_requests());
+        self.process_pane_requests(id, ctx.take_requests());
         self.refresh_replace_open_epochs();
         handled
     }
@@ -1602,7 +1597,7 @@ impl App {
             .panes
             .get_mut(&id)
             .map_or(Handled::No, |pane| pane.handle_key(key, &mut ctx));
-        self.process_requests(ctx.take_requests());
+        self.process_pane_requests(id, ctx.take_requests());
         self.refresh_replace_open_epochs();
         handled
     }
@@ -1693,17 +1688,53 @@ impl App {
         if let Some(pane) = self.panes.get_mut(&id) {
             pane.handle_event(&event, &mut ctx);
         }
-        self.process_requests(ctx.take_requests());
+        self.process_pane_requests(id, ctx.take_requests());
         self.refresh_replace_open_epochs();
     }
 
     pub(crate) fn process_requests(&mut self, requests: Vec<Request>) {
+        self.process_requests_from(None, requests);
+    }
+
+    pub(crate) fn process_pane_requests(&mut self, pane_id: PaneId, requests: Vec<Request>) {
+        // Don't query paths or render titles on every keystroke and background tick.
+        let source = requests
+            .iter()
+            .any(|request| matches!(request, Request::Notify(_) | Request::Alert(_)))
+            .then(|| {
+                let pane = self.panes.get(&pane_id);
+                let path = pane
+                    .and_then(|p| p.location())
+                    .map(|(path, _)| path.to_string_lossy().into_owned())
+                    .filter(|path| !path.is_empty());
+                let key = format!("pane:{}:{}", pane_id.0, path.as_deref().unwrap_or_default());
+                let object = path.unwrap_or_else(|| pane.map(|p| p.title()).unwrap_or_default());
+                let label = t!("Pane {id}: {name}", id = pane_id.0, name = object);
+                (key, label)
+            });
+        self.process_requests_from(source, requests);
+    }
+
+    fn process_requests_from(&mut self, source: Option<(String, String)>, requests: Vec<Request>) {
         for request in requests {
             match request {
                 Request::Run { command, args } => self.run_command(command.as_str(), args),
                 Request::Confirm(confirm) => self.ask(confirm),
                 Request::Job(job) => self.add_job(job),
-                Request::Notify(message) => self.notify(message),
+                Request::Notify(message) => {
+                    if let Some((key, label)) = &source {
+                        self.notify_from(message, key.clone(), label.clone());
+                    } else {
+                        self.notify(message);
+                    }
+                }
+                Request::Alert(message) => {
+                    if let Some((key, label)) = &source {
+                        self.alert_from(message, key.clone(), label.clone());
+                    } else {
+                        self.alert(message);
+                    }
+                }
                 Request::StartTransfer(request) => self.start_transfer(request),
                 Request::CancelTransfer(job) => self.cancel_transfer(job),
                 Request::TransferConflictReply(reply) => self.answer_transfer_conflict(reply),
@@ -1797,7 +1828,7 @@ impl App {
     /// Runs a command; a failure becomes the status message.
     pub fn run_command(&mut self, id: &str, args: Vec<String>) {
         if let Err(err) = self.execute(id, args) {
-            self.notify(err.to_string());
+            self.alert(err.to_string());
         }
     }
 
@@ -1905,7 +1936,7 @@ impl App {
         if let Some(pane) = self.panes.get_mut(&target) {
             pane.run_command(command, &args, &mut ctx);
         }
-        self.process_requests(ctx.take_requests());
+        self.process_pane_requests(target, ctx.take_requests());
         self.refresh_replace_open_epochs();
         if let Some(path) =
             opened.filter(|_| matches!(command, "editor.open_path" | "editor.open_at"))
@@ -1916,13 +1947,15 @@ impl App {
 
     /// Delivers an event to every pane, the ones that send it included.
     pub(crate) fn broadcast(&mut self, event: &PaneEvent) {
-        let mut requests = Vec::new();
-        for pane in self.panes.values_mut() {
+        let mut pane_requests = Vec::new();
+        for (id, pane) in &mut self.panes {
             let mut ctx = Ctx::new();
             pane.handle_event(event, &mut ctx);
-            requests.extend(ctx.take_requests());
+            pane_requests.push((*id, ctx.take_requests()));
         }
-        self.process_requests(requests);
+        for (id, requests) in pane_requests {
+            self.process_pane_requests(id, requests);
+        }
     }
 
     /// The editor in the code tab that should receive files and commands: the one that had
@@ -2094,7 +2127,7 @@ impl App {
                 .panes
                 .get_mut(&target)
                 .is_some_and(|pane| pane.run_command(id, args, &mut ctx));
-            self.process_requests(ctx.take_requests());
+            self.process_pane_requests(target, ctx.take_requests());
             if handled {
                 self.refresh_replace_open_epochs();
                 return true;
@@ -2113,7 +2146,7 @@ impl App {
             .panes
             .get_mut(&id)
             .is_none_or(|p| p.request_leave(&mut ctx));
-        self.process_requests(ctx.take_requests());
+        self.process_pane_requests(id, ctx.take_requests());
         if !allowed {
             self.changed = true;
         }
@@ -2128,7 +2161,7 @@ impl App {
             .panes
             .get_mut(&pane_id)
             .is_some_and(|p| p.run_command(id, &args, &mut ctx));
-        self.process_requests(ctx.take_requests());
+        self.process_pane_requests(pane_id, ctx.take_requests());
         if !handled {
             bail!(t!("unknown command: {id}", id));
         }
@@ -2219,7 +2252,7 @@ impl App {
             .panes
             .get_mut(&pane_id)
             .is_some_and(|p| p.run_command(id, &args, &mut ctx));
-        self.process_requests(ctx.take_requests());
+        self.process_pane_requests(pane_id, ctx.take_requests());
         if !handled {
             bail!(t!("unknown command: {id}", id));
         }
@@ -2319,7 +2352,7 @@ impl App {
         if let Some(pane) = self.panes.get_mut(&pane) {
             pane.run_command(command, args, &mut ctx);
         }
-        self.process_requests(ctx.take_requests());
+        self.process_pane_requests(pane, ctx.take_requests());
         Ok(())
     }
 
@@ -2383,7 +2416,7 @@ impl App {
                     if let Some(pane) = self.panes.get_mut(&id) {
                         pane.run_command(descriptor.id, &args, &mut ctx);
                     }
-                    self.process_requests(ctx.take_requests());
+                    self.process_pane_requests(id, ctx.take_requests());
                 }
             }
             CommandTarget::NoticeAndClose { message } => {
@@ -2461,7 +2494,7 @@ impl App {
             .panes
             .get_mut(&pane_id)
             .is_some_and(|pane| pane.run_command(id, &args, &mut ctx));
-        self.process_requests(ctx.take_requests());
+        self.process_pane_requests(pane_id, ctx.take_requests());
         if !handled {
             bail!(t!("unknown command: {id}", id));
         }
@@ -2490,7 +2523,7 @@ impl App {
             .panes
             .get_mut(&target)
             .is_some_and(|pane| pane.run_command(id, &args, &mut ctx));
-        self.process_requests(ctx.take_requests());
+        self.process_pane_requests(target, ctx.take_requests());
         if !handled {
             bail!(t!("unknown command: {id}", id));
         }
@@ -2505,7 +2538,7 @@ impl App {
             .panes
             .get_mut(&target)
             .is_some_and(|pane| pane.run_command(id, &args, &mut ctx));
-        self.process_requests(ctx.take_requests());
+        self.process_pane_requests(target, ctx.take_requests());
         if !handled {
             bail!(t!("unknown command: {id}", id));
         }
@@ -2806,14 +2839,16 @@ impl App {
                 policy.extend(config.history_exclude);
                 self.run_terminal_command("term.configure_suggestions", policy)?;
                 let mut requests = Vec::new();
-                for pane in self.panes.values_mut() {
+                for (id, pane) in &mut self.panes {
                     if pane.kind() == PaneKind::Settings {
                         let mut ctx = Ctx::new();
                         let _ = pane.run_command("settings.refresh_form", &[], &mut ctx);
-                        requests.extend(ctx.take_requests());
+                        requests.push((*id, ctx.take_requests()));
                     }
                 }
-                self.process_requests(requests);
+                for (id, batch) in requests {
+                    self.process_pane_requests(id, batch);
+                }
             }
             id if id.starts_with("term.") => self.run_terminal_command(id, args)?,
             // The history box is the app's; the rest of git is the panel's.
@@ -2940,7 +2975,7 @@ impl App {
                     if let Some(pane) = self.panes.get_mut(&id) {
                         pane.run_command("otp.lock", &[], &mut ctx);
                     }
-                    self.process_requests(ctx.take_requests());
+                    self.process_pane_requests(id, ctx.take_requests());
                 }
             }
             "otp.open" => self.open_modal(Launcher::Otp),
@@ -3170,19 +3205,34 @@ impl App {
             }
             "app.quit" | "app.detach" => {
                 self.workspace_switch_armed = false;
-                let deadline = Instant::now() + crate::remote::QUIT_WAIT;
-                self.prepare_previews_to_close_before(deadline);
                 let confirmed = robotou_core::take_confirmed(&mut args);
                 let unsaved = self.unsaved_files();
                 let unanswered = self.unanswered_move();
                 let transfer_running = self.transfer_running();
-                if !confirmed
-                    && !self.quit_armed
-                    && (!unsaved.is_empty() || unanswered.is_some() || transfer_running)
-                {
+                let quit = id == "app.quit";
+                let (kept, temporary) = self
+                    .panes
+                    .get(&self.docks.terminal)
+                    .map_or((false, false), |pane| pane.terminal_exit_options());
+                let can_keep = kept
+                    || self
+                        .remote
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|ws| !ws.terminals.is_empty());
+                let losing_work = !unsaved.is_empty() || unanswered.is_some() || transfer_running;
+                if !confirmed && !self.quit_armed && (quit || temporary || losing_work) {
                     self.quit_armed = true;
-                    let quit = id == "app.quit";
                     let mut message = Vec::new();
+                    if quit && can_keep {
+                        message.push(t!("Keep terminals running or close them?"));
+                    }
+                    if temporary {
+                        message.push(t!("Temporary terminals will close."));
+                    }
+                    if !can_keep && !temporary && !losing_work {
+                        message.push(t!("Press Esc to stay."));
+                    }
                     if let Some(path) = &unanswered {
                         message.push(t!(
                             "The host has not said whether {path} was moved.",
@@ -3201,25 +3251,40 @@ impl App {
                             "A file transfer is running. It will stop before the next file; completed copies will remain."
                         ));
                     }
-                    self.ask(robotou_core::Confirm {
-                        title: if quit {
-                            t!("Quit robotou?")
-                        } else {
-                            t!("Detach from robotou?")
+                    let offer_keep = quit && can_keep;
+                    self.ask_then(
+                        robotou_core::Confirm {
+                            title: if quit || !can_keep {
+                                t!("Quit robotou?")
+                            } else {
+                                t!("Detach from robotou?")
+                            },
+                            message: message.join(" "),
+                            items: unsaved,
+                            yes: if offer_keep {
+                                t!("Close terminals")
+                            } else if quit && losing_work {
+                                t!("Quit anyway")
+                            } else if quit {
+                                t!("Quit")
+                            } else {
+                                t!("Detach anyway")
+                            },
+                            command: id.into(),
+                            args,
                         },
-                        message: message.join(" "),
-                        items: unsaved,
-                        yes: if quit {
-                            t!("Quit anyway")
+                        if offer_keep {
+                            crate::confirm::Then::Quit
                         } else {
-                            t!("Detach anyway")
+                            crate::confirm::Then::Run
                         },
-                        command: id.into(),
-                        args,
-                    });
+                    );
                     return Ok(());
                 }
+                self.quit_armed = false;
                 self.close_confirm();
+                let deadline = Instant::now() + crate::remote::QUIT_WAIT;
+                self.prepare_previews_to_close_before(deadline);
                 for document in self.file_web.document_refs() {
                     for pane in self.panes.values_mut() {
                         pane.revoke_web_document(document);
@@ -3242,6 +3307,9 @@ impl App {
                         return Ok(());
                     }
                 }
+                // No more prompts can veto this exit. Stop motion reports before waiting
+                // for debuggers, terminals and language servers with nobody reading input.
+                crate::term_setup::stop_mouse_capture();
                 self.remote.cancel_opening();
                 if id == "app.quit" {
                     // Start both debugger stops before either one gets the shared wait.
@@ -3262,13 +3330,13 @@ impl App {
                     if let Some(pane) = self.panes.get_mut(&self.docks.terminal) {
                         pane.wait_host_terminals(deadline);
                     }
-                    self.detached = true;
+                    self.detached = can_keep;
                 }
                 if let Some(connection) = self.remote.connection.as_mut() {
                     connection.set_auto_reconnect(false);
                 }
                 if let Err(err) = self.save_now() {
-                    self.notify(t!("save failed: {err}", err));
+                    self.alert(t!("save failed: {err}", err));
                 }
                 self.lsp.shutdown_all();
                 self.quit = true;
@@ -3288,6 +3356,7 @@ impl App {
             "lsp.install_answer" => self.answer_lsp_install(&args)?,
             "problems.open" => self.open_problems(true),
             "messages.show" => self.show_messages(),
+            "messages.dismiss" => self.notices.dismiss(),
             "ui.reload_status_metrics" => {
                 if let Some(text) = args.first() {
                     if let Ok(config) = crate::persist::ui_status_metrics(text) {
@@ -3476,7 +3545,7 @@ impl App {
             if let Some(pane) = self.panes.get_mut(&id) {
                 pane.run_command("editor.follow_disk", &args, &mut ctx);
             }
-            self.process_requests(ctx.take_requests());
+            self.process_pane_requests(id, ctx.take_requests());
         }
     }
 
@@ -4202,7 +4271,7 @@ fn build_registry() -> CommandRegistry {
             "vault.forget",
             "2FA and mail: forget the passphrase remembered in the system's credential store",
         ),
-        CommandSpec::new("app.quit", "Quit, ending its terminals").slash("quit"),
+        CommandSpec::new("app.quit", "Quit").slash("quit"),
         CommandSpec::new(
             "app.detach",
             "Detach: quit, leaving its terminals running (robotou resumes them)",
@@ -4222,6 +4291,7 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("nav.forward", "Navigate forward"),
         CommandSpec::new("problems.open", "Show problems").slash("problems"),
         CommandSpec::new("messages.show", "Show the last messages").slash("messages"),
+        CommandSpec::new("messages.dismiss", "Dismiss the first notification"),
         CommandSpec::new("menu.bar", "Open a menu of the top row (0 File … 5 Help)")
             .args("[number]"),
         CommandSpec::new("debug.start", "Debug: start a program")

@@ -1,12 +1,13 @@
 //! Raw mode, the alternate screen and keyboard enhancement, with a guard that restores the
 //! terminal on drop and a panic hook that restores it before the panic message prints.
 
-use std::io::{self, Stdout, Write};
+use std::io::{self, Stdout};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{
-    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
     EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
@@ -75,6 +76,32 @@ fn setup() -> io::Result<Stdout> {
     Ok(out)
 }
 
+/// Called once quitting is irrevocable, before the potentially slow shutdown work.
+pub(crate) fn stop_mouse_capture() {
+    if ACTIVE.load(Ordering::SeqCst) {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+    }
+}
+
+/// Mouse reports queued before the terminal saw DisableMouseCapture are still raw input.
+/// Consume them while the UI is still visible and echo is off. Bound both the quiet wait
+/// and the whole drain, even if the terminal keeps sending events.
+fn drain_exit_events() {
+    let deadline = Instant::now() + Duration::from_millis(80);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero()
+            || !matches!(
+                event::poll(remaining.min(Duration::from_millis(15))),
+                Ok(true)
+            )
+            || event::read().is_err()
+        {
+            break;
+        }
+    }
+}
+
 /// Undoes [`enter`]. Safe to call more than once; later calls do nothing.
 pub fn restore() {
     if !ACTIVE.swap(false, Ordering::SeqCst) {
@@ -88,11 +115,17 @@ pub fn restore() {
         out,
         DisableFocusChange,
         DisableMouseCapture,
-        DisableBracketedPaste,
-        LeaveAlternateScreen
+        DisableBracketedPaste
     );
+    if !std::thread::panicking() {
+        drain_exit_events();
+    }
+    // A report can straddle crossterm's last read. Its tail (or further queued
+    // bytes) may not produce another poll event, but the shell would read it.
+    #[cfg(unix)]
+    let _ = rustix::termios::tcflush(io::stdin(), rustix::termios::QueueSelector::IFlush);
+    let _ = execute!(out, LeaveAlternateScreen);
     let _ = disable_raw_mode();
-    let _ = out.flush();
 }
 
 /// Restores the terminal, then runs the previous panic hook so the message is readable.

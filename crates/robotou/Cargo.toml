@@ -38,7 +38,7 @@ robotou-remote = { path = "../robotou-remote" }
 robotou-usb = { path = "../robotou-usb" }
 regex.workspace = true
 nucleo-matcher.workspace = true
-ratatui.workspace = true
+ratatui = { workspace = true, features = ["unstable-rendered-line-info"] }
 unicode-width.workspace = true
 serde_json.workspace = true
 url.workspace = true
@@ -54,6 +54,12 @@ sha2.workspace = true
 keyring.workspace = true
 zip.workspace = true
 toml_edit = "0.25.21"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["termios"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["net", "process"] }
 
 [dev-dependencies]
 insta.workspace = true

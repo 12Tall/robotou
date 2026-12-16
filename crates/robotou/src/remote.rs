@@ -1010,7 +1010,10 @@ impl App {
                 if let Some(askpass) = &self.remote.askpass {
                     askpass.forget(conn.destination());
                 }
-                self.notify(format!("SSH {}: disconnected", conn.destination()));
+                self.alert(t!(
+                    "SSH {destination}: disconnected",
+                    destination = conn.destination()
+                ));
             }
             None => self.notify(t!("SSH: not connected")),
         }
@@ -1382,7 +1385,7 @@ impl App {
         if let Some(pane) = self.panes.get_mut(&self.docks.terminal) {
             pane.run_command(command, args, &mut ctx);
         }
-        self.process_requests(ctx.take_requests());
+        self.process_pane_requests(self.docks.terminal, ctx.take_requests());
     }
 
     /// Opens a terminal on the host (see [`host_terminal`] for `extra`), or switches to it when
@@ -1939,7 +1942,7 @@ impl App {
             return true;
         }
         match answer {
-            Err(err) => self.notify(t!("remote workspace not opened: {err}", err)),
+            Err(err) => self.alert(t!("remote workspace not opened: {err}", err)),
             Ok(()) => {
                 if let Err(err) = self.open_workspace(opening) {
                     self.notify(t!("remote workspace not opened: {err}", err));
@@ -1984,7 +1987,7 @@ impl App {
             if let Some(files) = self.panes.get_mut(&self.docks.files) {
                 files.run_command("files.connection_ready", &[], &mut ctx);
             }
-            self.process_requests(ctx.take_requests());
+            self.process_pane_requests(self.docks.files, ctx.take_requests());
             for forward in &mut self.remote.forwards {
                 forward.connection_ready();
             }

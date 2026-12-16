@@ -388,7 +388,9 @@ impl App {
                 .get_mut(&id)
                 .is_some_and(|pane| pane.run_command("sql.agent_query", &[request], &mut ctx))
         });
-        self.process_requests(ctx.take_requests());
+        if let Some(id) = pane {
+            self.process_pane_requests(id, ctx.take_requests());
+        }
         if !handled {
             self.answer_agent(
                 chat_id,
@@ -560,7 +562,7 @@ impl App {
                 if let Some(pane) = self.panes.get_mut(&target) {
                     pane.run_command("editor.open_at", &args, &mut ctx);
                 }
-                self.process_requests(ctx.take_requests());
+                self.process_pane_requests(target, ctx.take_requests());
                 // A plugin's `editor/open` leaves the editor focused.
                 if input.get("keep_focus").and_then(Value::as_bool) != Some(true) {
                     self.return_focus_to_agent();
@@ -664,7 +666,7 @@ impl App {
                 .panes
                 .get_mut(&id)
                 .and_then(|pane| pane.agent_edit(file, old_text, new_text, changed, &mut ctx));
-            self.process_requests(ctx.take_requests());
+            self.process_pane_requests(id, ctx.take_requests());
             match result {
                 Some(Ok(actual)) => {
                     texts.get_or_insert(actual);
@@ -708,7 +710,7 @@ impl App {
                 .panes
                 .get_mut(&id)
                 .and_then(|pane| pane.agent_write(file, text, changed, &mut ctx));
-            self.process_requests(ctx.take_requests());
+            self.process_pane_requests(id, ctx.take_requests());
             match result {
                 Some(Ok(())) => {}
                 Some(Err(e)) => {

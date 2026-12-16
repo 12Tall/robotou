@@ -671,6 +671,11 @@ fn quit_with_unsaved_files_asks_and_the_same_key_again_quits() {
 
     // Ctrl+Q is hover inside an editor, so quitting from here uses Alt+Q.
     press(&mut app, KeyCode::Char('q'), KeyModifiers::ALT);
+    app.handle_key(KeyEvent::new_with_kind(
+        KeyCode::Char('q'),
+        KeyModifiers::ALT,
+        ratatui::crossterm::event::KeyEventKind::Repeat,
+    ));
     assert!(!app.quit);
     let asked = crate::confirm::asked(&app);
     assert!(
@@ -3421,23 +3426,109 @@ fn pasted_lines_join_into_one_line_in_the_palette() {
 }
 
 #[test]
-fn a_message_too_long_for_the_status_line_shows_in_full_above_it() {
+fn a_long_pane_origin_cannot_hide_the_message_in_the_menu() {
     let mut app = App::new_default();
-    app.notify("first line of the answer\nsecond line\nthird");
-    let (rows, _) = screen_rows(&mut app);
-    // Above the input row (27); Row 1 of the two-row status bar (28) has it on one line.
-    assert_eq!(rows[24].trim(), "first line of the answer");
-    assert_eq!(rows[25].trim(), "second line");
-    assert_eq!(rows[26].trim(), "third");
-    assert!(
-        rows[28].contains("first line of the answer ⏎ second line"),
-        "{}",
-        rows[28]
+    let source = format!("Pane 42: {}file", "路径/".repeat(50));
+    for text in ["save failed", "read failed"] {
+        app.alert_from(text, "pane:42".into(), source.clone());
+    }
+    app.run_status_item(crate::statusbar::StatusItem::Message, (0, 0));
+    let Mode::Context(menu) = &app.mode else {
+        panic!("notification menu did not open")
+    };
+    for text in ["save failed", "read failed"] {
+        assert!(menu
+            .items
+            .iter()
+            .any(|entry| entry.label.contains("Pane 42:") && entry.label.contains(text)));
+    }
+    assert!(app.notices.history().all(|notice| notice.source == source));
+}
+
+#[test]
+fn read_only_alerts_keep_their_actual_editor_pane_sources() {
+    let mut app = App::new_default();
+    let first = app.focused_id();
+    app.show_in_editor(
+        "editor.open_scratch",
+        vec!["first.diff".into(), "diff".into(), "+first\n".into()],
     );
-    // A short message stays on the status bar alone.
+    app.split_focused(robotou_core::SplitDir::Right).unwrap();
+    let second = app.focused_id();
+    assert_ne!(first, second);
+    app.show_in_editor(
+        "editor.open_scratch",
+        vec!["second.diff".into(), "diff".into(), "+second\n".into()],
+    );
+
+    press(&mut app, KeyCode::Char('X'), KeyModifiers::NONE);
+    app.focus_pane(first);
+    press(&mut app, KeyCode::Char('X'), KeyModifiers::NONE);
+
+    assert_eq!(app.notices.active.len(), 2);
+    let first_label = format!("Pane {}:", first.0);
+    let second_label = format!("Pane {}:", second.0);
+    let first_source = app
+        .notices
+        .active
+        .iter()
+        .find(|notice| notice.source.starts_with(&first_label))
+        .map(|notice| notice.source.clone())
+        .expect("first editor source");
+    let second_source = app
+        .notices
+        .active
+        .iter()
+        .find(|notice| notice.source.starts_with(&second_label))
+        .map(|notice| notice.source.clone())
+        .expect("second editor source");
+    assert_ne!(first_source, second_source);
+    app.run_status_item(crate::statusbar::StatusItem::Message, (0, 0));
+    let Mode::Context(menu) = &app.mode else {
+        panic!("notification menu did not open")
+    };
+    assert!(menu
+        .items
+        .iter()
+        .any(|item| item.label.contains(&first_source)));
+    assert!(menu
+        .items
+        .iter()
+        .any(|item| item.label.contains(&second_source)));
+    app.mode = Mode::Normal;
+
+    press(&mut app, KeyCode::Char('X'), KeyModifiers::NONE);
+    assert_eq!(app.notices.active.len(), 2, "same source is deduplicated");
+    let remaining = app.notices.active[1].id;
+    app.notices.dismiss();
+    assert_eq!(app.notices.active.len(), 1);
+    assert_eq!(app.notices.active[0].id, remaining);
+    assert_eq!(app.notices.history().count(), 2);
+    assert!(app
+        .notices
+        .history()
+        .any(|notice| notice.source == first_source));
+    assert!(app
+        .notices
+        .history()
+        .any(|notice| notice.source == second_source));
+}
+
+#[test]
+fn a_long_notice_stays_at_the_top_with_full_text_in_history() {
+    let mut app = App::new_default();
+    let message = "first line of the answer\nsecond line\nthird";
+    app.notify(message);
     app.notify("saved");
     let (rows, _) = screen_rows(&mut app);
-    assert!(!rows[26].contains("saved") && rows[28].contains("saved"));
+    let top = rows[..9].join("\n");
+    assert!(
+        top.contains("first line of the answer") && top.contains("second line…"),
+        "{top}"
+    );
+    assert!(top.contains("saved"));
+    assert!(!rows[24..].join("\n").contains("first line"));
+    assert!(app.notices.history().any(|n| n.text == message));
 }
 
 #[test]
@@ -7188,6 +7279,40 @@ fn otp_opens_in_a_box_that_esc_closes_and_keeps() {
 }
 
 #[test]
+fn files_keys_and_context_menu_open_project_search_and_replace() {
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
+    for (key, prefix) in [('f', "project find "), ('R', "project replace ")] {
+        for menu in [false, true] {
+            assert_eq!(app.focus, Focus::Dock(DockKind::Files));
+            if menu {
+                app.open_context_menu_by_key();
+                assert!(
+                    matches!(&app.mode, Mode::Context(m) if m.items.iter().any(|item| item.key == key.to_string()))
+                );
+            }
+            let mods = if key == 'R' {
+                KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::NONE
+            };
+            press(&mut app, KeyCode::Char(key), mods);
+            assert_eq!(palette(&app).query(), prefix);
+            let hint = palette(&app).signature.as_deref().unwrap();
+            assert!(
+                hint.contains(if key == 'R' {
+                    "--with new, then press Enter to preview"
+                } else {
+                    "text to find"
+                }),
+                "{hint}"
+            );
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        }
+    }
+}
+
+#[test]
 fn u_in_the_files_panel_uploads_the_file_typed_on_the_command_line() {
     let project = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
@@ -7354,7 +7479,7 @@ fn status_items_are_clickable_and_messages_are_kept() {
     let mut app = App::new_default();
     app.notify("first");
     app.notify("second");
-    assert_eq!(crate::statusbar::kept(&app).len(), 2);
+    assert_eq!(app.notices.history().count(), 2);
     draw(&mut app);
     // The message is an item; a click opens the upward notifications popover, newest first.
     let message = target(&app, StatusItem::Message);
@@ -8622,7 +8747,7 @@ fn app_folder_transfer_conflicts_apply_all_cancel_and_summary_are_exact() {
         let mut app = App::new_with_root(destination.path());
         start(&mut app, source);
         wait_for_conflict(&mut app);
-        press(&mut app, KeyCode::BackTab, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         let status = wait_done(&mut app);
         assert_eq!((status.counts.copied, status.counts.skipped), (1, 1));
@@ -8666,9 +8791,9 @@ fn app_folder_transfer_conflicts_apply_all_cancel_and_summary_are_exact() {
         let mut app = App::new_with_root(destination.path());
         start(&mut app, source);
         wait_for_conflict(&mut app);
-        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        press(&mut app, KeyCode::BackTab, KeyModifiers::NONE);
         press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
-        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        press(&mut app, KeyCode::BackTab, KeyModifiers::NONE);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         let status = wait_done(&mut app);
         assert_eq!((status.counts.copied, status.counts.skipped), (3, 0));
@@ -8749,6 +8874,7 @@ fn app_folder_transfer_conflicts_apply_all_cancel_and_summary_are_exact() {
         let status = wait_done(&mut app);
         assert_eq!(status.counts.not_started, 2);
         app.execute("app.quit", Vec::new()).unwrap();
+        app.answer_confirm(true);
         assert!(app.quit);
     }
 }

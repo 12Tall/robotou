@@ -149,7 +149,7 @@ struct Subscriber {
 /// The screen and the clients showing it, under one lock so a new client's first screen and
 /// the output after it never overlap or leave a gap.
 struct Screen {
-    parser: vt100::Parser,
+    parser: vt100::Parser<crate::agent_screen::AgentScreen>,
     decoder: OscDecoder,
     integration: IntegrationState,
     subscribers: Vec<Subscriber>,
@@ -430,7 +430,12 @@ impl Session {
         drop(pair.slave);
         let writer = pair.master.take_writer().map_err(io::Error::other)?;
         let screen = Arc::new(Mutex::new(Screen {
-            parser: vt100::Parser::new(nonzero(size.rows), nonzero(size.cols), SCROLLBACK),
+            parser: vt100::Parser::new_with_callbacks(
+                nonzero(size.rows),
+                nonzero(size.cols),
+                SCROLLBACK,
+                Default::default(),
+            ),
             decoder: OscDecoder::default(),
             integration: plan
                 .integration
@@ -523,6 +528,7 @@ impl Session {
         id: u64,
         conn: usize,
         integration: bool,
+        agent_checkpoint: bool,
     ) -> (
         Receiver<Out>,
         Arc<AtomicUsize>,
@@ -545,7 +551,7 @@ impl Session {
         let metadata = integration
             .then(|| screen.integration.metadata().cloned())
             .flatten();
-        let mut first = screen.parser.screen().state_formatted().into_bytes();
+        let mut first = crate::agent_screen::snapshot(&screen.parser, agent_checkpoint);
         if let Some(current) = &metadata {
             first.extend(integration_snapshot(current));
         }
@@ -716,6 +722,14 @@ pub fn take_queries<C: vt100::Callbacks>(
     parser: &mut vt100::Parser<C>,
     bytes: &[u8],
 ) -> (Vec<u8>, Vec<u8>) {
+    take_queries_with(parser, bytes, vt100::Parser::process)
+}
+
+fn take_queries_with<C: vt100::Callbacks>(
+    parser: &mut vt100::Parser<C>,
+    bytes: &[u8],
+    feed: impl Fn(&mut vt100::Parser<C>, &[u8]),
+) -> (Vec<u8>, Vec<u8>) {
     let mut shown = Vec::with_capacity(bytes.len());
     let mut answers = Vec::new();
     let mut rest = bytes;
@@ -723,13 +737,13 @@ pub fn take_queries<C: vt100::Callbacks>(
         .windows(CURSOR_QUERY.len())
         .position(|w| w == CURSOR_QUERY)
     {
-        parser.process(&rest[..at]);
+        feed(parser, &rest[..at]);
         shown.extend_from_slice(&rest[..at]);
         let (row, col) = parser.screen().cursor_position();
         answers.extend_from_slice(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
         rest = &rest[at + CURSOR_QUERY.len()..];
     }
-    parser.process(rest);
+    feed(parser, rest);
     shown.extend_from_slice(rest);
     (shown, answers)
 }
@@ -758,7 +772,11 @@ fn read_output(session: Arc<Session>, mut reader: Box<dyn Read + Send>) {
             for part in parts {
                 match part {
                     OscPart::Bytes(bytes) | OscPart::PromptEnd(bytes) => {
-                        let (shown, answer) = take_queries(&mut screen.parser, &bytes);
+                        let (shown, answer) = take_queries_with(
+                            &mut screen.parser,
+                            &bytes,
+                            crate::agent_screen::process,
+                        );
                         answers.extend(answer);
                         if !shown.is_empty() {
                             screen.subscribers.retain(|s| {
@@ -768,7 +786,11 @@ fn read_output(session: Arc<Session>, mut reader: Box<dyn Read + Send>) {
                         }
                     }
                     OscPart::CommandStart(bytes) => {
-                        let (shown, answer) = take_queries(&mut screen.parser, &bytes);
+                        let (shown, answer) = take_queries_with(
+                            &mut screen.parser,
+                            &bytes,
+                            crate::agent_screen::process,
+                        );
                         answers.extend(answer);
                         if !shown.is_empty() {
                             screen.subscribers.retain(|s| {
@@ -829,7 +851,8 @@ fn read_output(session: Arc<Session>, mut reader: Box<dyn Read + Send>) {
         let mut ordinary = Vec::new();
         std::mem::take(&mut screen.decoder).finish(&mut ordinary);
         if !ordinary.is_empty() {
-            let (shown, answers) = take_queries(&mut screen.parser, &ordinary);
+            let (shown, answers) =
+                take_queries_with(&mut screen.parser, &ordinary, crate::agent_screen::process);
             if !answers.is_empty() {
                 drop(screen);
                 session.write_reply(&answers);
@@ -1562,6 +1585,7 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             integration,
             environment,
             subscribe_integration,
+            agent_checkpoint,
             attachment,
         } => {
             let (session, created) = match server.start_session(
@@ -1587,8 +1611,12 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                     "attachment identity is already in use",
                 ));
             }
-            let (rx, pending, snapshot_len, metadata, foreign_sequence) =
-                session.subscribe(subscriber, conn_id(conn), subscribe_integration);
+            let (rx, pending, snapshot_len, metadata, foreign_sequence) = session.subscribe(
+                subscriber,
+                conn_id(conn),
+                subscribe_integration,
+                agent_checkpoint,
+            );
             let window = Arc::new(Window::default());
             let (credit, credits) = std::sync::mpsc::channel();
             {
@@ -2859,7 +2887,12 @@ mod tests {
             queue: queue.clone(),
         }));
         let screen = Arc::new(Mutex::new(Screen {
-            parser: vt100::Parser::new(nonzero(2), nonzero(10), 0),
+            parser: vt100::Parser::new_with_callbacks(
+                nonzero(2),
+                nonzero(10),
+                0,
+                Default::default(),
+            ),
             decoder: OscDecoder::default(),
             integration: IntegrationState::Unavailable,
             subscribers: Vec::new(),
@@ -3240,7 +3273,12 @@ mod tests {
             privacy: Privacy::Eligible,
         })));
         let screen = Screen {
-            parser: vt100::Parser::new(nonzero(2), nonzero(10), 0),
+            parser: vt100::Parser::new_with_callbacks(
+                nonzero(2),
+                nonzero(10),
+                0,
+                Default::default(),
+            ),
             decoder: OscDecoder::default(),
             integration,
             subscribers: Vec::new(),

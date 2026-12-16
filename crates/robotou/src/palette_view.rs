@@ -43,11 +43,10 @@ pub fn area(screen: Rect, lines: usize, signature: bool) -> Rect {
     let width = (u32::from(screen.width) * 4 / 5).clamp(40, 100) as u16;
     let width = width.min(screen.width);
     let wanted = 3 + u16::from(signature) + lines.clamp(1, MAX_LINES) as u16;
-    // Below the tab bar, and never past the hint row.
+    // Below the tab bar, and never over the two-line status or optional hint row.
     let top = screen.y + 1.min(screen.height);
-    let height = wanted
-        .min(screen.height.saturating_sub(2))
-        .max(3.min(screen.height));
+    let available = screen.height.saturating_sub(4);
+    let height = wanted.min(available).max(3.min(available));
     Rect {
         x: screen.x + (screen.width - width) / 2,
         y: top,
@@ -100,12 +99,17 @@ pub fn render(
     let before: String = state.text[..state.cursor].iter().collect();
     let room = width.saturating_sub(prompt.width() + 1).max(1);
     let skip = before.width().saturating_sub(room);
-    let shown = skip_width(&typed, skip);
+    // Slice only the portion left of the caret: scrolling past half a wide
+    // character hides the entire character, not just the requested columns.
+    let visible_before = skip_width(&before, skip);
+    let shown = &typed[before.len() - visible_before.len()..];
     let mut lines = vec![Line::from(vec![
         Span::styled(prompt, Style::default().fg(Color::Cyan)),
         Span::raw(shown),
     ])];
-    let cursor_x = inner.x + (prompt.width() + before.width() - skip) as u16;
+    let cursor_x = inner
+        .x
+        .saturating_add((prompt.width() + visible_before.width()) as u16);
     frame.set_cursor_position((cursor_x.min(inner.right().saturating_sub(1)), inner.y));
     if let Some(signature) = &state.signature {
         lines.push(Line::styled(cut(&format!(" {signature}"), width), dim));
@@ -115,6 +119,10 @@ pub fn render(
     }
     let top = inner.y + lines.len() as u16;
     let visible = inner.bottom().saturating_sub(top) as usize;
+    if visible == 0 {
+        frame.render_widget(Paragraph::new(lines), inner);
+        return (area, Vec::new(), None);
+    }
 
     let at = items
         .iter()
@@ -180,6 +188,9 @@ pub fn render(
 /// Makes `first` the first list line by selecting the last row of that page.
 pub fn set_first_row(state: &mut PaletteState, first: usize, shown: usize) {
     let items = items(state);
+    if items.is_empty() || shown == 0 {
+        return;
+    }
     let line = first
         .saturating_add(shown.saturating_sub(1))
         .min(items.len().saturating_sub(1));
@@ -243,15 +254,79 @@ fn row_line(state: &PaletteState, i: usize, width: usize) -> Line<'static> {
 }
 
 /// `text` without its first `cells` cells.
-fn skip_width(text: &str, cells: usize) -> String {
-    let mut skipped = 0;
-    text.chars()
-        .skip_while(|c| {
-            if skipped >= cells {
-                return false;
+fn skip_width(mut text: &str, mut cells: usize) -> &str {
+    while cells > 0 {
+        let Some(c) = text.chars().next() else { break };
+        cells = cells.saturating_sub(unicode_width::UnicodeWidthChar::width(c).unwrap_or(0));
+        text = &text[c.len_utf8()..];
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_palette_survives_shrinking_to_just_the_input_and_growing_back() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = crate::app::App::new_default();
+        for query in [":", ">does-not-exist-xyz987"] {
+            app.open_palette(query);
+            let crate::modes::Mode::Palette(state) = &mut app.mode else {
+                panic!()
+            };
+            assert!(state.rows.is_empty());
+            for height in [16, 7, 5, 16] {
+                let mut term = Terminal::new(TestBackend::new(40, height)).unwrap();
+                term.draw(|f| {
+                    let (_, targets, bar) = render(f, f.area(), state);
+                    assert!(targets.is_empty() && bar.is_none());
+                })
+                .unwrap();
+                set_first_row(state, 1, 0);
+                assert_eq!(state.text(), query);
             }
-            skipped += unicode_width::UnicodeWidthChar::width(*c).unwrap_or(0);
-            true
-        })
-        .collect()
+        }
+    }
+
+    #[test]
+    fn palette_cursor_follows_the_visible_cjk_prefix() {
+        use ratatui::{backend::TestBackend, Terminal};
+        for width in [39, 40, 41, 53] {
+            let mut term = Terminal::new(TestBackend::new(width, 12)).unwrap();
+            let mut state = PaletteState::with_text(&"中文Aあ".repeat(9));
+            for cursor in 0..=state.text.len() {
+                state.cursor = cursor;
+                state.text.insert(cursor, 'Z');
+                term.draw(|f| {
+                    render(f, f.area(), &state);
+                })
+                .unwrap();
+                let pos = term.get_cursor_position().unwrap();
+                assert_eq!(
+                    term.backend().buffer()[pos].symbol(),
+                    "Z",
+                    "width={width}, cursor={cursor}"
+                );
+                state.text.remove(cursor);
+            }
+        }
+    }
+
+    #[test]
+    fn palette_stays_above_status_and_optional_hint() {
+        let screen = Rect::new(0, 0, 80, 24);
+        let box_area = area(screen, MAX_LINES, true);
+        assert_eq!(box_area.y, 1);
+        assert!(box_area.bottom() <= screen.bottom() - 3);
+    }
+
+    #[test]
+    fn palette_degrades_without_leaving_the_screen() {
+        let screen = Rect::new(4, 7, 20, 3);
+        let box_area = area(screen, MAX_LINES, true);
+        assert!(box_area.right() <= screen.right());
+        assert!(box_area.bottom() <= screen.bottom());
+    }
 }

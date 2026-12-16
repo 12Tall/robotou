@@ -30,9 +30,6 @@ use crate::modes::Mode;
 /// The messages kept for the message item's list.
 pub const MESSAGES_KEPT: usize = 50;
 
-/// Maximum recent messages shown directly in the upward notifications popover.
-const POPOVER_MESSAGES: usize = 8;
-
 /// How often the git item asks git again: on this machine, and on a host.
 const GIT_EVERY: Duration = Duration::from_secs(5);
 const GIT_EVERY_REMOTE: Duration = Duration::from_secs(30);
@@ -66,22 +63,7 @@ pub struct GitPoll {
     asked: Option<Instant>,
 }
 
-/// A message, and when it came.
-pub type Message = (String, Instant);
-
 impl App {
-    /// Keeps `message` for the message list.
-    pub(crate) fn remember_message(&mut self, message: &str) {
-        if message.trim().is_empty() {
-            return;
-        }
-        self.messages
-            .push_back((message.to_string(), Instant::now()));
-        while self.messages.len() > MESSAGES_KEPT {
-            self.messages.pop_front();
-        }
-    }
-
     /// Asks git for the branch every few seconds in the background; returns whether the badge
     /// changed.
     pub(crate) fn poll_git_badge(&mut self) -> bool {
@@ -241,15 +223,21 @@ impl App {
                 let now = Instant::now();
                 let mut items = Vec::new();
                 let mut dimmed = Vec::new();
-                for (message, when_at) in self.messages.iter().rev().take(POPOVER_MESSAGES) {
-                    let ago = now.saturating_duration_since(*when_at).as_secs();
+                let mut pending: Vec<_> = self.notices.active.iter().collect();
+                pending.sort_by_key(|n| (!n.important, std::cmp::Reverse(n.occurred_at)));
+                for notice in pending {
+                    let ago = now.saturating_duration_since(notice.occurred_at).as_secs();
                     let when = if ago < 60 {
                         t!("{n}s ago", n = ago)
                     } else {
                         t!("{n} min ago", n = ago / 60)
                     };
-                    let single = message.replace('\n', " ⏎ ");
-                    let label = format!("{when}  {}", cut_to(&single, 52));
+                    let single = notice.text.replace('\n', " ⏎ ");
+                    let icon = if notice.important { "!" } else { "i" };
+                    // Even an absolute path must leave room for the actual problem.
+                    let origin = cut_to(&notice.source.replace(['\r', '\n'], " "), 22);
+                    let text = cut_to(&single, 49 - origin.width());
+                    let label = format!("{icon} #{}  {origin} — {text}  {when}", notice.id);
                     items.push(entry(label, "messages.show"));
                     dimmed.push(false);
                 }
@@ -283,25 +271,36 @@ impl App {
                 let dimmed = vec![false, !can_restart];
                 self.open_status_menu(tr("Language server").to_string(), items, dimmed, at);
             }
-            StatusItem::Jobs => self.open_jobs_at(Some(at)),
+            StatusItem::Jobs => self.open_jobs(),
             StatusItem::Metrics => self.open_metrics_card(at),
         }
     }
 
-    /// The last messages, newest first, in a scratch editor.
+    /// Pending notices first, followed by the most recently closed cards.
     pub(crate) fn show_messages(&mut self) {
         let now = Instant::now();
         let mut text = String::new();
-        for (message, at) in self.messages.iter().rev() {
-            let ago = now.saturating_duration_since(*at).as_secs();
+        for notice in self.notices.history() {
+            let ago = now.saturating_duration_since(notice.occurred_at).as_secs();
             let when = if ago < 60 {
                 t!("{n}s ago", n = ago)
             } else {
                 t!("{n} min ago", n = ago / 60)
             };
+            let state = match notice.closed_at {
+                None => tr("Pending").to_string(),
+                Some(at) => format!(
+                    "{} {}",
+                    tr("Dismissed"),
+                    t!("{n}s ago", n = now.saturating_duration_since(at).as_secs())
+                ),
+            };
+            let icon = if notice.important { "!" } else { "i" };
             text.push_str(&format!(
-                "{when:>10}  {}\n",
-                message.replace('\n', "\n            ")
+                "{icon} #{}  {when}  {state}  {}\n    {}\n",
+                notice.id,
+                notice.source,
+                notice.text.replace('\n', "\n    ")
             ));
         }
         if text.is_empty() {
@@ -383,35 +382,34 @@ pub(crate) const HOVER_STYLE: Style = Style::new()
     .add_modifier(Modifier::BOLD);
 
 /// Draws the status bar (Row 1 workspace/editor status, Row 2 target-host telemetry when
-/// `area.height >= 2`). Returns whether the message was cut short (so it is shown in full
-/// above) and every clickable item's screen rectangle.
-pub fn render(frame: &mut Frame, area: Rect, app: &App) -> (bool, Vec<(Rect, StatusItem)>) {
+/// `area.height >= 2`). Returns every clickable item's screen rectangle.
+pub fn render(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, StatusItem)> {
     if area.width == 0 || area.height == 0 {
-        return (false, Vec::new());
+        return Vec::new();
     }
     let hovered_at = matches!(app.mode, Mode::Normal)
         .then(|| app.hover.as_ref().map(|h| h.at))
         .flatten();
 
     let row1 = Rect::new(area.x, area.y, area.width, 1);
-    let (cut, mut targets) = render_row1(frame, row1, app, hovered_at);
+    let mut targets = render_row1(frame, row1, app, hovered_at);
 
     if area.height >= 2 {
         let row2 = Rect::new(area.x, area.y + 1, area.width, 1);
         render_row2(frame, row2, app, hovered_at, &mut targets);
     }
 
-    (cut, targets)
+    targets
 }
 
-/// Row 1: workspace, mode, git, problems, transient message or focused tab › pane, jobs, cursor,
+/// Row 1: workspace, mode, git, problems, notification count, focused tab › pane, jobs, cursor,
 /// and language server state.
 fn render_row1(
     frame: &mut Frame,
     area: Rect,
     app: &App,
     hovered_at: Option<(u16, u16)>,
-) -> (bool, Vec<(Rect, StatusItem)>) {
+) -> Vec<(Rect, StatusItem)> {
     let bar = Style::default().fg(Color::Black).bg(Color::Gray);
     let strong = bar.add_modifier(Modifier::BOLD);
     let sep = || Piece {
@@ -434,25 +432,18 @@ fn render_row1(
         });
     }
     let remote = app.remote.status(now);
-    let message_shown = app
-        .status
-        .as_ref()
-        .is_some_and(|(m, _)| remote.as_deref() != Some(m.as_str()));
-    // While a message shows, the connection keeps only its first part, so the message fits.
-    let connection = remote.as_deref().map(|r| {
-        let r = r.trim_start_matches("SSH ");
-        if message_shown {
-            r.split(" · ").next().unwrap_or_default().to_string()
-        } else {
-            r.to_string()
-        }
-    });
+    if let Some(text) = app.notices.badge() {
+        left.push(Piece {
+            text,
+            style: strong.bg(Color::Yellow),
+            item: Some(StatusItem::Message),
+        });
+    }
+    let connection = remote.as_deref().map(|r| r.trim_start_matches("SSH "));
     let place = match (&app.remote.workspace, &connection) {
         (Some(_), Some(status)) => format!(" ⇄ {status} "),
         (Some(ws), None) => format!(" ⇄ {} ", ws.destination),
         (None, Some(status)) => format!(" ⌂ {} · SSH {status} ", tr("local")),
-        // While a message shows, `local` goes so the message has the room.
-        (None, None) if message_shown => " ⌂ ".to_string(),
         (None, None) => format!(" ⌂ {} ", tr("local")),
     };
     let place_width = place.width();
@@ -499,8 +490,7 @@ fn render_row1(
         });
     }
     let (errors, warnings) = app.problem_counts();
-    // No problems and a message: the counts give it their room.
-    if errors + warnings > 0 || !message_shown {
+    if errors + warnings > 0 || area.width >= 48 {
         left.push(sep());
         left.push(Piece {
             text: format!(" ⊘ {errors}  ⚠ {warnings} "),
@@ -549,52 +539,38 @@ fn render_row1(
         });
     }
 
-    // Middle: the message while it lasts, else the tab › pane (· its status).
-    let message = app
-        .status
-        .as_ref()
-        .map(|(m, _)| m.replace('\n', " ⏎ "))
-        .filter(|m| remote.as_deref() != Some(m.as_str()));
-    let mut cut = app.status.as_ref().is_some_and(|(m, _)| m.contains('\n'));
+    // Keep the newest job ahead of the optional cursor and language items.
     let total = area.width as usize;
     let used: usize = left.iter().chain(&right).map(Piece::width).sum();
-    // A notification gets the right side's room before it is truncated.
-    let wanted = message.as_ref().map_or(12, |message| message.width() + 2);
     let mut room = total.saturating_sub(used + 1);
-    while room < wanted && !right.is_empty() {
+    while room < 12
+        && !right.is_empty()
+        && right
+            .last()
+            .is_some_and(|p| p.item != Some(StatusItem::Jobs))
+    {
         right.pop();
         right.pop();
         room = total.saturating_sub(left.iter().chain(&right).map(Piece::width).sum::<usize>() + 1);
     }
-    let middle = match message {
-        Some(message) => {
-            let shown = cut_to(&format!(" {message} "), room.max(1));
-            cut |= shown.ends_with('…');
-            Piece {
-                text: shown,
-                style: Style::default().fg(Color::Black).bg(Color::Yellow),
-                item: Some(StatusItem::Message),
-            }
+    let middle = {
+        let tab = match app.modal {
+            Some(launcher) => tr(launcher.word()).to_string(),
+            None => app.ws.active_tab().name.clone(),
+        };
+        let title = focused.map(|p| p.status_title()).unwrap_or_default();
+        let mut place = format!(" {tab} › {title}");
+        if debug_waiting {
+            place.push_str(" · ");
+            place.push_str(tr("debug waiting"));
+        } else if let (false, Some(status)) = (is_editor, &pane_status) {
+            place.push_str(" · ");
+            place.push_str(status);
         }
-        None => {
-            let tab = match app.modal {
-                Some(launcher) => tr(launcher.word()).to_string(),
-                None => app.ws.active_tab().name.clone(),
-            };
-            let title = focused.map(|p| p.status_title()).unwrap_or_default();
-            let mut place = format!(" {tab} › {title}");
-            if debug_waiting {
-                place.push_str(" · ");
-                place.push_str(tr("debug waiting"));
-            } else if let (false, Some(status)) = (is_editor, &pane_status) {
-                place.push_str(" · ");
-                place.push_str(status);
-            }
-            Piece {
-                text: cut_to(&place, room.max(1)),
-                style: strong,
-                item: None,
-            }
+        Piece {
+            text: cut_to(&place, room),
+            style: strong,
+            item: None,
         }
     };
 
@@ -629,7 +605,7 @@ fn render_row1(
         push(piece, &mut spans, &mut x);
     }
     frame.render_widget(Paragraph::new(Line::from(spans)).style(bar), area);
-    (cut, targets)
+    targets
 }
 
 /// Computes total rendered cell width of metric segments including surrounding padding and ` · `
@@ -776,10 +752,4 @@ fn render_row2(
     }
 
     frame.render_widget(Paragraph::new(Line::from(spans)).style(bar2), area);
-}
-
-/// The kept messages (for tests).
-#[cfg(test)]
-pub fn kept(app: &App) -> &std::collections::VecDeque<Message> {
-    &app.messages
 }

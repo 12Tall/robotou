@@ -17,12 +17,17 @@ mod find_files;
 mod hintbar;
 mod host_metrics;
 mod jobs;
+#[cfg(target_os = "linux")]
+mod live;
+#[cfg(target_os = "linux")]
+mod live_ipc;
 mod logging;
 mod lsp;
 mod mentions;
 mod menubar;
 mod modes;
 mod mouse;
+mod notices;
 mod palette;
 mod palette_view;
 mod panes;
@@ -674,7 +679,26 @@ fn main() -> Result<()> {
     let request = start_request(workspace.as_ref(), opts.session.as_deref());
     // Canonical, as for `robotou .`, so a folder reached through a link has one session.
     let cwd = std::env::current_dir().and_then(std::fs::canonicalize).ok();
-    let start = workspaces::acquire_start(request, &next.session, cwd)?;
+    // Only a bare, non-destructive named launch may join a live workspace. A
+    // peer never reaches startup persistence, terminal restoration or plugins.
+    #[cfg(target_os = "linux")]
+    let request = if workspace.is_none() && opts.session.is_some() && !opts.fresh {
+        workspaces::StartRequest::Join
+    } else {
+        request
+    };
+    let start = match workspaces::acquire_start(request, &next.session, cwd) {
+        Ok(start) => start,
+        #[cfg(target_os = "linux")]
+        Err(err)
+            if request == workspaces::StartRequest::Join && workspaces::is_session_busy(&err) =>
+        {
+            let stream =
+                live::connect(&next.session).map_err(|_| workspaces::with_busy_hint(err))?;
+            return live::run_peer(&next.session, stream);
+        }
+        Err(err) => return Err(err),
+    };
     let mut last_session = workspaces::LastSessionMarker::new(&start);
     // Said once the first workspace is open.
     let mut start_notice = start.notice;

@@ -143,6 +143,12 @@ impl App {
         self.teardown_timeout = timeout;
     }
 
+    /// The input side a shell would resume reading after robotou exits.
+    #[cfg(target_os = "linux")]
+    pub fn shell_input(&self) -> std::fs::File {
+        std::fs::File::open(self._master.tty_name().expect("PTY slave name")).unwrap()
+    }
+
     pub fn contents(&self) -> String {
         self.screen.lock().unwrap().screen().contents()
     }
@@ -185,6 +191,12 @@ impl App {
             "screen still showed {text:?} after {TIMEOUT:?}:\n{}",
             self.contents()
         );
+    }
+
+    pub fn quit(&mut self) {
+        self.send(b"\x1bq");
+        self.wait_for("Quit robotou?");
+        self.send(b"y");
     }
 
     pub fn send(&mut self, bytes: &[u8]) {

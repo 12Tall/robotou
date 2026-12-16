@@ -357,7 +357,9 @@ pub struct MenuItem {
     pub command: CommandId,
 }
 
-/// Requests a pane makes while handling input. The app drains them after the call.
+/// Requests a pane makes while handling input. The app drains them after the call and must
+/// retain the originating pane identity when forwarding user-visible notices, including requests
+/// produced by background ticks.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Ctx {
     requests: Vec<Request>,
@@ -408,8 +410,11 @@ pub enum Request {
         /// Arguments, already split.
         args: Vec<String>,
     },
-    /// Show a notification in the status line.
+    /// Show a temporary notification. The host associates it with the originating pane.
     Notify(String),
+    /// Flag an important problem until the user dismisses it. The host associates it with the
+    /// originating pane rather than whichever pane is focused when the request is drained.
+    Alert(String),
     /// Open a file in the editor.
     OpenFile(PathBuf),
     /// The editor wrote this file to disk at the user's request.
@@ -512,6 +517,11 @@ impl Ctx {
     /// Shows `job` in the status line and the jobs list until it ends.
     pub fn job(&mut self, job: &crate::jobs::Job) {
         self.requests.push(Request::Job(job.watch()));
+    }
+
+    /// Requests an important notification that needs acknowledgment.
+    pub fn alert(&mut self, message: impl Into<String>) {
+        self.requests.push(Request::Alert(message.into()));
     }
 
     /// Requests a notification.
@@ -973,6 +983,24 @@ pub trait Pane {
     fn open_file_edit_epoch(&self, _path: &std::path::Path) -> Option<u64> {
         None
     }
+    /// Shareable local documents, without copying text: (path, buffer identity, epoch, bytes).
+    fn peer_documents(&self) -> Vec<(PathBuf, u64, u64, usize)> {
+        Vec::new()
+    }
+    /// Snapshot this exact open buffer, never an alias that refers to the same file.
+    fn peer_text(&self, _id: u64) -> Option<String> {
+        None
+    }
+    /// Apply a peer's in-memory change without moving focus or saving to disk.
+    fn apply_peer_text(
+        &mut self,
+        _path: &Path,
+        _expected_epoch: u64,
+        _text: &str,
+        _ctx: &mut Ctx,
+    ) -> Option<Result<bool, String>> {
+        None
+    }
     /// Binds an app-issued identity to the unique editor buffer. Existing panes opt out.
     fn bind_web_document(
         &mut self,
@@ -1097,6 +1125,11 @@ pub trait Pane {
     /// its worker owns the kill; otherwise the caller must kill the name separately.
     fn end_host_terminal(&mut self, _session: &str) -> Option<(String, bool)> {
         None
+    }
+    /// Whether there are (resumable terminals, temporary terminals) when leaving the app.
+    /// This is a local snapshot: asking must never wait for a host.
+    fn terminal_exit_options(&self) -> (bool, bool) {
+        (false, false)
     }
     /// The terminal's sub-tabs kept here: `(sub-tab name, session)`.
     fn kept_sessions(&self) -> Vec<(String, String)> {

@@ -13,6 +13,7 @@ use ratatui::text::{Line, Span as TextSpan};
 use ratatui::widgets::{Paragraph, Widget};
 use robotou_core::t;
 use robotou_core::{is_text_field_key, Ctx, Handled};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::buffer::Buffer;
 use crate::search::{to_char_ranges, Matcher};
@@ -47,6 +48,10 @@ pub struct FindState {
     pub matches: Vec<Range<usize>>,
     /// Why the query does not compile, when it is an invalid regex.
     pub error: Option<String>,
+    /// Whether the keyboard-accessible regex error detail is replacing the compact input row.
+    error_detail: bool,
+    /// Horizontal display-column offset in a long regex error detail.
+    error_scroll: usize,
     /// What `matches` was computed for: buffer index, text version, query and regex mode.
     key: Option<(usize, u64, String, bool)>,
 }
@@ -103,8 +108,8 @@ impl FindState {
     fn rows(&self) -> u16 {
         match (self.open, self.replace_mode) {
             (false, _) => 0,
-            (true, false) => 1,
-            (true, true) => 2,
+            (true, false) => 1 + u16::from(self.error.is_some()),
+            (true, true) => 2 + u16::from(self.error.is_some()),
         }
     }
 }
@@ -141,6 +146,10 @@ impl EditorPane {
             Ok(None) => (Vec::new(), None),
             Err(message) => (Vec::new(), Some(message)),
         };
+        if self.find.error != error {
+            self.find.error_detail = false;
+            self.find.error_scroll = 0;
+        }
         self.find.matches = matches;
         self.find.error = error;
         self.find.key = Some(key);
@@ -166,6 +175,8 @@ impl EditorPane {
         self.find.open = true;
         self.find.replace_mode |= replace;
         self.find.field = Field::Find;
+        self.find.error_detail = false;
+        self.find.error_scroll = 0;
         self.find.origin = caret;
         if let Some(text) = prefill.or(selected) {
             self.find.query = text;
@@ -291,6 +302,7 @@ impl EditorPane {
 
     /// Changes the query or the replacement after a typed char or backspace.
     pub(crate) fn edit_field(&mut self, edit: impl FnOnce(&mut String)) {
+        self.find.error_detail = false;
         let field = self.find.field;
         match field {
             Field::Find => {
@@ -308,9 +320,37 @@ impl EditorPane {
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
         let shift = mods.contains(KeyModifiers::SHIFT);
+        if self.find.error_detail {
+            match key.code {
+                KeyCode::Esc | KeyCode::F(1) => self.find.error_detail = false,
+                KeyCode::Left => self.find.error_scroll = self.find.error_scroll.saturating_sub(8),
+                KeyCode::Right => {
+                    let end = self.find.error.as_deref().map_or(0, |error| error.width());
+                    self.find.error_scroll = (self.find.error_scroll + 8).min(end);
+                }
+                KeyCode::Home => self.find.error_scroll = 0,
+                KeyCode::Tab | KeyCode::BackTab => {
+                    self.find.error_detail = false;
+                    if self.find.replace_mode {
+                        self.find.field = match self.find.field {
+                            Field::Find => Field::Replace,
+                            Field::Replace => Field::Find,
+                        };
+                    }
+                }
+                _ if alt || ctrl => return None,
+                _ => {}
+            }
+            return Some(Handled::Yes);
+        }
         let handled = match key.code {
             KeyCode::Esc => {
                 self.find.open = false;
+                Handled::Yes
+            }
+            KeyCode::F(1) if self.find.error.is_some() => {
+                self.find.error_detail = true;
+                self.find.error_scroll = 0;
                 Handled::Yes
             }
             KeyCode::Char('r' | 'R') if alt => {
@@ -427,20 +467,18 @@ impl EditorPane {
         let mut lines: Vec<Line> = Vec::new();
         if self.find.open {
             let focused = |field: Field| self.find.field == field;
-            let mut find_line = vec![
-                TextSpan::styled(format!(" {} ", t!("Find:")), bold),
-                TextSpan::raw(self.find.query.clone()),
-            ];
-            if focused(Field::Find) || !self.find.replace_mode {
-                find_line.push(TextSpan::styled(" ", caret));
-            }
-            find_line.push(TextSpan::raw("   "));
-            if let Some(error) = &self.find.error {
-                find_line.push(TextSpan::styled(
-                    error.clone(),
-                    Style::default().fg(Color::Red),
-                ));
-            } else if !self.find.query.is_empty() {
+            let prompt_rows = u16::from(self.goto.is_some()) + u16::from(self.rename.is_some());
+            let find_rows = area.height.saturating_sub(prompt_rows);
+            let compact_error = find_rows == 1 && self.find.error.is_some();
+            let status = if compact_error {
+                if area.width < 28 {
+                    "! F1".into()
+                } else {
+                    t!("Regex error · F1 details")
+                }
+            } else if self.find.error.is_some() || self.find.query.is_empty() {
+                String::new()
+            } else {
                 let total = self.find.matches.len();
                 let shown = current_index(
                     &self.find.matches,
@@ -448,36 +486,107 @@ impl EditorPane {
                     self.caret_char(),
                 )
                 .map_or(0, |i| i + 1);
-                find_line.push(TextSpan::styled(format!("{shown}/{total}"), bold));
+                format!("{shown}/{total}")
+            };
+            let mut status = status;
+            let hint = if self.find.regex {
+                t!("regex on (Alt+R)   Enter next · Shift+Enter prev · Esc close")
+            } else {
+                t!("regex off (Alt+R)   Enter next · Shift+Enter prev · Esc close")
+            };
+            let label = t!("Find:");
+            if !compact_error
+                && label.width() + self.find.query.width() + hint.width() + status.width() + 9
+                    <= usize::from(area.width)
+            {
+                status = format!("{hint}  {status}");
+            } else if !compact_error && self.find.regex {
+                status = format!(".* {status}");
             }
-            find_line.push(TextSpan::styled(
-                format!(
-                    "   {}",
-                    if self.find.regex {
-                        t!("regex on (Alt+R)   Enter next · Shift+Enter prev · Esc close")
+            let find_line = input_line(
+                label,
+                &self.find.query,
+                focused(Field::Find) || !self.find.replace_mode,
+                &status,
+                usize::from(area.width),
+                bold,
+                caret,
+            );
+            let error_line = self.find.error.as_ref().map(|error| {
+                Line::from(vec![
+                    TextSpan::styled(format!(" {} ", t!("Invalid regex:")), bold),
+                    TextSpan::styled(error.clone(), Style::default().fg(Color::Red)),
+                ])
+            });
+            let replace_line = self.find.replace_mode.then(|| {
+                let hint = t!("Tab switch · Enter replace · Ctrl+Alt+Enter replace all");
+                let label = t!("Replace:");
+                let fits = label.width() + self.find.replacement.width() + hint.width() + 7
+                    <= usize::from(area.width);
+                input_line(
+                    label,
+                    &self.find.replacement,
+                    focused(Field::Replace),
+                    if compact_error {
+                        &status
+                    } else if fits {
+                        &hint
                     } else {
-                        t!("regex off (Alt+R)   Enter next · Shift+Enter prev · Esc close")
+                        ""
+                    },
+                    usize::from(area.width),
+                    bold,
+                    caret,
+                )
+            });
+
+            // F1 temporarily gives the available row to the complete error. Esc returns to the
+            // same field and input; long messages scroll horizontally with Left/Right.
+            if self.find.error_detail {
+                if find_rows > 0 {
+                    if let Some(error) = self.find.error.as_deref() {
+                        lines.push(error_detail_line(
+                            error,
+                            self.find.error_scroll,
+                            usize::from(area.width),
+                            bold,
+                        ));
                     }
-                ),
-                dim,
-            ));
-            lines.push(Line::from(find_line));
-            if self.find.replace_mode {
-                let mut replace_line = vec![
-                    TextSpan::styled(format!(" {} ", t!("Replace:")), bold),
-                    TextSpan::raw(self.find.replacement.clone()),
-                ];
-                if focused(Field::Replace) {
-                    replace_line.push(TextSpan::styled(" ", caret));
                 }
-                replace_line.push(TextSpan::styled(
-                    format!(
-                        "   {}",
-                        t!("Tab switch · Enter replace · Ctrl+Alt+Enter replace all")
-                    ),
-                    dim,
-                ));
-                lines.push(Line::from(replace_line));
+            } else {
+                // When rows are scarce, the focused input wins. With a second row, keep the regex
+                // error independently readable; the inactive input is the first row to be omitted.
+                match find_rows {
+                    0 => {}
+                    1 if self.find.field == Field::Replace => {
+                        if let Some(line) = replace_line {
+                            lines.push(line);
+                        }
+                    }
+                    1 => lines.push(find_line),
+                    2 if self.find.replace_mode && self.find.error.is_some() => {
+                        if self.find.field == Field::Find {
+                            lines.push(find_line);
+                        }
+                        if let Some(line) = error_line {
+                            lines.push(line);
+                        }
+                        if self.find.field == Field::Replace {
+                            if let Some(line) = replace_line {
+                                lines.push(line);
+                            }
+                        }
+                    }
+                    _ => {
+                        lines.push(find_line);
+                        if let Some(line) = error_line {
+                            lines.push(line);
+                        }
+                        if let Some(line) = replace_line {
+                            lines.push(line);
+                        }
+                    }
+                }
             }
         }
         if let Some(text) = &self.goto {
@@ -511,6 +620,126 @@ impl EditorPane {
     pub(crate) fn caret_char(&self) -> usize {
         self.active_buffer().map_or(0, |b| selection_and_caret(b).1)
     }
+}
+
+/// A single-line field whose end and caret remain visible by display columns. `suffix` is kept at
+/// the right (the find match count), independently of input length.
+fn input_line(
+    label: String,
+    text: &str,
+    focused: bool,
+    suffix: &str,
+    width: usize,
+    label_style: Style,
+    caret_style: Style,
+) -> Line<'static> {
+    let full_label = format!(" {label} ");
+    let suffix = if suffix.is_empty() {
+        String::new()
+    } else {
+        let suffix = format!("  {suffix} ");
+        let last_cell = text
+            .chars()
+            .next_back()
+            .and_then(UnicodeWidthChar::width)
+            .unwrap_or(0);
+        let max =
+            width.saturating_sub(usize::from(focused) + last_cell + full_label.width().min(width));
+        tail_by_width(&suffix, max)
+    };
+    let label_room = width.saturating_sub(suffix.width() + usize::from(focused));
+    let label = head_by_width(&full_label, label_room);
+    let room = width.saturating_sub(label.width() + suffix.width() + usize::from(focused));
+    let shown = tail_by_width(text, room);
+    let padding = room.saturating_sub(shown.width());
+    let mut spans = vec![TextSpan::styled(label, label_style), TextSpan::raw(shown)];
+    if focused {
+        spans.push(TextSpan::styled(" ", caret_style));
+    }
+    spans.push(TextSpan::raw(" ".repeat(padding)));
+    spans.push(TextSpan::styled(suffix, label_style));
+    Line::from(spans)
+}
+
+fn error_detail_line(
+    error: &str,
+    scroll: usize,
+    width: usize,
+    label_style: Style,
+) -> Line<'static> {
+    let label = format!(" {} ", t!("Error:"));
+    let hint = format!("  {} ", t!("←/→ · Esc back"));
+    let hint = if width >= hint.width() + label.width() + 10 {
+        hint
+    } else if width >= 27 {
+        format!(" {}", t!("Esc back"))
+    } else {
+        String::new()
+    };
+    let label = if width >= label.width() + hint.width() + 10 {
+        label
+    } else {
+        String::new()
+    };
+    let room = width.saturating_sub(label.width() + hint.width());
+    let message = error.split_whitespace().collect::<Vec<_>>().join(" ");
+    let max_scroll = message.width().saturating_sub(room);
+    let shown = window_by_width(&message, scroll.min(max_scroll), room);
+    let padding = room.saturating_sub(shown.width());
+    Line::from(vec![
+        TextSpan::styled(label, label_style),
+        TextSpan::styled(shown, Style::default().fg(Color::Red)),
+        TextSpan::raw(" ".repeat(padding)),
+        TextSpan::styled(hint, label_style),
+    ])
+}
+
+fn window_by_width(text: &str, start: usize, width: usize) -> String {
+    let mut skipped = 0;
+    let mut used = 0;
+    let mut shown = String::new();
+    for c in text.chars() {
+        let cells = UnicodeWidthChar::width(c).unwrap_or(0);
+        if skipped < start {
+            skipped += cells;
+            continue;
+        }
+        if used + cells > width {
+            break;
+        }
+        used += cells;
+        shown.push(c);
+    }
+    shown
+}
+
+fn head_by_width(text: &str, width: usize) -> String {
+    let mut used = 0;
+    text.chars()
+        .take_while(|c| {
+            let cells = UnicodeWidthChar::width(*c).unwrap_or(0);
+            if used + cells > width {
+                false
+            } else {
+                used += cells;
+                true
+            }
+        })
+        .collect()
+}
+
+fn tail_by_width(text: &str, width: usize) -> String {
+    let mut used = 0;
+    let mut chars = Vec::new();
+    for c in text.chars().rev() {
+        let cells = UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + cells > width {
+            break;
+        }
+        used += cells;
+        chars.push(c);
+    }
+    chars.into_iter().rev().collect()
 }
 
 /// Commands and keys of the editor's find, replace and go-to features, for [`EditorPane::run_command`].
@@ -571,5 +800,24 @@ mod tests {
         assert_eq!(current_index(&matches, None, 3), Some(1));
         assert_eq!(current_index(&matches, None, 10), Some(0), "wraps");
         assert_eq!(current_index(&[], None, 0), None);
+    }
+
+    #[test]
+    fn long_wide_input_keeps_its_end_visible() {
+        assert_eq!(tail_by_width("ab中文cd", 6), "中文cd");
+        assert_eq!(tail_by_width("ab中文cd", 5), "文cd");
+    }
+
+    #[test]
+    fn regex_error_gets_its_own_bar_row() {
+        let mut state = FindState {
+            open: true,
+            ..Default::default()
+        };
+        assert_eq!(state.rows(), 1);
+        state.error = Some("unclosed group".into());
+        assert_eq!(state.rows(), 2);
+        state.replace_mode = true;
+        assert_eq!(state.rows(), 3);
     }
 }

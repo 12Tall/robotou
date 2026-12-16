@@ -81,7 +81,7 @@ pub fn validate_args(args: &[String]) -> Result<(), String> {
                 let mut valid = true;
                 while index < rest.len() {
                     let flag = rest[index].as_str();
-                    if flag == "--robotou-shell-integration" {
+                    if matches!(flag, "--robotou-shell-integration" | "--robotou-pane") {
                         if !seen.insert(flag) {
                             valid = false;
                             break;
@@ -172,6 +172,7 @@ fn run(args: &[String]) -> Result<i32, String> {
                 integration,
                 history_exclude,
                 attachment,
+                rest.iter().any(|arg| arg == "--robotou-pane"),
             ) {
                 Ok(crate::attach::Ending::Exited(code)) => Ok(i32::try_from(code).unwrap_or(1)),
                 Ok(crate::attach::Ending::Detached) => Ok(0),

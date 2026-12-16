@@ -43,7 +43,7 @@ Alt+4 (or Alt+F12) for the terminal. Panes are separated by a line; the focused 
 | Save / load a session | `session save [session]` / `session load <session>` |
 | New / rename / delete a session | `session new <name>` / `session rename <old> <new>` / `session delete <name>` |
 | Remove missing recent folders and their orphaned folder sessions | `workspace prune` |
-| Quit, ending its terminals | Alt+Q (also Ctrl+Shift+Q); Ctrl+Q shows documentation in the editor and goes to the pane elsewhere |
+| Quit and choose whether to keep terminals running | Alt+Q (also Ctrl+Shift+Q); Ctrl+Q shows documentation in the editor and goes to the pane elsewhere |
 | Quit, leaving its terminals running (`robotou` resumes) | `detach` (Ctrl+Alt+D) |
 | Show bindings | Alt+K (`keys`) |
 
@@ -75,6 +75,7 @@ preset = "vscode"   # default: "jetbrains"
 | Go to definition / usages / rename / quick fix / format | F12 / Shift+F12 / F2 / Ctrl+. (or Alt+Enter) / Shift+Alt+F |
 | Hover | Ctrl+K (VS Code's Ctrl+K Ctrl+I: robotou keys are single presses) |
 | Replace / close file / back, forward | Ctrl+H / Ctrl+W / Alt+Left, Alt+Right |
+| Invalid regular expression in the find bar | F1 for the reason, Left/Right to scroll, Esc to return to the same field |
 | Terminal / files / git panel / Problems | Ctrl+` (or Alt+F12) / Ctrl+B or Ctrl+Shift+E / Ctrl+Shift+G / Ctrl+Shift+M |
 | Next / previous problem | F8 / Shift+F8 |
 | New terminal / connect to a host | Alt+Shift+T / Alt+Shift+C |
@@ -109,8 +110,7 @@ active one shrink to their numbers. Older sessions' web, OTP and settings tabs a
 Esc belongs to the focused pane and only cancels: it closes a popup, a search or a selection, and
 in the terminal it goes to the program. It never opens anything.
 
-The bottom of the screen has two rows. The last row is the **status bar**, a row of items you can
-click, as in an IDE:
+The bottom of the screen holds keyboard hints and the **status bar**, with clickable items:
 
 ```
  ⌂ local │  main ⇡1 │ ⊘ 2  ⚠ 5  code › hello.rs                        │ Ln 2, Col 20 │ Rust ✓
@@ -118,21 +118,32 @@ click, as in an IDE:
 
 | Item | Shows | Click |
 | --- | --- | --- |
-| Place | `⌂ local`, or `⇄` and the host with its connection (`deb@dev: connected · Linux …`; while a message shows, only its first part); unsent remote files (`1 not on host`) after it | local: recent workspaces; on a host: ports, terminal on the host, close the remote workspace |
+| Place | `⌂ local`, or `⇄` and the host with its connection (`deb@dev: connected · Linux …`); unsent remote files (`1 not on host`) after it | local: recent workspaces; on a host: ports, terminal on the host, close the remote workspace |
 | Git | the branch, `⇡` commits ahead of its upstream and `⇣` behind; nothing outside a repository (asked every 5 s, 30 s on a host) | the git panel |
 | Problems | `⊘` errors and `⚠` warnings the language servers reported; red when there are errors | Problems |
-| Place in the workspace | `tab › pane`, and the pane's own status for panes other than the editor; a message replaces it, on yellow, while it lasts | the message: the last 50 messages, newest first (`messages`) |
+| Place in the workspace | `tab › pane`, and the pane's own status for panes other than the editor | |
+| Notifications | `i` or `!` and the number of pending notices | pending notices; Alt+M shows these and up to 50 recently closed messages |
 | Cursor | in an editor, `Ln, Col` and the problem under the cursor | go to a line (the palette on `:`) |
 | Language | the file's language and its server: `✓` running, `⟳` starting, `✗` failed | `lsp status` |
 
-While a message shows, `local` and zero problem counts give it their room. When the row is
-narrow the cursor and the language give way first. While the palette, a menu or
+Notifications appear at the top right, not over the bottom rows. Ordinary notices disappear
+after a few seconds. Important alerts such as a failed save stay ahead of successes. Click `×`
+or use Alt+Shift+M to dismiss the first notice. Dismissing a notice does not retry the operation.
+The count opens pending items with a reference number and source. Identical notices from different panes stay separate. Match that number in Alt+M to see the
+full text, source, age and whether the notice was closed. Repeated notices from the same source
+share one card. Pending important alerts stay available even when the recent history fills up.
+When the row is narrow the cursor and the language give way first. While the palette, a menu or
 a picker is open its name shows first, on yellow (`PALETTE`, `MENU`, `PICK HOST`).
 
 The row above it is the **input row**: the keys of what is open, each key in bold cyan before what
 it does. Click a hint to do what its key does. When the row is too narrow, the focused pane's later
-hints are left out; `search` and `all actions` stay. A message too long for the status
-bar, or of several lines, shows in full above the input row for as long as it lasts.
+hints are left out; `search` and `all actions` stay. Use Alt+M for the full text of long notices.
+
+Confirmation boxes start on **Cancel**. Use Tab or the arrow keys to select, Enter to choose,
+and Esc to go back. Page Up, Page Down and the mouse wheel scroll long explanations without
+moving the actions. If a window is too small to review a file operation, enlarge it or press
+Esc to cancel. The command palette opens at the top, editor search stays in its pane,
+and context menus stay near the pointer. On short screens, moving through a menu scrolls it.
 
 The hints follow what is under the cursor. In the editor: with a selection, copy, cut and
 comment; on a problem, quick fix (Alt+Enter, or the key your preset binds) and its message; on a
@@ -366,7 +377,24 @@ another running robotou has the last session open (including one parked behind i
 workspace), a plain `robotou` opens the current folder's session instead, says so in the status
 line, and leaves the last session as the one to start with later. `robotou --fresh` falls back the
 same way and starts that folder's session fresh, leaving the busy last session as it is. A folder
-or `--session` that is open elsewhere is refused. Each refusal ends with a hint.
+that is open elsewhere is refused. A pure `robotou --session NAME` can instead attach to the live
+view described below when supported; other busy-session starts are refused. Each refusal ends with
+a hint.
+
+On Linux, a second process run by the same user with exactly `robotou --session NAME` can attach to
+the first local window's live session when this feature is supported and that original local session
+is still active. It shows and edits the original window's unsaved text. Press F6 for the next
+supported open file; supported files are at most 1 MiB. During a switch, check the target name
+at the bottom. Input waits for the target. If switching fails, queued typing and paste are ignored
+rather than inserted in the wrong file. Esc resumes local editing of the original draft; it does
+not restart synchronization. Save in the original window. Incoming edits
+reset that window's local undo history. Alt+Q leaves only the peer view. Before closing after a
+conflict, refusal, or disconnection, press Alt+Q and choose **Copy draft**. Check that you can paste
+outside robotou before leaving; an internal-only clipboard will not survive exit. Enter on the
+default **Stay** or Esc returns to the draft. If an update check loses its
+connection, the view retries once with the same original window. It never automatically resends
+an edit whose result is unknown. This is a local same-user feature, not multi-device collaboration.
+
 `--session NAME host:path` is also accepted: the named session starts normally, then opens that
 remote folder and follows the window as usual. A direct remote operand without `--session` first
 starts the current local folder's automatic session exactly as `robotou .` does, then performs the
@@ -499,6 +527,10 @@ Resting the pointer on an entry shows its path from the top and its git state.
 
 ### File preview and opening outside
 
+In the files panel press `f` for **Find in files** or `R` for **Replace in files**. Both are
+also on the right-click menu. They search the whole local or remote project, regardless of the
+selected row or marks. Replacement opens a preview before anything is written.
+
 `file preview [path]` opens a read-only text tab. In the files panel, use `p` or the right-click
 menu; without a path, the command previews the file shown by the editor. The tab scrolls, `/`
 finds, `n`/`N` move between matches, `y` copies, `r` converts again, and Esc stops a conversion.
@@ -510,6 +542,10 @@ separate browser window. Markdown and HTML start from the editor's current buffe
 text. Accepted browser edits update that buffer and regenerate the preview; **Refresh** reads the
 current editor text again. Only an explicit save writes the text file, using the same editor
 admission and conflict handling as a TUI save. PDF uses the browser's native viewer.
+
+If the editor changed, **Keep draft for now** (the default) or Esc returns to your browser text.
+Use **Review editor conflict** to reopen the decision. Copy the draft before choosing to reload:
+reloading replaces the browser text. Closing with unreceived changes defaults to **Keep editing**.
 
 Only local resources discovered from the document are copied into its content service and rewritten
 to opaque URLs. The scanner is intentionally bounded and fails closed on syntax it cannot map back
@@ -639,7 +675,7 @@ detaching with unsaved files, opening another workspace over them, closing a pan
 with unsaved text (or a console with an SQL draft), installing, upgrading or removing a host's
 server, and enabling a plugin. The box says what will happen and lists what it touches (files,
 the server's path, what a plugin runs). **Cancel** is chosen at first, so an Enter pressed out of
-habit loses nothing; ← → (or Tab) choose the other button. `y` goes ahead and `n` or Esc cancels;
+habit loses nothing; ← → (or Tab) move between buttons. `y` goes ahead and `n` or Esc cancels;
 a click on a button answers, and a click outside cancels. Pressing the same shortcut again (Alt+Q
 twice) also goes ahead. Deleting in a list (sessions, mail, files) still asks in the list itself.
 
@@ -678,6 +714,14 @@ project's root on the host). Resting the pointer on one says so. `term clear` (t
 menu's clear, `d`) empties the screen and the scrollback and lets the shell show its prompt
 again; not while a full-screen program runs.
 
+For interactive `pi`, `claude`, `codex`, `opencode` and `gemini` commands, the terminal restores
+the pre-agent screen and scrollback when the shell returns. It uses shell prompt markers or,
+without those, recognizes common prompts and bracketed-paste and cursor changes. Wrappers and
+custom prompts without markers may not be recognized. Plain output such as `claude -p` stays.
+If you reattach a robotou pane while a recognized agent is running, an updated server also sends
+the earlier screen and up to 2,000 rows (1 MiB of text) of earlier scrollback. The temporary
+agent screen is discarded on return to the shell, not the agent's own session records.
+
 A terminal sub-tab closes when its shell ends (`exit`, Ctrl+D), or with Alt+W. Closing the last one
 hides the terminal panel; showing it again starts a fresh shell.
 
@@ -700,7 +744,10 @@ With the shells kept:
   them goes on;
 - `robotou` again resumes: the last workspace opens with its shells reattached, and a remote
   workspace that was open opens again, connects and reattaches its terminals on the host;
-- `quit` ends them, here and on the host; closing a sub-tab (Alt+W) ends its shell;
+- `quit` (Alt+Q) asks first. **Keep running** (`k`) is like `detach`. **Close terminals**
+  (`y` or Alt+Q again) ends them here and on the host. Enter defaults to **Cancel**.
+  Temporary terminals cannot be kept; the prompt warns before closing them. Closing a
+  sub-tab (Alt+W) ends its shell;
 - switching to another workspace keeps the one you leave running, for when you come back;
 - a second robotou in the same folder gets shells of its own: a shell another robotou shows is
   never reattached under it.
@@ -1044,7 +1091,7 @@ While a remote workspace is open:
   doubling) and may show `(ended)` while the host is still away; the workspace connection alone
   keeps trying about once a minute. When that connection comes back,
   the sub-tab reattaches once to the same session by itself. `remote terminal` later, even after
-  `detach`, also reattaches to it; `quit` ends it. Typing `exit` in it ends it for good. Sessions an
+  `detach`, also reattaches to it; choosing **Close terminals** when quitting ends it. Typing `exit` in it ends it for good. Sessions an
   older robotou left in tmux on the host are not shown any more: attach to them there by hand
   (`tmux attach`). `remote close` closes the sub-tab and leaves the session running on the host (end
   it with `exit`, in the Sessions tab, or with `robotou server kill <name>` there;
@@ -1323,7 +1370,7 @@ asking (press it again; the database file is untouched). Below, "the SQL pane" i
 | Open the demo database (users, issues, commits; made on first use) | `sql demo` |
 | Show or hide the tree of databases and tables (it takes the focus) | Alt+B / `sql tree` |
 | Move the focus: tree, draft, results | F6 |
-| Request writable mode | `sql writable`, then Enter to confirm or Esc to reject |
+| Request writable mode | `sql writable`, then Tab and Enter to enable; Enter alone or Esc cancels |
 | Reconnect read-only | `sql readonly` |
 | Run the selection, or the statement under the cursor | Ctrl+Enter / `sql run`, or right click / `r` |
 | Run every statement (of the selection, or the draft) in turn | Ctrl+Shift+Enter / `sql run-all`, or right click / `u` |
@@ -1345,7 +1392,7 @@ asking (press it again; the database file is untouched). Below, "the SQL pane" i
 | Data view: edit the selected cell (writable mode) | Enter, F2, a double click or `sql edit-cell` (right click / `e`), type, Enter keeps / Esc drops; `sql null` (right click / `l`) sets NULL |
 | Data view: add a new row | `+` or Insert |
 | Data view: mark the selected row deleted (again: unmark) | Delete |
-| Data view: save the edits (shows the statements first) / drop them | `sql save` or right click / `p`, Enter / `sql discard` |
+| Data view: save the edits (shows the statements first) / drop them | `sql save` or right click / `p`, then Tab and Enter / `sql discard` |
 | Data view: filter (a WHERE expression; empty clears) | `f`, or `sql filter <expression>` |
 | Data view: sort (ascending, descending, off) | `s` (the selected column), a click on a header, or `sql sort [column [asc\|desc]]` |
 | Switch query / results focus | F6 |
@@ -1505,7 +1552,8 @@ bytes, blobs), cannot be edited; use UPDATE in the draft. A row needs its whole 
 rowid) to be edited.
 
 `sql save` (right click / `p`) lists the UPDATE, DELETE and INSERT statements (a new row sets only the
-cells given a value, the others take the column's default); Enter runs them inside
+cells given a value, the others take the column's default). Review with Page Up and Page Down.
+Enter alone cancels and keeps the pending edits; Tab then Enter runs them inside
 `SAVEPOINT robotou_save` … `RELEASE robotou_save`. Each must change exactly one row: if one fails,
 or changes no row because someone else changed or deleted it since the page loaded, everything is
 rolled back to the savepoint, nothing is saved, and the edits stay in the grid. Saved, the page
@@ -1634,6 +1682,15 @@ resolved from `[ui] language` (`en`, `zh-CN`, `ja` or `auto`), including control
 text, Agent chrome and locale-specific dates. Message subjects and bodies, names, addresses,
 attachments and custom folder names remain unchanged.
 
+Web Mail reserves a scrollable notification area below the controls, aligned to the right.
+Errors and unknown outcomes stay ahead of routine updates. **Return to editing** never resends
+mail. **Go to mailbox check** opens a read-only viewer without leaving your draft. Choose a
+folder, check its 50 most recent messages and open a message to read the plain text. Esc or
+**Close** returns without acknowledging the result or changing your attachments. Use **I checked
+the mailbox** separately when ready; this does not retry a send or save. For an uncertain draft
+save, confirm only if you want to keep the edits as a new, unsaved draft. Permanent deletion
+and discarding a draft require a separate choice; Enter on the default or Esc cancels.
+
 At desktop widths the Web window has three independently scrolling columns: an account → folder
 tree, message summaries, and a reader or composer above Mail Agent. Expanding an account only shows
 its folders; choosing a folder changes the active mailbox. Checkboxes and star buttons do not open a
@@ -1663,7 +1720,10 @@ session** button. Activity admission is independent of a slow mailbox request, s
 refresh the ten-minute timer without waiting behind IMAP I/O. Locking hides and clears mailbox,
 search, composer and Agent context before the window reports whether the shared lock was confirmed.
 The privacy surface makes the underlying shell inert, takes keyboard focus, distinguishes a confirmed
-lock from temporary connection loss, and keeps manual connection recovery visible.
+lock from temporary connection loss, and keeps manual connection recovery visible. During a
+brief connection loss, Web Mail can hold the composer in memory for up to one minute. It returns
+only after the same unlocked session is verified; it is not automatically submitted. Locking,
+a different session, a page reload or a longer outage can discard unsaved edits.
 
 Each Web request and approved Agent mutation is bound to the vault generation current when it was
 admitted. Work still queued for the backend is rejected if that generation changes; a write already

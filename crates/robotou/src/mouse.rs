@@ -71,6 +71,12 @@ impl App {
         } else {
             self.hide_tooltip();
         }
+        if ev.kind == MouseEventKind::Down(MouseButton::Left)
+            && matches!(self.mode, Mode::Normal)
+            && self.click_notice(ev.column, ev.row)
+        {
+            return;
+        }
         if matches!(ev.kind, MouseEventKind::Down(_)) {
             self.notify_outside_focused_content(ev);
         }
@@ -96,17 +102,23 @@ impl App {
         {
             return;
         }
-        if ev.kind == MouseEventKind::Down(MouseButton::Left) && self.click_hint(ev) {
-            return;
-        }
         if matches!(self.mode, Mode::Context(_)) {
             match ev.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
-                    // Another menu word opens its menu instead.
-                    match self.hitmap.hit(ev.column, ev.row).cloned() {
-                        Some(Hit::Menu(index)) => self.open_menu(index),
+                    // The drawn menu wins over every control behind it, including another menu
+                    // word and the hint row. A menu word outside the box opens its menu instead.
+                    let in_menu = matches!(&self.mode, Mode::Context(menu) if contains(
+                        menu.area(self.screen),
+                        ev.column,
+                        ev.row
+                    ));
+                    match (in_menu, self.hitmap.hit(ev.column, ev.row).cloned()) {
+                        (false, Some(Hit::Menu(index))) => self.open_menu(index),
                         _ => self.click_in_context_menu(ev),
                     }
+                }
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    self.click_in_context_menu(ev);
                 }
                 // Another right click moves the menu there.
                 MouseEventKind::Down(MouseButton::Right) => {
@@ -115,6 +127,9 @@ impl App {
                 }
                 _ => {}
             }
+            return;
+        }
+        if ev.kind == MouseEventKind::Down(MouseButton::Left) && self.click_hint(ev) {
             return;
         }
         if matches!(self.mode, Mode::Palette(_)) {
@@ -442,7 +457,7 @@ impl App {
             Some(pane) => pane.handle_mouse(local, &mut ctx),
             None => Handled::No,
         };
-        self.process_requests(ctx.take_requests());
+        self.process_pane_requests(id, ctx.take_requests());
         handled
     }
 

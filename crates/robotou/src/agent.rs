@@ -90,7 +90,7 @@ impl App {
         if let Some(pane) = self.panes.get_mut(&self.docks.agent) {
             pane.handle_event(&event, &mut ctx);
         }
-        self.process_requests(ctx.take_requests());
+        self.process_pane_requests(self.docks.agent, ctx.take_requests());
     }
 
     /// Runs an `agent.*` command on the agent dock. `ask` also shows and focuses the dock, and so
@@ -114,7 +114,7 @@ impl App {
             .panes
             .get_mut(&target)
             .is_some_and(|pane| pane.run_command(id, &args, &mut ctx));
-        self.process_requests(ctx.take_requests());
+        self.process_pane_requests(target, ctx.take_requests());
         if !handled {
             bail!(t!("unknown command: {id}", id));
         }

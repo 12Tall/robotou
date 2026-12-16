@@ -8,6 +8,15 @@ use robotou_core::i18n::{catalog, Lang};
 #[doc(hidden)]
 pub const KEYS: &[&str] = &[
     "robotou Mail",
+    "Notifications",
+    "Close",
+    "Close notification: {message}",
+    "Go to mailbox check",
+    "Check mailbox (read-only)",
+    "Back to messages",
+    "Recent messages: {count} of {total}",
+    "Return to editing",
+    "Cancel",
     "Search the current folder...",
     "Search mail...",
     "Search scope",
@@ -117,6 +126,7 @@ pub const KEYS: &[&str] = &[
     "Failed to read attachment \"{name}\": {detail}",
     "Preparing attachments...",
     "Retry failed attachments",
+    "Attachment loading interrupted. Check attachments before continuing.",
     "Remove failed attachments",
     "From account",
     "The account is fixed while editing this saved draft.",
@@ -381,5 +391,37 @@ mod tests {
         assert!(html.contains("state.idleLockTimer = setTimeout(revalidateEstimatedLock"));
         assert!(!html.contains("setTimeout(() => enterConfirmedLock('locked')"));
         assert!(html.contains("narrowWidth.addEventListener('change', applyLowHeightMode)"));
+    }
+
+    #[test]
+    fn web_app_queues_accessible_notifications_and_uses_safe_danger_dialogs() {
+        let html = include_str!("app.html");
+        assert!(
+            html.contains("class=\"notification-stack\" id=\"notificationStack\" role=\"region\"")
+        );
+        assert!(html.contains("item.setAttribute('role', important ? 'alert' : 'status')"));
+        assert!(html.contains("preserveNotificationFocus(stack, focused)"));
+        assert!(html.contains("$('mailCheck').showModal()"));
+        assert!(html.contains("check.operation === state.mutationUnknown"));
+        assert!(html.contains("t('Close notification: {message}', { message: msg })"));
+        assert!(html.contains("dismissNotification(id, true)"));
+        assert!(html.contains("label: t('Go to mailbox check')"));
+        assert!(html.contains("dismiss: false"));
+        assert!(html.contains("composerRecoveryAction()"));
+        assert!(html.contains("attachmentRecoveryAction()"));
+        assert!(html.contains("return composerRecoveryAction('composeRetryAttachmentsBtn')"));
+        assert!(html.contains(".notification-stack { grid-row: 4; justify-self: end"));
+        assert!(html.contains("max-height: min(20dvh, 100px)"));
+        assert!(html.contains("kind === 'success' ? 4000 : 7000"));
+        assert!(html.contains("$('dialogCancelBtn').focus()"));
+        assert!(!html.contains("window.prompt("));
+        assert!(html.contains("event.key === 'Escape'"));
+        assert!(html.contains("document.addEventListener('keydown', trapDialogKeydown, true)"));
+        assert!(html.contains("state.compose !== compose || state.composeSeq !== composeSeq"));
+        assert!(html.contains("const navigationEpoch = ++state.navigationEpoch"));
+        assert!(html.contains("navigationEpoch !== state.navigationEpoch"));
+        assert!(!html.contains("window.confirm(t('Discard unsaved draft"));
+        assert!(!html.contains("window.confirm(t('Permanently delete"));
+        assert!(!html.contains("window.confirm(question)"));
     }
 }

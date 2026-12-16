@@ -1,6 +1,7 @@
 ---
 source: crates/robotou/src/tests.rs
-expression: screen(&mut app)
+assertion_line: 252
+expression: value
 ---
 " File Edit View Go Run Help │  ⚷ OTP   ⛁ DB   ✉ Mail   ⚙ Settings       files   git   term   agent  "
 " files ────── +  +/  ⟳  .* ┐ editor ● ──────────────────────────────────────────────────────────────"
@@ -10,19 +11,19 @@ expression: screen(&mut app)
 " │   ⚑ .gitignore          │                                                                        "
 " │   🗎 README.md           │                                                                        "
 "                           │                                                                        "
-"                           │                                                                        "
-"                           │                                                                        "
-"                           │                                                                        "
 "                  ┌ Quit robotou? ───────────────────────────────────────────────┐                  "
 "                  │ These files have unsaved changes; quitting loses them.       │                  "
 "                  │                                                              │                  "
 "                  │ • confirm_snapshot.txt                                       │                  "
 "                  │                                                              │                  "
-"                  │                                       Cancel    Quit anyway  │                  "
+"                  │                                                              │                  "
+"                  │                                                              │                  "
+"                  │                                                              │                  "
+"                  │                                                              │                  "
+"                  │                                                              │                  "
+"                  │                                                              │                  "
+"                  │                                    Cancel       Quit anyway  │                  "
 "                  └──────────────────────────────────────────────────────────────┘                  "
-"                           │                                                                        "
-"                           │                                                                        "
-"                           │                                                                        "
 "                           │                                                                        "
 "                           │                                                                        "
 "                           │                                                                        "

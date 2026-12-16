@@ -17,7 +17,9 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use ratatui::{
     buffer::Buffer,
-    crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
+    crossterm::event::{
+        KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    },
     layout::Rect,
 };
 use robotou_core::clipboard::{copied_note, Copied};
@@ -85,6 +87,37 @@ struct CellEdit {
     /// The text editing started from, and the text now.
     start: String,
     text: String,
+}
+
+/// Selection, scrolling and mouse targets shared by the two risky SQL decisions.
+#[derive(Default)]
+struct Decision {
+    affirmative: bool,
+    scroll: u16,
+    max_scroll: u16,
+    viewport: u16,
+    area: Rect,
+    cancel: Rect,
+    affirm: Rect,
+}
+
+impl Decision {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn cycle(&mut self) {
+        self.affirmative = self.viewport > 0 && !self.affirmative;
+    }
+
+    fn scroll_by(&mut self, down: bool, step: u16) {
+        let step = step.min(self.viewport);
+        self.scroll = if down {
+            self.scroll.saturating_add(step).min(self.max_scroll)
+        } else {
+            self.scroll.saturating_sub(step)
+        };
+    }
 }
 
 /// `sql save` running: the statements still to send, each with whether it must change
@@ -172,6 +205,7 @@ pub struct SqlPane {
     conns: Vec<Conn>,
     active: usize,
     confirm_write: bool,
+    decision: Decision,
     result: Option<QueryResult>,
     result_content: robotou_core::scrollbar::ScrollContent,
     result_kind: ResultKind,
@@ -322,6 +356,7 @@ impl SqlPane {
             conns,
             active,
             confirm_write: false,
+            decision: Decision::default(),
             result: None,
             result_content: robotou_core::scrollbar::ScrollContent::new(),
             result_kind: ResultKind::Query,
@@ -944,6 +979,7 @@ impl SqlPane {
             bail!(t!("saving needs writable mode: sql writable"));
         }
         self.confirm_save = Some(edits.statements());
+        self.decision.reset();
         Ok(())
     }
 
@@ -2120,7 +2156,10 @@ impl SqlPane {
                 }
                 self.check_no_transaction()?;
                 self.confirm_write = true;
-                self.message = t!("WARNING: writable mode permits permanent database changes. Enter confirms; Esc rejects.");
+                self.decision.reset();
+                self.message =
+                    tr("SQL may permanently change or delete data. Cancellation is not undo.")
+                        .to_string();
                 Ok(())
             }
             "sql.readonly" => self.connect(
@@ -2741,8 +2780,18 @@ impl Pane for SqlPane {
 
     fn popup_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         if self.confirm_write {
+            if key.kind != KeyEventKind::Press {
+                return Handled::Yes;
+            }
             match key.code {
-                KeyCode::Enter => {
+                KeyCode::Esc => {
+                    self.confirm_write = false;
+                    self.decision.reset();
+                    self.message = t!("Writable mode rejected.");
+                }
+                KeyCode::PageDown => self.decision.scroll_by(true, self.decision.viewport),
+                KeyCode::PageUp => self.decision.scroll_by(false, self.decision.viewport),
+                KeyCode::Enter if self.decision.affirmative && self.decision.viewport > 0 => {
                     let result = self.connect(
                         self.conns[self.active]
                             .path
@@ -2753,10 +2802,17 @@ impl Pane for SqlPane {
                     );
                     self.report(result, ctx);
                 }
-                KeyCode::Esc => {
+                KeyCode::Enter => {
                     self.confirm_write = false;
+                    self.decision.reset();
                     self.message = t!("Writable mode rejected.");
                 }
+                KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Tab
+                | KeyCode::BackTab => self.decision.cycle(),
                 _ if is_text_field_key(&key) => {}
                 _ => return Handled::No,
             }
@@ -2798,15 +2854,34 @@ impl Pane for SqlPane {
             return Handled::Yes;
         }
         if self.confirm_save.is_some() {
+            if key.kind != KeyEventKind::Press {
+                return Handled::Yes;
+            }
             match key.code {
-                KeyCode::Enter => {
+                KeyCode::Esc => {
+                    self.confirm_save = None;
+                    self.decision.reset();
+                    self.data_message();
+                }
+                KeyCode::Enter if self.decision.affirmative && self.decision.viewport > 0 => {
                     let result = self.start_save();
                     self.report(result, ctx);
                 }
-                KeyCode::Esc => {
+                KeyCode::Enter => {
                     self.confirm_save = None;
+                    self.decision.reset();
                     self.data_message();
                 }
+                KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Tab
+                | KeyCode::BackTab => self.decision.cycle(),
+                KeyCode::PageDown => self.decision.scroll_by(true, self.decision.viewport),
+                KeyCode::PageUp => self.decision.scroll_by(false, self.decision.viewport),
+                KeyCode::Home => self.decision.scroll = 0,
+                KeyCode::End => self.decision.scroll = self.decision.max_scroll,
                 _ if is_text_field_key(&key) => {}
                 _ => return Handled::No,
             }
@@ -3015,17 +3090,63 @@ impl Pane for SqlPane {
     }
 
     fn handle_mouse(&mut self, mut ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        if self.confirm_write || self.confirm_save.is_some() {
+            match ev.kind {
+                MouseEventKind::ScrollDown => self.decision.scroll_by(true, 3),
+                MouseEventKind::ScrollUp => self.decision.scroll_by(false, 3),
+                MouseEventKind::Down(MouseButton::Left)
+                    if crate::confirm::point_in(self.decision.cancel, ev.column, ev.row) =>
+                {
+                    if self.confirm_write {
+                        self.confirm_write = false;
+                        self.message = t!("Writable mode rejected.");
+                    } else {
+                        self.confirm_save = None;
+                        self.data_message();
+                    }
+                    self.decision.reset();
+                }
+                MouseEventKind::Down(MouseButton::Left)
+                    if crate::confirm::point_in(self.decision.affirm, ev.column, ev.row) =>
+                {
+                    if self.confirm_write {
+                        let result = self.connect(
+                            self.conns[self.active]
+                                .path
+                                .clone()
+                                .expect("confirmation has a path"),
+                            OpenMode::ReadWrite,
+                            false,
+                        );
+                        self.report(result, ctx);
+                    } else {
+                        let result = self.start_save();
+                        self.report(result, ctx);
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Left)
+                    if !crate::confirm::point_in(self.decision.area, ev.column, ev.row) =>
+                {
+                    if self.confirm_write {
+                        self.confirm_write = false;
+                        self.message = t!("Writable mode rejected.");
+                    } else {
+                        self.confirm_save = None;
+                        self.data_message();
+                    }
+                    self.decision.reset();
+                }
+                _ => {}
+            }
+            return Handled::Yes;
+        }
         if let Some(form) = self.wizard.as_mut() {
             if form.mouse(&ev) {
                 return Handled::Yes;
             }
             return Handled::Yes;
         }
-        if self.confirm_write
-            || self.params.is_some()
-            || self.confirm_save.is_some()
-            || self.cell_edit.is_some()
-        {
+        if self.params.is_some() || self.cell_edit.is_some() {
             return Handled::Yes;
         }
         if let Some((column, from, width)) = self.resizing {

@@ -161,6 +161,7 @@
       this.composing = false;
       this.conflict = null;
       this.conflictReturnFocus = null;
+      this.closeDecision = null;
       this.pollTimer = null;
       this.closed = false;
     }
@@ -185,7 +186,12 @@
         dialog: byId('conflict-dialog'), conflictTitle: byId('conflict-title'), conflictDescription: byId('conflict-description'),
         conflictPath: byId('conflict-path'), conflictVersion: byId('conflict-version'), overwrite: byId('conflict-overwrite-button'),
         skip: byId('conflict-skip-button'), cancel: byId('conflict-cancel-button'), fatal: byId('fatal-overlay'),
-        epochActions: byId('epoch-conflict-actions'), epochReload: byId('epoch-reload-button'), epochReapply: byId('epoch-reapply-button'),
+        epochActions: byId('epoch-conflict-actions'), epochReview: byId('epoch-review-button'),
+        epochBackdrop: byId('epoch-conflict-backdrop'), epochDialog: byId('epoch-conflict-dialog'),
+        epochVersion: byId('epoch-conflict-version'), epochDraft: byId('epoch-conflict-draft'), epochCopy: byId('epoch-copy-button'),
+        epochReload: byId('epoch-reload-button'), epochReapply: byId('epoch-reapply-button'), epochDefer: byId('epoch-defer-button'),
+        closeBackdrop: byId('close-confirm-backdrop'), closeDialog: byId('close-confirm-dialog'),
+        closeLeave: byId('close-confirm-leave-button'), closeCancel: byId('close-confirm-cancel-button'),
         fatalTitle: byId('fatal-title'), fatalMessage: byId('fatal-message'), fatalDraft: byId('fatal-draft'), fatalCopy: byId('fatal-copy-button'),
       };
     }
@@ -228,15 +234,22 @@
       this.elements.overwrite.addEventListener('click', () => { void this.resolveConflict('overwrite'); });
       this.elements.skip.addEventListener('click', () => { void this.resolveConflict('skip'); });
       this.elements.cancel.addEventListener('click', () => { void this.resolveConflict('cancel'); });
+      this.elements.epochReview.addEventListener('click', () => this.openEpochConflict());
       this.elements.epochReload.addEventListener('click', () => { void this.resolveEpochConflict('reload'); });
       this.elements.epochReapply.addEventListener('click', () => { void this.resolveEpochConflict('reapply'); });
+      this.elements.epochDefer.addEventListener('click', () => this.deferEpochConflict());
+      this.elements.epochCopy.addEventListener('click', () => { void this.copyTextArea(this.elements.epochDraft); });
+      this.elements.closeLeave.addEventListener('click', () => this.finishCloseConfirmation(true));
+      this.elements.closeCancel.addEventListener('click', () => this.finishCloseConfirmation(false));
       this.elements.fatalCopy.addEventListener('click', () => { void this.copyPreservedDraft(); });
       this.elements.dialog.addEventListener('keydown', event => this.trapDialogFocus(event));
+      this.elements.epochDialog.addEventListener('keydown', event => this.trapEpochDialogFocus(event));
+      this.elements.closeDialog.addEventListener('keydown', event => this.trapCloseDialogFocus(event));
       document.addEventListener('keydown', event => {
         if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's' && !event.altKey) {
           if (this.isEditable()) {
             event.preventDefault();
-            void this.save();
+            if (!this.elements.app.inert) void this.save();
           }
         }
       });
@@ -297,9 +310,12 @@
           this.draftBaseEpoch = this.epoch;
         }
         this.elements.editor.disabled = false;
-        this.elements.save.disabled = Boolean(this.saveUnknown || this.applyUnknown || this.saveInFlight);
+        this.elements.save.disabled = Boolean(this.conflict || this.saveUnknown || this.applyUnknown || this.saveInFlight);
       }
-      if (snapshot.conflict) this.showSaveConflict(snapshot.conflict);
+      if (!snapshot.conflict) this.deferredConflictId = null;
+      if (snapshot.conflict && !this.conflict && snapshot.conflict.id !== this.deferredConflictId) {
+        this.showSaveConflict(snapshot.conflict);
+      }
       if (!staleSnapshot) this.mountPreview(snapshot.viewer);
       this.elements.refresh.disabled = false;
       this.elements.reconnect.hidden = !(this.applyUnknown || this.saveUnknown);
@@ -402,10 +418,67 @@
         tab.setAttribute('aria-selected', String(tab.dataset.mode === mode));
         tab.tabIndex = tab.dataset.mode === mode ? 0 : -1;
       }
-      if (focusPanel) {
-        if (mode === 'source') this.elements.editor.focus();
-        else if (mode === 'preview') this.elements.previewPanel.focus({ preventScroll: true });
+      if (focusPanel) this.restoreViewFocus();
+    }
+
+    canReceiveFocus(target) {
+      if (!target?.isConnected || target === document.body || target === document.documentElement || target.disabled || target.getAttribute?.('aria-disabled') === 'true') return false;
+      for (let node = target; node; node = node.parentElement) {
+        if (node.hidden || node.inert) return false;
+        const style = window.getComputedStyle(node);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
       }
+      return true;
+    }
+
+    hasVisibleIntersection(target) {
+      if (!this.canReceiveFocus(target)) return false;
+      const rect = target.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      let left = Math.max(0, rect.left);
+      let top = Math.max(0, rect.top);
+      let right = Math.min(window.innerWidth, rect.right);
+      let bottom = Math.min(window.innerHeight, rect.bottom);
+      for (let node = target.parentElement; node && right > left && bottom > top; node = node.parentElement) {
+        const style = window.getComputedStyle(node);
+        const clipsX = ['auto', 'scroll', 'hidden', 'clip'].includes(style.overflowX);
+        const clipsY = ['auto', 'scroll', 'hidden', 'clip'].includes(style.overflowY);
+        if (!clipsX && !clipsY) continue;
+        const clip = node.getBoundingClientRect();
+        if (clipsX) {
+          left = Math.max(left, clip.left);
+          right = Math.min(right, clip.right);
+        }
+        if (clipsY) {
+          top = Math.max(top, clip.top);
+          bottom = Math.min(bottom, clip.bottom);
+        }
+      }
+      const requiredWidth = Math.min(rect.width, 24);
+      const requiredHeight = Math.min(rect.height, 24);
+      return right - left >= requiredWidth && bottom - top >= requiredHeight;
+    }
+
+    focusIfAvailable(target) {
+      if (!this.canReceiveFocus(target)) return false;
+      if (!this.hasVisibleIntersection(target)) {
+        try { target.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (_) { target.scrollIntoView(); }
+      }
+      if (!this.hasVisibleIntersection(target)) return false;
+      target.focus();
+      return document.activeElement === target && this.hasVisibleIntersection(target);
+    }
+
+    restoreViewFocus(preferred = null) {
+      if (this.closed || this.elements.app.inert) return false;
+      // The floating status details may cover an otherwise visible editor.
+      if (!this.elements.details.hidden) this.toggleDetails(this.elements.detailsButton, this.elements.details);
+      const mode = this.elements.app.dataset.mode;
+      const viewTargets = mode === 'preview'
+        ? [this.elements.previewPanel, this.elements.previewTab]
+        : [this.elements.editor, mode === 'source' ? this.elements.sourceTab : this.elements.splitTab, this.elements.previewPanel];
+      const candidates = preferred ? [preferred, ...viewTargets] : viewTargets;
+      return candidates.some(target => this.focusIfAvailable(target));
     }
 
     handleTabKeys(event) {
@@ -584,54 +657,94 @@
       this.renderSaveState({ state: 'conflict', message: t('The editor changed. Your browser draft is preserved for review.') });
       this.elements.save.disabled = true;
       this.elements.epochActions.hidden = false;
-      setText(this.elements.details, `Browser draft retained.\nEditor epoch: ${currentEpoch}\nChoose Reload or explicitly Reapply; no automatic overwrite will occur.`);
-      this.elements.details.hidden = false;
-      this.elements.detailsButton.setAttribute('aria-expanded', 'true');
-      this.elements.epochReload.focus();
+      this.openEpochConflict();
+    }
+
+    openEpochConflict() {
+      if (!this.conflict || this.conflict.kind !== 'epoch') return;
+      this.conflictReturnFocus = document.activeElement;
+      setText(this.elements.epochVersion, `${t('Editor version')}: ${this.conflict.currentEpoch}`);
+      setValue(this.elements.epochDraft, this.elements.editor.value);
+      this.elements.app.inert = true;
+      this.elements.epochBackdrop.hidden = false;
+      this.elements.epochDefer.focus();
+    }
+
+    deferEpochConflict() {
+      if (!this.conflict || this.conflict.kind !== 'epoch') return;
+      this.elements.epochBackdrop.hidden = true;
+      this.elements.app.inert = false;
+      this.restoreConflictFocus();
     }
 
     async resolveEpochConflict(action) {
       if (!this.conflict || this.conflict.kind !== 'epoch') return;
       const conflict = this.conflict;
-      this.conflict = null;
-      this.elements.epochActions.hidden = true;
-      if (action === 'reload') {
-        if (conflict.currentText == null) {
-          const snapshot = await this.api.state();
-          setValue(this.elements.editor, typeof snapshot.source === 'string' ? snapshot.source : '');
-          this.epoch = snapshot.epoch;
-        } else {
-          setValue(this.elements.editor, conflict.currentText);
-          this.epoch = conflict.currentEpoch;
+      for (const button of [this.elements.epochReload, this.elements.epochReapply, this.elements.epochDefer]) button.disabled = true;
+      try {
+        if (action === 'reload') {
+          let text = conflict.currentText;
+          let epoch = conflict.currentEpoch;
+          if (text == null) {
+            const snapshot = await this.api.state();
+            text = typeof snapshot.source === 'string' ? snapshot.source : '';
+            epoch = snapshot.epoch;
+          }
+          if (this.closed || this.conflict !== conflict) return;
+          setValue(this.elements.editor, text);
+          this.epoch = epoch;
+          this.lastAcknowledgedText = text;
+          this.acknowledgedSequence = this.editSequence;
+          this.draftBaseEpoch = epoch;
+          this.conflict = null;
+          this.elements.epochBackdrop.hidden = true;
+          this.elements.epochActions.hidden = true;
+          this.renderSaveState({ state: 'unsaved' });
+          this.elements.app.inert = false;
+          this.elements.save.disabled = false;
+          this.restoreViewFocus();
+          return;
         }
-        this.lastAcknowledgedText = this.elements.editor.value;
-        this.acknowledgedSequence = this.editSequence;
-        this.draftBaseEpoch = this.epoch;
-        this.renderSaveState({ state: 'unsaved' });
-        this.elements.save.disabled = false;
-        return;
+        this.conflict = null;
+        this.elements.epochBackdrop.hidden = true;
+        this.elements.epochActions.hidden = true;
+        this.elements.app.inert = false;
+        this.epoch = conflict.currentEpoch;
+        this.draftBaseEpoch = conflict.currentEpoch;
+        this.editSequence += 1;
+        await this.flushApply();
+        if (!this.conflict && !this.closed) {
+          this.elements.save.disabled = Boolean(this.applyUnknown || this.saveUnknown || this.saveInFlight);
+          this.restoreViewFocus();
+        }
+      } catch (error) {
+        this.conflict = conflict;
+        this.elements.epochActions.hidden = false;
+        this.deferEpochConflict();
+        this.handleConnectionError(error, t('The current editor version could not be loaded. Your browser draft is still kept.'));
+      } finally {
+        for (const button of [this.elements.epochReload, this.elements.epochReapply, this.elements.epochDefer]) button.disabled = false;
+        // A reapply can itself encounter a newer epoch while these buttons were disabled.
+        if (!this.closed && !this.elements.epochBackdrop.hidden) this.elements.epochDefer.focus();
       }
-      this.epoch = conflict.currentEpoch;
-      this.draftBaseEpoch = conflict.currentEpoch;
-      this.editSequence += 1;
-      await this.flushApply();
     }
 
     showSaveConflict(conflict, operation = null) {
       if (!isObject(conflict) || !conflict.id) return;
-      this.conflict = { ...conflict, kind: 'save', operation }; 
+      this.conflict = { ...conflict, kind: 'save', operation };
       this.conflictReturnFocus = document.activeElement;
       this.elements.dialog.dataset.conflictKind = 'document-save';
       setText(this.elements.conflictTitle, conflict.title || t('The destination changed'));
       setText(this.elements.conflictDescription, conflict.message || t('Your draft is kept. Overwrite applies only to the displayed document version.'));
       setText(this.elements.conflictPath, conflict.path || this.document.path || 'Current document');
       setText(this.elements.conflictVersion, conflict.observedVersionLabel || String(conflict.observedVersion || 'Unknown version'));
+      this.elements.app.inert = true;
       this.elements.backdrop.hidden = false;
       this.elements.cancel.focus();
     }
 
     async resolveConflict(action) {
-      if (!this.conflict || this.conflict.kind !== 'save') return;
+      if (!this.conflict || this.conflict.kind !== 'save' || this.elements.cancel.disabled) return;
       const conflict = this.conflict;
       const id = operationId(`conflict-${action}`);
       for (const button of [this.elements.overwrite, this.elements.skip, this.elements.cancel]) button.disabled = true;
@@ -653,7 +766,11 @@
           this.renderSaveState({ state: 'unknown', message: t('Conflict action outcome unknown. Check status before retrying.') });
           this.elements.reconnect.hidden = false;
         } else {
-          this.renderSaveState({ state: 'error', message: error.message });
+          // A rejected Cancel must never strand the user behind a disabled editor.
+          // Defer this prompt locally; only an explicit Save may reopen the same one.
+          this.deferredConflictId = conflict.id;
+          this.hideConflict();
+          this.handleConnectionError(error, t('Save failed'));
         }
       } finally {
         for (const button of [this.elements.overwrite, this.elements.skip, this.elements.cancel]) button.disabled = false;
@@ -662,14 +779,40 @@
 
     hideConflict() {
       this.elements.backdrop.hidden = true;
+      this.elements.app.inert = false;
       this.conflict = null;
-      if (this.conflictReturnFocus && this.conflictReturnFocus.isConnected) this.conflictReturnFocus.focus();
+      this.restoreConflictFocus();
+    }
+
+    restoreConflictFocus() {
+      const target = this.conflictReturnFocus;
+      this.conflictReturnFocus = null;
+      this.restoreViewFocus(target);
     }
 
     trapDialogFocus(event) {
       if (event.key === 'Escape') { event.preventDefault(); void this.resolveConflict('cancel'); return; }
+      this.trapFocus(event, [this.elements.cancel, this.elements.skip, this.elements.overwrite]);
+    }
+
+    trapEpochDialogFocus(event) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        if (!this.elements.epochDefer.disabled) this.deferEpochConflict();
+        return;
+      }
+      this.trapFocus(event, [this.elements.epochDraft, this.elements.epochDefer, this.elements.epochCopy, this.elements.epochReapply, this.elements.epochReload]);
+    }
+
+    trapCloseDialogFocus(event) {
+      if (event.key === 'Escape') { event.preventDefault(); this.finishCloseConfirmation(false); return; }
+      this.trapFocus(event, [this.elements.closeCancel, this.elements.closeLeave]);
+    }
+
+    trapFocus(event, candidates) {
       if (event.key !== 'Tab') return;
-      const controls = [this.elements.overwrite, this.elements.skip, this.elements.cancel].filter(button => !button.disabled);
+      const controls = candidates.filter(control => this.canReceiveFocus(control));
+      if (!controls.length) { event.preventDefault(); return; }
       const index = controls.indexOf(document.activeElement);
       if (event.shiftKey && index <= 0) { event.preventDefault(); controls[controls.length - 1].focus(); }
       else if (!event.shiftKey && index === controls.length - 1) { event.preventDefault(); controls[0].focus(); }
@@ -780,14 +923,20 @@
       try { await navigator.clipboard.writeText(this.elements.fatalDraft.value); } catch (_) { /* Selection remains available for keyboard copy. */ }
     }
 
+    async copyTextArea(textarea) {
+      textarea.focus();
+      textarea.select();
+      try { await navigator.clipboard.writeText(textarea.value); } catch (_) { /* Selection remains available for keyboard copy. */ }
+    }
+
     schedulePoll() {
       clearTimeout(this.pollTimer);
       if (this.closed) return;
       this.pollTimer = window.setTimeout(async () => {
         try {
-          if (!this.saveInFlight) {
+          if (!this.saveInFlight && !this.elements.app.inert) {
             const snapshot = await this.api.state();
-            this.loadSnapshot(snapshot);
+            if (!this.closed && !this.elements.app.inert) this.loadSnapshot(snapshot);
           }
         } catch (error) {
           this.handleConnectionError(error, 'The local preview service is unavailable.');
@@ -797,18 +946,38 @@
       }, POLL_DELAY_MS);
     }
 
+    requestCloseConfirmation() {
+      if (this.closeDecision) return this.closeDecision.promise;
+      let resolveDecision;
+      const promise = new Promise(resolve => { resolveDecision = resolve; });
+      const returnFocus = this.canReceiveFocus(document.activeElement) ? document.activeElement : this.elements.close;
+      this.closeDecision = { promise, resolve: resolveDecision, returnFocus };
+      this.elements.app.inert = true;
+      this.elements.closeBackdrop.hidden = false;
+      this.elements.closeCancel.focus();
+      return promise;
+    }
+
+    finishCloseConfirmation(leave) {
+      if (!this.closeDecision) return;
+      const decision = this.closeDecision;
+      this.closeDecision = null;
+      this.elements.closeBackdrop.hidden = true;
+      this.elements.app.inert = false;
+      decision.resolve(leave);
+      if (!leave) this.restoreViewFocus(decision.returnFocus);
+    }
+
     async close() {
-      if (this.closed) return;
+      if (this.closed || this.closeDecision || this.elements.app.inert) return;
       if (this.hasLocalDraft()) await this.flushApply();
-      if (this.hasUnacknowledgedDraft()) {
-        const leave = window.confirm('Leave with an unreceived draft? It may be lost. Copy it before closing if needed.');
-        if (!leave) { this.elements.editor.focus(); return; }
-      }
+      if (this.closed || this.closeDecision || this.elements.app.inert) return;
+      if (this.hasUnacknowledgedDraft() && !(await this.requestCloseConfirmation())) return;
       this.closed = true;
       clearTimeout(this.pollTimer);
       try { if (this.document) await this.api.close(this.document.id); } catch (_) { /* Lease expiry remains the server fallback. */ }
       window.close();
-      setText(this.elements.draftStatus, 'Preview session closed.');
+      setText(this.elements.draftStatus, t('Preview session closed.'));
     }
 
     isEditable() {

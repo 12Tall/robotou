@@ -377,7 +377,9 @@ fn ctrl_q_in_the_editor_shows_hover_and_ctrl_shift_q_quits() {
         KeyCode::Char('q'),
         KeyModifiers::CONTROL | KeyModifiers::SHIFT,
     );
-    assert!(s.app.quit, "Ctrl+Shift+Q quits");
+    assert!(crate::confirm::asked(&s.app).contains("Quit robotou?"));
+    s.press(KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(s.app.quit, "Ctrl+Shift+Q quits after confirmation");
 }
 
 #[test]

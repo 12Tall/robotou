@@ -662,9 +662,13 @@ impl App {
             // one that takes none are still a search (`split right`).
             if past_name && !longer && (spec.args.is_some() || spec.raw) {
                 let name = words[..used].join(" ");
-                st.signature = Some(match &spec.args {
-                    Some(args) => format!("{name} {args}  {}", tr(&spec.title)),
-                    None => format!("{name}  {}", tr(&spec.title)),
+                st.signature = Some(match (spec.id.as_str(), &spec.args) {
+                    ("project.find", _) => t!("Type the text to find and press Enter."),
+                    ("project.replace", _) => {
+                        t!("Type old --with new, then press Enter to preview.")
+                    }
+                    (_, Some(args)) => format!("{name} {args}  {}", tr(&spec.title)),
+                    (_, None) => format!("{name}  {}", tr(&spec.title)),
                 });
                 let id = spec.id.0.clone();
                 self.value_rows(st, &id, query, used);

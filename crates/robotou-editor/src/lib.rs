@@ -269,6 +269,18 @@ impl EditorPane {
         pane
     }
 
+    /// Update a standalone draft in place without adopting another editor's view.
+    pub fn sync_draft(&mut self, text: &str) -> Result<bool, buffer::EditRefused> {
+        let buf = self
+            .buffers
+            .get_mut(self.active)
+            .ok_or(buffer::EditRefused)?;
+        if !self.embedded || buf.path.is_some() {
+            return Err(buffer::EditRefused);
+        }
+        buf.apply_peer_text(text)
+    }
+
     /// True when the active buffer is read-only.
     fn active_read_only(&self) -> bool {
         self.active_buffer().is_some_and(|b| b.read_only)
@@ -709,7 +721,7 @@ impl EditorPane {
                     ctx.file_saved(path.clone());
                     self.request_marks(&path);
                 }
-                Err(err) => ctx.notify(t!("save failed: {err}", err)),
+                Err(err) => ctx.alert(t!("save failed: {err}", err)),
             },
         }
     }
@@ -1244,7 +1256,14 @@ impl Pane for EditorPane {
             height: area.height - strip_height,
             ..area
         };
-        let bar = self.bar_rows().min(area.height.saturating_sub(1));
+        let wanted_bar = self.bar_rows();
+        let bar = if wanted_bar > area.height.saturating_sub(1) {
+            // In a short pane, do not preserve a text row at the cost of hiding the active
+            // find/replace field. The bar remains clipped to this pane's own rectangle.
+            wanted_bar.min(area.height)
+        } else {
+            wanted_bar
+        };
         let bar_area = Rect {
             height: bar,
             ..area
@@ -1711,6 +1730,84 @@ impl Pane for EditorPane {
             .map(Buffer::edit_epoch)
     }
 
+    fn peer_documents(&self) -> Vec<(PathBuf, u64, u64, usize)> {
+        self.buffers
+            .iter()
+            .filter(|b| !b.read_only && !b.remote_copy)
+            .filter_map(|b| {
+                Some((
+                    b.path.clone()?,
+                    b.identity(),
+                    b.edit_epoch(),
+                    b.rope.len_bytes(),
+                ))
+            })
+            .collect()
+    }
+
+    fn peer_text(&self, id: u64) -> Option<String> {
+        self.buffers
+            .iter()
+            .find(|b| b.identity() == id && b.path.is_some() && !b.remote_copy && !b.read_only)
+            .map(|b| b.rope.to_string())
+    }
+
+    fn apply_peer_text(
+        &mut self,
+        path: &std::path::Path,
+        expected_epoch: u64,
+        text: &str,
+        ctx: &mut robotou_core::Ctx,
+    ) -> Option<Result<bool, String>> {
+        let mut matches = self
+            .buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, buffer)| buffer.path.as_deref() == Some(path));
+        let (index, _) = matches.next()?;
+        if matches.next().is_some() {
+            return Some(Err(t!(
+                "more than one editor buffer is open at this exact path"
+            )));
+        }
+        if text.len() as u64 > buffer::MAX_FILE_BYTES {
+            return Some(Err(t!(
+                "peer text is larger than the {limit} byte editor limit",
+                limit = buffer::MAX_FILE_BYTES
+            )));
+        }
+        let buffer = &self.buffers[index];
+        if buffer.read_only {
+            return Some(Err(t!("cannot apply peer text to a read-only buffer")));
+        }
+        let actual_epoch = buffer.edit_epoch();
+        if actual_epoch != expected_epoch {
+            return Some(Err(t!(
+                "stale peer text: expected edit epoch {expected_epoch}, current epoch is {actual_epoch}",
+                expected_epoch,
+                actual_epoch
+            )));
+        }
+        let changed = match self.buffers[index].apply_peer_text(text) {
+            Ok(changed) => changed,
+            Err(_) => {
+                return Some(Err(t!(
+                    "file publication is finishing; peer edit was refused"
+                )))
+            }
+        };
+        if changed {
+            if index == self.active {
+                self.close_popups();
+                self.hover = None;
+                self.pointer_hover = None;
+                self.snippet = None;
+            }
+            self.flush_lsp(ctx);
+        }
+        Some(Ok(changed))
+    }
+
     fn bind_web_document(
         &mut self,
         document: robotou_core::web_edit::DocumentRef,
@@ -2059,6 +2156,90 @@ mod tests {
         pane.reload(&path).unwrap();
         pane.insert_text("x");
         assert!(gate.admit(&path).is_none());
+    }
+
+    #[test]
+    fn saving_a_peer_change_preserves_an_external_edit_and_the_unsaved_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("peer_disk_conflict.txt");
+        std::fs::write(&file, "original\n").unwrap();
+        let mut pane = EditorPane::with_clipboard(Clipboard::internal_only());
+        pane.open(&file).unwrap();
+        let (_, id, epoch, _) = pane.peer_documents().pop().unwrap();
+        let applied = pane.apply_peer_text(&file, epoch, "协作草稿\n", &mut Ctx::new());
+        assert_eq!(applied, Some(Ok(true)));
+        std::fs::write(&file, "external\n").unwrap();
+        let refused = said(&mut pane, "editor.save");
+        assert!(refused.contains("editor overwrite"), "{refused}");
+        assert!(!refused.contains("FileSaved"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "external\n");
+        assert_eq!(pane.peer_text(id).as_deref(), Some("协作草稿\n"));
+        assert!(pane.active_buffer().unwrap().dirty());
+    }
+
+    #[test]
+    fn peer_text_targets_only_the_exact_open_buffer_and_checks_epoch() {
+        let path = PathBuf::from("/peer/exact.txt");
+        let mut pane = EditorPane::new();
+        pane.buffers
+            .push(Buffer::from_text(Some(path.clone()), "one"));
+        pane.buffers.push(Buffer::from_text(
+            Some(PathBuf::from("/peer/other.txt")),
+            "other",
+        ));
+        pane.active = 1;
+        let epoch = pane.buffers[0].edit_epoch();
+        assert_eq!(
+            pane.apply_peer_text(&path, epoch, "two", &mut Ctx::new()),
+            Some(Ok(true))
+        );
+        assert_eq!(pane.buffers[0].rope.to_string(), "two");
+        assert_eq!(pane.active, 1, "peer updates do not focus their buffer");
+        assert!(pane
+            .apply_peer_text(&path, epoch, "stale", &mut Ctx::new())
+            .unwrap()
+            .unwrap_err()
+            .contains("stale"));
+        assert_eq!(
+            pane.apply_peer_text(Path::new("/peer/missing.txt"), 0, "x", &mut Ctx::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn peer_text_rejects_read_only_ambiguous_and_unadmitted_buffers() {
+        let path = PathBuf::from("/peer/a.txt");
+        let mut pane = EditorPane::new();
+        let mut read_only = Buffer::from_text(Some(path.clone()), "one");
+        read_only.read_only = true;
+        pane.buffers.push(read_only);
+        assert!(pane
+            .apply_peer_text(&path, 0, "two", &mut Ctx::new())
+            .unwrap()
+            .unwrap_err()
+            .contains("read-only"));
+
+        pane.buffers[0].read_only = false;
+        pane.buffers
+            .push(Buffer::from_text(Some(path.clone()), "duplicate"));
+        assert!(pane
+            .apply_peer_text(&path, 0, "two", &mut Ctx::new())
+            .unwrap()
+            .unwrap_err()
+            .contains("more than one"));
+
+        pane.buffers.pop();
+        let hook = robotou_core::DirtyPathHook::new_checked_normalized(
+            |path| path.to_path_buf(),
+            |_path, dirty| !dirty,
+        );
+        pane.buffers[0].set_dirty_path_hook(Some(hook));
+        assert!(pane
+            .apply_peer_text(&path, 0, "two", &mut Ctx::new())
+            .unwrap()
+            .unwrap_err()
+            .contains("refused"));
+        assert_eq!(pane.buffers[0].rope.to_string(), "one");
     }
 
     #[test]
@@ -3301,6 +3482,142 @@ mod find_tests {
             .to_string();
         assert!(bar.contains("2/3"), "{bar}");
         assert!(bar.contains("Esc close"), "{bar}");
+    }
+
+    #[test]
+    fn short_find_replace_keeps_tab_focused_cjk_tail_and_regex_error_visible() {
+        let file = Scratch::file("short-find.txt", "anything\n");
+        let mut pane = pane_on(&file.0);
+        command(&mut pane, "editor.replace", &[]);
+        type_into(&mut pane, "(");
+        press(&mut pane, KeyCode::Char('r'), KeyModifiers::ALT);
+        assert!(pane.find.error.is_some());
+
+        // Three total rows leave two below the tab strip. The focused find field and its
+        // independently readable error win over the inactive replacement field.
+        let screen = render(&mut pane, 32, 3);
+        let text = screen_text(&screen);
+        assert!(
+            text.lines().nth(1).unwrap_or_default().contains("Find:"),
+            "{text}"
+        );
+        assert!(text.contains("Invalid regex:"), "{text}");
+
+        press(&mut pane, KeyCode::Tab, KeyModifiers::NONE);
+        type_into(&mut pane, "前缀很长的中文替换尾部");
+        assert_eq!(pane.find.field, find::Field::Replace);
+        let screen = render(&mut pane, 32, 3);
+        let text = screen_text(&screen);
+        let mut visible_symbols = String::new();
+        for y in 0..screen.area.height {
+            for x in 0..screen.area.width {
+                let symbol = screen[(x, y)].symbol();
+                if !symbol.trim().is_empty() {
+                    visible_symbols.push_str(symbol);
+                }
+            }
+        }
+        assert!(text.contains("Invalid regex:"), "{text}");
+        assert!(
+            text.lines().nth(2).unwrap_or_default().contains("Replace:"),
+            "{text}"
+        );
+        assert!(visible_symbols.contains("替换尾部"), "{visible_symbols}");
+
+        // Four total rows can show both fields and the independent error without spilling out of
+        // the pane.
+        let text = screen_text(&render(&mut pane, 32, 4));
+        assert!(
+            text.lines().nth(1).unwrap_or_default().contains("Find:"),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .nth(2)
+                .unwrap_or_default()
+                .contains("Invalid regex:"),
+            "{text}"
+        );
+        assert!(
+            text.lines().nth(3).unwrap_or_default().contains("Replace:"),
+            "{text}"
+        );
+
+        // With only one row below the strip, Tab still lands on a visible field; the compact
+        // indicator advertises the keyboard-accessible detail without clipping the input tail.
+        let screen = render(&mut pane, 32, 2);
+        let text = screen_text(&screen);
+        let row = text.lines().nth(1).unwrap_or_default();
+        assert!(row.contains("Replace:"), "{text}");
+        assert!(row.contains("F1 details"), "{text}");
+        press(&mut pane, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(pane.find.field, find::Field::Find);
+        let text = screen_text(&render(&mut pane, 32, 2));
+        let row = text.lines().nth(1).unwrap_or_default();
+        assert!(row.contains("Find:"), "{text}");
+        assert!(row.contains("F1 details"), "{text}");
+    }
+
+    #[test]
+    fn compact_regex_error_detail_scrolls_and_restores_focus_and_inputs() {
+        let file = Scratch::file("compact-error.txt", "anything\n");
+        let mut pane = pane_on(&file.0);
+        command(&mut pane, "editor.replace", &[]);
+        type_into(&mut pane, "(");
+        press(&mut pane, KeyCode::Char('r'), KeyModifiers::ALT);
+        press(&mut pane, KeyCode::Tab, KeyModifiers::NONE);
+        type_into(&mut pane, "前缀很长的中文替换尾部");
+        let query = pane.find.query.clone();
+        let replacement = pane.find.replacement.clone();
+
+        // F1 travels through the pane's real popup routing and replaces the sole bar row with
+        // the concrete error. Arrow keys expose the end of a long diagnostic.
+        press(&mut pane, KeyCode::F(1), KeyModifiers::NONE);
+        let first = screen_text(&render(&mut pane, 32, 2));
+        assert!(first.contains("Error:"), "{first}");
+        assert!(first.contains("Esc back"), "{first}");
+        for _ in 0..20 {
+            press(&mut pane, KeyCode::Right, KeyModifiers::NONE);
+        }
+        let first_end = screen_text(&render(&mut pane, 32, 2));
+        assert!(first_end.contains("unclosed group"), "{first_end}");
+
+        press(&mut pane, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(pane.find.open, "Esc leaves the find bar open");
+        assert_eq!(pane.find.field, find::Field::Replace);
+        assert_eq!(pane.find.query, query);
+        assert_eq!(pane.find.replacement, replacement);
+        let restored = screen_text(&render(&mut pane, 32, 2));
+        assert!(restored.contains("Replace:"), "{restored}");
+        assert!(
+            restored.contains('部'),
+            "the replacement tail stays visible: {restored}"
+        );
+
+        // Tab from detail returns to the inputs and switches fields. A second invalid regex has
+        // a different scrollable reason at the same two-row pane height.
+        press(&mut pane, KeyCode::F(1), KeyModifiers::NONE);
+        press(&mut pane, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(pane.find.field, find::Field::Find);
+        press(&mut pane, KeyCode::Backspace, KeyModifiers::NONE);
+        type_into(&mut pane, "[");
+        press(&mut pane, KeyCode::F(1), KeyModifiers::NONE);
+        for _ in 0..20 {
+            press(&mut pane, KeyCode::Right, KeyModifiers::NONE);
+        }
+        let second_end = screen_text(&render(&mut pane, 32, 2));
+        assert!(second_end.contains("class"), "{second_end}");
+        press(&mut pane, KeyCode::Home, KeyModifiers::NONE);
+        let second_start = screen_text(&render(&mut pane, 32, 2));
+        assert!(second_start.contains("unclosed"), "{second_start}");
+        assert_ne!(second_start, second_end, "a long diagnostic should scroll");
+        assert_ne!(
+            first_end, second_end,
+            "different regex reasons must be discoverable"
+        );
+        press(&mut pane, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(pane.find.field, find::Field::Find);
+        assert_eq!(pane.find.query, "[");
     }
 
     #[test]

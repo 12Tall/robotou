@@ -694,6 +694,7 @@ fn opening_ops_are_refused_before_wire_and_legacy_opening_order_remains() {
         attachment: None,
         integration: None,
         subscribe_integration: false,
+        agent_checkpoint: false,
     };
     let error = client
         .request_deadline(attach, clock.now() + Duration::from_secs(2))
@@ -1150,6 +1151,7 @@ fn successful_unconsumed_results_fill_live_capacity_and_redact_payloads() {
                 attachment: None,
                 integration: None,
                 subscribe_integration: false,
+                agent_checkpoint: false,
             },
             clock.now() + Duration::from_secs(20),
         )

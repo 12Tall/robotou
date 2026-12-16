@@ -3,30 +3,30 @@
 //! touches; Cancel is chosen at first, so Enter alone never does harm.
 
 use ratatui::crossterm::event::{
-    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::layout::Rect;
+use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use robotou_core::i18n::tr;
-use robotou_core::{t, Confirm, CONFIRMED};
+use robotou_core::{Confirm, CONFIRMED};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 use crate::modes::Mode;
 use crate::workspaces::Switch;
 
-/// Items listed before "and N more".
-const MAX_ITEMS: usize = 8;
 const WIDTH: u16 = 64;
+const MAX_HEIGHT: u16 = 13;
+const BUTTON_GAP: u16 = 2;
 
-/// Shared visual and placement helpers for modal decision boxes. Transfer conflicts reuse these
-/// without changing the existing boolean confirmation contract.
-pub(crate) fn dialog_area(screen: Rect, wanted_width: u16, wanted_height: u16) -> Rect {
-    let width = screen.width.min(wanted_width);
-    let height = screen.height.min(wanted_height);
+/// Keep title and actions on the same rows when the explanation, locale or item count changes.
+/// Extra content scrolls inside the frame instead of moving it.
+pub(crate) fn dialog_area(screen: Rect) -> Rect {
+    let width = screen.width.min(WIDTH);
+    let height = screen.height.min(MAX_HEIGHT);
     Rect {
         x: screen.x + screen.width.saturating_sub(width) / 2,
         y: screen.y + screen.height.saturating_sub(height) / 2,
@@ -48,6 +48,37 @@ pub(crate) fn dialog_block(title: String, informational: bool) -> Block<'static>
         ))
 }
 
+// Keep at least two readable lines for context. In the fallback there is
+// exactly one actionable row: Esc/Cancel, even if the title itself won't fit.
+pub(crate) fn readable(body: Rect) -> bool {
+    body.width >= 12 && body.height >= 2
+}
+
+pub(crate) fn cancel_row(area: Rect) -> Rect {
+    Rect::new(
+        area.x,
+        area.bottom().saturating_sub(1),
+        area.width,
+        area.height.min(1),
+    )
+}
+
+pub(crate) fn render_too_small(frame: &mut Frame, area: Rect) {
+    let row = cancel_row(area);
+    let message = Rect {
+        height: area.height.saturating_sub(1),
+        ..area
+    };
+    frame.render_widget(
+        Paragraph::new(tr("Enlarge the window to review")).wrap(Wrap { trim: false }),
+        message,
+    );
+    frame.render_widget(
+        Paragraph::new(format!("Esc  {}", tr("Cancel"))).style(selected_style()),
+        row,
+    );
+}
+
 pub(crate) fn selected_style() -> Style {
     Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
 }
@@ -59,15 +90,72 @@ pub(crate) fn point_in(rect: Rect, column: u16, row: u16) -> bool {
         && row < rect.y.saturating_add(rect.height)
 }
 
+/// Lay out a semantic action sequence with equal-width buttons. It is right aligned when it fits
+/// on one row and stacked in the same order when it does not.
+pub(crate) fn decision_layout<T: Copy>(
+    inner: Rect,
+    labels: &[(T, String)],
+) -> (Vec<(T, String, Rect)>, u16) {
+    if labels.is_empty() || inner.width == 0 || inner.height == 0 {
+        return (Vec::new(), 0);
+    }
+    let width = labels
+        .iter()
+        .map(|(_, label)| label.width() as u16 + 2)
+        .max()
+        .unwrap_or(1)
+        .min(inner.width);
+    let horizontal = width
+        .saturating_mul(labels.len() as u16)
+        .saturating_add(BUTTON_GAP.saturating_mul(labels.len().saturating_sub(1) as u16))
+        <= inner.width;
+    let rows = if horizontal { 1 } else { labels.len() as u16 };
+    let first_y = inner.bottom().saturating_sub(rows);
+    let total = width
+        .saturating_mul(labels.len() as u16)
+        .saturating_add(BUTTON_GAP.saturating_mul(labels.len().saturating_sub(1) as u16));
+    let mut x = inner
+        .right()
+        .saturating_sub(if horizontal { total } else { width });
+    let mut y = first_y;
+    let mut placed = Vec::with_capacity(labels.len());
+    for (choice, label) in labels {
+        placed.push((
+            *choice,
+            label.clone(),
+            Rect::new(x, y, width, 1).intersection(inner),
+        ));
+        if horizontal {
+            x = x.saturating_add(width + BUTTON_GAP);
+        } else {
+            y = y.saturating_add(1);
+        }
+    }
+    (placed, rows)
+}
+
+pub(crate) fn clamped_scroll(requested: u16, content_rows: u16, viewport_rows: u16) -> u16 {
+    requested.min(content_rows.saturating_sub(viewport_rows))
+}
+
 /// What happens when the user agrees.
 #[derive(Debug)]
 pub enum Then {
     /// Run the command with [`CONFIRMED`] added.
     Run,
+    /// Quit with an extra option to leave resumable terminals running.
+    Quit,
     /// Open another workspace.
     Switch(Switch),
     /// Nothing: the box only tells something, with one button that closes it.
     Info,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Choice {
+    Cancel,
+    Keep,
+    Yes,
 }
 
 /// The open confirm box.
@@ -75,8 +163,8 @@ pub enum Then {
 pub struct ConfirmState {
     pub confirm: Confirm,
     pub then: Then,
-    /// Whether the button that goes ahead is chosen (Cancel is at first).
-    pub yes: bool,
+    selected: Choice,
+    scroll: u16,
 }
 
 impl ConfirmState {
@@ -84,7 +172,8 @@ impl ConfirmState {
         ConfirmState {
             confirm,
             then: Then::Run,
-            yes: false,
+            selected: Choice::Cancel,
+            scroll: 0,
         }
     }
 
@@ -94,23 +183,19 @@ impl ConfirmState {
     pub fn text(&self) -> String {
         let mut lines = vec![self.confirm.title.clone(), self.confirm.message.clone()];
         lines.extend(self.shown_items());
+        if matches!(self.then, Then::Quit) {
+            lines.push(tr("Keep running").to_string());
+        }
         lines.push(self.confirm.yes.clone());
         lines.join("\n")
     }
 
-    /// The items shown: at most [`MAX_ITEMS`], then a line saying how many more there are.
     fn shown_items(&self) -> Vec<String> {
-        let items = &self.confirm.items;
-        let mut shown: Vec<String> = items
+        self.confirm
+            .items
             .iter()
-            .take(MAX_ITEMS)
             .map(|i| format!("• {i}"))
-            .collect();
-        if items.len() > MAX_ITEMS {
-            let more = items.len() - MAX_ITEMS;
-            shown.push(t!("and {more} more", more));
-        }
-        shown
+            .collect()
     }
 
     /// Whether the box only tells something (one button).
@@ -118,108 +203,131 @@ impl ConfirmState {
         matches!(self.then, Then::Info)
     }
 
-    /// The two buttons' labels: Cancel, then the one that goes ahead. An info box has no Cancel.
-    fn buttons(&self) -> [String; 2] {
-        [
-            if self.info() {
-                String::new()
-            } else {
-                format!(" {} ", tr("Cancel"))
-            },
-            format!(" {} ", self.confirm.yes),
-        ]
+    fn choices(&self) -> &'static [Choice] {
+        match self.then {
+            Then::Info => &[Choice::Yes],
+            Then::Quit => &[Choice::Cancel, Choice::Keep, Choice::Yes],
+            _ => &[Choice::Cancel, Choice::Yes],
+        }
+    }
+
+    pub(crate) fn on_resize(&mut self, screen: Rect) {
+        if !readable(place(screen, self).body) {
+            self.selected = Choice::Cancel;
+        }
+    }
+
+    fn cycle(&mut self, forward: bool) {
+        let choices = self.choices();
+        let at = choices
+            .iter()
+            .position(|&c| c == self.selected)
+            .unwrap_or(0);
+        let step = if forward { 1 } else { choices.len() - 1 };
+        self.selected = choices[(at + step) % choices.len()];
     }
 }
 
 /// Where the box and its buttons are on `screen`.
 struct Placed {
     area: Rect,
-    cancel: Rect,
-    yes: Rect,
+    body: Rect,
+    buttons: Vec<(Choice, String, Rect)>,
+    content_rows: u16,
 }
 
 fn place(screen: Rect, state: &ConfirmState) -> Placed {
-    let width = screen.width.min(WIDTH);
-    let inner_width = width.saturating_sub(4).max(1);
-    let message_rows = wrapped_rows(&state.confirm.message, inner_width);
+    let area = dialog_area(screen);
+    let inner_width = area.width.saturating_sub(4).max(1);
     let items = state.shown_items();
-    let item_rows: u16 = items.iter().map(|i| wrapped_rows(i, inner_width)).sum();
-    // Border, message, blank, items (and a blank), buttons, border.
-    let wanted = 2 + message_rows + 1 + if items.is_empty() { 0 } else { item_rows + 1 } + 1;
-    let height = screen.height.min(wanted);
-    let area = dialog_area(screen, width, height);
-    let [cancel, yes] = state.buttons();
-    let row = area.y + area.height.saturating_sub(2);
-    let yes_width = yes.width() as u16;
-    let cancel_width = cancel.width() as u16;
-    let right = area.x + area.width.saturating_sub(2);
-    let yes_x = right.saturating_sub(yes_width).max(area.x + 1);
-    let cancel_x = yes_x.saturating_sub(cancel_width + 2).max(area.x + 1);
+    let content_rows = items.iter().fold(
+        wrapped_rows(&state.confirm.message, inner_width).saturating_add(1),
+        |rows, item| rows.saturating_add(wrapped_rows(item, inner_width)),
+    );
+    let labels: Vec<_> = state
+        .choices()
+        .iter()
+        .map(|&choice| {
+            let label = match choice {
+                Choice::Cancel => tr("Cancel").to_string(),
+                Choice::Keep => tr("Keep running").to_string(),
+                Choice::Yes => state.confirm.yes.clone(),
+            };
+            (choice, label)
+        })
+        .collect();
+    let inner = Rect::new(
+        area.x.saturating_add(2),
+        area.y.saturating_add(1),
+        area.width.saturating_sub(4),
+        area.height.saturating_sub(2),
+    );
+    let (buttons, button_rows) = decision_layout(inner, &labels);
+    let body = Rect::new(
+        inner.x,
+        inner.y,
+        inner.width,
+        inner.height.saturating_sub(button_rows.saturating_add(1)),
+    );
     Placed {
         area,
-        cancel: Rect::new(cancel_x, row, cancel_width, 1),
-        yes: Rect::new(yes_x, row, yes_width.min(right.saturating_sub(yes_x)), 1),
+        body,
+        buttons,
+        content_rows,
     }
 }
 
-/// Rows `text` takes when wrapped at `width` columns (roughly, by words).
+/// Use the renderer's own wrapping for long paths, wide characters and combining marks.
 fn wrapped_rows(text: &str, width: u16) -> u16 {
-    let width = usize::from(width.max(1));
-    let mut rows = 0u16;
-    for line in text.split('\n') {
-        let mut used = 0usize;
-        let mut line_rows = 1u16;
-        for word in line.split(' ') {
-            let w = word.width();
-            if used > 0 && used + 1 + w > width {
-                line_rows += 1;
-                used = w;
-            } else {
-                used += if used > 0 { 1 + w } else { w };
-            }
-            while used > width {
-                line_rows += 1;
-                used -= width;
-            }
-        }
-        rows += line_rows;
-    }
-    rows
+    Paragraph::new(text)
+        .wrap(Wrap { trim: false })
+        .line_count(width.max(1))
+        .clamp(1, usize::from(u16::MAX)) as u16
 }
 
 pub fn render(frame: &mut Frame, screen: Rect, state: &ConfirmState) {
     let placed = place(screen, state);
     let area = placed.area;
     frame.render_widget(Clear, area);
-    let block = dialog_block(state.confirm.title.clone(), state.info());
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let text = Rect {
-        x: inner.x + 1,
-        width: inner.width.saturating_sub(2),
-        height: inner.height.saturating_sub(1),
-        ..inner
-    };
-    let mut lines = vec![Line::from(state.confirm.message.clone()), Line::from("")];
-    for item in state.shown_items() {
-        lines.push(Line::styled(item, Style::default().fg(Color::Gray)));
+    if !readable(placed.body) {
+        return render_too_small(frame, area);
     }
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), text);
-    let [cancel, yes] = state.buttons();
-    let chosen = selected_style();
-    let plain = Style::default();
-    let (cancel_style, yes_style) = if state.info() {
-        (plain, chosen)
-    } else if state.yes {
-        (plain, chosen.fg(Color::Red))
-    } else {
-        (chosen, plain.fg(Color::Red))
-    };
+    let block = dialog_block(state.confirm.title.clone(), state.info());
+    frame.render_widget(block, area);
+    let mut lines = state
+        .confirm
+        .message
+        .split('\n')
+        .map(Line::from)
+        .collect::<Vec<_>>();
+    lines.push(Line::from(""));
+    for item in state.shown_items() {
+        lines.extend(
+            item.split('\n')
+                .map(|line| Line::styled(line.to_owned(), Style::default().fg(Color::Gray))),
+        );
+    }
+    let scroll = clamped_scroll(state.scroll, placed.content_rows, placed.body.height);
     frame.render_widget(
-        Paragraph::new(Span::styled(cancel, cancel_style)),
-        placed.cancel,
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
+        placed.body,
     );
-    frame.render_widget(Paragraph::new(Span::styled(yes, yes_style)), placed.yes);
+    for (choice, label, rect) in placed.buttons {
+        let mut style = if state.info() || choice == state.selected {
+            selected_style()
+        } else {
+            Style::default()
+        };
+        if choice == Choice::Yes && !state.info() {
+            style = style.fg(Color::Red);
+        }
+        frame.render_widget(
+            Paragraph::new(Span::styled(label, style)).alignment(Alignment::Center),
+            rect,
+        );
+    }
 }
 
 impl App {
@@ -250,17 +358,32 @@ impl App {
         let Mode::Confirm(state) = &mut self.mode else {
             return;
         };
-        let plain = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        if state.info() {
-            // Any of the answering keys closes it.
+        if !readable(place(self.screen, state).body) {
             if matches!(
                 key.code,
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ' | 'y' | 'Y' | 'n' | 'N' | 'q')
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('n' | 'N')
             ) {
                 self.answer_confirm(false);
             }
+            return;
+        }
+        // Only a deliberate second press can confirm quitting. Holding the
+        // shortcut down must leave the default Cancel choice in place.
+        if key.kind == KeyEventKind::Repeat
+            && matches!(state.confirm.command.as_str(), "app.quit" | "app.detach")
+        {
+            return;
+        }
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if state.info()
+            && matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ' | 'y' | 'Y' | 'n' | 'N' | 'q')
+            )
+        {
+            self.answer_confirm(false);
             return;
         }
         match key.code {
@@ -268,14 +391,28 @@ impl App {
             KeyCode::Char('y' | 'Y') if plain => self.answer_confirm(true),
             KeyCode::Char('n' | 'N') if plain => self.answer_confirm(false),
             KeyCode::Enter => {
-                let yes = state.yes;
-                self.answer_confirm(yes)
+                let selected = state.selected;
+                self.choose_confirm(selected);
             }
-            KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
-                state.yes = !state.yes
+            KeyCode::Char('k' | 'K') if plain && matches!(state.then, Then::Quit) => {
+                self.choose_confirm(Choice::Keep)
             }
-            KeyCode::Char('h') if plain => state.yes = false,
-            KeyCode::Char('l') if plain => state.yes = true,
+            KeyCode::PageUp => {
+                let page = place(self.screen, state).body.height.max(1);
+                state.scroll = state.scroll.saturating_sub(page);
+            }
+            KeyCode::PageDown => {
+                let placed = place(self.screen, state);
+                state.scroll = clamped_scroll(
+                    state.scroll.saturating_add(placed.body.height.max(1)),
+                    placed.content_rows,
+                    placed.body.height,
+                );
+            }
+            KeyCode::Left | KeyCode::Up | KeyCode::BackTab => state.cycle(false),
+            KeyCode::Right | KeyCode::Down | KeyCode::Tab => state.cycle(true),
+            KeyCode::Char('h') if plain => state.selected = Choice::Cancel,
+            KeyCode::Char('l') if plain => state.selected = Choice::Yes,
             _ => {
                 let command = state.confirm.command.as_str().to_string();
                 let again = self
@@ -291,35 +428,67 @@ impl App {
 
     /// A click on a button answers; a click outside the box takes the question back.
     pub(crate) fn handle_confirm_mouse(&mut self, ev: MouseEvent, screen: Rect) {
-        if ev.kind != MouseEventKind::Down(MouseButton::Left) {
-            return;
-        }
-        let Mode::Confirm(state) = &self.mode else {
+        let Mode::Confirm(state) = &mut self.mode else {
             return;
         };
         let placed = place(screen, state);
+        if !readable(placed.body) {
+            if ev.kind == MouseEventKind::Down(MouseButton::Left)
+                && (point_in(cancel_row(placed.area), ev.column, ev.row)
+                    || !point_in(placed.area, ev.column, ev.row))
+            {
+                self.answer_confirm(false);
+            }
+            return;
+        }
+        match ev.kind {
+            MouseEventKind::ScrollUp if point_in(placed.body, ev.column, ev.row) => {
+                state.scroll = state.scroll.saturating_sub(3);
+                self.changed = true;
+                return;
+            }
+            MouseEventKind::ScrollDown if point_in(placed.body, ev.column, ev.row) => {
+                state.scroll = clamped_scroll(
+                    state.scroll.saturating_add(3),
+                    placed.content_rows,
+                    placed.body.height,
+                );
+                self.changed = true;
+                return;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {}
+            _ => return,
+        }
         let inside = |r: Rect| point_in(r, ev.column, ev.row);
-        if inside(placed.yes) {
-            self.answer_confirm(true);
-        } else if inside(placed.cancel) || !inside(placed.area) {
+        if let Some((choice, _, _)) = placed.buttons.iter().find(|(_, _, rect)| inside(*rect)) {
+            let choice = *choice;
+            self.choose_confirm(choice);
+        } else if !inside(placed.area) {
             self.answer_confirm(false);
         }
     }
 
     /// Closes the box; when the user agreed, does what it asked about.
     pub(crate) fn answer_confirm(&mut self, yes: bool) {
+        self.choose_confirm(if yes { Choice::Yes } else { Choice::Cancel });
+    }
+
+    fn choose_confirm(&mut self, choice: Choice) {
         let Mode::Confirm(state) = std::mem::take(&mut self.mode) else {
             return;
         };
         self.changed = true;
-        if !yes {
+        if choice == Choice::Cancel {
             // Nothing is left half-agreed.
             self.quit_armed = false;
             self.workspace_switch_armed = false;
             return;
         }
         match state.then {
-            Then::Run => {
+            Then::Quit if choice == Choice::Keep => {
+                self.run_command("app.detach", vec![CONFIRMED.to_string()]);
+            }
+            Then::Run | Then::Quit => {
                 let mut args = state.confirm.args;
                 args.push(CONFIRMED.to_string());
                 self.run_command(state.confirm.command.as_str(), args);
@@ -348,7 +517,8 @@ pub fn yes_button(app: &App) -> (u16, u16) {
     match &app.mode {
         Mode::Confirm(state) => {
             let placed = place(app.screen, state);
-            (placed.yes.x + 1, placed.yes.y)
+            let yes = placed.buttons.last().unwrap().2;
+            (yes.x + 1, yes.y)
         }
         other => panic!("no confirm box is open: {}", other.label()),
     }
@@ -358,11 +528,105 @@ pub fn yes_button(app: &App) -> (u16, u16) {
 mod tests {
     use super::*;
 
+    fn state(items: usize) -> ConfirmState {
+        ConfirmState::new(Confirm {
+            title: "Delete?".into(),
+            message: "This cannot be undone.".into(),
+            items: (0..items)
+                .map(|i| format!("/a/very/long/path/to/item-{i}"))
+                .collect(),
+            yes: "Delete permanently".into(),
+            command: "test.delete".into(),
+            args: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn tiny_confirmation_cannot_be_accepted_by_hotkey_click_or_stale_selection() {
+        let mut app = App::new_default();
+        app.mode = Mode::Confirm(state(2));
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(press(KeyCode::Tab));
+        for (w, h) in [(24, 5), (10, 12), (24, 12)] {
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            if !readable(place(app.screen, &state(2)).body) {
+                app.handle_key(press(KeyCode::Char('y')));
+                app.handle_key(press(KeyCode::Tab));
+                app.handle_mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: w - 3,
+                    row: h - 2,
+                    modifiers: KeyModifiers::NONE,
+                });
+            }
+            assert!(matches!(&app.mode, Mode::Confirm(s) if s.selected == Choice::Cancel));
+        }
+        app.handle_key(press(KeyCode::Enter));
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
     #[test]
     fn wrapping_counts_rows_by_words() {
         assert_eq!(wrapped_rows("one two three", 7), 2);
         assert_eq!(wrapped_rows("a\nb", 10), 2);
         assert_eq!(wrapped_rows("", 10), 1);
         assert_eq!(wrapped_rows("abcdefghij", 4), 3);
+    }
+
+    #[test]
+    fn decisions_are_cancel_first_equal_width_and_stack_in_the_same_order() {
+        let normal = place(Rect::new(0, 0, 80, 24), &state(0));
+        assert_eq!(
+            normal.buttons,
+            place(Rect::new(0, 0, 80, 24), &state(30)).buttons
+        );
+        assert_eq!(normal.buttons[0].0, Choice::Cancel);
+        assert_eq!(normal.buttons[1].0, Choice::Yes);
+        assert_eq!(normal.buttons[0].2.width, normal.buttons[1].2.width);
+        assert_eq!(normal.buttons[0].2.y, normal.buttons[1].2.y);
+
+        let narrow = place(Rect::new(0, 0, 24, 12), &state(0));
+        assert_eq!(narrow.buttons[0].0, Choice::Cancel);
+        assert_eq!(narrow.buttons[1].0, Choice::Yes);
+        assert!(narrow.buttons[0].2.y < narrow.buttons[1].2.y);
+        assert_eq!(narrow.buttons[0].2.width, narrow.buttons[1].2.width);
+    }
+
+    #[test]
+    fn long_cjk_paths_reach_the_last_item_without_moving_the_actions() {
+        use robotou_core::i18n::{with_lang, Lang};
+        for lang in Lang::ALL {
+            with_lang(lang, || {
+                for (width, height) in [(120, 36), (80, 24), (60, 16), (40, 12)] {
+                    let screen = Rect::new(0, 0, width, height);
+                    let mut state = state(0);
+                    state.confirm.items = vec!["目录/ファイル/".repeat(35); 15];
+                    state.confirm.items.push("LAST".into());
+                    let before = place(screen, &state);
+                    state.scroll = u16::MAX;
+                    let mut term =
+                        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                            .unwrap();
+                    term.draw(|f| render(f, screen, &state)).unwrap();
+                    assert_eq!(before.buttons, place(screen, &state).buttons);
+                    let buf = term.backend().buffer();
+                    let last = before.body.bottom() - 1;
+                    let text: String = (0..width).map(|x| buf[(x, last)].symbol()).collect();
+                    assert!(text.contains("LAST"), "{width}x{height} {lang:?}: {text}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn long_item_lists_are_not_truncated_and_have_a_bounded_scroll_viewport() {
+        let state = state(20);
+        assert_eq!(state.shown_items().len(), 20);
+        let placed = place(Rect::new(0, 0, 80, 24), &state);
+        assert!(placed.area.height <= MAX_HEIGHT);
+        assert!(placed.content_rows > placed.body.height);
+        assert!(clamped_scroll(u16::MAX, placed.content_rows, placed.body.height) > 0);
     }
 }

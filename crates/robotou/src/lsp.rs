@@ -227,9 +227,11 @@ impl App {
             {
                 changed |= result?;
             }
-            requests.extend(ctx.take_requests());
+            requests.push((id, ctx.take_requests()));
         }
-        self.process_requests(requests);
+        for (id, batch) in requests {
+            self.process_pane_requests(id, batch);
+        }
         Ok(changed)
     }
 
@@ -302,7 +304,7 @@ impl App {
         if let Some(pane) = self.panes.get_mut(&id) {
             pane.handle_event(event, &mut ctx);
         }
-        self.process_requests(ctx.take_requests());
+        self.process_pane_requests(id, ctx.take_requests());
     }
 
     /// The pane that should show a hover for `path`: the editor with that file's cursor, first

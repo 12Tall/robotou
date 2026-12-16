@@ -419,6 +419,9 @@ pub enum Op {
         /// Receive private integration frames and a metadata snapshot.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         subscribe_integration: bool,
+        /// The receiving robotou pane understands an inline agent checkpoint.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        agent_checkpoint: bool,
         /// Stable identity chosen by a local terminal for its relay attachment.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attachment: Option<u64>,
@@ -977,6 +980,7 @@ mod tests {
                 integration: None,
                 environment: None,
                 subscribe_integration: false,
+                agent_checkpoint: false,
                 attachment: None,
             },
         };

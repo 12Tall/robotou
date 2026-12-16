@@ -1172,9 +1172,22 @@ const MAX_COPY: usize = 1 << 20;
 /// Text the program in a session asked to put on the clipboard with OSC 52 (as Claude Code,
 /// tmux and vim do), not yet taken by the pane.
 #[derive(Default)]
-pub struct Copies(Vec<String>);
+pub struct Copies {
+    clipboard: Vec<String>,
+    agent: robotou_server::agent_screen::AgentScreen,
+}
+
+impl AsMut<robotou_server::agent_screen::AgentScreen> for Copies {
+    fn as_mut(&mut self) -> &mut robotou_server::agent_screen::AgentScreen {
+        &mut self.agent
+    }
+}
 
 impl vt100::Callbacks for Copies {
+    fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
+        self.agent.unhandled_osc(screen, params);
+    }
+
     fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
         use base64::Engine as _;
         if data.len() > MAX_COPY.div_ceil(3) * 4 {
@@ -1185,7 +1198,7 @@ impl vt100::Callbacks for Copies {
         };
         if let Ok(text) = String::from_utf8(bytes) {
             if !text.is_empty() {
-                self.0.push(text);
+                self.clipboard.push(text);
             }
         }
     }
@@ -1482,13 +1495,16 @@ fn feed_with_queries(
     bytes: &[u8],
 ) -> Vec<u8> {
     let mut answers = Vec::new();
-    for byte in bytes {
-        parser.process(std::slice::from_ref(byte));
+    let mut start = 0;
+    for (index, byte) in bytes.iter().enumerate() {
         if queries.push(*byte) {
+            robotou_server::agent_screen::process(parser, &bytes[start..=index]);
+            start = index + 1;
             let (row, col) = parser.screen().cursor_position();
             answers.extend_from_slice(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
         }
     }
+    robotou_server::agent_screen::process(parser, &bytes[start..]);
     answers
 }
 
@@ -2412,7 +2428,7 @@ impl TermSession {
 
     /// Text the program asked to copy since the last call, oldest first.
     pub fn take_copies(&self) -> Vec<String> {
-        std::mem::take(&mut lock(&self.parser).callbacks_mut().0)
+        std::mem::take(&mut lock(&self.parser).callbacks_mut().clipboard)
     }
 
     /// Runs `f` with the current screen (scrollback offset applied).
@@ -3797,7 +3813,10 @@ fn host_worker(shared: Arc<HostShared>, worker: u64) {
         "",
         size.0,
         size.1,
-        robotou_server::client::AttachOptions::default(),
+        robotou_server::client::AttachOptions {
+            agent_checkpoint: true,
+            ..Default::default()
+        },
     ) {
         Ok(attached) if !client.is_closed() => attached,
         Ok(attached) => {

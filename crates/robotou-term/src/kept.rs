@@ -106,6 +106,7 @@ pub fn attach_command_with_probe(
         "server".to_string(),
         "attach".into(),
         name.into(),
+        "--robotou-pane".into(),
         "--cwd".into(),
         cwd.to_string_lossy().into_owned(),
         "--shell".into(),

@@ -35,8 +35,22 @@ pub(crate) const KEYS: &[&str] = &[
     "Resource details",
     "Details",
     "Close",
-    "Reload editor text",
+    "Review editor conflict",
+    "Editor version conflict",
+    "The editor changed while you were editing",
+    "Your browser draft is kept. You can leave this decision open and return to it later.",
+    "Editor version",
+    "Reload replaces the editor text shown in this browser. Copy the preserved draft first if you may need it.",
+    "Reload and replace draft",
     "Reapply browser draft",
+    "Keep draft for now",
+    "The current editor version could not be loaded. Your browser draft is still kept.",
+    "Unreceived browser draft",
+    "Leave without sending this draft?",
+    "Closing now may lose changes that robotou has not received. Keep editing to preserve the draft in this page.",
+    "Leave and discard unreceived draft",
+    "Keep editing",
+    "Preview session closed.",
     "Overwrite this version",
     "Copy preserved draft",
     "Skip to document",
@@ -152,5 +166,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dangerous_file_web_decisions_have_safe_custom_defaults() {
+        let script = include_str!("ui.js");
+        let shell = include_str!("app.html");
+        assert!(!script.contains("window.confirm("));
+        assert!(script.contains("this.elements.epochDefer.focus()"));
+        assert!(script.contains("this.elements.closeCancel.focus()"));
+        let epoch_keys = script
+            .split_once("    trapEpochDialogFocus(event) {")
+            .unwrap()
+            .1
+            .split_once("    trapCloseDialogFocus")
+            .unwrap()
+            .0;
+        assert!(epoch_keys.contains("event.key === 'Escape'"));
+        assert!(epoch_keys.contains("this.deferEpochConflict()"));
+        assert!(script.contains("this.deferredConflictId = conflict.id"));
+        assert!(shell.contains("id=\"epoch-defer-button\" type=\"button\" autofocus"));
+        assert!(shell.contains("id=\"close-confirm-cancel-button\" type=\"button\" autofocus"));
+        assert!(shell.contains("id=\"epoch-conflict-draft\""));
+        assert!(shell.contains("id=\"epoch-review-button\""));
     }
 }

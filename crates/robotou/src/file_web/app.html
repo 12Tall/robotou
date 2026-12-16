@@ -89,14 +89,14 @@
       </div>
       <div id="status-details" class="status-details" hidden></div>
       <div id="epoch-conflict-actions" class="epoch-conflict-actions" hidden>
-        <button id="epoch-reload-button" type="button" data-i18n="Reload editor text">Reload editor text</button>
-        <button id="epoch-reapply-button" class="danger" type="button" data-i18n="Reapply browser draft">Reapply browser draft</button>
+        <button id="epoch-review-button" class="danger" type="button" data-i18n="Review editor conflict">Review editor conflict</button>
       </div>
     </footer>
   </div>
 
   <div id="conflict-backdrop" class="dialog-backdrop" hidden>
-    <section id="conflict-dialog" class="dialog" role="dialog" aria-modal="true" aria-labelledby="conflict-title" aria-describedby="conflict-description" data-conflict-kind="document-save">
+    <section id="conflict-dialog" class="dialog decision-dialog" role="dialog" aria-modal="true" aria-labelledby="conflict-title" aria-describedby="conflict-description" data-conflict-kind="document-save">
+      <div class="dialog-scroll">
       <p class="eyebrow" data-i18n="Single-document save">Single-document save</p>
       <h2 id="conflict-title" data-i18n="The destination changed">The destination changed</h2>
       <p id="conflict-description" data-i18n="Your draft is kept. Overwrite applies only to the displayed document version.">Your draft is kept. Overwrite applies only to the displayed document version.</p>
@@ -105,10 +105,45 @@
         <dt data-i18n="Current destination">Current destination</dt><dd id="conflict-version"></dd>
       </dl>
       <p class="warning-text" data-i18n="Transfer apply-to-all choices never authorize this overwrite.">Transfer “apply to all” choices never authorize this overwrite.</p>
+      </div>
       <div class="dialog-actions">
-        <button id="conflict-overwrite-button" class="danger" type="button" data-i18n="Overwrite this version">Overwrite this version</button>
-        <button id="conflict-skip-button" type="button" data-i18n="Skip">Skip</button>
         <button id="conflict-cancel-button" type="button" autofocus data-i18n="Cancel">Cancel</button>
+        <button id="conflict-skip-button" type="button" data-i18n="Skip">Skip</button>
+        <button id="conflict-overwrite-button" class="danger" type="button" data-i18n="Overwrite this version">Overwrite this version</button>
+      </div>
+    </section>
+  </div>
+
+  <div id="epoch-conflict-backdrop" class="dialog-backdrop" hidden>
+    <section id="epoch-conflict-dialog" class="dialog decision-dialog" role="dialog" aria-modal="true" aria-labelledby="epoch-conflict-title" aria-describedby="epoch-conflict-description">
+      <div class="dialog-scroll">
+        <p class="eyebrow" data-i18n="Editor version conflict">Editor version conflict</p>
+        <h2 id="epoch-conflict-title" data-i18n="The editor changed while you were editing">The editor changed while you were editing</h2>
+        <p id="epoch-conflict-description" data-i18n="Your browser draft is kept. You can leave this decision open and return to it later.">Your browser draft is kept. You can leave this decision open and return to it later.</p>
+        <p id="epoch-conflict-version" class="muted"></p>
+        <label for="epoch-conflict-draft" data-i18n="Preserved browser draft">Preserved browser draft</label>
+        <textarea id="epoch-conflict-draft" class="preserved-draft" readonly></textarea>
+        <p class="warning-text" data-i18n="Reload replaces the editor text shown in this browser. Copy the preserved draft first if you may need it.">Reload replaces the editor text shown in this browser. Copy the preserved draft first if you may need it.</p>
+      </div>
+      <div class="dialog-actions">
+        <button id="epoch-defer-button" type="button" autofocus data-i18n="Keep draft for now">Keep draft for now</button>
+        <button id="epoch-copy-button" type="button" data-i18n="Copy preserved draft">Copy preserved draft</button>
+        <button id="epoch-reapply-button" class="danger" type="button" data-i18n="Reapply browser draft">Reapply browser draft</button>
+        <button id="epoch-reload-button" class="danger" type="button" data-i18n="Reload and replace draft">Reload and replace draft</button>
+      </div>
+    </section>
+  </div>
+
+  <div id="close-confirm-backdrop" class="dialog-backdrop" hidden>
+    <section id="close-confirm-dialog" class="dialog decision-dialog" role="dialog" aria-modal="true" aria-labelledby="close-confirm-title" aria-describedby="close-confirm-description">
+      <div class="dialog-scroll">
+        <p class="eyebrow" data-i18n="Unreceived browser draft">Unreceived browser draft</p>
+        <h2 id="close-confirm-title" data-i18n="Leave without sending this draft?">Leave without sending this draft?</h2>
+        <p id="close-confirm-description" data-i18n="Closing now may lose changes that robotou has not received. Keep editing to preserve the draft in this page.">Closing now may lose changes that robotou has not received. Keep editing to preserve the draft in this page.</p>
+      </div>
+      <div class="dialog-actions">
+        <button id="close-confirm-cancel-button" type="button" autofocus data-i18n="Keep editing">Keep editing</button>
+        <button id="close-confirm-leave-button" class="danger" type="button" data-i18n="Leave and discard unreceived draft">Leave and discard unreceived draft</button>
       </div>
     </section>
   </div>

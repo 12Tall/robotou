@@ -76,7 +76,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .skip-links { position: fixed; z-index: 200; top: 4px; left: 4px; display: flex; gap: 6px; transform: translateY(-150%); }
 .skip-links:focus-within { transform: none; }
 .skip-links a { background: var(--panel); color: var(--text); border: 2px solid var(--accent); border-radius: 6px; padding: 6px 9px; }
-.app-shell { height: 100vh; width: 100vw; overflow: hidden; display: grid; grid-template-rows: auto auto auto minmax(0, 1fr); }
+.app-shell { height: 100vh; width: 100vw; overflow: auto; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto auto minmax(140px, 1fr); }
 .topbar { padding: 9px 12px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .brand-title { font-weight: 700; font-size: 14.5px; letter-spacing: 0.01em; display: flex; align-items: center; gap: 6px; }
 .top-actions, .layout-actions { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
@@ -87,7 +87,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .lifecycle-bar button, .compact-nav button { padding: 3px 8px; font-size: 11.5px; }
 .compact-nav { display: none; padding: 5px 8px; border-bottom: 1px solid var(--border); background: var(--panel); gap: 5px; }
 .compact-nav button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
-.mail-grid { min-height: 0; display: grid; grid-template-columns: minmax(210px, 240px) minmax(310px, 360px) minmax(480px, 1fr); }
+.mail-grid { grid-row: 5; min-height: 0; display: grid; grid-template-columns: minmax(210px, 240px) minmax(310px, 360px) minmax(480px, 1fr); }
 .tree-pane, .message-pane, .center { min-width: 0; min-height: 0; overflow: hidden; }
 .tree-pane { background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; }
 .region-head { padding: 10px 11px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -189,8 +189,36 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .agent-input-bar { padding: 8px 12px; border-top: 1px solid var(--border); background: var(--panel); display: flex; gap: 8px; align-items: flex-end; }
 .agent-input-bar textarea { flex: 1; min-height: 36px; max-height: 110px; resize: none; }
 
-.toast { position: fixed; right: 16px; bottom: 16px; background: var(--panel); border: 1px solid var(--accent); box-shadow: var(--shadow); padding: 9px 14px; border-radius: 8px; z-index: 50; display: none; max-width: 360px; }
-.toast.show { display: block; }
+.notification-stack { grid-row: 4; justify-self: end; width: min(580px, 100%); max-height: min(25vh, 180px); overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 8px; }
+.notification-stack:empty { display: none; }
+.notification { flex: none; background: var(--panel); border: 1px solid var(--accent); border-left-width: 4px; box-shadow: var(--shadow); padding: 9px 10px; border-radius: 8px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: start; pointer-events: auto; overflow-wrap: anywhere; }
+.notification.success { border-color: var(--ok); }
+.notification.notice { border-color: var(--accent); }
+.notification.error { border-color: var(--danger); }
+.notification.unknown { border-color: var(--warn); }
+.notification-message { min-width: 0; white-space: pre-wrap; }
+.notification-actions { display: flex; gap: 5px; flex-wrap: wrap; justify-content: flex-end; }
+.notification-actions button { padding: 2px 7px; }
+.dialog-backdrop { position: fixed; inset: 0; z-index: 90; display: none; align-items: center; justify-content: center; padding: 20px; background: rgba(0, 0, 0, 0.55); }
+.dialog-backdrop.show { display: flex; }
+.safe-dialog { display: flex; flex-direction: column; min-width: 0; width: min(500px, 100%); max-height: min(90dvh, 620px); overflow-y: auto; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); padding: 16px; }
+.safe-dialog h2 { margin: 0 0 8px; font-size: 16px; }
+.mail-check { color: var(--text); background: var(--panel); width: min(620px, 96vw); height: min(620px, 94dvh); padding: 12px; border: 1px solid var(--border); border-radius: 10px; }
+.mail-check[open] { display: flex; flex-direction: column; gap: 8px; }
+.mail-check::backdrop { background: rgb(0 0 0 / 55%); }
+.mail-check h2 { font-size: 16px; margin: 0; }
+.mail-check .check-tools { display: flex; gap: 6px; flex-wrap: wrap; }
+.mail-check select { min-width: 0; flex: 1; }
+.mail-check .check-content { flex: 1; overflow: auto; min-height: 4em; white-space: pre-wrap; overflow-wrap: anywhere; }
+.mail-check .check-content button { display: block; margin: 0 0 4px; text-align: left; width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.mail-check .check-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.mail-check button { white-space: normal; overflow-wrap: anywhere; }
+.mail-check [hidden], #checkMailboxBtn[hidden] { display: none; }
+.safe-dialog p { margin: 0; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.safe-dialog input[type=text] { margin-top: 8px; min-width: 0; }
+.safe-dialog label, .safe-dialog button { overflow-wrap: anywhere; white-space: normal; }
+.notification-stack[hidden], .safe-dialog [hidden] { display: none; }
+.safe-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
 .locked-overlay { position: fixed; inset: 0; background: var(--bg); display: none; align-items: center; justify-content: center; flex-direction: column; gap: 10px; z-index: 100; padding: 24px; text-align: center; }
 .locked-overlay.show { display: flex; }
 .locked-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
@@ -204,7 +232,13 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   .center { grid-column: 2; }
   .compact-nav { display: flex; }
 }
+@media (max-width: 760px), (max-height: 620px) {
+  .notification-stack { max-height: min(20vh, 100px); max-height: min(20dvh, 100px); padding: 6px; gap: 5px; background: var(--bg); border-bottom: 1px solid var(--border); }
+  .notification { padding: 6px 7px; box-shadow: none; }
+}
 @media (max-width: 760px) {
+  .notification-stack { width: 100%; }
+  .notification { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .topbar { align-items: flex-start; }
   .layout-actions { display: none; }
   .mail-grid { display: block; position: relative; }
@@ -259,6 +293,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     <span id="idleWarning" class="idle-warning" style="display:none;"></span>
     <button id="retryServiceBtn" style="display:none;">Retry connection</button>
     <button id="retryAgentBtn" style="display:none;">Retry Agent stream</button>
+    <button id="checkMailboxBtn" hidden>Go to mailbox check</button>
     <button id="resolveUnknownBtn" style="display:none;">I checked the mailbox</button>
   </div>
 
@@ -266,6 +301,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     <button data-view="tree">Accounts</button><button data-view="list" class="active">Messages</button><button data-view="content">Message</button><button data-view="agent">Mail Agent</button>
   </nav>
 
+  <div class="notification-stack" id="notificationStack" role="region" aria-label="Notifications"></div>
   <div class="mail-grid">
     <nav class="tree-pane" id="treePane" aria-labelledby="treeHeading">
       <div class="region-head"><h2 id="treeHeading">Accounts and folders</h2><button id="manageAccountsBtn">Manage in robotou</button></div>
@@ -325,7 +361,32 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   </div>
 </div>
 
-<div class="toast" id="toast"></div>
+<dialog class="mail-check" id="mailCheck" aria-labelledby="checkTitle">
+  <h2 id="checkTitle">Check mailbox (read-only)</h2>
+  <div id="checkAccount" class="path-text"></div>
+  <div class="check-tools">
+    <select id="checkFolder"></select>
+    <button type="button" id="checkRefresh">Refresh folder</button>
+  </div>
+  <div role="status" id="checkStatus"></div>
+  <div class="check-content" id="checkContent" tabindex="0"></div>
+  <div class="check-actions">
+    <button type="button" id="checkBack" hidden>Back to messages</button>
+    <button type="button" id="checkClose">Close</button>
+  </div>
+</dialog>
+<div class="dialog-backdrop" id="dialogBackdrop">
+  <div class="safe-dialog" id="safeDialog" role="alertdialog" aria-modal="true" aria-labelledby="dialogTitle" aria-describedby="dialogMessage" tabindex="-1">
+    <h2 id="dialogTitle"></h2>
+    <p id="dialogMessage"></p>
+    <input id="dialogInput" type="text" aria-labelledby="dialogMessage" hidden>
+    <label id="dialogNested" hidden><input type="checkbox" id="dialogInside"> <span id="dialogParent"></span></label>
+    <div class="safe-dialog-actions">
+      <button id="dialogCancelBtn">Cancel</button>
+      <button id="dialogConfirmBtn" class="danger"></button>
+    </div>
+  </div>
+</div>
 <div class="locked-overlay" id="lockedOverlay" role="dialog" aria-modal="true" aria-labelledby="lockedTitle" tabindex="-1">
   <h2 id="lockedTitle">Mail Vault Locked</h2>
   <p id="lockedText" style="color:var(--muted);">Unlock the mail vault from robotou to resume reading email.</p>
@@ -357,6 +418,9 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     locked: false,
     hidden: false,
     sessionEpoch: 1,
+    suspendedDraft: null,
+    mailCheck: null,
+    lockPending: false,
     sessionGeneration: null,
     transportStatus: 'connecting',
     readRetryAttempt: 0,
@@ -409,6 +473,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     compose: null,
     draftDirty: false,
     draftSaving: false,
+    confirmingDiscard: false,
     draftSaveQueued: false,
     draftSaveQueuedAuto: true,
     draftStatus: '',
@@ -424,6 +489,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     autoSaveTimer: null,
     compactView: 'list',
   };
+  let notificationSerial = 0;
+  let activeDialog = null;
 
   function localizeStatic() {
     document.title = t('robotou Mail');
@@ -433,6 +500,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       equalSplitBtn: 'Equal split', agentLargerBtn: 'Agent larger', themeBtn: 'Theme',
       lockBtn: 'Lock', continueSessionBtn: 'Continue session', retryServiceBtn: 'Retry connection',
       retryAgentBtn: 'Retry Agent stream', overlayRetryBtn: 'Retry connection', overlayReopenBtn: 'How to reopen Mail',
+      checkMailboxBtn: 'Go to mailbox check', checkTitle: 'Check mailbox (read-only)',
+      checkRefresh: 'Refresh folder', checkBack: 'Back to messages', checkClose: 'Close',
       resolveUnknownBtn: 'I checked the mailbox', treeHeading: 'Accounts and folders',
       manageAccountsBtn: 'Manage in robotou', newFolderBtn: '+ New', renameFolderBtn: 'Rename',
       deleteFolderBtn: 'Delete', emptyFolderBtn: 'Empty', listHeading: 'Messages', searchBtn: 'Search',
@@ -468,6 +537,9 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     $('lockedText').textContent = t('Reopen Mail from robotou. This old session cannot be resumed.');
     $('lockedRecoveryText').textContent = t('Confirmed drafts remain in Drafts after reopening. Unconfirmed edits may be lost. Any unresolved mailbox change may already have happened; check the mailbox before deciding whether to repeat it.');
     $('continueSessionBtn').title = t('Activity inside the isolated HTML message cannot be observed. Click here periodically while reading it.');
+    $('notificationStack').setAttribute('aria-label', t('Notifications'));
+    $('checkFolder').setAttribute('aria-label', t('Folder'));
+    $('dialogCancelBtn').textContent = t('Cancel');
     document.querySelector('.tree-help').textContent = t('Expanding an account does not change the active folder. Choose a folder to switch.');
     document.querySelector('.bulk-bar label span').textContent = t('All loaded');
     $('pollInfo').textContent = t('Auto 60s');
@@ -496,14 +568,348 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 
   const $ = (id) => document.getElementById(id);
 
-  function showToast(msg) {
-    if (state.locked || state.hidden) return;
-    const el = $('toast');
-    el.textContent = msg;
-    el.classList.add('show');
-    clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => el.classList.remove('show'), 4000);
+  function focusVisible(element) {
+    if (!element || !element.isConnected || element.disabled || element.closest('[hidden], [inert]')) return false;
+    element.focus({ preventScroll: true });
+    if (document.activeElement !== element) return false;
+    if (typeof element.scrollIntoView === 'function') element.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    return true;
   }
+
+  function focusComposerControl(id = 'compose-body') {
+    return focusVisible($(id)) || focusVisible($('compose-subject')) || focusVisible($('composeBtn'));
+  }
+
+  function captureNotificationFocus(stack) {
+    const element = document.activeElement;
+    if (!(element instanceof HTMLElement) || !stack.contains(element)) return null;
+    return { element, top: element.getBoundingClientRect().top };
+  }
+
+  function preserveNotificationFocus(stack, focused) {
+    if (!focused) return;
+    const keepVisible = () => {
+      if (state.locked || state.hidden || stack.inert || !focused.element.isConnected || document.activeElement !== focused.element) return;
+      const delta = focused.element.getBoundingClientRect().top - focused.top;
+      if (delta) stack.scrollTop += delta;
+      focused.element.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    };
+    keepVisible();
+    requestAnimationFrame(keepVisible);
+  }
+
+  function dismissNotification(id, restoreFocus = false) {
+    const stack = $('notificationStack');
+    const item = stack.querySelector('[data-notification-id="' + id + '"]');
+    if (!item) return;
+    clearTimeout(item._dismissTimer);
+    const focused = captureNotificationFocus(stack);
+    const hadFocus = item.contains(document.activeElement);
+    const returnFocus = item._returnFocus;
+    const nearby = item.nextElementSibling || item.previousElementSibling;
+    item.remove();
+    if (restoreFocus && hadFocus && !state.locked && !state.hidden && !stack.inert) {
+      if (focusVisible(returnFocus)) return;
+      const nearbyControl = nearby && nearby.querySelector('button');
+      if (focusVisible(nearbyControl)) return;
+      if (state.mode === 'composer' && focusComposerControl()) return;
+      focusVisible($('composeBtn')) || focusVisible($('lockBtn'));
+      return;
+    }
+    if (!hadFocus) preserveNotificationFocus(stack, focused);
+  }
+
+  function composerRecoveryAction(controlId = 'compose-body') {
+    const seq = state.composeSeq;
+    return {
+      label: t('Return to editing'),
+      run: () => {
+        if (!state.compose || state.composeSeq !== seq || state.mode !== 'composer') {
+          focusVisible($('composeBtn'));
+          return;
+        }
+        setCompactView('content');
+        focusComposerControl(controlId);
+      },
+    };
+  }
+
+  function attachmentRecoveryAction() {
+    // Navigate, never submit or retry attachments from a stale notification.
+    return composerRecoveryAction('composeRetryAttachmentsBtn');
+  }
+
+  function mailboxCheckAction() {
+    return {
+      operation: state.mutationUnknown?.id,
+      label: t('Go to mailbox check'),
+      dismiss: false,
+      run: openMailboxCheck,
+    };
+  }
+
+  function showToast(msg, kind = 'notice', action = null) {
+    if (state.locked || state.hidden) return;
+    const stack = $('notificationStack');
+    const important = kind === 'error' || kind === 'unknown';
+    const recoveryAction = action || (kind === 'unknown' && state.mutationUnknown ? mailboxCheckAction() : null);
+    const operation = recoveryAction?.operation;
+    const operationKey = operation == null ? undefined : String(operation);
+    const duplicate = Array.from(stack.children).find(node => node.classList.contains(kind) && node.firstElementChild.textContent === msg && node.dataset.operation === operationKey);
+    const focused = captureNotificationFocus(stack);
+    const item = duplicate || document.createElement('div');
+    const id = duplicate ? item.dataset.notificationId : String(++notificationSerial);
+    const activeElement = document.activeElement;
+    const focusedAction = duplicate && item.contains(activeElement) ? activeElement.dataset.notificationAction : null;
+
+    if (!duplicate) {
+      item.className = 'notification ' + kind;
+      item.dataset.notificationId = id;
+      item.setAttribute('aria-atomic', 'true');
+      const message = document.createElement('div');
+      message.className = 'notification-message';
+      const actions = document.createElement('div');
+      actions.className = 'notification-actions';
+      item.append(message, actions);
+    }
+
+    item._recoveryAction = recoveryAction;
+    if (!(activeElement instanceof HTMLElement) || !item.contains(activeElement)) {
+      item._returnFocus = activeElement instanceof HTMLElement ? activeElement : null;
+    }
+    item.setAttribute('role', important ? 'alert' : 'status');
+    item.firstElementChild.textContent = msg;
+    if (operationKey === undefined) delete item.dataset.operation;
+    else item.dataset.operation = operationKey;
+
+    const actions = item.lastElementChild;
+    let actionButton = actions.querySelector('[data-notification-action="recovery"]');
+    if (recoveryAction && recoveryAction.label && typeof recoveryAction.run === 'function') {
+      if (!actionButton) {
+        actionButton = document.createElement('button');
+        actionButton.type = 'button';
+        actionButton.dataset.notificationAction = 'recovery';
+        actionButton.addEventListener('click', () => {
+          const currentAction = item._recoveryAction;
+          if (!currentAction || state.locked || state.hidden || item.closest('[inert]')) return;
+          if (currentAction.dismiss !== false) dismissNotification(id);
+          currentAction.run();
+        });
+        actions.prepend(actionButton);
+      }
+      actionButton.textContent = recoveryAction.label;
+    } else if (actionButton) {
+      actionButton.remove();
+    }
+
+    let close = actions.querySelector('[data-notification-action="close"]');
+    if (important) {
+      if (!close) {
+        close = document.createElement('button');
+        close.type = 'button';
+        close.dataset.notificationAction = 'close';
+        close.textContent = t('Close');
+        close.addEventListener('click', () => {
+          if (state.locked || state.hidden || item.closest('[inert]')) return;
+          dismissNotification(id, true);
+        });
+        actions.appendChild(close);
+      }
+      close.setAttribute('aria-label', t('Close notification: {message}', { message: msg }));
+    } else if (close) {
+      close.remove();
+    }
+
+    if (focusedAction && !activeElement.isConnected) {
+      focusVisible(actions.querySelector('[data-notification-action="' + focusedAction + '"]') || actions.querySelector('button'));
+    }
+
+    if (!duplicate) {
+      // Ordinary feedback must never push a pending failure out of view.
+      stack.insertBefore(item, important ? stack.firstChild : stack.querySelector('[role="status"]'));
+    }
+    if (focused) preserveNotificationFocus(stack, focused);
+    else if (!duplicate && important && !stack.inert) stack.scrollTop = 0;
+
+    if (stack.childElementCount > 40 && stack.lastElementChild.getAttribute('role') === 'status') {
+      dismissNotification(stack.lastElementChild.dataset.notificationId);
+    }
+    clearTimeout(item._dismissTimer);
+    if (kind === 'success' || kind === 'notice') {
+      item._dismissTimer = setTimeout(() => dismissNotification(id), kind === 'success' ? 4000 : 7000);
+    }
+  }
+
+  // A separate, read-only viewer leaves composer DOM, selection, attachments,
+  // active mailbox and mutation acknowledgement untouched. Never render mail HTML.
+  function closeMailboxCheck(restoreFocus = true) {
+    const check = state.mailCheck;
+    if (!check) return;
+    state.mailCheck = null;
+    $('mailCheck').close();
+    for (const id of ['checkAccount', 'checkStatus', 'checkFolder', 'checkContent']) $(id).textContent = '';
+    if (restoreFocus) focusVisible(check.trigger) || focusVisible($('checkMailboxBtn'));
+  }
+
+  function checkCurrent(check, request) {
+    return state.mailCheck === check && check.request === request && !state.hidden && !state.locked
+      && check.epoch === state.sessionEpoch && check.operation === state.mutationUnknown;
+  }
+
+  function showCheckList(check, previousIndex = -1) {
+    const content = $('checkContent');
+    content.replaceChildren();
+    $('checkBack').hidden = true;
+    $('checkStatus').textContent = t('Recent messages: {count} of {total}', { count: check.messages.length, total: check.total });
+    for (const [index, message] of check.messages.entries()) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = [message.subject || t('(no subject)'), message.date].filter(Boolean).join(' · ');
+      button.addEventListener('click', () => readCheckMessage(check, message.uid, index));
+      content.appendChild(button);
+    }
+    if (previousIndex >= 0) focusVisible(content.children[previousIndex]) || focusVisible($('checkFolder'));
+  }
+
+  async function readCheckMessage(check, uid, index) {
+    const request = ++check.request;
+    const query = new URLSearchParams({ review: '1', account: check.account, folder: check.folder, uid, uid_validity: check.validity });
+    check.index = index;
+    $('checkBack').hidden = false;
+    $('checkContent').textContent = '';
+    $('checkStatus').textContent = t('Loading messages...');
+    $('checkContent').focus();
+    try {
+      const msg = await api('GET', '/api/message?' + query);
+      if (!checkCurrent(check, request)) return;
+      const addresses = values => (values || []).join(', ');
+      $('checkStatus').textContent = '';
+      $('checkContent').textContent = [msg.subject || t('(no subject)'), msg.date,
+        t('From') + ': ' + addresses(msg.from), t('To') + ': ' + addresses(msg.to),
+        t('Attachments') + ': ' + (msg.attachments || []).map(a => a.name).join(', '), '', msg.text].join('\n');
+      $('checkContent').scrollTop = 0;
+    } catch (error) {
+      if (checkCurrent(check, request)) $('checkStatus').textContent = error.message;
+    }
+  }
+
+  async function loadCheckFolder() {
+    const check = state.mailCheck;
+    if (!check) return;
+    const request = ++check.request;
+    $('checkBack').hidden = true;
+    $('checkContent').textContent = '';
+    $('checkStatus').textContent = t('Loading messages...');
+    try {
+      if (!$('checkFolder').options.length) {
+        const data = await api('GET', '/api/folders?account=' + encodeURIComponent(check.account));
+        if (!checkCurrent(check, request)) return;
+        const folders = data.folders || [];
+        if (!folders.length) throw new Error(t('No folders'));
+        const role = check.operation.path === '/api/send' ? 'sent' : 'drafts';
+        const preferred = folders.find(f => f.name === check.operation.folder) || folders.find(f => f.role === role)
+          || folders.find(f => f.name.toLowerCase() === role);
+        for (const folder of folders) $('checkFolder').add(new Option(folderShown(folder), folder.name));
+        if (preferred) $('checkFolder').value = preferred.name;
+      }
+      check.folder = $('checkFolder').value;
+      const query = new URLSearchParams({ review: '1', account: check.account, folder: check.folder, limit: '50' });
+      const page = await api('GET', '/api/messages?' + query);
+      if (!checkCurrent(check, request)) return;
+      if (!page.uid_validity && page.messages.length) throw new Error(t('Mail request failed.'));
+      check.validity = page.uid_validity;
+      check.messages = page.messages;
+      check.total = page.total;
+      showCheckList(check);
+    } catch (error) {
+      if (checkCurrent(check, request)) $('checkStatus').textContent = error.message;
+    }
+  }
+
+  function openMailboxCheck() {
+    const operation = state.mutationUnknown;
+    if (!operation || state.mailCheck || state.locked || state.hidden || activeDialog) return;
+    const account = operation.account || state.compose?.account || state.activeAccount;
+    if (!account) return;
+    state.mailCheck = { operation, account, epoch: state.sessionEpoch, request: 0, trigger: document.activeElement };
+    $('checkAccount').textContent = account;
+    $('mailCheck').showModal();
+    $('checkFolder').focus();
+    void loadCheckFolder();
+  }
+
+  $('checkMailboxBtn').addEventListener('click', openMailboxCheck);
+  $('checkClose').addEventListener('click', () => closeMailboxCheck());
+  $('mailCheck').addEventListener('cancel', event => { event.preventDefault(); closeMailboxCheck(); });
+  $('checkFolder').addEventListener('change', loadCheckFolder);
+  $('checkRefresh').addEventListener('click', loadCheckFolder);
+  $('checkBack').addEventListener('click', () => {
+    const check = state.mailCheck;
+    if (!check) return;
+    check.request += 1;
+    showCheckList(check, check.index);
+  });
+
+  function closeSafeDialog(confirmed, restoreFocus = true) {
+    if (!activeDialog) return;
+    const dialog = activeDialog;
+    activeDialog = null;
+    $('dialogBackdrop').classList.remove('show');
+    $('app').inert = dialog.appWasInert;
+    const input = confirmed && dialog.input ? { value: $('dialogInput').value.trim(), inside: $('dialogInside').checked } : null;
+    $('dialogInput').value = '';
+    $('dialogMessage').textContent = '';
+    $('dialogParent').textContent = '';
+    $('notificationStack').inert = false;
+    document.removeEventListener('keydown', trapDialogKeydown, true);
+    if (restoreFocus && dialog.returnFocus && dialog.returnFocus.isConnected) {
+      dialog.returnFocus.focus({ preventScroll: true });
+    }
+    dialog.resolve(dialog.input ? input : confirmed);
+  }
+
+  function trapDialogKeydown(event) {
+    if (!activeDialog) return;
+    event.stopPropagation();
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeSafeDialog(false);
+      return;
+    }
+    if (event.key === 'Enter' && ![$('dialogCancelBtn'), $('dialogConfirmBtn')].includes(document.activeElement)) {
+      event.preventDefault();
+      closeSafeDialog(false);
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    const controls = [$('dialogInput'), $('dialogInside'), $('dialogCancelBtn'), $('dialogConfirmBtn')].filter(el => !el.disabled && !el.closest('[hidden]'));
+    const index = controls.indexOf(document.activeElement);
+    event.preventDefault();
+    controls[(index + (event.shiftKey ? -1 : 1) + controls.length) % controls.length].focus();
+  }
+
+  function confirmAction(message, confirmLabel, title = confirmLabel, input = null) {
+    if (state.locked || state.hidden || activeDialog || state.mailCheck) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      activeDialog = { resolve, input, returnFocus: document.activeElement, appWasInert: $('app').inert };
+      $('dialogInput').hidden = !input;
+      $('dialogInput').value = input?.value || '';
+      $('dialogInside').checked = false;
+      $('dialogNested').hidden = !input?.parent;
+      $('dialogParent').textContent = input?.parent || '';
+      $('dialogTitle').textContent = title;
+      $('dialogMessage').textContent = message;
+      $('dialogConfirmBtn').textContent = confirmLabel;
+      $('app').inert = true;
+      $('notificationStack').inert = true;
+      $('dialogBackdrop').classList.add('show');
+      document.addEventListener('keydown', trapDialogKeydown, true);
+      $('dialogCancelBtn').focus();
+    });
+  }
+
+  $('dialogCancelBtn').addEventListener('click', () => closeSafeDialog(false));
+  $('dialogConfirmBtn').addEventListener('click', () => closeSafeDialog(true));
 
   const READ_RETRY_DELAYS = [1000, 2000, 5000, 10000, 30000];
   const SSE_RETRY_DELAYS = [1000, 2000, 5000, 10000, 30000];
@@ -545,7 +951,12 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 
   function clearSensitiveClientState() {
     state.sessionEpoch += 1;
+    if (state.mailCheck) closeMailboxCheck(false);
+    state.compose?.attachmentAbort?.abort();
+    clearTimeout(state.suspendedDraft?.timer);
+    state.suspendedDraft = null;
     stopLifecycleWork();
+    state.navigationEpoch += 1;
     state.listSeq += 1;
     state.msgSeq += 1;
     state.composeSeq += 1;
@@ -576,10 +987,19 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     state.agentLeaseState = null;
     state.activityLeased = false;
     state.eventSeq = 0;
+    state.mode = 'reader';
     state.draftDirty = false;
     state.draftSaving = false;
+    state.confirmingDiscard = false;
     state.draftSaveQueued = false;
+    state.draftSaveQueuedAuto = true;
+    state.draftOutcomeUnknown = false;
     state.draftStatus = '';
+    // After transport recovery, unknown results must still block writes.
+    if (state.locked) {
+      state.mutationInFlight = null;
+      state.mutationUnknown = null;
+    }
     state.filters = { query: '', scope: 'folder', unread: false, starred: false, attach: false, threaded: true };
     state.sessionGeneration = null;
     state.activityLastSentAt = 0;
@@ -598,12 +1018,17 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     $('agentStatusPill').textContent = t('Offline');
     $('agentTargetPill').textContent = t('Target: not set');
     $('agentTargetBtn').disabled = true;
-    $('toast').textContent = '';
-    $('toast').classList.remove('show');
+    $('checkMailboxBtn').hidden = !state.mutationUnknown || state.locked;
+    $('resolveUnknownBtn').style.display = state.mutationUnknown && !state.locked ? '' : 'none';
+    $('notificationStack').textContent = '';
+    closeSafeDialog(false, false);
   }
 
   function showPrivacyOverlay(title, text, canRetry = false) {
     state.hidden = true;
+    closeMailboxCheck(false);
+    closeSafeDialog(false, false);
+    $('notificationStack').hidden = true;
     $('lockedTitle').textContent = title;
     $('lockedText').textContent = text;
     $('lockedRecoveryText').textContent = t('Confirmed drafts remain in Drafts after reopening. Unconfirmed edits may be lost. Any unresolved mailbox change may already have happened; check the mailbox before deciding whether to repeat it.');
@@ -615,6 +1040,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 
   function hidePrivacyOverlay() {
     state.hidden = false;
+    $('notificationStack').hidden = false;
     $('lockedOverlay').classList.remove('show');
     $('app').inert = false;
   }
@@ -630,10 +1056,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 
   function enterConfirmedLock(reason = 'locked', outcomes = null) {
     const retained = outcomes || (state.agent && state.agent.mutation_outcomes) || state.lockedMutationOutcomes;
+    const unresolvedMutation = state.mutationUnknown;
     state.locked = true;
     clearSensitiveClientState();
-    const lockedText = state.mutationUnknown
-      ? t('The session is locked or hidden. An in-flight {action} may have completed; check before repeating it after reopening.', { action: state.mutationUnknown.label })
+    const lockedText = unresolvedMutation
+      ? t('The session is locked or hidden. An in-flight {action} may have completed; check before repeating it after reopening.', { action: unresolvedMutation.label })
       : t('Reopen Mail from robotou. This old session cannot be resumed.');
     showPrivacyOverlay(
       reason === 'invalid' ? t('Mail Session Invalid') : t('Mail Vault Locked'),
@@ -647,7 +1074,29 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   function enterTransportUncertain() {
     if (state.locked || state.hidden) return;
     state.transportStatus = 'interrupted';
+    // Quarantine only the in-memory draft. Clear the rendered mailbox, stop
+    // autosave and invalidate requests just as on lock. No persistent copy.
+    let suspended = null;
+    if (state.mutationInFlight) state.mutationUnknown = state.mutationInFlight;
+    if (state.compose && state.mode === 'composer' && Number.isSafeInteger(state.sessionGeneration)) {
+      // Detach the snapshot from every old promise. Interrupted local files
+      // need explicit retry; missing server attachments must block submission.
+      const old = state.compose;
+      const compose = { ...old, attachmentsReady: null, attachmentAbort: null, sending: false,
+        attachments: [...old.attachments], pendingFiles: [], loadingExisting: false,
+        pendingExisting: [...(old.pendingExisting || [])],
+        failedAttachmentFiles: [...old.failedAttachmentFiles, ...(old.pendingFiles || [])] };
+      if (old.loadingExisting || old.pendingFiles?.length) {
+        compose.attachmentLoadError = t('Attachment loading interrupted. Check attachments before continuing.');
+      }
+      suspended = { compose, generation: state.sessionGeneration, dirty: state.draftDirty,
+        unknown: state.draftOutcomeUnknown, saveId: state.mutationUnknown?.path === '/api/draft/save' ? state.mutationUnknown.id : null };
+    }
     clearSensitiveClientState();
+    if (suspended) {
+      suspended.timer = setTimeout(() => { state.suspendedDraft = null; }, Math.min(60000, state.idleTimeoutMs));
+      state.suspendedDraft = suspended;
+    }
     showPrivacyOverlay(
       t('Mail Hidden'),
       t('Connection interrupted. Shared lock status is not confirmed. Read-only recovery is bounded; reopen Mail from robotou if it does not recover.'),
@@ -679,8 +1128,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 
   async function recoverReadOnly() {
     await refreshState();
-    if (state.locked) return;
-    hidePrivacyOverlay();
+    // Only the winning, authenticated refresh may remove the privacy overlay.
+    if (state.locked || state.hidden) return;
     state.transportStatus = 'connected';
     state.readRetryAttempt = 0;
     $('retryServiceBtn').style.display = 'none';
@@ -706,6 +1155,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   }
 
   async function api(method, path, body) {
+    if (state.locked || state.lockPending || (state.hidden && method !== 'GET')) throw new Error(t('Mail vault is locked.'));
     const epoch = state.sessionEpoch;
     const opts = {
       method,
@@ -722,7 +1172,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       const error = new Error(t('Cannot reach the local mail service.'));
       error.transport = true;
       error.cause = cause;
-      enterTransportUncertain();
+      if (epoch === state.sessionEpoch) enterTransportUncertain();
       throw error;
     }
     let data;
@@ -766,13 +1216,14 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     if (state.mutationUnknown) {
       throw new Error(t('{action} result is unknown. Check before trying again.', { action: state.mutationUnknown.label }));
     }
-    const operation = { id: ++state.mutationSerial, label: displayLabel, path };
+    const operation = { id: ++state.mutationSerial, label: displayLabel, path, account: body?.account, folder: body?.folder };
     state.mutationInFlight = operation;
     try {
       return await api('POST', path, body);
     } catch (error) {
       if (error.transport || error.stale || error.invalidResponse || error.status === 423 || error.status >= 500 || error.code === 'mutation_outcome_unknown') {
-        state.mutationUnknown = operation;
+        if (!state.locked) state.mutationUnknown = operation;
+        $('checkMailboxBtn').hidden = state.locked;
         $('resolveUnknownBtn').style.display = state.locked ? 'none' : '';
         const warning = t('{action} result unknown. Check before trying again.', { action: displayLabel });
         setServiceStatus(warning, 'danger');
@@ -845,7 +1296,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (error) {
-      showToast(t('Export failed: {detail}', { detail: error.message }));
+      showToast(t('Export failed: {detail}', { detail: error.message }), 'error');
     }
   }
 
@@ -930,19 +1381,24 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   }
 
   async function refreshState() {
+    if (state.lockPending || state.locked) return;
     const refreshSeq = ++state.stateRefreshSeq;
     const navigationEpoch = state.navigationEpoch;
     const requestedAccount = state.activeAccount;
     const requestedFolder = state.activeFolder;
     const q = requestedAccount ? ('?account=' + encodeURIComponent(requestedAccount)) : '';
     const data = await api('GET', '/api/state' + q);
-    if (refreshSeq !== state.stateRefreshSeq) return;
+    if (refreshSeq !== state.stateRefreshSeq || state.lockPending || state.locked) return;
     state.locked = !!data.locked;
     if (state.locked) {
       enterConfirmedLock('locked', data.mutation_outcomes);
       return;
     }
     state.sessionGeneration = data.session_generation;
+    const suspended = state.suspendedDraft;
+    state.suspendedDraft = null;
+    clearTimeout(suspended?.timer);
+    const restoreDraft = suspended && suspended.generation === state.sessionGeneration && data.locked === false;
     hidePrivacyOverlay();
     if (data.idle_timeout_seconds) state.idleTimeoutMs = data.idle_timeout_seconds * 1000;
     state.activityLeased = !!data.idle_deferred;
@@ -993,6 +1449,19 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     if (data.event_seq) state.eventSeq = data.event_seq;
     renderAccountTree();
     renderAgent();
+    if (restoreDraft) {
+      state.compose = suspended.compose;
+      state.mode = 'composer';
+      state.draftDirty = suspended.dirty;
+      state.draftOutcomeUnknown = suspended.unknown || (suspended.saveId !== null && state.mutationUnknown?.id === suspended.saveId);
+      state.draftStatus = state.draftOutcomeUnknown
+        ? t('Draft save result unknown. Check the mailbox Drafts folder before saving again.')
+        : (state.draftDirty ? t('Unsaved changes') : '');
+      renderCenterTop();
+      setCompactView('content');
+      if (state.compose.attachmentLoadError) showToast(state.compose.attachmentLoadError, 'error', attachmentRecoveryAction());
+      if (state.mutationUnknown) showToast(t('{action} result unknown. Check before trying again.', { action: state.mutationUnknown.label }), 'unknown');
+    }
   }
 
   function folderRoleLabel(folder) {
@@ -1016,19 +1485,42 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       if (account === state.activeAccount) state.folders = data.folders || [];
       renderAccountTree();
     } catch (error) {
-      if (!error.stale) showToast(t('Failed to load folders: {detail}', { detail: error.message }));
+      if (!error.stale) showToast(t('Failed to load folders: {detail}', { detail: error.message }), 'error');
     }
   }
 
-  function canLeaveDirtyDraft() {
-    if (state.mode !== 'composer' || !state.compose || !state.draftDirty) return true;
-    return window.confirm(t('Discard unsaved draft changes and leave this composer?'));
+  async function canLeaveDirtyDraft() {
+    if (state.mode !== 'composer' || !state.compose) return true;
+    const epoch = state.sessionEpoch;
+    const compose = state.compose;
+    const composeSeq = state.composeSeq;
+    if (state.confirmingDiscard) return false;
+    if (state.draftSaving || compose.sending) {
+      showToast(compose.sending ? t('Sending...') : t('Saving draft...'));
+      return false;
+    }
+    if (!state.draftDirty) return true;
+    const version = compose.editVersion;
+    state.confirmingDiscard = true;
+    clearTimeout(state.autoSaveTimer);
+    try {
+      const confirmed = await confirmAction(
+        t('Discard unsaved draft changes and leave this composer?'),
+        t('Discard'),
+        t('Unsaved changes')
+      );
+      return confirmed && epoch === state.sessionEpoch && state.compose === compose && state.composeSeq === composeSeq && compose.editVersion === version && !state.locked && !state.hidden;
+    } finally {
+      state.confirmingDiscard = false;
+      // Navigation clears/replaces this composer. If it stays, resume autosave.
+      if (state.compose === compose && !state.hidden && !state.locked) scheduleDraftSave();
+    }
   }
 
   async function activateFolder(account, folder) {
     if (account === state.activeAccount && folder.name === state.activeFolder) return;
     const navigationEpoch = ++state.navigationEpoch;
-    if (!canLeaveDirtyDraft()) return;
+    if (!await canLeaveDirtyDraft() || navigationEpoch !== state.navigationEpoch) return;
     state.composeSeq += 1;
     state.compose = null;
     state.mode = 'reader';
@@ -1120,7 +1612,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
               unread.textContent = String(folder.unread);
               button.appendChild(unread);
             }
-            button.addEventListener('click', () => activateFolder(acc.address, folder).catch((error) => showToast(t('Switch folder failed: {detail}', { detail: error.message }))));
+            button.addEventListener('click', () => activateFolder(acc.address, folder).catch((error) => showToast(t('Switch folder failed: {detail}', { detail: error.message }), 'error')));
             item.appendChild(button);
             nested.appendChild(item);
           }
@@ -1223,7 +1715,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       if (isBackground && data.new_unread && data.new_unread.length > 0) {
         const first = data.new_unread[0];
         const extra = data.new_unread.length > 1 ? t(' (+{count} more)', { count: data.new_unread.length - 1 }) : '';
-        showToast(t('New mail from {sender}: {subject}{extra}', { sender: first.from, subject: first.subject, extra }));
+        showToast(t('New mail from {sender}: {subject}{extra}', { sender: first.from, subject: first.subject, extra }), 'notice');
       }
       renderMessages();
       if (keepScroll) list.scrollTop = keepScroll;
@@ -1233,7 +1725,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         state.listStatus = 'error';
         state.listError = t('Failed to load messages: {detail}', { detail: e.message });
         renderMessages();
-        showToast(state.listError);
+        showToast(state.listError, 'error');
       }
     }
   }
@@ -1426,7 +1918,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   }
 
   async function openMessage(uid, account = state.activeAccount, folder = state.activeFolder, uidValidity = state.listUidValidity) {
-    if (!canLeaveDirtyDraft()) return;
+    const navigationEpoch = ++state.navigationEpoch;
+    if (!await canLeaveDirtyDraft() || navigationEpoch !== state.navigationEpoch) return;
     if (state.mode === 'composer') {
       state.composeSeq += 1;
       state.compose = null;
@@ -1458,7 +1951,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       setCompactView('content');
     } catch (e) {
       if (seq !== state.msgSeq || e.stale) return;
-      showToast(t('Failed to read message: {detail}', { detail: e.message }));
+      showToast(t('Failed to read message: {detail}', { detail: e.message }), 'error');
     }
   }
 
@@ -1617,8 +2110,13 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     } catch { return value; }
   }
 
-  function startCompose(initial) {
-    if (state.mode === 'composer' && state.compose && state.draftDirty && !canLeaveDirtyDraft()) return false;
+  async function startCompose(initial) {
+    const epoch = state.sessionEpoch;
+    const navigationEpoch = ++state.navigationEpoch;
+    const previousCompose = state.compose;
+    const previousComposeSeq = state.composeSeq;
+    if (!await canLeaveDirtyDraft()) return false;
+    if (epoch !== state.sessionEpoch || navigationEpoch !== state.navigationEpoch || state.compose !== previousCompose || state.composeSeq !== previousComposeSeq || state.locked || state.hidden) return false;
     state.msgSeq += 1;
     state.composeSeq += 1;
     state.mode = 'composer';
@@ -1646,6 +2144,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       attachmentVersion: 0,
       attachmentLoadError: null,
       failedAttachmentFiles: [],
+      pendingExisting: [],
       editVersion: 0,
     };
     state.draftDirty = false;
@@ -1657,7 +2156,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     return true;
   }
 
-  function openReply(msg, all) {
+  async function openReply(msg, all) {
     const account = msg.account || state.activeAccount;
     const to = (msg.reply_to && msg.reply_to.length ? msg.reply_to : msg.from).join(', ');
     const cc = all ? [...(msg.to || []), ...(msg.cc || [])].filter((x) => !x.includes(account || '')).join(', ') : '';
@@ -1666,19 +2165,19 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       + (msg.text || '').split('\n').map((l) => '> ' + l).join('\n');
     const refs = [...(msg.references || [])];
     if (msg.message_id) refs.push(msg.message_id);
-    startCompose({ account, to, cc, subject: subj, body: quoted, in_reply_to: msg.message_id, references: refs });
+    await startCompose({ account, to, cc, subject: subj, body: quoted, in_reply_to: msg.message_id, references: refs });
   }
 
-  function openForward(msg) {
+  async function openForward(msg) {
     const account = msg.account || state.activeAccount;
     const subj = /^fwd?:/i.test(msg.subject || '') ? msg.subject : ('Fwd: ' + (msg.subject || ''));
     const body = '\n\n---------- Forwarded message ----------\nFrom: ' + (msg.from || []).join(', ')
       + '\nDate: ' + (msg.date || '') + '\nSubject: ' + (msg.subject || '') + '\n\n' + (msg.text || '');
-    startCompose({ account, subject: subj, body });
+    await startCompose({ account, subject: subj, body });
   }
 
-  function openEditDraft(msg) {
-    startCompose({
+  async function openEditDraft(msg) {
+    if (!await startCompose({
       account: msg.account,
       folder: msg.folder,
       to: (msg.to || []).join(', '),
@@ -1690,47 +2189,63 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       references: msg.references || [],
       replace_uid: msg.uid,
       uid_validity: msg.uidValidity,
-    });
-    if (msg.attachments && msg.attachments.length > 0 && state.compose) {
-      const seq = state.composeSeq;
-      const targetCompose = state.compose;
-      targetCompose.attachmentsReady = (async () => {
-        for (let idx = 0; idx < msg.attachments.length; idx++) {
-          const att = msg.attachments[idx];
+    })) return;
+    if (msg.attachments?.length && state.compose) {
+      state.compose.pendingExisting = msg.attachments.map(({ name, mime }, index) => ({
+        name, mime, index, account: msg.account, folder: msg.folder, uid: msg.uid, uidValidity: msg.uidValidity,
+      }));
+      queueExistingAttachments(state.compose);
+    }
+  }
+
+  // Only explicit retry resumes unfinished downloads. Use the original mailbox
+  // identity and index, never a newly selected folder or the current array length.
+  function queueExistingAttachments(targetCompose) {
+    if (state.hidden || state.locked || state.compose !== targetCompose || targetCompose.loadingExisting) return;
+    const seq = state.composeSeq;
+    targetCompose.loadingExisting = true;
+    targetCompose.attachmentAbort ||= new AbortController();
+    const { signal } = targetCompose.attachmentAbort;
+    const previous = targetCompose.attachmentsReady || Promise.resolve();
+    targetCompose.attachmentsReady = previous.then(async () => {
+        while (targetCompose.pendingExisting.length) {
+          const att = targetCompose.pendingExisting[0];
+          if (state.composeSeq !== seq || state.compose !== targetCompose) return;
           try {
             const url = buildUrl('/api/attachment', {
-              account: msg.account,
-              folder: msg.folder,
-              uid: String(msg.uid),
-              uid_validity: String(msg.uidValidity),
-              index: String(idx),
+              account: att.account,
+              folder: att.folder,
+              uid: String(att.uid),
+              uid_validity: String(att.uidValidity),
+              index: String(att.index),
             });
-            const res = await fetch(url, { headers: { 'X-Robotou-Token': TOKEN } });
+            if (signal.aborted) return;
+            const res = await fetch(url, { headers: { 'X-Robotou-Token': TOKEN }, signal });
             if (!res.ok) {
               throw new Error('HTTP ' + res.status);
             }
             const blob = await res.blob();
-            const b64 = await fileToBase64(blob);
+            const b64 = await fileToBase64(blob, signal);
             if (state.composeSeq !== seq || state.compose !== targetCompose) return;
             targetCompose.attachments.push({
               name: att.name,
               mime: att.mime || 'application/octet-stream',
               data_base64: b64,
             });
+            targetCompose.pendingExisting.shift();
           } catch (err) {
             if (state.composeSeq !== seq || state.compose !== targetCompose) return;
             targetCompose.attachmentLoadError = t('Failed to load existing attachment "{name}": {detail}', { name: att.name, detail: err && err.message ? err.message : String(err) });
             state.draftStatus = targetCompose.attachmentLoadError;
-            showToast(targetCompose.attachmentLoadError);
-            if (state.mode === 'composer') renderComposerPreservingFocus();
+            showToast(targetCompose.attachmentLoadError, 'error', attachmentRecoveryAction());
             return;
           }
         }
-        if (state.composeSeq === seq && state.compose === targetCompose && state.mode === 'composer') {
-          renderComposerPreservingFocus();
-        }
-      })();
-    }
+        if (!targetCompose.failedAttachmentFiles.length) targetCompose.attachmentLoadError = null;
+    }).finally(() => {
+      targetCompose.loadingExisting = false;
+      if (state.composeSeq === seq && state.compose === targetCompose && state.mode === 'composer') renderComposerPreservingFocus();
+    });
   }
 
   function renderComposer(container) {
@@ -1822,14 +2337,18 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       if (files.length > 0) queueAttachmentFiles(c, files);
     });
     attRow.append(fileLabel, fileInp);
-    if (c.failedAttachmentFiles.length > 0) {
+    if (c.failedAttachmentFiles.length > 0 || (c.pendingExisting.length && !c.loadingExisting)) {
       const retry = document.createElement('button');
       retry.type = 'button';
+      retry.id = 'composeRetryAttachmentsBtn';
       retry.textContent = t('Retry failed attachments');
-      retry.disabled = !!c.sending;
+      retry.disabled = !!c.sending || !!c.loadingExisting;
       retry.addEventListener('click', () => {
+        if (state.compose !== c || state.hidden || state.locked || c.sending || c.loadingExisting) return;
+        if (c.pendingExisting.length) queueExistingAttachments(c);
         const files = c.failedAttachmentFiles.splice(0);
-        queueAttachmentFiles(c, files);
+        if (files.length) queueAttachmentFiles(c, files);
+        else renderComposerPreservingFocus();
       });
       const removeFailed = document.createElement('button');
       removeFailed.type = 'button';
@@ -1837,11 +2356,12 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       removeFailed.disabled = !!c.sending;
       removeFailed.addEventListener('click', () => {
         c.failedAttachmentFiles = [];
-        c.attachmentLoadError = null;
+        if (!c.pendingExisting.length) c.attachmentLoadError = null;
         markDraftDirty();
         renderComposerPreservingFocus();
       });
-      attRow.append(retry, removeFailed);
+      attRow.appendChild(retry);
+      if (c.failedAttachmentFiles.length) attRow.appendChild(removeFailed);
     }
     c.attachments.forEach((a, i) => {
       const chip = document.createElement('span');
@@ -1884,8 +2404,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     discardBtn.className = 'danger';
     discardBtn.textContent = t('Discard');
     discardBtn.disabled = !!c.sending;
-    discardBtn.addEventListener('click', () => {
-      if (state.draftDirty && !window.confirm(t('Discard unsaved draft changes?'))) return;
+    discardBtn.addEventListener('click', async () => {
+      const compose = state.compose;
+      const composeSeq = state.composeSeq;
+      if (!await canLeaveDirtyDraft()) return;
+      if (state.compose !== compose || state.composeSeq !== composeSeq || state.locked || state.hidden) return;
       clearTimeout(state.autoSaveTimer);
       state.composeSeq += 1;
       state.compose = null;
@@ -1931,25 +2454,34 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     markDraftDirty();
     state.draftStatus = t('Preparing attachments...');
     const previous = compose.attachmentsReady || Promise.resolve();
-    compose.attachmentLoadError = null;
+    if (!compose.pendingExisting.length && !compose.failedAttachmentFiles.length) compose.attachmentLoadError = null;
+    compose.attachmentAbort ||= new AbortController();
+    const { signal } = compose.attachmentAbort;
+    compose.pendingFiles ||= [];
+    compose.pendingFiles.push(...files);
     compose.attachmentsReady = previous.then(async () => {
-      const failed = [];
       for (const file of files) {
+        if (signal.aborted) return;
         try {
-          const b64 = await fileToBase64(file);
+          const b64 = await fileToBase64(file, signal);
           if (state.composeSeq !== seq || state.compose !== compose) return;
           compose.attachments.push({ name: file.name, mime: file.type || 'application/octet-stream', data_base64: b64 });
         } catch (error) {
           if (state.composeSeq !== seq || state.compose !== compose) return;
-          failed.push(file);
+          compose.failedAttachmentFiles.push(file);
           compose.attachmentLoadError = t('Failed to read attachment "{name}": {detail}', { name: file.name, detail: error && error.message ? error.message : String(error) });
         }
+        compose.pendingFiles.shift();
       }
-      if (failed.length > 0) compose.failedAttachmentFiles.push(...failed);
     }).finally(() => {
       if (state.composeSeq === seq && state.compose === compose && state.mode === 'composer') renderComposerPreservingFocus();
     });
     renderComposerPreservingFocus();
+  }
+
+  function attachmentProblem(compose) {
+    if (!compose.failedAttachmentFiles.length && !compose.pendingExisting.length) return null;
+    return compose.attachmentLoadError || t('Attachment loading interrupted. Check attachments before continuing.');
   }
 
   async function awaitStableAttachments(compose) {
@@ -1971,10 +2503,15 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     return (folders.find((folder) => folder.role === 'drafts') || {}).name || 'Drafts';
   }
 
-  function fileToBase64(file) {
+  function fileToBase64(file, signal) {
     const epoch = state.sessionEpoch;
     return new Promise((resolve, reject) => {
+      signal.throwIfAborted();
       const reader = new FileReader();
+      const abort = () => reader.abort();
+      signal.addEventListener('abort', abort, { once: true });
+      reader.onabort = () => reject(signal.reason);
+      reader.onloadend = () => signal.removeEventListener('abort', abort);
       reader.onload = () => {
         if (epoch !== state.sessionEpoch) {
           reject(new Error(t('Ignored a file read from an old session.')));
@@ -1997,20 +2534,29 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     state.draftStatus = t('Unsaved changes');
     const lbl = $('draftStatusLabel');
     if (lbl) lbl.textContent = state.draftStatus;
+    scheduleDraftSave();
+  }
+
+  function scheduleDraftSave() {
     clearTimeout(state.autoSaveTimer);
+    const compose = state.compose;
     state.autoSaveTimer = setTimeout(() => {
-      if (state.mode === 'composer' && state.compose && state.draftDirty) {
+      if (state.mode === 'composer' && compose && state.compose === compose && state.draftDirty && !state.locked && !state.hidden) {
         saveComposedDraft(true);
       }
     }, 5000);
   }
 
   async function saveComposedDraft(isAuto) {
-    if (!state.compose) return;
+    if (!state.compose || state.confirmingDiscard || state.mailCheck || state.compose.sending) return;
     if (state.draftOutcomeUnknown) {
       state.draftStatus = t('Draft save result unknown. Check the mailbox Drafts folder before saving again.');
       const unknownLabel = $('draftStatusLabel');
       if (unknownLabel) unknownLabel.textContent = state.draftStatus;
+      return;
+    }
+    if (state.mutationUnknown) {
+      if (!isAuto) showToast(t('{action} result is unknown. Check before trying again.', { action: state.mutationUnknown.label }), 'unknown');
       return;
     }
     if (state.draftSaving) {
@@ -2029,17 +2575,19 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     try {
       await awaitStableAttachments(targetCompose);
       if (state.composeSeq !== seq || state.compose !== targetCompose) return;
-      if (targetCompose.attachmentLoadError) {
-        state.draftStatus = targetCompose.attachmentLoadError;
+      const problem = attachmentProblem(targetCompose);
+      if (problem) {
+        state.draftStatus = problem;
         const lErr = $('draftStatusLabel');
         if (lErr) lErr.textContent = state.draftStatus;
-        if (!isAuto) showToast(targetCompose.attachmentLoadError);
+        if (!isAuto) showToast(problem, 'error', attachmentRecoveryAction());
         return;
       }
       const savedVersion = targetCompose.editVersion || 0;
       const identity = targetCompose.draftIdentity;
       const submittedAccount = identity ? identity.account : targetCompose.account;
       const draftsFolder = identity ? identity.folder : (targetCompose.folder || await draftsFolderForAccount(submittedAccount));
+      if (state.composeSeq !== seq || state.compose !== targetCompose) return;
       const payload = {
         account: submittedAccount,
         folder: identity ? identity.folder : draftsFolder,
@@ -2059,7 +2607,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         if (!res.uid || !res.uid_validity || !res.folder) {
           const error = new Error(t('The local mail service returned an invalid acknowledgement. Check the mailbox before trying again.'));
           error.outcomeUnknown = true;
-          state.mutationUnknown = state.mutationUnknown || { id: ++state.mutationSerial, label: t('Draft save'), path: '/api/draft/save' };
+          state.mutationUnknown = state.mutationUnknown || { id: ++state.mutationSerial, label: t('Draft save'), path: '/api/draft/save', account: payload.account, folder: payload.folder };
+          $('checkMailboxBtn').hidden = false;
           $('resolveUnknownBtn').style.display = '';
           throw error;
         }
@@ -2083,7 +2632,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         }
         const l2 = $('draftStatusLabel');
         if (l2) l2.textContent = state.draftStatus;
-        if (!isAuto) showToast(t('Draft saved'));
+        if (!isAuto) showToast(t('Draft saved'), 'success');
       }
     } catch (e) {
       if (state.composeSeq === seq && state.compose === targetCompose) {
@@ -2096,10 +2645,16 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         }
         const l2 = $('draftStatusLabel');
         if (l2) l2.textContent = state.draftStatus;
+        if (!isAuto) showToast(
+          state.draftStatus,
+          e.outcomeUnknown ? 'unknown' : 'error',
+          e.outcomeUnknown ? mailboxCheckAction() : composerRecoveryAction()
+        );
       }
     } finally {
+      if (state.composeSeq !== seq || state.compose !== targetCompose) return;
       state.draftSaving = false;
-      if (state.composeSeq === seq && state.compose === targetCompose && state.mode === 'composer') renderComposerPreservingFocus();
+      if (state.mode === 'composer') renderComposerPreservingFocus();
       if (!state.draftOutcomeUnknown && state.draftSaveQueued && state.compose && state.mode === 'composer') {
         const nextAuto = state.draftSaveQueuedAuto;
         state.draftSaveQueued = false;
@@ -2113,7 +2668,15 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   }
 
   async function sendComposed() {
-    if (!state.compose || state.compose.sending) return;
+    if (!state.compose || state.compose.sending || state.mailCheck) return;
+    if (state.mutationUnknown) {
+      showToast(t('{action} result is unknown. Check before trying again.', { action: state.mutationUnknown.label }), 'unknown');
+      return;
+    }
+    if (state.draftSaving) {
+      showToast(t('Another change is still awaiting a result.'), 'notice');
+      return;
+    }
     const seq = state.composeSeq;
     const targetCompose = state.compose;
     targetCompose.sending = true;
@@ -2121,8 +2684,9 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     try {
       await awaitStableAttachments(targetCompose);
       if (state.composeSeq !== seq || state.compose !== targetCompose) return;
-      if (targetCompose.attachmentLoadError) {
-        showToast(targetCompose.attachmentLoadError);
+      const problem = attachmentProblem(targetCompose);
+      if (problem) {
+        showToast(problem, 'error', attachmentRecoveryAction());
         return;
       }
       const payload = {
@@ -2140,13 +2704,17 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       if (!res || res.ok !== true) {
         const error = new Error(t('The local mail service returned an invalid acknowledgement. Check the mailbox before trying again.'));
         error.outcomeUnknown = true;
-        state.mutationUnknown = state.mutationUnknown || { id: ++state.mutationSerial, label: t('Send'), path: '/api/send' };
+        state.mutationUnknown = state.mutationUnknown || { id: ++state.mutationSerial, label: t('Send'), path: '/api/send', account: payload.account };
+        $('checkMailboxBtn').hidden = false;
         $('resolveUnknownBtn').style.display = '';
         throw error;
       }
-      showToast(res.copy_outcome === 'unknown'
-        ? t('Email sent, but whether a copy was kept in Sent is unknown.')
-        : t('Email sent'));
+      showToast(
+        res.copy_outcome === 'unknown'
+          ? t('Email sent, but whether a copy was kept in Sent is unknown.')
+          : t('Email sent'),
+        res.copy_outcome === 'unknown' ? 'unknown' : 'success'
+      );
       if (state.composeSeq === seq && state.compose === targetCompose) {
         clearTimeout(state.autoSaveTimer);
         state.composeSeq += 1;
@@ -2156,7 +2724,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       }
       loadMessages();
     } catch (e) {
-      showToast(e.outcomeUnknown ? e.message : t('Send failed: {detail}', { detail: e.message }));
+      showToast(
+        e.outcomeUnknown ? e.message : t('Send failed: {detail}', { detail: e.message }),
+        e.outcomeUnknown ? 'unknown' : 'error',
+        e.outcomeUnknown ? mailboxCheckAction() : composerRecoveryAction()
+      );
     } finally {
       if (state.composeSeq === seq && state.compose === targetCompose) {
         targetCompose.sending = false;
@@ -2180,7 +2752,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       }, t('Update message flags'));
       await loadMessages();
     } catch (e) {
-      showToast(e.outcomeUnknown ? e.message : t('Update flags failed: {detail}', { detail: e.message }));
+      showToast(e.outcomeUnknown ? e.message : t('Update flags failed: {detail}', { detail: e.message }), e.outcomeUnknown ? 'unknown' : 'error');
     }
   }
 
@@ -2188,15 +2760,19 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     if (!uids || uids.length === 0) return;
     const account = (target && target.account) || state.activeAccount;
     const fromFolder = (target && target.folder) || state.activeFolder;
-    const dest = window.prompt(t('Move {count} message(s) to folder:', { count: uids.length }), 'Archive');
-    if (!dest || !dest.trim()) return;
+    const epoch = state.sessionEpoch;
+    const navigation = state.navigationEpoch;
+    const validity = target && target.uidValidity !== undefined ? target.uidValidity : state.listUidValidity;
+    const result = await confirmAction(t('Move {count} message(s) to folder:', { count: uids.length }), t('Move'), t('Move'), { value: 'Archive' });
+    const dest = result?.value;
+    if (!dest || epoch !== state.sessionEpoch || navigation !== state.navigationEpoch || state.hidden || state.locked) return;
     try {
       const res = await mutationApi('/api/message/move', {
         account,
         from_folder: fromFolder,
-        to_folder: dest.trim(),
+        to_folder: dest,
         uids,
-        uid_validity: target && target.uidValidity !== undefined ? target.uidValidity : state.listUidValidity,
+        uid_validity: validity,
       }, t('Move'));
         state.selectedMessageKeys.clear();
       if (state.activeMessage
@@ -2206,10 +2782,10 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         state.activeMessage = null;
         renderCenterTop();
       }
-      showToast(t('Messages moved.'));
+      showToast(t('Messages moved.'), 'success');
       await loadMessages();
     } catch (e) {
-      showToast(e.outcomeUnknown ? e.message : t('Move failed: {detail}', { detail: e.message }));
+      showToast(e.outcomeUnknown ? e.message : t('Move failed: {detail}', { detail: e.message }), e.outcomeUnknown ? 'unknown' : 'error');
     }
   }
 
@@ -2217,12 +2793,17 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     if (!uids || uids.length === 0) return;
     const account = (target && target.account) || state.activeAccount;
     const folder = (target && target.folder) || state.activeFolder;
-    let isPermanent = !!permanent;
-    if (!isPermanent && isTrashFolder(folder)) {
-      if (!window.confirm(t('Permanently delete {count} message(s) from "{folder}"? This cannot be undone.', { count: uids.length, folder }))) {
-        return;
-      }
-      isPermanent = true;
+    const epoch = state.sessionEpoch;
+    const navigation = state.navigationEpoch;
+    const validity = target && target.uidValidity !== undefined ? target.uidValidity : state.listUidValidity;
+    const isPermanent = !!permanent || isTrashFolder(folder);
+    if (isPermanent) {
+      const confirmed = await confirmAction(
+        t('Permanently delete {count} message(s) from "{folder}"? This cannot be undone.', { count: uids.length, folder }),
+        t('Permanently delete {count} message(s)', { count: uids.length }),
+        t('Delete')
+      );
+      if (!confirmed || epoch !== state.sessionEpoch || navigation !== state.navigationEpoch || state.locked || state.hidden) return;
     }
     try {
       const res = await mutationApi('/api/message/delete', {
@@ -2230,7 +2811,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         folder,
         uids,
         permanent: isPermanent,
-        uid_validity: target && target.uidValidity !== undefined ? target.uidValidity : state.listUidValidity,
+        uid_validity: validity,
       }, t('Delete'));
         state.selectedMessageKeys.clear();
       if (state.activeMessage
@@ -2240,10 +2821,10 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         state.activeMessage = null;
         renderCenterTop();
       }
-      showToast(t('Messages deleted.'));
+      showToast(t('Messages deleted.'), 'success');
       await loadMessages();
     } catch (e) {
-      showToast(e.outcomeUnknown ? e.message : t('Delete failed: {detail}', { detail: e.message }));
+      showToast(e.outcomeUnknown ? e.message : t('Delete failed: {detail}', { detail: e.message }), e.outcomeUnknown ? 'unknown' : 'error');
     }
   }
 
@@ -2527,7 +3108,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       if (inp.value.trim() === text) inp.value = '';
       renderAgent();
     } catch (e) {
-      showToast(e.outcomeUnknown ? e.message : t('Agent error: {detail}', { detail: e.message }));
+      showToast(e.outcomeUnknown ? e.message : t('Agent error: {detail}', { detail: e.message }), e.outcomeUnknown ? 'unknown' : 'error');
     }
   }
 
@@ -2536,9 +3117,12 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       const res = await mutationApi('/api/agent/approve', { action_id: actionId }, t('Agent approval'));
       if (res.snapshot) state.agent = res.snapshot;
       renderAgent();
-      setTimeout(() => { refreshState().then(() => loadMessages(true)); }, 400);
+      const epoch = state.sessionEpoch;
+      setTimeout(() => {
+        if (epoch === state.sessionEpoch && !state.hidden && !state.locked) refreshState().then(() => loadMessages(true));
+      }, 400);
     } catch (e) {
-      showToast(e.outcomeUnknown ? e.message : t('Approve failed: {detail}', { detail: e.message }));
+      showToast(e.outcomeUnknown ? e.message : t('Approve failed: {detail}', { detail: e.message }), e.outcomeUnknown ? 'unknown' : 'error');
     }
   }
 
@@ -2548,7 +3132,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       if (res.snapshot) state.agent = res.snapshot;
       renderAgent();
     } catch (e) {
-      showToast(t('Reject failed: {detail}', { detail: e.message }));
+      showToast(t('Reject failed: {detail}', { detail: e.message }), 'error');
     }
   }
 
@@ -2659,6 +3243,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     document.documentElement.setAttribute('data-theme', cur === 'light' ? 'dark' : 'light');
   });
   $('lockBtn').addEventListener('click', async () => {
+    state.lockPending = true;
     const pending = state.mutationInFlight;
     state.lockedMutationOutcomes = (state.agent && state.agent.mutation_outcomes) || state.lockedMutationOutcomes;
     clearSensitiveClientState();
@@ -2713,9 +3298,18 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     $('retryAgentBtn').style.display = 'none';
     connectAgentStream();
   });
-  $('resolveUnknownBtn').addEventListener('click', () => {
+  $('resolveUnknownBtn').addEventListener('click', async () => {
+    if (state.mailCheck || state.mutationInFlight || state.locked || state.hidden || !state.mutationUnknown) return;
     if (state.draftOutcomeUnknown && state.compose) {
-      if (!window.confirm(t('After checking Drafts, create a new unbound draft from these preserved edits? This can duplicate a draft that already exists.'))) return;
+      const compose = state.compose;
+      const composeSeq = state.composeSeq;
+      const unknown = state.mutationUnknown;
+      if (!await confirmAction(
+        t('After checking Drafts, create a new unbound draft from these preserved edits? This can duplicate a draft that already exists.'),
+        t('I checked the mailbox'),
+        t('Draft save result unknown. Check the mailbox Drafts folder before saving again.')
+      )) return;
+      if (state.compose !== compose || state.composeSeq !== composeSeq || state.mutationUnknown !== unknown || state.locked || state.hidden) return;
       state.compose.draftIdentity = null;
       state.compose.replace_uid = null;
       state.compose.uid_validity = null;
@@ -2725,9 +3319,25 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       state.draftStatus = t('Preserved edits are now a new unsaved draft. Check Drafts before saving to avoid a duplicate.');
       renderComposerPreservingFocus();
     }
+    // Acknowledging an outcome must not arm a delayed save of the same edits.
+    clearTimeout(state.autoSaveTimer);
+    state.autoSaveTimer = null;
+    const operation = state.mutationUnknown.id;
     state.mutationUnknown = null;
+    $('checkMailboxBtn').hidden = true;
     $('resolveUnknownBtn').style.display = 'none';
+    if (operation != null) {
+      for (const item of $('notificationStack').querySelectorAll('.notification.unknown')) {
+        if (item.dataset.operation === String(operation)) item.remove();
+      }
+    }
     setServiceStatus(t('Mailbox check acknowledged. No automatic retry was made.'), '');
+    if (state.mode === 'composer' && state.compose) {
+      setCompactView('content');
+      focusComposerControl();
+    } else {
+      focusVisible($('composeBtn'));
+    }
   });
   $('composeBtn').addEventListener('click', () => startCompose({}));
   window.addEventListener('keydown', (event) => {
@@ -2748,9 +3358,12 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   $('newFolderBtn').addEventListener('click', async () => {
     const targetEpoch = state.navigationEpoch;
     const targetAccount = state.activeAccount;
-    const inside = state.activeFolder && window.confirm(t('Create inside "{folder}"?', { folder: state.activeFolder }));
-    const name = window.prompt(t('New folder name:'));
-    if (!name || !name.trim()) return;
+    const targetFolder = state.activeFolder;
+    const result = await confirmAction(t('New folder name:'), t('Create folder'), t('Create folder'), {
+      parent: targetFolder && t('Create inside "{folder}"?', { folder: targetFolder }),
+    });
+    if (!result?.value || targetEpoch !== state.navigationEpoch || targetAccount !== state.activeAccount || targetFolder !== state.activeFolder || state.hidden || state.locked) return;
+    const { value: name, inside } = result;
     const parent = state.folders.find((folder) => folder.name === state.activeFolder);
     if (inside && (!parent || !parent.delimiter)) {
       showToast(t('This server does not support nested folders here.'));
@@ -2761,7 +3374,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       await mutationApi('/api/folder/create', { account: targetAccount, name: fullName }, t('Create folder'));
       state.folderCache.delete(targetAccount);
       if (targetEpoch === state.navigationEpoch) await refreshState();
-    } catch (e) { showToast(e.message); }
+    } catch (e) { showToast(e.message, e.outcomeUnknown ? 'unknown' : 'error'); }
   });
   $('renameFolderBtn').addEventListener('click', async () => {
     const targetEpoch = state.navigationEpoch;
@@ -2772,8 +3385,9 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       showToast(t('Special-use folders cannot be removed or renamed.'));
       return;
     }
-    const to = window.prompt(t('Rename "{folder}" to:', { folder: targetFolder }), targetFolder);
-    if (!to || !to.trim() || to.trim() === targetFolder) return;
+    const result = await confirmAction(t('Rename "{folder}" to:', { folder: targetFolder }), t('Rename folder'), t('Rename folder'), { value: targetFolder });
+    const to = result?.value;
+    if (!to || to === targetFolder || targetEpoch !== state.navigationEpoch || targetAccount !== state.activeAccount || targetFolder !== state.activeFolder || state.hidden || state.locked) return;
     try {
       await mutationApi('/api/folder/rename', { account: targetAccount, from: targetFolder, to: to.trim() }, t('Rename folder'));
       state.folderCache.delete(targetAccount);
@@ -2782,7 +3396,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         await refreshState();
         await loadMessages();
       }
-    } catch (e) { showToast(e.message); }
+    } catch (e) { showToast(e.message, e.outcomeUnknown ? 'unknown' : 'error'); }
   });
   $('deleteFolderBtn').addEventListener('click', async () => {
     const targetEpoch = state.navigationEpoch;
@@ -2797,7 +3411,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     const question = count === null
       ? t('Delete folder "{folder}"?', { folder: targetFolder })
       : t('Delete folder "{folder}" with {count} message(s)?', { folder: targetFolder, count });
-    if (!window.confirm(question)) return;
+    if (!await confirmAction(question, t('Delete folder'), t('Delete folder'))) return;
+    if (targetEpoch !== state.navigationEpoch || targetAccount !== state.activeAccount || targetFolder !== state.activeFolder || state.locked || state.hidden) return;
     try {
       await mutationApi('/api/folder/delete', { account: targetAccount, name: targetFolder }, t('Delete folder'));
       state.folderCache.delete(targetAccount);
@@ -2806,18 +3421,23 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         await refreshState();
         await loadMessages();
       }
-    } catch (e) { showToast(e.message); }
+    } catch (e) { showToast(e.message, e.outcomeUnknown ? 'unknown' : 'error'); }
   });
   $('emptyFolderBtn').addEventListener('click', async () => {
     const targetEpoch = state.navigationEpoch;
     const targetAccount = state.activeAccount;
     const targetFolder = state.activeFolder;
-    if (!window.confirm(t('Permanently delete EVERY message in "{folder}"?', { folder: targetFolder }))) return;
+    if (!await confirmAction(
+      t('Permanently delete EVERY message in "{folder}"?', { folder: targetFolder }),
+      t('Empty folder'),
+      t('Empty folder')
+    )) return;
+    if (targetEpoch !== state.navigationEpoch || targetAccount !== state.activeAccount || targetFolder !== state.activeFolder || state.locked || state.hidden) return;
     try {
       await mutationApi('/api/folder/empty', { account: targetAccount, folder: targetFolder }, t('Empty folder'));
-      showToast(t('Folder emptied.'));
+      showToast(t('Folder emptied.'), 'success');
       if (targetEpoch === state.navigationEpoch && state.activeAccount === targetAccount && state.activeFolder === targetFolder) await loadMessages();
-    } catch (e) { showToast(e.message); }
+    } catch (e) { showToast(e.message, e.outcomeUnknown ? 'unknown' : 'error'); }
   });
 
   $('searchBtn').addEventListener('click', () => {
@@ -2922,7 +3542,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       if (res.snapshot) state.agent = res.snapshot;
       renderAgent();
     } catch (e) {
-      showToast(t('Could not change Agent target: {detail}', { detail: e.message }));
+      showToast(t('Could not change Agent target: {detail}', { detail: e.message }), 'error');
     }
   });
   $('agentSendBtn').addEventListener('click', sendAgentMessage);
@@ -2943,14 +3563,21 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       showToast(t('Stop the current Agent request before clearing the conversation.'));
       return;
     }
-    if (!window.confirm(t('Clear the Mail Agent conversation? This does not undo completed actions.'))) return;
+    const agent = state.agent;
+    if (!await confirmAction(
+      t('Clear the Mail Agent conversation? This does not undo completed actions.'),
+      t('Clear'),
+      t('Clear Agent conversation')
+    )) return;
+    const currentStatus = state.agent && state.agent.status ? state.agent.status.state : 'idle';
+    if (state.agent !== agent || (currentStatus !== 'idle' && currentStatus !== 'error') || state.locked || state.hidden) return;
     const res = await mutationApi('/api/agent/clear', {}, t('Clear Agent conversation'));
     if (res.snapshot) state.agent = res.snapshot;
     renderAgent();
   });
-  $('openAgentDraftBtn').addEventListener('click', () => {
+  $('openAgentDraftBtn').addEventListener('click', async () => {
     if (state.agent && state.agent.last_draft) {
-      if (startCompose(state.agent.last_draft)) showToast(t('Loaded draft prepared by Mail Agent'));
+      if (await startCompose(state.agent.last_draft)) showToast(t('Loaded draft prepared by Mail Agent'), 'success');
     }
   });
 
@@ -3004,7 +3631,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   updateDrawerAccessibility();
 
   window.addEventListener('beforeunload', (event) => {
-    if (state.mode === 'composer' && state.compose && state.draftDirty) {
+    if (state.suspendedDraft?.dirty || (state.mode === 'composer' && state.compose && state.draftDirty)) {
       event.preventDefault();
       event.returnValue = '';
     }
@@ -3027,7 +3654,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       startBackgroundPolling();
     })
     .catch((e) => {
-      if (!e.transport && !state.locked) showToast(t('Startup error: {detail}', { detail: e.message }));
+      if (!e.transport && !state.locked) showToast(t('Startup error: {detail}', { detail: e.message }), 'error');
       scheduleReadRecovery();
     });
 })();

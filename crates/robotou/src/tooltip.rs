@@ -118,7 +118,7 @@ impl App {
                 if let (Some(inner), Some(pane)) = (inner, self.panes.get_mut(&id)) {
                     let mut ctx = Ctx::new();
                     pane.pointer_rest(at.0 - inner.x, at.1 - inner.y, &mut ctx);
-                    self.process_requests(ctx.take_requests());
+                    self.process_pane_requests(id, ctx.take_requests());
                 }
             }
         }
@@ -182,7 +182,13 @@ impl App {
             }
             StatusItem::Message => {
                 let mut lines = Vec::new();
-                if let Some((msg, _)) = self.status.as_ref().or_else(|| self.messages.back()) {
+                if let Some(msg) = self
+                    .notices
+                    .active
+                    .front()
+                    .map(|n| &n.text)
+                    .or_else(|| self.status.as_ref().map(|(msg, _)| msg))
+                {
                     let single = msg.replace('\n', " ⏎ ");
                     lines.push(cut_to(&single, 60));
                 } else {

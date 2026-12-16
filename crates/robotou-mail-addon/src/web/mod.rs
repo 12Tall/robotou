@@ -1687,6 +1687,17 @@ fn handle_messages(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         Err(err) => return HttpResponse::error(500, err),
     };
 
+    // The outcome checker is a side view: never switch the main mailbox,
+    // retarget the Agent, or consume new-mail notifications while checking.
+    if req.query_param("review") == Some("1") {
+        return HttpResponse::json(
+            200,
+            &json!({
+                "account": page.account, "folder": page.folder,
+                "uid_validity": page.uid_validity, "messages": page.messages, "total": page.total
+            }),
+        );
+    }
     state.active_account = Some(account.clone());
     state.active_folder = folder.clone();
     state.sync_agent_context();
@@ -1967,6 +1978,11 @@ fn handle_read_message(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
             Ok(d) => d,
             Err(err) => return HttpResponse::error(500, err),
         };
+        if req.query_param("review") == Some("1") {
+            // BODY.PEEK only, plain text. Do not change selection, fetch rich
+            // content, or make the reviewed message the Agent's new target.
+            return HttpResponse::json(200, &json!(detail));
+        }
         let has_html = backend
             .read_raw_message(&account, &folder, uid)
             .ok()
@@ -5040,10 +5056,16 @@ mod tests {
         use robotou_core::i18n::{current, with_lang, Lang};
 
         let before = current();
-        for (lang, phrase) in [
-            (Lang::En, "Accounts and folders"),
-            (Lang::ZhCn, "账户与文件夹"),
-            (Lang::Ja, "アカウントとフォルダー"),
+        for (lang, phrases) in [
+            (
+                Lang::En,
+                ["Accounts and folders", "Cancel", "Close", "Notifications"],
+            ),
+            (Lang::ZhCn, ["账户与文件夹", "取消", "关闭", "通知"]),
+            (
+                Lang::Ja,
+                ["アカウントとフォルダー", "キャンセル", "閉じる", "通知"],
+            ),
         ] {
             let (server, _) = with_lang(lang, || start_test_server(vec![]));
             let page = raw_request(
@@ -5056,11 +5078,13 @@ mod tests {
             assert_eq!(page.status, 200);
             let html = page.text();
             assert!(html.contains(&format!("const WEB_LOCALE = \"{}\"", lang.code())));
-            assert!(
-                html.contains(phrase),
-                "{} page dictionary: {html}",
-                lang.code()
-            );
+            for phrase in phrases {
+                assert!(
+                    html.contains(phrase),
+                    "{} page dictionary: {html}",
+                    lang.code()
+                );
+            }
         }
         assert_eq!(current(), before);
     }
@@ -5174,6 +5198,38 @@ mod tests {
         );
         assert_eq!(state_after_folders.json()["active_folder"], "INBOX");
 
+        let review_state = || {
+            let shared = server.state();
+            let state = shared.lock().unwrap();
+            (
+                state.active_account.clone(),
+                state.active_folder.clone(),
+                state.selected_uid,
+                state.selected_subject.clone(),
+                state.known_uids.clone(),
+                state.unread_counts.clone(),
+            )
+        };
+        let before = review_state();
+        for url in [
+            "/api/messages?review=1&account=me@example.com&folder=Drafts",
+            "/api/messages?review=1&account=me@example.com&folder=INBOX",
+            "/api/message?review=1&account=me@example.com&folder=INBOX&uid=10&uid_validity=1",
+        ] {
+            let response =
+                raw_request(server.addr(), "GET", url, &[("X-Robotou-Token", tok)], None);
+            assert_eq!(response.status, 200);
+            let data = response.json();
+            if url.contains("uid=10") {
+                assert_eq!(data["subject"], "Project Launch");
+                assert!(data.get("has_html").is_none());
+            } else {
+                assert_eq!(data["uid_validity"], 1);
+                assert!(data["messages"].is_array());
+            }
+            assert_eq!(review_state(), before);
+        }
+
         // GET /api/messages (threaded=1)
         let list = raw_request(
             server.addr(),
@@ -5238,6 +5294,7 @@ mod tests {
         // different mailbox generation.
         for path in [
             "/api/message?account=me@example.com&folder=INBOX&uid=10&uid_validity=999",
+            "/api/message?review=1&account=me@example.com&folder=INBOX&uid=10&uid_validity=999",
             "/api/message/html?account=me@example.com&folder=INBOX&uid=10&uid_validity=999&pictures=0",
             "/api/attachment?account=me@example.com&folder=INBOX&uid=10&uid_validity=999&index=1",
         ] {
@@ -5920,7 +5977,9 @@ mod tests {
     #[test]
     fn spa_characterizes_dirty_draft_navigation_and_lock_clearing() {
         assert!(SPA_HTML.contains("function canLeaveDirtyDraft()"));
-        assert!(SPA_HTML.contains("if (!canLeaveDirtyDraft()) return;"));
+        assert!(SPA_HTML.contains("if (!await canLeaveDirtyDraft()) return;"));
+        assert!(!SPA_HTML.contains("window.confirm("));
+        assert!(SPA_HTML.contains("$('dialogCancelBtn').focus()"));
         assert!(SPA_HTML.contains("state.selectedMessageKeys.clear();"));
 
         let node = match std::process::Command::new("node").arg("--version").output() {
@@ -5942,7 +6001,12 @@ mod tests {
             r#"
 'use strict';
 let confirmResult = false;
-global.window = {{ confirm: () => confirmResult }};
+global.confirmAction = async () => {{
+  expect(state.confirmingDiscard, 'discard must pause autosave');
+  return confirmResult;
+}};
+global.scheduleDraftSave = () => {{ global.resumed = true; }};
+global.closeSafeDialog = () => {{}};
 global.t = (text) => text;
 const elements = new Map();
 global.$ = (id) => {{
@@ -5995,9 +6059,13 @@ function seedDirty(subject) {{
 (async () => {{
   confirmResult = false;
   seedDirty('folder-decline');
+  state.draftSaving = true;
+  expect(!await canLeaveDirtyDraft(), 'must not discard while a draft save is in flight');
+  state.draftSaving = false;
   await activateFolder('new@example.test', {{ name: 'Archive' }});
   expect(state.compose.subject === 'folder-decline' && state.activeFolder === 'INBOX',
     'activateFolder decline did not preserve the dirty composer');
+  expect(global.resumed && !state.confirmingDiscard, 'declining discard did not resume autosave');
   confirmResult = true;
   await activateFolder('new@example.test', {{ name: 'Archive' }});
   expect(state.compose === null && state.activeFolder === 'Archive' && global.loaded,
@@ -6017,10 +6085,10 @@ function seedDirty(subject) {{
 
   confirmResult = false;
   seedDirty('compose-decline');
-  expect(startCompose({{ subject: 'replacement' }}) === false && state.compose.subject === 'compose-decline',
+  expect(await startCompose({{ subject: 'replacement' }}) === false && state.compose.subject === 'compose-decline',
     'startCompose decline did not preserve the dirty composer');
   confirmResult = true;
-  expect(startCompose({{ subject: 'replacement' }}) === true && state.compose.subject === 'replacement',
+  expect(await startCompose({{ subject: 'replacement' }}) === true && state.compose.subject === 'replacement',
     'startCompose accept did not replace through the real entry point');
 
   // Seed every private state/DOM surface immediately before invoking the real lock transition.
@@ -6037,6 +6105,10 @@ function seedDirty(subject) {{
   state.selectedMessageKeys = new Set(['private-lock-selection']);
   state.focusedMessageKey = 'private-focus';
   state.agent = {{ timeline: ['private-agent-event'], state: 'private-agent-state' }};
+  state.draftOutcomeUnknown = true;
+  state.mutationInFlight = {{ label: 'private-in-flight' }};
+  state.mutationUnknown = {{ label: 'private-unknown' }};
+  $('resolveUnknownBtn').style.display = '';
   for (const id of ['centerTop', 'msgList', 'accountTree', 'agentTimeline']) $(id).textContent = 'private-' + id;
   $('searchInput').value = 'private-search';
   $('agentInput').value = 'private-agent-input';
@@ -6051,6 +6123,10 @@ function seedDirty(subject) {{
   expect(state.messages.length === 0 && state.threads === null, 'lock retained cached messages');
   expect(state.currentThread === null, 'lock retained current thread');
   expect(state.agent === null, 'lock retained Agent state');
+  expect(state.draftOutcomeUnknown === false && state.mutationInFlight === null && state.mutationUnknown === null,
+    'lock retained mutation or draft recovery state');
+  expect($('resolveUnknownBtn').style.display === 'none', 'lock retained unknown-result control');
+  expect($('notificationStack').textContent === '', 'lock retained notifications');
   expect($('centerTop').textContent === '', 'lock retained reader DOM');
   expect($('msgList').textContent === '', 'lock retained message-list DOM');
   expect($('accountTree').textContent === '', 'lock retained account-tree DOM');

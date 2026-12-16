@@ -23,25 +23,14 @@ const BAR: usize = 12;
 #[derive(Debug, Default)]
 pub struct JobsState {
     pub selected: usize,
-    /// When opened from the status bar, anchored upward above the clicked item.
-    pub anchor: Option<(u16, u16)>,
+    feedback: Option<String>,
 }
 
-/// Computes the popup box for the jobs list: anchored upward above the status bar when clicked
-/// there, else centred on screen.
-pub fn area(screen: Rect, app: &App, state: &JobsState) -> Rect {
-    let Some((ax, _)) = state.anchor else {
-        return ui::popup_area(screen);
-    };
-    let views = app.job_views();
-    let rows = (views.len() * 2).max(1);
-    let height = ((rows + 2) as u16).min(18).min(screen.height);
-    let width = screen.width.min(64);
-    let status_top = ui::regions(screen, app.hint_row()).status.y;
-    let y = status_top.saturating_sub(height);
-    let right_x = screen.right().saturating_sub(width);
-    let x = ax.saturating_sub(width / 2).min(right_x).max(screen.x);
-    Rect::new(x, y, width, height)
+impl JobsState {
+    fn first(&self, area: Rect) -> usize {
+        let visible = usize::from(area.height.saturating_sub(2) / 2);
+        (self.selected + 1).saturating_sub(visible.max(1))
+    }
 }
 
 /// `▕██████░░░░░░▏` for a fraction done.
@@ -87,6 +76,9 @@ impl App {
         let mut dirty = self.jobs.len() != before;
         if let Mode::Jobs(state) = &mut self.mode {
             state.selected = state.selected.min(self.jobs.len().saturating_sub(1));
+            if dirty {
+                state.feedback = None;
+            }
         }
         if let Some(newest) = self.jobs.last() {
             let frame = newest.view().elapsed.as_millis() / 100;
@@ -98,14 +90,9 @@ impl App {
 
     /// `jobs`: the list of running jobs.
     pub(crate) fn open_jobs(&mut self) {
-        self.open_jobs_at(None);
-    }
-
-    /// Opens the jobs list, optionally anchored upward above a status-bar click.
-    pub(crate) fn open_jobs_at(&mut self, anchor: Option<(u16, u16)>) {
         self.mode = Mode::Jobs(JobsState {
             selected: self.jobs.len().saturating_sub(1),
-            anchor,
+            feedback: None,
         });
     }
 
@@ -118,10 +105,15 @@ impl App {
             return;
         };
         let title = job.view().title;
-        if job.cancel() {
-            self.notify(t!("stopping {title}…", title));
+        let feedback = if job.cancel() {
+            t!("stopping {title}…", title)
         } else {
-            self.notify(t!("{title} cannot be stopped; it ends by itself", title));
+            let reason = t!("{title} cannot be stopped; it ends by itself", title);
+            self.notify(reason.clone());
+            reason
+        };
+        if let Mode::Jobs(state) = &mut self.mode {
+            state.feedback = Some(feedback);
         }
     }
 
@@ -147,7 +139,8 @@ impl App {
         let Mode::Jobs(state) = &self.mode else {
             return;
         };
-        let area = area(self.screen, self, state);
+        let area = ui::popup_area(self.screen);
+        let first = state.first(area);
         let inside = ev.column >= area.x
             && ev.column < area.x + area.width
             && ev.row >= area.y
@@ -159,7 +152,10 @@ impl App {
         let count = self.jobs.len();
         if let Mode::Jobs(state) = &mut self.mode {
             // Two rows a job.
-            let row = usize::from(ev.row.saturating_sub(area.y + 1)) / 2;
+            if ev.row <= area.y || ev.row + 1 >= area.bottom() {
+                return;
+            }
+            let row = first + usize::from(ev.row - area.y - 1) / 2;
             if row < count {
                 state.selected = row;
             }
@@ -168,9 +164,12 @@ impl App {
 }
 
 pub fn render(frame: &mut Frame, screen: Rect, app: &App, state: &JobsState) {
-    let area = area(screen, app, state);
+    let area = ui::popup_area(screen);
     frame.render_widget(Clear, area);
-    let block = Block::bordered().title(format!(" {} ", tr("Jobs")));
+    let mut block = Block::bordered().title(format!(" {} ", tr("Jobs")));
+    if let Some(message) = &state.feedback {
+        block = block.title_bottom(message.as_str());
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let views = app.job_views();
@@ -183,7 +182,7 @@ pub fn render(frame: &mut Frame, screen: Rect, app: &App, state: &JobsState) {
         ));
     }
     // Two rows a job: the title, then what it does, how far and for how long, with a bar.
-    for (i, view) in views.iter().enumerate() {
+    for (i, view) in views.iter().enumerate().skip(state.first(area)) {
         let style = if i == state.selected {
             Style::default().add_modifier(Modifier::REVERSED)
         } else {

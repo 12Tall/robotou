@@ -13,6 +13,8 @@ use crate::ui;
 pub fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
     let mut dirty = true;
     let mut terminal_title = String::new();
+    #[cfg(target_os = "linux")]
+    let mut live = crate::live::Owner::default();
     loop {
         let workspace = crate::workspace_title(&app.workspace_place());
         if workspace != terminal_title {
@@ -42,6 +44,10 @@ pub fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
                 Event::FocusLost => app.set_application_focused(false),
                 Event::FocusGained => app.set_application_focused(true),
             }
+        }
+        #[cfg(target_os = "linux")]
+        if !app.quit {
+            dirty |= live.tick(app);
         }
         if app.tick() {
             dirty = true;

@@ -1292,6 +1292,7 @@ impl Client {
             integration,
             environment,
             subscribe_integration: supported && options.integration,
+            agent_checkpoint: options.agent_checkpoint,
             attachment: options.attachment,
         })?;
         let opened: Opened = serde_json::from_value(reply).map_err(|error| {
@@ -1967,6 +1968,8 @@ pub enum Incoming {
 /// Optional behavior for a newly created attachment. Older servers ignore it client-side.
 #[derive(Debug, Clone)]
 pub struct AttachOptions {
+    /// Only internal terminal panes, not raw terminals, may request a checkpoint.
+    pub agent_checkpoint: bool,
     pub integration: bool,
     pub load_bash_completion: bool,
     pub history_exclude: Vec<String>,
@@ -1977,6 +1980,7 @@ pub struct AttachOptions {
 impl Default for AttachOptions {
     fn default() -> Self {
         Self {
+            agent_checkpoint: false,
             integration: false,
             load_bash_completion: true,
             history_exclude: Vec::new(),

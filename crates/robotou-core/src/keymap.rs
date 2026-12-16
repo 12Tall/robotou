@@ -284,6 +284,7 @@ impl Keymap {
         add(&mut km, "ctrl+k", "git.commit --prompt");
         add(&mut km, "ctrl+shift+k", "git.push --confirm");
         add(&mut km, "alt+m", "messages.show");
+        add(&mut km, "alt+shift+m", "messages.dismiss");
         add(&mut km, "alt+k", "keys.show");
         add(&mut km, "ctrl+alt+s", "session.save");
         add(&mut km, "alt+q", "app.quit");

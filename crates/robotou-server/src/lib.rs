@@ -4,6 +4,7 @@
 //! version 2 carries many channels on one connection, also over SSH (`robotou server stdio`).
 //! See `docs/milestones/m7.6-server.md` and `docs/milestones/m8-host-server.md`.
 
+pub mod agent_screen;
 pub mod attach;
 pub mod cli;
 pub mod client;

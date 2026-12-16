@@ -2814,6 +2814,7 @@ fn kept_bash_startup_preserves_errexit_nounset_and_hook_status() {
             &std::env::temp_dir().to_string_lossy(),
             "bash",
             AttachOptions {
+                agent_checkpoint: false,
                 integration: true,
                 load_bash_completion: false,
                 history_exclude: Vec::new(),
@@ -2922,6 +2923,7 @@ fn kept_bash_hook_toggled_promptvars_keeps_literal_prompt_geometry() {
         &std::env::temp_dir().to_string_lossy(),
         "bash",
         AttachOptions {
+            agent_checkpoint: false,
             integration: true,
             load_bash_completion: false,
             history_exclude: Vec::new(),
@@ -2981,6 +2983,7 @@ fn integration_attach_uses_client_environment_and_reattaches_with_metadata() {
         .insert("ROBOTOU_ATTACH_ENV".into(), "from-client".into());
     let cwd = std::env::temp_dir().to_string_lossy().into_owned();
     let options = AttachOptions {
+        agent_checkpoint: false,
         integration: true,
         load_bash_completion: false,
         history_exclude: Vec::new(),

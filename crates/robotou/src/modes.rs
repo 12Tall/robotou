@@ -101,6 +101,15 @@ impl Mode {
                     ("Esc", "close"),
                 ]
             }
+            Mode::Confirm(state) if matches!(state.then, crate::confirm::Then::Quit) => {
+                return vec![
+                    ("k", "Keep running"),
+                    ("y", "Close terminals"),
+                    ("←→", "choose"),
+                    ("Enter", "press the chosen button"),
+                    ("Esc", "cancel"),
+                ]
+            }
             Mode::Confirm(_) => {
                 return vec![
                     ("y", "go ahead"),

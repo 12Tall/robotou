@@ -176,7 +176,14 @@ fn render_modal(
 /// Draws one frame. Also records the screen size, which focus movement uses.
 pub fn render(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
-    app.screen = area;
+    if app.screen != area {
+        match &mut app.mode {
+            Mode::Confirm(state) => state.on_resize(area),
+            Mode::TransferConfirm(state) => state.on_resize(area),
+            _ => {}
+        }
+        app.screen = area;
+    }
     app.settle_modal();
     robotou_core::scrollbar::set_enabled(app.scrollbars);
     let r = regions(area, app.hint_row());
@@ -191,6 +198,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let application_focused = app.application_focused();
 
     let mut hits = HitMap::new();
+    let mut input_at = None;
     app.scrollbars_drawn.clear();
     // Tabs and buttons in the panes' headers.
     let mut controls = Vec::new();
@@ -226,6 +234,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         if let (Some(at), true, Mode::Normal) =
             (caret, application_focused && id == focused, &app.mode)
         {
+            input_at = Some((at.x, at.y));
             frame.set_cursor_position(at);
         }
     }
@@ -279,13 +288,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
     app.hitmap = hits;
 
-    let (cut, status_targets) = crate::statusbar::render(frame, r.status, app);
-    app.status_targets = status_targets;
-    let hint_targets = render_hint(frame, r.hint, app);
-    if cut {
-        render_message(frame, r.hint, app);
-    }
-    app.hint_targets = hint_targets;
+    app.status_targets = crate::statusbar::render(frame, r.status, app);
+    app.hint_targets = render_hint(frame, r.hint, app);
+    crate::notices::render(frame, r.body, app, input_at);
     let (palette_area, palette_targets, palette_scrollbar) = match &app.mode {
         Mode::Palette(state) => crate::palette_view::render(frame, area, state),
         _ => (Rect::default(), Vec::new(), None),
@@ -716,35 +721,6 @@ fn render_hint(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, HintActio
     let (spans, targets) = hintbar::spans(app, area, 0);
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
     targets
-}
-
-/// A message the status line cut short (too long, or of several lines) in full above it, up to
-/// a third of the screen, while it lasts.
-fn render_message(frame: &mut Frame, status: Rect, app: &App) {
-    let Some((message, _)) = &app.status else {
-        return;
-    };
-    let text: Vec<char> = message.chars().collect();
-    let columns = (status.width as usize).saturating_sub(2).max(1);
-    let rows = crate::cmdbar::rows(&text, columns);
-    if status.y == 0 {
-        return;
-    }
-    let most = (frame.area().height as usize / 3).max(1);
-    let height = rows.len().min(most).min(status.y as usize);
-    let area = Rect {
-        y: status.y - height as u16,
-        height: height as u16,
-        ..status
-    };
-    let lines: Vec<Line> = rows
-        .iter()
-        .take(height)
-        .map(|r| Line::raw(format!(" {}", text[r.clone()].iter().collect::<String>())))
-        .collect();
-    frame.render_widget(Clear, area);
-    let style = Style::default().fg(Color::Black).bg(Color::Gray);
-    frame.render_widget(Paragraph::new(lines).style(style), area);
 }
 
 fn render_workspace_picker(

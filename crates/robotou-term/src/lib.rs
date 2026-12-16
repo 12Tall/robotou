@@ -1682,6 +1682,20 @@ impl Pane for TerminalPane {
         TerminalPane::wait_host_terminals(self, deadline);
     }
 
+    fn terminal_exit_options(&self) -> (bool, bool) {
+        // A restored but not yet displayed kept shell is still ended by `end_kept`.
+        let mut resumable = self.pending.iter().any(|tab| tab.kept.is_some());
+        let mut temporary = false;
+        for session in &self.sessions {
+            if session.kept.is_some() || session.host_session_name().is_some() {
+                resumable = true;
+            } else if !self.detached && !session.exited() {
+                temporary = true;
+            }
+        }
+        (resumable, temporary)
+    }
+
     fn kept_sessions(&self) -> Vec<(String, String)> {
         self.sessions
             .iter()

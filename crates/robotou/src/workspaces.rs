@@ -428,6 +428,9 @@ pub(crate) enum StartRequest {
     Plain,
     /// A local folder operand or `--session`.
     Named,
+    /// Preserve typed contention so a plain named launch can try a live peer.
+    #[cfg(target_os = "linux")]
+    Join,
     /// A `host:path` operand without `--session`: the current folder's session, then the host.
     RemoteOperand,
 }
@@ -479,6 +482,8 @@ fn acquire_start_at(
                 SessionLock::acquire_path_with_busy_hint(name, lock_path_at(data_dir, name)?)?;
             return owned(name, lock);
         }
+        #[cfg(target_os = "linux")]
+        StartRequest::Join => return owned(name, SessionLock::acquire_at(data_dir, name)?),
         StartRequest::Named => {
             return match SessionLock::acquire_at(data_dir, name) {
                 Ok(lock) => owned(name, lock),
@@ -615,7 +620,7 @@ impl SessionLock {
         Ok((resolved, lock))
     }
 
-    fn owns(&self, name: &str) -> bool {
+    pub(crate) fn owns(&self, name: &str) -> bool {
         self.key == name.to_ascii_lowercase()
     }
 }

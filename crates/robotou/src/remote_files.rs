@@ -1825,7 +1825,7 @@ impl App {
                 if let Some(wait) = wait {
                     self.answer_agent(wait.chat_id, wait.call_id, false, message);
                 } else {
-                    self.notify(message);
+                    self.alert(message);
                 }
                 return;
             };
@@ -1864,10 +1864,10 @@ impl App {
             self.answer_agent(wait.chat_id, wait.call_id, ok, message);
         }
         if let Some(message) = notice {
-            self.notify(message);
+            self.alert(message);
         }
         if let Some(message) = save_error {
-            self.notify(message);
+            self.alert(message);
         }
         self.file_web.update_remote_save_state(
             path,
@@ -2156,7 +2156,7 @@ impl App {
             if let Some(pane) = self.panes.get_mut(&id) {
                 pane.run_command("editor.reload_path", std::slice::from_ref(&arg), &mut ctx);
             }
-            self.process_requests(ctx.take_requests());
+            self.process_pane_requests(id, ctx.take_requests());
         }
     }
 
@@ -2828,9 +2828,13 @@ impl App {
             };
             self.answer_agent(wait.chat_id, wait.call_id, outcome.on_host, answer);
         }
-        self.notify(outcome.message);
+        if outcome.on_host {
+            self.notify(outcome.message);
+        } else {
+            self.alert(outcome.message);
+        }
         if let Some(message) = outcome.save_error {
-            self.notify(message);
+            self.alert(message);
         }
     }
 }

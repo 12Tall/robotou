@@ -11,6 +11,7 @@ robotou-git = { path = "../robotou-git" }
 robotou-server = { path = "../robotou-server" }
 ratatui.workspace = true
 ropey.workspace = true
+similar = "2"
 serde.workspace = true
 serde_json.workspace = true
 unicode-width.workspace = true

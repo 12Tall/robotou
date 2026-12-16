@@ -1481,7 +1481,7 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(matches!(app.mode, Mode::Normal));
 
-        // 7. Jobs click opens upward Jobs popover anchored above status bar.
+        // 7. Clicking Jobs opens the same centered list as the command.
         let _job = robotou_core::jobs::Job::cancellable("Indexing project");
         app.add_job(_job.watch());
         app.status = None;
@@ -1492,12 +1492,13 @@ mod tests {
             jobs_rect.x + 1,
             jobs_rect.y,
         ));
-        let Mode::Jobs(ref jstate) = app.mode else {
-            panic!("Jobs click should open upward Jobs popover");
-        };
-        assert!(jstate.anchor.is_some());
-        let jarea = crate::jobs::area(app.screen, &app, jstate);
-        assert!(jarea.bottom() <= status_top);
+        assert!(matches!(app.mode, Mode::Jobs(_)));
+        let clicked = draw_size(&mut app, 120, 24);
+        let area = ui::popup_area(app.screen);
+        assert!(row_text(&clicked, area.y).contains("Jobs"));
+        app.open_jobs();
+        let commanded = draw_size(&mut app, 120, 24);
+        assert_eq!(row_text(&clicked, area.y), row_text(&commanded, area.y));
         // Click outside dismisses Jobs popover.
         app.handle_mouse(mouse_event(MouseEventKind::Down(MouseButton::Left), 0, 2));
         assert!(matches!(app.mode, Mode::Normal));

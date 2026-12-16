@@ -5,12 +5,13 @@
 //! This deliberately does not reuse the boolean answer or repeated-command behavior of the
 //! ordinary confirm box. A reply carries the job and conflict generations displayed to the user.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::layout::Rect;
+use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
@@ -20,14 +21,10 @@ use robotou_core::{
     TransferConflict, TransferConflictDecision, TransferConflictRef, TransferConflictReply,
     TransferJobRef, TransferPath,
 };
-use unicode_width::UnicodeWidthStr;
 
-use crate::confirm::{dialog_area, dialog_block, point_in, selected_style};
-
-const WIDTH: u16 = 76;
-const STANDARD_HEIGHT: u16 = 17;
-const COMPACT_WIDTH: u16 = 60;
-const COMPACT_HEIGHT: u16 = 18;
+use crate::confirm::{
+    clamped_scroll, decision_layout, dialog_area, dialog_block, point_in, selected_style,
+};
 
 /// Transfer progress displayed alongside the source and destination.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -59,6 +56,9 @@ pub(crate) struct TransferConfirmState {
     details: TransferConflictDetails,
     focus: TransferConfirmFocus,
     apply_to_all: bool,
+    // The last rendered viewport determines both the page step and the scroll limit.
+    body_scroll: Cell<u16>,
+    viewport: Cell<(u16, u16)>,
     active: bool,
 }
 
@@ -69,6 +69,8 @@ impl TransferConfirmState {
             details,
             focus: TransferConfirmFocus::Cancel,
             apply_to_all: false,
+            body_scroll: Cell::new(0),
+            viewport: Cell::new((0, 0)),
             active: true,
         }
     }
@@ -101,9 +103,43 @@ impl TransferConfirmState {
         self.focus = TransferConfirmFocus::Cancel;
     }
 
+    fn scroll(&self, down: bool, step: u16) {
+        let (height, max) = self.viewport.get();
+        let step = step.min(height);
+        let old = self.body_scroll.get();
+        self.body_scroll.set(if down {
+            old.saturating_add(step).min(max)
+        } else {
+            old.saturating_sub(step)
+        });
+    }
+
+    pub(crate) fn on_resize(&mut self, screen: Rect) {
+        if !crate::confirm::readable(place(screen).body) {
+            self.focus = TransferConfirmFocus::Cancel;
+            self.apply_to_all = false;
+        }
+    }
+
+    pub(crate) fn handle_key_at(
+        &mut self,
+        key: KeyEvent,
+        screen: Rect,
+    ) -> Option<TransferConflictReply> {
+        if !crate::confirm::readable(place(screen).body) {
+            return match (key.kind, key.code) {
+                (KeyEventKind::Press, KeyCode::Esc | KeyCode::Enter) => {
+                    self.reply(TransferConflictDecision::Cancel)
+                }
+                _ => None,
+            };
+        }
+        self.handle_key(key)
+    }
+
     /// Handle a fresh key press. Repeat/release events and command letters never authorize an
     /// overwrite. Enter on the checkbox is intentionally inert; Space toggles it.
-    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> Option<TransferConflictReply> {
+    fn handle_key(&mut self, key: KeyEvent) -> Option<TransferConflictReply> {
         if !self.active || key.kind != KeyEventKind::Press {
             return None;
         }
@@ -130,6 +166,14 @@ impl TransferConfirmState {
                 self.cycle_buttons(true);
                 None
             }
+            KeyCode::PageUp => {
+                self.scroll(false, u16::MAX);
+                None
+            }
+            KeyCode::PageDown => {
+                self.scroll(true, u16::MAX);
+                None
+            }
             KeyCode::Char(' ') if self.focus == TransferConfirmFocus::ApplyToAll => {
                 self.apply_to_all = !self.apply_to_all;
                 None
@@ -145,10 +189,34 @@ impl TransferConfirmState {
         event: MouseEvent,
         screen: Rect,
     ) -> Option<TransferConflictReply> {
-        if !self.active || event.kind != MouseEventKind::Down(MouseButton::Left) {
+        if !self.active {
             return None;
         }
         let placed = place(screen);
+        if !crate::confirm::readable(placed.body) {
+            if event.kind == MouseEventKind::Down(MouseButton::Left)
+                && (point_in(
+                    crate::confirm::cancel_row(placed.area),
+                    event.column,
+                    event.row,
+                ) || !point_in(placed.area, event.column, event.row))
+            {
+                return self.reply(TransferConflictDecision::Cancel);
+            }
+            return None;
+        }
+        match event.kind {
+            MouseEventKind::ScrollUp if point_in(placed.body, event.column, event.row) => {
+                self.scroll(false, 3);
+                return None;
+            }
+            MouseEventKind::ScrollDown if point_in(placed.body, event.column, event.row) => {
+                self.scroll(true, 3);
+                return None;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {}
+            _ => return None,
+        }
         if point_in(placed.checkbox, event.column, event.row) {
             self.focus = TransferConfirmFocus::ApplyToAll;
             self.apply_to_all = !self.apply_to_all;
@@ -226,11 +294,11 @@ impl TransferConfirmState {
     }
 
     fn focus_order(&self) -> Vec<TransferConfirmFocus> {
-        let mut order = vec![TransferConfirmFocus::ApplyToAll];
+        let mut order = vec![TransferConfirmFocus::Cancel, TransferConfirmFocus::Skip];
         if self.overwrite_enabled() {
             order.push(TransferConfirmFocus::Overwrite);
         }
-        order.extend([TransferConfirmFocus::Skip, TransferConfirmFocus::Cancel]);
+        order.push(TransferConfirmFocus::ApplyToAll);
         order
     }
 
@@ -248,11 +316,10 @@ impl TransferConfirmState {
     }
 
     fn cycle_buttons(&mut self, forward: bool) {
-        let mut buttons = Vec::new();
+        let mut buttons = vec![TransferConfirmFocus::Cancel, TransferConfirmFocus::Skip];
         if self.overwrite_enabled() {
             buttons.push(TransferConfirmFocus::Overwrite);
         }
-        buttons.extend([TransferConfirmFocus::Skip, TransferConfirmFocus::Cancel]);
         let at = buttons
             .iter()
             .position(|focus| *focus == self.focus)
@@ -275,87 +342,56 @@ struct Placed {
 }
 
 fn place(screen: Rect) -> Placed {
-    let compact = screen.width <= COMPACT_WIDTH || screen.height <= COMPACT_HEIGHT;
-    let wanted_height = if compact {
-        screen.height
-    } else {
-        STANDARD_HEIGHT
-    };
-    let area = dialog_area(screen, WIDTH, wanted_height);
+    let area = dialog_area(screen);
     let inner = Rect::new(
         area.x.saturating_add(2),
         area.y.saturating_add(1),
         area.width.saturating_sub(4),
         area.height.saturating_sub(2),
     );
-    if compact {
-        let cancel = row_rect(
-            inner,
-            inner.y + inner.height.saturating_sub(1),
-            tr("Cancel"),
-        );
-        let skip = row_rect(inner, cancel.y.saturating_sub(1), tr("Skip"));
-        let overwrite = row_rect(inner, skip.y.saturating_sub(1), tr("Overwrite"));
-        let checkbox = Rect::new(
-            inner.x,
-            overwrite.y.saturating_sub(1),
-            inner.width,
-            u16::from(inner.height >= 4),
-        );
-        let body = Rect::new(
-            inner.x,
-            inner.y,
-            inner.width,
-            checkbox.y.saturating_sub(inner.y),
-        );
-        Placed {
-            area,
-            body,
-            checkbox,
-            overwrite,
-            skip,
-            cancel,
-        }
-    } else {
-        let checkbox = Rect::new(
-            inner.x,
-            inner.y + inner.height.saturating_sub(3),
-            inner.width,
-            1,
-        );
-        let labels = [tr("Overwrite"), tr("Skip"), tr("Cancel")];
-        let widths = labels.map(|label| label.width() as u16 + 2);
-        let total = widths.iter().copied().sum::<u16>() + 4;
-        let mut x = inner.x.saturating_add(inner.width.saturating_sub(total));
-        let overwrite = Rect::new(x, inner.y + inner.height.saturating_sub(1), widths[0], 1);
-        x = x.saturating_add(widths[0] + 2);
-        let skip = Rect::new(x, overwrite.y, widths[1], 1);
-        x = x.saturating_add(widths[1] + 2);
-        let cancel = Rect::new(x, overwrite.y, widths[2], 1);
-        let body = Rect::new(
-            inner.x,
-            inner.y,
-            inner.width,
-            checkbox.y.saturating_sub(inner.y),
-        );
-        Placed {
-            area,
-            body,
-            checkbox,
-            overwrite,
-            skip,
-            cancel,
-        }
+    let labels = [
+        (TransferConfirmFocus::Cancel, tr("Cancel").to_string()),
+        (TransferConfirmFocus::Skip, tr("Skip").to_string()),
+        (TransferConfirmFocus::Overwrite, tr("Overwrite").to_string()),
+    ];
+    let (buttons, button_rows) = decision_layout(inner, &labels);
+    let button = |focus| {
+        buttons
+            .iter()
+            .find(|(candidate, _, _)| *candidate == focus)
+            .map(|(_, _, rect)| *rect)
+            .unwrap_or_default()
+    };
+    let checkbox_y = inner.bottom().saturating_sub(button_rows.saturating_add(2));
+    let checkbox = Rect::new(
+        inner.x,
+        checkbox_y,
+        inner.width,
+        u16::from(inner.height > button_rows.saturating_add(1)),
+    );
+    let body = Rect::new(
+        inner.x,
+        inner.y,
+        inner.width,
+        checkbox.y.saturating_sub(inner.y),
+    );
+    Placed {
+        area,
+        body,
+        checkbox,
+        cancel: button(TransferConfirmFocus::Cancel),
+        skip: button(TransferConfirmFocus::Skip),
+        overwrite: button(TransferConfirmFocus::Overwrite),
     }
-}
-
-fn row_rect(inner: Rect, y: u16, label: &str) -> Rect {
-    Rect::new(inner.x, y, (label.width() as u16 + 2).min(inner.width), 1)
 }
 
 pub(crate) fn render(frame: &mut Frame, screen: Rect, state: &TransferConfirmState) {
     let placed = place(screen);
     frame.render_widget(Clear, placed.area);
+    if !crate::confirm::readable(placed.body) {
+        state.viewport.set((0, 0));
+        return crate::confirm::render_too_small(frame, placed.area);
+    }
     let block = dialog_block(tr("File already exists").to_string(), false);
     frame.render_widget(block, placed.area);
 
@@ -369,6 +405,22 @@ pub(crate) fn render(frame: &mut Frame, screen: Rect, state: &TransferConfirmSta
         .observed_version
         .map(|version| format_size(version.size))
         .unwrap_or_else(|| tr("unknown").to_string());
+    let source = format!("{}  {}", display_path(&state.conflict.source), source_size);
+    let target = format!("{}  {}", display_path(&state.conflict.target), target_size);
+    let progress = robotou_core::t!(
+        "{current} / {total} files · {copied} copied · {skipped} skipped",
+        current = state.details.current_file,
+        total = state.details.total_files,
+        copied = state.details.copied,
+        skipped = state.details.skipped
+    );
+    let disabled_reason = (!state.overwrite_enabled()).then(|| {
+        state
+            .details
+            .overwrite_disabled_reason
+            .clone()
+            .unwrap_or_else(|| tr("Overwrite is unavailable for this destination.").to_string())
+    });
     let mut lines = vec![
         Line::styled(
             state.details.direction.clone(),
@@ -379,47 +431,34 @@ pub(crate) fn render(frame: &mut Frame, screen: Rect, state: &TransferConfirmSta
                 format!("{}: ", tr("Source")),
                 Style::default().fg(Color::Gray),
             ),
-            Span::raw(format!(
-                "{}  {}",
-                display_path(&state.conflict.source),
-                source_size
-            )),
+            Span::raw(source),
         ]),
         Line::from(vec![
             Span::styled(
                 format!("{}: ", tr("Destination")),
                 Style::default().fg(Color::Gray),
             ),
-            Span::raw(format!(
-                "{}  {}",
-                display_path(&state.conflict.target),
-                target_size
-            )),
+            Span::raw(target),
         ]),
-        Line::from(robotou_core::t!(
-            "{current} / {total} files · {copied} copied · {skipped} skipped",
-            current = state.details.current_file,
-            total = state.details.total_files,
-            copied = state.details.copied,
-            skipped = state.details.skipped
-        )),
+        Line::from(progress),
     ];
-    if !state.overwrite_enabled() {
+    if let Some(reason) = &disabled_reason {
         lines.push(Line::styled(
-            state
-                .details
-                .overwrite_disabled_reason
-                .clone()
-                .unwrap_or_else(|| {
-                    tr("Overwrite is unavailable for this destination.").to_string()
-                }),
+            reason.clone(),
             Style::default().fg(Color::Yellow),
         ));
     }
-    frame.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }),
-        placed.body,
-    );
+    let body = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let content_rows = body
+        .line_count(placed.body.width.max(1))
+        .min(usize::from(u16::MAX)) as u16;
+    let scroll = clamped_scroll(state.body_scroll.get(), content_rows, placed.body.height);
+    state.viewport.set((
+        placed.body.height,
+        content_rows.saturating_sub(placed.body.height),
+    ));
+    state.body_scroll.set(scroll);
+    frame.render_widget(body.scroll((scroll, 0)), placed.body);
 
     let checkbox = format!(
         "[{}] {}",
@@ -469,7 +508,7 @@ fn render_button(
 ) {
     let style = focus_style(focused, dangerous, enabled);
     frame.render_widget(
-        Paragraph::new(Span::styled(format!(" {label} "), style)),
+        Paragraph::new(Span::styled(label, style)).alignment(Alignment::Center),
         area,
     );
 }
@@ -572,26 +611,79 @@ mod tests {
     }
 
     #[test]
+    fn no_transfer_action_without_readable_context_even_after_resizing() {
+        for (w, h) in [(24, 7), (24, 5), (10, 12), (40, 3)] {
+            let screen = Rect::new(0, 0, w, h);
+            let mut state = prompt(true);
+            state.focus = TransferConfirmFocus::Overwrite;
+            state.apply_to_all = true;
+            state.on_resize(screen);
+            let shown = rendered(&state, w, h);
+            assert!(
+                shown.contains("Esc") && !shown.contains("Overwrite"),
+                "{shown}"
+            );
+            for code in [
+                KeyCode::Tab,
+                KeyCode::Tab,
+                KeyCode::PageDown,
+                KeyCode::Char(' '),
+            ] {
+                assert!(state.handle_key_at(key(code), screen).is_none());
+            }
+            let rect = place(screen).overwrite;
+            // At three rows the old button coordinates can now be the sole Cancel row.
+            let click = state.handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: rect.x,
+                    row: rect.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                screen,
+            );
+            assert!(click
+                .is_none_or(|reply| reply.decision == TransferConflictDecision::Cancel
+                    && !reply.apply_to_all));
+            assert_eq!(state.focus(), TransferConfirmFocus::Cancel);
+            assert!(!state.apply_to_all());
+            let mut state = prompt(true);
+            state.focus = TransferConfirmFocus::Overwrite;
+            let reply = state.handle_key_at(key(KeyCode::Enter), screen).unwrap();
+            assert_eq!(reply.decision, TransferConflictDecision::Cancel);
+            assert!(!reply.apply_to_all);
+            let mut state = prompt(true);
+            assert_eq!(
+                state
+                    .handle_key_at(key(KeyCode::Esc), screen)
+                    .unwrap()
+                    .decision,
+                TransferConflictDecision::Cancel
+            );
+        }
+    }
+
+    #[test]
     fn starts_cancel_unchecked_and_tab_cycles_both_directions() {
         let mut state = prompt(true);
         assert_eq!(state.focus(), TransferConfirmFocus::Cancel);
         assert!(!state.apply_to_all());
         state.handle_key(key(KeyCode::Tab));
-        assert_eq!(state.focus(), TransferConfirmFocus::ApplyToAll);
+        assert_eq!(state.focus(), TransferConfirmFocus::Skip);
         state.handle_key(key(KeyCode::BackTab));
         assert_eq!(state.focus(), TransferConfirmFocus::Cancel);
         state.handle_key(key(KeyCode::BackTab));
-        assert_eq!(state.focus(), TransferConfirmFocus::Skip);
+        assert_eq!(state.focus(), TransferConfirmFocus::ApplyToAll);
     }
 
     #[test]
     fn space_toggles_checkbox_and_enter_activates_only_a_focused_action() {
         let mut state = prompt(true);
-        state.handle_key(key(KeyCode::Tab));
+        state.handle_key(key(KeyCode::BackTab));
         assert!(state.handle_key(key(KeyCode::Enter)).is_none());
         state.handle_key(key(KeyCode::Char(' ')));
         assert!(state.apply_to_all());
-        state.handle_key(key(KeyCode::Tab));
+        state.handle_key(key(KeyCode::BackTab));
         let reply = state.handle_key(key(KeyCode::Enter)).unwrap();
         assert_eq!(reply.decision, TransferConflictDecision::Overwrite);
         assert!(reply.apply_to_all);
@@ -600,7 +692,7 @@ mod tests {
     #[test]
     fn escape_and_outside_click_cancel_without_apply_all() {
         let mut escaped = prompt(true);
-        escaped.handle_key(key(KeyCode::Tab));
+        escaped.handle_key(key(KeyCode::BackTab));
         escaped.handle_key(key(KeyCode::Char(' ')));
         let reply = escaped.handle_key(key(KeyCode::Esc)).unwrap();
         assert_eq!(reply.decision, TransferConflictDecision::Cancel);
@@ -656,7 +748,7 @@ mod tests {
     #[test]
     fn disabled_overwrite_is_skipped_and_explained() {
         let mut state = prompt(false);
-        state.handle_key(key(KeyCode::BackTab));
+        state.handle_key(key(KeyCode::Tab));
         assert_eq!(state.focus(), TransferConfirmFocus::Skip);
         let shown = rendered(&state, 80, 24);
         assert!(shown.contains("Overwrite is unavailable"));
@@ -686,6 +778,69 @@ mod tests {
         assert!(state
             .answer_prompt(job, conflict, TransferConflictDecision::Overwrite)
             .is_none());
+        assert!(state.is_active());
+    }
+
+    #[test]
+    fn action_layout_is_cancel_first_equal_width_and_semantically_stacked() {
+        let normal = place(Rect::new(0, 0, 100, 30));
+        assert!(normal.cancel.x < normal.skip.x && normal.skip.x < normal.overwrite.x);
+        assert_eq!(normal.cancel.width, normal.skip.width);
+        assert_eq!(normal.skip.width, normal.overwrite.width);
+
+        let narrow = place(Rect::new(0, 0, 24, 18));
+        assert!(narrow.cancel.y < narrow.skip.y && narrow.skip.y < narrow.overwrite.y);
+        assert_eq!(narrow.cancel.width, narrow.skip.width);
+        assert_eq!(narrow.skip.width, narrow.overwrite.width);
+    }
+
+    #[test]
+    fn page_keys_scroll_long_conflict_context_without_moving_actions() {
+        let mut state = prompt(false);
+        state.details.direction = "Upload with a long localized action description ".repeat(4);
+        state.details.overwrite_disabled_reason = Some(format!(
+            "{}END-OF-REASON",
+            "Cannot overwrite this destination. ".repeat(12)
+        ));
+        rendered(&state, 44, 18);
+        for _ in 0..8 {
+            state.handle_key(key(KeyCode::PageDown));
+        }
+        let shown = rendered(&state, 44, 18);
+        assert!(
+            shown.contains("END-OF-REASON"),
+            "last context is not visible:\n{shown}"
+        );
+        let last = state.body_scroll.get();
+        state.handle_key(key(KeyCode::PageUp));
+        assert!(state.body_scroll.get() < last);
+        for action in ["Cancel", "Skip", "Overwrite"] {
+            assert!(
+                shown.contains(action),
+                "missing fixed action {action:?}:\n{shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn wheel_scrolls_only_over_the_context_viewport() {
+        let screen = Rect::new(0, 0, 44, 18);
+        let placed = place(screen);
+        let mut state = prompt(false);
+        state.details.direction = "远程文件".repeat(120);
+        rendered(&state, 44, 18);
+        assert!(state
+            .handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: placed.body.x,
+                    row: placed.body.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                screen,
+            )
+            .is_none());
+        assert_eq!(state.body_scroll.get(), 3);
         assert!(state.is_active());
     }
 

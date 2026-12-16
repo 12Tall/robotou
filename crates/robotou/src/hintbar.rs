@@ -334,6 +334,11 @@ pub fn fit(hints: &[Hint], keep: usize, start: usize, width: usize) -> Vec<usize
 
 /// The spans of the hint line after the mode label, and where each clickable hint is.
 pub fn spans(app: &App, area: Rect, start: usize) -> (Vec<Span<'static>>, Vec<(Rect, HintAction)>) {
+    // An off hint row is a zero-height rect whose y coordinate may still be on screen. Do not
+    // create invisible click targets there.
+    if area.width == 0 || area.height == 0 {
+        return (Vec::new(), Vec::new());
+    }
     let (hints, keep) = hints(app);
     let key_style = Style::default()
         .fg(Color::Cyan)
@@ -393,6 +398,14 @@ mod tests {
         for kind in ["type", "↑↓", "Alt+←/→", "→/←", "letter"] {
             assert_eq!(Hint::keys(kind, "x").action, HintAction::None, "{kind}");
         }
+    }
+
+    #[test]
+    fn a_hidden_row_has_no_spans_or_click_targets() {
+        let app = App::new_default();
+        let (spans, targets) = spans(&app, Rect::new(0, 10, 80, 0), 0);
+        assert!(spans.is_empty());
+        assert!(targets.is_empty());
     }
 
     #[test]

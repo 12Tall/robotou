@@ -2,13 +2,14 @@ use ratatui::{
     buffer::Buffer,
     layout::Rect,
     style::{Color, Modifier, Style},
-    text::Line,
-    widgets::{Paragraph, Widget, Wrap},
+    text::{Line, Span},
+    widgets::{Clear, Paragraph, Widget, Wrap},
 };
 use robotou_core::i18n::tr;
 use robotou_core::t;
 use robotou_core::Pane;
 use robotou_sql::{Cell, OpenMode};
+use unicode_width::UnicodeWidthStr;
 
 use super::SqlPane;
 
@@ -105,26 +106,15 @@ impl SqlPane {
                 buf,
             );
         if self.confirm_write {
-            Paragraph::new(vec![
-                Line::raw(tr("Enable writable mode?")),
-                Line::raw(tr(
-                    "SQL may permanently change or delete data. Cancellation is not undo.",
-                )),
-                Line::raw(tr("Enter: reconnect writable    Esc: reject")),
-            ])
-            .style(Style::default().fg(Color::Yellow))
-            .wrap(Wrap { trim: false })
-            .render(
-                Rect::new(
-                    area.x,
-                    area.y.saturating_add(1),
-                    area.width,
-                    area.height.saturating_sub(1),
-                ),
+            self.draw_decision(
+                area,
                 buf,
+                tr("Enable writable mode"),
+                vec![Line::raw(tr(
+                    "SQL may permanently change or delete data. Cancellation is not undo.",
+                ))],
+                tr("Enable writable mode"),
             );
-            self.editor_area = Rect::default();
-            self.result_area = Rect::default();
             return;
         }
         if let Some(form) = &self.params {
@@ -166,26 +156,14 @@ impl SqlPane {
                     n = statements.len()
                 )
             })];
-            lines.push(Line::raw(tr("Enter: save    Esc: back to the grid")));
+            lines.push(Line::raw(tr("PageUp/PageDown: review changes")));
+            lines.push(Line::raw(""));
             lines.extend(
                 statements
                     .iter()
                     .map(|sql| Line::styled(sql.clone(), Style::default().fg(Color::Gray))),
             );
-            Paragraph::new(lines)
-                .style(Style::default().fg(Color::Yellow))
-                .wrap(Wrap { trim: false })
-                .render(
-                    Rect::new(
-                        area.x,
-                        area.y.saturating_add(1),
-                        area.width,
-                        area.height.saturating_sub(1),
-                    ),
-                    buf,
-                );
-            self.editor_area = Rect::default();
-            self.result_area = Rect::default();
+            self.draw_decision(area, buf, tr("Save changes"), lines, tr("Save changes"));
             return;
         }
         Paragraph::new(self.message.as_str()).render(
@@ -440,6 +418,98 @@ impl SqlPane {
         ) {
             scrollbars.push(region);
         }
+    }
+
+    /// A panel-local risky decision. Buttons stay fixed while the explanation and SQL scroll.
+    fn draw_decision(
+        &mut self,
+        pane: Rect,
+        buf: &mut Buffer,
+        title: &str,
+        lines: Vec<Line<'static>>,
+        affirmative: &str,
+    ) {
+        self.editor_area = Rect::default();
+        self.result_area = Rect::default();
+        self.tree.area = Rect::default();
+        let screen = Rect::new(
+            pane.x,
+            pane.y.saturating_add(1),
+            pane.width,
+            pane.height.saturating_sub(1),
+        );
+        if screen.is_empty() {
+            self.decision.reset();
+            return;
+        }
+
+        let area = crate::confirm::dialog_area(screen);
+        Clear.render(area, buf);
+        let block = crate::confirm::dialog_block(title.to_string(), false);
+        let inner = block.inner(area);
+        block.render(area, buf);
+
+        let labels = [
+            (false, tr("Cancel").to_string()),
+            (true, affirmative.to_string()),
+        ];
+        let (buttons, button_rows) = crate::confirm::decision_layout(inner, &labels);
+        if inner.height <= button_rows + 1
+            || labels
+                .iter()
+                .any(|(_, label)| label.width() > usize::from(inner.width))
+        {
+            self.decision.reset();
+            Paragraph::new(format!("Esc: {}", tr("Cancel"))).render(inner, buf);
+            return;
+        }
+        let cancel = buttons[0].2;
+        let affirm = buttons[1].2;
+        let text = Rect::new(
+            inner.x.saturating_add(1),
+            inner.y,
+            inner.width.saturating_sub(2),
+            inner.height.saturating_sub(button_rows + 1),
+        );
+        let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let text_rows = paragraph
+            .line_count(text.width.max(1))
+            .min(usize::from(u16::MAX)) as u16;
+        self.decision.viewport = text.height;
+        self.decision.max_scroll = text_rows.saturating_sub(text.height);
+        self.decision.scroll = self.decision.scroll.min(self.decision.max_scroll);
+        paragraph
+            .scroll((self.decision.scroll, 0))
+            .render(text, buf);
+
+        let cancel_style = if self.decision.affirmative {
+            Style::default()
+        } else {
+            crate::confirm::selected_style()
+        };
+        let affirm_style = if self.decision.affirmative {
+            crate::confirm::selected_style().fg(Color::Red)
+        } else {
+            Style::default().fg(Color::Red)
+        };
+        Paragraph::new(Span::styled(tr("Cancel"), cancel_style))
+            .centered()
+            .render(cancel, buf);
+        Paragraph::new(Span::styled(affirmative, affirm_style))
+            .centered()
+            .render(affirm, buf);
+
+        let local = |rect: Rect| {
+            Rect::new(
+                rect.x.saturating_sub(pane.x),
+                rect.y.saturating_sub(pane.y),
+                rect.width,
+                rect.height,
+            )
+        };
+        self.decision.area = local(area);
+        self.decision.cancel = local(cancel);
+        self.decision.affirm = local(affirm);
     }
 }
 

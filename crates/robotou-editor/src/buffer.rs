@@ -394,6 +394,60 @@ fn state_selection(state: CursorState) -> Option<(Pos, Pos)> {
     }
 }
 
+fn minimal_char_splice(old: &str, new: &str) -> (Range<usize>, String) {
+    let old: Vec<char> = old.chars().collect();
+    let new: Vec<char> = new.chars().collect();
+    let shortest = old.len().min(new.len());
+    let prefix = (0..shortest).take_while(|&i| old[i] == new[i]).count();
+    let suffix = (0..shortest - prefix)
+        .take_while(|&i| old[old.len() - 1 - i] == new[new.len() - 1 - i])
+        .count();
+    (
+        prefix..old.len() - suffix,
+        new[prefix..new.len() - suffix].iter().collect(),
+    )
+}
+
+// One wire snapshot can contain edits on both sides of a cursor. Map through
+// the unchanged islands too, without making the UI wait on a quadratic diff.
+fn peer_ranges(old: &str, range: Range<usize>, replacement: &str) -> Vec<(Range<usize>, usize)> {
+    let inserted = replacement.chars().count();
+    if range.is_empty() || inserted == 0 {
+        return vec![(range, inserted)];
+    }
+    let before: Vec<_> = old.chars().skip(range.start).take(range.len()).collect();
+    let after: Vec<_> = replacement.chars().collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(8);
+    let ops = similar::capture_diff_slices_deadline(
+        similar::Algorithm::Myers,
+        &before,
+        &after,
+        Some(deadline),
+    );
+    ops.into_iter()
+        .filter(|op| op.tag() != similar::DiffTag::Equal)
+        .map(|op| {
+            let old = op.old_range();
+            (
+                range.start + old.start..range.start + old.end,
+                op.new_range().len(),
+            )
+        })
+        .collect()
+}
+
+fn map_peer_index(index: usize, range: &Range<usize>, inserted: usize, right_edge: bool) -> usize {
+    if index < range.start || (index == range.start && (right_edge || !range.is_empty())) {
+        index
+    } else if index < range.end {
+        range.start + inserted
+    } else if inserted >= range.len() {
+        index + inserted - range.len()
+    } else {
+        index - (range.len() - inserted)
+    }
+}
+
 impl Buffer {
     /// An empty buffer with no file name.
     pub fn untitled() -> Buffer {
@@ -1153,6 +1207,8 @@ impl Buffer {
         self.cursor_serial = edit.cursor_serial;
         self.add_col = edit.add_col;
         self.version = edit.version;
+        // Undo/redo restore the saved-state identity, not the revision seen by peers.
+        self.next_version += 1;
         self.active_dirty_transition.set(0);
         if was_dirty && !will_be_dirty {
             self.notify_dirty(false);
@@ -1953,15 +2009,59 @@ impl Buffer {
         if self.rope == text {
             return Ok(false);
         }
-        let old: Vec<char> = self.rope.to_string().chars().collect();
-        let new: Vec<char> = text.chars().collect();
-        let shortest = old.len().min(new.len());
-        let prefix = (0..shortest).take_while(|&i| old[i] == new[i]).count();
-        let suffix = (0..shortest - prefix)
-            .take_while(|&i| old[old.len() - 1 - i] == new[new.len() - 1 - i])
-            .count();
-        let replacement = new[prefix..new.len() - suffix].iter().collect();
-        self.replace_char_ranges(&[(prefix..old.len() - suffix, replacement)])
+        let (range, replacement) = minimal_char_splice(&self.rope.to_string(), text);
+        self.replace_char_ranges(&[(range, replacement)])
+    }
+
+    /// Applies an unsaved peer's text without taking ownership of this editor's cursor state.
+    /// Local history is discarded on a real change because its snapshots predate the peer edit
+    /// and restoring one would silently remove that edit.
+    pub fn apply_peer_text(&mut self, text: &str) -> Result<bool, EditRefused> {
+        if self.read_only {
+            return Err(EditRefused);
+        }
+        if self.rope == text {
+            return Ok(false);
+        }
+
+        let old = self.rope.to_string();
+        let (range, replacement) = minimal_char_splice(&old, text);
+        let ranges = peer_ranges(&old, range.clone(), &replacement);
+        let map = |index, right_edge| {
+            ranges
+                .iter()
+                .rev()
+                .fold(index, |i, (r, n)| map_peer_index(i, r, *n, right_edge))
+        };
+        let mut states: Vec<(CursorState, usize, Option<usize>)> = self
+            .cursor_states()
+            .into_iter()
+            .map(|state| {
+                let cursor = map(
+                    self.char_index(state.cursor),
+                    state.anchor.is_some_and(|a| a < state.cursor),
+                );
+                let anchor = state
+                    .anchor
+                    .map(|a| map(self.char_index(a), state.cursor < a));
+                (state, cursor, anchor)
+            })
+            .collect();
+
+        let _admission = self.admit_mutation()?;
+        self.splice(range, &replacement);
+        self.touch();
+        for (state, cursor, anchor) in &mut states {
+            state.cursor = self.pos_at(*cursor);
+            state.anchor = (*anchor).map(|anchor| self.pos_at(anchor));
+        }
+        self.set_cursor_states(states.into_iter().map(|(state, _, _)| state).collect());
+        self.normalize_cursors();
+        self.undo.clear();
+        self.redo.clear();
+        self.last_group = None;
+        self.match_word = None;
+        Ok(true)
     }
 
     /// Replaces char ranges in one undo step. `edits` are sorted by start and do not overlap.
@@ -2939,6 +3039,93 @@ end
         b.apply_edits(&[edit((0, 0), (0, 1), "")]).unwrap();
         assert_eq!(b.rope.to_string(), "abc");
         assert!(b.undo.is_empty());
+    }
+
+    #[test]
+    fn undo_redo_invalidate_peer_epochs_even_when_returning_to_saved_text() {
+        let mut b = buf("old");
+        b.insert_char('x');
+        let typed = b.edit_epoch();
+        b.undo().unwrap();
+        let undone = b.edit_epoch();
+        assert!(undone > typed && !b.dirty());
+        b.redo().unwrap();
+        assert!(b.edit_epoch() > undone && b.dirty());
+    }
+
+    #[test]
+    fn peer_text_maps_unicode_selections_and_every_cursor() {
+        let mut b = buf("aé中z");
+        b.cursor = (0, 4);
+        b.anchor = Some((0, 3));
+        b.extra_cursors.push(ExtraCursor {
+            cursor: (0, 2),
+            anchor: Some((0, 3)),
+            goal_col: Some(8),
+            add_col: Some(9),
+            added: 1,
+        });
+        assert!(b.apply_peer_text("a🙂z").unwrap());
+        assert_eq!(b.rope.to_string(), "a🙂z");
+        assert_eq!((b.cursor, b.anchor), ((0, 3), Some((0, 2))));
+        assert_eq!(b.extra_cursors.len(), 1);
+        assert_eq!(b.extra_cursors[0].cursor, (0, 2));
+        assert_eq!(b.extra_cursors[0].anchor, Some((0, 2)));
+        assert_eq!(b.extra_cursors[0].goal_col, Some(8));
+        assert_eq!(b.extra_cursors[0].add_col, Some(9));
+    }
+
+    #[test]
+    fn peer_insertions_at_selection_edges_stay_outside_in_both_directions() {
+        for (start, end) in [(0, 2), (2, 0)] {
+            let mut b = buf("abc");
+            b.move_to((0, start), false);
+            b.move_to((0, end), true);
+            b.apply_peer_text("ZabXc").unwrap();
+            b.insert_char('Y');
+            assert_eq!(b.rope.to_string(), "ZYXc");
+        }
+    }
+
+    #[test]
+    fn batched_peer_changes_keep_the_cursor_inside_unchanged_text() {
+        let mut b = buf("abcdef");
+        b.move_to((0, 3), false);
+        b.apply_peer_text("XabcdefY").unwrap();
+        assert_eq!(b.cursor, (0, 4));
+    }
+
+    #[test]
+    fn peer_text_is_an_undo_boundary_but_a_noop_preserves_history() {
+        let mut b = buf("abc");
+        b.move_to((0, 3), false);
+        b.insert_char('!');
+        let undo = b.undo.len();
+        assert!(!b.apply_peer_text("abc!").unwrap());
+        assert_eq!(b.undo.len(), undo);
+        assert!(b.apply_peer_text("Xabc!").unwrap());
+        assert!(b.undo.is_empty());
+        assert!(b.redo.is_empty());
+        assert!(!b.undo().unwrap());
+        assert_eq!(b.rope.to_string(), "Xabc!");
+    }
+
+    #[test]
+    fn peer_text_refuses_read_only_and_sends_the_minimal_lsp_change() {
+        let mut read_only = buf("abc");
+        read_only.read_only = true;
+        assert_eq!(read_only.apply_peer_text("axc"), Err(EditRefused));
+
+        let mut b = Buffer::from_text(Some(PathBuf::from("/x/a.rs")), "aé中z");
+        let _ = b.lsp_next();
+        b.apply_peer_text("a🙂z").unwrap();
+        assert_eq!(
+            b.lsp_next(),
+            Some(LspNext::Change {
+                version: 1,
+                changes: vec![(Some(range((0, 1), (0, 3))), "🙂".into())],
+            })
+        );
     }
 
     fn add_cursor(buffer: &mut Buffer, pos: Pos) {

@@ -932,6 +932,10 @@ impl FilesPane {
                     );
                 }
             }
+            KeyCode::Char('f') if key.modifiers.is_empty() => ctx.run("project.find", Vec::new()),
+            KeyCode::Char('R') if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
+                ctx.run("project.replace", Vec::new());
+            }
             KeyCode::F(5) | KeyCode::Char('r') => self.refresh(),
             KeyCode::Char('u') => self.upload_prompt(ctx),
             KeyCode::Char('d') => self.download_prompt(ctx),
@@ -2200,41 +2204,44 @@ impl Pane for FilesPane {
     }
 
     fn menu(&self) -> Vec<MenuItem> {
-        if self.parent_selected() {
-            return vec![MenuItem {
-                key: "o".into(),
-                label: "open parent folder".into(),
-                command: CommandId::from("workspace.parent"),
-            }];
-        }
-        [
-            ("n", "new file…", "files.new_file_prompt"),
-            ("N", "new folder…", "files.new_folder_prompt"),
-            ("e", "rename… (F2)", "files.rename_prompt"),
-            ("m", "move to…", "files.move_prompt"),
-            ("x", "delete… (Delete twice)", "files.delete"),
-            ("r", "refresh", "files.refresh"),
-            ("u", "upload a file or folder here", "files.upload_prompt"),
-            ("d", "download the file or folder", "files.download_prompt"),
-            ("p", "preview as text", "files.preview"),
-            ("P", "preview in web view", "files.preview_web"),
-            (
-                "h",
-                if self.tree.show_ignored() {
-                    "hide hidden files"
-                } else {
-                    "show hidden files"
-                },
-                "files.toggle_hidden",
-            ),
-        ]
-        .into_iter()
-        .map(|(key, label, command)| MenuItem {
-            key: key.to_string(),
-            label: label.to_string(),
-            command: CommandId::from(command),
-        })
-        .collect()
+        let entries: &[(&str, &str, &str)] = if self.parent_selected() {
+            &[("o", "open parent folder", "workspace.parent")]
+        } else {
+            &[
+                ("n", "new file…", "files.new_file_prompt"),
+                ("N", "new folder…", "files.new_folder_prompt"),
+                ("e", "rename… (F2)", "files.rename_prompt"),
+                ("m", "move to…", "files.move_prompt"),
+                ("x", "delete… (Delete twice)", "files.delete"),
+                ("r", "refresh", "files.refresh"),
+                ("u", "upload a file or folder here", "files.upload_prompt"),
+                ("d", "download the file or folder", "files.download_prompt"),
+                ("p", "preview as text", "files.preview"),
+                ("P", "preview in web view", "files.preview_web"),
+                (
+                    "h",
+                    if self.tree.show_ignored() {
+                        "hide hidden files"
+                    } else {
+                        "show hidden files"
+                    },
+                    "files.toggle_hidden",
+                ),
+            ]
+        };
+        entries
+            .iter()
+            .copied()
+            .chain([
+                ("f", "Find in files", "project.find"),
+                ("R", "Replace in files", "project.replace"),
+            ])
+            .map(|(key, label, command)| MenuItem {
+                key: key.to_string(),
+                label: label.to_string(),
+                command: CommandId::from(command),
+            })
+            .collect()
     }
 
     /// For the selected entry: a file opens and downloads, a folder expands and takes uploads.
@@ -2269,6 +2276,7 @@ impl Pane for FilesPane {
             ]
         };
         here.iter()
+            .chain(&[("f", "Find in files"), ("R", "Replace in files")])
             .map(|(key, label)| (key.to_string(), label.to_string()))
             .collect()
     }
@@ -2627,8 +2635,15 @@ mod tests {
                 "{code:?} tried an operation: {requests:?}"
             );
         }
-        assert_eq!(pane.menu().len(), 1);
         assert_eq!(pane.menu()[0].command.as_str(), "workspace.parent");
+        for (key, command) in [('f', "project.find"), ('R', "project.replace")] {
+            assert!(pane
+                .menu()
+                .iter()
+                .any(|item| item.key == key.to_string() && item.command.as_str() == command));
+            assert!(matches!(press(&mut pane, KeyCode::Char(key)).as_slice(),
+                [Request::Run { command: id, args }] if id.as_str() == command && args.is_empty()));
+        }
         assert_eq!(pane.save_state()["selected"], "");
 
         let mut ctx = Ctx::new();

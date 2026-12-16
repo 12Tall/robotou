@@ -40,7 +40,7 @@ fn connect_and_disconnect_a_real_host_from_the_ui() {
     app.send(b"ssh disconnect");
     app.send(b"\r");
     app.wait_for(&format!("SSH {host}: disconnected"));
-    app.send(b"\x1bq");
+    app.quit();
     let succeeded = app.wait_exit();
     let screen = app.contents();
     drop(app);
@@ -333,7 +333,7 @@ fn the_m8_gate_on_a_real_host() {
         Duration::from_secs(60),
         || on_host(&host, "test -e ~/.robotou && echo yes || echo no").trim() == "no",
     );
-    app.send(b"\x1bq");
+    app.quit();
     let succeeded = app.wait_exit();
     let screen = app.contents();
     drop(app);

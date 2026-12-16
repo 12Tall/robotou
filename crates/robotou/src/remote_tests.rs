@@ -106,15 +106,23 @@ fn status_line(app: &mut App) -> String {
     let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
     terminal.draw(|frame| ui::render(frame, app)).unwrap();
     let buffer = terminal.backend().buffer().clone();
-    // Row 1 of the two-row status bar holds workspace/editor/remote status.
+    // Remote state stays on row 1; operation results now go to the notification
+    // stream. Check its latest full message, not an old card or truncated preview.
     let y = buffer.area.height - 2;
-    (0..buffer.area.width)
-        .map(|x| buffer[(x, y)].symbol().to_string())
-        .collect()
+    let row: String = (0..buffer.area.width)
+        .map(|x| buffer[(x, y)].symbol())
+        .collect();
+    format!("{row}\n{}", message(app))
 }
 
 fn press(app: &mut App, code: KeyCode) {
     app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+}
+
+fn confirm_quit(app: &mut App) {
+    app.execute("app.quit", Vec::new()).unwrap();
+    assert!(crate::confirm::asked(app).contains("Quit robotou?"));
+    press(app, KeyCode::Char('y'));
 }
 
 #[cfg(unix)]
@@ -645,7 +653,7 @@ fn quitting_stops_a_pending_reconnect() {
     let (mut app, fake) = app_with(Err(SshError::Unreachable("Connection timed out".into())));
     app.execute("ssh.connect", vec!["dev".into()]).unwrap();
     settle(&mut app);
-    app.execute("app.quit", Vec::new()).unwrap();
+    confirm_quit(&mut app);
     assert!(app.quit);
 
     app.remote
@@ -2643,7 +2651,7 @@ fn workspace_and_connection_changes_cancel_a_held_remote_open() {
                     .unwrap();
             }
             "detach" => app.execute("app.detach", Vec::new()).unwrap(),
-            "quit" => app.execute("app.quit", Vec::new()).unwrap(),
+            "quit" => confirm_quit(&mut app),
             _ => unreachable!(),
         }
         assert!(
@@ -6130,7 +6138,7 @@ fn saved_while_move_reply_waits(tag: &str) -> (App, Arc<DirFiles>, PathBuf, Path
 #[test]
 fn quitting_waits_for_a_remote_file_result() {
     let (mut app, host, _, new) = saved_while_move_reply_waits("quit-file-operation");
-    app.execute("app.quit", Vec::new()).unwrap();
+    confirm_quit(&mut app);
     assert!(!app.quit, "the operation owner must not be dropped");
     assert!(message(&app).contains("wait for the operation"));
 
@@ -6141,7 +6149,7 @@ fn quitting_waits_for_a_remote_file_result() {
         |app| moved_save_done(app, &host),
     );
     assert!(is_open(&app, &new));
-    app.execute("app.quit", Vec::new()).unwrap();
+    confirm_quit(&mut app);
     assert!(app.quit);
 }
 
@@ -6150,8 +6158,8 @@ fn quitting_twice_leaves_a_move_the_host_never_answers_about() {
     let (mut app, host, old, _) = saved_while_move_reply_waits("quit-unanswered-move");
     host.offline.store(true, Ordering::SeqCst);
     host.lose_move_reply.store(true, Ordering::SeqCst);
-    app.execute("app.quit", Vec::new()).unwrap();
-    app.execute("app.quit", Vec::new()).unwrap();
+    confirm_quit(&mut app);
+    confirm_quit(&mut app);
     assert!(!app.quit, "the host may still answer");
 
     host.hold_move_replies.store(false, Ordering::SeqCst);
@@ -9407,6 +9415,7 @@ fn cut_and_frozen_connections_to_our_own_sshd_keep_the_remote_workspace() {
     // Quitting may wait a moment for the host to end its terminals, but not for the outage.
     let quitting = Instant::now();
     app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT));
+    press(&mut app, KeyCode::Char('y'));
     let quit_took = quitting.elapsed();
     assert!(app.quit);
     assert!(
@@ -9950,7 +9959,7 @@ fn cancelling_a_remote_debugger_start_stops_the_late_process() {
                 .execute("debug.start", vec!["src/main.rs".into(), "again".into()])
                 .unwrap(),
             "remote close" => app.execute("remote.close", Vec::new()).unwrap(),
-            "quit" => app.execute("app.quit", Vec::new()).unwrap(),
+            "quit" => confirm_quit(&mut app),
             _ => unreachable!(),
         }
         *gate.0.lock().unwrap() = true;
@@ -10007,10 +10016,10 @@ fn leaving_waits_for_a_pending_debugger_process_to_be_stopped() {
 
         let started = Instant::now();
         match action {
-            "quit" => app.execute("app.quit", Vec::new()).unwrap(),
+            "quit" => confirm_quit(&mut app),
             "stop and quit" => {
                 app.execute("debug.stop", Vec::new()).unwrap();
-                app.execute("app.quit", Vec::new()).unwrap();
+                confirm_quit(&mut app);
             }
             "detach" => app.execute("app.detach", Vec::new()).unwrap(),
             "workspace switch" => {
@@ -10064,7 +10073,7 @@ fn quitting_a_debugger_start_that_never_answers_stays_within_the_quit_budget() {
     }
 
     let started = Instant::now();
-    app.execute("app.quit", Vec::new()).unwrap();
+    confirm_quit(&mut app);
     let elapsed = started.elapsed();
     assert!(
         elapsed >= Duration::from_millis(800),
@@ -10804,6 +10813,8 @@ fn a_quit_key_waits_only_shortly_for_a_frozen_host() {
     app.focus = crate::app::Focus::Center;
     let started = Instant::now();
     app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT));
+    assert!(crate::confirm::asked(&app).contains("Close terminals"));
+    press(&mut app, KeyCode::Char('y'));
     let elapsed = started.elapsed();
     let _ = done.send(());
     request.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -10861,6 +10872,50 @@ fn detach_leaves_the_hosts_terminals_running_and_remembers_them() {
     assert_eq!(reopen.terminals, ["", "2"]);
 }
 
+#[cfg(unix)]
+#[test]
+fn quit_can_cancel_or_keep_host_terminals_by_keyboard_or_mouse() {
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    for input in ["tab", "click", "k"] {
+        let (mut app, client, _server) = workspace_with_two_terminals(&format!("quit-{input}"));
+        app.execute("app.quit", Vec::new()).unwrap();
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.quit && !app.quit_armed);
+        assert_eq!(host_sessions_of(&client).len(), 2);
+        app.execute("app.quit", Vec::new()).unwrap();
+        let text = screen_text_sized(&mut app, 36, 18);
+        for label in ["Cancel", "Keep running", "Close terminals"] {
+            assert!(text.contains(label), "{text}");
+        }
+        match input {
+            "tab" => {
+                press(&mut app, KeyCode::Tab);
+                press(&mut app, KeyCode::Enter);
+            }
+            "click" => {
+                let (row, column) = text
+                    .lines()
+                    .enumerate()
+                    .find_map(|(row, line)| {
+                        let (start, _) = line.split_once("Keep running")?;
+                        Some((row as u16, start.chars().count() as u16))
+                    })
+                    .unwrap();
+                app.handle_mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                });
+            }
+            _ => press(&mut app, KeyCode::Char('k')),
+        }
+        assert!(app.quit && app.detached, "{input}: {text}");
+        assert_eq!(host_sessions_of(&client).len(), 2);
+        assert_eq!(app.capture().reopen.unwrap().terminals, ["", "2"]);
+    }
+}
+
 #[test]
 fn host_session_names_are_safe_to_type() {
     let name = crate::remote::host_session_name("me@10.0.0.2", "/srv/my.app", Some("v1.2"));
@@ -10894,7 +10949,7 @@ fn two_workspaces_on_one_host_never_share_a_terminal() {
 fn quit_ends_the_hosts_terminals() {
     let (mut app, client, _server) = workspace_with_two_terminals("quit-ends");
     assert_eq!(host_sessions_of(&client).len(), 2);
-    app.execute("app.quit", Vec::new()).unwrap();
+    confirm_quit(&mut app);
     assert!(app.quit && !app.detached);
     wait_for_no_sessions(&client);
     let reopen = app
@@ -10931,7 +10986,7 @@ fn resuming_reattaches_the_terminals_left_on_the_host() {
         );
     }
     // Quit after a resume ends them on the host too.
-    app.execute("app.quit", Vec::new()).unwrap();
+    confirm_quit(&mut app);
     wait_for_no_sessions(&client);
 }
 
@@ -10950,6 +11005,13 @@ fn wait_for_no_sessions(client: &robotou_server::Client) {
 }
 
 /// The SQL console's status line.
+fn confirm_sql_decision(app: &mut App) {
+    // Authorization stays disabled until a usable preview has actually been painted.
+    assert!(screen_text(app).contains("Cancel"));
+    press(app, KeyCode::Tab);
+    press(app, KeyCode::Enter);
+}
+
 fn sql_status(app: &App) -> String {
     app.panes
         .values()
@@ -11039,9 +11101,9 @@ fn sql_connect_opens_a_database_on_the_host_and_writes_go_back_to_it() {
     let copy = app.files_root().join("data").join("shop.db");
     assert!(copy.is_file(), "the copy is in the workspace's cache");
 
-    // A write, once writable mode is confirmed, is sent to the host.
+    // A write, once writable mode is explicitly confirmed, is sent to the host.
     app.execute("sql.writable", Vec::new()).unwrap();
-    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    confirm_sql_decision(&mut app);
     wait_until(&mut app, "writable mode never opened", |app| {
         sql_status(app).starts_with("Connected")
     });
@@ -11084,7 +11146,7 @@ fn sql_connect_opens_a_database_on_the_host_and_writes_go_back_to_it() {
         sql_status(app).starts_with("Connected")
     });
     app.execute("sql.writable", Vec::new()).unwrap();
-    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    confirm_sql_decision(&mut app);
     wait_until(&mut app, "writable mode never opened", |app| {
         sql_status(app).starts_with("Connected")
     });
@@ -11432,7 +11494,7 @@ fn quit_ends_a_host_session_whose_sub_tab_was_already_closed() {
             .any(|session| session.name == second && session.clients == 0)
     });
     let started = Instant::now();
-    app.execute("app.quit", Vec::new()).unwrap();
+    confirm_quit(&mut app);
     let elapsed = started.elapsed();
     assert!(
         elapsed < Duration::from_millis(1_500),
@@ -12442,9 +12504,9 @@ fn the_sessions_tab_shows_use_renames_marks_interrupts_and_detaches() {
     read_until("<detached>");
     wait_until(&mut app, "the detach was never told", |app| {
         // Not in the status line: the interrupt's message may come after it.
-        app.messages
-            .iter()
-            .any(|(text, _)| text.contains("hs-shell: other terminals detached (1)"))
+        app.notices
+            .history()
+            .any(|n| n.text.contains("hs-shell: other terminals detached (1)"))
     });
     let listed = client.list().unwrap();
     assert!(
@@ -12518,7 +12580,7 @@ fn open_writable_database(app: &mut App, path: &str) -> PathBuf {
                 })
     });
     app.execute("sql.writable", Vec::new()).unwrap();
-    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    confirm_sql_decision(app);
     wait_until(app, "writable database did not open", |app| {
         sql_status(app).starts_with("Connected")
     });
@@ -12713,7 +12775,7 @@ fn saving_sql_cell_edits_is_refused_during_a_delete() {
 
     start_held_delete(&mut app, &host, &copy);
     app.execute("sql.save", Vec::new()).unwrap();
-    press(&mut app, KeyCode::Enter);
+    confirm_sql_decision(&mut app);
 
     assert!(
         sql_status(&app).contains("database is being deleted on the host"),
@@ -13103,7 +13165,7 @@ fn a_refused_load_or_switch_does_not_stop_running_sql() {
                 sql_status(app).starts_with("Connected")
             });
             app.execute("sql.writable", Vec::new()).unwrap();
-            press(&mut app, KeyCode::Enter);
+            confirm_sql_decision(&mut app);
             wait_until(&mut app, "the database is not writable", |app| {
                 sql_status(app).starts_with("Connected")
             });
@@ -13139,12 +13201,12 @@ fn app_quit_waits_for_a_committed_sql_result_then_keeps_the_journal() {
         "sql-quit-committed",
         "INSERT INTO items VALUES ('COMMITTED BEFORE QUIT')",
     );
-    app.execute("app.quit", Vec::new()).unwrap();
+    confirm_quit(&mut app);
     assert!(!app.quit);
     wait_until(&mut app, "committed SQL result was not saved", |app| {
         files_idle(app) && database_rows(&host.root.join("shop.db")) == 2
     });
-    app.execute("app.quit", Vec::new()).unwrap();
+    confirm_quit(&mut app);
     assert!(app.quit);
 }
 
@@ -13454,7 +13516,7 @@ fn open_writable_console(app: &mut App, path: &std::path::Path) {
         focused_status(app).starts_with("Connected")
     });
     app.execute("sql.writable", Vec::new()).unwrap();
-    press(app, KeyCode::Enter);
+    confirm_sql_decision(app);
     wait_until(app, "console did not become writable", |app| {
         focused_status(app).starts_with("Connected")
     });

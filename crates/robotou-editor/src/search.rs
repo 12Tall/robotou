@@ -29,7 +29,7 @@ impl Matcher {
         let regex = RegexBuilder::new(&pattern)
             .case_insensitive(ignore_case)
             .build()
-            .map_err(|err| first_line(&err.to_string()))?;
+            .map_err(|err| error_reason(&err.to_string()))?;
         Ok(Some(Matcher { regex, regex_mode }))
     }
 
@@ -66,9 +66,10 @@ impl Matcher {
     }
 }
 
-/// The first line of an error message, which the find bar has room for.
-fn first_line(message: &str) -> String {
-    message.lines().next().unwrap_or(message).trim().to_string()
+/// Regex syntax errors start with a generic heading; the diagnosis follows the pattern.
+fn error_reason(message: &str) -> String {
+    let reason = message.lines().next_back().unwrap_or(message).trim();
+    reason.strip_prefix("error: ").unwrap_or(reason).to_string()
 }
 
 /// Converts byte ranges to char ranges, given a function from byte offset to char index.
@@ -129,7 +130,7 @@ mod tests {
     #[test]
     fn invalid_regex_is_an_error_with_one_line() {
         let err = Matcher::new("(unclosed", true).err().expect("error");
-        assert!(!err.is_empty());
+        assert!(err.contains("unclosed group"), "{err}");
         assert!(!err.contains('\n'));
     }
 

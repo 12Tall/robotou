@@ -25,7 +25,7 @@ pub enum Ending {
 /// Shows the session `name` (made in `cwd` with `shell` when missing) of the server at `place`,
 /// starting the server from `exe` when needed, until it ends or this terminal goes.
 pub fn attach(place: &Place, exe: &Path, name: &str, cwd: &str, shell: &str) -> io::Result<Ending> {
-    attach_with_options(place, exe, name, cwd, shell, false, Vec::new(), None)
+    attach_with_options(place, exe, name, cwd, shell, false, Vec::new(), None, false)
 }
 
 /// As [`attach`], opting a robotou-owned local relay into integration when supported.
@@ -39,6 +39,7 @@ pub fn attach_with_options(
     integration: bool,
     history_exclude: Vec<String>,
     attachment: Option<u64>,
+    agent_checkpoint: bool,
 ) -> io::Result<Ending> {
     let (cols, rows) = terminal::size().unwrap_or((80, 24));
     let initial = (cols.max(10), rows.max(2));
@@ -49,6 +50,7 @@ pub fn attach_with_options(
         initial.1,
         initial.0,
         AttachOptions {
+            agent_checkpoint,
             integration,
             history_exclude,
             environment: integration.then(crate::proto::Environment::here),

@@ -39,7 +39,10 @@ fn close(p: &mut SqlPane) {
     }
 }
 fn screen(p: &mut SqlPane) -> String {
-    let area = Rect::new(0, 0, 80, 20);
+    screen_sized(p, 80, 20)
+}
+fn screen_sized(p: &mut SqlPane, width: u16, height: u16) -> String {
+    let area = Rect::new(0, 0, width, height);
     let mut buf = Buffer::empty(area);
     p.render(area, &mut buf, true, &mut Vec::new());
     (0..area.height)
@@ -147,7 +150,41 @@ fn connected_and_result_screens() {
     p.message = "1 rows shown; 0 changes; 0.0 ms".into();
     insta::assert_snapshot!("sql_results", screen(&mut p));
     p.confirm_write = true;
-    insta::assert_snapshot!("sql_write_confirmation", screen(&mut p));
+    p.decision.reset();
+    let shown = screen(&mut p);
+    assert!(shown.contains("Enable writable mode"), "{shown}");
+    assert!(shown.contains("Cancel"), "{shown}");
+    assert!(shown.lines().next().unwrap().contains("SQL"), "{shown}");
+}
+
+#[test]
+fn save_decision_scrolls_long_changes_without_moving_default_cancel() {
+    let mut p = SqlPane::from_state(&Value::Null);
+    p.confirm_save = Some(
+        (0..12)
+            .map(|n| format!("UPDATE very_long_table_name SET value = {n} WHERE id = {n}"))
+            .collect(),
+    );
+    p.decision.reset();
+
+    let first = screen_sized(&mut p, 38, 10);
+    assert!(first.contains("Cancel"), "{first}");
+    assert!(!first.contains("id = 11"), "{first}");
+    screen_sized(&mut p, 38, 7);
+    assert!(p.decision.viewport > 0 && p.decision.viewport < 5);
+    key(&mut p, KeyCode::PageDown, KeyModifiers::NONE);
+    assert_eq!(p.decision.scroll, p.decision.viewport);
+    key(&mut p, KeyCode::End, KeyModifiers::NONE);
+    let last = screen_sized(&mut p, 38, 10);
+    assert!(last.contains("id = 11"), "{last}");
+    assert!(last.contains("Cancel"), "{last}");
+
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        p.confirm_save.is_none(),
+        "scrolling does not change the choice"
+    );
+    assert!(p.save.is_none());
 }
 
 #[test]
@@ -179,6 +216,28 @@ fn creation_is_explicit_and_writes_need_confirmation() {
     assert!(!p.confirm_write);
     assert_eq!(p.conns[p.active].mode, OpenMode::ReadOnly);
     p.command("sql.writable", &[]).unwrap();
+    p.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &mut Ctx::new(),
+    );
+    assert!(!p.confirm_write, "default Enter cancels");
+    assert_eq!(p.conns[p.active].mode, OpenMode::ReadOnly);
+    p.command("sql.writable", &[]).unwrap();
+    screen_sized(&mut p, 32, 5);
+    key(&mut p, KeyCode::Tab, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(p.conns[p.active].mode, OpenMode::ReadOnly);
+    p.command("sql.writable", &[]).unwrap();
+    screen(&mut p);
+    p.handle_key(
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        &mut Ctx::new(),
+    );
+    p.handle_key(
+        KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat),
+        &mut Ctx::new(),
+    );
+    assert!(p.confirm_write, "a repeated Enter cannot authorize writes");
     p.handle_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         &mut Ctx::new(),
@@ -1251,6 +1310,12 @@ fn data_view_cells_are_edited_rows_deleted_and_saved_in_a_savepoint() {
     assert!(p.confirm_save.is_none());
     assert_eq!(rows(&db).len(), 3, "nothing ran");
     p.run_command("sql.save", &[], &mut Ctx::new());
+    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(p.confirm_save.is_none(), "default Enter cancels");
+    assert_eq!(rows(&db).len(), 3, "nothing ran");
+    p.run_command("sql.save", &[], &mut Ctx::new());
+    screen(&mut p);
+    key(&mut p, KeyCode::Right, KeyModifiers::NONE);
     key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
     assert!(p.busy());
     wait(&mut p);

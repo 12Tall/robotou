@@ -323,6 +323,7 @@ fn quitting_stops_the_debugger_before_the_app_leaves() {
         .unwrap();
     wait(&mut app, "never paused", |app| paused_line(app) == Some(5));
     app.execute("app.quit", Vec::new()).unwrap();
+    app.answer_confirm(true);
     assert!(app.quit);
     assert!(app.debug.session.as_ref().unwrap().ended());
 }
@@ -392,6 +393,7 @@ fn quit_shares_its_deadline_between_a_cancelled_start_and_the_running_debugger()
 
     let started = Instant::now();
     app.execute("app.quit", Vec::new()).unwrap();
+    app.answer_confirm(true);
     let elapsed = started.elapsed();
     assert!(
         elapsed >= Duration::from_millis(800),
