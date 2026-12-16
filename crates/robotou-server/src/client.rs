@@ -854,6 +854,21 @@ impl Client {
         serde_json::from_value(self.request(Op::Info)?).map_err(io::Error::other)
     }
 
+    /// Join, poll, edit or explicitly save a host-owned document. A lost reply to
+    /// an edit or save is ambiguous: the caller must never replay the request.
+    pub fn collaborate(
+        &self,
+        request: crate::collab::Request,
+    ) -> io::Result<crate::collab::Snapshot> {
+        if !self.can(crate::proto::CAN_COLLAB) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the host robotou server does not support collaborative editing",
+            ));
+        }
+        self.typed(Op::Collaborate { request })
+    }
+
     /// Whether the server supports live host telemetry ([`Op::Metrics`]).
     pub fn supports_metrics(&self) -> bool {
         self.can(CAN_METRICS)
@@ -918,9 +933,18 @@ impl Client {
         .map(drop)
     }
 
-    /// Ends every session and the server.
+    /// Ends every session and the server unless collaborative drafts are unsaved or busy.
     pub fn stop(&self) -> io::Result<()> {
-        match self.request(Op::Stop) {
+        self.stop_server(false)
+    }
+
+    pub(crate) fn stop_server(&self, discard_drafts: bool) -> io::Result<()> {
+        let op = if discard_drafts && self.can(crate::proto::CAN_COLLAB) {
+            Op::StopDiscardDrafts
+        } else {
+            Op::Stop
+        };
+        match self.request(op) {
             Ok(_) => Ok(()),
             // It went before its answer was read (on Windows, closing the pipe drops what was
             // not read yet): it stopped, as asked.

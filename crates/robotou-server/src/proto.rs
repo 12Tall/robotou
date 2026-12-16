@@ -40,6 +40,8 @@ pub const CAN_METRICS: &str = "metrics";
 
 /// [`Welcome::can`]: confined host file operations are available for previews and transfers.
 pub const CAN_SCOPED_FILES: &str = "scoped-files";
+/// A versioned draft can outlive any of its editing clients.
+pub const CAN_COLLAB: &str = "collab-v1";
 
 /// Optional: Attach can negotiate shell integration and a local launch environment.
 pub const CAN_SHELL_INTEGRATION: &str = "shell-integration-v1";
@@ -61,6 +63,7 @@ pub const CAN: &[&str] = &[
     CAN_LSP_INSTALL,
     CAN_METRICS,
     CAN_SCOPED_FILES,
+    CAN_COLLAB,
 ];
 
 /// A whole environment, for a program to run as if the client had started it. It can hold keys:
@@ -395,6 +398,8 @@ pub enum Op {
     Info,
     /// Live host telemetry: [`HostMetrics`].
     Metrics,
+    /// Exchange one versioned draft with the host; never implies a disk write unless requested.
+    Collaborate { request: crate::collab::Request },
     /// Where each of `names` is on the server's `PATH`: an object of the ones found.
     Which { names: Vec<String> },
     /// The sessions running.
@@ -448,6 +453,8 @@ pub enum Op {
     Detach { name: String },
     /// End every session and the server.
     Stop,
+    /// Explicitly discard unsaved host drafts on shutdown; never sent by automatic upgrades.
+    StopDiscardDrafts,
     /// This client is done: the server ends the connection.
     Bye,
     /// The entries of the folder `dir` (relative to `root`, `""` for the root) as the workspace

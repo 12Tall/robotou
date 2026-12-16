@@ -877,6 +877,7 @@ pub struct Server {
     kept_processes: Mutex<HashMap<String, Arc<KeptProcess>>>,
     lsp_installs: Mutex<HashMap<String, Arc<AtomicBool>>>,
     metrics: Mutex<crate::metrics::MetricsSampler>,
+    drafts: Arc<crate::collab::Hub>,
     kept_process_idle: Duration,
     clients: AtomicUsize,
     /// The connections of the clients, to hang up on when the server stops.
@@ -978,6 +979,7 @@ pub(crate) fn serve_with_kept_idle(
         kept_processes: Mutex::new(HashMap::new()),
         lsp_installs: Mutex::new(HashMap::new()),
         metrics: Mutex::new(crate::metrics::MetricsSampler::new()),
+        drafts: Arc::default(),
         kept_process_idle,
         clients: AtomicUsize::new(0),
         conns: Mutex::new(HashMap::new()),
@@ -1045,10 +1047,11 @@ fn watch_idle(server: &Arc<Server>, idle: Duration) {
         }
         let busy = server.clients.load(Ordering::Relaxed) > 0
             || !lock(&server.sessions).is_empty()
-            || !lock(&server.kept_processes).is_empty();
+            || !lock(&server.kept_processes).is_empty()
+            || server.drafts.has_dirty();
         if busy {
             since = Instant::now();
-        } else if since.elapsed() >= idle {
+        } else if since.elapsed() >= idle && server.drafts.close_if_clean() {
             server.shut_down();
         }
     }
@@ -1496,7 +1499,11 @@ fn serve_conn(server: &Arc<Server>, conn: &Arc<Conn>) {
                 };
                 match request.op {
                     Op::Bye => break,
-                    Op::Stop => {
+                    Op::Stop if !server.drafts.close_if_clean() => {
+                        let _ = conn.reply(&Reply::error(request.id, "busy",
+                            "collaborative drafts are unsaved or busy; save them before stopping the server"));
+                    }
+                    Op::Stop | Op::StopDiscardDrafts => {
                         let _ = conn.reply(&Reply::ok(request.id, ()));
                         server.shut_down();
                         break;
@@ -1546,8 +1553,10 @@ fn welcome(server: &Server, conn: &Conn) -> bool {
             can: crate::proto::CAN
                 .iter()
                 .filter(|capability| {
-                    **capability != crate::proto::CAN_SCOPED_FILES
-                        || crate::scoped_files::supported()
+                    !matches!(
+                        **capability,
+                        crate::proto::CAN_SCOPED_FILES | crate::proto::CAN_COLLAB
+                    ) || crate::scoped_files::supported()
                 })
                 .copied()
                 .chain([
@@ -1565,6 +1574,11 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
     let rid = request.id;
     match request.op {
         Op::Info => conn.reply(&Reply::ok(rid, crate::host::info())),
+        Op::Collaborate { request } => {
+            let drafts = server.drafts.clone();
+            in_background(conn, rid, move || drafts.handle(request));
+            Ok(())
+        }
         Op::Metrics => {
             let metrics = lock(&server.metrics).sample();
             conn.reply(&Reply::ok(rid, metrics))
@@ -2100,7 +2114,7 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             }
         }
         // Handled by the connection's loop.
-        Op::Stop | Op::Bye => conn.reply(&Reply::ok(rid, ())),
+        Op::Stop | Op::StopDiscardDrafts | Op::Bye => conn.reply(&Reply::ok(rid, ())),
     }
 }
 

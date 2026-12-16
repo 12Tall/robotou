@@ -8,6 +8,9 @@ pub mod agent_screen;
 pub mod attach;
 pub mod cli;
 pub mod client;
+pub mod collab;
+#[cfg(test)]
+mod collab_tests;
 pub mod daemon;
 pub mod files;
 pub mod host;

@@ -106,6 +106,62 @@ fn open_edit_save_and_quit() {
     assert!(session_saved, "no session at {}", session_file.display());
 }
 
+#[test]
+#[ignore = "starts independent editors and a shared host daemon in pseudo terminals"]
+fn hosted_draft_survives_the_first_editor_and_can_be_saved_by_the_second() {
+    let project = scratch_dir("host-project");
+    let home = scratch_dir("host-home");
+    let file = project.join("notes.txt");
+    fs::write(&file, "original\n").unwrap();
+    let join = |device: &str| {
+        App::start_args(
+            &project,
+            &home,
+            &["collab", "work", ".", "notes.txt", "--device", device],
+            &[],
+        )
+    };
+    let mut first = join("desk");
+    first.wait_for("original");
+    let mut second = join("laptop");
+    second.wait_for("Devices: 2");
+    first.send(b"shared-");
+    second.wait_for("shared-original");
+    second.wait_for("Not saved");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "original\n");
+    first.send(b"\x1bq");
+    first.wait_for("Draft only in host memory");
+    first.send(b"y");
+    assert!(first.wait_exit());
+    // The two processes have distinct cursors. Move to the start regardless
+    // of how an insertion at this client's exact position was anchored.
+    second.send(b"\x1b[Hafter-");
+    second.wait_for("after-shared-original");
+    second.send(b"\x13");
+    second.wait_for("Saved");
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "after-shared-original\n"
+    );
+    second.send(b"unsaved-");
+    second.wait_for("Not saved");
+    let mut returning = join("desk");
+    returning.wait_for("after-unsaved-shared-original");
+    returning.wait_for("Not saved");
+    returning.send(b"\x13");
+    second.wait_for("Saved");
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "after-unsaved-shared-original\n"
+    );
+    for app in [&mut second, &mut returning] {
+        app.send(b"\x1bq");
+        app.wait_for("Leave this view?");
+        app.send(b"y");
+        assert!(app.wait_exit());
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "starts two instances of the binary in separate pseudo terminals"]

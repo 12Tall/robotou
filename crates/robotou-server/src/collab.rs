@@ -1,0 +1,459 @@
+//! In-memory collaborative drafts for scoped host text files.
+
+use std::collections::HashMap;
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::files::NotWritten;
+use crate::proto::{FileVersion, WriteBase};
+use crate::scoped_files::{self, ScopedUpload};
+
+pub const MAX_TEXT: usize = 128 * 1024;
+
+const MAX_DOCUMENTS: usize = 64;
+const MAX_DEVICES: usize = 64;
+const MAX_ROOT_BYTES: usize = 32 * 1024;
+const MAX_PATH_BYTES: usize = 32 * 1024;
+const MAX_SESSION_CHARS: usize = 64;
+const MAX_SESSION_BYTES: usize = MAX_SESSION_CHARS * 4;
+const DEVICE_AGE: Duration = Duration::from_secs(30);
+const DOCUMENT_AGE: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Request {
+    pub root: String,
+    pub session: String,
+    pub path: String,
+    pub device: String,
+    pub known: Option<Version>,
+    pub edit: Option<String>,
+    pub save: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Version {
+    pub generation: [u8; 16],
+    pub epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub version: Version,
+    pub text: Option<String>,
+    pub dirty: bool,
+    pub conflict: bool,
+    pub devices: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Key {
+    root: String,
+    session: String,
+    path: String,
+}
+
+struct Document {
+    state: Mutex<DocumentState>,
+}
+
+struct DocumentState {
+    generation: [u8; 16],
+    epoch: u64,
+    text: String,
+    base: FileVersion,
+    dirty: bool,
+    conflicted: bool,
+    devices: HashMap<String, Instant>,
+    last_active: Instant,
+}
+
+#[derive(Default)]
+pub(crate) struct Hub {
+    documents: Mutex<HashMap<Key, Arc<Document>>>,
+    dirty_documents: AtomicUsize,
+    // A stop (including an automatic upgrade) must not race an accepted edit.
+    closed: std::sync::RwLock<bool>,
+}
+
+impl Hub {
+    pub(crate) fn handle(&self, req: Request) -> io::Result<Snapshot> {
+        let closed = self
+            .closed
+            .read()
+            .map_err(|_| io::Error::other("draft service unavailable"))?;
+        if *closed {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        validate_request(&req)?;
+
+        let key = Key {
+            root: normalized_root(&req.root)?,
+            session: req.session.clone(),
+            path: req.path.clone(),
+        };
+        // Most polls use the stored spelling and need no filesystem I/O.
+        #[cfg(windows)]
+        let key = if self.find_document(&key).is_some() {
+            key
+        } else {
+            windows_spelling(key)?
+        };
+        let document = match self.find_document(&key) {
+            Some(document) => document,
+            None => {
+                if req.known.is_some() {
+                    return Err(invalid("unknown collaboration generation"));
+                }
+                let document = Arc::new(Document {
+                    state: Mutex::new(load_document(&key, None)?),
+                });
+                self.insert_document(key.clone(), document)?
+            }
+        };
+
+        let mut state = lock(&document.state);
+        let now = Instant::now();
+
+        if req.known.is_none() {
+            if !state.dirty {
+                refresh_clean_document(&key, &mut state)?;
+            } else if state.conflicted {
+                // A user can recover outside the editor. Never treat a different
+                // on-disk version as permission to overwrite it on the next save.
+                if let Ok((bytes, base)) = scoped_files::read(&key.root, &key.path, MAX_TEXT as u64)
+                {
+                    if bytes == state.text.as_bytes() {
+                        state.base = base;
+                        self.mark_clean(&mut state);
+                    }
+                }
+            }
+            touch_device(&mut state, req.device, now)?;
+            return Ok(snapshot(&state, Some(state.text.clone()), false));
+        }
+
+        let known = req.known.expect("checked above");
+        if known.generation != state.generation {
+            return Err(invalid("unknown collaboration generation"));
+        }
+        if known.epoch > state.epoch {
+            return Err(invalid("unknown collaboration epoch"));
+        }
+
+        touch_device(&mut state, req.device, now)?;
+        if known.epoch < state.epoch || state.conflicted {
+            return Ok(snapshot(&state, Some(state.text.clone()), false));
+        }
+
+        if let Some(edit) = req.edit {
+            if edit != state.text {
+                let epoch = state
+                    .epoch
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("the collaboration epoch is exhausted"))?;
+                state.text = edit;
+                state.epoch = epoch;
+                self.mark_dirty(&mut state);
+            }
+        }
+
+        if !req.save {
+            return Ok(snapshot(&state, None, false));
+        }
+
+        let mut upload = ScopedUpload::start(&key.root, &key.path, WriteBase::Version(state.base))?;
+        upload.write(state.text.as_bytes())?;
+        // Only a real edit makes a draft dirty. A rejected save of an unchanged
+        // view must not pin the obsolete disk version in the daemon.
+        match upload.commit() {
+            Ok(version) => {
+                state.base = version;
+                self.mark_clean(&mut state);
+                Ok(snapshot(&state, None, false))
+            }
+            Err(NotWritten::Conflict(_)) => {
+                state.conflicted = state.dirty;
+                Ok(snapshot(&state, None, true))
+            }
+            Err(NotWritten::Failed(error)) => Err(error),
+        }
+    }
+
+    pub(crate) fn close_if_clean(&self) -> bool {
+        let Ok(mut closed) = self.closed.try_write() else {
+            return false;
+        };
+        if self.has_dirty() {
+            return false;
+        }
+        *closed = true;
+        true
+    }
+
+    pub(crate) fn has_dirty(&self) -> bool {
+        self.dirty_documents.load(Ordering::Acquire) != 0
+    }
+
+    fn find_document(&self, key: &Key) -> Option<Arc<Document>> {
+        let mut documents = lock(&self.documents);
+        remove_expired(&mut documents);
+        documents.get(key).cloned()
+    }
+
+    fn insert_document(&self, key: Key, document: Arc<Document>) -> io::Result<Arc<Document>> {
+        let mut documents = lock(&self.documents);
+        remove_expired(&mut documents);
+        if let Some(existing) = documents.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+        if documents.len() >= MAX_DOCUMENTS {
+            return Err(io::Error::other(format!(
+                "at most {MAX_DOCUMENTS} collaborative documents may be active"
+            )));
+        }
+        documents.insert(key, Arc::clone(&document));
+        Ok(document)
+    }
+
+    fn mark_dirty(&self, state: &mut DocumentState) {
+        if !state.dirty {
+            state.dirty = true;
+            self.dirty_documents.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn mark_clean(&self, state: &mut DocumentState) {
+        state.conflicted = false;
+        if state.dirty {
+            state.dirty = false;
+            self.dirty_documents.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+/// Normalize separators and redundant `.` on the *host*, without following
+/// symlinks or collapsing `..` across a scoped root boundary.
+fn normalized_root(root: &str) -> io::Result<String> {
+    use std::path::{Component, PathBuf};
+    let mut path = PathBuf::new();
+    for part in Path::new(root).components() {
+        match part {
+            Component::ParentDir => return Err(invalid("invalid project root")),
+            Component::CurDir => (),
+            _ => path.push(part.as_os_str()),
+        }
+    }
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| invalid("invalid project root"))
+}
+
+// Do not lowercase paths: two different entries can coexist in a Windows
+// case-sensitive directory. Ask the scoped filesystem for the actual names.
+#[cfg(any(windows, test))]
+fn windows_spelling(mut key: Key) -> io::Result<Key> {
+    use robotou_core::scoped_fs::{EndpointPlatform, EndpointRoot, ScopedPath, ScopedRoot};
+    let platform = EndpointPlatform::Windows;
+    let mut root = EndpointRoot::parse(&key.root, platform).map_err(io::Error::other)?;
+    let parts = match &mut root {
+        EndpointRoot::WindowsDrive { components, .. }
+        | EndpointRoot::WindowsUnc { components, .. } => std::mem::take(components),
+        EndpointRoot::Unix(_) => return Err(invalid("invalid Windows root")),
+    };
+    let anchor = root.map(&ScopedPath::root());
+    let scope = ScopedRoot::open(Path::new(&anchor)).map_err(io::Error::other)?;
+    let mut prefix = ScopedPath::root();
+    let mut stored = Vec::new();
+    for part in parts.iter().map(String::as_str).chain(key.path.split('/')) {
+        prefix = prefix
+            .join_name(part.as_ref(), platform, ScopedPath::DEFAULT_MAX_BYTES)
+            .map_err(io::Error::other)?;
+        let name = scope.existing_name(&prefix).map_err(io::Error::other)?;
+        robotou_core::scoped_fs::validate_name(&name, platform).map_err(io::Error::other)?;
+        stored.push(name);
+    }
+    let folders = ScopedPath::from_names(
+        &stored[..parts.len()],
+        platform,
+        ScopedPath::DEFAULT_MAX_BYTES,
+    )
+    .map_err(io::Error::other)?;
+    key.root = root.map(&folders);
+    key.path = stored[parts.len()..].join("/");
+    Ok(key)
+}
+
+fn validate_request(req: &Request) -> io::Result<()> {
+    if req.root.is_empty()
+        || req.root.len() > MAX_ROOT_BYTES
+        || req.root.contains('\0')
+        || !Path::new(&req.root).is_absolute()
+    {
+        return Err(invalid("the collaboration root is invalid"));
+    }
+    if req.session.is_empty()
+        || req.session.len() > MAX_SESSION_BYTES
+        || req.session.chars().count() > MAX_SESSION_CHARS
+        || req
+            .session
+            .chars()
+            .any(|ch| ch.is_control() || ch == '/' || ch == '\\')
+    {
+        return Err(invalid("the collaboration session is invalid"));
+    }
+    if req.path.is_empty()
+        || req.path.len() > MAX_PATH_BYTES
+        || req.path.starts_with('/')
+        || req.path.starts_with('\\')
+        || req.path.contains('\0')
+        || req.path.contains('\\')
+        || req.path.chars().any(char::is_control)
+        || req
+            .path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(invalid("the collaboration path is invalid"));
+    }
+    if req.device.is_empty()
+        || req.device.len() > 64
+        || !req
+            .device
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(invalid("the collaboration device is invalid"));
+    }
+    if req.known.is_none() && (req.edit.is_some() || req.save) {
+        return Err(invalid("an initial collaboration join cannot edit or save"));
+    }
+    if let Some(edit) = &req.edit {
+        validate_text(edit)?;
+    }
+    Ok(())
+}
+
+fn validate_text(text: &str) -> io::Result<()> {
+    if text.len() > MAX_TEXT {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("collaborative text is over {MAX_TEXT} bytes"),
+        ));
+    }
+    if text.contains('\0') {
+        return Err(invalid("collaborative text contains NUL"));
+    }
+    Ok(())
+}
+
+fn load_document(key: &Key, previous_generation: Option<[u8; 16]>) -> io::Result<DocumentState> {
+    let (bytes, base) = scoped_files::read(&key.root, &key.path, (MAX_TEXT + 1) as u64)?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "the scoped file is not UTF-8"))?;
+    validate_text(&text)?;
+    Ok(DocumentState {
+        generation: random_generation(previous_generation)?,
+        epoch: 0,
+        text,
+        base,
+        dirty: false,
+        conflicted: false,
+        devices: HashMap::new(),
+        last_active: Instant::now(),
+    })
+}
+
+fn refresh_clean_document(key: &Key, state: &mut DocumentState) -> io::Result<()> {
+    let (bytes, base) = scoped_files::read(&key.root, &key.path, (MAX_TEXT + 1) as u64)?;
+    if base == state.base {
+        return Ok(());
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "the scoped file is not UTF-8"))?;
+    validate_text(&text)?;
+    state.generation = random_generation(Some(state.generation))?;
+    state.epoch = 0;
+    state.text = text;
+    state.base = base;
+    state.devices.clear();
+    Ok(())
+}
+
+fn random_generation(previous: Option<[u8; 16]>) -> io::Result<[u8; 16]> {
+    loop {
+        let mut generation = [0; 16];
+        getrandom::getrandom(&mut generation)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        if Some(generation) != previous {
+            return Ok(generation);
+        }
+    }
+}
+
+fn touch_device(state: &mut DocumentState, device: String, now: Instant) -> io::Result<()> {
+    state
+        .devices
+        .retain(|_, seen| now.saturating_duration_since(*seen) <= DEVICE_AGE);
+    if !state.devices.contains_key(&device) && state.devices.len() >= MAX_DEVICES {
+        return Err(io::Error::other(format!(
+            "at most {MAX_DEVICES} devices may join a document"
+        )));
+    }
+    state.devices.insert(device, now);
+    state.last_active = now;
+    Ok(())
+}
+
+fn snapshot(state: &DocumentState, text: Option<String>, conflict: bool) -> Snapshot {
+    Snapshot {
+        version: Version {
+            generation: state.generation,
+            epoch: state.epoch,
+        },
+        text,
+        dirty: state.dirty,
+        conflict: conflict || state.conflicted,
+        devices: state.devices.len(),
+    }
+}
+
+fn remove_expired(documents: &mut HashMap<Key, Arc<Document>>) {
+    let now = Instant::now();
+    documents.retain(|_, document| {
+        if Arc::strong_count(document) != 1 {
+            return true;
+        }
+        let state = match document.state.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::WouldBlock) => return true,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        };
+        state.dirty || now.saturating_duration_since(state.last_active) <= DOCUMENT_AGE
+    });
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+#[cfg(all(test, not(windows)))]
+#[test]
+fn windows_spelling_rejects_invalid_roots_before_lookup() {
+    let key = Key {
+        root: "relative".into(),
+        session: "s".into(),
+        path: "a".into(),
+    };
+    assert!(windows_spelling(key).is_err());
+}

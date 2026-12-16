@@ -17,7 +17,6 @@ mod find_files;
 mod hintbar;
 mod host_metrics;
 mod jobs;
-#[cfg(target_os = "linux")]
 mod live;
 #[cfg(target_os = "linux")]
 mod live_ipc;
@@ -93,6 +92,7 @@ use robotou_core::t;
 
 const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--version]
        robotou update [--check] [--force] [--from <archive>]
+       robotou collab <name> <folder|user@host:/folder> <relative-file> [--device <label>]
        robotou session list [--json]
        robotou session rename <old> <new>
        robotou session delete <name>
@@ -109,6 +109,7 @@ const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--v
     --force         install it even over a local build, or the same build
     --from <archive>  install a release archive copied here (no internet); checked
                     against the SHA256SUMS beside it when there is one
+  collab            edit a shared host draft; Ctrl+S saves it on the host
   session           list, rename, delete or prune saved sessions and workspaces
     --json           machine-readable output for list and prune
     --yes            delete the currently eligible prune candidates
@@ -220,6 +221,12 @@ fn workspace_operand(text: &str) -> WorkspaceOperand {
 enum Parsed {
     Run(Options),
     Session(SessionCommand),
+    Collab {
+        name: String,
+        folder: String,
+        path: String,
+        device: Option<String>,
+    },
     Update {
         check: bool,
         force: bool,
@@ -255,6 +262,33 @@ fn parse_grammar<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, Stri
     if iter.peek().is_some_and(|a| a == "__complete") {
         iter.next();
         return Ok(Parsed::Complete(iter.collect()));
+    }
+    if iter.peek().is_some_and(|a| a == "collab") {
+        iter.next();
+        let rest: Vec<_> = iter.collect();
+        return match rest.as_slice() {
+            [flag] if matches!(flag.as_str(), "-h" | "--help") => Ok(Parsed::Help),
+            [name, folder, path, tail @ ..]
+                if !name.starts_with('-')
+                    && !folder.starts_with('-')
+                    && !path.starts_with('-')
+                    && !folder.is_empty()
+                    && !path.is_empty() =>
+            {
+                let device = match tail {
+                    [] => None,
+                    [flag, label] if flag == "--device" && !label.is_empty() => Some(label.clone()),
+                    _ => return Err(USAGE.into()),
+                };
+                Ok(Parsed::Collab {
+                    name: name.clone(),
+                    folder: folder.clone(),
+                    path: path.clone(),
+                    device,
+                })
+            }
+            _ => Err(USAGE.into()),
+        };
     }
     if iter.peek().is_some_and(|a| a == "session") {
         iter.next();
@@ -559,6 +593,14 @@ fn main() -> Result<()> {
                 .map(|(columns, _)| columns);
             println!("{}", version_output(terminal, color, width));
             return Ok(());
+        }
+        Ok(Parsed::Collab {
+            name,
+            folder,
+            path,
+            device,
+        }) => {
+            return live::join(&name, &folder, path, device);
         }
         Ok(Parsed::Session(command)) => {
             if let Err(message) = run_session_cli(command) {
@@ -916,6 +958,32 @@ mod main_tests {
         let server = USAGE.find("robotou server").unwrap();
         assert!(update < completions && completions < server);
         assert!(!USAGE.contains("__complete"));
+    }
+
+    #[test]
+    fn collab_accepts_one_explicit_target_and_no_workspace_options() {
+        let parse = |args: &str| parse_args(args.split_whitespace().map(str::to_owned));
+        assert_eq!(
+            parse("collab shared dev@box:/srv/app src/main.rs --device desk"),
+            Ok(Parsed::Collab {
+                name: "shared".into(),
+                folder: "dev@box:/srv/app".into(),
+                path: "src/main.rs".into(),
+                device: Some("desk".into()),
+            })
+        );
+        assert!(matches!(
+            parse("collab shared . notes.txt"),
+            Ok(Parsed::Collab { device: None, .. })
+        ));
+        for invalid in [
+            "collab shared .",
+            "collab shared . file --fresh",
+            "collab shared . file --device",
+            "collab shared . file --session another",
+        ] {
+            assert!(parse(invalid).is_err());
+        }
     }
 
     #[test]

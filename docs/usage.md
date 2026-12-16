@@ -395,6 +395,40 @@ default **Stay** or Esc returns to the draft. If an update check loses its
 connection, the view retries once with the same original window. It never automatically resends
 an edit whose result is unknown. This is a local same-user feature, not multi-device collaboration.
 
+**Host-managed collaborative editing (experimental).** For a view that outlives the first
+window, use `collab` instead. Start it on each device, using the same SSH account, absolute
+project directory, collaboration name and relative file. For example:
+
+```sh
+# First device
+robotou collab work dev@box:/srv/project src/main.rs --device desk
+# Second device
+robotou collab work dev@box:/srv/project src/main.rs --device laptop
+# Or directly on box, as the same user
+robotou collab work /srv/project src/main.rs --device console
+```
+
+The project host needs a running or startable robotou server supporting `collab-v1`.
+Use a known SSH host with noninteractive login. There is no new listening port, account or
+permission system. `--device` is an optional label (1–64 ASCII letters, digits, `_` or `-`), not
+a credential. Without one, this invocation gets a random label. The count includes labels seen
+in the past 30 seconds. Each view edits one existing UTF-8 regular file up to 128 KiB; use `/`
+between file path components. This is separate from the `--session` workspace and its lock.
+
+The host daemon shares unsaved text, not the cursor, selection, terminal or keyboard. **Ctrl+S**
+saves the displayed text on the host, from any device. If another edit wins the race, review the
+combined text before pressing Ctrl+S again. **Alt+Q** leaves just this view. A draft marked
+**Not saved** survives client exits in host memory, not a host crash or reboot. Save before
+restarting the host. Ordinary `server stop` refuses unsaved or busy drafts. The explicit
+`server stop --discard-drafts` also ends terminal sessions and permanently discards **all**
+unsaved collaboration drafts on that server; it is not needed to leave an editor.
+
+Disjoint changes can merge. Ambiguous overlaps, lost write acknowledgements and disk conflicts
+stop synchronization rather than overwriting data. Use **Alt+Q → Copy draft**, verify your copy
+outside robotou, then rejoin to check the host. After a disk conflict, preserve both versions
+before reconciling: if the on-disk file exactly matches the shared draft, rejoining recognizes it
+as saved. Otherwise the host keeps the conflicted draft and refuses to overwrite the file.
+
 `--session NAME host:path` is also accepted: the named session starts normally, then opens that
 remote folder and follows the window as usual. A direct remote operand without `--session` first
 starts the current local folder's automatic session exactly as `robotou .` does, then performs the

@@ -13,7 +13,7 @@ pub const IDLE: Duration = Duration::from_secs(60);
 
 /// The usage text.
 pub fn usage() -> String {
-    t!("usage: robotou server run | attach <name> [--cwd <folder>] [--shell <program>] | stdio | list | kill <name> | interrupt <name> | jobs | logs <job> [--follow] | stop | status | uninstall")
+    t!("usage: robotou server run | attach <name> [--cwd <folder>] [--shell <program>] | stdio | list | kill <name> | interrupt <name> | jobs | logs <job> [--follow] | stop [--discard-drafts] | status | uninstall")
 }
 
 /// Runs `robotou server <args>`; the process's exit code.
@@ -59,9 +59,8 @@ fn place_and_rest(args: &[String]) -> Result<(Place, Vec<String>), String> {
 pub fn validate_args(args: &[String]) -> Result<(), String> {
     let (_, rest) = dir_and_rest(args)?;
     let valid = match rest.first().map(String::as_str) {
-        Some("run" | "stdio" | "list" | "jobs" | "stop" | "status" | "uninstall") => {
-            rest.len() == 1
-        }
+        Some("stop") => rest.len() == 1 || rest == ["stop", "--discard-drafts"],
+        Some("run" | "stdio" | "list" | "jobs" | "status" | "uninstall") => rest.len() == 1,
         Some("kill" | "interrupt" | "keep") => rest.len() == 2 && !rest[1].starts_with("--"),
         Some("logs") => {
             rest.len() >= 2
@@ -244,9 +243,10 @@ fn run(args: &[String]) -> Result<i32, String> {
         }
         Some("stop") => {
             // Each is asked, also when another cannot be stopped.
-            let mut stopped = stop(&place);
+            let discard = rest.get(1).is_some_and(|arg| arg == "--discard-drafts");
+            let mut stopped = stop(&place, discard);
             for beside in place.running_beside() {
-                stopped = stopped.and(stop(&beside));
+                stopped = stopped.and(stop(&beside, discard));
             }
             stopped.map(|()| 0)
         }
@@ -263,9 +263,9 @@ fn run(args: &[String]) -> Result<i32, String> {
 }
 
 /// Stops the server at `place`, if one runs; its sessions end.
-fn stop(place: &Place) -> Result<(), String> {
+fn stop(place: &Place, discard: bool) -> Result<(), String> {
     match Client::connect(place) {
-        Ok(client) => client.stop(),
+        Ok(client) => client.stop_server(discard),
         Err(e) if no_server(&e) => Ok(()),
         Err(e) if other_version(&e).is_some_and(|v| v < crate::proto::VERSION) => {
             crate::legacy::stop(place)
@@ -322,7 +322,7 @@ fn uninstall(place: &Place, exe: &std::path::Path) -> Result<i32, String> {
         running.push(place.clone());
     }
     for place in &running {
-        stop(place)?;
+        stop(place, false)?;
     }
     // A server lets go of its folder as it ends.
     let since = std::time::Instant::now();

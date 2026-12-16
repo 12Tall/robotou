@@ -8716,6 +8716,109 @@ impl OutageSshd {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a built robotou and local OpenSSH server; uses an isolated loopback sshd"]
+fn hosted_document_outlives_the_first_ssh_link_and_rejoins_after_an_outage() {
+    use robotou_server::collab::Request;
+    let fixture = OutageSshd::start();
+    let connect = || {
+        robotou_remote::connection::link_once(&fixture.ssh(), "outage-host")
+            .unwrap()
+            .0
+    };
+    let join = |device: &str| Request {
+        root: fixture.project.to_str().unwrap().into(),
+        session: "project".into(),
+        path: "notes.txt".into(),
+        device: device.into(),
+        known: None,
+        edit: None,
+        save: false,
+    };
+    let first = connect();
+    let second = connect();
+    let base = first.with(|c| c.collaborate(join("desk"))).unwrap();
+    assert_eq!(base.text.as_deref(), Some("start\n"));
+    let other = second.with(|c| c.collaborate(join("laptop"))).unwrap();
+    assert_eq!(other.version, base.version);
+    let edited = first
+        .with_once(|c| {
+            c.collaborate(Request {
+                known: Some(base.version),
+                edit: Some("同步\n".into()),
+                ..join("desk")
+            })
+        })
+        .unwrap();
+    drop(first);
+    let received = second
+        .with(|c| {
+            c.collaborate(Request {
+                known: Some(other.version),
+                ..join("laptop")
+            })
+        })
+        .unwrap();
+    assert_eq!(received.text.as_deref(), Some("同步\n"));
+    assert_eq!(received.version, edited.version);
+    let path = fixture.project.join("notes.txt");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "start\n");
+    let saved = second
+        .with_once(|c| {
+            c.collaborate(Request {
+                known: Some(received.version),
+                edit: Some("同步 after exit\n".into()),
+                save: true,
+                ..join("laptop")
+            })
+        })
+        .unwrap();
+    assert!(!saved.dirty && !saved.conflict);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "同步 after exit\n");
+    let unsaved = second
+        .with_once(|c| {
+            c.collaborate(Request {
+                known: Some(saved.version),
+                edit: Some("before cut\n".into()),
+                ..join("laptop")
+            })
+        })
+        .unwrap();
+    let prior = second.connected().unwrap();
+    fixture.relay.cut();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !prior.is_closed() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(prior.is_closed());
+    fixture.relay.mend();
+    let resumed = second
+        .with(|c| {
+            c.collaborate(Request {
+                known: Some(saved.version),
+                ..join("laptop")
+            })
+        })
+        .unwrap();
+    assert_eq!(resumed.version, unsaved.version);
+    assert_eq!(resumed.text.as_deref(), Some("before cut\n"));
+    assert!(resumed.dirty);
+    let returning = connect().with(|c| c.collaborate(join("desk"))).unwrap();
+    assert_eq!(returning.text, resumed.text);
+    assert_eq!(returning.version, resumed.version);
+    let saved = second
+        .with_once(|c| {
+            c.collaborate(Request {
+                known: Some(resumed.version),
+                save: true,
+                ..join("laptop")
+            })
+        })
+        .unwrap();
+    assert!(!saved.dirty && !saved.conflict);
+}
+
+#[cfg(target_os = "linux")]
 impl Drop for OutageSshd {
     fn drop(&mut self) {
         self.relay.mend();

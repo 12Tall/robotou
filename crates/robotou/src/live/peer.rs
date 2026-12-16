@@ -1,5 +1,6 @@
 //! A peer only has a draft editor. It never opens paths supplied by the owner.
 use std::io;
+#[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
@@ -16,7 +17,11 @@ use robotou_core::{t, Ctx, Pane};
 use robotou_editor::EditorPane;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::{ipc, Document, Reply, Request, MAX_TEXT};
+use super::{hosted::Status, Document, Reply, Request};
+#[cfg(target_os = "linux")]
+use super::{local::Generation, MAX_TEXT};
+#[cfg(target_os = "linux")]
+use crate::live_ipc as ipc;
 use crate::term_setup;
 
 struct Draft {
@@ -230,6 +235,14 @@ fn compact_switch_hint(switching: bool, width: usize) -> String {
 #[derive(Default)]
 struct View {
     draft: Option<Draft>,
+    host: Option<Status>,
+    // Ctrl+S is permission for exactly the text visible at that moment.
+    save: Option<String>,
+    review_save: bool,
+    saving: bool,
+    // The user can undo back to `base` while a different edit is in flight.
+    // Without its acknowledgement even that apparently clean view is at risk.
+    outstanding_edit: bool,
     documents: Vec<Document>,
     next: Option<u64>,
     switching: bool,
@@ -245,6 +258,8 @@ struct View {
 
 impl View {
     fn stop(&mut self, message: String) {
+        self.save = None;
+        self.saving = false;
         self.switch_failed = self.next.take().is_some();
         self.draining_switch = self.switch_failed;
         self.switching = false;
@@ -264,21 +279,33 @@ impl View {
     }
 
     fn has_unsynced_draft(&self) -> bool {
-        self.draft.as_ref().is_some_and(|draft| {
-            draft
-                .editor
-                .active_buffer()
-                .is_some_and(|buf| buf.rope != draft.base)
-        })
+        self.outstanding_edit
+            || self.draft.as_ref().is_some_and(|draft| {
+                draft
+                    .editor
+                    .active_buffer()
+                    .is_some_and(|buf| buf.rope != draft.base)
+            })
+    }
+
+    fn offer_copy(&self) -> bool {
+        self.has_unsynced_draft()
+            || self
+                .host
+                .is_some_and(|host| host.dirty || self.stopped.is_some())
     }
 
     fn copy_draft(&mut self) {
+        if !self.offer_copy() {
+            return;
+        }
         let Some(draft) = &mut self.draft else {
             return;
         };
-        let Some(text) = draft.local_edit() else {
+        let Some(buffer) = draft.editor.active_buffer() else {
             return;
         };
+        let text = buffer.rope.to_string();
         self.quit_choice = QuitChoice::Stay;
         self.feedback = Some(copy_feedback(draft.editor.copy_to_clipboard(&text)));
     }
@@ -301,6 +328,39 @@ impl View {
             }
         }
         req
+    }
+
+    fn take_save(&mut self) -> bool {
+        let Some(text) = self.save.take() else {
+            return false;
+        };
+        if self
+            .draft
+            .as_ref()
+            .and_then(|d| d.editor.active_buffer())
+            .is_none_or(|b| b.rope != text)
+        {
+            self.review_save = true;
+            return false;
+        }
+        self.review_save = false;
+        self.saving = true;
+        true
+    }
+
+    fn delivered(&mut self, reply: Reply, sent: Option<String>, host: Option<Status>) {
+        self.saving = false;
+        self.outstanding_edit = false;
+        self.host = host;
+        self.receive(reply, sent);
+        if let Some(host) = host {
+            self.review_save |= host.stale_save;
+            if host.conflict {
+                self.stop(t!(
+                    "File changed on disk. Not saved. Alt+Q to copy your draft."
+                ));
+            }
+        }
     }
 
     fn receive(&mut self, reply: Reply, sent: Option<String>) {
@@ -364,7 +424,7 @@ impl View {
         match code {
             KeyCode::Esc | KeyCode::Char('n' | 'N') if plain => self.quitting = false,
             KeyCode::Char('y' | 'Y') if plain => return true,
-            KeyCode::Char('c' | 'C') if plain && self.has_unsynced_draft() => self.copy_draft(),
+            KeyCode::Char('c' | 'C') if plain && self.offer_copy() => self.copy_draft(),
             KeyCode::Enter => match self.quit_choice {
                 QuitChoice::Stay => self.quitting = false,
                 QuitChoice::Copy => self.copy_draft(),
@@ -378,7 +438,7 @@ impl View {
     }
 
     fn quit_choices(&self) -> &'static [QuitChoice] {
-        if self.has_unsynced_draft() {
+        if self.offer_copy() {
             &[QuitChoice::Stay, QuitChoice::Copy, QuitChoice::Leave]
         } else {
             &[QuitChoice::Stay, QuitChoice::Leave]
@@ -403,7 +463,7 @@ impl View {
             self.quitting = false;
             return false;
         }
-        let (area, buttons) = quit_layout(self.screen, self.has_unsynced_draft());
+        let (area, buttons) = quit_layout(self.screen, self.offer_copy());
         if let Some((choice, _)) = buttons
             .iter()
             .find(|(_, rect)| rect.contains((mouse.column, mouse.row).into()))
@@ -466,6 +526,19 @@ impl View {
                     && notice_area(self.screen).contains((mouse.column, mouse.row).into()) =>
             {
                 self.notice_visible = false
+            }
+            Event::Key(k)
+                if self.host.is_some()
+                    && k.code == KeyCode::Char('s')
+                    && k.modifiers == KeyModifiers::CONTROL =>
+            {
+                if self.stopped.is_none() && !self.saving && k.kind == KeyEventKind::Press {
+                    self.save = self
+                        .draft
+                        .as_ref()
+                        .and_then(|d| d.editor.active_buffer())
+                        .map(|b| b.rope.to_string());
+                }
             }
             Event::Key(k) if k.code == KeyCode::F(6) && self.stopped.is_none() => {
                 if let Some(doc) = &self.draft {
@@ -543,6 +616,23 @@ impl View {
             }
         } else if let Some(error) = &self.stopped {
             format!("{error}  Alt+Q")
+        } else if let Some(host) = self.host {
+            let state = if self.saving || self.save.is_some() {
+                t!("Saving…")
+            } else if self.review_save {
+                t!("Changed · review before Ctrl+S")
+            } else if unsynced {
+                t!("Syncing…")
+            } else if host.dirty {
+                t!("Not saved")
+            } else {
+                t!("Saved")
+            };
+            format!(
+                "{state} · {} · {}",
+                t!("Ctrl+S save · Alt+Q leave"),
+                t!("Devices: {count}", count = host.devices)
+            )
         } else if let Some(feedback) = &self.feedback {
             format!("{feedback} · {}", t!("F6 next file · Alt+Q leave"))
         } else {
@@ -594,7 +684,7 @@ impl View {
 
     fn render_quit(&self, frame: &mut ratatui::Frame) {
         let unsynced = self.has_unsynced_draft();
-        let (area, buttons) = quit_layout(self.screen, unsynced);
+        let (area, buttons) = quit_layout(self.screen, self.offer_copy());
         if area.is_empty() {
             return;
         }
@@ -618,8 +708,14 @@ impl View {
             );
             return;
         }
-        let title = if unsynced {
+        let title = if self.save.is_some() {
+            t!("Leave and cancel the queued save?")
+        } else if self.saving {
+            t!("Save not confirmed. Leave?")
+        } else if unsynced {
             t!("Leave and lose unsynced edits?")
+        } else if self.host.is_some_and(|h| h.dirty) {
+            t!("Draft only in host memory. Leave?")
         } else {
             t!("Leave this view?")
         };
@@ -631,7 +727,9 @@ impl View {
             ));
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let instructions = if unsynced {
+        let instructions = if unsynced && (self.saving || self.save.is_some()) {
+            t!("Unsynced edits may be lost. Esc: stay · c: copy · y: leave.")
+        } else if self.offer_copy() {
             t!("Stay is the default: Enter/Esc stay · Tab selects · y leaves · c copies draft.")
         } else {
             t!("Stay is the default: Enter/Esc stay · Tab selects · y leaves.")
@@ -710,6 +808,7 @@ fn quit_layout(screen: Rect, unsynced: bool) -> (Rect, Vec<(QuitChoice, Rect)>) 
     (area, buttons)
 }
 
+#[cfg(target_os = "linux")]
 fn exchange(stream: &mut UnixStream, req: &Request) -> io::Result<Reply> {
     ipc::send(stream, req)?;
     ipc::recv(stream)
@@ -717,16 +816,17 @@ fn exchange(stream: &mut UnixStream, req: &Request) -> io::Result<Reply> {
 
 // Only pure reads are repeatable. An unacknowledged write might have landed;
 // never rebase or repeat it without knowing which revision was accepted.
+#[cfg(target_os = "linux")]
 fn exchange_with_retry(
     stream: &mut UnixStream,
-    generation: super::Generation,
+    generation: Generation,
     req: &Request,
     connect: impl FnOnce(&str) -> io::Result<UnixStream>,
 ) -> io::Result<Reply> {
     match exchange(stream, req) {
         Err(_) if req.edit.is_none() => {
             let mut new = connect(&req.session)?;
-            if ipc::recv::<super::Generation>(&mut new)? != generation {
+            if ipc::recv::<Generation>(&mut new)? != generation {
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
             *stream = new;
@@ -736,19 +836,31 @@ fn exchange_with_retry(
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn run_peer(name: &str, mut stream: UnixStream) -> anyhow::Result<()> {
+    let generation = ipc::recv::<Generation>(&mut stream)?;
+    run(name, MAX_TEXT, move |req, _| {
+        exchange_with_retry(&mut stream, generation, &req, super::connect)
+            .map(|reply| (reply, None))
+    })
+}
+
+pub(super) fn run(
+    name: &str,
+    limit: usize,
+    mut exchange: impl FnMut(Request, bool) -> io::Result<(Reply, Option<Status>)> + Send + 'static,
+) -> anyhow::Result<()> {
     let mut view = View::default();
     // Verify that we have a live, matching protocol before entering raw mode.
-    let generation = ipc::recv::<super::Generation>(&mut stream)?;
-    let initial = exchange(&mut stream, &view.request(name))?;
-    view.receive(initial, None);
-    let (send, requests) = mpsc::sync_channel::<Request>(1);
-    let (replies, recv) = mpsc::sync_channel::<io::Result<Reply>>(1);
+    let (initial, host) = exchange(view.request(name), false)?;
+    view.delivered(initial, None, host);
+    let (send, requests) = mpsc::sync_channel::<(Request, bool)>(1);
+    let (replies, recv) = mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("session-sync".into())
         .spawn(move || {
-            while let Ok(req) = requests.recv() {
-                let result = exchange_with_retry(&mut stream, generation, &req, super::connect);
+            while let Ok((req, save)) = requests.recv() {
+                let result = exchange(req, save);
                 if replies.send(result).is_err() {
                     break;
                 }
@@ -763,33 +875,49 @@ pub(crate) fn run_peer(name: &str, mut stream: UnixStream) -> anyhow::Result<()>
     loop {
         if pending {
             match recv.try_recv() {
-                Ok(Ok(reply)) => {
+                Ok(Ok((reply, host))) => {
                     dirty |= view.switching
+                        || host != view.host
+                        || view.saving
                         || !matches!(reply, Reply::View { text: None, .. } | Reply::Waiting)
                         || sent.is_some();
-                    view.receive(reply, sent.take());
+                    view.delivered(reply, sent.take(), host);
                     pending = false;
                 }
                 Err(TryRecvError::Empty) => (),
                 _ => {
-                    view.stop(t!("Disconnected. Copy your draft before leaving."));
+                    let message = if view.host.is_some() && (view.saving || sent.is_some()) {
+                        t!("Result unknown. Check the host before retrying. Alt+Q to copy.")
+                    } else {
+                        t!("Disconnected. Copy your draft before leaving.")
+                    };
+                    view.saving = false;
+                    view.stop(message);
                     pending = false;
                     dirty = true;
                 }
             }
         }
-        if view.stopped.is_none() && !pending && Instant::now() >= next {
+        // Do not dispatch a queued save while asking whether to cancel it.
+        if view.stopped.is_none()
+            && !pending
+            && !(view.quitting && view.save.is_some())
+            && Instant::now() >= next
+        {
             let was_switching = view.switching;
             let req = view.request(name);
             dirty |= view.switching != was_switching;
             sent = req.edit.clone();
-            if sent.as_ref().is_some_and(|s| s.len() > MAX_TEXT) {
+            dirty |= view.save.is_some();
+            let save = view.take_save();
+            if sent.as_ref().is_some_and(|s| s.len() > limit) {
                 view.stop(t!("Edit not accepted. Copy your draft before leaving."));
                 dirty = true;
-            } else if send.try_send(req).is_err() {
+            } else if send.try_send((req, save)).is_err() {
                 view.stop(t!("Disconnected. Copy your draft before leaving."));
                 dirty = true;
             } else {
+                view.outstanding_edit = sent.is_some();
                 pending = true;
             }
             next = Instant::now() + Duration::from_millis(90);
@@ -851,6 +979,87 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| view.render(frame, "test")).unwrap();
         terminal.backend().to_string()
+    }
+
+    #[test]
+    fn quit_warns_for_an_undo_while_the_previous_edit_is_unconfirmed() {
+        let mut view = View::default();
+        view.receive(snapshot(1, "A"), None);
+        view.handle(Event::Paste("B".into()));
+        let sent = view.request("work").edit.unwrap();
+        view.outstanding_edit = true;
+        view.draft.as_mut().unwrap().editor.sync_draft("A").unwrap();
+        assert!(view.has_unsynced_draft());
+        view.quitting = true;
+        assert!(screen(&mut view, 72, 16).contains("lose unsynced edits"));
+        assert!(view.quit_choices().contains(&QuitChoice::Copy));
+        view.stop("lost acknowledgement".into());
+        assert!(view.has_unsynced_draft());
+        assert_eq!(sent, "BA");
+    }
+
+    #[test]
+    fn quitting_distinguishes_a_queued_save_from_an_unconfirmed_write() {
+        let mut view = View::default();
+        let host = Status {
+            dirty: true,
+            devices: 2,
+            conflict: false,
+            stale_save: false,
+        };
+        view.delivered(snapshot(1, "text"), None, Some(host));
+        let key = |c, m| Event::Key(event::KeyEvent::new(KeyCode::Char(c), m));
+        view.handle(key('s', KeyModifiers::CONTROL));
+        view.handle(key('q', KeyModifiers::ALT));
+        assert!(screen(&mut view, 72, 16).contains("cancel the queued save"));
+        assert!(!view.handle(Event::Key(event::KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE
+        ))));
+        assert!(view.take_save());
+        view.handle(key('q', KeyModifiers::ALT));
+        assert!(screen(&mut view, 72, 16).contains("Save not confirmed"));
+        assert!(!view.handle(Event::Key(event::KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE
+        ))));
+        assert!(!view.quitting);
+    }
+
+    #[test]
+    fn hosted_save_permission_does_not_follow_new_input_or_a_stale_revision() {
+        let mut view = View::default();
+        let host = Status {
+            dirty: true,
+            devices: 2,
+            conflict: false,
+            stale_save: false,
+        };
+        view.delivered(snapshot(1, "a"), None, Some(host));
+        let save = || {
+            Event::Key(event::KeyEvent::new(
+                KeyCode::Char('s'),
+                KeyModifiers::CONTROL,
+            ))
+        };
+        view.handle(save());
+        view.handle(Event::Paste("later".into()));
+        assert!(!view.take_save());
+        assert!(view.review_save);
+        view.handle(save());
+        assert!(view.take_save());
+        assert!(!view.take_save());
+        view.delivered(
+            snapshot(1, "ab"),
+            Some("latera".into()),
+            Some(Status {
+                stale_save: true,
+                ..host
+            }),
+        );
+        assert!(view.review_save);
+        assert!(!view.take_save());
+        assert_eq!(view.request("work").edit.as_deref(), Some("laterab"));
     }
 
     #[test]
@@ -1184,6 +1393,7 @@ mod tests {
         assert!(dismissed.contains("Unsynced draft"), "{dismissed}");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn only_reads_reconnect_and_only_to_the_original_owner() {
         let mut req = View::default().request("test");
