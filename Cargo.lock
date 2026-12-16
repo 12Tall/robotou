@@ -2848,9 +2848,10 @@ dependencies = [
 
 [[package]]
 name = "robotou"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "directories",
  "insta",
  "keyring",
@@ -2869,6 +2870,7 @@ dependencies = [
  "robotou-lsp",
  "robotou-mail-addon",
  "robotou-otp",
+ "robotou-otp-addon",
  "robotou-plugin",
  "robotou-remote",
  "robotou-server",
@@ -2898,7 +2900,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-addon-api"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2908,7 +2910,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-agent"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "insta",
@@ -2926,7 +2928,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-browser"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "directories",
@@ -2944,7 +2946,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -2968,7 +2970,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-dap"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "robotou-core",
  "robotou-dap",
@@ -2979,7 +2981,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-editor"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "insta",
  "nucleo-matcher",
@@ -3017,7 +3019,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-files"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ignore",
  "ratatui",
@@ -3029,7 +3031,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-git"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "insta",
@@ -3041,7 +3043,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-lsp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3061,7 +3063,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-mail"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3086,7 +3088,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-mail-addon"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "ratatui",
@@ -3106,7 +3108,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-otp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "data-encoding",
@@ -3125,8 +3127,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "robotou-otp-addon"
+version = "0.3.0"
+dependencies = [
+ "ratatui",
+ "robotou-addon-api",
+ "robotou-core",
+ "robotou-otp",
+ "robotou-vault",
+ "serde_json",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "robotou-plugin"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -3138,7 +3154,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-remote"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "directories",
  "flate2",
@@ -3161,7 +3177,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "getrandom 0.2.17",
  "interprocess",
@@ -3179,7 +3195,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-sql"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "robotou-core",
@@ -3191,7 +3207,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-term"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3211,7 +3227,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-usb"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "getrandom 0.2.17",
  "libc",
@@ -3224,7 +3240,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-vault"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",

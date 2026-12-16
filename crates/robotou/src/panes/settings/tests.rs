@@ -388,7 +388,7 @@ fn invalid_save_during_navigation_returns_to_the_original_draft() {
 fn settings_screen_states() {
     let dir = TempDir::new().unwrap();
     let mut p = SettingsPane::with_dir(Some(dir.path().into()));
-    // Without Mail the list is shorter, so the scrollbar thumb is longer.
+    // The contribution count can change the scrollbar thumb in a no-Mail build.
     let help = if cfg!(feature = "mail") {
         "settings_help"
     } else {

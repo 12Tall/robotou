@@ -458,6 +458,13 @@ pub(crate) struct RemoteReadFiles {
 }
 
 impl RemoteReadFiles {
+    pub(crate) fn properties(&self, path: &ScopedPath) -> Result<ScopedMetadata, String> {
+        self.files
+            .scoped_stat(path)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| t!("Not available now"))
+    }
+
     pub(crate) fn search(
         &self,
         dir: &RelPath,

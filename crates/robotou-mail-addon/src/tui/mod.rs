@@ -761,6 +761,8 @@ pub struct MailPane {
     seen: u64,
     /// The 2FA vault: when it exists, its passphrase is this vault's too.
     sibling: Option<PathBuf>,
+    /// Only normal panes follow live bundled-vault registrations, never test/injected paths.
+    sibling_generation: Option<u64>,
     open_url: fn(&str) -> bool,
     /// The token endpoints of sign-ins (replaced in tests).
     endpoints: fn(Provider) -> oauth::Endpoints,
@@ -903,8 +905,11 @@ impl MailPane {
         if cfg!(test) {
             return Self::with(None, Cost::MIN, Clipboard::internal_only());
         }
-        Self::with(vault_path(), Cost::MODERATE, Clipboard::new())
-            .sharing(Keyring::shared(), robotou_vault::otp_vault_path())
+        let mut pane = Self::with(vault_path(), Cost::MODERATE, Clipboard::new());
+        pane.keyring = Keyring::shared();
+        pane.refresh_sibling();
+        pane.state = pane.start();
+        pane
     }
 
     pub fn with(path: Option<PathBuf>, cost: Cost, clipboard: Clipboard) -> Self {
@@ -927,6 +932,7 @@ impl MailPane {
             keyring: Keyring::new(),
             seen: 0,
             sibling: None,
+            sibling_generation: None,
             open_url: open_in_system_browser,
             endpoints: Provider::endpoints,
             web_server: None,
@@ -1273,8 +1279,16 @@ impl MailPane {
     pub fn sharing(mut self, keyring: Arc<Keyring>, sibling: Option<PathBuf>) -> Self {
         self.keyring = keyring;
         self.sibling = sibling;
+        self.sibling_generation = None;
         self.state = self.start();
         self
+    }
+
+    fn refresh_sibling(&mut self) {
+        self.sibling_generation = Some(robotou_vault::registry_generation());
+        self.sibling = robotou_vault::registered_vaults(self.path.as_deref())
+            .into_iter()
+            .next();
     }
 
     /// Locked, or a new vault to make when neither vault exists yet.
@@ -6270,8 +6284,21 @@ impl MailPane {
     }
 
     fn tick_mail(&mut self) -> bool {
+        let mut changed = false;
+        if self
+            .sibling_generation
+            .is_some_and(|generation| generation != robotou_vault::registry_generation())
+        {
+            self.refresh_sibling();
+            if matches!(self.state, State::Create { .. })
+                && matches!(self.start(), State::Locked(_))
+            {
+                self.state = State::Locked(Field::secret());
+                changed = true;
+            }
+        }
         let mut followed =
-            self.follow_keyring() | self.follow_saves() | self.drain_renewed_accounts();
+            changed | self.follow_keyring() | self.follow_saves() | self.drain_renewed_accounts();
         if let State::Open(open) = &mut self.state {
             match &mut open.view {
                 View::Read(reading) => {

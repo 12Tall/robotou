@@ -46,6 +46,13 @@ fn configure_addons(run_startup_migration: bool) -> String {
     text
 }
 
+pub(crate) enum Reopen {
+    Saved,
+    ExplicitOperand,
+    Folder(std::path::PathBuf),
+    Recent { target: String, root: String },
+}
+
 /// Starts the app for real: keys from defaults plus the user keymap, then the saved session
 /// unless `fresh`. A session that cannot be read starts fresh with a message.
 pub fn start(
@@ -59,27 +66,8 @@ pub fn start(
         fresh,
         local_link,
         session_lock,
+        Reopen::Saved,
         true,
-        true,
-        |_| {},
-    )
-}
-
-/// Starts a workspace after the process's initial app has exited for a workspace switch. The
-/// compatibility migration is deliberately not retried, even if its initial attempt failed.
-pub fn start_workspace(
-    session_name: &str,
-    fresh: bool,
-    local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
-    session_lock: Option<crate::workspaces::SessionLock>,
-) -> App {
-    start_with_setup(
-        session_name,
-        fresh,
-        local_link,
-        session_lock,
-        true,
-        false,
         |_| {},
     )
 }
@@ -97,26 +85,8 @@ pub fn start_without_reopen(
         fresh,
         local_link,
         session_lock,
-        false,
+        Reopen::ExplicitOperand,
         true,
-        |_| {},
-    )
-}
-
-/// The workspace-switch counterpart of [`start_without_reopen`].
-pub fn start_workspace_without_reopen(
-    session_name: &str,
-    fresh: bool,
-    local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
-    session_lock: Option<crate::workspaces::SessionLock>,
-) -> App {
-    start_with_setup(
-        session_name,
-        fresh,
-        local_link,
-        session_lock,
-        false,
-        false,
         |_| {},
     )
 }
@@ -128,7 +98,15 @@ pub(crate) fn start_for_test(
     session_lock: Option<crate::workspaces::SessionLock>,
     setup: impl FnOnce(&mut App),
 ) -> App {
-    start_with_setup(session_name, fresh, None, session_lock, true, true, setup)
+    start_with_setup(
+        session_name,
+        fresh,
+        None,
+        session_lock,
+        Reopen::Saved,
+        true,
+        setup,
+    )
 }
 
 #[cfg(test)]
@@ -138,15 +116,23 @@ pub(crate) fn start_without_reopen_for_test(
     session_lock: Option<crate::workspaces::SessionLock>,
     setup: impl FnOnce(&mut App),
 ) -> App {
-    start_with_setup(session_name, fresh, None, session_lock, false, true, setup)
+    start_with_setup(
+        session_name,
+        fresh,
+        None,
+        session_lock,
+        Reopen::ExplicitOperand,
+        true,
+        setup,
+    )
 }
 
-fn start_with_setup(
+pub(crate) fn start_with_setup(
     session_name: &str,
     fresh: bool,
     local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
     session_lock: Option<crate::workspaces::SessionLock>,
-    restore_reopen: bool,
+    requested: Reopen,
     run_startup_migration: bool,
     setup: impl FnOnce(&mut App),
 ) -> App {
@@ -182,8 +168,14 @@ fn start_with_setup(
     let mut keep_saved = false;
     // The remote workspace that was open when this session was left.
     let mut reopen = None;
+    let new_workspace = |keymap| match &requested {
+        Reopen::Folder(root) => {
+            App::fresh_with(keymap, session_name, &serde_json::json!({"root": root}))
+        }
+        _ => App::fresh(keymap, session_name),
+    };
     let mut app = if fresh {
-        App::fresh(keymap, session_name)
+        new_workspace(keymap)
     } else {
         match saved_session.expect("non-fresh startup loaded the saved session") {
             Ok(Some(mut file)) => match check_openable(&file, session_name) {
@@ -200,17 +192,34 @@ fn start_with_setup(
                     App::fresh(keymap, session_name)
                 }
             },
-            Ok(None) => App::fresh(keymap, session_name),
+            Ok(None) => new_workspace(keymap),
             Err(err) => {
                 tracing::warn!("saved session {session_name} not loaded: {err:#}");
                 notice = Some(t!("saved session was invalid; started fresh"));
-                App::fresh(keymap, session_name)
+                keep_saved = true;
+                new_workspace(keymap)
             }
         }
     };
     app.persist = !keep_saved;
     app.session_lock = session_lock;
-    app.session_reopen = restore_reopen.then(|| reopen.clone()).flatten();
+    let restore_reopen = !matches!(requested, Reopen::ExplicitOperand);
+    if let Reopen::Recent { target, root } = requested {
+        // Never dial a different saved target or carry its terminal names into the selection.
+        if !reopen
+            .as_ref()
+            .is_some_and(|saved| saved.target == target && saved.root == root)
+        {
+            reopen = Some(robotou_core::session::RemoteReopen {
+                target,
+                root,
+                terminals: Vec::new(),
+            });
+        }
+    }
+    // An explicit operand suppresses the old connection attempt, not its durable fallback:
+    // a failed or interrupted open must not erase the previous named destination.
+    app.session_reopen = reopen.clone();
     let (config, lsp_notice) = user_lsp_config();
     let root = app.files_root();
     app.local_link = local_link.clone();

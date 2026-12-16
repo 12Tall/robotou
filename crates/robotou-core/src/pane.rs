@@ -781,7 +781,7 @@ pub fn is_text_field_key(key: &KeyEvent) -> bool {
 }
 
 /// The contract every pane implements.
-pub trait Pane {
+pub trait Pane: std::any::Any {
     /// The kind of this pane.
     fn kind(&self) -> PaneKind;
     /// Title shown in the pane header.
@@ -843,6 +843,11 @@ pub trait Pane {
     /// Entries of the right-click menu. The shortcut menu's entries unless the pane has better ones.
     fn context_menu(&self) -> Vec<MenuItem> {
         self.menu()
+    }
+
+    /// File-tree command targets, in visible order. Never includes the synthetic `..` row.
+    fn file_selection(&self) -> Vec<PathBuf> {
+        Vec::new()
     }
     /// The tooltip for the cell `(column, row)` of the pane's inner area, when the pointer rests
     /// there: one or two short lines.

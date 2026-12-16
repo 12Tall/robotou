@@ -1457,6 +1457,17 @@ fn named_direct_remote_start_and_fresh_use_the_normal_starting_session() {
             .unwrap();
     assert_eq!(saved.reopen.unwrap().root, "/x");
 
+    // A quit while the explicit target is still connecting cannot erase the saved one.
+    let lock = crate::workspaces::SessionLock::acquire(NAME).unwrap();
+    let pending = crate::persist::start_without_reopen_for_test(NAME, false, Some(lock), |_| {});
+    assert!(pending.remote.connection.is_none());
+    pending.save_now().unwrap();
+    drop(pending);
+    let saved =
+        robotou_core::session::load_session(&robotou_core::session::session_path(NAME).unwrap())
+            .unwrap();
+    assert_eq!(saved.reopen.unwrap().target, "dev");
+
     new_host("direct-named-override");
     let (app, fake) = start_with_direct_remote_operand(
         NAME,
@@ -1901,6 +1912,78 @@ fn only_the_newest_remote_open_can_switch_the_workspace() {
         app.remote.workspace.as_ref().unwrap().root,
         "/home/deb/p/src",
         "the old root listing took effect"
+    );
+}
+
+#[test]
+fn recent_host_does_not_retarget_the_last_named_session() {
+    use crate::persist::{start_with_setup, Reopen};
+    use crate::workspaces::{self, Choice, Place, SessionLock};
+    const CHILD: &str = "ROBOTOU_RECENT_HOST_SWITCH_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("remote_tests::recent_host_does_not_retarget_the_last_named_session")
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let data = robotou_core::config::data_dir().unwrap();
+    let _data = workspaces::test_data_dir(&data);
+    let (_, mut first) = test_workspace("recent-host-switch");
+    first.execute("session.save", vec!["alpha".into()]).unwrap();
+    assert_eq!(workspaces::last_session(), "alpha");
+    let place = Place::Remote {
+        target: "user@beta".into(),
+        root: "/srv/b".into(),
+    };
+    let recent = Choice::Recent {
+        place,
+        current: false,
+        metadata: None,
+    };
+    let automatic = workspaces::session_for_host_folder("user@beta", "/srv/b");
+    let busy = SessionLock::acquire(&automatic).unwrap();
+    first.pick_workspace(recent.clone());
+    assert!(!first.quit);
+    assert_eq!(first.remote.workspace.as_ref().unwrap().key, "dev");
+    drop(busy);
+    first.pick_workspace(recent);
+    let next = first.switch_to.take().unwrap();
+    assert_eq!(next.session, automatic);
+    drop(first);
+
+    let (target, root) = next.recent_remote.unwrap();
+    let start = |name: &str, lock, request| {
+        let (configured, fake) = app_with(probe_ok());
+        let mut app = start_with_setup(name, false, None, lock, request, false, |app| {
+            app.remote.hosts = configured.remote.hosts;
+            app.remote.transport = configured.remote.transport;
+            app.remote.open_files = open_host_files_at_any_root;
+            app.remote.cache_base = Some(scratch("recent-host-restore-cache"));
+            app.remote.deploy.auto = crate::update::ServerUpdates::Never;
+        });
+        settle(&mut app);
+        (app, fake)
+    };
+    let (mut second, fake) = start(&next.session, next.lock, Reopen::Recent { target, root });
+    workspaces::set_last_session(&next.session).unwrap();
+    assert_eq!(fake.destinations.lock().unwrap().as_slice(), ["user@beta"]);
+    assert_eq!(second.remote.workspace.as_ref().unwrap().root, "/srv/b");
+    assert_eq!(workspaces::last_session(), automatic);
+    second.session_load("ALPHA").unwrap();
+    let back = second.switch_to.take().unwrap();
+    drop(second);
+    let (restored, fake) = start(&back.session, back.lock, Reopen::Saved);
+    assert_eq!(restored.session_name, "alpha");
+    assert_eq!(fake.destinations.lock().unwrap().as_slice(), ["deb@dev"]);
+    assert_eq!(
+        restored.remote.workspace.as_ref().unwrap().root,
+        "/home/deb/p"
     );
 }
 

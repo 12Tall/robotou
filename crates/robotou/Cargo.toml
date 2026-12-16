@@ -7,7 +7,6 @@ publish = false
 
 [features]
 default = ["mail"]
-# Pass 01 routes the existing implementation through registration; its physical move is Pass 02.
 mail = ["dep:robotou-mail-addon"]
 
 [[bin]]
@@ -16,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 similar = "2"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 serde.workspace = true
 robotou-addon-api = { path = "../robotou-addon-api" }
 robotou-vault = { path = "../robotou-vault" }
@@ -29,7 +29,7 @@ robotou-git = { path = "../robotou-git" }
 robotou-lsp = { path = "../robotou-lsp" }
 robotou-term = { path = "../robotou-term" }
 robotou-server = { path = "../robotou-server" }
-robotou-otp = { path = "../robotou-otp" }
+robotou-otp-addon = { path = "../robotou-otp-addon" }
 robotou-mail-addon = { path = "../robotou-mail-addon", optional = true }
 robotou-sql = { path = "../robotou-sql" }
 robotou-plugin = { path = "../robotou-plugin" }
@@ -62,6 +62,7 @@ rustix = { version = "1", features = ["termios"] }
 rustix = { version = "1", features = ["net", "process"] }
 
 [dev-dependencies]
+robotou-otp = { path = "../robotou-otp" }
 insta.workspace = true
 portable-pty.workspace = true
 vt100.workspace = true

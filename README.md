@@ -37,7 +37,9 @@ cargo run -- ~/src/app  # open a folder, with its own session
 ```
 
 A plain run opens the last workspace; Alt+O (or the `≡` menu) opens another folder, a host or a
-recent workspace. Git features require `git` on PATH; language servers must be
+recent workspace. Switch live sessions with Alt+Shift+PageUp/PageDown; Alt+Q closes only the
+current one. Linux users can opt into single-instance routing with `ROBOTOU_SINGLE_INSTANCE=1`.
+See [Workspaces](docs/usage.md#workspaces) for behavior and limits. Git features require `git` on PATH; language servers must be
 installed separately. Agent network providers require their configured credentials.
 SQLite is bundled; source builds require a C toolchain as well as Rust.
 

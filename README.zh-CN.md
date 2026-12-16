@@ -36,7 +36,10 @@ cargo run -- --session work
 cargo run -- ~/src/app  # 打开一个文件夹，使用它自己的会话
 ```
 
-直接运行会打开上一次的工作区；Alt+O（或 `≡` 菜单）可打开其他文件夹、主机或最近的工作区。
+直接运行会打开上一次的工作区；Alt+O（或 `≡` 菜单）可选择运行中的会话、已保存的会话、文件夹和主机。
+用 Alt+Shift+PageUp/PageDown 或点击标签切换会话，Alt+Q 只关闭当前会话。Linux 可设置
+`ROBOTOU_SINGLE_INSTANCE=1`，让后续启动请求转给同一用户、同一配置目录下正在运行的 TUI。
+切换时未保存内容会留在内存中，退出前仍需保存。详见[工作区说明](docs/usage.md#workspaces)。
 Git 功能需要 PATH 中有 `git`；语言服务器需另行安装。智能体的网络提供方需要配置相应凭据。
 SQLite 已内置；从源码构建除 Rust 外还需要 C 工具链。
 

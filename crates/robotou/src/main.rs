@@ -11,11 +11,15 @@ mod completions;
 mod confirm;
 mod context_menu;
 mod debug;
+mod desk;
+mod file_actions;
 #[allow(dead_code, unused_imports)]
 mod file_web;
 mod find_files;
 mod hintbar;
 mod host_metrics;
+#[cfg(target_os = "linux")]
+mod instance;
 mod jobs;
 mod live;
 #[cfg(target_os = "linux")]
@@ -659,7 +663,7 @@ fn main() -> Result<()> {
     }
     // Classifying an operand can touch the filesystem, so it happens only after grammar parsing.
     let workspace = opts.workspace.as_deref().map(workspace_operand);
-    let mut initial_remote = match &workspace {
+    let initial_remote = match &workspace {
         Some(WorkspaceOperand::Remote { target, root }) => Some((target.clone(), root.clone())),
         _ => None,
     };
@@ -679,6 +683,7 @@ fn main() -> Result<()> {
                 folder: Some(folder),
                 fresh: opts.fresh,
                 follow_named: false,
+                recent_remote: None,
                 select: None,
             }
         }
@@ -692,6 +697,7 @@ fn main() -> Result<()> {
                 folder: Some(folder),
                 fresh: opts.fresh,
                 follow_named: false,
+                recent_remote: None,
                 select: None,
             }
         }
@@ -703,6 +709,7 @@ fn main() -> Result<()> {
                 folder: None,
                 fresh: opts.fresh,
                 follow_named: false,
+                recent_remote: None,
                 select: None,
             }
         }
@@ -712,12 +719,22 @@ fn main() -> Result<()> {
             folder: None,
             fresh: opts.fresh,
             follow_named: false,
+            recent_remote: None,
             select: None,
         },
     };
     if session_path(&next.session).is_none() {
         bail!(t!("invalid session name: {name}", name = next.session));
     }
+    #[cfg(target_os = "linux")]
+    let instance = if instance::enabled() {
+        match instance::Instance::claim(&next, opts.session.is_some(), initial_remote.as_ref())? {
+            Some(owner) => Some(owner),
+            None => return Ok(()),
+        }
+    } else {
+        None
+    };
     let request = start_request(workspace.as_ref(), opts.session.as_deref());
     // Canonical, as for `robotou .`, so a folder reached through a link has one session.
     let cwd = std::env::current_dir().and_then(std::fs::canonicalize).ok();
@@ -743,7 +760,7 @@ fn main() -> Result<()> {
     };
     let mut last_session = workspaces::LastSessionMarker::new(&start);
     // Said once the first workspace is open.
-    let mut start_notice = start.notice;
+    let start_notice = start.notice;
     if start.folder.is_some() {
         next.folder = start.folder;
     }
@@ -763,79 +780,41 @@ fn main() -> Result<()> {
     // The vaults' passphrase is remembered in the system's credential store, unless
     // `[vault] remember = false`.
     if robotou_vault::remember_enabled(&persist::user_config_text()) {
-        robotou_otp::Keyring::shared().set_store(std::sync::Arc::new(robotou_vault::SystemStore));
+        robotou_vault::Keyring::shared().set_store(std::sync::Arc::new(robotou_vault::SystemStore));
     }
     term_setup::install_panic_hook();
     update::clean_up();
-    let mut fresh = next.fresh;
-    let mut initial_start = true;
+    // Only the initial launch may change the process directory. Parked workspaces
+    // continue running workers while Desk opens subsequent roots explicitly.
+    if let Some(folder) = &next.folder {
+        std::env::set_current_dir(folder)
+            .with_context(|| format!("cannot enter {}", folder.display()))?;
+    }
     let (mut terminal, guard) = term_setup::enter()?;
-    let mut detached = false;
-    // Each workspace runs until it quits, or switches to another (`workspace open`, the picker).
-    let result = loop {
-        if let Some(folder) = &next.folder {
-            if let Err(e) = std::env::set_current_dir(folder) {
-                tracing::warn!("cannot enter {}: {e}", folder.display());
-            }
-        }
-        let lock = match next.lock.take() {
-            Some(lock) => lock,
-            None => match workspaces::SessionLock::acquire_resolved(&next.session) {
-                Ok((resolved, lock)) => {
-                    next.session = resolved;
-                    lock
-                }
-                Err(error) => break Err(error),
-            },
-        };
-        let mut app = match (initial_start, initial_remote.is_some()) {
-            (true, true) => {
-                persist::start_without_reopen(&next.session, fresh, local_link.clone(), Some(lock))
-            }
-            (true, false) => persist::start(&next.session, fresh, local_link.clone(), Some(lock)),
-            (false, true) => persist::start_workspace_without_reopen(
-                &next.session,
-                fresh,
-                local_link.clone(),
-                Some(lock),
-            ),
-            (false, false) => {
-                persist::start_workspace(&next.session, fresh, local_link.clone(), Some(lock))
-            }
-        };
-        initial_start = false;
-        if let Some((target, root)) = initial_remote.take() {
-            app.remote_open_at(&target, Some(root));
-        }
-        if let Some(path) = next.select.take() {
-            app.broadcast(&robotou_core::PaneEvent::FilesChanged(Some(path)));
-        }
-        if let Some(notice) = start_notice.take() {
-            app.notify(notice);
-        }
-        if let Err(error) = last_session.opened(&next.session) {
-            app.notify(error.to_string());
-        }
-        workspaces::remember(workspaces::Place::Local(app.files_root()));
-        if let Err(err) = run::run(&mut terminal, &mut app) {
-            break Err(err);
-        }
-        match app.switch_to.take() {
-            Some(to) => {
-                fresh = to.fresh;
-                next = to;
-            }
-            None => {
-                detached = app.detached;
-                break Ok(());
-            }
-        }
-        // Nothing of the workspace left behind stays on screen, images included.
-        drop(app);
-        if let Err(err) = terminal.clear() {
-            break Err(err.into());
-        }
+    let mut desk = desk::Desk::default();
+    #[cfg(target_os = "linux")]
+    {
+        desk.instance = instance;
+    }
+    let mut app = if let Some((target, root)) = initial_remote {
+        let mut app =
+            persist::start_without_reopen(&next.session, next.fresh, local_link, next.lock);
+        app.remote_open_at(&target, Some(root));
+        app
+    } else {
+        persist::start(&next.session, next.fresh, local_link, next.lock)
     };
+    if let Some(notice) = start_notice {
+        app.notify(notice);
+    }
+    if let Err(error) = last_session.opened(&next.session) {
+        app.notify(error.to_string());
+    }
+    workspaces::remember(workspaces::Place::Local(app.files_root()));
+    let result = run::run(&mut terminal, &mut app, &mut desk);
+    let detached = app.detached;
+    drop(app);
+    drop(desk);
     // The screen is the shell's again before saying anything.
     drop(guard);
     robotou_server::local::end();

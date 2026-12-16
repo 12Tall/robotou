@@ -47,6 +47,9 @@ struct SavedState {
     /// Whether files `.gitignore` excludes are shown.
     #[serde(default)]
     show_hidden: bool,
+    /// Old sessions listed dotfiles by default, independently of gitignore.
+    #[serde(default)]
+    hide_dotfiles: bool,
 }
 
 /// What a finished copy says, and the row to select (an uploaded file).
@@ -374,6 +377,7 @@ impl FilesPane {
         };
         let mut pane = FilesPane::new(&root);
         pane.tree.set_show_ignored(saved.show_hidden);
+        pane.tree.set_dotfiles_hidden(saved.hide_dotfiles);
         for rel in &saved.expanded {
             pane.tree.set_expanded(&root.join(rel), true);
         }
@@ -725,8 +729,12 @@ impl FilesPane {
                 }
             }
             MouseEventKind::Down(MouseButton::Right) => {
+                self.restore_selection = None;
+                self.dragging = None;
                 let Some(row) = rows.get(self.top + ev.row as usize).cloned() else {
-                    return Handled::No;
+                    self.marks.clear();
+                    self.selected = self.root().to_owned();
+                    return Handled::Yes;
                 };
                 if !self.marks.contains(&row.path) {
                     self.marks.clear();
@@ -2203,39 +2211,89 @@ impl Pane for FilesPane {
         Some(vec![path, state])
     }
 
-    fn menu(&self) -> Vec<MenuItem> {
-        let entries: &[(&str, &str, &str)] = if self.parent_selected() {
-            &[("o", "open parent folder", "workspace.parent")]
+    fn file_selection(&self) -> Vec<PathBuf> {
+        if !self.marks.is_empty() {
+            self.work_paths()
+        } else if self.parent_selected() {
+            Vec::new()
         } else {
-            &[
-                ("n", "new file…", "files.new_file_prompt"),
-                ("N", "new folder…", "files.new_folder_prompt"),
-                ("e", "rename… (F2)", "files.rename_prompt"),
-                ("m", "move to…", "files.move_prompt"),
-                ("x", "delete… (Delete twice)", "files.delete"),
-                ("r", "refresh", "files.refresh"),
-                ("u", "upload a file or folder here", "files.upload_prompt"),
-                ("d", "download the file or folder", "files.download_prompt"),
-                ("p", "preview as text", "files.preview"),
-                ("P", "preview in web view", "files.preview_web"),
-                (
-                    "h",
-                    if self.tree.show_ignored() {
-                        "hide hidden files"
-                    } else {
-                        "show hidden files"
-                    },
-                    "files.toggle_hidden",
-                ),
-            ]
-        };
+            vec![self.selected.clone()]
+        }
+    }
+
+    fn menu(&self) -> Vec<MenuItem> {
+        let mut entries = Vec::new();
+        let marked = !self.marks.is_empty();
+        let root = !marked && self.selected == self.root();
+        let folder = root || self.row_for(&self.selected).is_some_and(|row| row.is_dir);
+        if self.parent_selected() && !marked {
+            entries.push(("o", "open parent folder", "workspace.parent"));
+        } else {
+            if !marked && folder {
+                entries.extend([
+                    ("n", "new file…", "files.new_file_prompt"),
+                    ("N", "new folder…", "files.new_folder_prompt"),
+                    ("u", "upload a file or folder here", "files.upload_prompt"),
+                ]);
+            } else if !marked {
+                entries.extend([
+                    ("o", "open", "files.open_selected"),
+                    ("p", "preview as text", "files.preview"),
+                    ("P", "preview in web view", "files.preview_web"),
+                ]);
+            }
+            if !root && !marked {
+                entries.push(("t", "cut", "files.cut"));
+            }
+            if !root && !self.app_file_operations {
+                entries.push(("y", "copy", "files.copy"));
+            }
+            if folder && !marked {
+                entries.push(("v", "paste", "files.paste"));
+            }
+            entries.push(("c", "Copy path  ›", "files.path_menu"));
+            if !root {
+                if !marked {
+                    entries.push(("e", "rename… (F2)", "files.rename_prompt"));
+                }
+                entries.push(("m", "move to…", "files.move_prompt"));
+                entries.push(("d", "download the file or folder", "files.download_prompt"));
+            }
+            if root {
+                entries.extend([
+                    ("f", "Find in files", "project.find"),
+                    ("R", "Replace in files", "project.replace"),
+                    ("r", "refresh", "files.refresh"),
+                    ("-", "Collapse all folders", "files.collapse_all"),
+                    (
+                        ".",
+                        if self.tree.dotfiles_hidden() {
+                            "Show dotfiles"
+                        } else {
+                            "Hide dotfiles"
+                        },
+                        "files.toggle_dotfiles",
+                    ),
+                    (
+                        "h",
+                        if self.tree.show_ignored() {
+                            "Hide ignored files"
+                        } else {
+                            "Show ignored files"
+                        },
+                        "files.toggle_hidden",
+                    ),
+                ]);
+            }
+            if !marked {
+                entries.push(("i", "Properties", "files.properties"));
+            }
+            if !root {
+                entries.push(("x", "delete… (Delete twice)", "files.delete"));
+            }
+        }
         entries
-            .iter()
-            .copied()
-            .chain([
-                ("f", "Find in files", "project.find"),
-                ("R", "Replace in files", "project.replace"),
-            ])
+            .into_iter()
             .map(|(key, label, command)| MenuItem {
                 key: key.to_string(),
                 label: label.to_string(),
@@ -2317,6 +2375,7 @@ impl Pane for FilesPane {
                 relative(&self.selected)
             },
             show_hidden: self.tree.show_ignored(),
+            hide_dotfiles: self.tree.dotfiles_hidden(),
         };
         let mut value = serde_json::to_value(saved).unwrap_or(Value::Null);
         if let Value::Object(state) = &mut value {
@@ -2337,6 +2396,23 @@ impl Pane for FilesPane {
     fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
         match id {
             "files.refresh" => self.refresh(),
+            "files.open_selected" => {
+                if let Some(path) = self.selected_file() {
+                    ctx.open_file(path);
+                }
+            }
+            "files.toggle_dotfiles" => self.tree.set_dotfiles_hidden(!self.tree.dotfiles_hidden()),
+            "files.collapse_all" => {
+                let root = self.root().to_owned();
+                for folder in self.tree.expanded_paths() {
+                    if folder != root {
+                        self.tree.set_expanded(&folder, false);
+                    }
+                }
+                self.restore_selection = None;
+                self.selected = root;
+                self.marks.clear();
+            }
             "files.connection_ready" => self.tree.connection_ready(),
             "files.workspace_generation" => {
                 let Some(generation) = args.first().and_then(|value| value.parse().ok()) else {
@@ -2636,11 +2712,8 @@ mod tests {
             );
         }
         assert_eq!(pane.menu()[0].command.as_str(), "workspace.parent");
+        assert_eq!(pane.menu().len(), 1);
         for (key, command) in [('f', "project.find"), ('R', "project.replace")] {
-            assert!(pane
-                .menu()
-                .iter()
-                .any(|item| item.key == key.to_string() && item.command.as_str() == command));
             assert!(matches!(press(&mut pane, KeyCode::Char(key)).as_slice(),
                 [Request::Run { command: id, args }] if id.as_str() == command && args.is_empty()));
         }
@@ -4016,6 +4089,38 @@ mod tests {
             line.starts_with("files download ") && line.ends_with("README.md"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn context_targets_and_dotfiles_are_independent_of_ignored_entries() {
+        let project = Project::new("context-targets");
+        std::fs::write(project.0.join(".env"), "").unwrap();
+        std::fs::write(project.0.join(".gitignore"), "generated\n").unwrap();
+        std::fs::write(project.0.join("generated"), "").unwrap();
+        let mut pane = ready(FilesPane::new(&project.0));
+        let has =
+            |p: &FilesPane, command: &str| p.menu().iter().any(|i| i.command.as_str() == command);
+        let file = row_of(&pane, "README.md");
+        pane.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Right), file),
+            &mut Ctx::new(),
+        );
+        assert!(has(&pane, "files.preview_web") && has(&pane, "files.delete"));
+        assert!(!has(&pane, "files.new_file_prompt"));
+        pane.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Right), 99),
+            &mut Ctx::new(),
+        );
+        assert_eq!(pane.file_selection(), std::slice::from_ref(&project.0));
+        assert!(has(&pane, "files.new_file_prompt") && !has(&pane, "files.delete"));
+        assert!(!has(&pane, "files.preview_web"));
+        assert!(pane.run_command("files.toggle_dotfiles", &[], &mut Ctx::new()));
+        pane.toggle_hidden(&mut Ctx::new());
+        settle(&mut pane);
+        let mut restored = ready(FilesPane::from_state(&pane.save_state()));
+        settle(&mut restored);
+        assert!(!restored.rows().iter().any(|r| r.name == ".env"));
+        assert!(restored.rows().iter().any(|r| r.name == "generated"));
     }
 
     #[test]

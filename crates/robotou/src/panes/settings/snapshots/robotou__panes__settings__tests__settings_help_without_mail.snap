@@ -7,7 +7,7 @@ Settings   changes apply after restarting robotou
  Appearance and language                                                                                                                   █
  language               ‹ auto › (default)            Language of robotou's text: auto, en, zh-CN, ja                                      █
  hints                  ‹ smart › (default)           Key hints row: smart (learns), always or off                                         █
- scrollbars             ‹ auto › (default)            Vertical scrollbars when content does not fit: auto or off                           █
+ scrollbars             ‹ auto › (default)            Vertical scrollbars when content does not fit: auto or off                           │
  tooltips               [x] on (default)              Tooltips when the pointer rests on a button, tab or status item                      │
  Keys                                                                                                                                      │
  preset                 ‹ jetbrains › (default)       Key preset: jetbrains (default) or vscode                                            │

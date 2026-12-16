@@ -3,7 +3,7 @@
 //! The vault is an Ente Auth encrypted export (see `robotou_otp::ente`), so Ente can import it
 //! with the same passphrase, and robotou imports Ente's exports, plain or encrypted. The
 //! passphrase (shared with the mail tab) is asked once per run, or not at all once remembered
-//! in the system's credential store (see `crate::remember`); the vault locks again after
+//! in the system's credential store (see `robotou_vault`); the vault locks again after
 //! [`AUTO_LOCK`] without a key press here (and opens by itself when shown, if remembered), or
 //! with `L` (then it is asked until robotou restarts). Deriving the key takes about a second, so it runs on a thread.
 //!
@@ -37,7 +37,7 @@ use robotou_otp::{
 };
 use zeroize::Zeroizing;
 
-use super::list::{enter, render_rows, render_text, set_first, ListCursor, ListMouse};
+use robotou_core::list::{enter, render_rows, render_text, set_first, ListCursor, ListMouse};
 
 /// How long the vault stays open without a key press in this tab.
 pub const AUTO_LOCK: Duration = Duration::from_secs(10 * 60);
@@ -453,7 +453,11 @@ fn unix_now() -> u64 {
 
 impl OtpPane {
     pub fn new() -> Self {
-        let mut pane = Self::with(vault_path(), Cost::MODERATE, Clipboard::new());
+        Self::at(vault_path())
+    }
+
+    pub(crate) fn at(path: Option<PathBuf>) -> Self {
+        let mut pane = Self::with(path, Cost::MODERATE, Clipboard::new());
         pane.keyring = Keyring::shared();
         pane.discover_sibling = true;
         pane.state = pane.start();
@@ -461,7 +465,7 @@ impl OtpPane {
     }
 
     /// Shares the passphrase through `keyring` with the vault at `sibling`.
-    #[cfg(test)]
+    #[doc(hidden)]
     pub fn sharing(mut self, keyring: Arc<Keyring>, sibling: Option<PathBuf>) -> Self {
         self.keyring = keyring;
         self.sibling = sibling;
@@ -635,7 +639,7 @@ impl OtpPane {
     }
 
     /// Forgets the vault and its key, the mail tab's too.
-    #[cfg(test)]
+    #[doc(hidden)]
     pub fn lock(&mut self) {
         self.seen = self.keyring.lock();
         self.lock_here();

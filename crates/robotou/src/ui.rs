@@ -51,6 +51,15 @@ pub fn regions(area: Rect, hint_row: bool) -> Regions {
     }
 }
 
+pub(crate) fn workspace_regions(screen: Rect, app: &App) -> Regions {
+    let mut r = regions(screen, app.hint_row());
+    if app.desk.has_bar(screen) {
+        r.body.y += 1;
+        r.body.height = r.body.height.saturating_sub(1);
+    }
+    r
+}
+
 /// Where an open box is drawn: its frame, and the pane's part inside it.
 pub struct ModalArea {
     pub outer: Rect,
@@ -186,7 +195,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
     app.settle_modal();
     robotou_core::scrollbar::set_enabled(app.scrollbars);
-    let r = regions(area, app.hint_row());
+    let r = workspace_regions(area, app);
+    app.desk.render(frame);
     // The focused pane of the main area is the one its stack shows.
     {
         let tab = app.ws.active_tab_mut();
@@ -574,14 +584,7 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
         ));
     }
     // Built-ins and registered add-ons share the same launcher row.
-    for launcher in [crate::app::Launcher::Otp, crate::app::Launcher::Db] {
-        let style = launcher_style(app.launcher_open(launcher), true);
-        tabs.push((
-            format!(" {} {} ", launcher.symbol(), tr(launcher.word())),
-            style,
-            Some(Hit::Launcher(launcher.label())),
-        ));
-    }
+    let first_launcher = tabs.len();
     for descriptor in crate::addons::descriptors() {
         for launcher in descriptor.launchers {
             let enabled = crate::addons::is_enabled(descriptor.id.as_str());
@@ -596,12 +599,25 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
             ));
         }
     }
-    let settings = crate::app::Launcher::Settings;
-    tabs.push((
-        format!(" {} {} ", settings.symbol(), tr(settings.word())),
-        launcher_style(app.launcher_open(settings), true),
-        Some(Hit::Launcher(settings.label())),
-    ));
+    use crate::app::Launcher;
+    for launcher in [Launcher::Db, Launcher::Settings] {
+        tabs.push((
+            format!(" {} {} ", launcher.symbol(), tr(launcher.word())),
+            launcher_style(app.launcher_open(launcher), true),
+            Some(Hit::Launcher(launcher.label())),
+        ));
+    }
+    tabs[first_launcher..].sort_by_key(|(_, _, hit)| {
+        let label = match hit {
+            Some(Hit::Launcher(name)) => *name,
+            Some(Hit::AddonLauncher { launcher, .. }) => launcher.as_str(),
+            _ => return usize::MAX,
+        };
+        Launcher::ALL
+            .iter()
+            .position(|entry| entry.label() == label)
+            .unwrap_or(usize::MAX)
+    });
     // The tab strip only when there is more than the code tab to choose from.
     let visible = app.ws.visible_indices();
     if visible.len() > 1 {

@@ -198,7 +198,6 @@ impl BoxArea {
 /// pane while closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Launcher {
-    Otp,
     Db,
     Addon(&'static str),
     Settings,
@@ -209,6 +208,8 @@ pub enum Launcher {
 impl Launcher {
     #[allow(non_upper_case_globals)]
     pub const Mail: Launcher = Launcher::Addon("mail");
+    #[allow(non_upper_case_globals)]
+    pub const Otp: Launcher = Launcher::Addon("otp");
 
     /// In the order of the top row.
     pub const ALL: [Launcher; 4] = [
@@ -221,7 +222,6 @@ impl Launcher {
     /// The short name: the hit target, and `launcher.toggle`'s argument.
     pub fn label(self) -> &'static str {
         match self {
-            Launcher::Otp => "otp",
             Launcher::Db => "db",
             Launcher::Addon(alias) => alias,
             Launcher::Settings => "settings",
@@ -232,7 +232,6 @@ impl Launcher {
     /// The symbol shown before the word, and alone when the row is narrow.
     pub fn symbol(self) -> &'static str {
         match self {
-            Launcher::Otp => "⚷",
             Launcher::Db => "⛁",
             Launcher::Addon(alias) => {
                 crate::addons::launcher_chrome(alias).map_or("◇", |(icon, _)| icon)
@@ -245,7 +244,6 @@ impl Launcher {
     /// The word shown after the symbol.
     pub fn word(self) -> &'static str {
         match self {
-            Launcher::Otp => "OTP",
             Launcher::Db => "DB",
             Launcher::Addon(alias) => {
                 crate::addons::launcher_chrome(alias).map_or(alias, |(_, title)| title)
@@ -262,11 +260,12 @@ impl Launcher {
             Launcher::Db => *kind == PaneKind::Sql,
             Launcher::Addon(alias) => {
                 crate::addons::launcher_for_alias(alias).is_some_and(|(addon, launcher)| {
-                    crate::addons::canonical_kind(kind.clone())
-                        == PaneKind::Addon {
-                            addon,
-                            view: launcher.layout.main,
-                        }
+                    launcher.layout.main != launcher.layout.panel
+                        && crate::addons::canonical_kind(kind.clone())
+                            == PaneKind::Addon {
+                                addon,
+                                view: launcher.layout.main,
+                            }
                 })
             }
             _ => false,
@@ -329,6 +328,7 @@ impl DockPanes {
 
 /// Everything the running program holds.
 pub struct App {
+    pub(crate) desk: crate::desk::State,
     /// Tabs, their layouts and dock visibility, and dock sizes.
     pub ws: Workspace,
     /// Every live pane: centre panes and the four docks.
@@ -526,6 +526,7 @@ pub struct App {
     pub(crate) file_web: crate::file_web::wiring::FileWebCoordinator,
     /// Remote text previews waiting for their first host fetch to open editor buffers.
     pub(crate) pending_web_previews: HashMap<PathBuf, u64>,
+    pub(crate) pending_properties: Option<crate::file_actions::Properties>,
     /// A desktop open that is fetching or starting outside the UI thread.
     pub(crate) outside_job: Option<crate::preview::OutsideJob>,
     /// Read-only copies opened by desktop programs, kept until this workspace closes.
@@ -586,6 +587,7 @@ impl App {
             mode: Mode::Normal,
             status: None,
             notices: Default::default(),
+            desk: crate::desk::State::default(),
             quit: false,
             session_name,
             session_lock: None,
@@ -662,6 +664,7 @@ impl App {
             preview_settings: crate::preview::Settings::default(),
             file_web: crate::file_web::wiring::FileWebCoordinator::default(),
             pending_web_previews: HashMap::new(),
+            pending_properties: None,
             outside_job: None,
             outside_copies: Vec::new(),
             show_pages: true,
@@ -873,11 +876,8 @@ impl App {
                         });
                     BoxArea::beside(panel, &[], panel)
                 }
-                Launcher::Otp | Launcher::Settings => {
-                    let kind = match launcher {
-                        Launcher::Otp => PaneKind::Otp,
-                        _ => PaneKind::Settings,
-                    };
+                Launcher::Settings => {
+                    let kind = PaneKind::Settings;
                     let id = self.ws.alloc_pane_id();
                     self.panes.insert(id, make_pane(&kind, &Value::Null));
                     BoxArea::leaf(id)
@@ -1027,7 +1027,7 @@ impl App {
             }
             crate::addons::persist_enablement(addon, true).map_err(anyhow::Error::msg)?;
             crate::addons::set_runtime_enabled(addon, true).map_err(anyhow::Error::msg)?;
-            self.reconcile_addon_panes();
+            self.reconcile_addon_panes(addon);
         }
         let descriptor = crate::addons::launcher(addon, launcher)
             .context(t!("Add-on unavailable: {addon}", addon))?;
@@ -1064,16 +1064,16 @@ impl App {
         self.process_pane_requests(panel, ctx.take_requests());
     }
 
-    pub(crate) fn reconcile_addon_panes(&mut self) {
+    pub(crate) fn reconcile_addon_panes(&mut self, enabled: &str) {
         let replacements: Vec<(PaneId, PaneKind, Value)> = self
             .panes
             .iter()
             .filter_map(|(id, pane)| {
                 let kind = crate::addons::canonical_kind(pane.kind());
-                let PaneKind::Addon { .. } = &kind else {
+                let PaneKind::Addon { addon, .. } = &kind else {
                     return None;
                 };
-                Some((*id, kind, pane.save_state()))
+                (addon.as_str() == enabled).then(|| (*id, kind, pane.save_state()))
             })
             .collect();
         for (id, kind, state) in replacements {
@@ -1135,7 +1135,7 @@ impl App {
 
     /// Where the parts of the body are drawn for a screen of size `screen`.
     pub fn geometry(&self, screen: Rect) -> Geometry {
-        let body = ui::regions(screen, self.hint_row()).body;
+        let body = ui::workspace_regions(screen, self).body;
         let tab = self.ws.active_tab();
         let sizes = self.ws.docks;
         let left_w = if tab.docks.files || tab.docks.git {
@@ -1292,6 +1292,7 @@ impl App {
     pub fn tick(&mut self) -> bool {
         self.refresh_replace_open_epochs();
         let mut dirty = self.poll_git_badge();
+        dirty |= self.poll_properties();
         dirty |= self.poll_host_metrics();
         dirty |= self.poll_plugins();
         dirty |= self.hover_tick(Instant::now());
@@ -2611,7 +2612,6 @@ impl App {
             || id.starts_with("debug.")
             || id.starts_with("sessions.")
             || id.starts_with("preview.")
-            || id == "otp.lock"
             || addon_in_place
             || id.starts_with("session.")
             || id == "workspace.prune"
@@ -2705,7 +2705,6 @@ impl App {
                                 .expect("checked compatibility alias");
                             self.activate_addon_launcher(addon, launcher, false)?;
                         }
-                        "otp" => self.open_modal(Launcher::Otp),
                         "settings" => self.open_modal(Launcher::Settings),
                         _ => bail!(t!("no tab named {name}", name)),
                     }
@@ -2782,6 +2781,9 @@ impl App {
                     crate::preview::Settings::from_toml(args.first().map_or("", String::as_str))
                         .map_err(anyhow::Error::msg)?;
             }
+            "files.copy" | "files.cut" | "files.paste" => self.file_clipboard(id)?,
+            "files.copy_path" | "files.properties" => self.file_action(id, &args)?,
+            "files.path_menu" => self.path_menu((1, 2)),
             "file.preview" => self
                 .preview_file_command(&args)
                 .map_err(anyhow::Error::msg)?,
@@ -2962,25 +2964,8 @@ impl App {
                 self.run_command("cmdline.prefill", vec!["session delete ".into()]);
             }
             "menu.main" => self.open_main_menu((0, 1)),
-            "otp.lock" => {
-                // Wherever focus is: locking must not depend on looking at the tab.
-                let ids: Vec<PaneId> = self
-                    .panes
-                    .iter()
-                    .filter(|(_, p)| p.kind() == PaneKind::Otp)
-                    .map(|(id, _)| *id)
-                    .collect();
-                for id in ids {
-                    let mut ctx = Ctx::new();
-                    if let Some(pane) = self.panes.get_mut(&id) {
-                        pane.run_command("otp.lock", &[], &mut ctx);
-                    }
-                    self.process_pane_requests(id, ctx.take_requests());
-                }
-            }
-            "otp.open" => self.open_modal(Launcher::Otp),
             "vault.forget" => {
-                let keyring = robotou_otp::Keyring::shared();
+                let keyring = robotou_vault::Keyring::shared();
                 keyring.forget().map_err(|e| {
                     anyhow::anyhow!(t!("cannot forget the remembered passphrase: {e}", e))
                 })?;
@@ -3027,7 +3012,7 @@ impl App {
                     }
                     crate::addons::persist_enablement(&addon, true).map_err(anyhow::Error::msg)?;
                     crate::addons::set_runtime_enabled(&addon, true).map_err(anyhow::Error::msg)?;
-                    self.reconcile_addon_panes();
+                    self.reconcile_addon_panes(&addon);
                 }
                 let contribution = crate::addons::settings(&addon, &view)
                     .context(t!("Add-on unavailable: {addon}", addon))?;
@@ -3046,11 +3031,10 @@ impl App {
                     })
                     .collect();
                 crate::addons::configure(text).map_err(anyhow::Error::msg)?;
-                if before
-                    .iter()
-                    .any(|(id, enabled)| !enabled && crate::addons::is_enabled(id))
-                {
-                    self.reconcile_addon_panes();
+                for (id, enabled) in before {
+                    if !enabled && crate::addons::is_enabled(&id) {
+                        self.reconcile_addon_panes(&id);
+                    }
                 }
             }
             "app.settings" => self.open_modal(Launcher::Settings),
@@ -3096,6 +3080,14 @@ impl App {
                     .status(Instant::now())
                     .unwrap_or_else(|| t!("SSH: not connected"));
                 self.notify(text);
+            }
+            "session.running" => self.running_menu(false),
+            "session.activity" => self.running_menu(true),
+            "session.next" | "session.prev" => self.desk.cycle(id == "session.next"),
+            "session.focus" => {
+                if let Some(slot) = args.first().and_then(|id| id.parse().ok()) {
+                    self.request_slot(slot, args.get(1).map(String::as_str));
+                }
             }
             "session.load" => {
                 let name = args.first().context(t!("usage: session load <session>"))?;
@@ -3254,7 +3246,9 @@ impl App {
                     let offer_keep = quit && can_keep;
                     self.ask_then(
                         robotou_core::Confirm {
-                            title: if quit || !can_keep {
+                            title: if self.desk.tabs.len() > 1 {
+                                t!("Close session {name}?", name = self.session_name)
+                            } else if quit || !can_keep {
                                 t!("Quit robotou?")
                             } else {
                                 t!("Detach from robotou?")
@@ -3309,7 +3303,9 @@ impl App {
                 }
                 // No more prompts can veto this exit. Stop motion reports before waiting
                 // for debuggers, terminals and language servers with nobody reading input.
-                crate::term_setup::stop_mouse_capture();
+                if self.desk.tabs.len() < 2 {
+                    crate::term_setup::stop_mouse_capture();
+                }
                 self.remote.cancel_opening();
                 if id == "app.quit" {
                     // Start both debugger stops before either one gets the shared wait.
@@ -4113,6 +4109,15 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("editor.find_prev", "Find previous"),
         CommandSpec::new("editor.goto_line", "Go to line").slash("editor go"),
         CommandSpec::new("files.refresh", "Refresh file tree"),
+        CommandSpec::new("files.copy", "Copy").slash("files copy"),
+        CommandSpec::new("files.cut", "Cut").slash("files cut"),
+        CommandSpec::new("files.paste", "Paste").slash("files paste"),
+        CommandSpec::new("files.copy_path", "Copy path")
+            .slash("files copy_path")
+            .args("[absolute|relative|name|stem|parent|shell|ssh]"),
+        CommandSpec::new("files.properties", "Properties").slash("files properties"),
+        CommandSpec::new("files.toggle_dotfiles", "Show or hide dotfiles").slash("files dotfiles"),
+        CommandSpec::new("files.collapse_all", "Collapse all folders").slash("files collapse"),
         CommandSpec::new(
             "files.toggle_hidden",
             "Files: show or hide hidden files (what .gitignore leaves out)",
@@ -4235,6 +4240,10 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("session.save", "Save session")
             .slash("session save")
             .args("[session]"),
+        CommandSpec::new("session.running", "Running sessions").slash("session running"),
+        CommandSpec::new("session.activity", "Workspace activity").slash("session activity"),
+        CommandSpec::new("session.next", "Next workspace").slash("session next"),
+        CommandSpec::new("session.prev", "Previous workspace").slash("session prev"),
         CommandSpec::new("session.load", "Load session")
             .slash("session load")
             .args("<session>"),
@@ -4262,8 +4271,6 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("sessions.job_rename", "Sessions: rename a kept job")
             .slash("sessions rename")
             .args("<job> <name>"),
-        CommandSpec::new("otp.open", "2FA codes: the OTP box (Ente-compatible vault)").slash("otp"),
-        CommandSpec::new("otp.lock", "2FA codes: lock the vault"),
         CommandSpec::new("launcher.toggle", "Top row: open or close a launcher's box")
             .args("<otp|db|mail|settings>"),
         CommandSpec::new("modal.close", "Close the open box"),

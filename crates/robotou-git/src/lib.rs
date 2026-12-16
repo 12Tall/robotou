@@ -38,8 +38,9 @@ pub use history::HistoryPane;
 #[cfg(any(test, feature = "testing"))]
 pub use repo::{git_available, LocalGit};
 pub use repo::{
-    line_marks_for, local_host, parse_hunks, parse_log, parse_porcelain, use_local_host,
-    use_marks_host, Change, Commit, GitHost, GitOutput, GitRepo, LineMark, MarkKind,
+    line_marks_for, local_host, parse_hunks, parse_log, parse_porcelain, register_marks_host,
+    use_local_host, use_marks_host, Change, Commit, GitHost, GitOutput, GitRepo, LineMark,
+    MarkKind,
 };
 pub use view::relative_time;
 pub use worker::{BatchWrite, GitJob, GitResult, GitWorker};

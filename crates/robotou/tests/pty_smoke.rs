@@ -58,6 +58,58 @@ fn inherited_server_directory_is_never_touched() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "starts the instance owner and routes a second launch in a pseudo terminal"]
+fn instance_routes_a_new_folder_and_returns_to_the_unsaved_editor() {
+    let first = scratch_dir("owner-project");
+    let second = scratch_dir("other-project");
+    let home = scratch_dir("instance-home");
+    fs::write(first.join("here.txt"), "owner-content\n").unwrap();
+    fs::write(second.join("elsewhere.txt"), "other-content\n").unwrap();
+    let mut owner = App::start_with(
+        &first,
+        &home,
+        "Owner",
+        true,
+        &[("ROBOTOU_SINGLE_INSTANCE", std::path::Path::new("1"))],
+    );
+    owner.wait_for("here.txt");
+    owner.send(b"\x1bn");
+    owner.wait_for("Search everywhere");
+    owner.send(b"here");
+    owner.wait_gone("loading");
+    owner.send(b"\r");
+    owner.wait_for("owner-content");
+    owner.send(b"draft-");
+    owner.wait_for("draft-owner-content");
+    let route = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_robotou"))
+            .args(args)
+            .current_dir(&second)
+            .env("ROBOTOU_HOME", &home)
+            .env("ROBOTOU_SERVER_DIR", home.join("run"))
+            .env("ROBOTOU_SINGLE_INSTANCE", "1")
+            .output()
+            .unwrap()
+    };
+    let response = route(&["--session", "Other"]);
+    assert!(response.status.success(), "{response:?}");
+    owner.wait_for("elsewhere.txt");
+    owner.wait_gone("draft-owner-content");
+    assert!(!route(&["--session", "OWNER", "--fresh"]).status.success());
+    owner.send(b"\x1bq");
+    owner.wait_for("Close session Other?");
+    owner.send(b"y");
+    owner.wait_for("draft-owner-content");
+    owner.quit();
+    assert!(owner.wait_exit());
+    assert_eq!(
+        fs::read_to_string(first.join("here.txt")).unwrap(),
+        "owner-content\n"
+    );
+}
+
 #[test]
 #[ignore = "starts the binary in a pseudo terminal; run explicitly"]
 fn open_edit_save_and_quit() {

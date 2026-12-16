@@ -3635,7 +3635,7 @@ fn right_click_opens_the_pane_menu_at_the_pointer_and_its_letters_run_entries() 
     let labels: Vec<&str> = menu.items.iter().map(|i| i.label.as_str()).collect();
     assert_eq!(&labels[..4], ["cut", "copy", "paste", "select all"]);
     let shown = screen(&mut app);
-    assert!(shown.contains("select all") && shown.contains("all actions…"));
+    assert!(shown.contains("select all") && !shown.contains("all actions…"));
 
     // `a` selects all; typing then replaces it.
     press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
@@ -3654,7 +3654,7 @@ fn right_click_opens_the_pane_menu_at_the_pointer_and_its_letters_run_entries() 
 }
 
 #[test]
-fn the_last_entry_opens_the_palette_and_shift_f10_opens_the_menu() {
+fn shift_f10_opens_a_context_menu_without_global_commands() {
     let mut app = App::new_default();
     app.execute("subtab.new", Vec::new()).unwrap();
     draw(&mut app);
@@ -3662,10 +3662,11 @@ fn the_last_entry_opens_the_palette_and_shift_f10_opens_the_menu() {
     let Mode::Context(menu) = &app.mode else {
         panic!("Shift+F10 opened no menu: {:?}", app.mode);
     };
-    let area = menu.area(app.screen);
-    // The palette entry is the last row inside the border.
-    click(&mut app, area.x + 2, area.bottom() - 2);
-    assert!(matches!(app.mode, Mode::Palette(_)));
+    assert_eq!(menu.count(), menu.items.len());
+    assert!(!menu
+        .items
+        .iter()
+        .any(|item| item.command.as_str() == "palette.open"));
 }
 
 #[test]
@@ -3892,6 +3893,62 @@ fn workspace_open_switches_to_the_folders_own_session() {
 /// `path` as robotou names a folder it opens: Windows also has short names (`RUNNER~1`).
 fn real_path(path: &std::path::Path) -> PathBuf {
     crate::workspaces::strip_verbatim(std::fs::canonicalize(path).unwrap())
+}
+
+#[test]
+fn hot_workspaces_keep_unsaved_buffers_locks_and_slot_identity() {
+    const CHILD: &str = "ROBOTOU_HOT_WORKSPACES_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("tests::hot_workspaces_keep_unsaved_buffers_locks_and_slot_identity")
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let data = robotou_core::config::data_dir().unwrap();
+    let _data = crate::workspaces::test_data_dir(&data);
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("draft.txt");
+    std::fs::write(&path, "original").unwrap();
+    let mut app = App::new_with_root(root.path());
+    app.execute("session.save", vec!["alpha".into()]).unwrap();
+    let mut desk = crate::desk::Desk::default();
+    desk.sync(&mut app);
+    let first = app.desk.id;
+    app.open_file(path.clone());
+    type_text(&mut app, "draft-A");
+    app.execute("session.new", vec!["beta".into()]).unwrap();
+    assert!(!app.quit);
+    assert!(desk.poll(&mut app));
+    assert_eq!(app.session_name, "beta");
+    assert_ne!(app.desk.id, first);
+    assert_eq!(app.files_root(), root.path());
+    assert!(crate::workspaces::SessionLock::acquire("ALPHA").is_err());
+    assert!(screen(&mut app).contains("alpha*"));
+    assert!(app.unsaved_files().is_empty());
+    app.open_file(path.clone());
+    type_text(&mut app, "draft-B");
+    app.execute("session.load", vec!["ALPHA".into()]).unwrap();
+    assert!(desk.poll(&mut app));
+    assert_eq!(app.desk.id, first);
+    assert!(screen(&mut app).contains("draft-Aoriginal"));
+    app.execute("session.rename", vec!["alpha".into(), "renamed".into()])
+        .unwrap();
+    assert_eq!(app.desk.id, first);
+    app.execute("session.next", vec![]).unwrap();
+    assert!(desk.poll(&mut app));
+    assert!(screen(&mut app).contains("draft-Boriginal"));
+    assert_eq!(crate::workspaces::last_session(), "beta");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+    assert!(desk.resume(&mut app));
+    assert_eq!(app.session_name, "renamed");
+    assert_eq!(app.desk.tabs.len(), 1);
+    assert!(crate::workspaces::SessionLock::acquire("beta").is_ok());
 }
 
 #[test]
@@ -4315,10 +4372,12 @@ fn a_workspace_switch_asks_and_the_box_answers_by_key_or_mouse() {
         } else {
             press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
         }
+        let switch = app.switch_to.unwrap();
         assert_eq!(
-            app.switch_to.and_then(|switch| switch.folder),
-            Some(real_path(&other))
+            switch.session,
+            crate::workspaces::session_for_folder(&real_path(&other))
         );
+        assert_eq!(switch.folder, Some(real_path(&other)));
     }
 }
 
@@ -4337,6 +4396,7 @@ fn a_failed_session_save_keeps_the_current_workspace_running() {
         folder: Some(other.path().to_path_buf()),
         fresh: true,
         follow_named: false,
+        recent_remote: None,
         select: None,
     });
     assert!(!app.quit);
@@ -5140,7 +5200,7 @@ fn disabled_startup_keeps_mail_vault_out_of_otp_until_live_enable() {
     // Mail is still disabled: completing the ordinary independent OTP creation flow must neither
     // discover nor depend on the existing Mail vault.
     let otp_vault = data.join("otp/codes.json");
-    let mut independent = crate::panes::otp::OtpPane::new();
+    let mut independent = robotou_otp_addon::tui::OtpPane::new();
     for text in ["independent passphrase", "independent passphrase"] {
         for character in text.chars() {
             independent.handle_key(
@@ -5252,7 +5312,7 @@ fn disabled_mail_uses_inert_opaque_panes_and_reenables_without_losing_state() {
     assert_eq!(mail.kind, crate::addons::mail_kind("panel"));
 
     crate::addons::set_runtime_enabled("mail", true).unwrap();
-    app.reconcile_addon_panes();
+    app.reconcile_addon_panes("mail");
     assert_eq!(app.panes[&app.docks.mail].kind(), PaneKind::MailPanel);
 }
 
@@ -5398,7 +5458,15 @@ fn failed_initial_mail_migration_is_not_retried_by_a_workspace_switch() {
                 std::fs::remove_file(&sessions).unwrap();
                 std::fs::create_dir_all(vault.parent().unwrap()).unwrap();
                 std::fs::write(&vault, "contents-are-never-read").unwrap();
-                let switched = crate::persist::start_workspace("switched", true, None, None);
+                let switched = crate::persist::start_with_setup(
+                    "switched",
+                    true,
+                    None,
+                    None,
+                    crate::persist::Reopen::Saved,
+                    false,
+                    |_| {},
+                );
                 assert!(!crate::addons::is_enabled("mail"));
                 assert!(!config_path.exists());
                 drop(switched);
@@ -6710,7 +6778,8 @@ fn missing_mail_commands_report_not_included_and_contributions_are_absent() {
     }
     press(&mut app, KeyCode::Char('7'), KeyModifiers::ALT);
     assert!(status_text(&app).is_some_and(|text| text.contains("not included in this build")));
-    assert!(crate::addons::descriptors().is_empty());
+    assert!(crate::addons::launcher_for_alias("mail").is_none());
+    assert!(crate::addons::launcher_for_alias("otp").is_some());
     let form = crate::panes::settings::form::Form::new("[addons.mail]\nenabled = true\n");
     assert!(!form.rows.iter().any(|row| match row {
         crate::panes::settings::form::Row::Field(field) => field.label == "Mail",
@@ -7033,6 +7102,37 @@ fn the_mail_box_screen() {
 }
 
 #[test]
+fn otp_addon_disabled_is_inert_and_enabling_restores_the_legacy_pane() {
+    crate::addons::set_runtime_enabled("otp", false).unwrap();
+    let mut app = App::new_default();
+    app.execute("otp.open", vec![]).unwrap();
+    assert!(matches!(app.mode, Mode::Confirm(_)));
+    assert!(!app.boxes.contains_key(&Launcher::Otp));
+    let placeholder = crate::panes::make_pane(&PaneKind::Otp, &serde_json::Value::Null);
+    assert_eq!(
+        placeholder.kind(),
+        crate::addons::canonical_kind(PaneKind::Otp)
+    );
+    app.mode = Mode::Normal;
+    app.execute(
+        "addons.configure",
+        vec!["[addons.otp]\nenabled = true\n".into()],
+    )
+    .unwrap();
+    app.execute("otp.open", vec![]).unwrap();
+    assert_eq!(app.focused_kind(), PaneKind::Otp);
+    assert!(!app.can_close(app.focused_id()));
+    let saved = app.capture();
+    let record = saved
+        .panes
+        .iter()
+        .find(|item| item.id == app.focused_id())
+        .unwrap();
+    assert_eq!(record.kind, crate::addons::canonical_kind(PaneKind::Otp));
+    assert!(record.state.is_null());
+}
+
+#[test]
 fn the_otp_box_screen() {
     let mut app = App::new_default();
     app.execute("otp.open", Vec::new()).unwrap();
@@ -7064,7 +7164,7 @@ where
     let otp = app.ws.alloc_pane_id();
     app.panes.insert(
         otp,
-        Box::new(crate::panes::otp::OtpPane::with(
+        Box::new(robotou_otp_addon::tui::OtpPane::with(
             Some(path.clone()),
             robotou_otp::Cost::MIN,
             robotou_core::clipboard::Clipboard::internal_only(),
@@ -7262,7 +7362,13 @@ fn otp_opens_in_a_box_that_esc_closes_and_keeps() {
     assert!(!screen(&mut app).contains("Esc closes"));
     // The launcher opens the same pane again, and closes it.
     draw(&mut app);
-    let launcher = rect_of(&app, &Hit::Launcher("otp"));
+    let launcher = rect_of(
+        &app,
+        &Hit::AddonLauncher {
+            addon: "otp".into(),
+            launcher: "otp".into(),
+        },
+    );
     click(&mut app, launcher.x + 1, launcher.y);
     assert_eq!(app.focused_id(), otp, "kept while closed");
     draw(&mut app);
@@ -7310,6 +7416,46 @@ fn files_keys_and_context_menu_open_project_search_and_replace() {
             press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         }
     }
+}
+
+#[test]
+fn files_clipboard_moves_only_within_the_source_and_copies_across_slots() {
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let name = "it's 一.txt";
+    let original = source.path().join(name);
+    std::fs::write(&original, "exact").unwrap();
+    let mut first = App::new_with_root(source.path());
+    let mut second = App::new_with_root(destination.path());
+    first.desk.id = 1;
+    second.desk.id = 2;
+    first.focus_pane(first.docks.files);
+    second.focus_pane(second.docks.files);
+    press(&mut first, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(
+        first.panes[&first.docks.files].file_selection(),
+        std::slice::from_ref(&original)
+    );
+    press(&mut first, KeyCode::Char('x'), KeyModifiers::CONTROL);
+    assert!(first.can_paste_files());
+    second.desk.clipboard = first.desk.clipboard.take();
+    assert!(!second.can_paste_files());
+    assert!(second.execute("files.paste", vec![]).is_err());
+    press(&mut first, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    second.desk.clipboard = first.desk.clipboard.take();
+    assert!(second.can_paste_files());
+    press(&mut second, KeyCode::Char('v'), KeyModifiers::CONTROL);
+    let start = Instant::now();
+    while second.transfer_running() {
+        second.tick();
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        std::fs::read_to_string(destination.path().join(name)).unwrap(),
+        "exact"
+    );
+    assert_eq!(std::fs::read_to_string(original).unwrap(), "exact");
 }
 
 #[test]
@@ -7853,7 +7999,7 @@ fn resting_the_pointer_shows_a_tooltip_that_a_move_or_a_key_takes_away() {
 fn every_pane_has_a_right_click_menu() {
     let mut app = App::new_default();
     // The debug panel has no entries of its own: its toolbar's actions, dimmed while nothing
-    // runs, then all actions.
+    // runs.
     app.execute("debug.open", Vec::new()).unwrap();
     app.open_context_menu((5, 5));
     let Mode::Context(menu) = &app.mode else {
@@ -7864,7 +8010,7 @@ fn every_pane_has_a_right_click_menu() {
     assert_eq!(menu.items.last().unwrap().label, "Stop debugging");
     assert!(menu.dimmed.iter().all(|d| *d));
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    // The problems list opens the selected problem, then all actions.
+    // The problems list only opens the selected problem.
     app.execute("problems.open", Vec::new()).unwrap();
     app.open_context_menu((5, 5));
     let Mode::Context(menu) = &app.mode else {
@@ -7872,7 +8018,7 @@ fn every_pane_has_a_right_click_menu() {
     };
     let labels: Vec<&str> = menu.items.iter().map(|i| i.label.as_str()).collect();
     assert_eq!(labels, ["open"]);
-    assert_eq!(menu.count(), 2);
+    assert_eq!(menu.count(), 1);
 }
 
 #[test]

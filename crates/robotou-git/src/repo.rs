@@ -767,29 +767,46 @@ pub fn use_marks_host(host: Option<(PathBuf, Arc<dyn GitHost>)>) {
     *MARKS_HOST.lock().unwrap_or_else(|e| e.into_inner()) = host;
 }
 
+// Gutter workers run outside the UI thread. Route by the cache they read, not by
+// whichever workspace was most recently focused. The owning Git pane holds the Arc.
+static WORKSPACE_HOSTS: std::sync::Mutex<Vec<(PathBuf, std::sync::Weak<dyn GitHost>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub fn register_marks_host(root: PathBuf, host: Arc<dyn GitHost>) {
+    let mut hosts = WORKSPACE_HOSTS.lock().unwrap_or_else(|e| e.into_inner());
+    hosts.retain(|(_, host)| host.strong_count() != 0);
+    hosts.push((root, Arc::downgrade(&host)));
+}
+
+fn remote_host_for(path: &Path) -> Option<Arc<dyn GitHost>> {
+    WORKSPACE_HOSTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .rev()
+        .filter(|(root, _)| path.starts_with(root))
+        .find_map(|(_, host)| host.upgrade())
+        .or_else(|| {
+            MARKS_HOST
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|(root, _)| path.starts_with(root))
+                .map(|(_, host)| host.clone())
+        })
+}
+
 /// How git runs for the local path `path`: on the host for a remote workspace's files (see
 /// [`use_marks_host`]), else on this machine.
 pub fn host_for(path: &Path) -> Arc<dyn GitHost> {
-    MARKS_HOST
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .filter(|(root, _)| path.starts_with(root))
-        .map(|(_, host)| Arc::clone(host))
-        .unwrap_or_else(local_host)
+    remote_host_for(path).unwrap_or_else(local_host)
 }
 
 /// Gutter marks for the file at `path`, found by discovering its repository: on the host for a
 /// file of a remote workspace (see [`use_marks_host`]), else here. Empty when the file is not in
 /// a repository or git fails. Meant to run on a short-lived thread.
 pub fn line_marks_for(path: &Path) -> Vec<LineMark> {
-    let host = MARKS_HOST
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .filter(|(root, _)| path.starts_with(root))
-        .map(|(_, host)| Arc::clone(host));
-    let repo = match host {
+    let repo = match remote_host_for(path) {
         Some(host) => GitRepo::discover_with(path, host),
         None => GitRepo::discover(path),
     };

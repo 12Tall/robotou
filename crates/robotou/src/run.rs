@@ -10,11 +10,10 @@ use crate::term_setup::Term;
 use crate::ui;
 
 /// Runs until the app asks to quit.
-pub fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
+pub fn run(terminal: &mut Term, app: &mut App, desk: &mut crate::desk::Desk) -> Result<()> {
     let mut dirty = true;
     let mut terminal_title = String::new();
-    #[cfg(target_os = "linux")]
-    let mut live = crate::live::Owner::default();
+    desk.sync(app);
     loop {
         let workspace = crate::workspace_title(&app.workspace_place());
         if workspace != terminal_title {
@@ -45,16 +44,24 @@ pub fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
                 Event::FocusGained => app.set_application_focused(true),
             }
         }
-        #[cfg(target_os = "linux")]
         if !app.quit {
-            dirty |= live.tick(app);
+            dirty |= app.tick_slot();
         }
-        if app.tick() {
-            dirty = true;
-        }
-        if app.quit {
+        let previous = app.desk.id;
+        let closing = app.quit;
+        if closing {
             app.plugins.stop_all();
-            break;
+            if let Some(to) = app.switch_to.take() {
+                desk.open(app, to);
+            } else if !desk.resume(app) {
+                break;
+            }
+        } else {
+            dirty |= desk.poll(app);
+        }
+        if closing || previous != app.desk.id {
+            terminal.clear()?;
+            dirty = true;
         }
     }
     Ok(())

@@ -264,6 +264,11 @@ impl TerminalPane {
         self.host_dialer = Some(dialer);
     }
 
+    /// Bind only this workspace's terminal; never replace another window's dialer.
+    pub fn bind_host(&mut self, dialer: Option<session::HostDialer>) {
+        self.host_dialer = dialer;
+    }
+
     /// Rebuilds the sessions from a saved state. Shells start lazily, on the first render, in
     /// the saved directories (falling back to the files root).
     pub fn from_state(state: &Value) -> Self {

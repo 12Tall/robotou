@@ -40,6 +40,8 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 ("Open folder…", "workspace.open_prompt", Always),
                 ("Connect to host…", "remote.open", Always),
                 ("Recent workspaces and sessions…", "workspace.pick", Always),
+                ("Running sessions", "session.running", Always),
+                ("Workspace activity", "session.activity", Always),
                 ("Save", "editor.save", Text),
                 ("Save session as…", "session.save_prompt", Always),
                 ("New session…", "session.new_prompt", Always),

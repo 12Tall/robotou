@@ -1158,6 +1158,7 @@ impl App {
             .host_link()
             .map_or(connection_generation, |link| link.generation());
         let cache_root = cache_dir(&base, &key, &root);
+        let cache_owner = self.desk.claim_cache(&cache_root)?;
         let mut same_host_keys: Vec<String> = self
             .remote
             .hosts
@@ -1220,11 +1221,10 @@ impl App {
                     &root,
                 ));
                 // The editor's change marks for the workspace's files, from git on the host.
-                robotou_git::use_marks_host(Some((cache_root.clone(), git_host.clone())));
+                robotou_git::register_marks_host(cache_root.clone(), git_host.clone());
                 robotou_git::GitPane::with_host(&cache_root, git_host)
             }
             None => {
-                robotou_git::use_marks_host(None);
                 robotou_git::GitPane::unavailable(t!("no connection to the host's robotou server"))
             }
         };
@@ -1246,7 +1246,7 @@ impl App {
             root: root.to_string(),
         });
         // Terminals on the host are shown through its server when the files go through it.
-        robotou_term::session::use_host(file_ops.host_link().map(|link| {
+        self.bind_terminal_host(file_ops.host_link().map(|link| {
             let dialer: robotou_term::session::HostDialer =
                 Arc::new(move || link.try_client().map(|(client, _)| client));
             dialer
@@ -1262,6 +1262,7 @@ impl App {
         );
         self.file_web.retire_workspace();
         self.workspace_changed();
+        self.desk.cache = Some(cache_owner);
         self.remote.workspace = Some(RemoteWorkspace {
             destination: destination.to_string(),
             server,
@@ -1439,6 +1440,14 @@ impl App {
         }
     }
 
+    fn bind_terminal_host(&mut self, dialer: Option<robotou_term::session::HostDialer>) {
+        if let Some(terminal) = self.panes.get_mut(&self.docks.terminal).and_then(|pane| {
+            (pane.as_mut() as &mut dyn std::any::Any).downcast_mut::<robotou_term::TerminalPane>()
+        }) {
+            terminal.bind_host(dialer);
+        }
+    }
+
     /// Closes a workspace's terminal sub-tabs on the host, and makes new terminals local again.
     /// The host's server keeps the sessions, so `remote terminal` reattaches to them later.
     fn close_remote_terminals(&mut self, terminals: &[String]) {
@@ -1446,7 +1455,7 @@ impl App {
             self.run_on_terminal("term.close_named", std::slice::from_ref(name));
         }
         self.run_on_terminal("term.remote_mode", &["off".into()]);
-        robotou_term::session::use_host(None);
+        self.bind_terminal_host(None);
     }
 
     /// `remote forward <rule>`: forwards a local port (on 127.0.0.1 only) to the connected host,
@@ -1691,7 +1700,7 @@ impl App {
     ) -> anyhow::Result<Option<HostSessionChange>> {
         if !crate::workspaces::is_folder_session(&self.session_name) {
             self.save_now()?;
-            if self.persist {
+            if self.persist && !self.desk.parked {
                 crate::workspaces::set_last_session(&self.session_name)?;
             }
             return Ok(None);
@@ -1725,7 +1734,7 @@ impl App {
         if self.remote.fail_session_marker {
             anyhow::bail!("injected last-session failure");
         }
-        if self.persist {
+        if self.persist && !self.desk.parked {
             crate::workspaces::set_last_session(&change.name)?;
         }
         if change.park_current {
@@ -1752,7 +1761,7 @@ impl App {
             (name, Some(lock))
         };
         self.save_now()?;
-        if self.persist {
+        if self.persist && !self.desk.parked {
             crate::workspaces::set_last_session(&name)?;
         }
         Ok(LocalSessionReturn {
@@ -1829,7 +1838,7 @@ impl App {
         let reopen_after_close = (named && !explicit).then(|| self.remote_reopen()).flatten();
         let prepared = match if named {
             self.save_now().and_then(|()| {
-                if self.persist {
+                if self.persist && !self.desk.parked {
                     crate::workspaces::set_last_session(&self.session_name)?;
                 }
                 Ok(LocalSessionReturn {
@@ -1857,13 +1866,13 @@ impl App {
         self.remote.cancel_opening();
         match self.remote.workspace.take() {
             Some(mut ws) => {
+                self.desk.cache = None;
                 self.file_web.retire_workspace();
                 self.workspace_changed();
                 self.tell_sql_panes(false);
                 let _ = self.run_agent_command("agent.remote_mode", Vec::new());
                 self.close_remote_terminals(&ws.terminals);
                 self.lsp.clear_remote();
-                robotou_git::use_marks_host(None);
                 self.stop_host_debugging();
                 self.stop_forwards();
                 for (id, pane) in std::mem::take(&mut ws.local_panes) {

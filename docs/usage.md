@@ -244,7 +244,7 @@ word of the top row, a divider, a hint or a status item shows what it is and wha
 It goes when the pointer moves or a key is pressed; `[ui] tooltips = false` turns them off.
 
 **Right-click** opens the pane's menu (Shift+F10 from the keyboard). A pane without entries of its
-own offers its toolbar's actions; every menu ends with `all actions…`.
+own offers its toolbar's actions. Use F1 for `all actions…`.
 
 **Toolbars.** Some panes have buttons at the right of their title row; a click runs the action
 in that pane, and a dimmed one does not apply now:
@@ -355,6 +355,25 @@ lines are clickable), or Alt+O, which lists:
   remote-backed sessions show `⇄ target:root`, F2 starts a rename, and Del opens the same permanent
   deletion confirmation as `session delete`.
 
+**Running sessions.** Choose a running row with Alt+O, click its tab, or press
+Alt+Shift+PageUp/PageDown (`session prev` / `session next`). The extra row appears
+only with multiple sessions and enough room. A star means unsaved edits; the counters
+show active jobs and important notices. File → Running sessions (`session running`)
+shows the full list. File → Workspace activity (`session activity`) opens a job or
+notice in its originating session. Switching parks the old workspace in this process:
+its buffers, connection, running tasks and exclusive lock stay live. Alt+Q closes the
+current session after confirmation, returning to another one if present. This is not
+crash recovery: save edits before exiting. Detach can keep server terminals, not the TUI.
+
+**Single instance (Linux, opt-in).** Set `single_instance = true` in `[workspace]`
+in config.toml, or set `ROBOTOU_SINGLE_INSTANCE=1` on both invocations (`0` overrides
+the setting). Subsequent launches under the same user and profile route a folder,
+host or `--session NAME` to the running TUI rather than opening a peer. Switch back
+to that terminal to interact. A bare launch keeps the current workspace. A reset
+(`--fresh`), a named host override or a busy modal interaction is refused, not replayed.
+The owner exits with its last workspace. The default independent-window and live-peer
+behavior described below remains available without this option.
+
 Recent and named-session rows include compact save age and open pane/file counts when a saved
 session is available. Missing local folders are marked `[missing]`. The bottom status bar shows the
 active named session; automatic `folder-*` workspace sessions are omitted.
@@ -362,11 +381,12 @@ active named session; automatic `folder-*` workspace sessions are omitted.
 Automatic `folder-*` sessions are one per local or remote folder, so each folder's tabs, open
 files and panels come back when that folder is opened again. A session saved under a name instead
 **follows the window**: `workspace parent`, `workspace open`, `remote open`, and `remote close`
-keep that name and make it remember the new local or remote place.
+keep that name and make it remember the new local or remote place. Picking a **recent**
+folder or host instead opens its own workspace; it cannot retarget the last named session.
 
 `workspace parent` opens the folder above the current local or remote workspace;
-the same action is the `..` row at the top of the files panel. Switching saves the session of the
-one you leave (unsaved files are asked about first, as on quit). `robotou <folder>` starts in a
+the same action is the `..` row at the top of the files panel. Switching saves the layout of the
+one you leave. Replacing a workspace in place still asks about unsaved files. `robotou <folder>` starts in a
 local folder. `robotou host:path` and `robotou user@host:path` use the same remote-open path as the
 in-app command; an empty path (`user@host:`) means the host account's home folder, and bracketed
 IPv6 is accepted (`user@[2001:db8::1]:/srv/app`). An existing local path wins when it contains a
@@ -514,9 +534,18 @@ which `git status` rewrites). `[files] watch = false` turns this off for a very 
 again by hand). If the watch stops, the connection to a host dropping say, it is tried again
 after 10 seconds (then less and less often while it keeps failing, up to every 5 minutes) and the
 tree read again once it runs. `h` (`files hidden`, or View → Show hidden files) shows the hidden files too, what
-`.gitignore` leaves out (`target/`, `node_modules/`, …), and hides them again; dotfiles always
-show, `.git` never does. It works on a host too; a local workspace keeps the choice with its session, a new connection
-to a host starts with them hidden. Two keys copy files between this machine and the workspace, which matters most in a remote
+`.gitignore` leaves out (`target/`, `node_modules/`, …), and hides them again. `files dotfiles`
+independently hides or shows dotfiles (shown by default); `.git` stays hidden. Use the root
+or blank-area menu for both filters, refresh and Collapse all. Local sessions keep the choices.
+
+In Files, Ctrl+Shift+C copies the absolute path. **Copy path** also offers relative paths,
+names, stems, parent directories, shell quoting and, on a host, SSH paths. Marked entries
+produce one path per line. Alt+Enter shows properties. Ctrl+C copies local paths to the
+app's file clipboard; Ctrl+V in a destination folder reuses the transfer and conflict controls,
+including across sessions or uploading to a host. Ctrl+X moves one entry on paste within
+the same workspace only. Use download for remote sources, never the local cache.
+
+Two keys copy files between this machine and the workspace, which matters most in a remote
 workspace (the copy then goes through the host's robotou server):
 
 - `u` (`files upload [--overwrite] <local file-or-folder>`) copies a file or whole folder from
@@ -715,8 +744,9 @@ resting the pointer on a row cut at the pane's edge shows all of it.
 A right click on a pane opens its menu at the pointer: in the editor cut, copy, paste, select all,
 go to definition, usages, rename, quick fix, format, comment, undo and redo (a right click outside
 the selection moves the cursor there first); in the terminal copy selection and paste, then its
-session entries; elsewhere the pane's own entries. Every menu ends with `all actions…`, the
-palette on actions. ↑↓ and Enter, an entry's letter, or a click run an entry; Esc or a click elsewhere
+session entries; elsewhere the pane's own entries. Files offers different actions for files,
+folders, marked groups, the parent and empty space. The main menu retains `all actions…`;
+object menus do not. Use → and ← to enter or leave Copy path. ↑↓ and Enter, an entry's letter, or a click run an entry; Esc or a click elsewhere
 closes it. Shift+F10 opens it from the keyboard.
 
 ### Confirmations
@@ -1627,6 +1657,11 @@ placeholder sessions automatically upgrade to the real pane. Drafts may contain 
 treat session files accordingly.
 
 ## 2FA codes (OTP box)
+
+OTP is a trusted bundled add-on, enabled by default. Set `enabled = false` in
+`[addons.otp]` and restart to disable it without deleting the vault. Enabling it
+from the launcher takes effect immediately. The live OTP box follows workspace
+switches; unlocked codes and passphrases are not saved in session files.
 
 The **⚷ OTP** launcher of the top row (or `otp` in the palette) opens a box with two-factor codes: TOTP (SHA1, SHA256 or
 SHA512, 6 to 10 digits, any period), counter-based HOTP and Steam Guard codes.

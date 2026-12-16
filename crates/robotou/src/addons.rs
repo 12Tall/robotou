@@ -14,8 +14,8 @@ pub fn registry() -> &'static Mutex<Registry> {
 }
 
 fn bundled_registry() -> Registry {
-    #[allow(unused_mut)]
     let mut registry = Registry::default();
+    robotou_otp_addon::register(&mut registry).expect("OTP is registered once");
     #[cfg(feature = "mail")]
     robotou_mail_addon::register(&mut registry).expect("Mail is registered once");
     if let Some(base) = robotou_core::config::data_dir() {
@@ -325,8 +325,13 @@ pub fn descriptors() -> Vec<robotou_addon_api::AddonDescriptor> {
         .unwrap_or_default()
 }
 
-/// Applies explicit `[addons.<id>] enabled` choices. Missing choices default registered add-ons
-/// off. Enabling is live; disabling is persisted but deliberately deferred until restart, when a
+/// OTP was always available before it became a bundled add-on. Preserve that default
+/// without probing a vault on disk, especially when the profile explicitly opts out.
+pub fn default_enabled(id: &str) -> bool {
+    id == "otp"
+}
+
+/// Enabling is live; disabling is persisted but deliberately deferred until restart, when a
 /// disabled implementation is never constructed. Pass 03 will own reliable live revocation.
 pub fn configure(text: &str) -> Result<(), String> {
     let mut saved = enablement_from_toml(text)?;
@@ -337,9 +342,9 @@ pub fn configure(text: &str) -> Result<(), String> {
         .map(|descriptor| descriptor.id.clone())
         .collect();
     for id in &ids {
-        saved
-            .entry(id.clone())
-            .or_insert(Enablement { enabled: false });
+        saved.entry(id.clone()).or_insert(Enablement {
+            enabled: default_enabled(id.as_str()),
+        });
     }
     #[cfg(test)]
     for id in ids {
@@ -618,6 +623,10 @@ pub fn mail_kind(view: &str) -> robotou_core::PaneKind {
 
 pub fn canonical_kind(kind: robotou_core::PaneKind) -> robotou_core::PaneKind {
     match kind {
+        robotou_core::PaneKind::Otp => robotou_core::PaneKind::Addon {
+            addon: AddonId::new("otp").expect("static add-on ID"),
+            view: ViewId::new("panel").expect("static view ID"),
+        },
         robotou_core::PaneKind::Mail => mail_kind("main"),
         robotou_core::PaneKind::MailPanel => mail_kind("panel"),
         other => other,

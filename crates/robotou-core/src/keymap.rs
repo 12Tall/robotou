@@ -276,7 +276,19 @@ impl Keymap {
         add(&mut km, "alt+shift+r", "project.replace");
         add(&mut km, "ctrl+alt+shift+n", "palette.open @");
         add(&mut km, "alt+shift+n", "palette.open @");
+        for (key, command) in [
+            ("ctrl+c", "files.copy"),
+            ("ctrl+x", "files.cut"),
+            ("ctrl+v", "files.paste"),
+            ("ctrl+shift+c", "files.copy_path"),
+            ("alt+enter", "files.properties"),
+        ] {
+            km.push_parsed(key, command, Some("files"))
+                .expect("file shortcuts must parse");
+        }
         add(&mut km, "alt+o", "workspace.pick");
+        add(&mut km, "alt+shift+pageup", "session.prev");
+        add(&mut km, "alt+shift+pagedown", "session.next");
         add(&mut km, "alt+d", "changes.show");
         add(&mut km, "alt+shift+t", "term.new");
         add(&mut km, "alt+shift+c", "ssh.connect");

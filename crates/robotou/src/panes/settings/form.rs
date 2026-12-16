@@ -147,10 +147,10 @@ impl Change {
     }
 
     pub fn addon_enabled(&self) -> Option<bool> {
-        self.addon()?;
+        let addon = self.addon()?;
         match self {
             Change::Set(_, value) => value.as_bool(),
-            Change::Remove(_) => Some(false),
+            Change::Remove(_) => Some(crate::addons::default_enabled(addon)),
             _ => None,
         }
     }
@@ -1564,14 +1564,15 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
     for descriptor in crate::addons::descriptors() {
         let enabled_path = path(&["addons", descriptor.id.as_str(), "enabled"]);
         let enabled = lookup(table, &enabled_path);
+        let default = crate::addons::default_enabled(descriptor.id.as_str());
         out.push(Row::Field(Field {
             path: enabled_path,
             label: descriptor.title.to_string(),
             help: "Bundled add-on enabled for this profile",
             control: Control::Toggle,
-            default: "false".into(),
+            default: default.to_string(),
             value: enabled.map(shown),
-            on: enabled.and_then(toml::Value::as_bool).unwrap_or(false),
+            on: enabled.and_then(toml::Value::as_bool).unwrap_or(default),
         }));
         for contribution in descriptor.settings {
             out.push(Row::Button(
