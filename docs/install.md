@@ -111,6 +111,11 @@ robotou checks the archive and uploads the server over SSH. The host needs no in
 
 ### Language servers
 
+Managed language servers default to `<data_dir>/lsp` on each host. To use
+a different directory, set `[lsp] install_root` to an absolute path in the
+executing user's config and restart that host's server. See
+[Language servers](usage.md#language-servers) for details.
+
 For an online host deployment, `remote server install --lsp rust,python` optionally installs
 missing language tools after installing or upgrading robotou. An upgrade ends hosted terminals.
 For a host already running robotou, open a remote folder and use `lsp install python` instead.

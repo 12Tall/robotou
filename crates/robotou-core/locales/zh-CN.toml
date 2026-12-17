@@ -2234,6 +2234,8 @@
 "[lsp] install must be ask, always or never" = "[lsp] install 必须是 ask、always 或 never"
 "[lsp.{language}] install must be true or false" = "[lsp.{language}] install 必须为 true 或 false"
 "Plain text" = "纯文本"
+"LSP installation root" = "LSP 安装根目录"
+"Absolute folder on this host; restart to apply. Empty uses the default" = "本机绝对目录，重启后生效；留空使用默认目录"
 "Install missing servers" = "安装缺失的服务器"
 "Install automatically" = "自动安装"
 "this computer" = "本机"

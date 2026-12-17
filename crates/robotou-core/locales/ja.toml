@@ -2262,6 +2262,8 @@
 "[lsp] install must be ask, always or never" = "[lsp] install は ask、always、never のいずれかです"
 "[lsp.{language}] install must be true or false" = "[lsp.{language}] install は true か false にしてください"
 "Plain text" = "プレーンテキスト"
+"LSP installation root" = "LSP インストール先"
+"Absolute folder on this host; restart to apply. Empty uses the default" = "このホストの絶対パス。再起動で適用。空欄は既定値"
 "Install missing servers" = "不足しているサーバーをインストール"
 "Install automatically" = "自動インストール"
 "this computer" = "このコンピューター"

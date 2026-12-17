@@ -1804,19 +1804,20 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                     let spec = robotou_lsp::install::spec(&language).ok_or_else(|| {
                         io::Error::other(t!("no installer is known for {language}", language))
                     })?;
-                    let data = robotou_core::config::data_dir().ok_or_else(|| {
-                        io::Error::other(t!("no data folder for language servers"))
-                    })?;
+                    let data = robotou_lsp::install::host_root()?;
                     let platform = robotou_lsp::install::Platform::current();
                     let root = match source {
                         Some(source) => {
-                            let bytes = std::fs::read(&source)?;
-                            let result = robotou_lsp::install::install_release_bytes(
+                            let bytes = robotou_lsp::install::take_upload(
+                                &data,
+                                Path::new(&source),
+                                spec,
+                                &token,
+                            )?;
+                            robotou_lsp::install::install_release_bytes(
                                 &data, spec, &platform, &bytes, &cancel,
                             )
-                            .map_err(io::Error::other);
-                            let _ = std::fs::remove_file(source);
-                            result?
+                            .map_err(io::Error::other)?
                         }
                         None => robotou_lsp::install::install(&data, spec, &platform, &cancel)
                             .map_err(io::Error::other)?,
@@ -1831,6 +1832,35 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                 let _ = conn.reply(&reply);
             });
             Ok(())
+        }
+        Op::LspLookup { language } => {
+            let result = robotou_lsp::install::spec(&language)
+                .ok_or_else(|| {
+                    io::Error::other(t!("no installer is known for {language}", language))
+                })
+                .and_then(|spec| {
+                    robotou_lsp::install::managed_executable(
+                        &robotou_lsp::install::host_root()?,
+                        spec,
+                    )
+                });
+            let reply = match result {
+                Ok(path) => Reply::ok(rid, path),
+                Err(error) => io_error(rid, &error),
+            };
+            conn.reply(&reply)
+        }
+        Op::LspUninstall { language } => {
+            let result = robotou_lsp::install::spec(&language)
+                .ok_or_else(|| {
+                    io::Error::other(t!("no installer is known for {language}", language))
+                })
+                .and_then(robotou_lsp::install::uninstall);
+            let reply = match result {
+                Ok(()) => Reply::ok(rid, ()),
+                Err(error) => io_error(rid, &error),
+            };
+            conn.reply(&reply)
         }
         Op::LspCancel { token } => {
             if let Some(cancel) = lock(&server.lsp_installs).get(&token) {

@@ -442,7 +442,7 @@ impl LspManager {
                 let _ = tx.send(result);
             });
         } else {
-            let Some(data) = robotou_core::config::data_dir() else {
+            let Ok(data) = crate::install::host_root() else {
                 self.out.push(LspReply::Error {
                     message: t!("no data folder for language servers"),
                 });
@@ -508,13 +508,7 @@ impl LspManager {
             });
             return Ok(());
         }
-        let data = robotou_core::config::data_dir()
-            .ok_or_else(|| io::Error::other(t!("no data folder for language servers")))?;
-        let dir = crate::install::install_dir(&data, spec);
-        if dir.exists() {
-            std::fs::remove_dir_all(dir)?;
-        }
-        Ok(())
+        crate::install::uninstall(spec)
     }
 
     fn poll_installations(&mut self) {
@@ -601,7 +595,12 @@ impl LspManager {
 
     /// Every configured language and the state of its default server.
     pub fn catalog(&self) -> Vec<(String, Vec<String>, CatalogState)> {
-        self.catalog_in(robotou_core::config::data_dir().as_deref())
+        let root = if self.remote.is_none() {
+            crate::install::host_root().ok()
+        } else {
+            None
+        };
+        self.catalog_in(root.as_deref())
     }
 
     /// [`Self::catalog`], with servers installed by robotou looked for under `data`.
@@ -631,7 +630,10 @@ impl LspManager {
                         .unwrap_or(CatalogState::Unchecked)
                 } else if data.is_some_and(|data| {
                     crate::install::spec(language).is_some_and(|spec| {
-                        crate::install::installed_executable(data, spec).is_file()
+                        crate::install::managed_executable(data, spec)
+                            .ok()
+                            .flatten()
+                            .is_some()
                     })
                 }) {
                     CatalogState::Installed
@@ -939,7 +941,7 @@ impl LspManager {
         });
         if !server.command_overridden && remote.is_none() {
             if let (Some(data), Some(spec)) = (
-                robotou_core::config::data_dir(),
+                crate::install::host_root().ok(),
                 crate::install::spec(&language),
             ) {
                 if let Some(program) =

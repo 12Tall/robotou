@@ -1389,6 +1389,25 @@ it.
 
 ## Language servers
 
+**Installation folder.** Under Settings → Language servers, set the absolute
+installation root, or edit the user profile on the machine running the tools:
+
+```toml
+[lsp]
+install_root = '/srv/my-tools/lsp' # Windows example: 'D:\My tools\lsp'
+```
+
+Restart the app or the host's robotou server after changing it. SSH uses
+the remote user's profile, never the client's directory or a project file.
+Empty or unset keeps the existing `<data_dir>/lsp`. Choose a dedicated local
+directory you own. PATH and explicit commands take precedence. Existing
+installations aren't moved; switching back restores discovery. Upgraded
+hosts check ownership of custom installations before use or removal.
+Older unmarked installs in the default directory remain discoverable;
+inspect and move those aside manually before replacing them.
+Old servers retain their default path until upgraded.
+
+
 The language is detected from the extension, then names such as `Dockerfile`, `Makefile`,
 `CMakeLists.txt` and `.bashrc`, then a `#!` line, then an Emacs or Vim modeline near the start or
 end. Unknown files stay plain text. The detected language is shown in the status bar and is sent as

@@ -64,10 +64,7 @@ impl Probe {
     pub fn missing(&self, languages: &BTreeSet<&str>) -> io::Result<Vec<&'static str>> {
         let mut missing = BTreeMap::new();
         let local = if self.resolve.is_none() {
-            Some(
-                robotou_core::config::data_dir()
-                    .ok_or_else(|| io::Error::other("no data folder"))?,
-            )
+            Some(install::host_root()?)
         } else {
             None
         };

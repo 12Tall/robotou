@@ -343,6 +343,9 @@ pub struct HostInfo {
     /// Robotou's data folder on this machine.
     #[serde(default)]
     pub data_dir: String,
+    /// None: legacy daemon. Empty: invalid profile; never fall back to another root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsp_root: Option<String>,
 }
 
 /// Live resource telemetry of the machine a server runs on, as [`Op::Metrics`] reports it.
@@ -605,6 +608,10 @@ pub enum Op {
     },
     /// Cancels the language-server installation named by `token`.
     LspCancel { token: String },
+    /// The server resolves both the directory and the pinned version itself.
+    LspUninstall { language: String },
+    /// Only this host can validate ownership of the managed executable.
+    LspLookup { language: String },
     /// Lines matching the regular expression `pattern` in the files of `dir` (under `root`), as
     /// the agent's `search_text` shows them: a string.
     FsSearch {

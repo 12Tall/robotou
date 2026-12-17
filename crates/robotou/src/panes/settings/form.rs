@@ -1511,10 +1511,23 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
         default: "ask".into(),
         on: false,
     }));
+    let root = path(&["lsp", "install_root"]);
+    out.push(Row::Field(Field {
+        value: lookup(table, &root).map(shown),
+        path: root,
+        label: tr("LSP installation root").to_string(),
+        help: "Absolute folder on this host; restart to apply. Empty uses the default",
+        control: Control::Text,
+        default: String::new(),
+        on: false,
+    }));
     let defaults = robotou_lsp::LspConfig::defaults();
     let mut languages: Vec<String> = defaults.languages().map(|(l, _)| l.to_string()).collect();
     if let Some(toml::Value::Table(lsp)) = table.get("lsp") {
-        for name in lsp.keys().filter(|name| name.as_str() != "install") {
+        for name in lsp
+            .keys()
+            .filter(|name| !matches!(name.as_str(), "install" | "install_root"))
+        {
             if !languages.contains(name) {
                 languages.push(name.clone());
             }
@@ -2209,6 +2222,39 @@ mod tests {
         let metadata = std::fs::metadata(&executable).unwrap();
 
         assert!(executable_file(&executable, &metadata, &[".exe".into()]));
+    }
+
+    #[test]
+    fn lsp_install_root_round_trips_in_user_settings() {
+        use crate::panes::settings::storage::FileKind;
+        let text = "# keep\n[lsp]\ninstall = 'ask'\n[lsp.rust]\nenabled = false\n";
+        let mut form = Form::new(text);
+        let path = if cfg!(windows) {
+            r"D:\开发 Tools\LSP"
+        } else {
+            "/opt/开发 Tools/LSP"
+        };
+        assert!(form.select("lsp.install_root"));
+        form.handle_key(&KeyCode::Enter.into());
+        form.paste(path);
+        let Outcome::Change(set, _) = form.handle_key(&KeyCode::Enter.into()) else {
+            panic!("expected root edit")
+        };
+        let edited = apply(text, &set).unwrap();
+        FileKind::Config.validate(&edited).unwrap();
+        assert!(edited.contains("# keep") && edited.contains("enabled = false"));
+        let mut form = Form::new(&edited);
+        assert!(form.select("lsp.install_root"));
+        assert_eq!(form.selected_field().unwrap().value.as_deref(), Some(path));
+        let Outcome::Change(reset, _) = form.handle_key(&KeyCode::Delete.into()) else {
+            panic!("expected reset")
+        };
+        let cleared = apply(&edited, &reset).unwrap();
+        FileKind::Config.validate(&cleared).unwrap();
+        assert!(!cleared.contains("install_root"));
+        assert!(FileKind::Config
+            .validate("[lsp]\ninstall_root = '../workspace'")
+            .is_err());
     }
 
     #[test]

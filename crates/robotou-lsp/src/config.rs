@@ -113,6 +113,10 @@ impl LspConfig {
             };
         }
         for (language, value) in lsp {
+            if language == "install_root" {
+                crate::install::configured(Some(value))?;
+                continue;
+            }
             if language == "install" {
                 continue;
             }
@@ -348,6 +352,8 @@ mod tests {
         assert!(LspConfig::from_toml("[lsp.rust]\nenabled = \"yes\"").is_err());
         assert!(LspConfig::from_toml("[lsp.rust]\ninstall = \"yes\"").is_err());
         assert!(LspConfig::from_toml("[lsp]\ninstall = \"sometimes\"").is_err());
+        assert!(LspConfig::from_toml("[lsp]\ninstall_root = ''").is_ok());
+        assert!(LspConfig::from_toml("[lsp]\ninstall_root = '../unsafe'").is_err());
         assert!(LspConfig::from_toml("lsp = 3").is_err());
         assert!(LspConfig::from_toml("not = [valid").is_err());
         assert!(LspConfig::from_toml("").is_ok());
