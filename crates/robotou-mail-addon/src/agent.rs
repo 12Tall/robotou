@@ -2859,9 +2859,7 @@ impl MailAgentSession {
                                     }),
                                 );
                             }
-                            self.discard_incomplete_tool_turn();
-                            self.push_notice("mutation_outcome_unknown".into(), &mut events);
-                            self.set_status(SessionStatus::Idle, &mut events);
+                            self.stop_after_unknown_mutation(&mut events);
                         } else {
                             self.discard_incomplete_tool_turn();
                             self.push_error("mail tool worker disconnected".into(), &mut events);
@@ -3238,6 +3236,50 @@ impl MailAgentSession {
         }
     }
 
+    fn stop_after_unknown_mutation(&mut self, events: &mut Vec<MailAgentEvent>) {
+        if self.generation_is_valid() {
+            // Tools run serially. Keep completed results, including a reported UNKNOWN.
+            // Only a disconnected worker leaves the dispatched mutation in Running.
+            for call in &mut self.pending_round {
+                let reason = match call.state {
+                    CallState::Completed { .. } => continue,
+                    CallState::Running { .. } => "mutation_outcome_unknown",
+                    _ => "skipped: not executed because a previous mutation outcome is unknown",
+                };
+                call.state = CallState::Completed {
+                    ok: false,
+                    content: reason.into(),
+                };
+            }
+            // Pair each ToolUse with a result, but never resume the provider automatically.
+            self.commit_tool_results();
+        } else {
+            self.discard_incomplete_tool_turn();
+        }
+        self.push_notice("mutation_outcome_unknown".into(), events);
+        self.set_status(SessionStatus::Idle, events);
+    }
+
+    fn commit_tool_results(&mut self) {
+        let blocks: Vec<Block> = self
+            .pending_round
+            .drain(..)
+            .map(|call| match call.state {
+                CallState::Completed { ok, content } => Block::ToolResult {
+                    tool_use_id: call.tool_use_id,
+                    content: truncate_result(&content),
+                    is_error: !ok,
+                },
+                _ => unreachable!("all calls completed"),
+            })
+            .collect();
+        self.messages.push(Message {
+            role: Role::User,
+            blocks,
+            provider_raw: None,
+        });
+    }
+
     fn advance_round(&mut self, events: &mut Vec<MailAgentEvent>) {
         let defs = mail_tool_defs();
         loop {
@@ -3247,23 +3289,7 @@ impl MailAgentSession {
                 .position(|c| !matches!(c.state, CallState::Completed { .. }));
             let Some(idx) = next_idx else {
                 // Every tool call of this round has a result: commit one User message and resume.
-                let blocks: Vec<Block> = self
-                    .pending_round
-                    .drain(..)
-                    .map(|call| match call.state {
-                        CallState::Completed { ok, content } => Block::ToolResult {
-                            tool_use_id: call.tool_use_id,
-                            content: truncate_result(&content),
-                            is_error: !ok,
-                        },
-                        _ => unreachable!("all calls completed"),
-                    })
-                    .collect();
-                self.messages.push(Message {
-                    role: Role::User,
-                    blocks,
-                    provider_raw: None,
-                });
+                self.commit_tool_results();
                 self.continuations += 1;
                 self.start_stream(events);
                 return;
@@ -3705,9 +3731,7 @@ impl MailAgentSession {
             summary: short,
         });
         if mutation_unknown {
-            self.discard_incomplete_tool_turn();
-            self.push_notice("mutation_outcome_unknown".into(), events);
-            self.set_status(SessionStatus::Idle, events);
+            self.stop_after_unknown_mutation(events);
             return;
         }
         self.advance_round(events);
@@ -3820,7 +3844,7 @@ fn validate_move_destination_named(
         return Ok(());
     }
     Err(format!(
-        "TARGET_SCOPE_REFUSED: move destination '{destination}' must be named unambiguously by the user in the current task."
+        "TARGET_SCOPE_REFUSED: move destination '{destination}' must be named unambiguously by the user in the current task. Ask the user to quote the full folder name."
     ))
 }
 
@@ -3840,19 +3864,123 @@ fn folder_occurrences(task: &str, name: &str) -> Vec<std::ops::Range<usize>> {
         .collect()
 }
 
+fn closing_quote(open: char) -> Option<char> {
+    match open {
+        '"' | '\'' | '`' => Some(open),
+        '‘' => Some('’'),
+        '“' => Some('”'),
+        '「' => Some('」'),
+        '『' => Some('』'),
+        _ => None,
+    }
+}
+
+// LIST may omit a longer name. Accept only a whole argument, either on its
+// own or immediately after an explicit move destination marker. Quoting
+// delimits the argument but does not make a source or a title a destination.
+fn complete_folder_argument(before: &str, after: &str) -> bool {
+    let mut leading = before.chars();
+    let mut trailing = after.chars();
+    let quoted = leading
+        .next_back()
+        .and_then(closing_quote)
+        .is_some_and(|close| trailing.next() == Some(close));
+    let (before, after) = if quoted {
+        (leading.as_str(), trailing.as_str())
+    } else {
+        (before, after)
+    };
+    let at_end = matches!(after.trim_end(), "" | "." | "!" | "?" | "。" | "！" | "？");
+    let prefix = before.trim_end();
+    if prefix.is_empty() {
+        return at_end;
+    }
+    let boundary =
+        after.starts_with(char::is_whitespace) || after.starts_with([',', '，', ';', '；']);
+    if !(at_end || quoted && boundary) {
+        return false;
+    }
+
+    // Ignore quoted titles and sources, but keep a placeholder so a quoted
+    // argument between a marker and the candidate cannot disappear.
+    let mut context = String::new();
+    let mut chars = prefix.chars();
+    while let Some(ch) = chars.next() {
+        // A possessive apostrophe must not hide the real destination marker
+        // between two names, as in "Bob's invoice to Ann's Ready to Archive".
+        if ch == '\'' && context.ends_with(char::is_alphanumeric) {
+            context.push(ch);
+        } else if let Some(close) = closing_quote(ch) {
+            if !chars.any(|c| c == close) {
+                return false;
+            }
+            context.push('_');
+        } else {
+            context.push(ch.to_ascii_lowercase());
+        }
+    }
+
+    is_move_destination_prefix(&context, quoted || prefix.len() < before.len())
+}
+
+// Only the first destination after the move verb counts. A later "to"
+// may belong to a name such as "Ready to Archive".
+fn is_move_destination_prefix(context: &str, separated: bool) -> bool {
+    const ZH_MOVE: [&str; 5] = ["移动到", "移动至", "移到", "移至", "移入"];
+    let chinese = ZH_MOVE
+        .iter()
+        .find_map(|marker| context.strip_suffix(marker));
+    let preceding = if let Some(rest) = chinese {
+        rest
+    } else {
+        let Some((rest, marker)) = context.rsplit_once(char::is_whitespace) else {
+            return false;
+        };
+        if !separated || !matches!(marker, "to" | "into") {
+            return false;
+        }
+        rest
+    };
+    if ZH_MOVE.iter().any(|marker| preceding.contains(marker)) {
+        return false;
+    }
+    let mut words = preceding.split_whitespace();
+    if !words.any(|word| word == "move") {
+        return chinese.is_some();
+    }
+    // Recognise the object of "move" rather than trying to enumerate all
+    // prepositions that could be followed by a longer folder name.
+    let args: Vec<_> = words.collect();
+    let qualifier = |word: &str| matches!(word, "from" | "after" | "past");
+    let object_len = args.iter().take_while(|word| !qualifier(word)).count();
+    let (object, qualifiers) = args.split_at(object_len);
+    let mail = |word: &str| matches!(word, "mail" | "email" | "emails" | "message" | "messages");
+    let determiner = |word: &str| {
+        matches!(
+            word,
+            "the" | "this" | "that" | "these" | "those" | "all" | "selected"
+        ) || word.ends_with("'s")
+    };
+    let known_object = match object {
+        [] => true,
+        ["this" | "that" | "it" | "these" | "those" | "them" | "all" | "everything" | "_"] => true,
+        [noun] => mail(noun),
+        [det, noun] | [det, "_", noun] => determiner(det) && mail(noun),
+        _ => false,
+    };
+    // Each source or ordering qualifier takes one word or a quoted span.
+    let qualifiers = qualifiers.strip_suffix(&["then"]).unwrap_or(qualifiers);
+    known_object
+        && qualifiers.chunks(2).all(|pair| {
+            matches!(pair, [key, value] if qualifier(key) && !matches!(*value, "to" | "into"))
+        })
+}
+
 fn task_names_folder(task: &str, destination: &MailFolderInfo, folders: &[MailFolderInfo]) -> bool {
     folder_occurrences(task, &destination.name)
         .into_iter()
         .any(|occurrence| {
-            let embedded_in_text = task[..occurrence.start]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_alphanumeric)
-                || task[occurrence.end..]
-                    .chars()
-                    .next()
-                    .is_some_and(char::is_alphanumeric);
-            if embedded_in_text {
+            if !complete_folder_argument(&task[..occurrence.start], &task[occurrence.end..]) {
                 return false;
             }
             !folders.iter().any(|folder| {
@@ -4854,6 +4982,7 @@ mod tests {
         details: HashMap<u32, MailMessageDetail>,
         mutations: Vec<MailMutation>,
         sent_copy_unknown: bool,
+        send_unknown: bool,
         search_candidate_limit: Option<usize>,
     }
 
@@ -4988,6 +5117,7 @@ mod tests {
                 details,
                 mutations: Vec::new(),
                 sent_copy_unknown: false,
+                send_unknown: false,
                 search_candidate_limit: None,
             }
         }
@@ -5079,6 +5209,9 @@ mod tests {
             let message = self
                 .execute_mutation(action)
                 .map_err(MailMutationError::Definite)?;
+            if self.send_unknown && matches!(action, MailMutation::SendMessage { .. }) {
+                return Err(MailMutationError::UnknownOutcome("lost receipt".into()));
+            }
             Ok(MailMutationSuccess {
                 message,
                 copy_outcome: (self.sent_copy_unknown
@@ -5254,6 +5387,105 @@ mod tests {
                 .is_err(),
                 "must not authorize Archive from {task:?}"
             );
+        }
+        // An incomplete LIST must not turn part of a different name into permission.
+        let archive_only = &folders[..2];
+        for task in [
+            "move this to ‘Old Archive’",
+            "move this to Old Archive",
+            "Ready to Archive",
+            "Put this in Ready to Archive",
+            "File this under Ready to Archive",
+            "Move Bob's invoice to Ann's Ready to Archive",
+            "Move Ann's stuff into Bob's Ready to Archive",
+            "把Bob's邮件移动到Ann's准备移至Archive",
+            "Move this inside Ready to Archive",
+            "Move this towards Ready to Archive",
+            "Move this within Ready to Archive",
+            "Move this 到 Ready to Archive",
+            "Move this 至 Ready to Archive",
+            "Move this to “Archive”/2026",
+            "Move this onto Ready to Archive",
+            "Move this to:Ready to Archive",
+            "Move this to “Ready” Archive",
+            "Move this to Ready to “Archive”",
+            "Move this toArchive",
+            "Move this to 移到Archive",
+            "移动到准备移至Archive",
+            "移入已转到Archive",
+            "放入项目至Archive",
+            "Move everything out of “Archive”",
+            "Move the 'Archive' newsletters back",
+            "把“Archive”里的邮件移回收件箱",
+            "从“Archive”移出",
+            "“Archive”里的邮件移回收件箱",
+            "Move this to Ready to Archive",
+            "Move this to To Archive",
+            "Move to Sort into Archive",
+            "移动到已转到Archive",
+            "移至项目至Archive",
+            "Move the 'Archive' newsletters to Old Archive",
+            "Move from “Archive” to “Old Archive”",
+            "move this to Archive 2026",
+            "move this to Archive>2026",
+            "move this to Projects/Archive",
+            "move this to Archive-old",
+            "move this to Archive.v2",
+            "移动到“Archive 旧”",
+        ] {
+            assert!(
+                validate_move_destination_named(
+                    "mail_move_messages",
+                    &input,
+                    Some("INBOX"),
+                    Some(task),
+                    archive_only,
+                )
+                .is_err(),
+                "must not authorize Archive from {task:?} with a partial LIST"
+            );
+        }
+        for task in [
+            "Archive",
+            "Move this into Archive",
+            "Move this to Archive.",
+            "Move from “Old Archive” to “Archive”",
+            "Move Bob's email to Archive",
+            "Move these messages from INBOX to Archive",
+            "Move all emails to Archive",
+            "Move the 'Back to school' email to Archive",
+            "Move the “Back to school” email to Archive",
+            "I want to move it to Archive",
+            "To be safe, move this to Archive",
+            "请把收到的邮件移动到Archive",
+            "至少把这封移动到Archive",
+            "甚至移动到Archive",
+            "Move to “Archive” to clean up the inbox",
+            "移动到“Archive”，收到后通知我",
+            "Move this to“Archive”",
+            "“Archive”",
+            "移至「Archive」",
+            "移入Archive",
+            "I want to move it to ‘Archive’",
+            "Move to \"Archive\" and stop",
+            "移动到“Archive”",
+            "移动到Archive。",
+        ] {
+            validate_move_destination_named(
+                "mail_move_messages",
+                &input,
+                Some("INBOX"),
+                Some(task),
+                archive_only,
+            )
+            .unwrap_or_else(|err| panic!("{task:?}: {err}"));
+        }
+        let ready = folder("Ready to Archive");
+        for task in [
+            "Move this to Ready to Archive",
+            "Move this to ‘Ready to Archive’",
+        ] {
+            assert!(task_names_folder(task, &ready, &folders));
         }
         let old_archive = json!({"from_folder": "INBOX", "to_folder": "Old Archive", "uids": [1]});
         validate_move_destination_named(
@@ -5650,6 +5882,96 @@ mod tests {
                 .iter()
                 .any(|b| matches!(b, Block::ToolResult { tool_use_id, is_error: false, .. } if tool_use_id == "call-1")));
         }
+    }
+
+    #[test]
+    fn unknown_mutation_stops_but_preserves_the_round_on_the_next_request() {
+        let provider = MockProvider::new(vec![
+            tool_turn(vec![
+                (
+                    "done",
+                    "mail_set_flags",
+                    json!({"folder": "INBOX", "uids": [101], "read": true}),
+                ),
+                (
+                    "uncertain",
+                    "mail_send_message",
+                    json!({"to": "you@example.com", "subject": "Hello", "body": "Test"}),
+                ),
+                ("later", "mail_list_accounts", json!({})),
+            ]),
+            FakeReply::text(&["Check Sent before taking further action."]),
+        ]);
+        let mut mock = MockMailBackend::sample();
+        mock.send_unknown = true;
+        let backend = Arc::new(Mutex::new(mock));
+        let mut session =
+            MailAgentSession::with_provider(test_config(), provider.clone(), backend.clone());
+        session.send_user_message("Mark as read and send").unwrap();
+        wait_settled(&mut session);
+        for id in ["done", "uncertain"] {
+            let action = session.pending_action().unwrap().clone();
+            assert_eq!(action.tool_use_id, id);
+            session.approve(&action.id).unwrap();
+            wait_settled(&mut session);
+        }
+        assert_eq!(*session.status(), SessionStatus::Idle);
+        assert_eq!(provider.requests().len(), 1, "no automatic continuation");
+        assert!(!session.items().iter().any(|item| matches!(item,
+            MailChatItem::ToolActivity { tool_use_id, .. } if tool_use_id == "later"
+        )));
+
+        session.send_user_message("What happened?").unwrap();
+        wait_settled(&mut session);
+        assert_eq!(backend.lock().unwrap().mutations.len(), 2, "no replay");
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        let messages = &requests[1].messages;
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1].role, Role::Assistant);
+        assert_eq!(messages[1].blocks.len(), 3);
+        assert_eq!(messages[2].role, Role::User);
+        assert!(matches!(messages[2].blocks.as_slice(), [
+            Block::ToolResult { tool_use_id: first, is_error: false, content: done },
+            Block::ToolResult { tool_use_id: second, is_error: true, content: unknown },
+            Block::ToolResult { tool_use_id: third, is_error: true, content: skipped },
+            Block::Text(text),
+        ] if first == "done" && done.contains("SetFlags")
+            && second == "uncertain" && unknown.contains("mutation_outcome_unknown: lost receipt")
+            && third == "later" && skipped.contains("skipped")
+            && text == "What happened?"));
+    }
+
+    #[test]
+    fn lost_mutation_worker_preserves_unknown_in_history() {
+        let provider = MockProvider::new(vec![tool_turn(vec![(
+            "first",
+            "mail_create_folder",
+            json!({"name": "Projects"}),
+        )])]);
+        let backend = Arc::new(Mutex::new(MockMailBackend::sample()));
+        let mut session = MailAgentSession::with_provider(test_config(), provider, backend);
+        session.send_user_message("Create Projects").unwrap();
+        wait_settled(&mut session);
+        let action = session.pending_action().unwrap().clone();
+        // Lose the result channel after dispatch, without a ToolDone message.
+        session.pending_round[0].state = CallState::Running {
+            action_id: Some(action.id.clone()),
+        };
+        session
+            .mutation_outcomes
+            .start(&action, MutationOutcomeCode::Pending);
+        session.status = SessionStatus::RunningTool {
+            tool_name: action.tool_name,
+        };
+        let (tx, rx) = mpsc::channel();
+        session.worker_rx = Some(rx);
+        drop(tx);
+        session.poll();
+        assert_eq!(*session.status(), SessionStatus::Idle);
+        assert!(matches!(session.messages.last().unwrap().blocks.as_slice(),
+            [Block::ToolResult { tool_use_id, is_error: true, content }]
+            if tool_use_id == "first" && content.contains("mutation_outcome_unknown")));
     }
 
     #[test]
@@ -6324,14 +6646,48 @@ mod tests {
 
     #[test]
     fn worker_channel_closure_after_mutation_submission_is_unknown() {
+        let endpoint =
+            robotou_mail::net::Server::new("127.0.0.1", 9, robotou_mail::net::Security::Plain);
+        let account = Account {
+            address: "me@example.com".into(),
+            display_name: String::new(),
+            login: "me@example.com".into(),
+            imap: endpoint.clone(),
+            smtp: endpoint,
+            auth: robotou_mail::Auth::Password {
+                password: zeroize::Zeroizing::new("pw".into()),
+            },
+        };
+        let (worker, accepted) = Worker::disconnect_after_submission();
+        let mut entry = WorkerAccount {
+            account,
+            worker,
+            folders: vec![],
+            uid_validities: HashMap::new(),
+            on_account_renewed: None,
+        };
+        let create = || Request::CreateFolder {
+            name: "Once".into(),
+        };
         assert!(matches!(
-            WorkerMailBackend::worker_channel_closed(true),
-            MailMutationError::UnknownOutcome(_)
+            WorkerMailBackend::request(&mut entry, create()),
+            Err(MailMutationError::UnknownOutcome(_))
         ));
+        assert!(
+            matches!(accepted.join().unwrap(), Request::CreateFolder { name } if name == "Once")
+        );
+        // Same request, but the queue is already closed: not submitted.
         assert!(matches!(
-            WorkerMailBackend::worker_channel_closed(false),
-            MailMutationError::Definite(_)
+            WorkerMailBackend::request(&mut entry, create()),
+            Err(MailMutationError::Definite(_))
         ));
+        let (worker, accepted) = Worker::disconnect_after_submission();
+        entry.worker = worker;
+        assert!(matches!(
+            WorkerMailBackend::request(&mut entry, Request::Folders),
+            Err(MailMutationError::Definite(_))
+        ));
+        assert!(matches!(accepted.join().unwrap(), Request::Folders));
     }
 
     #[test]
@@ -6537,29 +6893,45 @@ mod tests {
             )]),
             FakeReply::text(&["must not be requested after lock"]),
         ]);
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let backend: Arc<Mutex<dyn MailBackend>> = Arc::new(Mutex::new(CountingBackend {
-            inner: MockMailBackend::sample(),
-            calls: Arc::clone(&calls),
-        }));
+        let backend = Arc::new(Mutex::new(MockMailBackend::sample()));
         let keyring = Keyring::new();
         let generation = keyring.unlock(Unlocked {
             key: SealKey::new("queued completion", Cost::MIN).unwrap(),
             passphrase: zeroize::Zeroizing::new("queued completion".into()),
         });
-        let mut session = MailAgentSession::with_provider(test_config(), provider.clone(), backend);
+        let mut session =
+            MailAgentSession::with_provider(test_config(), provider.clone(), backend.clone());
         session.bind_generation(Arc::clone(&keyring), generation);
         session.set_context_hint(Some("me@example.com".into()), Some("INBOX".into()));
+        // poll() drains ready messages, including a fast read it just dispatched.
+        // Hold the backend until that poll returns so it cannot start a continuation.
+        let guard = backend.lock().unwrap();
         session.send_user_message("read").unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
-        while calls.load(Ordering::SeqCst) == 0 {
+        while !matches!(session.status(), SessionStatus::RunningTool { .. }) {
             session.poll();
-            assert!(Instant::now() < deadline, "read did not complete");
+            assert!(Instant::now() < deadline, "read did not start");
             thread::yield_now();
         }
-        thread::sleep(Duration::from_millis(20));
+        drop(guard);
+
+        // Queue the actual result for the first poll after lock, without guessing its timing.
+        let result = session
+            .worker_rx
+            .take()
+            .unwrap()
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("read did not complete");
+        assert!(
+            matches!(&result, WorkerMsg::ToolDone { tool_use_id, ok: true, .. } if tool_use_id == "read")
+        );
+        let (tx, rx) = mpsc::channel();
+        tx.send(result).unwrap();
+        session.worker_rx = Some(rx);
+        assert_eq!(provider.requests().len(), 1);
         keyring.lock();
-        session.poll();
+        assert!(session.poll().is_empty());
+        assert!(session.worker_rx.is_none());
         assert_eq!(provider.requests().len(), 1);
     }
 
@@ -6612,6 +6984,11 @@ mod tests {
         release_tx.send(()).unwrap();
         wait_settled(&mut session);
         assert_eq!(tracker.snapshot()[0].code, MutationOutcomeCode::Unknown);
+        assert!(!session
+            .messages
+            .iter()
+            .flat_map(|message| &message.blocks)
+            .any(|block| matches!(block, Block::ToolResult { .. })));
         let snapshot = session.snapshot();
         assert_eq!(
             snapshot.mutation_outcomes[0].code,

@@ -165,6 +165,25 @@ impl Imap {
         })
     }
 
+    // Apply a short read deadline only after the loopback greeting and login.
+    #[cfg(test)]
+    pub(super) fn test_session_with_deadline(
+        server: &Server,
+        timeout: std::time::Duration,
+    ) -> Self {
+        assert_eq!(server.host, "127.0.0.1");
+        let socket = net::tcp(server).unwrap();
+        let control = socket.try_clone().unwrap();
+        let mut client = imap::Client::new(Stream::Plain(socket));
+        client.read_greeting().unwrap();
+        let session = client.login("me@example.com", "pw").unwrap();
+        control.set_read_timeout(Some(timeout)).unwrap();
+        Self {
+            session,
+            selected: None,
+        }
+    }
+
     /// Every folder that can hold mail: the inbox first, then by role, then by name.
     pub fn folders(&mut self) -> Result<Vec<Folder>, MailError> {
         let names = self
@@ -469,7 +488,15 @@ impl Imap {
                     "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])",
                 )
                 .map_err(imap_err("FETCH"))?;
-            for item in summaries_from_fetches(&fetches) {
+            let summaries = summaries_from_fetches(&fetches);
+            if server_date_ordered {
+                // FETCH order is independent of SORT. Keep the exact order of the capped page.
+                let mut by_uid: std::collections::HashMap<_, _> =
+                    summaries.into_iter().map(|item| (item.uid, item)).collect();
+                results.extend(chunk.iter().filter_map(|uid| by_uid.remove(uid)));
+                continue;
+            }
+            for item in summaries {
                 let keep = if needs_local_filter {
                     matches_summary(&item, filter)
                 } else if filter.has_attachment {
@@ -484,7 +511,9 @@ impl Imap {
                     results.push(item);
                 }
             }
-            results.sort_by_key(|message| std::cmp::Reverse((message.date, message.uid)));
+            // REVERSE DATE does not reverse the implicit mailbox sequence tie-break
+            // (RFC 5256 §3). Within one mailbox UIDs increase in sequence order.
+            results.sort_by_key(|message| (std::cmp::Reverse(message.date), message.uid));
             results.truncate(limit as usize);
         }
         let approximate = !server_date_ordered && candidate_limit < uids.len();
@@ -1400,15 +1429,98 @@ mod tests {
         assert_eq!(total, 3);
         assert!(!approximate);
         assert_eq!(examined, 2);
+        // UID 2's INTERNALDATE is exactly UID 1's Date (2026-12-03 12:00 UTC).
+        // The tie keeps mailbox order and the undated message still displaces UID 3.
         assert_eq!(
-            found.iter().map(|message| message.uid).collect::<Vec<_>>(),
-            [2, 1]
+            found
+                .iter()
+                .map(|message| (message.uid, message.date))
+                .collect::<Vec<_>>(),
+            [(1, 1_796_299_200), (2, 1_796_299_200)]
         );
-        assert_eq!(found[0].date, 1_796_299_200);
         imap.logout();
         assert!(log.lock().unwrap().iter().any(|command| {
             command.starts_with("UID FETCH") && command.contains("INTERNALDATE")
         }));
+    }
+
+    #[test]
+    fn search_keeps_server_sort_order_when_fetched_headers_lack_dates() {
+        // The server can sort on information not present in a partial FETCH reply.
+        let (server, _) = fake_server(|command| {
+            let cmd = command.to_ascii_uppercase();
+            if cmd.starts_with("SELECT") {
+                vec!["* 3 EXISTS".into(), "* OK [UIDVALIDITY 5] ok".into()]
+            } else if cmd.starts_with("CAPABILITY") {
+                vec!["* CAPABILITY IMAP4rev1 SORT".into()]
+            } else if cmd.starts_with("UID SORT") {
+                vec!["* SORT 20 10 30".into()]
+            } else if cmd.starts_with("UID FETCH") && cmd.contains("HEADER") {
+                let header = "Subject: sorted\r\n\r\n";
+                [10, 20, 30].into_iter().enumerate().map(|(i, uid)| {
+                    format!("* {} FETCH (UID {uid} FLAGS () RFC822.SIZE 100 BODY[HEADER] {{{}}}\r\n{header})", i + 1, header.len())
+                }).collect()
+            } else {
+                vec![]
+            }
+        });
+        let mut imap = Imap::connect(&server, &password()).unwrap();
+        let filter = SearchFilter {
+            subject: Some("sorted".into()),
+            ..Default::default()
+        };
+        let (found, _, _, _, _) = imap.search("INBOX", &filter, 3).unwrap();
+        assert_eq!(
+            found.iter().map(|m| m.uid).collect::<Vec<_>>(),
+            [20, 10, 30]
+        );
+        imap.logout();
+    }
+
+    #[test]
+    fn search_ranks_epoch_invalid_dates_and_ties_consistently() {
+        use crate::testing::{stateful_imap, MockImapState};
+
+        for sort in [false, true] {
+            let mut initial = MockImapState::default();
+            if sort {
+                initial.capabilities.push_str(" SORT");
+            }
+            let inbox = initial.folder_mut("INBOX").unwrap();
+            for (date, internal) in [
+                ("01 Jan 1970 00:00:00 +0000", 1_900_000_000),
+                ("31 Feb 2026 00:00:00 +0000", 90),
+                ("01 Jan 1970 00:01:00 +0000", 10),
+                ("01 Jan 1970 00:02:00 +0000", 20),
+                ("01 Jan 1970 01:02:00 +0100", 30),
+            ] {
+                inbox.push_with_internal_date(
+                    &[],
+                    format!("Subject: ranking\r\nDate: {date}\r\n\r\nbody\r\n").into_bytes(),
+                    internal,
+                );
+            }
+            let (server, _, _) = stateful_imap(initial);
+            let mut imap = Imap::connect(&server, &password()).unwrap();
+            let filter = SearchFilter {
+                subject: Some("ranking".into()),
+                ..Default::default()
+            };
+            let expected = [(4, 120), (5, 120), (2, 90), (3, 60), (1, 0)];
+            for limit in [1, 5] {
+                let (found, total, _, approximate, examined) =
+                    imap.search("INBOX", &filter, limit).unwrap();
+                assert_eq!(total, 5);
+                assert!(!approximate);
+                assert_eq!(examined, if sort { limit } else { 5 });
+                assert_eq!(
+                    found.iter().map(|m| (m.uid, m.date)).collect::<Vec<_>>(),
+                    &expected[..limit as usize],
+                    "SORT={sort}, limit={limit}"
+                );
+            }
+            imap.logout();
+        }
     }
 
     #[test]

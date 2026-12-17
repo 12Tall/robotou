@@ -1847,12 +1847,8 @@ fn handle_search(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
                 messages.push(value);
             }
         }
-        messages.sort_by_key(|message| {
-            std::cmp::Reverse((
-                message["date"].as_i64().unwrap_or(0),
-                message["uid"].as_u64().unwrap_or(0),
-            ))
-        });
+        // UIDs are mailbox-local. Stable sorting preserves folder and server order on ties.
+        messages.sort_by_key(|message| std::cmp::Reverse(message["date"].as_i64().unwrap_or(0)));
         truncated |= messages.len() > limit as usize;
         messages.truncate(limit as usize);
         return HttpResponse::json(
@@ -4919,6 +4915,39 @@ mod tests {
         assert_eq!(data["scope"], "all");
         assert_eq!(data["messages"][0]["folder"], "Archive");
         assert_eq!(data["messages"][0]["uid_validity"], 1);
+    }
+
+    #[test]
+    fn all_folder_search_does_not_compare_uids_across_mailboxes_on_date_ties() {
+        let (server, mock) = start_test_server(vec![]);
+        {
+            let mut backend = mock.lock().unwrap();
+            for (folder, uid) in [("INBOX", 1), ("Archive", 900)] {
+                let messages = backend
+                    .messages
+                    .get_mut(&("me@example.com".into(), folder.into()))
+                    .unwrap();
+                messages.truncate(1);
+                messages[0].date = 123;
+                messages[0].subject = "tied".into();
+                messages[0].uid = uid;
+            }
+        }
+        let body = serde_json::to_vec(&json!({
+            "account": "me@example.com", "query": "tied", "scope": "all", "limit": 1
+        }))
+        .unwrap();
+        let response = raw_request(
+            server.addr(),
+            "POST",
+            "/api/search",
+            &[("X-Robotou-Token", server.token())],
+            Some(&body),
+        );
+        let data = response.json();
+        assert_eq!(data["total"], 2);
+        assert_eq!(data["messages"][0]["folder"], "INBOX");
+        assert_eq!(data["messages"][0]["uid"], 1);
     }
 
     #[test]

@@ -1037,20 +1037,21 @@ fn dispatch_stateful(
             .filter(|m| exprs.iter().all(|e| eval_search_key(e, m)))
             .map(|m| {
                 let header = split_header(&m.raw);
-                let sent_date = message::summary(m.uid, header, &[], m.raw.len() as u32).date;
-                (
-                    if sent_date == 0 {
-                        m.internal_date
-                    } else {
-                        sent_date
-                    },
+                let summary = message::summary_with_date_fallback(
                     m.uid,
-                )
+                    header,
+                    &[],
+                    m.raw.len() as u32,
+                    m.internal_date,
+                );
+                (summary.date, m.uid)
             })
             .collect();
-        matched.sort_by_key(|&(date, uid)| (date, uid));
+        // Stable sorting keeps mailbox sequence order for equal dates, even in reverse.
         if sort.to_ascii_uppercase().contains("REVERSE DATE") {
-            matched.reverse();
+            matched.sort_by_key(|&(date, _)| std::cmp::Reverse(date));
+        } else {
+            matched.sort_by_key(|&(date, _)| date);
         }
         let ids: Vec<String> = matched
             .into_iter()
@@ -1528,12 +1529,33 @@ pub fn fake_smtp_server_with_data_ack(
     accept: bool,
     acknowledge_data: bool,
 ) -> FakeSmtpServer {
+    let behavior = if acknowledge_data {
+        SmtpBehavior::Accept
+    } else {
+        SmtpBehavior::DropAfterData
+    };
+    scripted_smtp(auth, accept, behavior)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SmtpBehavior {
+    Accept,
+    #[cfg(test)]
+    DropOnRecipient,
+    DropAfterData,
+}
+
+pub(crate) fn scripted_smtp(
+    auth: &'static str,
+    accept: bool,
+    behavior: SmtpBehavior,
+) -> FakeSmtpServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let log = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&log);
     let runtime = ServerRuntime::spawn(listener, move |stream, cancellation| {
-        serve_fake_smtp_connection(stream, &seen, auth, accept, acknowledge_data, &cancellation);
+        serve_fake_smtp_connection(stream, &seen, auth, accept, behavior, &cancellation);
     });
     FakeSmtpServer {
         server: Server::new("127.0.0.1", port, Security::Plain),
@@ -1569,7 +1591,7 @@ fn serve_fake_smtp_connection(
     seen: &Mutex<Vec<String>>,
     auth: &str,
     accept: bool,
-    acknowledge_data: bool,
+    behavior: SmtpBehavior,
     cancellation: &TestCancellation,
 ) {
     let Ok(mut w) = s.try_clone() else { return };
@@ -1589,7 +1611,7 @@ fn serve_fake_smtp_connection(
         seen.lock().unwrap().push(line.clone());
         if in_data {
             if line == "." {
-                if !acknowledge_data {
+                if matches!(behavior, SmtpBehavior::DropAfterData) {
                     return;
                 }
                 in_data = false;
@@ -1614,6 +1636,10 @@ fn serve_fake_smtp_connection(
             continue;
         }
         let upper = line.to_ascii_uppercase();
+        #[cfg(test)]
+        if upper.starts_with("RCPT TO:") && matches!(behavior, SmtpBehavior::DropOnRecipient) {
+            return;
+        }
         if upper.starts_with("EHLO") {
             if !say("250-fake") || !say("250-SIZE 1000000") || !say(&format!("250 AUTH {auth}")) {
                 return;

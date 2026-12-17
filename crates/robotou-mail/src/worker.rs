@@ -167,6 +167,20 @@ impl Worker {
         Self { tx, rx }
     }
 
+    /// Accept one real queue submission, then drop the reply channel without acknowledging it.
+    #[cfg(feature = "testing")]
+    pub fn disconnect_after_submission() -> (Self, thread::JoinHandle<Request>) {
+        let (tx, requests) = channel::<QueuedRequest>();
+        let (replies, rx) = channel::<Reply>();
+        let handle = thread::spawn(move || {
+            let item = requests.recv().expect("test request submitted");
+            drop(requests);
+            drop(replies);
+            item.request
+        });
+        (Self { tx, rx }, handle)
+    }
+
     /// Queues an interactive `request`; false when the thread has ended.
     pub fn send(&self, request: Request) -> bool {
         self.tx
@@ -840,6 +854,62 @@ mod tests {
     }
 
     #[test]
+    fn create_timeout_and_malformed_completion_discard_session_without_replay() {
+        use crate::testing::{fake_imap_server, TestBarrier};
+        use std::time::Duration;
+
+        for timeout in [true, false] {
+            let release = TestBarrier::default();
+            let gate = release.clone();
+            let server = fake_imap_server(move |command| {
+                if !command.starts_with("CREATE ") {
+                    return vec![];
+                }
+                if timeout {
+                    // Leave the socket open until the client has classified the read timeout.
+                    gate.wait(Duration::from_secs(5));
+                    vec![]
+                } else {
+                    vec!["!GARBLED invalid completion".into()]
+                }
+            });
+            let mut state = State {
+                account: Account {
+                    address: "me@example.com".into(),
+                    display_name: String::new(),
+                    login: "me@example.com".into(),
+                    imap: server.server(),
+                    smtp: Server::new("127.0.0.1", 9, Security::Plain),
+                    auth: Auth::Password {
+                        password: Zeroizing::new("pw".into()),
+                    },
+                },
+                imap: timeout.then(|| {
+                    Imap::test_session_with_deadline(&server.server(), Duration::from_millis(250))
+                }),
+                replies: channel().0,
+            };
+            let reply = state.handle(Request::CreateFolder {
+                name: "Once".into(),
+            });
+            release.release();
+            assert_unknown(reply);
+            assert!(state.imap.is_none());
+            assert!(matches!(state.handle(Request::Folders), Reply::Folders(_)));
+            let log = server.log();
+            let log = log.lock().unwrap();
+            assert_eq!(
+                log.iter().filter(|cmd| cmd.starts_with("CREATE ")).count(),
+                1
+            );
+            assert_eq!(
+                log.iter().filter(|cmd| cmd.starts_with("LOGIN ")).count(),
+                2
+            );
+        }
+    }
+
+    #[test]
     fn safe_read_reconnects_after_a_lost_response() {
         use crate::testing::{stateful_imap_losing_responses, MockImapState};
 
@@ -1410,6 +1480,49 @@ mod tests {
             "the fake counts completed DATA transactions at the terminating dot"
         );
         assert_eq!(log.iter().filter(|line| line.as_str() == "DATA").count(), 1);
+    }
+
+    #[test]
+    fn smtp_disconnect_during_rcpt_is_definite_and_never_sends_data() {
+        use crate::testing::{scripted_smtp, SmtpBehavior};
+
+        let server = scripted_smtp("PLAIN", true, SmtpBehavior::DropOnRecipient);
+        let worker = Worker::spawn(Account {
+            address: "me@example.com".into(),
+            display_name: String::new(),
+            login: "me@example.com".into(),
+            imap: Server::new("127.0.0.1", 9, Security::Plain),
+            smtp: server.server(),
+            auth: Auth::Password {
+                password: Zeroizing::new("pw".into()),
+            },
+        });
+        assert!(worker.send(Request::Send {
+            draft: Draft {
+                to: "you@example.com".into(),
+                body: "not accepted".into(),
+                ..Draft::default()
+            },
+            sent: None,
+        }));
+        assert!(matches!(
+            worker
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Reply::Failed {
+                error: MailError::Smtp(_),
+                ..
+            }
+        ));
+        let log = server.log();
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log.iter()
+                .filter(|line| line.starts_with("RCPT TO:"))
+                .count(),
+            1
+        );
+        assert!(!log.iter().any(|line| line == "DATA" || line == "."));
     }
 
     #[test]
