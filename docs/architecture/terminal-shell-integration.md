@@ -166,6 +166,13 @@ follows the same failure/suspension path. Enter never executes the line. Tab and
 popup and are forwarded exactly once in loading, empty, error, and populated states. Popup values are
 never logged, persisted, put in history, or serialized with the pane.
 
+### Dormant bounded completion foundation
+
+Core and server contain checked completion values, explicit shell/native path mappings and native
+filesystem/clock seams, plus an immutable owning-shell context. Literal Bash parsing, collection,
+and caching have not landed. These APIs have no production caller: the popup still uses its existing
+merged providers and 300 ms policy, and host/Windows completion remains disabled.
+
 ## History service and storage
 
 One lazily started process-wide service thread owns all history disk IO. User control operations use

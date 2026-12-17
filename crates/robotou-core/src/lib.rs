@@ -36,6 +36,7 @@ pub mod ssh_config;
 pub mod ssh_hosts;
 pub mod suggest;
 pub mod tabstrip;
+pub mod terminal_completion;
 pub mod terminal_config;
 pub mod text_search;
 pub mod theme;
