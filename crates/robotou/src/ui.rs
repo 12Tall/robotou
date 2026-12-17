@@ -588,6 +588,11 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
     for descriptor in crate::addons::descriptors() {
         for launcher in descriptor.launchers {
             let enabled = crate::addons::is_enabled(descriptor.id.as_str());
+            // Optional planners are discoverable through the menu, slash commands
+            // and Settings without using space on the title bar until opted in.
+            if !enabled && matches!(descriptor.id.as_str(), "todo" | "calendar") {
+                continue;
+            }
             let open = app.addon_launcher_open(descriptor.id.as_str(), launcher.id.as_str());
             tabs.push((
                 format!(" {} {} ", descriptor.icon, tr(launcher.title)),

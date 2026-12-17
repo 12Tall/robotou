@@ -2903,6 +2903,7 @@ dependencies = [
  "robotou-term",
  "robotou-usb",
  "robotou-vault",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",

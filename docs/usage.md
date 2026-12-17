@@ -2094,6 +2094,23 @@ The browser does not run JavaScript, and its cookies are in-memory only.
 Agent web tools do not share browser cookies. Restored POST history entries are fetched using
 GET, without saved form data.
 
+## Local calendar
+
+Use `/calendar` (or `calendar.open`) to enable the optional local add-on. 1–4 show
+month, Monday-based week, day and the next 30 days as lists. Use ←/→ for
+adjacent periods, t for today, ↑/↓ to select, n to add, e to edit and x then
+y to delete. Edit/delete apply to the entire recurring series. Esc cancels.
+
+Enter `2027-01-04 09:30 +09:00 | Planning | weekly | 15`. The date/time and
+title are required. Omit the offset to use the local offset at that instant.
+Events retain that **fixed UTC offset**; repeats do not track DST rules. Use
+once, daily, weekly or monthly (missing days are skipped). The optional
+reminder is 0–1439 minutes before start; notifications run while enabled and
+robotou is running. Events are local, not connected to Outlook.
+When Todo is enabled its open due tasks appear read-only. Press r to refresh.
+The profile's `calendar/local.sqlite3` is local, not encrypted; turning the add-on
+off does not delete it.
+
 ## Plugins
 
 Use `plugin builtin` to choose a bundled add-on such as OTP and jump to its switch in Settings.

@@ -18,6 +18,7 @@ fn bundled_registry() -> Registry {
     robotou_otp_addon::register(&mut registry).expect("OTP is registered once");
     #[cfg(feature = "mail")]
     robotou_mail_addon::register(&mut registry).expect("Mail is registered once");
+    crate::personal::register::<crate::calendar::Calendar>(&mut registry);
     if let Some(base) = robotou_core::config::data_dir() {
         registry.set_data_root_base(base);
     }
@@ -70,7 +71,10 @@ pub fn enable_test_defaults() {
     for id in ids {
         let chosen = TEST_ENABLEMENT.with(|saved| saved.borrow().contains_key(&id));
         if !chosen {
-            set_runtime_enabled(&id, true).expect("test add-on default enables");
+            // Preserve legacy fixtures for OTP and Mail. New planners are opt-in,
+            // just as on a fresh profile; never poll a real calendar in app tests.
+            set_runtime_enabled(&id, !matches!(id.as_str(), "todo" | "calendar"))
+                .expect("test add-on defaults");
         }
     }
 }

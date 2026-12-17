@@ -435,6 +435,7 @@ pub struct App {
     pub hidden_docks: Vec<DockKind>,
     /// The git branch for the status row, asked for in the background.
     pub git_badge: crate::statusbar::GitPoll,
+    reminders: crate::calendar::Reminders,
     /// Target-host telemetry for Row 2 of the status bar, polled in the background.
     pub metrics: crate::host_metrics::MetricsPoll,
     /// The column each menu word of the top row starts at, for opening its menu there.
@@ -622,6 +623,7 @@ impl App {
             palette_symbols: None,
             hidden_docks: Vec::new(),
             git_badge: crate::statusbar::GitPoll::default(),
+            reminders: Default::default(),
             metrics: crate::host_metrics::MetricsPoll::default(),
             status_targets: Vec::new(),
             menu_words: Vec::new(),
@@ -1307,6 +1309,10 @@ impl App {
     pub fn tick(&mut self) -> bool {
         self.refresh_replace_open_epochs();
         let mut dirty = self.poll_git_badge();
+        if let Some(message) = self.reminders.poll() {
+            self.notify(message);
+            dirty = true;
+        }
         dirty |= self.poll_properties();
         dirty |= self.poll_host_metrics();
         dirty |= self.poll_plugins();
@@ -3098,7 +3104,18 @@ impl App {
                 }
                 crate::addons::configure(text).map_err(anyhow::Error::msg)?;
                 for (id, enabled) in before {
-                    if !enabled && crate::addons::is_enabled(&id) {
+                    if enabled
+                        && matches!(id.as_str(), "todo" | "calendar")
+                        && crate::addons::explicit_choice(text, &id).map_err(anyhow::Error::msg)?
+                            == Some(false)
+                    {
+                        if self.modal.is_some_and(|l| l.label() == id) {
+                            self.close_modal();
+                        }
+                        crate::addons::set_runtime_enabled(&id, false)
+                            .map_err(anyhow::Error::msg)?;
+                        self.reconcile_addon_panes(&id);
+                    } else if !enabled && crate::addons::is_enabled(&id) {
                         self.reconcile_addon_panes(&id);
                     }
                 }

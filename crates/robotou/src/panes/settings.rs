@@ -193,7 +193,8 @@ impl SettingsPane {
         if updated != text {
             document.save(&updated)?;
             self.restart_required |= change.addon().is_none()
-                || (change.addon() != Some("otp") && change.addon_enabled() == Some(false));
+                || (!matches!(change.addon(), Some("otp" | "todo" | "calendar"))
+                    && change.addon_enabled() == Some(false));
         }
         if self
             .document
@@ -214,6 +215,7 @@ impl SettingsPane {
         };
         self.message = match &change {
             _ if change.addon() == Some("otp") && change.addon_enabled() == Some(false) => t!("OTP disabled. The vault is unchanged."),
+            _ if matches!(change.addon(),Some("todo"|"calendar")) => t!("Saved {name}.", name = display_name),
             _ if change.addon_enabled() == Some(false) => t!(
                 "Saved {name}. Restart robotou to turn this add-on off; running panes and services are unchanged.",
                 name = display_name
