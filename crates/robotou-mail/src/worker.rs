@@ -885,7 +885,9 @@ mod tests {
                     },
                 },
                 imap: timeout.then(|| {
-                    Imap::test_session_with_deadline(&server.server(), Duration::from_millis(250))
+                    // Allow time for the loopback greeting and login, but expire
+                    // well before the server's five-second CREATE gate opens.
+                    Imap::test_session_with_deadline(&server.server(), Duration::from_secs(1))
                 }),
                 replies: channel().0,
             };

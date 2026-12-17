@@ -165,7 +165,8 @@ impl Imap {
         })
     }
 
-    // Apply a short read deadline only after the loopback greeting and login.
+    // Set the deadline on the actual reader. Changing a cloned handle's
+    // timeout after login did not bound the CREATE read on Windows.
     #[cfg(test)]
     pub(super) fn test_session_with_deadline(
         server: &Server,
@@ -173,11 +174,10 @@ impl Imap {
     ) -> Self {
         assert_eq!(server.host, "127.0.0.1");
         let socket = net::tcp(server).unwrap();
-        let control = socket.try_clone().unwrap();
+        socket.set_read_timeout(Some(timeout)).unwrap();
         let mut client = imap::Client::new(Stream::Plain(socket));
         client.read_greeting().unwrap();
         let session = client.login("me@example.com", "pw").unwrap();
-        control.set_read_timeout(Some(timeout)).unwrap();
         Self {
             session,
             selected: None,
