@@ -95,14 +95,14 @@ fn hidden_completion_offers_remote_profiles_and_preserves_a_typed_user() {
 #[test]
 fn system_locale_is_the_fallback_and_a_timely_config_overrides_it() {
     let temp = tempfile::tempdir().unwrap();
-    let japanese = complete_with(
+    let fallback = complete_with(
         temp.path(),
         temp.path(),
         1,
         &["server", ""],
         &[("LC_ALL", "ja_JP.UTF-8"), ("LANG", "ja_JP.UTF-8")],
     );
-    assert!(japanese.contains("サーバーを実行"), "{japanese}");
+    assert!(fallback.contains("run the server"), "{fallback}");
 
     let config = temp.path().join("config/config.toml");
     std::fs::write(&config, "[ui]\nlanguage='zh-CN'\n").unwrap();
@@ -114,6 +114,16 @@ fn system_locale_is_the_fallback_and_a_timely_config_overrides_it() {
         &[("LC_ALL", "ja_JP.UTF-8"), ("LANG", "ja_JP.UTF-8")],
     );
     assert!(chinese.contains("运行服务器"), "{chinese}");
+
+    std::fs::write(&config, "[ui]\nlanguage='ja'\n").unwrap();
+    let legacy = complete_with(
+        temp.path(),
+        temp.path(),
+        1,
+        &["server", ""],
+        &[("LC_ALL", "zh_CN.UTF-8")],
+    );
+    assert!(legacy.contains("run the server"), "{legacy}");
 }
 
 #[test]
@@ -129,7 +139,7 @@ fn missing_directory_and_oversized_configs_fall_back_without_losing_static_candi
         &["-"],
         &[("LC_ALL", "ja_JP.UTF-8")],
     );
-    assert!(missing.contains("--help\tヘルプを表示"), "{missing}");
+    assert!(missing.contains("--help\tshow help"), "{missing}");
 
     std::fs::remove_dir(&config).unwrap();
     std::fs::write(&config, vec![b'x'; 64 * 1024 + 1]).unwrap();
@@ -140,7 +150,7 @@ fn missing_directory_and_oversized_configs_fall_back_without_losing_static_candi
         &["-"],
         &[("LC_ALL", "ja_JP.UTF-8")],
     );
-    assert!(oversized.contains("--help\tヘルプを表示"), "{oversized}");
+    assert!(oversized.contains("--help\tshow help"), "{oversized}");
 }
 
 #[test]

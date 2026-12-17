@@ -122,7 +122,7 @@ mod tests {
 
     #[test]
     fn dictionary_is_restricted_and_complete() {
-        for language in [Lang::En, Lang::ZhCn, Lang::Ja] {
+        for language in Lang::ALL {
             let dictionary = dictionary(language);
             assert_eq!(dictionary.len(), KEYS.len());
             assert!(KEYS.iter().all(|key| dictionary.contains_key(key)));

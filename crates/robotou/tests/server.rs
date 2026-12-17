@@ -1129,6 +1129,28 @@ fn kept_pane(state: Option<&serde_json::Value>, root: &Path) -> robotou_term::Te
 }
 
 #[cfg(unix)]
+fn real_bash_home(root: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = root.join("home");
+    let data = home.join("data");
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir(root.join("tmp")).unwrap();
+    for dir in [&home, &data] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    // These tests compare a single row and the popup to the right of the caret.
+    // A prompt containing a long TMPDIR can wrap the command or clip the popup.
+    std::fs::write(
+        home.join(".bashrc"),
+        b"PS1='test> '\nHISTFILE=\"$HOME/.bash_history\"\n",
+    )
+    .unwrap();
+    home
+}
+
+#[cfg(unix)]
 #[test]
 #[ignore = "starts real Bash in a PTY; run explicitly"]
 fn real_bash_pane_draws_and_accepts_a_history_suggestion() {
@@ -1145,15 +1167,8 @@ fn real_bash_pane_draws_and_accepts_a_history_suggestion() {
             .tempdir_in(std::env::temp_dir())
             .unwrap();
         let workspace = owner.path().join("workspace");
-        let home = owner.path().join("home");
+        let home = real_bash_home(owner.path());
         std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::create_dir_all(home.join("data")).unwrap();
-        std::fs::create_dir_all(owner.path().join("tmp")).unwrap();
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(home.join("data"), std::fs::Permissions::from_mode(0o700))
-            .unwrap();
         let status = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",
@@ -1169,6 +1184,9 @@ fn real_bash_pane_draws_and_accepts_a_history_suggestion() {
             .env("TMPDIR", owner.path().join("tmp"))
             .status()
             .unwrap();
+        owner
+            .close()
+            .expect("remove the isolated Bash home and history");
         assert!(status.success(), "isolated real-Bash pane test failed");
         return;
     }
@@ -1359,16 +1377,9 @@ fn real_bash_ctrl_space_completes_a_path_without_running_it() {
             .tempdir_in(std::env::temp_dir())
             .unwrap();
         let workspace = owner.path().join("workspace");
-        let home = owner.path().join("home");
+        let home = real_bash_home(owner.path());
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::write(workspace.join("with space.txt"), "popup-ok\n").unwrap();
-        std::fs::create_dir_all(home.join("data")).unwrap();
-        std::fs::create_dir_all(owner.path().join("tmp")).unwrap();
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(home.join("data"), std::fs::Permissions::from_mode(0o700))
-            .unwrap();
         let status = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",
@@ -1384,6 +1395,9 @@ fn real_bash_ctrl_space_completes_a_path_without_running_it() {
             .env("TMPDIR", owner.path().join("tmp"))
             .status()
             .unwrap();
+        owner
+            .close()
+            .expect("remove the isolated Bash home and history");
         assert!(status.success(), "isolated real-Bash popup test failed");
         return;
     }

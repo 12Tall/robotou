@@ -1,6 +1,6 @@
 use crate::{
-    BusId, Clock, CommandOutput, CommandRunner, Privilege, RealClock, RunningCommand,
-    SystemCommand, UsbError, UsbErrorKind,
+    BusId, Clock, CommandOutput, CommandRunner, CommandSettlement, Privilege, RealClock,
+    RunningCommand, SystemCommand, UsbError, UsbErrorKind, WorkerIdentity,
 };
 use std::fs;
 use std::io::Read;
@@ -75,6 +75,16 @@ impl SystemToolPaths {
 
     pub(crate) fn sudo(&self) -> &Path {
         &self.sudo
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn usbip(&self) -> &Path {
+        &self.usbip
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn modprobe(&self) -> &Path {
+        &self.modprobe
     }
 
     #[cfg(test)]
@@ -608,6 +618,7 @@ impl CommandRunner for LinuxCommandRunner {
             stdout_nonblocking: false,
             stderr_nonblocking: false,
             pipe_uncertainty: false,
+            settlement: CommandSettlement::Running,
             #[cfg(test)]
             trigger: self.trigger.clone(),
             #[cfg(test)]
@@ -658,6 +669,7 @@ struct LinuxRunningCommand {
     stdout_nonblocking: bool,
     stderr_nonblocking: bool,
     pipe_uncertainty: bool,
+    settlement: CommandSettlement,
     #[cfg(test)]
     trigger: Option<Arc<TestTrigger>>,
     #[cfg(test)]
@@ -685,6 +697,7 @@ impl LinuxRunningCommand {
         };
         let mut scratch = [0_u8; 4096];
         let mut budget: usize = 64 * 1024;
+        let mut retention_room = limit;
         while budget > 0 {
             match reader.read(&mut scratch) {
                 Ok(0) => {
@@ -693,8 +706,9 @@ impl LinuxRunningCommand {
                 }
                 Ok(read) => {
                     budget = budget.saturating_sub(read);
-                    let room = limit.saturating_sub(kept.len());
-                    kept.extend_from_slice(&scratch[..read.min(room)]);
+                    let retained = read.min(retention_room);
+                    kept.extend_from_slice(&scratch[..retained]);
+                    retention_room = retention_room.saturating_sub(retained);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
@@ -772,11 +786,13 @@ impl LinuxRunningCommand {
                 if let Some(status) = status {
                     self.settled = true;
                     if self.pipe_uncertainty {
+                        self.settlement = CommandSettlement::Unsettled;
                         return Err(UsbError::new(
                             UsbErrorKind::Unsettled,
                             "command output pipes were not proven nonblocking and closed",
                         ));
                     }
+                    self.settlement = CommandSettlement::ReapedAndDrained;
                     if let Some(error) = terminal {
                         return Err(error);
                     }
@@ -792,6 +808,7 @@ impl LinuxRunningCommand {
                     let _ = self.handoff();
                 }
                 self.settled = true;
+                self.settlement = CommandSettlement::Unsettled;
                 return Err(UsbError::new(
                     UsbErrorKind::Unsettled,
                     "command ownership or output pipes did not settle before the deadline",
@@ -855,8 +872,13 @@ impl LinuxRunningCommand {
             }
             if let Some(fd) = stdout_fd {
                 if fds.iter().any(|poll| poll.fd == fd && poll.revents != 0) {
+                    let remaining = self.limit.saturating_sub(
+                        self.stdout_bytes
+                            .len()
+                            .saturating_add(self.stderr_bytes.len()),
+                    );
                     if let Err(error) =
-                        Self::read_pipe(&mut self.stdout, &mut self.stdout_bytes, self.limit)
+                        Self::read_pipe(&mut self.stdout, &mut self.stdout_bytes, remaining)
                     {
                         terminal.get_or_insert(error);
                     }
@@ -864,8 +886,13 @@ impl LinuxRunningCommand {
             }
             if let Some(fd) = stderr_fd {
                 if fds.iter().any(|poll| poll.fd == fd && poll.revents != 0) {
+                    let remaining = self.limit.saturating_sub(
+                        self.stdout_bytes
+                            .len()
+                            .saturating_add(self.stderr_bytes.len()),
+                    );
                     if let Err(error) =
-                        Self::read_pipe(&mut self.stderr, &mut self.stderr_bytes, self.limit)
+                        Self::read_pipe(&mut self.stderr, &mut self.stderr_bytes, remaining)
                     {
                         terminal.get_or_insert(error);
                     }
@@ -884,6 +911,14 @@ impl LinuxRunningCommand {
 }
 
 impl RunningCommand for LinuxRunningCommand {
+    fn identity(&self) -> Option<WorkerIdentity> {
+        self.managed.identity()
+    }
+
+    fn settlement(&self) -> CommandSettlement {
+        self.settlement
+    }
+
     fn wait(&mut self) -> Result<CommandOutput, UsbError> {
         if self.waited {
             return Err(UsbError::new(
@@ -1284,15 +1319,209 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_output_cap_is_shared_across_both_pipes() {
+        let fixture = super::super::process::ProcessFixture::new();
+        let root = fixture.tempdir();
+        let program = root.as_path().join("both-pipes");
+        executable(
+            &program,
+            "#!/bin/sh\ni=0; while [ $i -lt 20000 ]; do printf o; printf e >&2; i=$((i+1)); done\n",
+        );
+        let runner = LinuxCommandRunner::for_test(&program, &fixture);
+        let mut running = runner
+            .spawn(&SystemCommand {
+                program: program.to_string_lossy().into_owned(),
+                args: vec![],
+                privilege: Privilege::RootHelper,
+                timeout: Duration::from_secs(5),
+                output_limit: usize::MAX,
+            })
+            .unwrap();
+        let identity = running
+            .identity()
+            .expect("runner exposes owned worker identity");
+        assert!(identity.pid > 0);
+        assert_eq!(identity.start_time_ticks, 424_242);
+        assert_eq!(running.settlement(), CommandSettlement::Running);
+        let output = running.wait().unwrap();
+        assert_eq!(output.stdout.len() + output.stderr.len(), TOOL_OUTPUT_LIMIT);
+        assert_eq!(running.identity(), Some(identity));
+        assert_eq!(running.settlement(), CommandSettlement::ReapedAndDrained);
+        let lifecycle = runner
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert!(lifecycle.iter().all(|event| match event {
+            super::super::process::LifecycleEvent::Signal(pid)
+            | super::super::process::LifecycleEvent::Reap(pid)
+            | super::super::process::LifecycleEvent::Handoff(pid)
+            | super::super::process::LifecycleEvent::WaitFailure(pid) => {
+                *pid == identity.pid as i32
+            }
+        }));
+        assert!(matches!(
+            lifecycle.last(),
+            Some(super::super::process::LifecycleEvent::Reap(pid))
+                if *pid == identity.pid as i32
+        ));
+        for limit in [7, 0] {
+            let output = runner
+                .run(&SystemCommand {
+                    program: program.to_string_lossy().into_owned(),
+                    args: vec![],
+                    privilege: Privilege::RootHelper,
+                    timeout: Duration::from_secs(5),
+                    output_limit: limit,
+                })
+                .unwrap();
+            assert_eq!(output.stdout.len() + output.stderr.len(), limit);
+        }
+    }
+
+    #[test]
+    fn unknown_identity_adds_no_signal_or_handoff_before_acknowledged_completion() {
+        let fixture = super::super::process::ProcessFixture::new();
+        let root = fixture.tempdir();
+        let program = root.as_path().join("identity-handoff");
+        let ready = root.as_path().join("ready");
+        let release = root.as_path().join("release");
+        let completed = root.as_path().join("completed");
+        fifo(&release);
+        executable(
+            &program,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nIFS= read -r _ < '{}'\nprintf done > '{}'\nexit 23\n",
+                ready.display(),
+                release.display(),
+                completed.display()
+            ),
+        );
+
+        let mut runner = LinuxCommandRunner::for_test(&program, &fixture);
+        let (context, signal_effects) = fixture.recorded_signal_context();
+        runner.process_context = context.with_identity_failure_after(ready.clone());
+        runner.lifecycle = runner.process_context.oracle.clone();
+        let mut running = runner
+            .spawn(&SystemCommand {
+                program: program.to_string_lossy().into_owned(),
+                args: vec![],
+                privilege: Privilege::RootHelper,
+                timeout: Duration::from_secs(5),
+                output_limit: 16,
+            })
+            .unwrap();
+
+        assert_eq!(running.identity(), None);
+        let pid = fs::read_to_string(&ready).unwrap().parse::<i32>().unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+        assert_eq!(signal_effects.count(), 0);
+        assert!(runner
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+
+        fixture.release_fifo(&release);
+        wait_ready(&fixture, &completed);
+        let output = running.wait().unwrap();
+        assert_eq!(output.status, 23);
+        assert_eq!(running.settlement(), CommandSettlement::ReapedAndDrained);
+        assert_eq!(signal_effects.count(), 1);
+        let lifecycle = runner
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert!(matches!(
+            lifecycle.as_slice(),
+            [
+                super::super::process::LifecycleEvent::Signal(event_pid),
+                super::super::process::LifecycleEvent::Reap(reap_pid)
+            ] if *event_pid == pid && *reap_pid == pid
+        ));
+    }
+
+    #[test]
+    fn malformed_and_error_process_identity_remain_unknown_after_runner_reap() {
+        fn run(
+            identity_result: Option<std::io::Result<Vec<u8>>>,
+        ) -> (
+            Option<WorkerIdentity>,
+            Vec<super::super::process::LifecycleEvent>,
+        ) {
+            let fixture = super::super::process::ProcessFixture::new();
+            let root = fixture.tempdir();
+            let program = root.as_path().join("identity-observation");
+            executable(
+                &program,
+                "#!/bin/sh\ni=0; while [ $i -lt 20000 ]; do printf o; printf e >&2; i=$((i+1)); done\n",
+            );
+            let mut runner = LinuxCommandRunner::for_test(&program, &fixture);
+            if let Some(identity_result) = identity_result {
+                runner.process_context = runner
+                    .process_context
+                    .clone()
+                    .with_identity_result(identity_result);
+                runner.lifecycle = runner.process_context.oracle.clone();
+            }
+            let mut running = runner
+                .spawn(&SystemCommand {
+                    program: program.to_string_lossy().into_owned(),
+                    args: vec![],
+                    privilege: Privilege::RootHelper,
+                    timeout: Duration::from_secs(5),
+                    output_limit: 16,
+                })
+                .unwrap();
+            let identity = running.identity();
+            let output = running.wait().unwrap();
+            assert_eq!(output.stdout.len() + output.stderr.len(), 16);
+            assert_eq!(running.identity(), identity);
+            assert_eq!(running.settlement(), CommandSettlement::ReapedAndDrained);
+            let lifecycle = runner
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            (identity, lifecycle)
+        }
+
+        fn event_kinds(events: &[super::super::process::LifecycleEvent]) -> Vec<&'static str> {
+            events
+                .iter()
+                .map(|event| match event {
+                    super::super::process::LifecycleEvent::Signal(_) => "signal",
+                    super::super::process::LifecycleEvent::Reap(_) => "reap",
+                    super::super::process::LifecycleEvent::Handoff(_) => "handoff",
+                    super::super::process::LifecycleEvent::WaitFailure(_) => "wait-failure",
+                })
+                .collect()
+        }
+
+        let (known, baseline) = run(None);
+        assert!(known.is_some());
+        for identity_result in [
+            Ok(b"malformed process stat".to_vec()),
+            Err(std::io::Error::from_raw_os_error(libc::EIO)),
+        ] {
+            let (identity, lifecycle) = run(Some(identity_result));
+            assert_eq!(identity, None);
+            assert_eq!(event_kinds(&lifecycle), event_kinds(&baseline));
+        }
+    }
+
+    #[test]
     fn version_ceiling_is_four_kib() {
         let fixture = super::super::process::ProcessFixture::new();
         let root = fixture.tempdir();
         let program = root.as_path().join("usbip");
         executable(
             &program,
-            "#!/bin/sh\ni=0; while [ $i -lt 10000 ]; do printf x; i=$((i+1)); done\n",
+            "#!/bin/sh\ni=0; while [ $i -lt 10000 ]; do printf x; printf y >&2; i=$((i+1)); done\n",
         );
-        let output = LinuxCommandRunner::for_test(&program, &fixture)
+        let runner = LinuxCommandRunner::for_test(&program, &fixture);
+        let output = runner
             .run(&SystemCommand {
                 program: program.to_string_lossy().into_owned(),
                 args: vec!["--version".into()],
@@ -1301,7 +1530,22 @@ mod tests {
                 output_limit: usize::MAX,
             })
             .unwrap();
-        assert_eq!(output.stdout.len(), VERSION_OUTPUT_LIMIT);
+        assert_eq!(
+            output.stdout.len() + output.stderr.len(),
+            VERSION_OUTPUT_LIMIT
+        );
+        for limit in [9, 0] {
+            let output = runner
+                .run(&SystemCommand {
+                    program: program.to_string_lossy().into_owned(),
+                    args: vec!["--version".into()],
+                    privilege: Privilege::User,
+                    timeout: Duration::from_secs(2),
+                    output_limit: limit,
+                })
+                .unwrap();
+            assert_eq!(output.stdout.len() + output.stderr.len(), limit);
+        }
     }
 
     fn fifo(path: &Path) {
@@ -1496,8 +1740,11 @@ mod tests {
         super::super::process::fail_next_group_signal();
         advance_cleanup_after_drain(&fixture, &runner, "signal-failure-cleanup-clock");
         runner.expire_for_test();
+        let identity = running.identity();
         let error = running.wait().unwrap_err();
         assert_eq!(error.kind, UsbErrorKind::Unsettled);
+        assert_eq!(running.identity(), identity);
+        assert_eq!(running.settlement(), CommandSettlement::Unsettled);
         fixture.release_fifo_or_terminated(&hold, || lock_is_released(&lock));
         assert_lock_released(&fixture, &lock);
     }

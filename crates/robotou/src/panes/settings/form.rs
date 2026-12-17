@@ -1303,12 +1303,7 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
         (
             "Appearance and language",
             vec![
-                (
-                    "ui",
-                    "language",
-                    choice(&["auto", "en", "zh-CN", "ja"]),
-                    "auto",
-                ),
+                ("ui", "language", choice(&["auto", "en", "zh-CN"]), "auto"),
                 ("ui", "hints", choice(&["smart", "always", "off"]), "smart"),
                 ("ui", "scrollbars", choice(&["auto", "off"]), "auto"),
                 ("ui", "tooltips", Control::Toggle, "true"),
@@ -1391,7 +1386,7 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
 /// What each fixed setting does.
 pub fn help_of(section: &str, key: &str) -> &'static str {
     match (section, key) {
-        ("ui", "language") => "Language of robotou's text: auto, en, zh-CN, ja",
+        ("ui", "language") => "Language of robotou's text: auto, en, zh-CN",
         ("terminal", "suggestions") => "Shell-confirmed terminal suggestions and command recording",
         ("terminal", "history_exclude") => "Command globs never kept in robotou terminal history",
         ("ui", "hints") => "Key hints row: smart (learns), always or off",
@@ -1464,6 +1459,11 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
                 control,
                 default,
                 value: set.map(|value| {
+                    if (section, key) == ("ui", "language") {
+                        if let Some(code) = value.as_str() {
+                            return robotou_core::i18n::normalize_setting(code).to_string();
+                        }
+                    }
                     if list_control {
                         value
                             .as_array()
@@ -1895,7 +1895,12 @@ mod tests {
     #[test]
     fn values_come_from_the_file_and_defaults_fill_the_rest() {
         let form = Form::new("[ui]\nlanguage = \"ja\"\n[files]\nicons = false\n");
-        assert_eq!(field(&form, "language").value.as_deref(), Some("ja"));
+        let language = field(&form, "language");
+        assert_eq!(language.value.as_deref(), Some("en"));
+        let Control::Choice(options) = &language.control else {
+            panic!()
+        };
+        assert_eq!(options, &["auto", "en", "zh-CN"]);
         assert!(!field(&form, "icons").on);
         let keep = field(&form, "keep_running");
         assert!(keep.value.is_none() && keep.on);
@@ -1928,21 +1933,16 @@ mod tests {
     fn addon_descriptor_field_label_is_translated_when_rendered() {
         let form = Form::new("[addons.mail]\nenabled = true\n");
         let mail = field(&form, "Mail");
-        for (lang, translated) in [
-            (robotou_core::i18n::Lang::ZhCn, "邮件"),
-            (robotou_core::i18n::Lang::Ja, "メール"),
-        ] {
-            robotou_core::i18n::with_lang(lang, || {
-                let line = field_line(mail, false, false, None, 80);
-                let rendered: String = line
-                    .spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect();
-                assert!(rendered.contains(translated), "{rendered}");
-                assert!(!rendered.contains(" Mail "), "{rendered}");
-            });
-        }
+        robotou_core::i18n::with_lang(robotou_core::i18n::Lang::ZhCn, || {
+            let line = field_line(mail, false, false, None, 80);
+            let rendered: String = line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            assert!(rendered.contains("邮件"), "{rendered}");
+            assert!(!rendered.contains(" Mail "), "{rendered}");
+        });
     }
 
     #[test]

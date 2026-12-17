@@ -55,7 +55,7 @@ jobs:
         run: |
           mkdir "$NAME"
           cp target/${{ matrix.target }}/release/robotou "$NAME/"
-          cp README.md README.zh-CN.md README.ja.md "$NAME/"
+          cp README.md README.zh-CN.md "$NAME/"
           mkdir -p "$NAME/assets/icon"
           cp assets/icon/robotou.png "$NAME/assets/icon/"
           tar czf "$NAME.tar.gz" "$NAME"
@@ -66,7 +66,7 @@ jobs:
         run: |
           New-Item -ItemType Directory $env:NAME | Out-Null
           Copy-Item target/${{ matrix.target }}/release/robotou.exe $env:NAME/
-          Copy-Item README.md, README.zh-CN.md, README.ja.md $env:NAME/
+          Copy-Item README.md, README.zh-CN.md $env:NAME/
           New-Item -ItemType Directory "$env:NAME/assets/icon" | Out-Null
           Copy-Item assets/icon/robotou.png "$env:NAME/assets/icon/"
           Compress-Archive -Path $env:NAME -DestinationPath "$env:NAME.zip"

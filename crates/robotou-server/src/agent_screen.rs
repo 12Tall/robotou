@@ -10,6 +10,7 @@ pub struct AgentScreen {
     saved: Option<Box<Screen>>,
     interactive: bool,
     marked: bool,
+    awaiting_prompt: bool,
 }
 
 impl AsMut<AgentScreen> for AgentScreen {
@@ -21,11 +22,12 @@ impl AsMut<AgentScreen> for AgentScreen {
 impl Callbacks for AgentScreen {
     fn unhandled_osc(&mut self, screen: &mut Screen, params: &[&[u8]]) {
         match params {
-            [b"777", b"robotou-agent-v1", kind @ (b"marked" | b"plain")]
+            [b"777", b"robotou-agent-v1", kind @ (b"marked" | b"plain" | b"returning")]
                 if self.saved.is_none() =>
             {
                 self.saved = Some(Box::new(screen.clone()));
                 self.marked = *kind == b"marked";
+                self.awaiting_prompt = *kind == b"returning";
                 self.interactive = true;
             }
             [b"133", b"B"] => self.prompt_column = Some(screen.cursor_position().1),
@@ -86,6 +88,7 @@ impl AgentScreen {
 
     fn finish(&mut self, screen: &mut Screen) {
         self.marked = false;
+        self.awaiting_prompt = false;
         self.prompt_column = None;
         let Some(mut saved) = self.saved.take() else {
             return;
@@ -100,9 +103,18 @@ impl AgentScreen {
         }
     }
 
-    fn modes(&mut self, screen: &mut Screen, was_pasting: bool, was_hidden: bool) {
+    fn modes(&mut self, screen: &mut Screen, was_pasting: bool, was_hidden: bool, was_alt: bool) {
         if screen.alternate_screen() {
+            if self.saved.is_some() {
+                self.interactive = true;
+            }
             return;
+        }
+        // Pi disables paste *inside* the alternate screen, then replays its UI
+        // onto the main screen. Without OSC 133, readline enabling paste is
+        // the first reliable boundary before the returning shell prompt.
+        if was_alt && self.saved.is_some() && !self.marked {
+            self.awaiting_prompt = !screen.bracketed_paste();
         }
         if self.saved.is_some()
             && ((!was_hidden && screen.hide_cursor())
@@ -193,11 +205,17 @@ pub(crate) fn snapshot(parser: &Parser<AgentScreen>, pane: bool) -> Vec<u8> {
         bytes.extend_from_slice(before.state_formatted().as_bytes());
         bytes.extend_from_slice(if agent.marked {
             b"\x1b]777;robotou-agent-v1;marked\x07"
+        } else if agent.awaiting_prompt {
+            b"\x1b]777;robotou-agent-v1;returning\x07"
         } else {
             b"\x1b]777;robotou-agent-v1;plain\x07"
         });
         // RIS resets the reconstructed display, not the callback checkpoint.
         bytes.extend_from_slice(b"\x1bc");
+        // state_formatted renders the visible grid but not the screen switch.
+        if parser.screen().alternate_screen() {
+            bytes.extend_from_slice(b"\x1b[?1049h");
+        }
     }
     bytes.extend_from_slice(parser.screen().state_formatted().as_bytes());
     bytes
@@ -208,10 +226,24 @@ pub fn process<C: Callbacks + AsMut<AgentScreen>>(parser: &mut Parser<C>, bytes:
     for chunk in bytes.split_inclusive(|b| matches!(b, b'h' | b'l')) {
         let paste = parser.screen().bracketed_paste();
         let hidden = parser.screen().hide_cursor();
+        let alt = parser.screen().alternate_screen();
         parser.process(chunk);
         let (screen, callbacks) = parser.screen_and_callbacks_mut();
-        if paste != screen.bracketed_paste() || hidden != screen.hide_cursor() {
-            callbacks.as_mut().modes(screen, paste, hidden);
+        if paste != screen.bracketed_paste()
+            || hidden != screen.hide_cursor()
+            || alt != screen.alternate_screen()
+        {
+            let agent = callbacks.as_mut();
+            agent.modes(screen, paste, hidden, alt);
+            if agent.awaiting_prompt
+                && !screen.alternate_screen()
+                && !paste
+                && screen.bracketed_paste()
+            {
+                agent.finish(screen);
+                // The checkpoint predates readline's mode change.
+                parser.process(b"\x1b[?2004h");
+            }
         }
     }
 }
@@ -308,6 +340,38 @@ mod tests {
                 "cut {cut}"
             );
             assert!(p.callbacks().saved.is_none());
+        }
+    }
+
+    #[test]
+    fn alternate_agent_replay_is_gone_at_the_first_shell_prompt() {
+        // Pi turns paste off on the alternate screen, then prints a copy of
+        // the UI on the main screen. Readline turns paste back on *before*
+        // drawing the prompt, not when the next command is accepted.
+        let launch = b"prior\r\n\x1b[?2004huser$ pi\r\n\x1b[?2004l\r";
+        let ui = b"\x1b[?1049h\x1b[?25l\x1b[?2004hagent";
+        let exit = b"\x1b[?25h\x1b[?2004l\x1b[?1049lreplay\r\n\x1b[?25l\x1b[?25h\x1b[?2004l";
+        let mut server = parser();
+        process(&mut server, launch);
+        process(&mut server, ui);
+        let mut during = parser();
+        process(&mut during, &snapshot(&server, true));
+        assert!(during.screen().contents().contains("agent"));
+        for byte in exit {
+            process(&mut server, &[*byte]);
+            process(&mut during, &[*byte]);
+        }
+        let mut returning = parser();
+        process(&mut returning, &snapshot(&server, true));
+        for mut p in [server, during, returning] {
+            for byte in b"\x1b[?2004huser$ " {
+                process(&mut p, &[*byte]);
+            }
+            assert_eq!(p.screen().contents(), "prior\nuser$ pi\nuser$ ");
+            assert!(p.screen().bracketed_paste());
+            assert!(p.callbacks().saved.is_none());
+            process(&mut p, b"echo ok\r\n\x1b[?2004lok\r\n");
+            assert!(p.screen().contents().contains("echo ok\nok"));
         }
     }
 

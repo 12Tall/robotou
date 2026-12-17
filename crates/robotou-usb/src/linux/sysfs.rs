@@ -15,6 +15,8 @@ const SERIAL_LIMIT: usize = 256;
 
 type ReadHook = dyn Fn(&Path) + Send + Sync;
 type FaultHook = dyn Fn(&Path) -> Option<i32> + Send + Sync;
+#[cfg(test)]
+pub(crate) type OpenEffectHook = dyn Fn(&Path, i32, bool) + Send + Sync;
 
 /// The approved fixed boot-id provider. Inventory itself remains confined to `/sys`.
 #[derive(Debug, Default)]
@@ -32,13 +34,15 @@ impl BootIdentity for SystemBootIdentity {
 /// Linux's read-only `/sys/bus/usb/devices` inventory.
 #[derive(Clone)]
 pub struct LinuxSysfs {
-    bus_root: PathBuf,
-    device_root: PathBuf,
-    sys_root: PathBuf,
+    pub(crate) bus_root: PathBuf,
+    pub(crate) device_root: PathBuf,
+    pub(crate) sys_root: PathBuf,
     boot: BootIdentityValue,
     read_hook: Option<Arc<ReadHook>>,
     lookup_hook: Option<Arc<ReadHook>>,
     read_fault_hook: Option<Arc<FaultHook>>,
+    #[cfg(test)]
+    open_effect_hook: Option<Arc<OpenEffectHook>>,
     root_hub_predicate: fn(&str) -> bool,
 }
 
@@ -52,6 +56,8 @@ impl LinuxSysfs {
             read_hook: None,
             lookup_hook: None,
             read_fault_hook: None,
+            #[cfg(test)]
+            open_effect_hook: None,
             root_hub_predicate: root_hub_name,
         }
     }
@@ -71,8 +77,16 @@ impl LinuxSysfs {
             read_hook: None,
             lookup_hook: None,
             read_fault_hook: None,
+            #[cfg(test)]
+            open_effect_hook: None,
             root_hub_predicate: root_hub_name,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_open_effect_hook(mut self, hook: Arc<OpenEffectHook>) -> Self {
+        self.open_effect_hook = Some(hook);
+        self
     }
 
     #[cfg(test)]
@@ -542,8 +556,8 @@ impl SysfsRead for LinuxSysfs {
 
 #[derive(Debug)]
 pub(crate) struct PinnedDevice {
-    directory: File,
-    relative: PathBuf,
+    pub(crate) directory: File,
+    pub(crate) relative: PathBuf,
     pub(crate) incarnation: DeviceIncarnation,
 }
 
@@ -751,14 +765,14 @@ fn read_attribute(
         hook(&display_path);
     }
     let name = CString::new(name).expect("fixed sysfs attribute name");
+    let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    #[cfg(test)]
+    if let Some(hook) = owner.open_effect_hook.as_ref() {
+        // Inventory validates the descriptor type only after this open.
+        hook(&display_path, flags, true);
+    }
     // SAFETY: directory is an owned directory fd; name is NUL-terminated; returned fd is owned.
-    let fd = unsafe {
-        libc::openat(
-            directory.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
-    };
+    let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
     if fd < 0 {
         let error = io::Error::last_os_error();
         return if error.kind() == io::ErrorKind::NotFound {

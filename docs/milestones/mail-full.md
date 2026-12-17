@@ -1,7 +1,7 @@
 # MAIL-FULL implementation milestone
 
 MAIL-FULL is delivered as 22 independently reviewable passes, each with its own tests in both
-UI surfaces (TUI and Web) and all three languages. Mail becomes robotou's first bundled, optional
+UI surfaces (TUI and Web) and both supported languages. Mail becomes robotou's first bundled, optional
 add-on (passes 01–03); features are then added to its shared service.
 
 Decisions taken with the user:

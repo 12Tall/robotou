@@ -131,6 +131,8 @@ pub struct InventoryEntry {
     pub eligibility: Eligibility,
     pub block_index: usize,
     pub directives: Vec<(String, Vec<u8>)>,
+    /// Source line for each item in `directives`, in the same order.
+    pub directive_lines: Vec<usize>,
 }
 
 impl std::fmt::Debug for InventoryEntry {
@@ -148,6 +150,7 @@ impl std::fmt::Debug for InventoryEntry {
             .field("eligibility", &self.eligibility)
             .field("block_index", &self.block_index)
             .field("directive_count", &self.directives.len())
+            .field("directive_line_count", &self.directive_lines.len())
             .field(
                 "directive_lengths",
                 &self
@@ -253,12 +256,110 @@ impl std::fmt::Debug for Snapshot {
 pub struct Inventory {
     pub main: Snapshot,
     pub document: RawDocument,
-    pub entries: Vec<InventoryEntry>,
+    pub(crate) entries: Vec<InventoryEntry>,
     pub diagnostics: Vec<Diagnostic>,
     pub complete: bool,
     pub add_allowed: bool,
     pub canonical_or_final: bool,
     pub dependencies: Vec<PathBuf>,
+}
+
+thread_local! {
+    static ENTRY_READ_COUNTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ENTRY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Inventory {
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The counted indexed immutable entry-read path available outside `robotou-core`.
+    ///
+    /// The public, hidden mutable APIs below are deliberately uncounted, so this counter is a
+    /// renderer-work observation rather than an absolute boundary around all entry access.
+    pub fn entry(&self, index: usize) -> Option<&InventoryEntry> {
+        ENTRY_READ_COUNTING.with(|enabled| {
+            if enabled.get() {
+                ENTRY_READS.with(|count| count.set(count.get().saturating_add(1)));
+            }
+        });
+        self.entries.get(index)
+    }
+
+    pub fn find_entry(
+        &self,
+        mut predicate: impl FnMut(&InventoryEntry) -> bool,
+    ) -> Option<&InventoryEntry> {
+        (0..self.entry_count())
+            .filter_map(|index| self.entry(index))
+            .find(|entry| predicate(entry))
+    }
+
+    pub fn any_entry(&self, predicate: impl FnMut(&InventoryEntry) -> bool) -> bool {
+        self.find_entry(predicate).is_some()
+    }
+
+    /// Uncounted mutable access for fixtures and owned-model transformations.
+    ///
+    /// `doc(hidden)` does not make this API test-only.
+    #[doc(hidden)]
+    pub fn entry_mut(&mut self, index: usize) -> Option<&mut InventoryEntry> {
+        self.entries.get_mut(index)
+    }
+
+    /// Uncounted mutable access; see [`Inventory::entry_mut`].
+    #[doc(hidden)]
+    pub fn for_each_entry_mut(&mut self, mut f: impl FnMut(&mut InventoryEntry)) {
+        for entry in &mut self.entries {
+            f(entry);
+        }
+    }
+
+    /// Uncounted mutable access; see [`Inventory::entry_mut`].
+    #[doc(hidden)]
+    pub fn find_entry_mut(
+        &mut self,
+        mut predicate: impl FnMut(&InventoryEntry) -> bool,
+    ) -> Option<&mut InventoryEntry> {
+        self.entries.iter_mut().find(|entry| predicate(entry))
+    }
+
+    /// Uncounted mutable access; see [`Inventory::entry_mut`].
+    #[doc(hidden)]
+    pub fn retain_entries(&mut self, predicate: impl FnMut(&InventoryEntry) -> bool) {
+        self.entries.retain(predicate);
+    }
+
+    /// Uncounted mutable access; see [`Inventory::entry_mut`].
+    #[doc(hidden)]
+    pub fn replace_entries(&mut self, entries: Vec<InventoryEntry>) {
+        self.entries = entries;
+    }
+
+    /// Uncounted mutable access; see [`Inventory::entry_mut`].
+    #[doc(hidden)]
+    pub fn clear_entries(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Begin counting calls through [`Inventory::entry`], not the mutable APIs above.
+    #[doc(hidden)]
+    pub fn begin_entry_read_count() {
+        ENTRY_READS.with(|count| count.set(0));
+        ENTRY_READ_COUNTING.with(|enabled| enabled.set(true));
+    }
+
+    /// End immutable indexed-read counting; mutable access remains outside this total.
+    #[doc(hidden)]
+    pub fn end_entry_read_count() -> usize {
+        ENTRY_READ_COUNTING.with(|enabled| enabled.set(false));
+        ENTRY_READS.with(std::cell::Cell::get)
+    }
 }
 
 impl std::fmt::Debug for Inventory {
@@ -733,6 +834,11 @@ impl Walker<'_> {
                     )
                 })
                 .collect();
+            let directive_lines = block
+                .directives
+                .iter()
+                .map(|&i| doc.lines[doc.directives[i].line].line_number)
+                .collect();
             self.entries.push(InventoryEntry {
                 id: EntryId {
                     generation: self.generation,
@@ -750,6 +856,7 @@ impl Walker<'_> {
                 eligibility,
                 block_index: bi,
                 directives,
+                directive_lines,
             });
             let scope = if block.kind == BlockKind::Global {
                 "global".to_string()

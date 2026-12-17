@@ -1,4 +1,5 @@
 use crate::{UsbError, UsbErrorKind};
+use std::io::Read as _;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,6 +17,70 @@ enum WaitOutcome {
     Reaped(i32),
 }
 
+trait ProcessIdentitySource: Send + Sync {
+    fn read_stat(&self, pid: i32) -> std::io::Result<Vec<u8>>;
+}
+
+struct RealProcessIdentitySource;
+
+impl ProcessIdentitySource for RealProcessIdentitySource {
+    fn read_stat(&self, pid: i32) -> std::io::Result<Vec<u8>> {
+        let file = std::fs::File::open(format!("/proc/{pid}/stat"))?;
+        read_bounded_process_stat(file)
+    }
+}
+
+fn read_bounded_process_stat(reader: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(PROCESS_STAT_LIMIT + 1);
+    reader
+        .take((PROCESS_STAT_LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+struct FixedProcessIdentitySource {
+    result: Mutex<Option<std::io::Result<Vec<u8>>>>,
+}
+
+#[cfg(test)]
+impl ProcessIdentitySource for FixedProcessIdentitySource {
+    fn read_stat(&self, pid: i32) -> std::io::Result<Vec<u8>> {
+        match self.result.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            Some(result) => result,
+            None => Ok(format!(
+                "{pid} (fixture child) S {} 424242 0\n",
+                vec!["0"; 18].join(" ")
+            )
+            .into_bytes()),
+        }
+    }
+}
+
+#[cfg(test)]
+struct AcknowledgedIdentityFailureSource {
+    ready: std::path::PathBuf,
+    state: Arc<FixtureState>,
+}
+
+#[cfg(test)]
+impl ProcessIdentitySource for AcknowledgedIdentityFailureSource {
+    fn read_stat(&self, _pid: i32) -> std::io::Result<Vec<u8>> {
+        if !self
+            .state
+            .wait_for(Duration::from_secs(60), || self.ready.exists())
+        {
+            self.state
+                .fail("identity fixture child did not acknowledge readiness");
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "identity fixture readiness timed out",
+            ));
+        }
+        Err(std::io::Error::from_raw_os_error(libc::EIO))
+    }
+}
+
 trait ProcessEffects: Send + Sync {
     fn cancel(&self) {}
     fn pidfd_open(&self, pid: i32) -> std::io::Result<OwnedFd>;
@@ -25,6 +90,54 @@ trait ProcessEffects: Send + Sync {
 }
 
 struct RealProcessEffects;
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct SignalEffectsOracle(Arc<Mutex<Vec<(i32, i32)>>>);
+
+#[cfg(test)]
+impl SignalEffectsOracle {
+    pub(crate) fn count(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+}
+
+#[cfg(test)]
+struct RecordingSignalEffects {
+    oracle: SignalEffectsOracle,
+}
+
+#[cfg(test)]
+impl ProcessEffects for RecordingSignalEffects {
+    fn pidfd_open(&self, pid: i32) -> std::io::Result<OwnedFd> {
+        RealProcessEffects.pidfd_open(pid)
+    }
+
+    fn pidfd_send_signal(&self, pidfd: RawFd, signal: i32) -> std::io::Result<()> {
+        self.oracle
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((pidfd, signal));
+        RealProcessEffects.pidfd_send_signal(pidfd, signal)
+    }
+
+    fn kill(&self, pid: i32, signal: i32) -> std::io::Result<()> {
+        self.oracle
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((pid, signal));
+        RealProcessEffects.kill(pid, signal)
+    }
+
+    fn waitid(&self, idtype: libc::idtype_t, id: libc::id_t) -> std::io::Result<WaitOutcome> {
+        RealProcessEffects.waitid(idtype, id)
+    }
+}
 
 impl ProcessEffects for RealProcessEffects {
     fn pidfd_open(&self, pid: i32) -> std::io::Result<OwnedFd> {
@@ -781,6 +894,19 @@ impl ProcessFixture {
         )
     }
 
+    pub(crate) fn recorded_signal_context(&self) -> (TestProcessContext, SignalEffectsOracle) {
+        let oracle = SignalEffectsOracle::default();
+        let context = TestProcessContext::with_fixture(
+            self.owner.clone(),
+            Arc::new(RecordingSignalEffects {
+                oracle: oracle.clone(),
+            }),
+            MAX_REAPER_CHILDREN,
+            Arc::new(crate::RealClock::default()),
+        );
+        (context, oracle)
+    }
+
     pub(crate) fn failing_pidfd_open_reap_context(
         &self,
         ready: std::path::PathBuf,
@@ -1229,6 +1355,7 @@ pub(crate) struct TestProcessContext {
     pub(crate) oracle: LifecycleOracle,
     fixture: Arc<FixtureOwner>,
     pub(crate) clock: Arc<dyn crate::Clock>,
+    identity_source: Arc<dyn ProcessIdentitySource>,
 }
 
 #[cfg(test)]
@@ -1260,7 +1387,25 @@ impl TestProcessContext {
             oracle: Arc::new(Mutex::new(Vec::new())),
             fixture,
             clock,
+            identity_source: Arc::new(FixedProcessIdentitySource {
+                result: Mutex::new(None),
+            }),
         }
+    }
+
+    pub(crate) fn with_identity_result(mut self, result: std::io::Result<Vec<u8>>) -> Self {
+        self.identity_source = Arc::new(FixedProcessIdentitySource {
+            result: Mutex::new(Some(result)),
+        });
+        self
+    }
+
+    pub(crate) fn with_identity_failure_after(mut self, ready: std::path::PathBuf) -> Self {
+        self.identity_source = Arc::new(AcknowledgedIdentityFailureSource {
+            ready,
+            state: self.fixture.state.clone(),
+        });
+        self
     }
 
     pub(crate) fn reserved(&self) -> usize {
@@ -1505,6 +1650,7 @@ pub(crate) struct SpawnAdmission {
     permit: Option<ReaperPermit>,
     reaper: Arc<Reaper>,
     clock: Arc<dyn crate::Clock>,
+    identity_source: Arc<dyn ProcessIdentitySource>,
     #[cfg(test)]
     oracle: Option<LifecycleOracle>,
     #[cfg(test)]
@@ -1516,6 +1662,7 @@ impl SpawnAdmission {
         Self::acquire_for(
             global_reaper()?,
             clock,
+            Arc::new(RealProcessIdentitySource),
             #[cfg(test)]
             None,
             #[cfg(test)]
@@ -1528,6 +1675,7 @@ impl SpawnAdmission {
         Self::acquire_for(
             context.reaper.clone(),
             context.clock.clone(),
+            context.identity_source.clone(),
             Some(context.oracle.clone()),
             Some(context.fixture.clone()),
         )
@@ -1536,6 +1684,7 @@ impl SpawnAdmission {
     fn acquire_for(
         reaper: Arc<Reaper>,
         clock: Arc<dyn crate::Clock>,
+        identity_source: Arc<dyn ProcessIdentitySource>,
         #[cfg(test)] oracle: Option<LifecycleOracle>,
         #[cfg(test)] fixture: Option<Arc<FixtureOwner>>,
     ) -> Result<Self, UsbError> {
@@ -1552,6 +1701,7 @@ impl SpawnAdmission {
             permit: Some(permit),
             reaper,
             clock,
+            identity_source,
             #[cfg(test)]
             oracle,
             #[cfg(test)]
@@ -1601,8 +1751,84 @@ impl Drop for UnregisteredChild {
     }
 }
 
+const PROCESS_STAT_LIMIT: usize = 4096;
+
+fn invalid_process_identity(message: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+}
+
+fn parse_process_start_time_ticks(bytes: &[u8], expected_pid: i32) -> std::io::Result<u64> {
+    if bytes.len() > PROCESS_STAT_LIMIT {
+        return Err(invalid_process_identity(
+            "child process identity is oversized",
+        ));
+    }
+    let open = bytes
+        .iter()
+        .position(|byte| *byte == b'(')
+        .ok_or_else(|| invalid_process_identity("child process identity is malformed"))?;
+    let pid = bytes[..open]
+        .strip_suffix(b" ")
+        .ok_or_else(|| invalid_process_identity("child process identity is malformed"))?;
+    if pid.is_empty()
+        || !pid.iter().all(u8::is_ascii_digit)
+        || std::str::from_utf8(pid)
+            .ok()
+            .and_then(|value| value.parse::<i32>().ok())
+            != Some(expected_pid)
+    {
+        return Err(invalid_process_identity(
+            "child process identity names the wrong process",
+        ));
+    }
+    let close = bytes
+        .iter()
+        .rposition(|byte| *byte == b')')
+        .filter(|close| *close > open)
+        .ok_or_else(|| invalid_process_identity("child process identity is malformed"))?;
+    let suffix = &bytes[close + 1..];
+    if suffix.len() < 3 || suffix[0] != b' ' || suffix[2] != b' ' {
+        return Err(invalid_process_identity(
+            "child process identity has invalid framing",
+        ));
+    }
+    let mut tokens = suffix[1..]
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|token| !token.is_empty());
+    let state = tokens
+        .next()
+        .ok_or_else(|| invalid_process_identity("child process identity is incomplete"))?;
+    if state.len() != 1
+        || !matches!(
+            state[0],
+            b'R' | b'S' | b'D' | b'T' | b't' | b'X' | b'Z' | b'P' | b'I'
+        )
+    {
+        return Err(invalid_process_identity(
+            "child process identity has an invalid state",
+        ));
+    }
+    let token = tokens
+        .nth(18)
+        .ok_or_else(|| invalid_process_identity("child process identity is incomplete"))?;
+    if token.is_empty() || !token.iter().all(u8::is_ascii_digit) {
+        return Err(invalid_process_identity(
+            "child process identity has an invalid start time",
+        ));
+    }
+    let value = std::str::from_utf8(token)
+        .ok()
+        .and_then(|text| text.parse::<u64>().ok())
+        .filter(|value| *value != 0)
+        .ok_or_else(|| {
+            invalid_process_identity("child process identity has an invalid start time")
+        })?;
+    Ok(value)
+}
+
 pub(crate) struct ManagedChild {
     child: Option<Child>,
+    identity: Option<crate::WorkerIdentity>,
     pgid: i32,
     pidfd: Option<OwnedFd>,
     permit: Option<ReaperPermit>,
@@ -1650,11 +1876,21 @@ impl ManagedChild {
             })
             .transpose()
             .map_err(|error| command_error("cannot register test child", error))?;
+        let start_time_ticks = admission
+            .identity_source
+            .read_stat(pid)
+            .and_then(|bytes| parse_process_start_time_ticks(&bytes, pid));
         #[cfg(test)]
         let child = cleanup_owner
             .as_mut()
             .expect("test child cleanup owner")
             .take();
+        let identity = start_time_ticks
+            .ok()
+            .map(|start_time_ticks| crate::WorkerIdentity {
+                pid: pid as u32,
+                start_time_ticks,
+            });
         let pidfd = match effects.pidfd_open(pid) {
             Ok(pidfd) => pidfd,
             Err(error) => {
@@ -1674,6 +1910,7 @@ impl ManagedChild {
         };
         Ok(Self {
             child: Some(child),
+            identity,
             pgid,
             pidfd: Some(pidfd),
             permit: Some(permit),
@@ -1686,6 +1923,10 @@ impl ManagedChild {
             #[cfg(test)]
             registration: Some(registration).flatten(),
         })
+    }
+
+    pub(crate) fn identity(&self) -> Option<crate::WorkerIdentity> {
+        self.identity
     }
 
     pub(crate) fn child_mut(&mut self) -> &mut Child {
@@ -2491,6 +2732,107 @@ mod tests {
 
     fn exited_child(fixture: &ProcessFixture) -> (Child, ProcessRegistration) {
         child_with_script(fixture, "exit 0")
+    }
+
+    #[test]
+    fn owned_process_stat_reader_consumes_at_most_limit_plus_one() {
+        struct CountingReader {
+            remaining: usize,
+            consumed: Arc<AtomicUsize>,
+        }
+
+        impl std::io::Read for CountingReader {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.remaining.min(bytes.len());
+                bytes[..count].fill(b'x');
+                self.remaining -= count;
+                self.consumed.fetch_add(count, Ordering::AcqRel);
+                Ok(count)
+            }
+        }
+
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let bytes = read_bounded_process_stat(CountingReader {
+            remaining: PROCESS_STAT_LIMIT * 2,
+            consumed: consumed.clone(),
+        })
+        .unwrap();
+        assert_eq!(bytes.len(), PROCESS_STAT_LIMIT + 1);
+        assert_eq!(consumed.load(Ordering::Acquire), PROCESS_STAT_LIMIT + 1);
+    }
+
+    #[test]
+    fn process_stat_parser_is_bounded_exact_and_shared() {
+        let bytes =
+            b"321 (name with ) parens) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 20\n";
+        assert_eq!(parse_process_start_time_ticks(bytes, 321).unwrap(), 987654);
+        for (malformed, expected_pid) in [
+            (b"missing close".as_slice(), 1),
+            (
+                b"1 (x S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 9".as_slice(),
+                1,
+            ),
+            (
+                b"2 (x) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 9".as_slice(),
+                1,
+            ),
+            (
+                b"1 (x) SS 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 9".as_slice(),
+                1,
+            ),
+            (b"1 (x) S 1 2".as_slice(), 1),
+            (
+                b"1 (x) Q 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 9".as_slice(),
+                1,
+            ),
+            (
+                b"1 (x)S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 9".as_slice(),
+                1,
+            ),
+            (
+                b"1 (x) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 nope".as_slice(),
+                1,
+            ),
+            (
+                b"1 (x) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 0".as_slice(),
+                1,
+            ),
+            (
+                b"1 (x) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 +9".as_slice(),
+                1,
+            ),
+        ] {
+            assert!(parse_process_start_time_ticks(malformed, expected_pid).is_err());
+        }
+        let mut oversized = b"1 (x) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 9".to_vec();
+        oversized.resize(PROCESS_STAT_LIMIT + 1, b' ');
+        assert!(parse_process_start_time_ticks(&oversized, 1).is_err());
+    }
+
+    #[test]
+    fn unavailable_proc_identity_does_not_change_pidfd_supervision() {
+        let fixture = ProcessFixture::new();
+        let context = fixture
+            .context()
+            .with_identity_result(Err(std::io::Error::from_raw_os_error(libc::EIO)));
+        let (child, _registration) = exited_child(&fixture);
+        let pgid = child.id() as i32;
+        let admission = SpawnAdmission::with_context(&context).unwrap();
+        let mut managed = ManagedChild::new(child, pgid, admission).unwrap();
+        assert_eq!(
+            managed.identity(),
+            None,
+            "proc-read failure must be observed as unknown"
+        );
+        fixture.wait_until(
+            "identity-unknown child was not reaped through pidfd",
+            || managed.reap_nonblocking().unwrap().is_some(),
+        );
+        assert_eq!(
+            context.reserved(),
+            0,
+            "pidfd path must release its normal permit"
+        );
     }
 
     #[test]

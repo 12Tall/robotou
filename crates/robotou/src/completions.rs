@@ -2181,8 +2181,7 @@ mod tests {
     fn fixed_candidates_survive_providers_that_gave_nothing_and_a_slow_catalog() {
         let words = ["-".to_string()];
         let context = CompletionContext::at(&words, 0);
-        let japanese = robotou_core::i18n::Lang::parse("ja").unwrap();
-        let offered = robotou_core::i18n::with_lang(japanese, || {
+        let offered = robotou_core::i18n::with_lang(robotou_core::i18n::Lang::ZhCn, || {
             candidates_with_context(&words, 0, &context, &CompletionData::default())
         });
         assert!(offered.iter().any(|candidate| candidate.value == "--help"));

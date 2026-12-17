@@ -514,9 +514,66 @@ fn strict_backend_fakes_refuse_unscripted_root_work() {
     assert!(StrictFakeSocketFactory
         .connected_ipv4_pair(LOOPBACK_ANY_PORT)
         .is_err());
-    assert!(StrictFakeUsbKernel
-        .bind_owned(LeaseHandle([0; 16]), &lease())
-        .is_err());
+    let key = lease();
+    let request = KernelRequest {
+        lease: LeaseHandle([0; 16]),
+        op: OpId {
+            owner: key.clone(),
+            sequence: 100,
+        },
+        key,
+        covers: GenerationCoverage {
+            local: 1,
+            remote: 1,
+        },
+    };
+    assert!(StrictFakeUsbKernel.bind_owned(&request).is_err());
+}
+
+#[test]
+fn kernel_request_requires_full_owner_kind_and_issue_time_coverage() {
+    let key = lease();
+    let request = KernelRequest {
+        lease: LeaseHandle([7; 16]),
+        op: OpId {
+            owner: key.clone(),
+            sequence: 44,
+        },
+        key: key.clone(),
+        covers: GenerationCoverage {
+            local: 8,
+            remote: 9,
+        },
+    };
+    let admitted = OperationAdmission {
+        op: request.op.clone(),
+        record: OperationRecord {
+            kind: EffectKind::Bind,
+            covers_generation: request.covers,
+            abandoned: false,
+            late_result_recorded: false,
+        },
+    };
+    request.validate_bind(&admitted).unwrap();
+    assert!(request.validate_restore(&admitted).is_err());
+
+    let mut wrong_coverage = admitted.clone();
+    wrong_coverage.record.covers_generation.local += 1;
+    assert!(request.validate_bind(&wrong_coverage).is_err());
+    let mut abandoned = admitted.clone();
+    abandoned.record.abandoned = true;
+    assert!(request.validate_bind(&abandoned).is_err());
+
+    let mut wrong_sequence = admitted.clone();
+    wrong_sequence.op.sequence += 1;
+    assert!(request.validate_bind(&wrong_sequence).is_err());
+    let mut wrong_admitted_owner = admitted.clone();
+    wrong_admitted_owner.op.owner.generation += 1;
+    assert!(request.validate_bind(&wrong_admitted_owner).is_err());
+
+    let mut inconsistent_request_owner = request.clone();
+    inconsistent_request_owner.op.owner.generation += 1;
+    assert!(inconsistent_request_owner.validate_bind(&admitted).is_err());
 }
 
 #[test]
@@ -2599,6 +2656,35 @@ fn ground_truth_sequential_model_check() {
 }
 
 #[test]
+fn strict_command_fake_never_invents_settlement_after_unsettled() {
+    let runner = FakeCommandRunner::default();
+    runner.push(Err(UsbError::new(UsbErrorKind::Unsettled, "scripted")));
+    let mut running = runner
+        .spawn(&SystemCommand {
+            program: "/fixture/tool".into(),
+            args: vec![],
+            privilege: Privilege::User,
+            timeout: Duration::from_secs(1),
+            output_limit: 1,
+        })
+        .unwrap();
+    assert_eq!(running.wait().unwrap_err().kind, UsbErrorKind::Unsettled);
+    assert_eq!(running.settlement(), CommandSettlement::Unsettled);
+    assert!(running.wait().is_err());
+    assert_eq!(
+        running.settlement(),
+        CommandSettlement::Unsettled,
+        "repeated wait upgraded Unsettled"
+    );
+    running.cancel().unwrap();
+    assert_eq!(
+        running.settlement(),
+        CommandSettlement::Unsettled,
+        "cancel upgraded Unsettled"
+    );
+}
+
+#[test]
 fn fake_seams_refuse_unscripted_effects_and_virtual_time_never_moves_backwards() {
     let sysfs = FakeSysfs::default();
     assert_eq!(sysfs.inventory().unwrap_err().kind, UsbErrorKind::Inventory);
@@ -2614,7 +2700,13 @@ fn fake_seams_refuse_unscripted_effects_and_virtual_time_never_moves_backwards()
     };
     assert!(runner.spawn(&spec).is_err());
     runner.push(Ok(CommandOutput::default()));
-    assert_eq!(runner.spawn(&spec).unwrap().wait().unwrap().status, 0);
+    let mut running = runner.spawn(&spec).unwrap();
+    let identity = running.identity().unwrap();
+    assert!(identity.pid > 0 && identity.start_time_ticks > 0);
+    assert_eq!(running.settlement(), CommandSettlement::Running);
+    assert_eq!(running.wait().unwrap().status, 0);
+    assert_eq!(running.identity(), Some(identity));
+    assert_eq!(running.settlement(), CommandSettlement::ReapedAndDrained);
     let clock = VirtualClock::default();
     clock.set(Duration::from_secs(3));
     clock.set(Duration::from_secs(1));

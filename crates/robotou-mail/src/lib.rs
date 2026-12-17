@@ -10,6 +10,7 @@ pub mod imap;
 pub mod message;
 pub mod net;
 pub mod oauth;
+pub mod operation;
 pub mod page;
 pub mod smtp;
 #[cfg(any(test, feature = "testing"))]
@@ -25,8 +26,13 @@ pub use compose::{AttachmentData, ComposeError, Draft};
 pub use message::{
     diff_new_unread, matches_summary, Message, MessagePreview, PreviewState, SearchFilter, Summary,
 };
+pub use operation::{
+    CancelReason, Cancelled, CommandReceipt, Completion, MailboxStamp, MutationContext,
+    OperationOutcome, OperationTicket, ProtocolProof, ProvenResult, RelatedOutcome, RequestStamp,
+    ServiceStamp, StepKind, StepReceipt, TerminalResponder,
+};
 pub use thread::{group_threads, ThreadGroup};
-pub use vault::{Vault, VaultError};
+pub use vault::{OwnerCommitCapability, PreparedCommit, PreparedVault, Vault, VaultError};
 pub use worker::{Reply, Request, Worker};
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]

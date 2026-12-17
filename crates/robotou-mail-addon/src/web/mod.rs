@@ -5059,10 +5059,6 @@ mod tests {
                 ["Accounts and folders", "Cancel", "Close", "Notifications"],
             ),
             (Lang::ZhCn, ["账户与文件夹", "取消", "关闭", "通知"]),
-            (
-                Lang::Ja,
-                ["アカウントとフォルダー", "キャンセル", "閉じる", "通知"],
-            ),
         ] {
             let (server, _) = with_lang(lang, || start_test_server(vec![]));
             let page = raw_request(

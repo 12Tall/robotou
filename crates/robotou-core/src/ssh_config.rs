@@ -1,7 +1,8 @@
 //! Lossless, bounded inspection and preparation of edits to an OpenSSH user config.
 //!
-//! This module never executes SSH and never writes a file. [`prepare_change`] returns bytes tied
-//! to the exact [`Snapshot`] from which they were prepared; publication belongs to a later layer.
+//! This module never executes SSH. [`prepare_change`] returns bytes tied to the exact [`Snapshot`]
+//! from which they were prepared, and [`save_checked`] publishes a prepared change after repeating
+//! the filesystem and caller-supplied admission checks.
 
 mod edit;
 mod inventory;
@@ -227,8 +228,19 @@ impl CleanupReport {
         }
     }
 
+    /// The cleanup error, when a staging entry could not be removed.
+    pub fn detail(&self) -> Option<&std::io::Error> {
+        self.detail.as_ref()
+    }
+
     fn error_kind(&self) -> Option<std::io::ErrorKind> {
-        self.detail.as_ref().map(std::io::Error::kind)
+        self.detail().map(std::io::Error::kind)
+    }
+}
+
+impl From<std::io::Error> for CleanupReport {
+    fn from(detail: std::io::Error) -> Self {
+        Self::leftover(detail)
     }
 }
 

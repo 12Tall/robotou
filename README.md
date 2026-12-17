@@ -4,7 +4,7 @@
 
 # robotou
 
-English | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)
+English | [简体中文](README.zh-CN.md)
 
 A terminal workspace (TUI) for coding, AI agents and SQL, written in Rust.
 

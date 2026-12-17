@@ -25,6 +25,7 @@ pub mod proto;
 pub mod scoped_files;
 pub mod shell_launch;
 pub mod stdio;
+pub mod terminal_completion;
 pub mod window;
 
 pub use client::{

@@ -270,14 +270,10 @@ fn prepare_change_inner(
             insert_entry(&inventory.document, &draft)
         }
         Mutation::Update { id, draft } => {
-            let draft = draft.normalized();
             super::validate_alias(&draft.alias)?;
-            validate_named(Field::HostName, &draft.host_name)?;
-            validate_named(Field::User, &draft.user)?;
-            validate_named(Field::Port, &draft.port)?;
-            validate_named(Field::IdentityFile, &draft.identity_file)?;
-            validate_named(Field::ProxyJump, &draft.proxy_jump)?;
             let entry = editable_entry(inventory, *id)?;
+            let draft = normalize_update_against(inventory, entry, draft)?;
+            validate_changed_named(inventory, entry, &draft)?;
             enforce_disabled_fields(&inventory.document, entry, &draft)?;
             validate_changed_options(&inventory.document, entry, &draft)?;
             let old_alias = entry.aliases.first().ok_or(ConfigError::StaleEntry)?;
@@ -321,6 +317,51 @@ fn editable_entry(inventory: &Inventory, id: EntryId) -> Result<&InventoryEntry,
         Eligibility::Editable => Ok(entry),
         Eligibility::ReadOnly(reason) => Err(ConfigError::ReadOnly(reason)),
     }
+}
+
+fn normalize_update_against(
+    inventory: &Inventory,
+    entry: &InventoryEntry,
+    draft: &EntryDraft,
+) -> Result<EntryDraft, ConfigError> {
+    let baseline = draft_for_entry(inventory, entry.id)?;
+    let mut normalized = draft.clone();
+    for (wanted, original) in [
+        (&mut normalized.host_name, &baseline.host_name),
+        (&mut normalized.user, &baseline.user),
+        (&mut normalized.port, &baseline.port),
+        (&mut normalized.identity_file, &baseline.identity_file),
+        (&mut normalized.proxy_jump, &baseline.proxy_jump),
+    ] {
+        if wanted.as_deref() == Some("") && original.as_deref() != Some("") {
+            *wanted = None;
+        }
+    }
+    Ok(normalized)
+}
+
+fn validate_changed_named(
+    inventory: &Inventory,
+    entry: &InventoryEntry,
+    draft: &EntryDraft,
+) -> Result<(), ConfigError> {
+    let baseline = draft_for_entry(inventory, entry.id)?;
+    for (field, wanted, original) in [
+        (Field::HostName, &draft.host_name, &baseline.host_name),
+        (Field::User, &draft.user, &baseline.user),
+        (Field::Port, &draft.port, &baseline.port),
+        (
+            Field::IdentityFile,
+            &draft.identity_file,
+            &baseline.identity_file,
+        ),
+        (Field::ProxyJump, &draft.proxy_jump, &baseline.proxy_jump),
+    ] {
+        if wanted != original {
+            validate_named(field, wanted)?;
+        }
+    }
+    Ok(())
 }
 
 fn enforce_disabled_fields(
@@ -743,7 +784,8 @@ fn verify_prepared_change(
             {
                 return Err(ConfigError::InternalConsistency);
             }
-            verify_target_semantics(Some((original, old)), &parsed, new, &draft.normalized())?;
+            let draft = normalize_update_against(inventory, entry, draft)?;
+            verify_target_semantics(Some((original, old)), &parsed, new, &draft)?;
         }
         Mutation::Delete { id } => {
             let entry = find_entry(inventory, *id)?;

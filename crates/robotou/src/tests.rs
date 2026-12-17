@@ -5108,20 +5108,15 @@ fn mail_off_toggle_keeps_dirty_composer_and_running_services_until_restart() {
 #[cfg(feature = "mail")]
 #[test]
 fn addon_enable_prompts_translate_descriptor_display_text() {
-    for (lang, translated) in [
-        (robotou_core::i18n::Lang::ZhCn, "邮件"),
-        (robotou_core::i18n::Lang::Ja, "メール"),
-    ] {
-        robotou_core::i18n::with_lang(lang, || {
-            crate::addons::set_runtime_enabled("mail", false).unwrap();
-            let mut app = App::new_default();
-            app.execute("addon.launch", vec!["mail".into(), "mail".into()])
-                .unwrap();
-            let asked = crate::confirm::asked(&app);
-            assert!(asked.contains(translated), "{asked}");
-            assert!(!asked.contains("Enable add-on Mail?"), "{asked}");
-        });
-    }
+    robotou_core::i18n::with_lang(robotou_core::i18n::Lang::ZhCn, || {
+        crate::addons::set_runtime_enabled("mail", false).unwrap();
+        let mut app = App::new_default();
+        app.execute("addon.launch", vec!["mail".into(), "mail".into()])
+            .unwrap();
+        let asked = crate::confirm::asked(&app);
+        assert!(asked.contains("邮件"), "{asked}");
+        assert!(!asked.contains("Enable add-on Mail?"), "{asked}");
+    });
 }
 
 #[cfg(feature = "mail")]
@@ -5152,18 +5147,13 @@ fn disabled_mail_is_gated_before_valid_and_malformed_argument_validators() {
     }
     assert_eq!(crate::app::addon_validator_invocations(), 0);
 
-    for (lang, expected) in [
-        (robotou_core::i18n::Lang::ZhCn, "邮件附加组件已禁用。"),
-        (robotou_core::i18n::Lang::Ja, "メールアドオンは無効です。"),
-    ] {
-        robotou_core::i18n::with_lang(lang, || {
-            let error = app
-                .execute("mail.open_folder", vec!["malformed".into()])
-                .unwrap_err()
-                .to_string();
-            assert_eq!(error, expected);
-        });
-    }
+    robotou_core::i18n::with_lang(robotou_core::i18n::Lang::ZhCn, || {
+        let error = app
+            .execute("mail.open_folder", vec!["malformed".into()])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "邮件附加组件已禁用。");
+    });
     assert_eq!(crate::app::addon_validator_invocations(), 0);
     crate::addons::set_runtime_enabled("mail", true).unwrap();
 }
@@ -7281,7 +7271,7 @@ fn otp_group_editor_mouse_save_preserves_pending_text_until_explicit_resolution(
 fn otp_scrolled_group_hits_follow_the_redrawn_viewport_after_focus_and_resize() {
     use robotou_core::i18n::{with_lang, Lang};
 
-    for lang in [Lang::En, Lang::ZhCn, Lang::Ja] {
+    for lang in Lang::ALL {
         with_lang(lang, || {
             let groups = (0..36).map(|n| format!("history-{n:02}"));
             let (_dir, mut app, path) = app_with_synthetic_otp_groups(groups);

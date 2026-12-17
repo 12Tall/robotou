@@ -228,11 +228,7 @@ fn update_matches_openssh_first_value_semantics() {
     let key = home.path().join("updated-key");
     write_fixture(home.path(), b"Host dev\n    HostName old.invalid\n    User old\n    Port 22\n    IdentityFile /old-key\n    ProxyJump old-jump\n");
     let inv = inventory(home.path());
-    let entry = inv
-        .entries
-        .iter()
-        .find(|entry| entry.aliases == ["dev"])
-        .unwrap();
+    let entry = inv.find_entry(|entry| entry.aliases == ["dev"]).unwrap();
     let mut draft = draft_for_entry(&inv, entry.id).unwrap();
     draft.host_name = Some("updated.invalid".into());
     draft.user = Some("bob".into());
@@ -272,11 +268,7 @@ fn delete_reveals_later_fallback_values() {
         .as_bytes(),
     );
     let inv = inventory(home.path());
-    let entry = inv
-        .entries
-        .iter()
-        .find(|entry| entry.aliases == ["dev"])
-        .unwrap();
+    let entry = inv.find_entry(|entry| entry.aliases == ["dev"]).unwrap();
     apply(home.path(), Mutation::Delete { id: entry.id });
     assert_effective(
         ssh_g(home.path(), "dev"),
@@ -352,11 +344,7 @@ fn update_respects_earlier_defaults() {
         b"Host *\n    User early\n    Port 2200\nHost dev\n    HostName old.invalid\n    User late\n    Port 22\n",
     );
     let inv = inventory(home.path());
-    let entry = inv
-        .entries
-        .iter()
-        .find(|entry| entry.aliases == ["dev"])
-        .unwrap();
+    let entry = inv.find_entry(|entry| entry.aliases == ["dev"]).unwrap();
     let mut draft = draft_for_entry(&inv, entry.id).unwrap();
     draft.host_name = Some("updated.invalid".into());
     draft.user = Some("changed-late".into());

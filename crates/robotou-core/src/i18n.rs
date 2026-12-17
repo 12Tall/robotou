@@ -1,4 +1,4 @@
-//! The language of robotou's own text: English, Simplified Chinese or Japanese.
+//! The language of robotou's own text: English or Simplified Chinese.
 //!
 //! Text is written in English in the code and translated where it is shown, with [`tr`] (or
 //! [`trf`] for text with `{name}` places). Each language's catalog (`locales/<code>.toml`) maps
@@ -20,19 +20,17 @@ pub enum Lang {
     #[default]
     En,
     ZhCn,
-    Ja,
 }
 
 impl Lang {
     /// Every language, English first.
-    pub const ALL: [Lang; 3] = [Lang::En, Lang::ZhCn, Lang::Ja];
+    pub const ALL: [Lang; 2] = [Lang::En, Lang::ZhCn];
 
-    /// The code written in `config.toml`: `en`, `zh-CN`, `ja`.
+    /// The code written in `config.toml`: `en`, `zh-CN`.
     pub fn code(self) -> &'static str {
         match self {
             Lang::En => "en",
             Lang::ZhCn => "zh-CN",
-            Lang::Ja => "ja",
         }
     }
 
@@ -41,7 +39,6 @@ impl Lang {
         match self {
             Lang::En => "English",
             Lang::ZhCn => "简体中文",
-            Lang::Ja => "日本語",
         }
     }
 
@@ -50,12 +47,11 @@ impl Lang {
         match code.trim().to_ascii_lowercase().replace('_', "-").as_str() {
             "en" => Some(Lang::En),
             "zh-cn" | "zh" | "zh-hans" => Some(Lang::ZhCn),
-            "ja" | "jp" | "ja-jp" => Some(Lang::Ja),
             _ => None,
         }
     }
 
-    /// The language of a locale name such as `zh_CN.UTF-8`, `ja_JP`, `en-US` or `C`: Chinese
+    /// The language of a locale name such as `zh_CN.UTF-8`, `en-US` or `C`: Chinese
     /// of any region is shown as Simplified Chinese, the only Chinese there is.
     pub fn from_locale(locale: &str) -> Option<Lang> {
         let lower = locale.trim().to_ascii_lowercase();
@@ -63,7 +59,6 @@ impl Lang {
         let primary = tag.split(['_', '-']).next().unwrap_or_default();
         match primary {
             "zh" => Some(Lang::ZhCn),
-            "ja" => Some(Lang::Ja),
             "en" | "c" | "posix" => Some(Lang::En),
             _ => None,
         }
@@ -73,14 +68,12 @@ impl Lang {
         match self {
             Lang::En => 0,
             Lang::ZhCn => 1,
-            Lang::Ja => 2,
         }
     }
 
     fn from_index(i: u8) -> Lang {
         match i {
             1 => Lang::ZhCn,
-            2 => Lang::Ja,
             _ => Lang::En,
         }
     }
@@ -113,13 +106,26 @@ pub fn with_lang<T>(lang: Lang, f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// The language for `[ui] language` = `setting` (`None` or `"auto"`: the system's). Errors on
-/// a code robotou has no language for.
+/// Keep old language settings usable without offering the retired locale or
+/// rewriting the user's file. Unknown codes still go through normal validation.
+pub fn normalize_setting(code: &str) -> &str {
+    let code = code.trim();
+    if ["ja", "jp", "ja-jp", "ja_jp"]
+        .iter()
+        .any(|old| code.eq_ignore_ascii_case(old))
+    {
+        "en"
+    } else {
+        code
+    }
+}
+
+/// The language for `[ui] language` (`None` or `"auto"`: the system's).
 pub fn resolve(setting: Option<&str>) -> Result<Lang, String> {
-    match setting.map(str::trim) {
+    match setting.map(normalize_setting) {
         None | Some("") | Some("auto") => Ok(system()),
         Some(code) => Lang::parse(code).ok_or_else(|| {
-            format!("[ui] language must be \"auto\", \"en\", \"zh-CN\" or \"ja\", not \"{code}\"")
+            format!("[ui] language must be \"auto\", \"en\" or \"zh-CN\", not \"{code}\"")
         }),
     }
 }
@@ -154,15 +160,12 @@ pub fn setting_from_toml(text: &str) -> Result<Option<String>, String> {
 
 /// The catalog of `lang`: English text to its translation. English has none.
 pub fn catalog(lang: Lang) -> &'static HashMap<&'static str, &'static str> {
-    static CATALOGS: OnceLock<[HashMap<&'static str, &'static str>; 3]> = OnceLock::new();
-    let all = CATALOGS.get_or_init(|| {
-        [
-            HashMap::new(),
-            parse_catalog(include_str!("../locales/zh-CN.toml")),
-            parse_catalog(include_str!("../locales/ja.toml")),
-        ]
-    });
-    &all[lang.index() as usize]
+    static EMPTY: OnceLock<HashMap<&str, &str>> = OnceLock::new();
+    static ZH_CN: OnceLock<HashMap<&str, &str>> = OnceLock::new();
+    match lang {
+        Lang::En => EMPTY.get_or_init(HashMap::new),
+        Lang::ZhCn => ZH_CN.get_or_init(|| parse_catalog(include_str!("../locales/zh-CN.toml"))),
+    }
 }
 
 /// Reads a catalog: a TOML table of English text = translation. Kept for the life of robotou.
@@ -252,13 +255,16 @@ mod tests {
     fn locales_and_codes_name_the_language() {
         assert_eq!(Lang::from_locale("zh_CN.UTF-8"), Some(Lang::ZhCn));
         assert_eq!(Lang::from_locale("zh-TW"), Some(Lang::ZhCn));
-        assert_eq!(Lang::from_locale("ja_JP.eucJP"), Some(Lang::Ja));
+        assert_eq!(Lang::from_locale("ja_JP.eucJP"), None);
         assert_eq!(Lang::from_locale("en_US.UTF-8"), Some(Lang::En));
         assert_eq!(Lang::from_locale("C"), Some(Lang::En));
         assert_eq!(Lang::from_locale("de_DE"), None);
         assert_eq!(Lang::parse("zh_CN"), Some(Lang::ZhCn));
-        assert_eq!(Lang::parse("JA"), Some(Lang::Ja));
-        assert_eq!(resolve(Some("ja")), Ok(Lang::Ja));
+        assert_eq!(Lang::ALL.map(Lang::code).as_slice(), ["en", "zh-CN"]);
+        for legacy in ["ja", "JP", "ja_JP", " JA-jp "] {
+            assert_eq!(Lang::parse(legacy), None);
+            assert_eq!(resolve(Some(legacy)), Ok(Lang::En));
+        }
         assert!(resolve(Some("fr")).unwrap_err().contains("zh-CN"));
         for lang in Lang::ALL {
             assert_eq!(Lang::parse(lang.code()), Some(lang));
@@ -286,7 +292,6 @@ mod tests {
                 "是：新对话使用 claude"
             );
         });
-        with_lang(Lang::Ja, || assert_eq!(tr("close"), "閉じる"));
         let name = "claude";
         with_lang(Lang::ZhCn, || {
             assert_eq!(crate::t!("close"), "关闭");
@@ -339,7 +344,7 @@ mod tests {
 
     #[test]
     fn catalogs_parse_and_keep_their_places() {
-        for lang in [Lang::ZhCn, Lang::Ja] {
+        for &lang in &Lang::ALL[1..] {
             let catalog = catalog(lang);
             assert!(!catalog.is_empty(), "{lang:?}");
             for (en, translated) in catalog {

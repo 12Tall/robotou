@@ -184,7 +184,14 @@ pub struct RecoveryInspection {
 #[derive(Debug)]
 pub struct VerifiedRecovery {
     pub journal: LeaseJournal,
-    _device_lock: DeviceLock,
+    device_lock: DeviceLock,
+}
+
+impl VerifiedRecovery {
+    #[allow(dead_code)]
+    pub(crate) fn into_parts(self) -> (LeaseJournal, DeviceLock) {
+        (self.journal, self.device_lock)
+    }
 }
 
 #[derive(Debug)]
@@ -433,7 +440,7 @@ impl RootJournalStore {
         }
         Ok(VerifiedRecovery {
             journal,
-            _device_lock: lock,
+            device_lock: lock,
         })
     }
 
@@ -1983,6 +1990,64 @@ mod tests {
                 "raw {phase:?} inspection"
             );
         }
+    }
+
+    #[test]
+    fn verified_recovery_consumes_into_the_retained_device_lock() {
+        run_isolated(
+            "isolated_verified_recovery_consumes_into_lock",
+            "ROBOTOU_RESULT recovery-lock-consumed",
+            None,
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn isolated_verified_recovery_consumes_into_lock() {
+        if !is_isolated_helper("isolated_verified_recovery_consumes_into_lock") {
+            return;
+        }
+        let (_temp, anchor, _root) = fixture();
+        let store = RootJournalStore::for_test(&anchor, uid()).unwrap();
+        let journal = record("0123456789abcdef0123456789abcdef", JournalPhase::Prepared);
+        store.create_record(&journal).unwrap();
+        let verified = store
+            .authorize_recovery(&journal.journal_id, "boot-a", uid(), false)
+            .unwrap();
+        let busid = verified.journal.key.incarnation.busid.clone();
+        verified.device_lock.set_open_file_description_offset(37);
+        let contender_anchor = anchor.clone();
+        let contender_busid = busid.clone();
+        let error = watchdog(move || {
+            RootLeaseLocks::for_test(&contender_anchor, uid())
+                .unwrap()
+                .acquire_device_typed(&contender_busid)
+                .unwrap_err()
+        });
+        assert_eq!(error.kind, UsbErrorKind::Busy);
+
+        let (current, lock) = verified.into_parts();
+        assert_eq!(current, journal);
+        assert_eq!(lock.open_file_description_offset(), 37);
+        let contender_anchor = anchor.clone();
+        let contender_busid = busid.clone();
+        let error = watchdog(move || {
+            RootLeaseLocks::for_test(&contender_anchor, uid())
+                .unwrap()
+                .acquire_device_typed(&contender_busid)
+                .unwrap_err()
+        });
+        assert_eq!(error.kind, UsbErrorKind::Busy);
+
+        drop(lock);
+        let released = watchdog(move || {
+            RootLeaseLocks::for_test(&anchor, uid())
+                .unwrap()
+                .acquire_device_typed(&busid)
+                .unwrap()
+        });
+        drop(released);
+        println!("ROBOTOU_RESULT recovery-lock-consumed");
     }
 
     #[test]

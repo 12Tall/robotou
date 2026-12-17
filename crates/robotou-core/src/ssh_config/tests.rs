@@ -74,6 +74,35 @@ fn ssh_parse_emit_is_lossless_for_2500_generated_inputs() {
 }
 
 #[test]
+fn quoted_empty_and_unchanged_legacy_named_values_are_preserved() {
+    let original = b"Host dev\n    IdentityFile \"\"\n    User \"quoted value\"\n";
+    let (_home, inv) = inventory_from(original);
+    let dev = entry(&inv, "dev");
+    let mut draft = draft_for_entry(&inv, dev.id).unwrap();
+    assert_eq!(draft.identity_file.as_deref(), Some(""));
+    assert_eq!(draft.user.as_deref(), Some("quoted value"));
+    let unchanged = prepare_change(
+        &inv.main,
+        &inv,
+        Mutation::Update {
+            id: dev.id,
+            draft: draft.clone(),
+        },
+    )
+    .unwrap();
+    assert!(!unchanged.changed);
+    assert_eq!(unchanged.bytes, original);
+
+    draft.host_name = Some("example.test".into());
+    let changed = prepare_change(&inv.main, &inv, Mutation::Update { id: dev.id, draft }).unwrap();
+    assert!(changed.changed);
+    let text = String::from_utf8(changed.bytes).unwrap();
+    assert!(text.contains("IdentityFile \"\""));
+    assert!(text.contains("User \"quoted value\""));
+    assert!(text.contains("HostName example.test"));
+}
+
+#[test]
 fn ssh_update_delete_and_noop_preserve_outside_bytes() {
     let original = b"# top\r\nHost dev\r\n\tUser old # keep\r\n    IdentityFile one\r\n# heading for next\r\nHost next\r\n User n\r\n";
     let (_home, inv) = inventory_from(original);
@@ -533,7 +562,7 @@ fn ssh_error_chrome_is_localized_with_matching_parameters() {
         out.sort_unstable();
         out
     }
-    for lang in [crate::i18n::Lang::ZhCn, crate::i18n::Lang::Ja] {
+    for &lang in &crate::i18n::Lang::ALL[1..] {
         let catalog = crate::i18n::catalog(lang);
         for key in chrome() {
             let translated = catalog
@@ -554,6 +583,44 @@ fn ssh_body_boundaries_end_at_match_and_trailing_comments_survive_delete() {
         .bytes;
     assert!(out.starts_with(b"# for match\nMatch all"));
     assert!(entry(&inv, "next").provenance.line > dev.provenance.line);
+}
+
+#[test]
+fn cleanup_report_exposes_detail_without_debug_content() {
+    let marker = "secret-cleanup-marker";
+    let report = CleanupReport::from(std::io::Error::other(marker));
+    assert_eq!(report.detail().unwrap().to_string(), marker);
+    let debug = format!("{report:?}");
+    assert!(!debug.contains(marker));
+    assert!(debug.contains("Other"));
+}
+
+#[test]
+fn inventory_projects_a_line_for_every_stored_directive() {
+    let (_home, inventory) =
+        inventory_from(b"User global\nHost dev\n  HostName box\n  Include extra\n");
+    for entry in &inventory.entries {
+        assert_eq!(entry.directives.len(), entry.directive_lines.len());
+    }
+    let dev = entry(&inventory, "dev");
+    assert_eq!(dev.directive_lines, vec![2, 3, 4]);
+}
+
+#[test]
+fn inventory_read_accounting_explicitly_excludes_public_mutable_access() {
+    let (_home, mut inventory) = inventory_from(b"Host dev\n  HostName box\n");
+
+    Inventory::begin_entry_read_count();
+    assert!(inventory.entry_mut(0).is_some());
+    inventory.for_each_entry_mut(|_| {});
+    assert!(inventory
+        .find_entry_mut(|entry| entry.aliases == ["dev"])
+        .is_some());
+    assert_eq!(Inventory::end_entry_read_count(), 0);
+
+    Inventory::begin_entry_read_count();
+    assert!(inventory.entry(0).is_some());
+    assert_eq!(Inventory::end_entry_read_count(), 1);
 }
 
 include!("boundary_tests.rs");

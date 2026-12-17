@@ -1940,12 +1940,12 @@ fn an_attachment_read_error_is_translated_at_the_ui_boundary() {
         ..Draft::default()
     };
     let error = MailError::Compose(draft.build("", "me@example.com").unwrap_err());
-    let shown = with_lang(Lang::Ja, || send_error(&error));
+    let shown = with_lang(Lang::ZhCn, || send_error(&error));
     assert!(
         shown.contains(&missing.to_string_lossy().into_owned()),
         "{shown}"
     );
-    assert!(shown.contains("添付できません"), "{shown}");
+    assert!(shown.contains("无法附加"), "{shown}");
     assert!(!shown.contains("cannot attach"), "{shown}");
 }
 

@@ -4,7 +4,7 @@
 
 # robotou
 
-[English](README.md) | 简体中文 | [日本語](README.ja.md)
+[English](README.md) | 简体中文
 
 一个用 Rust 编写的终端工作区（TUI），用于编程、AI 智能体和 SQL。
 
