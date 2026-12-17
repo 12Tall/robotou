@@ -1,0 +1,63 @@
+name: Mail regressions (Windows)
+
+on:
+  # The main CI covers main and PRs. A push also works before dispatch is
+  # available on the default branch, including the first push of this file.
+  push:
+    branches-ignore: [main]
+    paths:
+      - .github/workflows/mail-windows.yml
+      - crates/robotou-mail/src/account.rs
+      - crates/robotou-mail-addon/src/tui/**
+      - crates/robotou-mail-addon/src/web/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mail:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@v2
+      - name: Test account setup, Web Mail recovery, locking and controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          tests=(
+            account::tests::presets_know_the_big_providers_and_guess_the_rest
+            tui::tests::the_form_fills_known_servers_and_asks_for_what_is_missing
+            tui::tests::gmail_is_not_offered_or_submitted_as_a_new_account
+            tui::tests::microsoft_sign_in_goes_through_the_browser_and_keeps_the_refresh_token
+            tui::tests::without_a_client_id_microsoft_uses_thunderbirds_and_a_pasted_address_finishes
+            tui::tests::web_explicit_lock_invalidates_the_shared_tui_generation
+            tui::tests::lock_r2a::web_activity_survives_the_original_deadline_then_idle_keeps_a_locked_service
+            web::tests::web_explicit_lock_invalidates_generation_before_a_blocked_read_finishes
+            web::tests::web_explicit_lock_holds_remembered_credentials_and_retains_locked_shell
+            web::tests::web_send_returns_structured_sent_copy_unknown_success
+            web::tests::spa_recovery_is_bounded_and_requires_a_confirmed_session
+            web::tests::spa_distinguishes_sent_copy_uncertainty_from_an_unknown_send
+            web::tests::spa_characterizes_dirty_draft_navigation_and_lock_clearing
+            web::tests::spa_bulk_actions_follow_the_loaded_selection
+            web::tests::app_page_captures_each_selected_locale_without_changing_global_language
+            i18n_tests::every_web_mail_key_is_translated_with_the_same_placeholders
+          )
+          results=$(mktemp)
+          cargo test --locked -p robotou-mail -p robotou-mail-addon -p robotou --lib --bin robotou \
+            -- --exact --format pretty --color never "${tests[@]}" | tr -d '\r' | tee "$results"
+
+          # Cargo returns success even when a filter matches no tests or only ignored tests.
+          for test in "${tests[@]}"; do
+            if ! grep -Fxq "test $test ... ok" "$results"; then
+              echo "::error::Missing or skipped mail regression: $test"
+              exit 1
+            fi
+          done
