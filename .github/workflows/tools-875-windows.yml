@@ -16,10 +16,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - suite: capture
-            revision: '38f4324802fedf6a405651eb99fdd082d1b3fa05'
-          - suite: otp
-            revision: 'edd4e50e8b0c72672f28bcffd3969d76ceeb6c71'
+          - suite: lsp
+            revision: '61b05230f138864d9999c1ceac4bcbcee2c4e83e'
+          - suite: todo
+            revision: '78414cdf72df7e8c23385c176dd49e921e5a9375'
+          - suite: calendar
+            revision: '73295b8c0240baab66f3744d8583d8bca5c043c6'
     name: ${{ matrix.suite }} at ${{ matrix.revision }}
     steps:
       - uses: actions/checkout@v4
@@ -30,15 +32,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: tools-875-${{ matrix.suite }}
-      - name: Parse the Windows picker without opening it
-        if: matrix.suite == 'capture'
-        shell: powershell
-        run: |
-          $dir = 'crates/robotou-capture/src'
-          $encoder = Get-Content -LiteralPath "$dir/png.ps1" -Raw
-          $picker = Get-Content -LiteralPath "$dir/region.ps1" -Raw
-          [void][scriptblock]::Create($encoder + [Environment]::NewLine + $picker)
-      - name: Verify selected tests with synthetic images only
+      - name: Verify selected tests with synthetic local data
         shell: bash
         env:
           SUITE: ${{ matrix.suite }}
@@ -49,33 +43,56 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$REVISION"
           case "$SUITE" in
-            capture)
-              targets=(-p robotou-capture --lib)
+            lsp)
+              targets=(-p robotou-lsp -p robotou-remote -p robotou --lib --bin robotou)
               tests=(
-                tests::selected_pixels_only_and_bad_or_oversized_output_fails_closed
-                tests::dropping_request_before_completion_prevents_delivery_and_processing
-                tests::worker_returns_processed_result_or_permission_failure
-                windows::synthetic_bitmap_round_trips_through_the_redirected_png_pipe
+                config::tests::bad_overrides_are_errors
+                install::root::tests::invalid_upload_never_consumes_an_external_file
+                install::root::tests::publication_rechecks_foreign_folder_after_package_build
+                install::root::tests::stale_backup_never_blocks_replacement_or_gets_deleted
+                install::root::tests::unmanaged_launcher_is_not_executed
+                install::root::tests::user_root_and_legacy_default_do_not_mix
+                install::root::tests::version_folder_is_directly_under_the_resolved_root
+                lsp_install::tests::a_supported_host_forwards_npm_errors_without_release_fallback
+                lsp_install::tests::advertised_root_is_authoritative_on_both_platforms
+                lsp_install::tests::an_explicit_windows_path_without_extension_also_counts_as_its_launchable_files
+                lsp_install::tests::cancellation_precedes_the_old_host_package_capability_error
+                lsp_install::tests::cancelling_the_host_install_does_not_start_the_fallback_download
+                lsp_install::tests::linux_host_downloads_and_installs_without_copy_when_it_can
+                lsp_install::tests::old_hosts_explain_that_npm_and_go_package_installation_need_server_support
+                lsp_install::tests::old_linux_and_windows_hosts_receive_verified_extracted_release_files
+                lsp_install::tests::windows_host_download_failure_copies_the_pinned_asset_for_host_verification
+                panes::settings::form::tests::lsp_install_root_round_trips_in_user_settings
               )
               ;;
-            otp)
-              targets=(-p robotou-otp-addon -p robotou --lib --bin robotou)
+            todo|calendar)
+              targets=(-p robotou --bin robotou)
               tests=(
-                tui::tests::scan::changed_vault_refuses_the_scan_without_a_phantom_entry
-                tui::tests::scan::consecutive_presses_cannot_approve_an_unseen_migration_entry
-                tui::tests::scan::migration_repeat_cannot_approve_the_next_entry
-                tui::tests::scan::migration_requires_a_fresh_enter_press_between_entries
-                tui::tests::scan::migration_requires_individual_approval_and_lock_discards_the_rest
-                tui::tests::scan::new_unlocked_generation_cancels_review_and_invalidates_the_screen
-                tui::tests::scan::qr_rejects_other_links_invalid_data_and_ambiguous_selections
-                tui::tests::scan::revoked_scan_cannot_save_before_the_next_tick
-                tui::tests::scan::scanned_code_is_previewed_cancelled_or_confirmed_and_persisted_once
-                tui::tests::idle_expiry_stays_locked_through_real_tick_and_render_with_remembered_credential
-                tui::tests::otp_only_reauthentication_locks_an_open_pane_without_a_shared_generation_change
-                tests::otp_live_disable_drops_open_codes_without_touching_the_vault_or_mail
-                tests::the_otp_box_screen
+                agent_tests::the_agent_dock_screen
                 i18n_tests::every_piece_of_chrome_is_translated_into_chinese_and_japanese
+                plugin_tests::builtin_plugin_menu_keeps_otp_separate_from_external_grants
+                tests::default_screen
               )
+              if [[ "$SUITE" == todo ]]; then
+                tests+=(
+                  todo::tests::planner_accepts_altgr_field_separator
+                  todo::tests::planner_keeps_its_keys_when_storage_is_unavailable
+                  todo::tests::planner_keyboard_cancel_restart_and_escape
+                  todo::tests::planner_unhandled_keys_pass_through_without_reload
+                  todo::tests::todo_round_trip_filter_completion_and_stale_writes
+                )
+              else
+                tests+=(
+                  calendar::tests::calendar_ranges_and_read_only_due_tasks
+                  calendar::tests::fixed_offset_recurrence_and_reminder_survive_restart
+                  calendar::tests::planner_accepts_altgr_field_separator
+                  calendar::tests::planner_keeps_its_keys_when_storage_is_unavailable
+                  calendar::tests::planner_keyboard_cancel_restart_and_escape
+                  calendar::tests::planner_unhandled_keys_pass_through_without_reload
+                  calendar::tests::reminder_is_not_reissued_after_renaming_the_series
+                  calendar::tests::unreadable_todo_does_not_hide_calendar_events
+                )
+              fi
               ;;
             *) exit 1 ;;
           esac
@@ -90,3 +107,52 @@ jobs:
               exit 1
             fi
           done
+      - name: Verify discovery and uninstall protection on a relocated legacy profile
+        if: matrix.suite == 'lsp'
+        shell: bash
+        env:
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          # Add only an integration fixture to the disposable checkout, never run its fake launcher.
+          file=crates/robotou-lsp/tests/legacy_junction.rs
+          test ! -e "$file"
+          tee "$file" >/dev/null <<'RS'
+          use robotou_lsp::install;
+          use std::{fs, path::PathBuf};
+
+          #[test]
+          fn legacy_junction_is_discoverable_but_not_removable() {
+              let home = PathBuf::from(std::env::var_os("ROBOTOU_HOME").unwrap());
+              let data = home.join("data");
+              fs::create_dir(&data).unwrap();
+              fs::create_dir(data.join("relocated")).unwrap();
+              #[cfg(windows)]
+              assert!(std::process::Command::new("cmd.exe")
+                  .args(["/d", "/c", "mklink", "/J", "lsp", "relocated"])
+                  .current_dir(&data).status().unwrap().success());
+              #[cfg(unix)]
+              std::os::unix::fs::symlink("relocated", data.join("lsp")).unwrap();
+
+              let root = install::host_root().unwrap();
+              assert_eq!(root, data.join("lsp"));
+              let spec = install::spec("python").unwrap();
+              let bin = install::installed_executable(&root, spec);
+              fs::create_dir_all(bin.parent().unwrap()).unwrap();
+              fs::write(&bin, b"fixture only").unwrap();
+              #[cfg(unix)]
+              {
+                  use std::os::unix::fs::PermissionsExt;
+                  fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+              }
+              assert_eq!(install::managed_executable(&root, spec).unwrap().as_ref(), Some(&bin));
+              assert!(install::uninstall(spec).is_err());
+              assert_eq!(fs::read(bin).unwrap(), b"fixture only");
+          }
+          RS
+          profile=$(mktemp -d)
+          if [[ "${RUNNER_OS:-}" == Windows ]]; then profile=$(cygpath -w "$profile"); fi
+          results=$(mktemp)
+          ROBOTOU_HOME="$profile" cargo test --locked -p robotou-lsp --test legacy_junction \
+            -- --format pretty --color never | tr -d '\r' | tee "$results"
+          grep -Fxq 'test legacy_junction_is_discoverable_but_not_removable ... ok' "$results"
