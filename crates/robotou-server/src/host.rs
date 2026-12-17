@@ -23,6 +23,12 @@ pub fn info() -> HostInfo {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0),
+        lsp_root: Some(
+            robotou_lsp::install::host_root()
+                .ok()
+                .and_then(|path| path.into_os_string().into_string().ok())
+                .unwrap_or_default(),
+        ),
         data_dir: robotou_core::config::data_dir()
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default(),

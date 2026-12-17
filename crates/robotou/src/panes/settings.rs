@@ -192,8 +192,9 @@ impl SettingsPane {
         }
         if updated != text {
             document.save(&updated)?;
-            self.restart_required |=
-                change.addon().is_none() || change.addon_enabled() == Some(false);
+            self.restart_required |= change.addon().is_none()
+                || (!matches!(change.addon(), Some("otp" | "todo" | "calendar"))
+                    && change.addon_enabled() == Some(false));
         }
         if self
             .document
@@ -213,6 +214,8 @@ impl SettingsPane {
             name.to_string()
         };
         self.message = match &change {
+            _ if change.addon() == Some("otp") && change.addon_enabled() == Some(false) => t!("OTP disabled. The vault is unchanged."),
+            _ if matches!(change.addon(),Some("todo"|"calendar")) => t!("Saved {name}.", name = display_name),
             _ if change.addon_enabled() == Some(false) => t!(
                 "Saved {name}. Restart robotou to turn this add-on off; running panes and services are unchanged.",
                 name = display_name
@@ -593,7 +596,10 @@ impl Pane for SettingsPane {
             buf,
         );
         // The open file's path; the overview lists both files itself.
-        if let Some(doc) = &self.document {
+        if self.showing_form() && area.height > 1 {
+            Paragraph::new(Span::styled(self.form.navigation_line(), accent))
+                .render(Rect::new(area.x, area.y + 1, area.width, 1), buf);
+        } else if let Some(doc) = &self.document {
             Paragraph::new(Span::styled(home_short(&doc.path), dim)).render(
                 Rect::new(
                     area.x,
@@ -723,6 +729,11 @@ impl Pane for SettingsPane {
             }
             return true;
         }
+        if id == "editor.insert_text" && self.showing_form() && self.form.searching() {
+            self.form
+                .update_search(args.first().map(String::as_str).unwrap_or_default());
+            return true;
+        }
         if let (true, Some(input), "editor.insert_text") =
             (self.showing_form(), &mut self.form.editing, id)
         {
@@ -762,7 +773,7 @@ impl Pane for SettingsPane {
     }
     fn wants_esc(&self) -> bool {
         self.wizard.is_some()
-            || (self.showing_form() && self.form.editing.is_some())
+            || (self.showing_form() && (self.form.editing.is_some() || self.form.searching()))
             || self.error.is_some()
             || self.pending.is_some()
             || (self.document.is_some() && (self.help || self.editor.wants_esc()))
@@ -810,6 +821,10 @@ impl Pane for SettingsPane {
             self.report(result, ctx);
             return Handled::Yes;
         }
+        if self.showing_form() && self.form.searching() {
+            self.form.handle_key(&key);
+            return Handled::Yes;
+        }
         if self.showing_form() && self.form.editing.is_some() {
             let result = match self.form.handle_key(&key) {
                 form::Outcome::Change(change, name) => self.change_setting_live(change, &name, ctx),
@@ -836,6 +851,10 @@ impl Pane for SettingsPane {
         }
         if let Some(wizard) = &mut self.wizard {
             wizard.paste(text);
+            return Handled::Yes;
+        }
+        if self.showing_form() && self.form.searching() {
+            self.form.update_search(text);
             return Handled::Yes;
         }
         if self.showing_form() && self.form.editing.is_some() {

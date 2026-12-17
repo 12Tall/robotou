@@ -128,6 +128,15 @@ impl App {
         self.record_notice(message.into(), false);
     }
 
+    /// A background suggestion belongs in the notification queue, not in the
+    /// synchronous result slot of a foreground command finishing on this tick.
+    #[track_caller]
+    pub(crate) fn suggest_in_background(&mut self, message: String) {
+        let foreground = self.status.take();
+        self.notify(message);
+        self.status = foreground;
+    }
+
     /// Use at the error source rather than guessing severity from translated text.
     #[track_caller]
     pub(crate) fn alert(&mut self, message: impl Into<String>) {

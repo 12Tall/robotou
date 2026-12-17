@@ -1823,6 +1823,198 @@ fn test_workspace(tag: &str) -> (Arc<DirFiles>, App) {
     (host, app)
 }
 
+fn recommendation_workspace(
+    tag: &str,
+    mixed: bool,
+) -> (App, Arc<AtomicBool>, std::sync::mpsc::Receiver<String>) {
+    let (host, mut app) = test_workspace(tag);
+    std::fs::write(host.root.join("pyproject.toml"), "").unwrap();
+    if mixed {
+        std::fs::write(host.root.join("app.ts"), "").unwrap();
+        std::fs::write(host.root.join("app.js"), "").unwrap();
+    }
+    let (tx, installs) = std::sync::mpsc::channel();
+    let now_installed = Arc::new(AtomicBool::new(false));
+    let installed = now_installed.clone();
+    let cache = app.files_root();
+    app.lsp = robotou_lsp::LspManager::new(
+        robotou_lsp::LspConfig::from_toml("[lsp]\ninstall = 'always'").unwrap(),
+        cache.clone(),
+    );
+    app.lsp.set_remote_with_installer(
+        cache,
+        Box::new(|_, _, _, _| panic!("unexpected start")),
+        Some(robotou_lsp::RemoteInstaller {
+            platform: robotou_lsp::install::Platform::new("linux", "x86_64"),
+            resolve: Arc::new(move |language, _, private| {
+                assert!(private);
+                Ok(match language {
+                    "rust" | "markdown" => Some("/host/bin/tool".into()),
+                    "python" if installed.load(Ordering::SeqCst) => {
+                        Some("/host/bin/pyright".into())
+                    }
+                    "python" | "javascript" | "typescript" => None,
+                    _ => panic!("unexpected lookup: {language}"),
+                })
+            }),
+            install: Arc::new(move |language, _| {
+                tx.send(language.to_string()).unwrap();
+                Err("mock installation".into())
+            }),
+            uninstall: Arc::new(|_| panic!("unexpected removal")),
+        }),
+    );
+    app.recommendations = Default::default();
+    (app, now_installed, installs)
+}
+
+fn finish_project_check(app: &mut App) {
+    let started = Instant::now();
+    while !app.poll_lsp() {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn review_project_check(app: &mut App) {
+    app.lsp_command(&["recommend".into()]).unwrap();
+    if !matches!(app.mode, Mode::Confirm(_)) {
+        finish_project_check(app);
+    }
+}
+
+#[test]
+fn project_recommendations_recheck_before_showing_the_dialog() {
+    let (mut app, installed, installs) = recommendation_workspace("lsp-cache", false);
+    finish_project_check(&mut app);
+    installed.store(true, Ordering::SeqCst);
+    review_project_check(&mut app);
+    assert!(matches!(app.mode, Mode::Normal));
+    assert!(app
+        .notices
+        .history()
+        .any(|n| n.text.contains("No project language servers")));
+    assert!(installs.try_recv().is_err());
+}
+
+#[test]
+fn project_recommendations_report_an_empty_approved_recheck() {
+    let (mut app, installed, installs) = recommendation_workspace("lsp-empty", false);
+    finish_project_check(&mut app);
+    review_project_check(&mut app);
+    installed.store(true, Ordering::SeqCst);
+    app.answer_confirm(true);
+    finish_project_check(&mut app);
+    assert!(app
+        .notices
+        .history()
+        .any(|n| n.text.contains("No project language servers")));
+    assert!(installs.try_recv().is_err());
+}
+
+#[test]
+fn project_recommendations_explicit_scan_reports_empty_background_result() {
+    let (mut app, installed, _) = recommendation_workspace("lsp-pending", false);
+    installed.store(true, Ordering::SeqCst);
+    app.poll_lsp();
+    app.lsp_command(&["scan".into()]).unwrap();
+    finish_project_check(&mut app);
+    assert!(
+        message(&app).contains("No project language servers"),
+        "{}",
+        message(&app)
+    );
+    assert!(app
+        .notices
+        .history()
+        .any(|n| n.text.contains("No project language servers")));
+}
+
+#[test]
+fn project_recommendations_late_review_cannot_take_over_after_input() {
+    let (mut app, _, installs) = recommendation_workspace("lsp-late", false);
+    app.lsp_command(&["recommend".into()]).unwrap();
+    app.handle_paste("");
+    app.alert("new foreground status");
+    finish_project_check(&mut app);
+    assert_eq!(message(&app), "new foreground status");
+    assert!(matches!(app.mode, Mode::Normal));
+    assert!(app
+        .notices
+        .history()
+        .any(|n| n.text.contains("lsp recommend")));
+    assert!(installs.try_recv().is_err());
+}
+
+#[test]
+fn project_recommendations_report_discarded_approval() {
+    let (mut app, _, installs) = recommendation_workspace("lsp-discarded", false);
+    finish_project_check(&mut app);
+    review_project_check(&mut app);
+    app.answer_confirm(true);
+    app.workspace_changed();
+    app.poll_lsp();
+    assert!(app
+        .notices
+        .history()
+        .any(|n| n.text.contains("Approval discarded")));
+    assert!(installs.try_recv().is_err());
+}
+
+#[test]
+fn project_recommendations_check_the_host_and_only_install_the_confirmed_batch() {
+    let (mut app, now_installed, installs) =
+        recommendation_workspace("lsp-project-recommendations", true);
+    let scan = |app: &mut App| {
+        app.alert("foreground transfer failed");
+        finish_project_check(app);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(message(app), "foreground transfer failed");
+        assert!(app
+            .notices
+            .history()
+            .any(|notice| notice.text.contains("lsp recommend")));
+        review_project_check(app);
+        let Mode::Confirm(state) = &app.mode else {
+            panic!("not offered")
+        };
+        assert_eq!(state.confirm.items.len(), 2);
+        assert!(state
+            .confirm
+            .items
+            .iter()
+            .any(|s| s.starts_with("pyright ")));
+        assert!(state
+            .confirm
+            .items
+            .iter()
+            .any(|s| s.starts_with("typescript-language-server ")));
+        assert!(state
+            .confirm
+            .message
+            .contains(&app.remote.workspace.as_ref().unwrap().destination));
+    };
+    scan(&mut app);
+    app.answer_confirm(false);
+    assert!(installs.try_recv().is_err());
+    review_project_check(&mut app);
+    app.workspace_changed();
+    app.answer_confirm(true);
+    assert!(message(&app).contains("lsp recommend"));
+    scan(&mut app);
+    assert!(installs.try_recv().is_err());
+    now_installed.store(true, Ordering::SeqCst);
+    app.answer_confirm(true);
+    let mut seen = None;
+    wait_until(&mut app, "confirmed installation", |app| {
+        app.poll_lsp();
+        seen = installs.try_recv().ok();
+        seen.is_some()
+    });
+    assert_eq!(seen.as_deref(), Some("javascript"));
+    assert!(installs.try_recv().is_err());
+}
+
 fn held_workspace_open(tag: &str) -> (Arc<DirFiles>, App) {
     let host = new_host(tag);
     host.hold_lists.store(true, Ordering::SeqCst);

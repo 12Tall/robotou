@@ -435,6 +435,7 @@ pub struct App {
     pub hidden_docks: Vec<DockKind>,
     /// The git branch for the status row, asked for in the background.
     pub git_badge: crate::statusbar::GitPoll,
+    reminders: crate::calendar::Reminders,
     /// Target-host telemetry for Row 2 of the status bar, polled in the background.
     pub metrics: crate::host_metrics::MetricsPoll,
     /// The column each menu word of the top row starts at, for opening its menu there.
@@ -484,6 +485,7 @@ pub struct App {
     pub clicks: u8,
     /// The language servers of this session.
     pub lsp: LspManager,
+    pub(crate) recommendations: crate::lsp::recommend::Recommendations,
     /// Missing-server questions waiting for the notification-area menu.
     pub(crate) lsp_install_questions: std::collections::VecDeque<(String, String)>,
     /// The debug session and the breakpoints.
@@ -622,6 +624,7 @@ impl App {
             palette_symbols: None,
             hidden_docks: Vec::new(),
             git_badge: crate::statusbar::GitPoll::default(),
+            reminders: Default::default(),
             metrics: crate::host_metrics::MetricsPoll::default(),
             status_targets: Vec::new(),
             menu_words: Vec::new(),
@@ -646,6 +649,7 @@ impl App {
             last_click: None,
             clicks: 0,
             lsp: LspManager::none(),
+            recommendations: Default::default(),
             lsp_install_questions: std::collections::VecDeque::new(),
             problems: BTreeMap::new(),
             jumps_back: Vec::new(),
@@ -858,6 +862,13 @@ impl App {
                     let console = self.new_blank_console();
                     // The databases list has the focus first, as the panel had.
                     BoxArea::beside(self.docks.db, &[console], self.docks.db)
+                }
+                // Never adopt a saved layout's inert OTP record as the live box.
+                Launcher::Otp => {
+                    let id = self.ws.alloc_pane_id();
+                    self.panes
+                        .insert(id, make_pane(&PaneKind::Otp, &Value::Null));
+                    BoxArea::leaf(id)
                 }
                 Launcher::Addon(alias) => {
                     let panel_kind = crate::addons::launcher_panel_kind(alias)
@@ -1077,6 +1088,14 @@ impl App {
             })
             .collect();
         for (id, kind, state) in replacements {
+            if kind == crate::addons::canonical_kind(PaneKind::Otp)
+                && !self
+                    .boxes
+                    .get(&Launcher::Otp)
+                    .is_some_and(|area| area.focus == id)
+            {
+                continue;
+            }
             self.panes.insert(id, make_pane(&kind, &state));
         }
     }
@@ -1292,6 +1311,10 @@ impl App {
     pub fn tick(&mut self) -> bool {
         self.refresh_replace_open_epochs();
         let mut dirty = self.poll_git_badge();
+        if let Some(message) = self.reminders.poll() {
+            self.notify(message);
+            dirty = true;
+        }
         dirty |= self.poll_properties();
         dirty |= self.poll_host_metrics();
         dirty |= self.poll_plugins();
@@ -1433,6 +1456,7 @@ impl App {
     pub(crate) fn begin_input(&mut self, preserve_quit: bool, preserve_switch: bool) {
         debug_assert!(!self.handling_input);
         self.handling_input = true;
+        self.recommendations.interrupt_review();
         self.repeating_workspace_parent = std::mem::take(&mut self.workspace_parent_armed);
         if !preserve_quit || self.repeating_workspace_parent {
             self.quit_armed = false;
@@ -1491,6 +1515,7 @@ impl App {
 
     /// Pasted text goes to the focused editor as one insert, or to the focused terminal.
     pub fn handle_paste(&mut self, text: &str) {
+        self.recommendations.interrupt_review();
         self.changed = true;
         if matches!(self.mode, Mode::Palette(_)) {
             self.paste_in_palette(text);
@@ -3055,9 +3080,46 @@ impl App {
                         (id, enabled)
                     })
                     .collect();
+                // OTP has a single process-wide, ephemeral box (see Desk::activate).
+                // Drop it, including pending unlock receivers, before it can be transferred.
+                if crate::addons::explicit_choice(text, "otp").map_err(anyhow::Error::msg)?
+                    == Some(false)
+                {
+                    crate::addons::enablement_from_toml(text).map_err(anyhow::Error::msg)?;
+                    if self.modal == Some(Launcher::Otp) {
+                        self.close_modal();
+                    }
+                    if let Some(area) = self.boxes.remove(&Launcher::Otp) {
+                        for id in area.layout.pane_ids() {
+                            self.panes.remove(&id);
+                        }
+                    }
+                    // An old layout can still own a live tile outside the box.
+                    // Replace it in place so the layout keeps a valid pane id.
+                    for pane in self.panes.values_mut() {
+                        if pane.kind() == PaneKind::Otp {
+                            *pane = crate::panes::retired_otp_tile(&Value::Null);
+                        }
+                    }
+                    if crate::addons::is_enabled("otp") {
+                        crate::addons::set_runtime_enabled("otp", false)
+                            .map_err(anyhow::Error::msg)?;
+                    }
+                }
                 crate::addons::configure(text).map_err(anyhow::Error::msg)?;
                 for (id, enabled) in before {
-                    if !enabled && crate::addons::is_enabled(&id) {
+                    if enabled
+                        && matches!(id.as_str(), "todo" | "calendar")
+                        && crate::addons::explicit_choice(text, &id).map_err(anyhow::Error::msg)?
+                            == Some(false)
+                    {
+                        if self.modal.is_some_and(|l| l.label() == id) {
+                            self.close_modal();
+                        }
+                        crate::addons::set_runtime_enabled(&id, false)
+                            .map_err(anyhow::Error::msg)?;
+                        self.reconcile_addon_panes(&id);
+                    } else if !enabled && crate::addons::is_enabled(&id) {
                         self.reconcile_addon_panes(&id);
                     }
                 }
@@ -4264,6 +4326,8 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("ssh.disconnect", "SSH: disconnect").slash("ssh disconnect"),
         CommandSpec::new("ssh.status", "SSH: connection status").slash("ssh status"),
         CommandSpec::new("plugins.list", "Plugins: list").slash("plugin list"),
+        CommandSpec::new("plugins.builtin", "Plugins: manage built-in plugins")
+            .slash("plugin builtin"),
         CommandSpec::new("plugins.enable", "Plugins: enable one")
             .slash("plugin enable")
             .args("<name>"),

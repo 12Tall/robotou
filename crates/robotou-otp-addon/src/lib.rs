@@ -17,6 +17,7 @@ const VAULT: &str = "codes.json";
 #[derive(Default)]
 struct OtpLifecycle {
     vault: OnceLock<PathBuf>,
+    keyring: Arc<robotou_vault::Keyring>,
 }
 
 impl AddonLifecycle for OtpLifecycle {
@@ -33,12 +34,28 @@ impl AddonLifecycle for OtpLifecycle {
     }
 
     fn lock(&self) {
-        robotou_vault::Keyring::shared().hold();
+        self.keyring.hold();
+    }
+
+    fn lock_for_disable(&self) {
+        // Disabling this add-on must neither unlock OTP via a remembered shared
+        // key on re-enable nor invalidate Mail's independent running session.
+        self.keyring.require_otp_reauthentication();
     }
 }
 
 pub fn register(registry: &mut Registry) -> Result<(), RegistryError> {
-    let lifecycle = Arc::new(OtpLifecycle::default());
+    let lifecycle = Arc::new(OtpLifecycle {
+        keyring: robotou_vault::Keyring::shared(),
+        ..Default::default()
+    });
+    register_with_lifecycle(registry, lifecycle)
+}
+
+fn register_with_lifecycle(
+    registry: &mut Registry,
+    lifecycle: Arc<OtpLifecycle>,
+) -> Result<(), RegistryError> {
     let owner = lifecycle.clone();
     let panel = ViewId::new("panel").unwrap();
     registry.register(AddonRegistration {
@@ -86,4 +103,35 @@ pub fn register(registry: &mut Registry) -> Result<(), RegistryError> {
         },
         lifecycle,
     })
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn global_lock_still_blocks_key_recall() {
+        let lifecycle = OtpLifecycle::default();
+        lifecycle.lock();
+        assert_eq!(
+            lifecycle.keyring.recall_state(),
+            robotou_vault::Recall::Held
+        );
+    }
+
+    #[test]
+    fn disable_requires_otp_authentication_without_holding_the_shared_keyring() {
+        let lifecycle = Arc::new(OtpLifecycle::default());
+        let mut registry = Registry::default();
+        let id = AddonId::new("otp").unwrap();
+        register_with_lifecycle(&mut registry, lifecycle.clone()).unwrap();
+        registry.enable(&id).unwrap();
+        let recall = lifecycle.keyring.recall_state();
+        assert!(!lifecycle.keyring.otp_reauthentication_required());
+        registry.disable(&id, true).unwrap();
+        assert!(lifecycle.keyring.otp_reauthentication_required());
+        assert_eq!(lifecycle.keyring.recall_state(), recall);
+        registry.enable(&id).unwrap();
+        assert!(lifecycle.keyring.otp_reauthentication_required());
+    }
 }

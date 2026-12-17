@@ -786,6 +786,17 @@ fn remote_catalog_and_actions_never_fall_back_to_local_installations() {
         crate::install::installed_executable(data.path(), crate::install::spec("python").unwrap());
     fs::create_dir_all(exe.parent().unwrap()).unwrap();
     fs::write(&exe, b"local").unwrap();
+    let python = crate::install::spec("python").unwrap();
+    fs::write(
+        crate::install::install_dir(data.path(), python).join(".robotou-installed-v1"),
+        python.server,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let state = |manager: &LspManager| {
         manager
             .catalog_in(Some(data.path()))

@@ -2,6 +2,8 @@
 //! go to the Problems store and to every editor, hover to the editor showing the file, and
 //! locations to a jump or the Usages list. Also the jump list and `lsp`.
 
+pub(crate) mod recommend;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,7 +35,7 @@ impl App {
         for job in self.lsp.take_jobs() {
             self.add_job(job);
         }
-        let any = !replies.is_empty();
+        let any = self.poll_recommendations() || !replies.is_empty();
         for reply in replies {
             self.route_lsp(reply);
         }
@@ -589,6 +591,9 @@ impl App {
 
     /// `lsp`: a read-only list, `lsp restart`, or install/uninstall for one language.
     pub(crate) fn lsp_command(&mut self, args: &[String]) -> anyhow::Result<()> {
+        if let Some("recommend" | "scan") = args.first().map(String::as_str) {
+            return self.review_recommendations(args[0] == "scan");
+        }
         if args.first().map(String::as_str) == Some("install") {
             let language = args.get(1).context(t!("usage: lsp install <language>"))?;
             self.require_lsp_target()?;

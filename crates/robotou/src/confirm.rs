@@ -148,6 +148,7 @@ pub enum Then {
     /// Open another workspace.
     Switch(Switch),
     InstallServer(Box<crate::remote_server::InstallJob>),
+    InstallRecommendations(Box<crate::lsp::recommend::Batch>),
     SaveNew(crate::file_actions::NewFile),
     MoveCut(Box<crate::file_actions::MovePlan>),
     CopyRemote(Box<crate::file_actions::CopyPlan>),
@@ -504,6 +505,7 @@ impl App {
                 self.switch_workspace(to);
             }
             Then::InstallServer(job) => self.start_server_install(*job),
+            Then::InstallRecommendations(batch) => self.install_recommendations(*batch),
             Then::CopyRemote(approved) => {
                 if let Err(err) = self.confirm_remote_copy(*approved) {
                     self.alert(err.to_string());

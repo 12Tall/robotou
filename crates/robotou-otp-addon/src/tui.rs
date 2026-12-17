@@ -12,6 +12,9 @@
 //! a add (an otpauth:// URI), i import a file, d delete (asks), n next code of a counter (HOTP)
 //! entry, L lock.
 
+mod qr;
+use qr::Scan;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -304,6 +307,7 @@ struct Layout {
 enum Prompt {
     Filter,
     Add(Input),
+    Scan(Scan),
     /// The local file to import and its shared suggestion list.
     ImportPath(Input, SuggestionList),
     ImportPassword(ImportFile, Input),
@@ -671,10 +675,23 @@ impl OtpPane {
 
     /// Follows the other tab: locks when it locked, opens when it unlocked.
     fn follow_keyring(&mut self) -> bool {
+        // OTP-only revocation deliberately leaves Mail's key generation intact.
+        // Do not cancel a new, explicitly typed authentication.
+        if matches!(self.state, State::Open(_) | State::Unlocking(_, None))
+            && self.keyring.otp_reauthentication_required()
+        {
+            self.lock_here();
+            return true;
+        }
         let (unlocked, generation) = self.keyring.get();
         if generation == self.seen {
             return false;
         }
+        let cancelled = self.open_mut().is_some_and(|open| {
+            open.prompt
+                .take_if(|p| matches!(p, Prompt::Scan(_)))
+                .is_some()
+        });
         self.seen = generation;
         match unlocked {
             None => self.lock_here(),
@@ -683,6 +700,7 @@ impl OtpPane {
             Some(u) if matches!(self.state, State::Locked(_) | State::Create { .. }) => {
                 self.open_by_key(u)
             }
+            Some(_) if cancelled => self.say(t!("cancelled")),
             Some(_) => return false,
         }
         true
@@ -1363,6 +1381,7 @@ impl OtpPane {
                     open.prompt = Some(Prompt::Filter);
                 }
             }
+            Prompt::Scan(scan) => self.scan_key(scan, key),
             Prompt::Add(mut input) => {
                 if enter {
                     let text = input.text.clone();
@@ -1608,6 +1627,7 @@ impl OtpPane {
                 open.clear_revealed();
                 open.prompt = Some(Prompt::Filter);
             }
+            KeyCode::Char('s') => self.start_scan(),
             KeyCode::Char('a') => {
                 open.clear_revealed();
                 open.prompt = Some(Prompt::Add(Input::default()));
@@ -1852,6 +1872,31 @@ impl OtpPane {
                                 ),
                             ]));
                         }
+                        Some(Prompt::Scan(Scan::Selecting(_))) => {
+                            header.push(Line::styled(
+                                tr("Select one OTP QR code on this screen. Esc cancels."),
+                                bold,
+                            ));
+                        }
+                        Some(Prompt::Scan(Scan::Next(_))) => {
+                            header.push(Line::styled(
+                                tr("Press Enter to review the next QR entry, or Esc to stop."),
+                                bold,
+                            ));
+                        }
+                        Some(Prompt::Scan(Scan::Review(entries))) => {
+                            header.push(Line::styled(
+                                t!(
+                                    "QR: {n} remaining. y adds this code, n skips, Esc stops.",
+                                    n = entries.len()
+                                ),
+                                bold,
+                            ));
+                            if let Some(entry) = entries.front() {
+                                header
+                                    .push(Line::styled(sanitize_single_line(&entry.label()), bold));
+                            }
+                        }
                         Some(Prompt::Add(input)) => {
                             ask(&mut header, tr("Add (otpauth:// URI or setup key):"), input);
                         }
@@ -2009,9 +2054,9 @@ impl OtpPane {
                     let visible = Self::visible(open);
                     if open.vault.entries.is_empty() {
                         body.push(Line::styled(
-                        tr("No codes yet: i imports an Ente export or otpauth:// list, a adds one URI."),
-                        dim,
-                    ));
+                            tr("No codes yet: s scans a QR code, a adds a URI, i imports a file."),
+                            dim,
+                        ));
                     } else if visible.is_empty() {
                         body.push(Line::styled(tr("No code matches the filter."), dim));
                     }
@@ -2552,8 +2597,12 @@ impl Pane for OtpPane {
         focused: bool,
         scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
     ) {
+        // A redraw can precede the next tick after revocation.
+        if matches!(self.state, State::Open(_)) && self.keyring.otp_reauthentication_required() {
+            self.lock_here();
+        }
         // Shown locked: open with the remembered passphrase, if there is one.
-        if matches!(self.state, State::Locked(_)) {
+        if matches!(self.state, State::Locked(_)) && !self.keyring.otp_reauthentication_required() {
             self.keyring.recall(self.vaults());
         }
         self.drawn_second = (self.now)();
@@ -2648,7 +2697,7 @@ impl Pane for OtpPane {
     fn popup_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         if matches!(
             &self.state,
-            State::Open(open) if matches!(open.prompt, Some(Prompt::EditGroups(_)))
+            State::Open(open) if matches!(open.prompt, Some(Prompt::EditGroups(_) | Prompt::Scan(_)))
         ) {
             self.handle_key(key, ctx)
         } else {
@@ -2934,6 +2983,7 @@ impl Pane for OtpPane {
             }
         }
         dirty |= self.follow_keyring();
+        dirty |= self.poll_scan();
         if let Some(open) = self.open_mut() {
             if let Some(Prompt::ImportPath(input, suggestions)) = &mut open.prompt {
                 dirty |= suggestions.poll(&input.text);
@@ -3074,6 +3124,11 @@ impl Pane for OtpPane {
                     &[("Esc", "cancel")]
                 } else {
                     match open.prompt {
+                        Some(Prompt::Scan(Scan::Selecting(_))) => &[("Esc", "cancel")],
+                        Some(Prompt::Scan(Scan::Next(_))) => &[("Enter", "ok"), ("Esc", "cancel")],
+                        Some(Prompt::Scan(Scan::Review(_))) => {
+                            &[("y", "add"), ("n", "skip code"), ("Esc", "cancel")]
+                        }
                         Some(Prompt::Delete(_)) => &[("y", "delete"), ("other", "keep")],
                         Some(Prompt::ImportPath(_, ref suggestions)) if suggestions.is_open() => &[
                             ("↑↓", "choose"),
@@ -3111,6 +3166,7 @@ impl Pane for OtpPane {
                             ("Tab", "group filter"),
                             ("/", "filter"),
                             ("a", "add"),
+                            ("s", "scan QR"),
                             ("i", "import"),
                             ("d", "delete"),
                             ("n", "next (HOTP)"),
@@ -3132,6 +3188,10 @@ impl Pane for OtpPane {
         let Some(open) = self.open_mut() else {
             return true;
         };
+        if matches!(open.prompt, Some(Prompt::Scan(_))) {
+            open.prompt = None;
+            return true;
+        }
         let Some(Prompt::EditGroups(editor)) = &mut open.prompt else {
             return true;
         };
@@ -3301,6 +3361,8 @@ mod tests {
         p.settle();
         p
     }
+
+    mod scan;
 
     #[test]
     fn create_needs_a_long_passphrase_typed_twice() {
@@ -3522,6 +3584,24 @@ mod tests {
         }
         assert!(matches!(next.state, State::Locked(_)), "{}", text(&next));
         assert!(text(&next).contains("Passphrase:"), "{}", text(&next));
+    }
+
+    #[test]
+    fn otp_only_reauthentication_locks_an_open_pane_without_a_shared_generation_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked(dir.path());
+        let keyring = p.keyring.clone();
+        assert!(matches!(p.state, State::Open(_)));
+        let generation = keyring.generation();
+        keyring.require_otp_reauthentication();
+        p.tick();
+        assert!(matches!(p.state, State::Locked(_)));
+        assert!(keyring.is_generation_unlocked(generation));
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        p.settle();
+        assert!(matches!(p.state, State::Open(_)));
+        assert!(!keyring.otp_reauthentication_required());
     }
 
     #[test]

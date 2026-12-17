@@ -687,6 +687,138 @@ fn the_provider_wizard_waits_for_a_dirty_draft_and_esc_leaves_it() {
 }
 
 #[test]
+fn settings_search_handles_real_app_shortcuts_and_escape_before_modal_close() {
+    let dir = TempDir::new().unwrap();
+    let mut app = crate::app::App::new_default();
+    app.execute("tab.goto", vec!["settings".into()]).unwrap();
+    let id = app.focused_id();
+    app.panes.insert(
+        id,
+        Box::new(SettingsPane::with_dir(Some(dir.path().into()))),
+    );
+    for c in "/files.icons".chars() {
+        app.handle_key(KeyEvent::from(KeyCode::Char(c)));
+    }
+    let shown = app_screen(&mut app);
+    assert!(shown.contains("1/1  files.icons"), "{shown}");
+    app.handle_key(KeyEvent::from(KeyCode::Esc));
+    assert_eq!(app.focused_id(), id);
+    assert!(!app_screen(&mut app).contains("1/1  files.icons"));
+    assert!(!dir.path().join("config.toml").exists());
+}
+
+#[test]
+fn active_search_survives_a_live_refresh_without_writing_the_selected_value() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("config.toml");
+    let config = "[files]\nicons = false\n";
+    fs::write(&path, config).unwrap();
+    let mut pane = SettingsPane::with_dir(Some(dir.path().into()));
+    assert!(pane.form.select("addons.otp.enabled"));
+    for c in "/files.icons".chars() {
+        key(&mut pane, KeyCode::Char(c));
+    }
+    assert_eq!(pane.form.selected_field().unwrap().label, "icons");
+    let refreshed = format!("{config}[lsp.test_language]\nenabled = false\n");
+    fs::write(&path, &refreshed).unwrap();
+    pane.run_command("settings.refresh_form", &[], &mut Ctx::new());
+    key(&mut pane, KeyCode::Backspace);
+    assert_eq!(fs::read_to_string(&path).unwrap(), refreshed);
+    assert!(screen(&mut pane).contains("1/1  files.icon"));
+    key(&mut pane, KeyCode::Esc);
+    assert_eq!(pane.form.selected_field().unwrap().label, "OTP");
+}
+
+#[test]
+fn last_section_fills_the_viewport_after_a_jump_and_resize() {
+    let mut form = form::Form::new("");
+    form.handle_key(&KeyEvent::from(KeyCode::Char('[')));
+    for height in [8, 24] {
+        let area = Rect::new(0, 0, 110, height);
+        let mut buf = Buffer::empty(area);
+        form.render(area, (0, 0), &mut buf, true);
+        let last_row: String = (28..area.width)
+            .map(|x| buf[(x, height - 1)].symbol())
+            .collect();
+        assert!(last_row.contains("keymap.toml"), "{last_row:?}");
+    }
+}
+
+#[test]
+fn search_navigates_without_editing_and_escape_restores_the_field() {
+    let dir = TempDir::new().unwrap();
+    let mut pane = SettingsPane::with_dir(Some(dir.path().into()));
+    let start = pane.form.selected;
+    key(&mut pane, KeyCode::Char('/'));
+    assert!(pane.wants_esc());
+    assert_eq!(
+        pane.popup_paste("addons.otp.enabled", &mut Ctx::new()),
+        Handled::Yes
+    );
+    assert!(screen(&mut pane).contains("1/1"));
+    assert_eq!(pane.form.selected_field().unwrap().label, "OTP");
+    key(&mut pane, KeyCode::Esc);
+    assert_eq!(pane.form.selected, start);
+    robotou_core::i18n::with_lang(robotou_core::i18n::Lang::ZhCn, || {
+        key(&mut pane, KeyCode::Char('/'));
+        for c in "语言服务器".chars() {
+            key(&mut pane, KeyCode::Char(c));
+        }
+        assert_eq!(
+            pane.form.selected_field().unwrap().label,
+            "Install missing servers"
+        );
+        let first = pane.form.selected;
+        key(&mut pane, KeyCode::Down);
+        assert_ne!(pane.form.selected, first);
+        key(&mut pane, KeyCode::Enter);
+        assert!(!pane.form.searching());
+        assert!(pane.form.editing.is_none());
+    });
+    assert!(!dir.path().join("config.toml").exists());
+}
+
+#[test]
+fn section_clicks_are_pane_relative_and_collapse_on_narrow_screens() {
+    let dir = TempDir::new().unwrap();
+    let mut pane = SettingsPane::with_dir(Some(dir.path().into()));
+    let wide = Rect::new(7, 4, 137, 26);
+    let mut buf = Buffer::empty(wide);
+    pane.render(wide, &mut buf, true, &mut Vec::new());
+    let y = (wide.y..wide.bottom())
+        .find(|&y| {
+            (wide.x..wide.x + 26)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+                .contains("Language servers")
+        })
+        .unwrap();
+    pane.handle_mouse(
+        MouseEvent {
+            column: 3,
+            row: y - wide.y,
+            kind: MouseEventKind::Down(MouseButton::Left),
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut Ctx::new(),
+    );
+    assert_eq!(
+        pane.form.selected_field().unwrap().label,
+        "Install missing servers"
+    );
+    let index = pane.form.selected;
+    key(&mut pane, KeyCode::Char(']'));
+    assert!(pane.form.selected > index);
+    key(&mut pane, KeyCode::Char('['));
+    assert_eq!(pane.form.selected, index);
+    let narrow = Rect::new(0, 0, 65, 12);
+    let mut buf = Buffer::empty(narrow);
+    pane.render(narrow, &mut buf, true, &mut Vec::new());
+    assert!((0..narrow.height).all(|y| buf[(26, y)].symbol() != "│"));
+    assert_eq!(pane.form.selected, index);
+}
+
+#[test]
 fn the_form_saves_each_change_to_config_toml_keeping_the_rest() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("config.toml");
