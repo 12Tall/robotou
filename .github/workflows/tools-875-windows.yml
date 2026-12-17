@@ -1,0 +1,115 @@
+name: Tools 875 (Windows)
+
+on:
+  push:
+    branches: [task/tools-875-windows]
+    paths: [.github/workflows/tools-875-windows.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: lsp
+            revision: dbb6e13d84ea0908a91a7ab3e45bd4544ef26dba
+          - suite: settings
+            revision: 7e1be8e07b1e15a870622684610358e5cb17cd7a
+          - suite: addons
+            revision: fcb44c11e3175f02bb099789d6c59ebf12ecad36
+    name: ${{ matrix.suite }} at ${{ matrix.revision }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: tools-875-${{ matrix.suite }}
+      - name: Run and verify each regression
+        shell: bash
+        env:
+          SUITE: ${{ matrix.suite }}
+          REVISION: ${{ matrix.revision }}
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          RUST_TEST_THREADS: '4'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          results=$(mktemp)
+          check() {
+            echo "Testing $SUITE $REVISION: $* (${#tests[@]} cases)"
+            cargo test --locked -p robotou --bin robotou "$@" \
+              -- --exact --format pretty --color never "${tests[@]}" | tr -d '\r' | tee "$results"
+            for test in "${tests[@]}"; do
+              if ! grep -Fxq "test $test ... ok" "$results"; then
+                echo "::error::Missing or skipped test: $test"
+                exit 1
+              fi
+            done
+          }
+
+          tests=(i18n_tests::every_piece_of_chrome_is_translated_into_chinese_and_japanese)
+          case "$SUITE" in
+            lsp)
+              tests+=(
+                manager::recommend::tests::markers_and_file_names_skip_generated_and_outside_paths
+                manager::recommend::tests::remote_probe_filters_policy_custom_commands_installed_and_shared_packages
+                install::tests::windows_lookup_uses_pathext_order_and_ignores_the_unix_npm_shim
+                remote::tests::a_windows_cache_path_changes_separators_on_the_way_and_back
+                tests::automatic_installs_wait_for_a_committed_target_and_do_not_cross_hosts
+                tests::remote_install_completion_and_missing_questions_cannot_follow_a_host_switch
+                lsp_tests::pending_remote_restore_does_not_offer_or_change_local_language_servers
+                remote_tests::a_server_install_only_provisions_reviewed_language_tools_after_the_server
+                remote_tests::project_recommendations_explicit_scan_reports_empty_background_result
+                remote_tests::project_recommendations_late_review_cannot_take_over_after_input
+                remote_tests::project_recommendations_check_the_host_and_only_install_the_confirmed_batch
+                remote_tests::project_recommendations_recheck_before_showing_the_dialog
+                remote_tests::project_recommendations_report_an_empty_approved_recheck
+                remote_tests::project_recommendations_report_discarded_approval
+              )
+              check -p robotou-lsp --lib
+              ;;
+            settings)
+              tests+=(
+                panes::settings::form::tests::bottom_scroll_request_preserves_host_draft
+                panes::settings::form::tests::bottom_scroll_request_preserves_selected_row
+                panes::settings::form::tests::history_exclusions_round_trip_each_pattern_with_spaces
+                panes::settings::form::tests::last_section_stays_visible_when_a_multiline_list_moves_onto_the_page
+                panes::settings::form::tests::scrollbar_step_above_a_multiline_list_survives_redraw
+                panes::settings::tests::active_search_survives_a_live_refresh_without_writing_the_selected_value
+                panes::settings::tests::last_section_fills_the_viewport_after_a_jump_and_resize
+                panes::settings::tests::section_clicks_are_pane_relative_and_collapse_on_narrow_screens
+                panes::settings::tests::search_navigates_without_editing_and_escape_restores_the_field
+                panes::settings::tests::settings_search_handles_real_app_shortcuts_and_escape_before_modal_close
+                panes::settings::tests::settings_screen_states
+              )
+              check
+              check --no-default-features
+              ;;
+            addons)
+              tests+=(
+                plugin_tests::builtin_plugin_menu_keeps_otp_separate_from_external_grants
+                tests::otp_addon_disabled_is_inert_and_enabling_restores_the_legacy_pane
+                tests::otp_live_disable_drops_open_codes_without_touching_the_vault_or_mail
+                tests::otp_legacy_tile_cannot_keep_codes_visible_after_disable
+              )
+              check --no-default-features
+              tests+=(
+                tests::mail_off_toggle_keeps_dirty_composer_and_running_services_until_restart
+                tests::global_lock_invalidates_pending_disable_before_callbacks
+                lifecycle_tests::disable_requires_otp_authentication_without_holding_the_shared_keyring
+                lifecycle_tests::global_lock_still_blocks_key_recall
+                tui::tests::otp_only_reauthentication_locks_an_open_pane_without_a_shared_generation_change
+                tui::tests::idle_expiry_stays_locked_through_real_tick_and_render_with_remembered_credential
+              )
+              check -p robotou-addon-api -p robotou-otp-addon --lib
+              ;;
+            *) exit 1 ;;
+          esac
