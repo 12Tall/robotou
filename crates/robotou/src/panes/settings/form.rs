@@ -3,6 +3,8 @@
 //! and remote hosts. A change is one edit of the file with `toml_edit`, so comments and the rest
 //! of the file stay as they were; the pane checks and saves it.
 
+mod navigation;
+
 use anyhow::{bail, Context, Result};
 use ratatui::{
     buffer::Buffer,
@@ -219,6 +221,7 @@ pub struct Form {
     scroll: usize,
     /// Where each row was drawn, for clicks: (y, row).
     targets: Vec<(u16, usize)>,
+    navigation: navigation::Navigation,
     /// The x where values start, for clicks on them.
     value_x: u16,
     /// Why the file could not be read as settings, shown instead of the rows' values.
@@ -341,6 +344,7 @@ impl Form {
             armed: false,
             scroll: 0,
             targets: Vec::new(),
+            navigation: navigation::Navigation::default(),
             value_x: 0,
             problem: None,
             suggestions: SuggestionList::default(),
@@ -364,6 +368,7 @@ impl Form {
         };
         self.problem = problem;
         self.rows = rows(&table, text);
+        self.navigation = navigation::Navigation::default();
         self.editing = None;
         self.suggestions.close();
         self.armed = false;
@@ -375,6 +380,10 @@ impl Form {
 
     /// Reloads values changed elsewhere while retaining an in-progress field draft.
     pub fn reload_preserving_edit(&mut self, text: &str) {
+        if self.searching() {
+            self.reload_search(text);
+            return;
+        }
         let editing = self.editing.take();
         let selected = self.selected_field().map(|field| field.path.clone());
         self.reload(text);
@@ -458,6 +467,7 @@ impl Form {
             }
             _ => false,
         })?;
+        self.navigation.search = None;
         Some(self.leave_to(found))
     }
 
@@ -465,10 +475,42 @@ impl Form {
         robotou_core::ScrollPosition::new(self.rows.len(), shown, self.scroll)
     }
 
+    /// Fit the selection after either a scrollbar request or a layout change.
+    fn first_for_selection(&self, first: usize, shown: usize) -> usize {
+        let first = first.min(self.selected);
+        // The scrollbar counts logical rows. Reserve one screen line for the
+        // selection, then fit whole preceding rows including list continuations.
+        let mut remaining = shown.saturating_sub(1);
+        for i in (first..self.selected).rev() {
+            let height = match &self.rows[i] {
+                Row::Field(field) if field.control == Control::List => field
+                    .value
+                    .as_deref()
+                    .unwrap_or(&field.default)
+                    .split('\n')
+                    .take(remaining + 1)
+                    .count(),
+                _ => 1,
+            };
+            if height > remaining {
+                return i + 1;
+            }
+            remaining -= height;
+        }
+        first
+    }
+
     pub fn set_first_row(&mut self, first: usize, shown: usize) -> Outcome {
-        self.scroll = first.min(self.rows.len().saturating_sub(shown));
-        let end = self.scroll.saturating_add(shown.max(1));
-        if self.selected < self.scroll || self.selected >= end {
+        let position = self.scroll_position(shown);
+        let first = first.min(position.last());
+        // A multiline row can put the rendered top past the scrollbar's last
+        // logical position. Repeating that position must not leave a draft.
+        if first == position.first {
+            return Outcome::None;
+        }
+        self.scroll = first;
+        if self.first_for_selection(self.scroll, shown) != self.scroll {
+            let end = self.scroll.saturating_add(shown.max(1));
             let target = (self.scroll..end.min(self.rows.len()))
                 .find(|&i| self.selectable(i))
                 .or_else(|| (0..self.rows.len()).rev().find(|&i| self.selectable(i)))
@@ -502,6 +544,9 @@ impl Form {
     }
 
     pub fn handle_key(&mut self, key: &KeyEvent) -> Outcome {
+        if self.searching() {
+            return self.search_key(key);
+        }
         let offers = self.selected_offers_suggestions();
         if offers && key.code == KeyCode::Char(' ') && key.modifiers.contains(KeyModifiers::CONTROL)
         {
@@ -585,6 +630,12 @@ impl Form {
             self.armed = false;
         }
         match key.code {
+            KeyCode::Char('/') => {
+                self.start_search();
+                Outcome::None
+            }
+            KeyCode::Char('[') | KeyCode::BackTab => self.section_step(false),
+            KeyCode::Char(']') => self.section_step(true),
             KeyCode::Up => self.step(-1),
             KeyCode::Down => self.step(1),
             KeyCode::PageUp => self.step(-10),
@@ -610,6 +661,7 @@ impl Form {
                     _ => Outcome::None,
                 }
             }
+            KeyCode::Tab => self.section_step(true),
             KeyCode::Right => self.cycle(1),
             KeyCode::Left => self.cycle(-1),
             KeyCode::Delete | KeyCode::Backspace => self.reset(),
@@ -953,6 +1005,12 @@ impl Form {
     }
 
     pub fn handle_mouse(&mut self, ev: &MouseEvent) -> Outcome {
+        if self.searching() {
+            if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
+                self.navigation.search = None;
+            }
+            return Outcome::None;
+        }
         if self.selected_offers_suggestions() {
             match self.suggestions.mouse(ev) {
                 SuggestAction::Accept(candidate) => return self.accept_suggestion(candidate),
@@ -964,6 +1022,9 @@ impl Form {
             MouseEventKind::ScrollDown => self.step(3),
             MouseEventKind::ScrollUp => self.step(-3),
             MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(outcome) = self.sidebar_click(ev) {
+                    return outcome;
+                }
                 let Some(&(_, row)) = self.targets.iter().find(|(y, _)| *y == ev.row) else {
                     return Outcome::None;
                 };
@@ -998,6 +1059,7 @@ impl Form {
     /// to it.
     pub fn render(&mut self, area: Rect, origin: (u16, u16), buf: &mut Buffer, focused: bool) {
         self.targets.clear();
+        let area = self.render_sidebar(area, origin, buf);
         if area.height == 0 || area.width == 0 {
             return;
         }
@@ -1012,15 +1074,16 @@ impl Form {
             top = 1;
         }
         let visible = (area.height as usize).saturating_sub(top);
+        // A section jump or taller viewport can put the top beyond the bar's last page.
+        self.scroll = self.scroll.min(self.rows.len().saturating_sub(visible));
         if self.selected < self.scroll {
             self.scroll = self.selected;
             // Its heading too.
             if self.scroll > 0 && matches!(self.rows[self.scroll - 1], Row::Heading(_)) {
                 self.scroll -= 1;
             }
-        } else if self.selected >= self.scroll + visible {
-            self.scroll = self.selected + 1 - visible;
         }
+        self.scroll = self.first_for_selection(self.scroll, visible);
         self.value_x = (area.x + LABEL_WIDTH as u16).saturating_sub(origin.0);
         let mut suggestion_field = None;
         for i in self.scroll..self.rows.len() {
@@ -1134,6 +1197,9 @@ impl Form {
 
     /// The keys, for the pane's hint line.
     pub fn keys(&self) -> String {
+        if self.searching() {
+            return t!("↑↓ Matches · Enter select · Esc cancel");
+        }
         if let Some(hints) = self.suggestions.hints() {
             return hints;
         }
@@ -2246,6 +2312,96 @@ mod tests {
     }
 
     #[test]
+    fn last_section_stays_visible_when_a_multiline_list_moves_onto_the_page() {
+        let mut form = Form::new("[terminal]\nhistory_exclude = ['one', 'two', 'three']\n");
+        let list = form
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::Field(field) if field.control == Control::List))
+            .unwrap();
+        form.handle_key(&KeyEvent::from(KeyCode::Char('[')));
+        assert!(matches!(
+            form.rows[form.selected],
+            Row::Button(_, _, Button::Command("settings.config"))
+        ));
+        let tall = (form.rows.len() - list) as u16;
+        for height in [8, tall, tall + 2, tall] {
+            let area = Rect::new(0, 0, 110, height);
+            let mut buf = Buffer::empty(area);
+            form.render(area, (0, 0), &mut buf, true);
+            assert!(
+                form.targets.iter().any(|&(_, i)| i == form.selected),
+                "selected row {} off screen at height {height}",
+                form.selected
+            );
+        }
+    }
+
+    // The last logical page starts at history_exclude, but its continuation
+    // lines force the rendered page to start further down.
+    fn last_page_with_list(form: &Form) -> Rect {
+        let list = form
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::Field(field) if field.control == Control::List))
+            .unwrap();
+        Rect::new(0, 0, 110, (form.rows.len() - list) as u16)
+    }
+
+    #[test]
+    fn bottom_scroll_request_preserves_selected_row() {
+        let mut form = Form::new("[terminal]\nhistory_exclude = ['one', 'two', 'three']\n");
+        let area = last_page_with_list(&form);
+        let mut buf = Buffer::empty(area);
+        form.handle_key(&KeyEvent::from(KeyCode::Char('[')));
+        form.render(area, (0, 0), &mut buf, true);
+        let pos = form.scroll_position(area.height as usize);
+        assert_eq!(pos.first, pos.last());
+        let before = (form.selected, form.scroll);
+        form.set_first_row(pos.first, pos.shown);
+        form.render(area, (0, 0), &mut buf, true);
+        assert_eq!((form.selected, form.scroll), before);
+    }
+
+    #[test]
+    fn bottom_scroll_request_preserves_host_draft() {
+        let mut form = Form::new(
+            "[terminal]\nhistory_exclude = ['a','b','c','d','e','f','g','h','i','j']\n\
+             [[remote.hosts]]\nid = 'demo'\ndestination = 'fixture'\nroot = '/tmp'\n",
+        );
+        let area = last_page_with_list(&form);
+        assert!(form.select("remote.hosts.root"));
+        form.handle_key(&KeyEvent::from(KeyCode::Enter));
+        form.paste("draft");
+        let draft = form.editing.as_ref().unwrap().string();
+        form.render(area, (0, 0), &mut Buffer::empty(area), true);
+        let pos = form.scroll_position(area.height as usize);
+        assert_eq!(pos.first, pos.last());
+        for requested in [pos.first + 3, pos.first] {
+            assert!(matches!(
+                form.set_first_row(requested, pos.shown),
+                Outcome::None
+            ));
+            assert_eq!(form.editing.as_ref().unwrap().string(), draft);
+        }
+    }
+
+    #[test]
+    fn scrollbar_step_above_a_multiline_list_survives_redraw() {
+        let mut form = Form::new("[terminal]\nhistory_exclude = ['one', 'two', 'three']\n");
+        let area = last_page_with_list(&form);
+        let shown = area.height as usize;
+        let mut buf = Buffer::empty(area);
+        form.handle_key(&KeyEvent::from(KeyCode::Char('[')));
+        form.render(area, (0, 0), &mut buf, true);
+        let requested = form.scroll_position(shown).first.checked_sub(1).unwrap();
+        form.set_first_row(requested, shown);
+        form.render(area, (0, 0), &mut buf, true);
+        assert_eq!(form.scroll_position(shown).first, requested);
+        assert!(form.targets.iter().any(|&(_, i)| i == form.selected));
+    }
+
+    #[test]
     fn history_exclusions_round_trip_each_pattern_with_spaces() {
         let mut form =
             Form::new("[terminal]\nhistory_exclude = ['deploy production-*', 'literal\\*']\n");
@@ -2366,7 +2522,7 @@ mod tests {
             .unwrap();
         let click = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: 0,
+            column: form.value_x.saturating_sub(1),
             row,
             modifiers: KeyModifiers::NONE,
         };

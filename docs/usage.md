@@ -103,6 +103,12 @@ again closes it, and what it showed is kept for the next time (`launcher toggle 
 first. DB and Mail open their boxes the same way (see [SQL](#sql-sqlite) and [Mail](#mail)). When the row is narrow, the launchers keep only
 their symbols, from the right; then the panel words at the right shrink to their first letter.
 
+In the Settings overview, click a section on the left or press `[` / `]` to jump
+between sections. The sidebar collapses on narrow screens. Press `/` and type a
+setting name, dotted key (such as `addons.otp.enabled`), or words from a section or
+description. Search uses names and descriptions, not values. Use ↑/↓ or Tab/Shift+Tab
+to cycle through matches, Enter to select without editing, or Esc to go back.
+
 robotou starts with one tab, the code tab, and shows no tab strip then. A session that has more
 tabs shows them after the launchers, numbered; when they do not fit, the ones other than the
 active one shrink to their numbers. Older sessions' web, OTP and settings tabs are left out.

@@ -1358,6 +1358,8 @@
 "scroll to bottom" = "最下部へスクロール"
 "sealed with another key" = "別の鍵で暗号化されています"
 "Search" = "検索"
+"/ Search settings · [ ] Sections" = "/ 設定を検索 · [ ] カテゴリ"
+"↑↓ Matches · Enter select · Esc cancel" = "↑↓ 検索結果 · Enter 選択 · Esc キャンセル"
 "search_url must use http or https" = "search_url は http か https を使ってください"
 "select" = "選択"
 "select a file to download" = "ダウンロードするファイルを選択してください"

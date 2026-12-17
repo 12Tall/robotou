@@ -1330,6 +1330,8 @@
 "scroll to bottom" = "滚动到底部"
 "sealed with another key" = "用其他密钥加密"
 "Search" = "搜索"
+"/ Search settings · [ ] Sections" = "/ 搜索设置 · [ ] 切换分类"
+"↑↓ Matches · Enter select · Esc cancel" = "↑↓ 切换结果 · Enter 定位 · Esc 取消"
 "search_url must use http or https" = "search_url 必须使用 http 或 https"
 "select" = "选择"
 "select a file to download" = "请选择要下载的文件"
