@@ -7,6 +7,8 @@
 //! arrive through the client's reader thread and are read in [`LspManager::poll`].
 
 use std::borrow::Cow;
+pub mod recommend;
+
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -215,6 +217,7 @@ pub struct LspManager {
     deferred: HashSet<Key>,
     /// The latest connection recovery notification.
     remote_recovery: u64,
+    install_epoch: u64,
     /// The root of a remote workspace's cache and how its servers start (on the host): files
     /// under it belong to that root and its servers.
     remote: Option<(PathBuf, Arc<Mutex<Spawner>>, Option<RemoteInstaller>)>,
@@ -258,6 +261,7 @@ impl LspManager {
             remote_states: HashMap::new(),
             deferred: HashSet::new(),
             remote_recovery: 0,
+            install_epoch: 0,
             remote: None,
             out: Vec::new(),
         }
@@ -698,6 +702,7 @@ impl LspManager {
     }
 
     fn reset_install_target(&mut self) {
+        self.install_epoch = self.install_epoch.wrapping_add(1);
         // Drop the receivers too. A late success must not start clients on the next host.
         for (_, install) in self.installing.drain() {
             install.cancel.store(true, Ordering::Relaxed);

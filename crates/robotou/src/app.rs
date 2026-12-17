@@ -484,6 +484,7 @@ pub struct App {
     pub clicks: u8,
     /// The language servers of this session.
     pub lsp: LspManager,
+    pub(crate) recommendations: crate::lsp::recommend::Recommendations,
     /// Missing-server questions waiting for the notification-area menu.
     pub(crate) lsp_install_questions: std::collections::VecDeque<(String, String)>,
     /// The debug session and the breakpoints.
@@ -646,6 +647,7 @@ impl App {
             last_click: None,
             clicks: 0,
             lsp: LspManager::none(),
+            recommendations: Default::default(),
             lsp_install_questions: std::collections::VecDeque::new(),
             problems: BTreeMap::new(),
             jumps_back: Vec::new(),
@@ -1433,6 +1435,7 @@ impl App {
     pub(crate) fn begin_input(&mut self, preserve_quit: bool, preserve_switch: bool) {
         debug_assert!(!self.handling_input);
         self.handling_input = true;
+        self.recommendations.interrupt_review();
         self.repeating_workspace_parent = std::mem::take(&mut self.workspace_parent_armed);
         if !preserve_quit || self.repeating_workspace_parent {
             self.quit_armed = false;
@@ -1491,6 +1494,7 @@ impl App {
 
     /// Pasted text goes to the focused editor as one insert, or to the focused terminal.
     pub fn handle_paste(&mut self, text: &str) {
+        self.recommendations.interrupt_review();
         self.changed = true;
         if matches!(self.mode, Mode::Palette(_)) {
             self.paste_in_palette(text);

@@ -1450,6 +1450,15 @@ copy/download fallback remains available. Do not upgrade unconditionally just to
 an upgrade stops the hosted robotou server and terminates terminals it is hosting (kept jobs
 continue), so first distinguish an old-server capability error from a missing-tool error.
 
+When a workspace opens, robotou checks up to 4096 entries in the background.
+It uses names such as `pyproject.toml`, `go.mod` and source file extensions, not
+source contents. It looks for tools on the execution host, never using the local
+PATH to guess what is installed over SSH. Run `lsp recommend` to review the
+missing packages and approve them together, or `lsp scan` to refresh after
+adding files. The scan itself never installs anything, even with `always`.
+Per-file installation policy is unchanged. Disabled languages, custom commands,
+manual-only installers and `never` are respected. Cancel leaves the project alone.
+
 `lsp` names the target and lists every default and its state. A language not yet checked on a
 remote host is marked as such, not inferred from this computer. `lsp install <language>`, `lsp uninstall <language>`,
 `lsp cancel <language>` and `lsp restart` are available from the palette. Installation runs in the
