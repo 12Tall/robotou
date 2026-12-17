@@ -1844,10 +1844,24 @@ imports it with the same passphrase (import, choosing an Ente Auth encrypted exp
 | `v` / `e` | View / edit the selected entry's password-gated note |
 | `/` | Filter by name or group (Esc clears) |
 | `a` | Add one `otpauth://` URI (paste it) |
+| `s` | Select one OTP QR code on the local screen |
 | `i` | Import a file |
 | `d` | Delete, after `y` |
 | `n` | Next code of a counter (HOTP) entry |
 | `L` | Lock |
+
+**Scan a QR code.** Unlock OTP and press `s`, then drag around one visible QR code,
+including its white border. Check the account label: `y` adds that code, `n` skips it,
+and Esc stops without adding the remaining entries. Each accepted entry is saved
+immediately. For Google Authenticator migration codes, press Enter between entries to
+review the next account. Select each QR separately. Other URLs are not opened. Duplicate entries are not added.
+
+Screen capture runs locally, not on a remote workspace. The selection expires after
+45 seconds. robotou does not copy the image to the clipboard, save it or upload it.
+Windows uses the built-in Windows PowerShell and Windows Forms. Linux needs
+`/usr/bin/maim` for X11 or `/usr/bin/slurp` and `/usr/bin/grim` on a compatible
+Wayland compositor. For an SSH terminal, an unsupported compositor or blocked
+desktop permissions, use `a` to paste a setup URI instead.
 
 The selected-entry action row always shows **Edit groups (t)** and can be clicked, so group editing
 does not depend on the bottom hint bar. The editor keeps the entry's existing groups as structured
