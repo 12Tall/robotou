@@ -12,46 +12,77 @@ jobs:
   regression:
     runs-on: windows-latest
     timeout-minutes: 35
-    name: LSP Windows retest
-    env:
-      REVISION: 'fb2460be1da7af29ec8adbae7c2ff9659b13c9e8'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: capture
+            revision: '38f4324802fedf6a405651eb99fdd082d1b3fa05'
+          - suite: otp
+            revision: 'edd4e50e8b0c72672f28bcffd3969d76ceeb6c71'
+    name: ${{ matrix.suite }} at ${{ matrix.revision }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.REVISION }}
+          ref: ${{ matrix.revision }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: tools-875-lsp
-      - name: Run and verify each regression
+          key: tools-875-${{ matrix.suite }}
+      - name: Parse the Windows picker without opening it
+        if: matrix.suite == 'capture'
+        shell: powershell
+        run: |
+          $dir = 'crates/robotou-capture/src'
+          $encoder = Get-Content -LiteralPath "$dir/png.ps1" -Raw
+          $picker = Get-Content -LiteralPath "$dir/region.ps1" -Raw
+          [void][scriptblock]::Create($encoder + [Environment]::NewLine + $picker)
+      - name: Verify selected tests with synthetic images only
         shell: bash
         env:
+          SUITE: ${{ matrix.suite }}
+          REVISION: ${{ matrix.revision }}
           CARGO_PROFILE_TEST_DEBUG: '0'
           RUST_TEST_THREADS: '4'
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$REVISION"
+          case "$SUITE" in
+            capture)
+              targets=(-p robotou-capture --lib)
+              tests=(
+                tests::selected_pixels_only_and_bad_or_oversized_output_fails_closed
+                tests::dropping_request_before_completion_prevents_delivery_and_processing
+                tests::worker_returns_processed_result_or_permission_failure
+                windows::synthetic_bitmap_round_trips_through_the_redirected_png_pipe
+              )
+              ;;
+            otp)
+              targets=(-p robotou-otp-addon -p robotou --lib --bin robotou)
+              tests=(
+                tui::tests::scan::changed_vault_refuses_the_scan_without_a_phantom_entry
+                tui::tests::scan::consecutive_presses_cannot_approve_an_unseen_migration_entry
+                tui::tests::scan::migration_repeat_cannot_approve_the_next_entry
+                tui::tests::scan::migration_requires_a_fresh_enter_press_between_entries
+                tui::tests::scan::migration_requires_individual_approval_and_lock_discards_the_rest
+                tui::tests::scan::new_unlocked_generation_cancels_review_and_invalidates_the_screen
+                tui::tests::scan::qr_rejects_other_links_invalid_data_and_ambiguous_selections
+                tui::tests::scan::revoked_scan_cannot_save_before_the_next_tick
+                tui::tests::scan::scanned_code_is_previewed_cancelled_or_confirmed_and_persisted_once
+                tui::tests::idle_expiry_stays_locked_through_real_tick_and_render_with_remembered_credential
+                tui::tests::otp_only_reauthentication_locks_an_open_pane_without_a_shared_generation_change
+                tests::otp_live_disable_drops_open_codes_without_touching_the_vault_or_mail
+                tests::the_otp_box_screen
+                i18n_tests::every_piece_of_chrome_is_translated_into_chinese_and_japanese
+              )
+              ;;
+            *) exit 1 ;;
+          esac
+
+          echo "Testing $SUITE $REVISION (${#tests[@]} cases)"
           results=$(mktemp)
-          echo "Testing lsp $REVISION"
-          tests=(
-            i18n_tests::every_piece_of_chrome_is_translated_into_chinese_and_japanese
-            manager::recommend::tests::markers_and_file_names_skip_generated_and_outside_paths
-            manager::recommend::tests::remote_probe_filters_policy_custom_commands_installed_and_shared_packages
-            install::tests::windows_lookup_uses_pathext_order_and_ignores_the_unix_npm_shim
-            remote::tests::a_windows_cache_path_changes_separators_on_the_way_and_back
-            tests::automatic_installs_wait_for_a_committed_target_and_do_not_cross_hosts
-            tests::remote_install_completion_and_missing_questions_cannot_follow_a_host_switch
-            lsp_tests::pending_remote_restore_does_not_offer_or_change_local_language_servers
-            remote_tests::a_server_install_only_provisions_reviewed_language_tools_after_the_server
-            remote_tests::project_recommendations_explicit_scan_reports_empty_background_result
-            remote_tests::project_recommendations_late_review_cannot_take_over_after_input
-            remote_tests::project_recommendations_check_the_host_and_only_install_the_confirmed_batch
-            remote_tests::project_recommendations_recheck_before_showing_the_dialog
-            remote_tests::project_recommendations_report_an_empty_approved_recheck
-            remote_tests::project_recommendations_report_discarded_approval
-          )
-          cargo test --locked -p robotou --bin robotou -p robotou-lsp --lib \
+          cargo test --locked "${targets[@]}" \
             -- --exact --format pretty --color never "${tests[@]}" | tr -d '\r' | tee "$results"
           for test in "${tests[@]}"; do
             if ! grep -Fxq "test $test ... ok" "$results"; then
