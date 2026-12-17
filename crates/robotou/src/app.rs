@@ -3098,7 +3098,18 @@ impl App {
                 }
                 crate::addons::configure(text).map_err(anyhow::Error::msg)?;
                 for (id, enabled) in before {
-                    if !enabled && crate::addons::is_enabled(&id) {
+                    if enabled
+                        && matches!(id.as_str(), "todo" | "calendar")
+                        && crate::addons::explicit_choice(text, &id).map_err(anyhow::Error::msg)?
+                            == Some(false)
+                    {
+                        if self.modal.is_some_and(|l| l.label() == id) {
+                            self.close_modal();
+                        }
+                        crate::addons::set_runtime_enabled(&id, false)
+                            .map_err(anyhow::Error::msg)?;
+                        self.reconcile_addon_panes(&id);
+                    } else if !enabled && crate::addons::is_enabled(&id) {
                         self.reconcile_addon_panes(&id);
                     }
                 }

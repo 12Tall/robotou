@@ -1805,6 +1805,22 @@ Restored SQL panes stay disconnected until `sql connect`, and never replay saved
 placeholder sessions automatically upgrade to the real pane. Drafts may contain sensitive literals;
 treat session files accordingly.
 
+## Personal tasks
+
+Open `/todo` (or `todo.open`) to enable the optional built-in add-on.
+It is separate from the example that scans code comments. Press n, type a
+title and Enter. Optional fields use `Title | YYYY-MM-DD | priority | tags`,
+for example `Book tickets | 2027-01-04 | 1 | #trip #home`. Leave a field
+blank to skip it. Priority 1 is highest; 2 is the default. The date uses
+the local calendar. If this build includes Calendar and both add-ons are
+enabled, Calendar shows open tasks with due dates as read-only entries.
+
+1–4 select open, today, overdue and completed. ↑/↓ select a task, Space
+toggles completion, e edits, x then y deletes, Esc cancels, r reloads.
+Changes from another session are not overwritten by stale edits. The
+profile's `todo/local.sqlite3` is local and not encrypted. Disable in
+Settings → Add-ons without deleting data.
+
 ## 2FA codes (OTP box)
 
 OTP is a trusted bundled add-on, enabled by default. Switching it off in Settings
