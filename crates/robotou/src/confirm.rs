@@ -147,6 +147,12 @@ pub enum Then {
     Quit,
     /// Open another workspace.
     Switch(Switch),
+    InstallServer(Box<crate::remote_server::InstallJob>),
+    SaveNew(crate::file_actions::NewFile),
+    MoveCut(Box<crate::file_actions::MovePlan>),
+    CopyRemote(Box<crate::file_actions::CopyPlan>),
+    #[cfg(any(target_os = "linux", windows))]
+    Drafts(crate::drafts::Approval),
     /// Nothing: the box only tells something, with one button that closes it.
     Info,
 }
@@ -496,6 +502,28 @@ impl App {
             Then::Switch(to) => {
                 self.workspace_switch_armed = true;
                 self.switch_workspace(to);
+            }
+            Then::InstallServer(job) => self.start_server_install(*job),
+            Then::CopyRemote(approved) => {
+                if let Err(err) = self.confirm_remote_copy(*approved) {
+                    self.alert(err.to_string());
+                }
+            }
+            Then::MoveCut(approved) => {
+                if let Err(err) = self.confirm_cut(*approved) {
+                    self.alert(err.to_string());
+                }
+            }
+            Then::SaveNew(approved) => {
+                if let Err(err) = self.confirm_new_file(approved) {
+                    self.alert(err.to_string());
+                }
+            }
+            #[cfg(any(target_os = "linux", windows))]
+            Then::Drafts(approval) => {
+                if let Err(err) = self.accept_drafts(approval) {
+                    self.alert(err.to_string());
+                }
             }
             Then::Info => {}
         }

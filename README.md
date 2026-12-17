@@ -38,8 +38,21 @@ cargo run -- ~/src/app  # open a folder, with its own session
 
 A plain run opens the last workspace; Alt+O (or the `≡` menu) opens another folder, a host or a
 recent workspace. Switch live sessions with Alt+Shift+PageUp/PageDown; Alt+Q closes only the
-current one. Linux users can opt into single-instance routing with `ROBOTOU_SINGLE_INSTANCE=1`.
-See [Workspaces](docs/usage.md#workspaces) for behavior and limits. Git features require `git` on PATH; language servers must be
+current one. Linux and Windows users can opt into single-instance routing with `ROBOTOU_SINGLE_INSTANCE=1`.
+On Linux and Windows, `robotou --resident` keeps the workspaces in memory after Ctrl+Alt+D detaches
+the display. Reconnect with `robotou --resume`; check with `robotou --resident-status`.
+
+In a local editor, Alt+T opens an untitled tab. The first Ctrl+S asks for a filename
+and confirmation before creating a file in the workspace root. For encrypted local
+editor checkpoints (including untitled tabs), set `ROBOTOU_DRAFT_KEY_FILE` to a private
+32-byte key file on Linux or a user-DPAPI-protected key file on Windows
+and use `session recover` after a crash to review and open copies. Renames retain the
+`session_id` shown by `robotou session list --json`; Save As and reusing a deleted
+name create independent sessions. Also set `ROBOTOU_REMOTE_DRAFTS=1` to include
+unsaved remote file edits. Recovered copies save locally only, never to the host.
+See [Workspaces](docs/usage.md#workspaces) for behavior and limits.
+
+Git features require `git` on PATH; language servers must be
 installed separately. Agent network providers require their configured credentials.
 SQLite is bundled; source builds require a C toolchain as well as Rust.
 

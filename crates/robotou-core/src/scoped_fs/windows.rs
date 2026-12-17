@@ -656,6 +656,17 @@ impl ScopedRoot {
         ))
     }
 
+    pub(super) fn move_entry(
+        &self,
+        name: &str,
+        into: &Self,
+        new_name: &str,
+    ) -> Result<(), ScopedFsError> {
+        // Open the entry itself, not its target if it is a link.
+        let file = open_with_access(&self.root, name, false, FILE_OPEN, DELETE | SYNCHRONIZE)?;
+        rename_entry(&file, &into.root, new_name, false)
+    }
+
     fn open_parent(&self, path: &ScopedPath) -> Result<File, ScopedFsError> {
         let mut current = self
             .root
@@ -787,73 +798,81 @@ impl StagingFile {
     }
 
     fn commit(&mut self, replace: bool) -> Result<(), ScopedFsError> {
-        let name: Vec<u16> = OsStr::new(&self.destination).encode_wide().collect();
-        let name_offset = std::mem::offset_of!(FileRenameInfo, file_name);
-        // FILE_RENAME_INFORMATION is passed to NtSetInformationFile directly: the native call
-        // takes RootDirectory plus a relative name, which the Win32 wrapper does not reliably do.
-        let mut buffer = vec![0u8; size_of::<FileRenameInfo>() + name.len() * 2];
-        unsafe {
-            let info = buffer.as_mut_ptr().cast::<FileRenameInfo>();
-            std::ptr::addr_of_mut!((*info).flags).write_unaligned(if replace {
-                FILE_RENAME_REPLACE_IF_EXISTS
-            } else {
-                0
-            });
-            std::ptr::addr_of_mut!((*info).root_directory)
-                .write_unaligned(self.parent.as_raw_handle() as Handle);
-            std::ptr::addr_of_mut!((*info).file_name_length)
-                .write_unaligned((name.len() * 2) as u32);
-            std::ptr::copy_nonoverlapping(
-                name.as_ptr().cast::<u8>(),
-                buffer.as_mut_ptr().add(name_offset),
-                name.len() * 2,
-            );
-        }
-        let mut rename = |class| {
-            let mut iosb = IoStatusBlock {
-                status: 0,
-                information: 0,
-            };
-            unsafe {
-                NtSetInformationFile(
-                    self.file.as_raw_handle() as Handle,
-                    &mut iosb,
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len() as u32,
-                    class,
-                )
-            }
-        };
-        let status = rename(FILE_RENAME_INFORMATION_EX_CLASS);
-        if status >= 0 {
-            return Ok(());
-        }
-        // Filesystems without the extended class get the classic one; its leading BOOLEAN
-        // ReplaceIfExists shares the low byte of the flags written above.
-        if !matches!(
-            status,
-            STATUS_INVALID_INFO_CLASS | STATUS_INVALID_PARAMETER | STATUS_NOT_SUPPORTED
-        ) {
-            return Err(ScopedFsError::io(
-                &self.destination,
-                op_error("rename (FileRenameInformationEx)", nt_error(status)),
-            ));
-        }
-        let classic = rename(FILE_RENAME_INFORMATION_CLASS);
-        if classic < 0 {
-            return Err(ScopedFsError::io(
-                &self.destination,
-                op_error(
-                    &format!(
-                        "rename (FileRenameInformation; extended class gave {:#x})",
-                        status as u32
-                    ),
-                    nt_error(classic),
-                ),
-            ));
-        }
-        Ok(())
+        rename_entry(&self.file, &self.parent, &self.destination, replace)
     }
+}
+
+fn rename_entry(
+    file: &File,
+    parent: &File,
+    destination: &str,
+    replace: bool,
+) -> Result<(), ScopedFsError> {
+    let name: Vec<u16> = OsStr::new(destination).encode_wide().collect();
+    let name_offset = std::mem::offset_of!(FileRenameInfo, file_name);
+    // FILE_RENAME_INFORMATION is passed to NtSetInformationFile directly: the native call
+    // takes RootDirectory plus a relative name, which the Win32 wrapper does not reliably do.
+    let mut buffer = vec![0u8; size_of::<FileRenameInfo>() + name.len() * 2];
+    unsafe {
+        let info = buffer.as_mut_ptr().cast::<FileRenameInfo>();
+        std::ptr::addr_of_mut!((*info).flags).write_unaligned(if replace {
+            FILE_RENAME_REPLACE_IF_EXISTS
+        } else {
+            0
+        });
+        std::ptr::addr_of_mut!((*info).root_directory)
+            .write_unaligned(parent.as_raw_handle() as Handle);
+        std::ptr::addr_of_mut!((*info).file_name_length).write_unaligned((name.len() * 2) as u32);
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr().cast::<u8>(),
+            buffer.as_mut_ptr().add(name_offset),
+            name.len() * 2,
+        );
+    }
+    let mut rename = |class| {
+        let mut iosb = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        unsafe {
+            NtSetInformationFile(
+                file.as_raw_handle() as Handle,
+                &mut iosb,
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
+                class,
+            )
+        }
+    };
+    let status = rename(FILE_RENAME_INFORMATION_EX_CLASS);
+    if status >= 0 {
+        return Ok(());
+    }
+    // Filesystems without the extended class get the classic one; its leading BOOLEAN
+    // ReplaceIfExists shares the low byte of the flags written above.
+    if !matches!(
+        status,
+        STATUS_INVALID_INFO_CLASS | STATUS_INVALID_PARAMETER | STATUS_NOT_SUPPORTED
+    ) {
+        return Err(ScopedFsError::io(
+            destination,
+            op_error("rename (FileRenameInformationEx)", nt_error(status)),
+        ));
+    }
+    let classic = rename(FILE_RENAME_INFORMATION_CLASS);
+    if classic < 0 {
+        return Err(ScopedFsError::io(
+            destination,
+            op_error(
+                &format!(
+                    "rename (FileRenameInformation; extended class gave {:#x})",
+                    status as u32
+                ),
+                nt_error(classic),
+            ),
+        ));
+    }
+    Ok(())
 }
 
 impl Drop for StagingFile {
@@ -889,7 +908,28 @@ fn open_relative_raw(
     directory: bool,
     disposition: u32,
 ) -> Result<File, ScopedFsError> {
+    let access = if disposition == FILE_CREATE {
+        GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE
+    } else {
+        GENERIC_READ | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+    };
+    open_with_access(parent, name, directory, disposition, access)
+}
+
+fn open_with_access(
+    parent: &File,
+    name: &str,
+    directory: bool,
+    disposition: u32,
+    access: u32,
+) -> Result<File, ScopedFsError> {
     let mut wide: Vec<u16> = OsStr::new(name).encode_wide().collect();
+    if wide.len() > usize::from(u16::MAX) / 2 {
+        return Err(ScopedFsError::io(
+            name,
+            invalid_data("entry name is too long"),
+        ));
+    }
     let mut unicode = UnicodeString {
         length: (wide.len() * 2) as u16,
         maximum_length: (wide.len() * 2) as u16,
@@ -908,11 +948,6 @@ fn open_relative_raw(
         information: 0,
     };
     let mut handle = null_mut();
-    let access = if disposition == FILE_CREATE {
-        GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE
-    } else {
-        GENERIC_READ | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE
-    };
     let options = FILE_OPEN_REPARSE_POINT
         | FILE_SYNCHRONOUS_IO_NONALERT
         | if directory { FILE_DIRECTORY_FILE } else { 0 };
@@ -1049,16 +1084,12 @@ fn queried_file_name(file: &File) -> Option<String> {
         return None;
     }
     let byte_len = unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast::<u32>()) } as usize;
-    if byte_len == 0
-        || byte_len > buffer.len().saturating_sub(size_of::<u32>())
-        || byte_len % 2 != 0
-    {
+    let bytes = buffer[size_of::<u32>()..].get(..byte_len)?;
+    let (pairs, tail) = bytes.as_chunks::<2>();
+    if pairs.is_empty() || !tail.is_empty() {
         return None;
     }
-    let units: Vec<u16> = buffer[size_of::<u32>()..size_of::<u32>() + byte_len]
-        .chunks_exact(2)
-        .map(|bytes| u16::from_ne_bytes([bytes[0], bytes[1]]))
-        .collect();
+    let units: Vec<u16> = pairs.iter().copied().map(u16::from_ne_bytes).collect();
     let full = String::from_utf16(&units).ok()?;
     full.rsplit(['\\', '/'])
         .find(|name| !name.is_empty())

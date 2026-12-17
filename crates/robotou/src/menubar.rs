@@ -50,6 +50,11 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 ("Prune missing workspaces", "workspace.prune", Always),
                 ("Terminal sessions…", "sessions.open", Always),
             ];
+            #[cfg(any(target_os = "linux", windows))]
+            if app.has_pending_drafts() {
+                list.push(("Recover editor drafts…", "session.recover", Always));
+                list.push(("Discard saved drafts…", "session.discard_drafts", Always));
+            }
             if app.remote.connection.is_some() {
                 list.push(("Ports: forward one here…", "remote.ports", Always));
             }
@@ -57,9 +62,16 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 list.push(("Terminal on the host", "remote.terminal", Always));
                 list.push(("Close remote workspace", "remote.close", Always));
             }
+            let detach = "Detach (terminals keep running)";
+            #[cfg(any(target_os = "linux", windows))]
+            let detach = if app.desk.display == crate::resident::Attachment::Connected {
+                "Detach display (keep all sessions)"
+            } else {
+                detach
+            };
             list.extend([
                 ("Settings", "app.settings", Always),
-                ("Detach (terminals keep running)", "app.detach", Always),
+                (detach, "app.detach", Always),
                 ("Quit", "app.quit", Always),
             ]);
             list

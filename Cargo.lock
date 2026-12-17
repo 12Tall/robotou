@@ -310,6 +310,9 @@ name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "blake2"
@@ -636,6 +639,7 @@ dependencies = [
  "mio",
  "parking_lot",
  "rustix",
+ "serde",
  "signal-hook",
  "signal-hook-mio",
  "winapi",
@@ -2091,6 +2095,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "numtoa"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6aa2c4e539b869820a2b82e1aef6ff40aa85e65decdd5185e83fb4b1249cd00f"
+
+[[package]]
 name = "objc2"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2688,6 +2698,7 @@ dependencies = [
  "ratatui-crossterm",
  "ratatui-macros",
  "ratatui-termina",
+ "ratatui-termion",
  "ratatui-termwiz",
  "ratatui-widgets",
  "serde",
@@ -2746,6 +2757,17 @@ dependencies = [
  "instability",
  "ratatui-core",
  "termina",
+]
+
+[[package]]
+name = "ratatui-termion"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87c732202fa5a71a9da0991013f0853e53f87048f45198e3a1ca3ee722accc2f"
+dependencies = [
+ "instability",
+ "ratatui-core",
+ "termion",
 ]
 
 [[package]]
@@ -2848,15 +2870,18 @@ dependencies = [
 
 [[package]]
 name = "robotou"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "chrono",
+ "crossterm",
+ "crypto_secretstream",
  "directories",
  "insta",
  "keyring",
  "nucleo-matcher",
  "portable-pty",
+ "rand_core",
  "ratatui",
  "regex",
  "robotou-addon-api",
@@ -2894,13 +2919,14 @@ dependencies = [
  "ureq",
  "url",
  "vt100",
+ "windows-sys 0.61.2",
  "zeroize",
  "zip",
 ]
 
 [[package]]
 name = "robotou-addon-api"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2910,7 +2936,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-agent"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "insta",
@@ -2928,7 +2954,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-browser"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "directories",
@@ -2946,7 +2972,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -2970,7 +2996,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-dap"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "robotou-core",
  "robotou-dap",
@@ -2981,7 +3007,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-editor"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "insta",
  "nucleo-matcher",
@@ -3019,7 +3045,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-files"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ignore",
  "ratatui",
@@ -3031,7 +3057,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-git"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "insta",
@@ -3043,7 +3069,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-lsp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3063,7 +3089,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-mail"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3088,7 +3114,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-mail-addon"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "ratatui",
@@ -3108,7 +3134,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-otp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "data-encoding",
@@ -3128,7 +3154,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-otp-addon"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ratatui",
  "robotou-addon-api",
@@ -3142,7 +3168,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-plugin"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -3154,7 +3180,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-remote"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "directories",
  "flate2",
@@ -3177,7 +3203,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-server"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "getrandom 0.2.17",
  "interprocess",
@@ -3195,7 +3221,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-sql"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "robotou-core",
@@ -3207,7 +3233,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-term"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3227,7 +3253,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-usb"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "getrandom 0.2.17",
  "libc",
@@ -3240,7 +3266,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-vault"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -3848,6 +3874,16 @@ dependencies = [
  "nom",
  "phf 0.11.3",
  "phf_codegen 0.11.3",
+]
+
+[[package]]
+name = "termion"
+version = "4.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f44138a9ae08f0f502f24104d82517ef4da7330c35acd638f1f29d3cd5475ecb"
+dependencies = [
+ "libc",
+ "numtoa",
 ]
 
 [[package]]

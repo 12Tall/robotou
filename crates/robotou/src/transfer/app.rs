@@ -1,3 +1,5 @@
+pub(crate) mod relay;
+
 use super::destination::{plan_destinations, DestinationMode};
 use super::inventory::{
     build_inventory, InventoryLimits, InventoryListing, InventorySource, ListIssue,
@@ -38,11 +40,13 @@ const LIST_LIMIT: usize = 100_000;
 
 pub(crate) struct TransferCoordinator {
     next_job: u64,
+    inbox: Option<relay::Inbox>,
     active: Option<ActiveTransfer>,
     last_finished: Option<Arc<TransferStatus>>,
 }
 
 struct ActiveTransfer {
+    relay: Option<relay::Relay>,
     job: TransferJobRef,
     workspace_generation: u64,
     cancellation: Arc<Cancellation>,
@@ -76,6 +80,11 @@ struct PendingRemote {
     reply: Sender<Result<RemoteTransferResult, String>>,
 }
 
+struct RemoteJob {
+    calls: Sender<RemoteCall>,
+    relay: Option<relay::Relay>,
+}
+
 struct RemoteCall {
     operation: RemoteTransferRef,
     request: RemoteTransferRequest,
@@ -96,6 +105,7 @@ impl Default for TransferCoordinator {
     fn default() -> Self {
         Self {
             next_job: 1,
+            inbox: None,
             active: None,
             last_finished: None,
         }
@@ -107,7 +117,7 @@ impl TransferCoordinator {
         self.active.is_some()
     }
 
-    fn start(&mut self, request: TransferRequest, app: &mut App) {
+    fn start(&mut self, request: TransferRequest, app: &mut App, relay: Option<relay::Relay>) {
         let request_id = request.id;
         let reject = |app: &mut App, message: String| {
             app.deliver_transfer_event(TransferPaneEvent::Rejected {
@@ -119,7 +129,16 @@ impl TransferCoordinator {
             reject(app, robotou_core::t!("another transfer is still running"));
             return;
         }
-        if request.workspace_generation != app.workspace_generation {
+        let approved = match (&request.operation, &relay) {
+            (TransferOperation::RemoteCopy { sources, .. }, Some(route)) => {
+                route.current(app)
+                    && *sources == route.source.paths
+                    && request.collision_policy == robotou_core::TransferCollisionPolicy::Ask
+            }
+            (TransferOperation::RemoteCopy { .. }, None) | (_, Some(_)) => false,
+            (_, None) => true,
+        };
+        if !approved || request.workspace_generation != app.workspace_generation {
             reject(
                 app,
                 robotou_core::t!("the selected entries changed; open the prompt again"),
@@ -180,6 +199,10 @@ impl TransferCoordinator {
         let publication_gate = app.local_publication_gate.clone();
         let worker_cancel = Arc::clone(&cancellation);
         let worker_dynamic_protected = Arc::clone(&dynamic_local_protected);
+        let remote_tx = remote_tx.map(|calls| RemoteJob {
+            calls,
+            relay: relay.clone(),
+        });
         thread::spawn(move || {
             run_job(
                 request,
@@ -197,6 +220,7 @@ impl TransferCoordinator {
             );
         });
         self.active = Some(ActiveTransfer {
+            relay,
             job,
             workspace_generation,
             cancellation,
@@ -247,15 +271,15 @@ impl TransferCoordinator {
     }
 
     fn poll(&mut self, app: &mut App) -> bool {
+        let mut changed = self.poll_source(app);
         let Some(mut active) = self.active.take() else {
             let completions = app.take_remote_transfer_completions();
-            let changed = !completions.is_empty();
+            changed |= !completions.is_empty();
             for completion in completions {
                 app.finish_remote_transfer(&completion);
             }
             return changed;
         };
-        let mut changed = false;
         let unsaved = app.unsaved_paths();
         app.local_publication_gate
             .synchronize_dirty(unsaved.iter().map(PathBuf::as_path));
@@ -266,7 +290,11 @@ impl TransferCoordinator {
                 .collect();
         }
 
-        let stale_workspace = active.workspace_generation != app.workspace_generation;
+        let stale_workspace = active.workspace_generation != app.workspace_generation
+            || active
+                .relay
+                .as_ref()
+                .is_some_and(|route| !route.current(app));
         let cancelled = active.cancellation.requested();
         if stale_workspace || cancelled {
             active.cancellation.request();
@@ -298,7 +326,11 @@ impl TransferCoordinator {
                     continue;
                 }
                 let operation = call.operation;
-                match app.start_remote_transfer(operation, call.request) {
+                let admitted = active
+                    .relay
+                    .as_ref()
+                    .map_or(Ok(()), |route| route.admit(app, &call.request));
+                match admitted.and_then(|()| app.start_remote_transfer(operation, call.request)) {
                     Ok(()) => active.remote_pending.push(PendingRemote {
                         operation,
                         reply: call.reply,
@@ -447,7 +479,7 @@ impl App {
     pub(crate) fn start_transfer(&mut self, request: TransferRequest) {
         let remote = self.remote.workspace.is_some();
         let mut coordinator = std::mem::take(&mut self.transfers);
-        coordinator.start(request, self);
+        coordinator.start(request, self, None);
         self.transfers = coordinator;
         if remote {
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(20);
@@ -557,7 +589,7 @@ fn run_job(
     dynamic_local_protected: Arc<RwLock<Vec<PathBuf>>>,
     publication_gate: crate::publication_gate::PublicationGate,
     private_local: Vec<PathBuf>,
-    remote_tx: Option<Sender<RemoteCall>>,
+    remote_tx: Option<RemoteJob>,
     cancellation: Arc<Cancellation>,
     events: Sender<WorkerEvent>,
 ) {
@@ -652,6 +684,7 @@ fn run_local_job(
     events: &Sender<WorkerEvent>,
 ) -> Result<(TransferProgress, Option<u64>), TransferError> {
     match request.operation {
+        TransferOperation::RemoteCopy { .. } => Err(TransferError::ConnectionLost),
         TransferOperation::Upload {
             sources,
             destination,
@@ -786,11 +819,55 @@ fn run_remote_job(
     dynamic_local_protected: Arc<RwLock<Vec<PathBuf>>>,
     publication_gate: crate::publication_gate::PublicationGate,
     private_local: Vec<PathBuf>,
-    calls: Sender<RemoteCall>,
+    route: RemoteJob,
     cancellation: &Arc<Cancellation>,
     events: &Sender<WorkerEvent>,
 ) -> Result<(TransferProgress, Option<u64>), TransferError> {
-    let remote = RemoteEndpoint::connect(calls, workspace_generation, job)?;
+    let remote = RemoteEndpoint::connect(
+        RemoteAccess::Owner(route.calls),
+        workspace_generation,
+        job,
+        route.relay.as_ref().map(|r| r.target.clone()),
+    )?;
+    let publish = |source: &dyn TransferEndpoint,
+                   inventory: super::inventory::InventoryReport,
+                   destination: RelPath| {
+        ensure_complete(&inventory)?;
+        let target = scoped_rel(&destination, remote.platform)
+            .map_err(|error| known_before_write(error, &inventory))?;
+        let plan = plan_destinations(
+            &inventory.roots,
+            &inventory.entries,
+            DestinationMode::Container(target),
+            remote.platform,
+            ScopedPath::DEFAULT_MAX_BYTES,
+        )
+        .map_err(|error| known_before_write(error, &inventory))?;
+        ensure_collision_free(&plan).map_err(|error| known_before_write(error, &inventory))?;
+        let mut decisions = AppDecisions::new(
+            job,
+            inventory.regular_files,
+            &inventory,
+            events.clone(),
+            cancellation,
+        );
+        let mut destination = remote.destination();
+        destination.protected = protected_workspace;
+        let progress = run_transfer(
+            source,
+            &destination,
+            &inventory,
+            &plan,
+            &mut decisions,
+            cancellation,
+            RunnerConfig {
+                job,
+                collision_policy: request.collision_policy,
+                file_limit: FILE_LIMIT,
+            },
+        )?;
+        Ok((progress, Some(inventory.regular_file_bytes)))
+    };
     match request.operation {
         TransferOperation::Upload {
             sources,
@@ -801,41 +878,25 @@ fn run_remote_job(
             let inventory = build_inventory(&source, roots, InventoryLimits::default(), &|| {
                 cancellation.requested()
             })?;
-            ensure_complete(&inventory)?;
-            let target = scoped_rel(&destination, remote.platform)
-                .map_err(|error| known_before_write(error, &inventory))?;
-            let plan = plan_destinations(
-                &inventory.roots,
-                &inventory.entries,
-                DestinationMode::Container(target),
-                remote.platform,
-                ScopedPath::DEFAULT_MAX_BYTES,
-            )
-            .map_err(|error| known_before_write(error, &inventory))?;
-            ensure_collision_free(&plan).map_err(|error| known_before_write(error, &inventory))?;
-            let mut decisions = AppDecisions::new(
+            publish(&source, inventory, destination)
+        }
+        TransferOperation::RemoteCopy {
+            sources,
+            destination,
+        } => {
+            let route = route.relay.ok_or(TransferError::ConnectionLost)?;
+            let reader = route.source.open(cancellation)?;
+            let source = RemoteEndpoint::connect(
+                RemoteAccess::Read(Arc::new(reader)),
+                workspace_generation,
                 job,
-                inventory.regular_files,
-                &inventory,
-                events.clone(),
-                cancellation,
-            );
-            let mut destination = remote.destination();
-            destination.protected = protected_workspace;
-            let progress = run_transfer(
-                &source,
-                &destination,
-                &inventory,
-                &plan,
-                &mut decisions,
-                cancellation,
-                RunnerConfig {
-                    job,
-                    collision_policy: request.collision_policy,
-                    file_limit: FILE_LIMIT,
-                },
+                Some(route.source.host),
             )?;
-            Ok((progress, Some(inventory.regular_file_bytes)))
+            let roots = workspace_roots(&sources, source.platform)?;
+            let inventory = build_inventory(&source, roots, InventoryLimits::default(), &|| {
+                cancellation.requested()
+            })?;
+            publish(&source, inventory, destination)
         }
         TransferOperation::Download {
             sources,
@@ -1075,8 +1136,15 @@ impl super::conflict::ConflictDecisionChannel for AppDecisions<'_> {
     }
 }
 
+#[derive(Clone)]
+enum RemoteAccess {
+    Owner(Sender<RemoteCall>),
+    Read(Arc<crate::remote_file_ops::RelayReader>),
+}
+
 struct RemoteEndpoint {
-    calls: Sender<RemoteCall>,
+    calls: RemoteAccess,
+    host: Option<relay::Host>,
     workspace_generation: u64,
     job: TransferJobRef,
     next: AtomicU64,
@@ -1087,12 +1155,14 @@ struct RemoteEndpoint {
 
 impl RemoteEndpoint {
     fn connect(
-        calls: Sender<RemoteCall>,
+        calls: RemoteAccess,
         workspace_generation: u64,
         job: TransferJobRef,
+        host: Option<relay::Host>,
     ) -> Result<Self, TransferError> {
         let endpoint = Self {
             calls,
+            host,
             workspace_generation,
             job,
             next: AtomicU64::new(1),
@@ -1109,6 +1179,15 @@ impl RemoteEndpoint {
                 "this host needs an updated robotou server for folder transfers".into(),
             ));
         }
+        if endpoint
+            .host
+            .as_ref()
+            .is_some_and(|host| host.platform() != capabilities.platform)
+        {
+            return Err(TransferError::Io(robotou_core::t!(
+                "the remote workspace changed during the transfer"
+            )));
+        }
         Ok(Self {
             platform: capabilities.platform,
             ..endpoint
@@ -1118,6 +1197,7 @@ impl RemoteEndpoint {
     fn destination(&self) -> Self {
         Self {
             calls: self.calls.clone(),
+            host: self.host.clone(),
             workspace_generation: self.workspace_generation,
             job: self.job,
             next: AtomicU64::new(self.next.load(Ordering::Relaxed)),
@@ -1137,6 +1217,12 @@ impl RemoteEndpoint {
         request: RemoteTransferRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<RemoteTransferResult>, TransferError> {
+        let calls = match &self.calls {
+            RemoteAccess::Owner(calls) => calls,
+            RemoteAccess::Read(reader) => {
+                return reader.read(request).map(Some).map_err(TransferError::Io)
+            }
+        };
         let entry = self.next.fetch_add(1, Ordering::Relaxed);
         let operation = RemoteTransferRef {
             workspace_generation: self.workspace_generation,
@@ -1145,7 +1231,7 @@ impl RemoteEndpoint {
             entry_generation: 1,
         };
         let (tx, rx) = mpsc::channel();
-        self.calls
+        calls
             .send(RemoteCall {
                 operation,
                 request,
@@ -1368,10 +1454,11 @@ impl TransferEndpoint for RemoteEndpoint {
     }
 
     fn display_path(&self, path: &ScopedPath) -> TransferPath {
-        TransferPath::Workspace(
-            RelPath::parse(&path.components().collect::<Vec<_>>().join("/"))
-                .unwrap_or_else(|_| RelPath::root()),
-        )
+        let relative = path.components().collect::<Vec<_>>().join("/");
+        if let Some(host) = &self.host {
+            return TransferPath::Remote(host.label(&relative));
+        }
+        TransferPath::Workspace(RelPath::parse(&relative).unwrap_or_else(|_| RelPath::root()))
     }
 }
 
@@ -1415,7 +1502,15 @@ fn protected_workspace_paths(app: &App) -> Result<Vec<ScopedPath>, TransferError
         });
     let mut protected = Vec::new();
     for path in app.unsaved_paths() {
-        if let Ok(relative) = path.strip_prefix(&root) {
+        // Remote editor buffers can use the resolved or verbatim cache name.
+        if let Some(rel) = app
+            .remote
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.copies.rel(&path))
+        {
+            protected.push(scoped_rel(&rel, platform)?);
+        } else if let Ok(relative) = path.strip_prefix(&root) {
             protected.push(
                 ScopedPath::parse(relative, platform)
                     .map_err(|error| TransferError::UnsafePath(error.to_string()))?,
@@ -1543,6 +1638,7 @@ fn request_local_reservations(
 ) -> Vec<LocalReservation> {
     let mut reservations = Vec::new();
     match &request.operation {
+        TransferOperation::RemoteCopy { .. } => {}
         TransferOperation::Upload {
             sources,
             destination,
@@ -1873,6 +1969,7 @@ fn display_transfer_path(path: &TransferPath) -> String {
     match path {
         TransferPath::Local(path) => path.display().to_string(),
         TransferPath::Workspace(path) => path.as_str().to_owned(),
+        TransferPath::Remote(path) => path.clone(),
     }
 }
 

@@ -231,6 +231,11 @@ pub enum CommandTarget {
         web_first: bool,
         toggle: bool,
     },
+    /// A pane shortcut or context action sent to the launcher's owning panel.
+    /// Not a global palette command and never invoked by opening the launcher.
+    PanelAction {
+        launcher: LauncherId,
+    },
     MainView {
         launcher: LauncherId,
         command: &'static str,

@@ -478,6 +478,23 @@ impl ScopedRoot {
         ))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn move_entry(
+        &self,
+        name: &str,
+        into: &Self,
+        new_name: &str,
+    ) -> Result<(), ScopedFsError> {
+        commit_at(
+            self.root.as_raw_fd(),
+            name,
+            into.root.as_raw_fd(),
+            new_name,
+            false,
+        )
+        .map_err(|error| ScopedFsError::io(new_name, error))
+    }
+
     fn open_parent(&self, path: &ScopedPath) -> Result<File, ScopedFsError> {
         let count = path.components().len();
         let mut current = self

@@ -600,6 +600,11 @@ impl CompletionContext {
                     self.roles[index] = Role::Flag;
                     self.add_flag("--fresh");
                 }
+                #[cfg(any(target_os = "linux", windows))]
+                "--resident" if index == 0 => {
+                    self.roles[index] = Role::Flag;
+                    self.add_flag("--resident");
+                }
                 "--help" | "-h" => {
                     self.roles[index] = Role::Flag;
                     if self.flags.contains("--help") {
@@ -911,6 +916,10 @@ fn server_positional_max(command: Option<&str>) -> usize {
 }
 
 fn parsed_cli_accepts(parsed: crate::Parsed) -> bool {
+    #[cfg(any(target_os = "linux", windows))]
+    if let crate::Parsed::Resident(options) = parsed {
+        return parsed_cli_accepts(crate::Parsed::Run(options));
+    }
     if let crate::Parsed::Run(options) = parsed {
         if options.session.is_some() {
             if let Some(workspace) = options.workspace.as_deref() {
@@ -1033,6 +1042,16 @@ fn root_candidates(
         Role::FlagValue("--session") => session_values(data),
         Role::Flag => {
             let mut out = Vec::new();
+            #[cfg(any(target_os = "linux", windows))]
+            if context.cursor == Some(0) {
+                option(&mut out, "--resident", t!("start a resident workspace"));
+                option(&mut out, "--resume", t!("resume a resident workspace"));
+                option(
+                    &mut out,
+                    "--resident-status",
+                    t!("resident workspace status"),
+                );
+            }
             option(&mut out, "--fresh", t!("new workspace"));
             option(&mut out, "--version", t!("print the version"));
             option(&mut out, "-V", t!("print the version"));
@@ -1927,6 +1946,15 @@ mod tests {
             }],
             hosts: vec!["dev".into(), "2001:db8::1".into()],
         }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn resident_options_are_only_offered_for_valid_launches() {
+        assert!(values(&["--res"], 0).contains(&"--resume".into()));
+        assert!(values(&["--resident", "--"], 1).contains(&"--session".into()));
+        assert!(!values(&["--resident", "--"], 1).contains(&"--resume".into()));
+        assert!(!values(&["--resume", "--"], 1).contains(&"--fresh".into()));
     }
 
     #[test]

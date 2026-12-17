@@ -623,31 +623,61 @@ impl FilesPane {
         mark_generation: Option<u64>,
         ctx: &mut Ctx,
     ) {
-        if self.pending_transfer.is_some()
-            || self.active_transfer.is_some()
-            || self.queue.is_some()
-            || self.transfer.is_some()
+        match self.prepare_transfer(operation, collision_policy, marked_paths, mark_generation) {
+            Ok(request) => ctx.start_transfer(request),
+            Err(error) => ctx.notify(error),
+        }
+    }
+
+    /// The app attaches a live source capability to this request after confirmation.
+    pub fn prepare_remote_copy(
+        &mut self,
+        sources: Vec<RelPath>,
+        destination: RelPath,
+    ) -> Result<TransferRequest, String> {
+        if !self.app_file_operations
+            || self.paste_folder() != Some(destination.to_local(self.root()).as_path())
         {
-            ctx.notify(t!("another transfer is still running"));
-            return;
+            return Err(t!("Select a destination folder."));
+        }
+        self.prepare_transfer(
+            TransferOperation::RemoteCopy {
+                sources,
+                destination,
+            },
+            TransferCollisionPolicy::Ask,
+            Vec::new(),
+            None,
+        )
+    }
+
+    fn prepare_transfer(
+        &mut self,
+        operation: TransferOperation,
+        collision_policy: TransferCollisionPolicy,
+        marked_paths: Vec<PathBuf>,
+        mark_generation: Option<u64>,
+    ) -> Result<TransferRequest, String> {
+        if self.operation_busy() {
+            return Err(t!("another transfer is still running"));
         }
         static NEXT_TRANSFER_REQUEST_ID: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(1);
         let request_id = TransferRequestId(
             NEXT_TRANSFER_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         );
-        ctx.start_transfer(TransferRequest {
-            id: request_id,
-            workspace_generation: self.workspace_generation,
-            mark_generation,
-            collision_policy,
-            operation,
-        });
         self.pending_transfer = Some(PendingTransfer {
             request: request_id,
             marked_paths,
             mark_generation,
         });
+        Ok(TransferRequest {
+            id: request_id,
+            workspace_generation: self.workspace_generation,
+            mark_generation,
+            collision_policy,
+            operation,
+        })
     }
 
     fn transfer_selection_is_current(
@@ -1338,15 +1368,75 @@ impl FilesPane {
             Ok(rel) => rel.to_local(self.root()),
             Err(error) => return ctx.notify(error),
         };
-        let actions = pending
-            .paths
+        self.queue_moves(pending.id, pending.paths, into, ctx);
+    }
+
+    /// Cut takes a snapshot of the deduplicated roots. Release the marks so
+    /// keyboard navigation can immediately choose a destination folder.
+    pub fn clear_cut_marks(&mut self) -> Result<(), String> {
+        if self.operation_busy() {
+            return Err(t!("another file operation is still running"));
+        }
+        self.marks.clear();
+        self.pending_group = None;
+        self.delete_armed = None;
+        self.delete_group_armed = None;
+        Ok(())
+    }
+
+    pub fn paste_folder(&self) -> Option<&Path> {
+        (self.marks.is_empty()
+            && !self.parent_selected()
+            && (self.selected == self.root()
+                || self.row_for(&self.selected).is_some_and(|row| row.is_dir)))
+        .then_some(self.selected.as_path())
+    }
+
+    /// Typed paths, not a reconstructed command line. The app checks the slot,
+    /// generation and transfer reservations before handing us the exact plan.
+    pub fn paste_cut(
+        &mut self,
+        paths: Vec<PathBuf>,
+        into: PathBuf,
+        ctx: &mut Ctx,
+    ) -> Result<(), String> {
+        if self.operation_busy() {
+            return Err(t!("another file operation is still running"));
+        }
+        if self.paste_folder() != Some(&into)
+            || paths.is_empty()
+            || paths.iter().any(|path| {
+                path == self.root()
+                    || !path.starts_with(self.root())
+                    || into.starts_with(path)
+                    || path.parent() == Some(&into)
+                    || RelPath::from_local(self.root(), path).is_err()
+            })
+        {
+            return Err(t!("select a file or a folder"));
+        }
+        if paths.len() == 1 {
+            let source = paths.into_iter().next().unwrap();
+            let target = into.join(source.file_name().unwrap());
+            self.relocate_path(source, target, None, ctx);
+        } else {
+            // The existing queue removes marks only on success, leaving failed
+            // and not-yet-started roots available to inspect or cut again.
+            self.marks.set(paths.iter().cloned(), None);
+            self.queue_moves(self.marks.generation(), paths, into, ctx);
+        }
+        Ok(())
+    }
+
+    fn queue_moves(&mut self, id: u64, paths: Vec<PathBuf>, into: PathBuf, ctx: &mut Ctx) {
+        let actions = paths
             .into_iter()
             .map(|from| QueueAction::Move {
                 from,
                 into: into.clone(),
             })
             .collect();
-        self.start_queue(pending.id, actions, Vec::new(), ctx);
+        self.start_queue(id, actions, Vec::new(), ctx);
     }
 
     fn relocate_path(
@@ -1562,6 +1652,13 @@ impl FilesPane {
         );
     }
 
+    fn operation_busy(&self) -> bool {
+        self.queue.is_some()
+            || self.transfer.is_some()
+            || self.pending_transfer.is_some()
+            || self.active_transfer.is_some()
+    }
+
     fn start_queue(
         &mut self,
         id: u64,
@@ -1569,11 +1666,7 @@ impl FilesPane {
         failed: Vec<(PathBuf, String)>,
         ctx: &mut Ctx,
     ) {
-        if self.queue.is_some()
-            || self.transfer.is_some()
-            || self.pending_transfer.is_some()
-            || self.active_transfer.is_some()
-        {
+        if self.operation_busy() {
             ctx.notify(t!("another file operation is still running"));
             return;
         }
@@ -2242,10 +2335,8 @@ impl Pane for FilesPane {
                     ("P", "preview in web view", "files.preview_web"),
                 ]);
             }
-            if !root && !marked {
+            if !root {
                 entries.push(("t", "cut", "files.cut"));
-            }
-            if !root && !self.app_file_operations {
                 entries.push(("y", "copy", "files.copy"));
             }
             if folder && !marked {
@@ -3441,6 +3532,35 @@ mod tests {
             .iter()
             .all(|path| moved.join(path.file_name().unwrap()).is_file()));
         assert!(unmarked.iter().all(|path| path.is_file()));
+    }
+
+    #[test]
+    fn batch_cut_moves_a_marked_folder_once_with_its_children_and_a_peer() {
+        let project = Project::new("cut-folder");
+        let into = project.0.join("dest");
+        std::fs::create_dir(&into).unwrap();
+        let mut pane = ready(FilesPane::new(&project.0));
+        let folder = project.0.join("src");
+        let file = project.0.join("README.md");
+        pane.tree.set_expanded(&folder, true);
+        settle(&mut pane);
+        pane.marks
+            .set([folder.join("main.rs"), file.clone(), folder.clone()], None);
+        let cut = pane.file_selection();
+        assert_eq!(cut, [folder, file]);
+        pane.clear_cut_marks().unwrap();
+        pane.selected = into.clone();
+        let mut ctx = Ctx::new();
+        pane.paste_cut(cut, into.clone(), &mut ctx).unwrap();
+        assert!(
+            pane.clear_cut_marks().is_err(),
+            "cannot recut a running batch"
+        );
+        drive_queue(&mut pane, &mut ctx);
+        assert!(into.join("src/main.rs").is_file());
+        assert!(into.join("README.md").is_file());
+        assert!(!into.join("main.rs").exists());
+        assert!(pane.marks.is_empty());
     }
 
     #[test]

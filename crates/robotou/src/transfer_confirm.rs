@@ -531,6 +531,7 @@ fn display_path(path: &TransferPath) -> String {
     match path {
         TransferPath::Local(path) => path.display().to_string(),
         TransferPath::Workspace(path) => path.to_string(),
+        TransferPath::Remote(path) => path.clone(),
     }
 }
 

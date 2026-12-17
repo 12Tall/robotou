@@ -17,6 +17,13 @@ static NEXT_STAGE: AtomicU64 = AtomicU64::new(1);
 
 type Downloaded = Result<(ReleaseAsset, Vec<u8>), String>;
 
+// Different SSH clients can have identical process IDs and counters on the same host.
+fn request_id() -> io::Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::getrandom(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(format!("{:032x}", u128::from_le_bytes(bytes)))
+}
+
 trait InstallHost {
     fn info(&self) -> io::Result<HostInfo>;
     fn can_install(&self) -> bool;
@@ -55,11 +62,7 @@ impl InstallHost for LinkedHost<'_> {
         cancel: &AtomicBool,
     ) -> io::Result<String> {
         let (client, _) = self.link.client()?;
-        let token = format!(
-            "{}-{}",
-            std::process::id(),
-            NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
-        );
+        let token = request_id()?;
         let request = client.clone();
         let language = language.to_string();
         let source = source.map(str::to_string);
@@ -307,21 +310,43 @@ pub fn resolve_on_host(
         let Some(spec) = install::spec(language) else {
             return Ok(None);
         };
-        let root = join(
-            &join(
-                &join(&fallback_data_dir(&info), "lsp", platform.windows()),
-                spec.server,
-                platform.windows(),
-            ),
-            &spec.folder(),
-            platform.windows(),
-        );
-        let relative = install::executable_relative(spec, &platform);
-        let executable = join(&root, &relative.to_string_lossy(), platform.windows());
+        let executable = managed_launcher(&info, spec);
         client.fs_stat(&executable).map(|stat| {
             stat.filter(|stat| stat.is_file || stat.is_symlink)
                 .map(|_| executable.clone())
         })
+    })
+}
+
+fn managed_launcher(info: &HostInfo, spec: &install::InstallSpec) -> String {
+    let platform = Platform::new(&info.os, &info.arch);
+    let relative = install::executable_relative(spec, &platform);
+    let folder = format!("lsp/{}/{}", spec.server, spec.folder());
+    let root = join(&fallback_data_dir(info), &folder, platform.windows());
+    join(&root, &relative.to_string_lossy(), platform.windows())
+}
+
+/// A deployment has no project directory. Probe only the host's PATH and user data;
+/// a failed lookup is not permission to download a replacement.
+pub fn available_on_host(link: &HostLink, language: &str, command: &str) -> io::Result<bool> {
+    let spec = install::spec(language)
+        .ok_or_else(|| io::Error::other(t!("no installer is known for {language}", language)))?;
+    link.with(|client| {
+        let info = client.info()?;
+        let found: BTreeMap<String, String> =
+            serde_json::from_value(client.request(Op::Which {
+                names: vec![command.to_owned()],
+            })?)
+            .map_err(io::Error::other)?;
+        if found
+            .get(command)
+            .is_some_and(|path| info.os != "windows" || windows_lookup_is_launchable(command, path))
+        {
+            return Ok(true);
+        }
+        Ok(client
+            .fs_stat(&managed_launcher(&info, spec))?
+            .is_some_and(|stat| stat.is_file || stat.is_symlink))
     })
 }
 
@@ -474,7 +499,8 @@ where
     let downloads = join(&fallback_data_dir(&info), "lsp/.downloads", windows);
     mkdir_all(host, &downloads, windows).map_err(|error| error.to_string())?;
     let name = asset.url.rsplit('/').next().unwrap_or("server.asset");
-    let source = join(&downloads, &format!("{name}.part"), windows);
+    let id = request_id().map_err(|e| e.to_string())?;
+    let source = join(&downloads, &format!("{name}-{id}.part"), windows);
     host.write(&source, &bytes)
         .map_err(|error| error.to_string())?;
     host.install(language, Some(&source), cancel)
@@ -705,6 +731,18 @@ mod tests {
             explicit_candidates("/opt/review-lsp", false),
             ["/opt/review-lsp"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deployment_checks_the_server_path_without_a_workspace() {
+        let server = TestServer::start();
+        let place = server.place.clone();
+        let link = HostLink::new(move || {
+            robotou_server::Client::connect(&place).map(crate::server_files::Link::client)
+        });
+        assert!(available_on_host(&link, "python", "sh").unwrap());
+        assert!(available_on_host(&link, "not-a-language", "sh").is_err());
     }
 
     #[cfg(unix)]

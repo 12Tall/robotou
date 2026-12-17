@@ -4228,6 +4228,7 @@ fn quit_from_the_menu_asks_and_the_box_answers_by_key_or_mouse() {
 fn picker_metadata(name: &str) -> crate::workspaces::SessionMetadata {
     crate::workspaces::SessionMetadata {
         name: name.into(),
+        session_id: None,
         saved_unix_secs: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -4817,6 +4818,14 @@ impl Pane for RecordingMailPanel {
         "recording Mail panel".into()
     }
 
+    fn context_menu(&self) -> Vec<robotou_core::MenuItem> {
+        vec![robotou_core::MenuItem {
+            key: "W".into(),
+            label: "Open Web Mail".into(),
+            command: "mail.web".into(),
+        }]
+    }
+
     fn render(
         &mut self,
         _area: Rect,
@@ -4858,7 +4867,7 @@ fn app_with_recording_mail_panel(web_opens: bool) -> (App, Arc<Mutex<Vec<String>
 
 #[cfg(feature = "mail")]
 #[test]
-fn every_mail_activation_routes_web_first_through_the_canonical_panel() {
+fn every_mail_activation_stays_in_the_tui_until_an_explicit_web_action() {
     for route in [
         "mail.open",
         "/mail",
@@ -4894,16 +4903,28 @@ fn every_mail_activation_routes_web_first_through_the_canonical_panel() {
             "Alt+7" => press(&mut app, KeyCode::Char('7'), KeyModifiers::ALT),
             _ => unreachable!(),
         }
-        assert_eq!(*commands.lock().unwrap(), ["mail.web"], "{route}");
-        assert_eq!(
-            app.modal, None,
-            "successful Web open closes the box: {route}"
+        assert!(
+            commands.lock().unwrap().is_empty(),
+            "{route} launched a browser"
         );
+        assert_eq!(app.modal, Some(Launcher::Mail), "{route}");
+        draw(&mut app);
+        let rect = rect_of(&app, &Hit::Pane(app.focused_id()));
+        right_click(&mut app, rect.x + 2, rect.y + 2);
+        assert!(matches!(app.mode, Mode::Context(_)), "{route}");
+        assert!(commands.lock().unwrap().is_empty());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(*commands.lock().unwrap(), ["mail.web"], "{route}");
+        assert_eq!(app.modal, None);
         assert_eq!(status_text(&app), Some("Mail opened in web window"));
     }
 
     let (mut app, commands) = app_with_recording_mail_panel(false);
+    assert!(app.execute("mail.web", Vec::new()).is_err());
     app.execute("mail.open", Vec::new()).unwrap();
+    assert!(commands.lock().unwrap().is_empty());
+    app.open_context_menu_by_key();
+    press(&mut app, KeyCode::Char('W'), KeyModifiers::SHIFT);
     assert_eq!(*commands.lock().unwrap(), ["mail.web"]);
     assert_eq!(app.modal, Some(Launcher::Mail));
     assert_eq!(
@@ -7416,6 +7437,109 @@ fn files_keys_and_context_menu_open_project_search_and_replace() {
             press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         }
     }
+}
+
+#[test]
+fn batch_cut_reviews_the_destination_and_keeps_only_conflicts_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let into = root.join("target");
+    std::fs::create_dir(&into).unwrap();
+    std::fs::write(root.join("--into"), "option name").unwrap();
+    let conflict = root.join("two words.txt");
+    std::fs::write(&conflict, "mine").unwrap();
+    let mut app = App::new_with_root(root);
+    app.focus_pane(app.docks.files);
+    for code in [
+        KeyCode::End,
+        KeyCode::Up,
+        KeyCode::Char(' '),
+        KeyCode::Char(' '),
+    ] {
+        press(&mut app, code, KeyModifiers::NONE);
+    }
+    let files = app.docks.files;
+    assert_eq!(app.panes[&files].file_selection().len(), 2);
+    assert!(app.panes[&files]
+        .menu()
+        .iter()
+        .any(|entry| entry.command.as_str() == "files.cut"));
+    press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+    assert!(app.can_paste_files());
+    press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(
+        app.panes[&files].file_selection(),
+        std::slice::from_ref(&into)
+    );
+    press(&mut app, KeyCode::Char('v'), KeyModifiers::CONTROL);
+    let review = crate::confirm::asked(&app);
+    for name in ["Move 2 entries?", "--into", "two words.txt", "target"] {
+        assert!(review.contains(name), "{review}");
+    }
+    app.answer_confirm(false);
+    assert!(app.can_paste_files());
+    assert!(!into.join("--into").exists());
+    app.execute("files.paste", vec![]).unwrap();
+    // A late collision must fail just this entry, not replace its contents.
+    std::fs::write(into.join("two words.txt"), "theirs").unwrap();
+    app.answer_confirm(true);
+    assert!(!app.can_paste_files());
+    wait_for(&mut app, |app| {
+        status_text(app).is_some_and(|s| s.contains("1 done, 1 not done"))
+    });
+    assert_eq!(
+        std::fs::read_to_string(into.join("--into")).unwrap(),
+        "option name"
+    );
+    assert!(!root.join("--into").exists());
+    assert_eq!(
+        std::fs::read_to_string(into.join("two words.txt")).unwrap(),
+        "theirs"
+    );
+    assert_eq!(std::fs::read_to_string(&conflict).unwrap(), "mine");
+    assert_eq!(app.panes[&files].file_selection(), [conflict]);
+}
+
+#[test]
+fn batch_cut_rechecks_the_workspace_generation_before_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("target")).unwrap();
+    for name in ["one", "two"] {
+        std::fs::write(dir.path().join(name), name).unwrap();
+    }
+    let mut app = App::new_with_root(dir.path());
+    app.focus_pane(app.docks.files);
+    for code in [
+        KeyCode::End,
+        KeyCode::Up,
+        KeyCode::Char(' '),
+        KeyCode::Char(' '),
+    ] {
+        press(&mut app, code, KeyModifiers::NONE);
+    }
+    app.execute("files.cut", vec![]).unwrap();
+    press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+    assert!(
+        app.execute("files.paste", vec![]).is_err(),
+        "already in the root"
+    );
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    app.execute("files.paste", vec![]).unwrap();
+    assert!(matches!(app.mode, Mode::Confirm(_)));
+    app.workspace_generation += 1;
+    app.answer_confirm(true);
+    assert!(!app.can_paste_files());
+    assert!(
+        app.desk.clipboard.is_some(),
+        "a rejected move did not consume the clipboard"
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("target"))
+            .unwrap()
+            .count(),
+        0
+    );
 }
 
 #[test]

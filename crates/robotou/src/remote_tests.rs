@@ -14,6 +14,9 @@ use crate::app::App;
 use crate::modes::Mode;
 use crate::ui;
 
+#[cfg(target_os = "linux")]
+mod sshd;
+
 const REPORT: &str = "robotou-probe-begin\nos=Linux\narch=x86_64\nhome=/home/deb\nshell=/bin/bash\ngit=/usr/bin/git\nserver=/home/deb/.robotou/bin/robotou\nrobotou-probe-end\n";
 
 /// Answers every run with `answer` and records the destinations.
@@ -1338,6 +1341,88 @@ fn start_with_direct_remote_operand(
     (app, fake)
 }
 
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn remote_drafts_require_the_same_host_and_export_without_uploading() {
+    const CHILD: &str = "ROBOTOU_REMOTE_DRAFTS_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let key = home.path().join("key");
+        crate::drafts::write_test_key(&key, [31; 32]);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("remote_tests::remote_drafts_require_the_same_host_and_export_without_uploading")
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .env("ROBOTOU_DRAFT_KEY_FILE", key)
+            .env("ROBOTOU_REMOTE_DRAFTS", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated remote recovery ended {status}");
+        return;
+    }
+    let data = robotou_core::config::data_dir().unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let _data = crate::workspaces::test_data_dir(&data);
+    let local = scratch("draft-local").canonicalize().unwrap();
+    std::env::set_current_dir(&local).unwrap();
+    let host = new_host("drafts");
+    let cache = scratch("draft-cache");
+    let start = || {
+        start_with_direct_remote_operand("dev-notes", false, "dev", "/home/deb/p", cache.clone()).0
+    };
+    let mut app = start();
+    let copy = open_main(&mut app);
+    app.execute("editor.insert_text", vec!["// draft\n".into()])
+        .unwrap();
+    wait_until(&mut app, "missing encrypted remote checkpoint", |app| {
+        app.poll_drafts();
+        data.join("drafts").read_dir().is_ok_and(|mut files| {
+            files.any(|f| f.unwrap().path().extension().is_some_and(|e| e == "sealed"))
+        })
+    });
+    let original = std::fs::read(&copy).unwrap();
+    assert_eq!(original, b"fn main() {}\n");
+    drop(app);
+    std::fs::write(host.root.join("src/main.rs"), "host changed\n").unwrap();
+    let mut app = start();
+    app.poll_drafts();
+    assert!(app.has_pending_drafts());
+    host.offline.store(true, Ordering::SeqCst);
+    app.review_drafts(false).unwrap();
+    let review = crate::confirm::asked(&app);
+    assert!(
+        review.contains("deb@dev:/home/deb/p/src/main.rs"),
+        "{review}"
+    );
+    assert!(!review.contains(cache.to_str().unwrap()));
+    app.remote.workspace.as_mut().unwrap().destination = "other".into();
+    app.answer_confirm(true);
+    assert!(!app.has_pending_drafts());
+    let ws = app.remote.workspace.as_mut().unwrap();
+    ws.destination = "deb@dev".into();
+    ws.root = "/different".into();
+    assert!(!app.has_pending_drafts());
+    app.remote.workspace.as_mut().unwrap().root = "/home/deb/p".into();
+    let target = local.join("main.rs.recovered");
+    app.review_drafts(false).unwrap();
+    assert!(crate::confirm::asked(&app).contains(target.to_str().unwrap()));
+    app.answer_confirm(true);
+    assert_eq!(editor_text(&mut app, &target), "// draft\nfn main() {}\n");
+    assert!(!target.exists());
+    app.execute("editor.save", Vec::new()).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(target).unwrap(),
+        "// draft\nfn main() {}\n"
+    );
+    assert_eq!(std::fs::read(copy).unwrap(), original);
+    assert_eq!(
+        app.remote.workspace.as_ref().unwrap().copies.not_on_host(),
+        0
+    );
+    assert_eq!(host_text(&host, "src/main.rs"), "host changed\n");
+}
+
 #[test]
 fn direct_remote_start_loads_and_preserves_the_current_folder_session() {
     const CHILD: &str = "ROBOTOU_DIRECT_REMOTE_LOCAL_CHILD";
@@ -1581,8 +1666,11 @@ fn direct_remote_spellings_reopen_the_same_automatic_session_state() {
     // The host names the folder; the session follows that name, not the typed spelling.
     let remote_name = crate::workspaces::session_for_host_folder("dev", "/home/deb");
     assert_eq!(first.session_name, remote_name);
+    let remote_id = first.capture().session_id.unwrap();
     first.execute("remote.close", Vec::new()).unwrap();
     assert_eq!(first.session_name, local_name);
+    let local_id = first.capture().session_id.unwrap();
+    assert_ne!(local_id, remote_id);
     first.ws.tabs[0].name = "local marker".into();
     first.save_now().unwrap();
     drop(first);
@@ -1597,10 +1685,12 @@ fn direct_remote_spellings_reopen_the_same_automatic_session_state() {
             scratch(&format!("direct-identity-{index}-cache")),
         );
         assert_eq!(app.session_name, remote_name);
+        assert_eq!(app.capture().session_id.as_ref(), Some(&remote_id));
         // The window carries on with the folder session it started in (#292).
         assert_eq!(app.ws.tabs[0].name, "local marker");
         app.execute("remote.close", Vec::new()).unwrap();
         assert_eq!(app.session_name, local_name);
+        assert_eq!(app.capture().session_id.as_ref(), Some(&local_id));
         assert_eq!(app.ws.tabs[0].name, "local marker");
         drop(app);
     }
@@ -5013,6 +5103,60 @@ fn an_unrelated_rename_does_not_finish_a_queued_delete() {
 }
 
 #[test]
+fn batch_cut_on_host_reviews_real_paths_and_stops_after_the_running_entry() {
+    let host = new_host("cut-on-host");
+    std::fs::write(host.root.join("z.txt"), "second\n").unwrap();
+    let cache = scratch("cut-on-host-cache");
+    let mut app = remote_workspace_app(&scratch("cut-on-host-local"), &cache);
+    app.execute("panel.toggle_files", Vec::new()).unwrap();
+    wait_until(&mut app, "the host tree did not refresh", |app| {
+        crate::tests::screen(app).contains("z.txt")
+    });
+    for code in [
+        KeyCode::End,
+        KeyCode::Up,
+        KeyCode::Char(' '),
+        KeyCode::Char(' '),
+    ] {
+        press(&mut app, code);
+    }
+    app.execute("files.cut", vec![]).unwrap();
+    press(&mut app, KeyCode::Backspace);
+    press(&mut app, KeyCode::Down);
+    app.execute("files.paste", vec![]).unwrap();
+    let review = crate::confirm::asked(&app);
+    for name in ["src", "README.md", "z.txt"] {
+        assert!(
+            review.contains(&format!("deb@dev:/home/deb/p/{name}")),
+            "{review}"
+        );
+    }
+    assert!(!review.contains(cache.to_str().unwrap()));
+    let original = std::mem::replace(
+        &mut app.remote.workspace.as_mut().unwrap().destination,
+        "other-host".into(),
+    );
+    app.answer_confirm(true);
+    assert!(!app.can_paste_files());
+    app.remote.workspace.as_mut().unwrap().destination = original;
+    app.execute("files.paste", vec![]).unwrap();
+    host.hold_moves.store(true, Ordering::SeqCst);
+    app.answer_confirm(true);
+    press(&mut app, KeyCode::Esc);
+    host.hold_moves.store(false, Ordering::SeqCst);
+    wait_until(&mut app, "the pasted move queue did not stop", |app| {
+        files_idle(app) && status_line(app).contains("1 done, 1 not done")
+    });
+    assert!(host.root.join("src/README.md").is_file());
+    assert!(host.root.join("z.txt").is_file());
+    assert!(!host.root.join("src/z.txt").exists());
+    assert_eq!(
+        app.panes[&app.docks.files].file_selection(),
+        [app.files_root().join("z.txt")]
+    );
+}
+
+#[test]
 fn a_lost_move_reply_stops_unstarted_marked_moves() {
     let host = new_host("marked-move-lost-reply");
     std::fs::write(host.root.join("z.txt"), "second\n").unwrap();
@@ -5108,6 +5252,177 @@ fn awkward_marked_names_are_the_only_fake_host_delete_move_and_download_targets(
         assert!(!download.join(unmarked).exists(), "{unmarked}");
         assert!(host.root.join(unmarked).is_file(), "{unmarked}");
     }
+}
+
+/// Two independent host backends, with the clipboard passed as in Desk::activate.
+fn relay_pair(tag: &str) -> (Arc<DirFiles>, App, Arc<DirFiles>, App) {
+    let (from, mut source) = test_workspace(&format!("{tag}-from"));
+    let (to, mut target) = test_workspace(&format!("{tag}-to"));
+    for (id, app) in [(1, &mut source), (2, &mut target)] {
+        app.desk.id = id;
+        let ws = app.remote.workspace.as_mut().unwrap();
+        ws.windows = cfg!(windows);
+        if cfg!(windows) {
+            ws.root = "/C:/p".into();
+        }
+        app.execute("panel.toggle_files", vec![]).unwrap();
+        wait_until(app, "host tree not ready", |app| {
+            crate::tests::screen(app).contains("README.md")
+        });
+        press(app, KeyCode::End);
+        press(app, KeyCode::Up);
+        assert_eq!(
+            app.panes[&app.docks.files].file_selection(),
+            [app.files_root().join("src")]
+        );
+    }
+    for _ in 0..2 {
+        press(&mut source, KeyCode::Char(' '));
+    }
+    assert!(source.panes[&source.docks.files]
+        .menu()
+        .iter()
+        .any(|i| i.command.as_str() == "files.copy"));
+    source.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(!source.can_paste_files());
+    target.desk.clipboard = source.desk.clipboard.take();
+    source.desk.parked = true;
+    assert!(
+        !target.can_paste_files(),
+        "overlapping roots of the same host"
+    );
+    let ws = target.remote.workspace.as_mut().unwrap();
+    ws.key = "build".into();
+    ws.destination = "ci@build".into();
+    assert!(target.can_paste_files());
+    (from, source, to, target)
+}
+
+fn settle_relay(source: &mut App, target: &mut App) -> Arc<robotou_core::TransferStatus> {
+    wait_until(target, "the relay did not finish", |target| {
+        source.tick();
+        !target.transfer_running() && files_idle(source) && files_idle(target)
+    });
+    target.last_transfer_status().unwrap()
+}
+
+#[test]
+fn remote_relay_uses_both_live_hosts_never_the_cache_and_keeps_the_clipboard() {
+    let (from, mut source, to, mut target) = relay_pair("relay-copy");
+    let cache = source.files_root().join("README.md");
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    std::fs::write(&cache, "stale cache").unwrap();
+    std::fs::create_dir_all(from.root.join("src/empty")).unwrap();
+    std::fs::create_dir_all(from.root.join("src/.git")).unwrap();
+    std::fs::write(from.root.join("src/.git/private"), "excluded").unwrap();
+    std::fs::write(from.root.join("src/.hidden"), "included").unwrap();
+    target.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+    let review = crate::confirm::asked(&target);
+    for label in ["deb@dev:", "ci@build:", "src", "README.md"] {
+        assert!(review.contains(label), "{review}");
+    }
+    assert!(!review.contains(source.files_root().to_str().unwrap()));
+    target.answer_confirm(false);
+    assert!(!target.transfer_running());
+    assert!(!to.root.join("src/README.md").exists());
+    target.execute("files.paste", vec![]).unwrap();
+    target.answer_confirm(true);
+    assert!(target.transfer_running(), "{}", message(&target));
+    let status = settle_relay(&mut source, &mut target);
+    assert_eq!(status.counts.copied, 3, "{status:?}");
+    assert_eq!(host_text(&to, "src/README.md"), "remote readme\n");
+    assert_eq!(host_text(&to, "src/src/.hidden"), "included");
+    assert!(to.root.join("src/src/empty").is_dir());
+    assert!(!to.root.join("src/src/.git").exists());
+    assert_eq!(host_text(&from, "README.md"), "remote readme\n");
+    assert_eq!(std::fs::read_to_string(cache).unwrap(), "stale cache");
+    assert!(!target.files_root().join("src/README.md").exists());
+    assert!(target.can_paste_files());
+    assert_eq!(
+        source
+            .remote
+            .workspace
+            .as_ref()
+            .unwrap()
+            .copies
+            .not_on_host(),
+        0
+    );
+}
+
+#[test]
+fn remote_relay_rechecks_both_workspaces_and_rejects_dirty_sources() {
+    let (_from, mut source, to, mut target) = relay_pair("relay-dirty");
+    target.execute("files.paste", vec![]).unwrap();
+    target.remote.workspace.as_mut().unwrap().key = "other".into();
+    target.answer_confirm(true);
+    assert!(!target.transfer_running());
+    target.remote.workspace.as_mut().unwrap().key = "build".into();
+    target.execute("files.paste", vec![]).unwrap();
+    open_main(&mut source);
+    source
+        .execute("editor.insert_text", vec!["unsaved".into()])
+        .unwrap();
+    target.answer_confirm(true);
+    let status = settle_relay(&mut source, &mut target);
+    assert!(
+        status.message.as_deref().unwrap().contains("Save and sync"),
+        "{status:?}"
+    );
+    assert!(!to.root.join("src/src").exists());
+    target.execute("files.paste", vec![]).unwrap();
+    source.workspace_changed();
+    target.answer_confirm(true);
+    assert!(!target.can_paste_files());
+    assert!(!target.transfer_running());
+    assert!(!to.root.join("src/README.md").exists());
+}
+
+#[test]
+fn remote_relay_conflict_shows_both_hosts_and_revocation_cancels_the_job() {
+    let (from, mut source, to, mut target) = relay_pair("relay-conflict");
+    std::fs::create_dir(to.root.join("src/src")).unwrap();
+    // Both targets conflict, regardless of the inventory's platform-specific sort order.
+    std::fs::write(to.root.join("src/README.md"), "keep readme").unwrap();
+    std::fs::write(to.root.join("src/src/main.rs"), "keep this").unwrap();
+    target.execute("files.paste", vec![]).unwrap();
+    target.answer_confirm(true);
+    wait_until(&mut target, "missing conflict", |app| {
+        source.tick();
+        matches!(app.mode, Mode::TransferConfirm(_)) || !app.transfer_running()
+    });
+    let screen = crate::tests::screen(&mut target);
+    assert!(matches!(target.mode, Mode::TransferConfirm(_)), "{screen}");
+    for name in ["deb@dev:", "ci@build:"] {
+        assert!(screen.contains(name), "{screen}");
+    }
+    assert!(!files_idle(&source));
+    source.workspace_changed();
+    let status = settle_relay(&mut source, &mut target);
+    assert!(matches!(target.mode, Mode::Normal));
+    assert_eq!(status.counts.copied, 0, "{status:?}");
+    assert_eq!(host_text(&to, "src/src/main.rs"), "keep this");
+    assert_eq!(host_text(&from, "src/main.rs"), "fn main() {}\n");
+    assert_eq!(host_text(&to, "src/README.md"), "keep readme");
+}
+
+#[test]
+fn remote_relay_requires_both_scoped_hosts_and_a_live_source() {
+    let (from, mut source, to, mut target) = relay_pair("relay-no-fallback");
+    for old in [&from, &to] {
+        old.scoped_available.store(false, Ordering::SeqCst);
+        target.execute("files.paste", vec![]).unwrap();
+        target.answer_confirm(true);
+        let status = settle_relay(&mut source, &mut target);
+        assert_eq!(status.counts.copied, 0, "{status:?}");
+        assert_eq!(status.unscanned_roots, 1);
+        assert!(!to.root.join("src/src").exists());
+        assert!(!to.root.join("src/README.md").exists());
+        old.scoped_available.store(true, Ordering::SeqCst);
+    }
+    drop(source);
+    assert!(!target.can_paste_files());
+    assert!(target.execute("files.paste", vec![]).is_err());
 }
 
 #[test]
@@ -11901,6 +12216,75 @@ fn wait_for_message(app: &mut App, needle: &str) {
 }
 
 static INSTALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[test]
+fn remote_lsp_install_prompts_and_status_name_the_workspace_host() {
+    let (_host, mut app) = test_workspace("lsp-scope");
+    app.route_lsp(robotou_core::LspReply::InstallQuestion {
+        language: "python".into(),
+        server: "pyright-langserver".into(),
+    });
+    let crate::modes::Mode::Context(menu) = &app.mode else {
+        panic!("no install question")
+    };
+    let question = menu.question.as_deref().unwrap();
+    assert!(
+        question.contains("deb@dev") && question.contains("all your projects"),
+        "{question}"
+    );
+    assert!(app.lsp_status_text().starts_with("deb@dev ·"));
+}
+
+#[test]
+fn a_server_install_only_provisions_reviewed_language_tools_after_the_server() {
+    let (mut app, _) = app_with(probe_report(""));
+    app.lsp = robotou_lsp::LspManager::new(robotou_lsp::LspConfig::defaults(), ".".into());
+    app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
+    settle(&mut app);
+    for args in [
+        vec!["--lsp"],
+        vec!["--lsp", "rust,unknown"],
+        vec!["--lsp", "python,"],
+        vec!["--lsp", "rust", "--from", "archive"],
+        vec!["--lsp", "python", "deb@dev", "--confirmed"],
+    ] {
+        app.remote_server_install(&args.into_iter().map(String::from).collect::<Vec<_>>());
+        assert!(!matches!(app.mode, crate::modes::Mode::Confirm(_)));
+        assert!(app.job_views().is_empty());
+    }
+    let args = ["--lsp".into(), "rust,python,rust".into()];
+    app.open_palette(">remote server install --lsp rust,python,rust");
+    press(&mut app, KeyCode::Enter);
+    let asked = crate::confirm::asked(&app);
+    assert!(
+        asked.contains("deb@dev")
+            && asked.contains("rust,python")
+            && !asked.contains("rust,python,rust"),
+        "{asked}"
+    );
+    app.answer_confirm(false);
+    assert!(app.job_views().is_empty());
+    app.remote.deploy.install = |job, _, _, _| {
+        assert_eq!(job.destination, "deb@dev");
+        assert_eq!(job.tools.len(), 2);
+        Err("server upload failed".into())
+    };
+    app.remote_server_install(&args);
+    app.answer_confirm(true);
+    wait_for_message(&mut app, "server upload failed");
+    settle(&mut app);
+    app.remote.deploy.install = |_, _, _, _| Ok("/home/deb/.robotou/bin/robotou".into());
+    app.remote.deploy.provision_lsp = |job, _, _| {
+        assert_eq!(job.destination, "deb@dev");
+        assert_eq!(job.tools[0].language, "rust");
+        assert_eq!(job.tools[1].language, "python");
+        "python: missing npm".into()
+    };
+    app.remote_server_install(&args);
+    app.answer_confirm(true);
+    wait_for_message(&mut app, "python: missing npm");
+    assert!(message(&app).contains("installed the robotou server"));
+}
 
 /// `remote server install --from <archive>` says so in the box and hands the archive to the
 /// install, which then needs no internet.

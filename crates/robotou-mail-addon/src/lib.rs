@@ -77,7 +77,7 @@ pub fn register(registry: &mut Registry) -> Result<(), robotou_addon_api::Regist
                 layout: LauncherLayout {
                     panel: view("panel"),
                     main: view("main"),
-                    activate_command: Some("mail.web"),
+                    activate_command: None,
                 },
                 aliases: vec!["mail"],
             }],
@@ -89,7 +89,7 @@ pub fn register(registry: &mut Registry) -> Result<(), robotou_addon_api::Regist
                     slash: None,
                     target: CommandTarget::Launcher {
                         launcher: mail.clone(),
-                        web_first: true,
+                        web_first: false,
                         toggle: true,
                     },
                     validator: None,
@@ -172,6 +172,16 @@ pub fn register(registry: &mut Registry) -> Result<(), robotou_addon_api::Regist
                     args: None,
                     slash: None,
                     target: CommandTarget::AllViews,
+                    validator: None,
+                },
+                CommandDescriptor {
+                    id: "mail.web",
+                    title: "Open Web Mail",
+                    args: None,
+                    slash: None,
+                    target: CommandTarget::PanelAction {
+                        launcher: mail.clone(),
+                    },
                     validator: None,
                 },
                 CommandDescriptor {

@@ -131,7 +131,7 @@ pub(crate) fn start_with_setup(
     session_name: &str,
     fresh: bool,
     local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
-    session_lock: Option<crate::workspaces::SessionLock>,
+    mut session_lock: Option<crate::workspaces::SessionLock>,
     requested: Reopen,
     run_startup_migration: bool,
     setup: impl FnOnce(&mut App),
@@ -139,7 +139,9 @@ pub(crate) fn start_with_setup(
     // First, so that every message from here on is in the selected language. Only the process's
     // initial start attempts compatibility migration; workspace switches merely apply config.
     let config_text = configure_addons(run_startup_migration);
-    let saved_session = (!fresh).then(|| load_named_file(session_name));
+    // --fresh resets the workspace, not the identity of an existing owner. A
+    // following named window uses this same path when replacing its local root.
+    let saved_session = load_named_file(session_name);
     let language_notice = set_language(&config_text);
     let mut notice: Option<String> = None;
     let (mut keymap, preset_notice) = preset_keymap(&config_text);
@@ -175,10 +177,21 @@ pub(crate) fn start_with_setup(
         _ => App::fresh(keymap, session_name),
     };
     let mut app = if fresh {
+        if let (Ok(Some(file)), Some(lock)) = (&saved_session, session_lock.as_mut()) {
+            if let Err(err) = lock.bind_saved(session_name, file) {
+                notice = Some(t!("save failed: {err}", err));
+                keep_saved = true;
+            }
+        }
         new_workspace(keymap)
     } else {
-        match saved_session.expect("non-fresh startup loaded the saved session") {
-            Ok(Some(mut file)) => match check_openable(&file, session_name) {
+        match saved_session {
+            Ok(Some(mut file)) => match check_openable(&file, session_name).and_then(|()| {
+                if let Some(lock) = session_lock.as_mut() {
+                    lock.bind_saved(session_name, &file)?;
+                }
+                Ok(())
+            }) {
                 Ok(()) => {
                     reopen = file.reopen.clone();
                     if reopen.is_some() {
@@ -340,6 +353,8 @@ pub(crate) fn start_with_setup(
         app.notify(message);
     }
     setup(&mut app);
+    #[cfg(any(target_os = "linux", windows))]
+    app.configure_drafts();
     // A new session is written at once, so `robotou --session <Tab>` in another shell offers it
     // while this one runs (not only after it quits).
     if session_path(session_name).is_some_and(|path| !path.exists()) {
@@ -634,6 +649,13 @@ impl App {
             })
             .collect();
         let mut file = SessionFile::capture(&self.ws, Vec::new());
+        if let Some(lock) = self
+            .session_lock
+            .as_ref()
+            .filter(|lock| lock.owns(&self.session_name))
+        {
+            lock.stamp(&mut file);
+        }
         for tab in &mut file.tabs {
             for id in &preview_ids {
                 if tab.layout.contains(*id) && !tab.layout.remove(*id) {

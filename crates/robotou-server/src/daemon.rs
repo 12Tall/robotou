@@ -1812,7 +1812,7 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                         Some(source) => {
                             let bytes = std::fs::read(&source)?;
                             let result = robotou_lsp::install::install_release_bytes(
-                                &data, spec, &platform, &bytes,
+                                &data, spec, &platform, &bytes, &cancel,
                             )
                             .map_err(io::Error::other);
                             let _ = std::fs::remove_file(source);

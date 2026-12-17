@@ -75,6 +75,8 @@ pub enum ServerState {
 pub enum CatalogState {
     Running,
     Found,
+    /// The host has not answered a lookup for this language in this workspace.
+    Unchecked,
     Missing,
     Installing,
     Installed,
@@ -159,8 +161,7 @@ impl Drop for SpawnedClient {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct InstallKey {
     server: &'static str,
-    version: &'static str,
-    place: Option<PathBuf>,
+    folder: String,
 }
 
 enum InstalledAt {
@@ -202,12 +203,14 @@ pub struct LspManager {
     unavailable: HashSet<Key>,
     /// Languages already offered this session, so opening another file cannot ask twice.
     install_asked: HashSet<String>,
+    /// Even under the `always` policy, a workspace switch must commit before installing.
+    automatic_installs: HashSet<Key>,
     /// One background installation per destination, shared by languages using one package.
     installing: HashMap<InstallKey, Installation>,
     /// Jobs started since [`LspManager::take_jobs`] was last called.
     new_jobs: Vec<robotou_core::jobs::JobWatch>,
-    /// Private launchers installed on the current remote host, by language.
-    remote_executables: HashMap<String, String>,
+    /// Only observations from this host, never local PATH or local installations.
+    remote_states: HashMap<String, CatalogState>,
     /// Remote servers waiting for the host connection before another start is tried.
     deferred: HashSet<Key>,
     /// The latest connection recovery notification.
@@ -249,9 +252,10 @@ impl LspManager {
             docs: HashMap::new(),
             unavailable: HashSet::new(),
             install_asked: HashSet::new(),
+            automatic_installs: HashSet::new(),
             installing: HashMap::new(),
             new_jobs: Vec::new(),
-            remote_executables: HashMap::new(),
+            remote_states: HashMap::new(),
             deferred: HashSet::new(),
             remote_recovery: 0,
             remote: None,
@@ -314,20 +318,32 @@ impl LspManager {
         }
     }
 
-    /// Reads everything the servers have said since the last poll and returns the replies. Never
-    /// waits.
     /// The installations started since the last call, for the jobs list.
     pub fn take_jobs(&mut self) -> Vec<robotou_core::jobs::JobWatch> {
         std::mem::take(&mut self.new_jobs)
     }
 
+    /// Reads all available replies without waiting.
     pub fn poll(&mut self) -> Vec<LspReply> {
+        self.poll_with_install_target(true)
+    }
+
+    /// A pending workspace open may replace this host. Keep polling clients but defer
+    /// automatic installs until the app knows which workspace will remain active.
+    pub fn poll_with_install_target(&mut self, ready: bool) -> Vec<LspReply> {
         self.poll_installations();
         while let Ok(result) = self.spawns_rx.try_recv() {
             self.finish_remote_spawn(result);
         }
         while let Ok((client_id, incoming)) = self.events_rx.try_recv() {
             self.handle(client_id, incoming);
+        }
+        if ready {
+            for key in std::mem::take(&mut self.automatic_installs) {
+                if self.unavailable.contains(&key) && self.docs.values().any(|doc| doc.key == key) {
+                    self.install(&key.0);
+                }
+            }
         }
         std::mem::take(&mut self.out)
     }
@@ -347,56 +363,63 @@ impl LspManager {
         }
     }
 
+    /// Validate an explicit request, including one made before opening a host folder.
+    pub fn install_plan(
+        &self,
+        language: &str,
+        platform: &crate::install::Platform,
+    ) -> Result<(crate::install::InstallSpec, &str), String> {
+        let server = self
+            .config
+            .server(language)
+            .ok_or_else(|| t!("no language server for {language}", language))?;
+        if server.command_overridden {
+            return Err(t!(
+                "the {language} server command is set by the user",
+                language
+            ));
+        }
+        let spec = crate::install::spec(language)
+            .copied()
+            .ok_or_else(|| t!("no installer is known for {language}", language))?;
+        if let crate::install::InstallMethod::Manual(reason) = spec.method {
+            return Err(crate::install::manual_note(reason));
+        }
+        if matches!(spec.method, crate::install::InstallMethod::Release)
+            && crate::install::release_asset(&spec, platform).is_none()
+        {
+            return Err(crate::install::unsupported_note(&spec, platform));
+        }
+        Ok((spec, &server.command[0]))
+    }
+
     /// Installs one default server in the background. Languages sharing one destination join it.
     pub fn install(&mut self, language: &str) {
-        let Some(server) = self.config.server(language) else {
-            self.out.push(LspReply::Error {
-                message: t!("no language server for {language}", language),
-            });
-            return;
+        let remote = match &self.remote {
+            Some((_, _, None)) => {
+                self.out.push(LspReply::Error {
+                    message: t!("no connection to the host's robotou server"),
+                });
+                return;
+            }
+            Some((_, _, installer)) => installer.clone(),
+            None => None,
         };
-        if server.command_overridden {
-            self.out.push(LspReply::Error {
-                message: t!("the {language} server command is set by the user", language),
-            });
-            return;
-        }
-        let Some(spec) = crate::install::spec(language).copied() else {
-            self.out.push(LspReply::Error {
-                message: t!("no installer is known for {language}", language),
-            });
-            return;
-        };
-        if let crate::install::InstallMethod::Manual(reason) = spec.method {
-            self.out.push(LspReply::Error {
-                message: crate::install::manual_note(reason),
-            });
-            return;
-        }
-        let remote = self
-            .remote
-            .as_ref()
-            .and_then(|(_, _, installer)| installer.clone());
-        let remote_place = remote
-            .as_ref()
-            .and_then(|_| self.remote.as_ref().map(|(root, _, _)| root.clone()));
         let platform = remote
             .as_ref()
             .map_or_else(crate::install::Platform::current, |remote| {
                 remote.platform.clone()
             });
-        if matches!(spec.method, crate::install::InstallMethod::Release)
-            && crate::install::release_asset(&spec, &platform).is_none()
-        {
-            self.out.push(LspReply::Error {
-                message: crate::install::unsupported_note(&spec, &platform),
-            });
-            return;
-        }
+        let spec = match self.install_plan(language, &platform) {
+            Ok((spec, _)) => spec,
+            Err(message) => {
+                self.out.push(LspReply::Error { message });
+                return;
+            }
+        };
         let key = InstallKey {
             server: spec.server,
-            version: spec.version,
-            place: remote_place,
+            folder: spec.folder(),
         };
         if let Some(installation) = self.installing.get_mut(&key) {
             installation.languages.insert(language.to_string());
@@ -467,18 +490,20 @@ impl LspManager {
 
     /// Removes robotou's copy of a server where this workspace runs. PATH is never touched.
     pub fn uninstall(&mut self, language: &str) -> io::Result<()> {
-        if let Some(remote) = self
-            .remote
-            .as_ref()
-            .and_then(|(_, _, installer)| installer.as_ref())
-        {
-            (remote.uninstall)(language)?;
-            self.remote_executables.remove(language);
-            return Ok(());
-        }
         let spec = crate::install::spec(language).ok_or_else(|| {
             io::Error::other(t!("no installer is known for {language}", language))
         })?;
+        if let Some((_, _, installer)) = &self.remote {
+            let remote = installer.as_ref().ok_or_else(|| {
+                io::Error::other(t!("no connection to the host's robotou server"))
+            })?;
+            (remote.uninstall)(language)?;
+            self.remote_states.retain(|other, _| {
+                !crate::install::spec(other)
+                    .is_some_and(|s| s.server == spec.server && s.folder() == spec.folder())
+            });
+            return Ok(());
+        }
         let data = robotou_core::config::data_dir()
             .ok_or_else(|| io::Error::other(t!("no data folder for language servers")))?;
         let dir = crate::install::install_dir(&data, spec);
@@ -528,8 +553,8 @@ impl LspManager {
                             ),
                         };
                         if matches!(location, InstalledAt::Remote(_)) {
-                            self.remote_executables
-                                .insert(language.clone(), path.clone());
+                            self.remote_states
+                                .insert(language.clone(), CatalogState::Installed);
                         }
                         self.out.push(LspReply::Status {
                             message: t!(
@@ -542,7 +567,10 @@ impl LspManager {
                     let keys: Vec<Key> = self
                         .docs
                         .values()
-                        .filter(|doc| languages.contains(&doc.key.0))
+                        .filter(|doc| {
+                            languages.contains(&doc.key.0)
+                                && self.is_remote_key(&doc.key) == self.remote.is_some()
+                        })
                         .map(|doc| doc.key.clone())
                         .collect();
                     for key in keys {
@@ -580,34 +608,37 @@ impl LspManager {
         self.config
             .languages()
             .map(|(language, command)| {
-                let state =
-                    if self.servers.iter().any(|(key, server)| {
-                        key.0 == language && server.state == ServerState::Running
-                    }) {
-                        CatalogState::Running
-                    } else if self
-                        .installing
-                        .values()
-                        .any(|install| install.languages.contains(language))
-                    {
-                        CatalogState::Installing
-                    } else if self.remote_executables.contains_key(language)
-                        || data.is_some_and(|data| {
-                            crate::install::spec(language).is_some_and(|spec| {
-                                crate::install::installed_executable(data, spec).is_file()
-                            })
-                        })
-                    {
-                        CatalogState::Installed
-                    } else if self.remote.is_none()
-                        && command.first().is_some_and(|program| {
-                            crate::install::on_path(program.as_ref()).is_some()
-                        })
-                    {
-                        CatalogState::Found
-                    } else {
-                        CatalogState::Missing
-                    };
+                let state = if self.servers.iter().any(|(key, server)| {
+                    key.0 == language
+                        && server.state == ServerState::Running
+                        && self.is_remote_key(key) == self.remote.is_some()
+                }) {
+                    CatalogState::Running
+                } else if self
+                    .installing
+                    .values()
+                    .any(|install| install.languages.contains(language))
+                {
+                    CatalogState::Installing
+                } else if self.remote.is_some() {
+                    self.remote_states
+                        .get(language)
+                        .cloned()
+                        .unwrap_or(CatalogState::Unchecked)
+                } else if data.is_some_and(|data| {
+                    crate::install::spec(language).is_some_and(|spec| {
+                        crate::install::installed_executable(data, spec).is_file()
+                    })
+                }) {
+                    CatalogState::Installed
+                } else if command
+                    .first()
+                    .is_some_and(|program| crate::install::on_path(program.as_ref()).is_some())
+                {
+                    CatalogState::Found
+                } else {
+                    CatalogState::Missing
+                };
                 (language.to_string(), command.to_vec(), state)
             })
             .collect()
@@ -658,20 +689,32 @@ impl LspManager {
         spawner: Spawner,
         installer: Option<RemoteInstaller>,
     ) {
-        self.clear_remote();
+        if self.remote.is_some() {
+            self.clear_remote();
+        } else {
+            self.reset_install_target();
+        }
         self.remote = Some((cache_root, Arc::new(Mutex::new(spawner)), installer));
+    }
+
+    fn reset_install_target(&mut self) {
+        // Drop the receivers too. A late success must not start clients on the next host.
+        for (_, install) in self.installing.drain() {
+            install.cancel.store(true, Ordering::Relaxed);
+        }
+        self.install_asked.clear();
+        self.automatic_installs.clear();
+        self.remote_states.clear();
+        self.out
+            .retain(|reply| !matches!(reply, LspReply::InstallQuestion { .. }));
     }
 
     /// Stops the remote workspace's servers and forgets its documents.
     pub fn clear_remote(&mut self) {
-        for (key, install) in &self.installing {
-            if key.place.is_some() {
-                install.cancel.store(true, Ordering::Relaxed);
-            }
-        }
         let Some((root, _, _)) = self.remote.take() else {
             return;
         };
+        self.reset_install_target();
         let keys: Vec<Key> = self
             .servers
             .keys()
@@ -685,11 +728,10 @@ impl LspManager {
                     stop_client(client, true);
                 }
             }
-            self.unavailable.remove(&key);
         }
         self.deferred.retain(|key| key.1 != root);
         self.docs.retain(|path, _| !path.starts_with(&root));
-        self.remote_executables.clear();
+        self.unavailable.retain(|key| key.1 != root);
     }
 
     /// Starts all of the remote workspace's known servers again, sending their open documents
@@ -1043,15 +1085,24 @@ impl LspManager {
             t!("{name} failed to start: {err}", name, err)
         };
         self.out.push(LspReply::Status { message });
-        if missing {
+        if missing && remote == self.remote.is_some() {
             let language = &key.0;
+            if remote {
+                self.remote_states
+                    .insert(language.clone(), CatalogState::Missing);
+                if matches!(self.remote, Some((_, _, None))) {
+                    return;
+                }
+            }
             let may_install = self
                 .config
                 .server(language)
                 .is_some_and(|server| server.install && !server.command_overridden);
             if may_install {
                 match self.config.install_policy() {
-                    crate::config::InstallPolicy::Always => self.install(language),
+                    crate::config::InstallPolicy::Always => {
+                        self.automatic_installs.insert(key.clone());
+                    }
                     crate::config::InstallPolicy::Ask
                         if self.install_asked.insert(language.clone()) =>
                     {
@@ -1391,6 +1442,7 @@ impl LspManager {
 
 impl Drop for LspManager {
     fn drop(&mut self) {
+        self.reset_install_target();
         self.shutdown_all();
     }
 }

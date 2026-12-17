@@ -313,9 +313,11 @@ pub fn remove_local(root: &Path, path: &RelPath) -> io::Result<()> {
 
 /// Moves or renames `from` to `to` on this machine, never over something else.
 pub fn rename_local(from: &Path, to: &Path) -> io::Result<()> {
-    // `fs::rename` replaces a file on Unix: check first (a race with another program is possible,
-    // as in any file manager). On a case-insensitive disk `README.md` is already there when
-    // renaming `readme.md`: the same file, which may change case.
+    #[cfg(any(target_os = "linux", windows))]
+    if from.parent() != to.parent() {
+        return crate::scoped_fs::move_new(from, to);
+    }
+    // Preserve case-only renames within a directory on case-insensitive disks.
     let same = || {
         from.canonicalize()
             .ok()
@@ -485,6 +487,49 @@ pub fn check_inside(root: &Path, path: &Path, shown: &str, writing: bool) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_redirected_parent_cannot_change_either_end_of_a_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let link = dir.path().join("target");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        let from = dir.path().join("file");
+        std::fs::write(&from, "mine").unwrap();
+        assert!(rename_local(&from, &link.join("file")).is_err());
+        assert!(from.is_file());
+        assert!(!outside.path().join("file").exists());
+        std::fs::write(outside.path().join("other"), "unrelated").unwrap();
+        assert!(rename_local(&link.join("other"), &dir.path().join("other")).is_err());
+        assert!(outside.path().join("other").is_file());
+    }
+
+    #[test]
+    fn cross_directory_moves_never_replace_a_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("file");
+        let to = dir.path().join("target/file");
+        std::fs::create_dir(to.parent().unwrap()).unwrap();
+        std::fs::write(&from, "mine").unwrap();
+        std::fs::write(&to, "theirs").unwrap();
+        assert_eq!(
+            rename_local(&from, &to).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "theirs");
+        std::fs::remove_file(&to).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            std::os::unix::fs::symlink(&from, &to).unwrap();
+            assert!(rename_local(&from, &to).is_err());
+            assert!(to.is_symlink());
+            std::fs::remove_file(&to).unwrap();
+        }
+        rename_local(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "mine");
+    }
 
     #[test]
     fn deleting_takes_the_entry_and_nothing_else() {

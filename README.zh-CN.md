@@ -37,9 +37,19 @@ cargo run -- ~/src/app  # 打开一个文件夹，使用它自己的会话
 ```
 
 直接运行会打开上一次的工作区；Alt+O（或 `≡` 菜单）可选择运行中的会话、已保存的会话、文件夹和主机。
-用 Alt+Shift+PageUp/PageDown 或点击标签切换会话，Alt+Q 只关闭当前会话。Linux 可设置
+用 Alt+Shift+PageUp/PageDown 或点击标签切换会话，Alt+Q 只关闭当前会话。Linux 和 Windows 均可设置
 `ROBOTOU_SINGLE_INSTANCE=1`，让后续启动请求转给同一用户、同一配置目录下正在运行的 TUI。
-切换时未保存内容会留在内存中，退出前仍需保存。详见[工作区说明](docs/usage.md#workspaces)。
+Linux 和 Windows 均可用 `robotou --resident --session work` 启动常驻工作区，Ctrl+Alt+D 断开界面，
+`robotou --resume` 重新接入，`robotou --resident-status` 查看状态。断开后所有会话和草稿留在后台进程的内存中，
+不能替代磁盘备份。
+
+在本地编辑器按 Alt+T 新建未命名页，首次按 Ctrl+S 输入文件名并确认，在工作区根目录创建文件。
+可设置 `ROBOTOU_DRAFT_KEY_FILE` 加密备份本地编辑器草稿（含未命名页）。Linux 使用私有的 32 字节密钥文件，
+Windows 使用当前用户的 DPAPI 加密密钥文件。异常退出后用
+`session recover` 检查并打开副本。会话改名保留 ID 和草稿关联，另存为或删除后同名新建会获得新 ID。
+额外设置 `ROBOTOU_REMOTE_DRAFTS=1` 可备份远程文件的未保存编辑，恢复副本只保存到本地，不会上传。
+用 `robotou session list --json` 查看已分配的 `session_id`。详见[工作区说明](docs/usage.md#workspaces)。
+
 Git 功能需要 PATH 中有 `git`；语言服务器需另行安装。智能体的网络提供方需要配置相应凭据。
 SQLite 已内置；从源码构建除 Rust 外还需要 C 工具链。
 

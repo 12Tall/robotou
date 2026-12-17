@@ -1340,19 +1340,67 @@ pub fn unpack_release(asset: &ReleaseAsset, bytes: &[u8], staging: &Path) -> Res
     Ok(())
 }
 
+/// The lock belongs to the user on the machine doing the install, not to the project
+/// or SSH connection. Keep its inode across runs, outside the directory we publish.
+fn install_once(
+    data: &Path,
+    spec: &InstallSpec,
+    platform: &Platform,
+    cancel: &AtomicBool,
+    work: impl FnOnce() -> Result<PathBuf>,
+) -> Result<PathBuf> {
+    let locks = data.join("lsp").join(".locks");
+    fs::create_dir_all(&locks)?;
+    let lock = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(locks.join(spec.server))?;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("{}", t!("language server installation cancelled"));
+        }
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(50))
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+    // Recheck under the lock: another session may just have published this version.
+    let root = install_dir(data, spec);
+    if runnable(&root.join(executable_relative(spec, platform))) {
+        return Ok(root);
+    }
+    work()
+}
+
 /// Checks and installs already-downloaded release bytes.
 pub fn install_release_bytes(
     data: &Path,
     spec: &InstallSpec,
     platform: &Platform,
     bytes: &[u8],
+    cancel: &AtomicBool,
 ) -> Result<PathBuf> {
     let asset = release_asset(spec, platform).context(unsupported_note(spec, platform))?;
     verify_release(bytes, &asset.sha256)?;
+    install_once(data, spec, platform, cancel, || {
+        publish_release(data, spec, &asset, bytes)
+    })
+}
+
+fn publish_release(
+    data: &Path,
+    spec: &InstallSpec,
+    asset: &ReleaseAsset,
+    bytes: &[u8],
+) -> Result<PathBuf> {
     let final_dir = install_dir(data, spec);
     let staging = staging_for(&final_dir);
     let _ = fs::remove_dir_all(&staging);
-    let result = unpack_release(&asset, bytes, &staging);
+    let result = unpack_release(asset, bytes, &staging);
     if let Err(error) = result {
         let _ = fs::remove_dir_all(&staging);
         return Err(error);
@@ -1413,23 +1461,24 @@ pub fn install(
             if *platform != Platform::current() {
                 bail!("{}", t!("package installation must run on the host"));
             }
-            install_package(data, spec, cancel)
+            install_once(data, spec, platform, cancel, || {
+                install_package(data, spec, cancel)
+            })
         }
         InstallMethod::Release => {
             let asset = release_asset(spec, platform).context(unsupported_note(spec, platform))?;
-            if cancel.load(Ordering::Relaxed) {
-                bail!("{}", t!("language server installation cancelled"));
-            }
-            let download = staging_for(&install_dir(data, spec));
-            download_release(&asset, &download)?;
-            let result = if cancel.load(Ordering::Relaxed) {
-                bail!("{}", t!("language server installation cancelled"));
-            } else {
-                let bytes = fs::read(&download)?;
-                install_release_bytes(data, spec, platform, &bytes)
-            };
-            let _ = fs::remove_file(download);
-            result
+            install_once(data, spec, platform, cancel, || {
+                let download = staging_for(&install_dir(data, spec));
+                download_release(&asset, &download)?;
+                let bytes = fs::read(&download);
+                let _ = fs::remove_file(download);
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("{}", t!("language server installation cancelled"));
+                }
+                let bytes = bytes?;
+                verify_release(&bytes, &asset.sha256)?;
+                publish_release(data, spec, &asset, &bytes)
+            })
         }
         InstallMethod::Manual(reason) => bail!("{}", manual_note(reason)),
     }
@@ -1903,6 +1952,9 @@ done
                     "default",
                 );
                 std::env::set_var("FNM_DIR", temp.path().join("missing-explicit-root"));
+                // Reuse needs no installer runtime. A fresh install must honor FNM_DIR.
+                let existing = install_language(&data, "bash").unwrap();
+                fs::remove_dir_all(existing).unwrap();
                 assert!(install_language(&data, "bash").is_err());
                 std::env::remove_var("FNM_DIR");
                 fs::remove_dir_all(root).unwrap();
@@ -1981,7 +2033,12 @@ done
                 let data = temp.path().join("data");
                 let old = installed_executable(&data, spec("bash").unwrap());
                 write_file(&old, b"old private install", Some(0o755)).unwrap();
-                let error = install_language(&data, "bash").unwrap_err().to_string();
+                // The normal request reuses the existing launcher. Exercise the actual
+                // package replacement separately to check that a failure preserves it.
+                install_language(&data, "bash").unwrap();
+                let error = install_package(&data, spec("bash").unwrap(), &AtomicBool::new(false))
+                    .unwrap_err()
+                    .to_string();
                 assert!(
                     error.contains("installer environment"),
                     "{problem}: {error}"
@@ -2312,6 +2369,59 @@ done
             assert!(asset.url.ends_with(name), "{}", asset.url);
             assert_eq!(asset.sha256, digest);
         }
+    }
+
+    #[test]
+    fn shared_installs_wait_recheck_and_cancel_independently() {
+        let data = tempfile::tempdir().unwrap();
+        let data = data.path();
+        let platform = Platform::current();
+        let python = spec("python").unwrap();
+        let cancel = AtomicBool::new(false);
+        let stopped = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let (ready, wait) = std::sync::mpsc::channel();
+            let (release, blocked) = std::sync::mpsc::channel();
+            let owner = scope.spawn(|| {
+                install_once(data, python, &platform, &cancel, move || {
+                    ready.send(()).unwrap();
+                    blocked.recv().unwrap();
+                    let launcher = installed_executable(data, python);
+                    fs::create_dir_all(launcher.parent().unwrap())?;
+                    fs::write(&launcher, b"fake")?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::set_permissions(launcher, fs::Permissions::from_mode(0o755))?;
+                    }
+                    Ok(install_dir(data, python))
+                })
+            });
+            wait.recv().unwrap();
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                stopped.store(true, Ordering::Relaxed);
+            });
+            let result = install_once(data, python, &platform, &stopped, || {
+                panic!("bypassed lock")
+            });
+            // Release the owner even if an assertion fails.
+            let other = scope.spawn(|| {
+                install_once(data, python, &platform, &cancel, || {
+                    panic!("installed twice")
+                })
+            });
+            release.send(()).unwrap();
+            assert!(result.unwrap_err().to_string().contains("cancel"));
+            assert_eq!(
+                owner.join().unwrap().unwrap(),
+                other.join().unwrap().unwrap()
+            );
+            assert_eq!(
+                install(data, python, &platform, &cancel).unwrap(),
+                install_dir(data, python)
+            );
+        });
     }
 
     #[test]

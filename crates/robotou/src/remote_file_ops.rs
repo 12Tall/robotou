@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use robotou_core::scoped_fs::ScopedPath;
@@ -422,6 +422,7 @@ enum RunningKind {
     ReplaceFetch,
     ReplaceWrite,
     Transfer(RemoteTransferRef),
+    RelayRead(Weak<()>),
     Move(MoveState),
     /// The host says whether a path stays in the workspace.
     Check,
@@ -605,7 +606,9 @@ impl RemoteFileOps {
         let mut uploading = 0;
         for running in self.running.values() {
             match running.kind {
-                RunningKind::Fetch | RunningKind::ReplaceFetch => fetching += 1,
+                RunningKind::Fetch | RunningKind::ReplaceFetch | RunningKind::RelayRead(_) => {
+                    fetching += 1
+                }
                 RunningKind::Upload(_, _) | RunningKind::Write | RunningKind::ReplaceWrite => {
                     uploading += 1
                 }
@@ -952,6 +955,39 @@ impl RemoteFileOps {
         request: RemoteTransferRequest,
     ) -> Result<(), String> {
         let holds = transfer_holds(&request)?;
+        let permit = self.reserve_transfer(holds, RunningKind::Transfer(operation))?;
+        let files = Arc::clone(&self.files);
+        spawn_worker(permit, move |id| {
+            let result = run_transfer_request(&*files, request);
+            WorkerResult::Transfer(id, operation, result)
+        });
+        Ok(())
+    }
+
+    /// Pin only the selected subtrees, for the lifetime of the reader on the
+    /// destination's transfer thread. The clipboard itself holds no file locks.
+    pub(crate) fn relay_reader(&mut self, sources: &[RelPath]) -> Result<RelayReader, String> {
+        if sources.is_empty() || sources.iter().any(RelPath::is_root) {
+            return Err(t!("select a file or a folder"));
+        }
+        let roots: Vec<_> = sources.iter().cloned().map(HeldPath::subtree).collect();
+        let lease = Arc::new(());
+        self.reserve_transfer(
+            roots.clone(),
+            RunningKind::RelayRead(Arc::downgrade(&lease)),
+        )?;
+        Ok(RelayReader {
+            files: Arc::clone(&self.files),
+            roots,
+            _lease: lease,
+        })
+    }
+
+    fn reserve_transfer(
+        &mut self,
+        holds: Vec<HeldPath>,
+        kind: RunningKind,
+    ) -> Result<Permit, String> {
         for local in self.pending_saves.keys().chain(self.databases.iter()) {
             let Ok(rel) = RelPath::from_local(&self.cache_root, local) else {
                 continue;
@@ -964,20 +1000,12 @@ impl RemoteFileOps {
                 ));
             }
         }
-        let permit = self
-            .reserve(holds, None, RunningKind::Transfer(operation))
-            .map_err(|busy| {
-                robotou_core::t!(
-                    "{path}: wait for the operation to finish first",
-                    path = busy.path.as_str()
-                )
-            })?;
-        let files = Arc::clone(&self.files);
-        spawn_worker(permit, move |id| {
-            let result = run_transfer_request(&*files, request);
-            WorkerResult::Transfer(id, operation, result)
-        });
-        Ok(())
+        self.reserve(holds, None, kind).map_err(|busy| {
+            robotou_core::t!(
+                "{path}: wait for the operation to finish first",
+                path = busy.path.as_str()
+            )
+        })
     }
 
     /// Releases exactly the generation-qualified completion that the coordinator reconciled.
@@ -1378,6 +1406,7 @@ impl RemoteFileOps {
     /// Applies one worker answer and starts due reconciliation probes. Keeping later completed
     /// operations reserved until the app applies this result protects names chosen by that result.
     pub(crate) fn poll(&mut self) -> (Vec<Finished>, bool) {
+        self.running.retain(|_, running| !matches!(&running.kind, RunningKind::RelayRead(lease) if lease.strong_count() == 0));
         let mut finished = Vec::new();
         let mut lost_connection = false;
         for _ in 0..64 {
@@ -1572,6 +1601,36 @@ impl RemoteFileOps {
 }
 
 const MOVE_RETRY: Duration = Duration::from_millis(250);
+
+/// No writable backend or local cache path is exposed to a receiving workspace.
+pub(crate) struct RelayReader {
+    files: Arc<dyn RemoteFiles>,
+    roots: Vec<HeldPath>,
+    _lease: Arc<()>,
+}
+
+impl RelayReader {
+    pub(crate) fn read(
+        &self,
+        request: RemoteTransferRequest,
+    ) -> Result<RemoteTransferResult, String> {
+        match &request {
+            RemoteTransferRequest::Capabilities => {}
+            RemoteTransferRequest::List { dir: path, .. }
+            | RemoteTransferRequest::Stat { path }
+            | RemoteTransferRequest::Read { path, .. } => {
+                let item = HeldPath::file(transfer_rel(path)?);
+                if !self.roots.iter().any(|root| root.overlaps(&item)) {
+                    return Err(t!("Not available now"));
+                }
+            }
+            RemoteTransferRequest::Mkdir { .. } | RemoteTransferRequest::Write { .. } => {
+                return Err(t!("Not available now"))
+            }
+        }
+        Ok(run_transfer_request(&*self.files, request))
+    }
+}
 
 fn transfer_rel(path: &ScopedPath) -> Result<RelPath, String> {
     let wire = path.components().collect::<Vec<_>>().join("/");
@@ -1936,6 +1995,50 @@ mod transfer_tests {
         assert!(permit.read(&nested, 2).is_err());
         permit.revoke();
         assert!(permit.read(&nested, 3).is_err());
+    }
+
+    #[test]
+    fn remote_relay_reader_is_confined_read_only_and_releases_subtrees() {
+        let mut ops = ops(false);
+        let root = RelPath::parse("selected").unwrap();
+        let nested = RelPath::parse("selected/a").unwrap();
+        let read = ops.relay_reader(std::slice::from_ref(&root)).unwrap();
+        assert!(ops.held(&nested));
+        assert!(ops.relay_reader(std::slice::from_ref(&nested)).is_err());
+        let entry =
+            ScopedPath::from_names(["selected", "a"], EndpointPlatform::Unix, 1024).unwrap();
+        assert!(matches!(
+            read.read(RemoteTransferRequest::Read {
+                path: entry.clone(),
+                limit: 3
+            }),
+            Ok(RemoteTransferResult::Read(Ok(_)))
+        ));
+        for forbidden in [
+            RemoteTransferRequest::Read {
+                path: path("unselected"),
+                limit: 3,
+            },
+            RemoteTransferRequest::List {
+                dir: ScopedPath::root(),
+                cap: 5,
+            },
+            RemoteTransferRequest::Mkdir {
+                path: entry.clone(),
+            },
+            RemoteTransferRequest::Write {
+                path: entry,
+                data: vec![],
+                observed: None,
+                limit: 3,
+            },
+        ] {
+            assert!(read.read(forbidden).is_err());
+        }
+        drop(read);
+        ops.poll();
+        assert!(!ops.held(&nested));
+        assert!(!ops.blocks_leave());
     }
 
     #[test]

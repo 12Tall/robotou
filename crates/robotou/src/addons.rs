@@ -235,11 +235,7 @@ pub fn compatibility_command_specs() -> Vec<robotou_core::CommandSpec> {
         ),
         robotou_core::CommandSpec::new("mail.compose", "Mail: write a new message: <account>"),
         robotou_core::CommandSpec::new("mail.add_account", "Mail: add an account"),
-        robotou_core::CommandSpec::new(
-            "mail.open",
-            "Mail: open Web Mail, falling back to the terminal Mail box",
-        )
-        .slash("mail"),
+        robotou_core::CommandSpec::new("mail.open", "Open Mail").slash("mail"),
         robotou_core::CommandSpec::new("mail.open_tui", "Mail: open the terminal Mail box"),
         robotou_core::CommandSpec::new("mail.lock", "Mail: lock the account vault"),
     ]

@@ -1,16 +1,73 @@
-//! The main loop: draw when something changed, read input, tick panes, stop on quit.
-
+//! Both a direct terminal and a resident display advance the very same workspace loop.
 use std::time::Duration;
 
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, MouseEventKind};
 
 use crate::app::App;
+use crate::desk::Desk;
 use crate::term_setup::Term;
 use crate::ui;
 
-/// Runs until the app asks to quit.
-pub fn run(terminal: &mut Term, app: &mut App, desk: &mut crate::desk::Desk) -> Result<()> {
+pub(crate) enum Step {
+    Exit,
+    Switch,
+    Tick(bool),
+}
+
+/// Process at most one input before settling a pending switch. Never send queued
+/// input to a second workspace in the same iteration.
+pub(crate) fn advance(app: &mut App, desk: &mut Desk, input: Option<Event>) -> Step {
+    let mut dirty = true;
+    match input {
+        Some(Event::Key(key)) => app.handle_key(key),
+        Some(Event::Paste(text)) => app.handle_paste(&text),
+        Some(Event::Mouse(ev)) => {
+            app.handle_mouse(ev);
+            dirty = ev.kind != MouseEventKind::Moved || std::mem::take(&mut app.redraw);
+        }
+        Some(Event::Resize(..)) => {}
+        Some(Event::FocusLost) => app.set_application_focused(false),
+        Some(Event::FocusGained) => app.set_application_focused(true),
+        None => dirty = false,
+    }
+    // Detach must win over a simultaneous IPC switch. The next tick will run
+    // with the display marked detached and reject the incoming open request.
+    #[cfg(any(target_os = "linux", windows))]
+    if app.desk.display == crate::resident::Attachment::Detaching {
+        return Step::Tick(false);
+    }
+    if !app.quit {
+        dirty |= app.tick_slot();
+    }
+    let previous = app.desk.id;
+    let closing = app.quit;
+    if closing {
+        #[cfg(any(target_os = "linux", windows))]
+        app.clear_owned_drafts();
+        app.plugins.stop_all();
+        if let Some(to) = app.switch_to.take() {
+            desk.open(app, to);
+        } else if !desk.resume(app) {
+            return Step::Exit;
+        }
+    } else {
+        dirty |= desk.poll(app);
+    }
+    if closing || previous != app.desk.id {
+        Step::Switch
+    } else {
+        Step::Tick(dirty)
+    }
+}
+
+pub(crate) fn input() -> std::io::Result<Option<Event>> {
+    event::poll(Duration::from_millis(50))?
+        .then(event::read)
+        .transpose()
+}
+
+pub fn run(terminal: &mut Term, app: &mut App, desk: &mut Desk) -> Result<()> {
     let mut dirty = true;
     let mut terminal_title = String::new();
     desk.sync(app);
@@ -22,47 +79,14 @@ pub fn run(terminal: &mut Term, app: &mut App, desk: &mut crate::desk::Desk) -> 
         }
         if dirty {
             terminal.draw(|frame| ui::render(frame, app))?;
-            dirty = false;
         }
-        if event::poll(Duration::from_millis(50))? {
-            match event::read()? {
-                Event::Key(key) => {
-                    app.handle_key(key);
-                    dirty = true;
-                }
-                Event::Paste(text) => {
-                    app.handle_paste(&text);
-                    dirty = true;
-                }
-                Event::Mouse(ev) => {
-                    app.handle_mouse(ev);
-                    // Pointer movement without a button changes nothing on screen.
-                    dirty |= ev.kind != MouseEventKind::Moved || std::mem::take(&mut app.redraw);
-                }
-                Event::Resize(..) => dirty = true,
-                Event::FocusLost => app.set_application_focused(false),
-                Event::FocusGained => app.set_application_focused(true),
+        dirty = match advance(app, desk, input()?) {
+            Step::Exit => return Ok(()),
+            Step::Switch => {
+                terminal.clear()?;
+                true
             }
-        }
-        if !app.quit {
-            dirty |= app.tick_slot();
-        }
-        let previous = app.desk.id;
-        let closing = app.quit;
-        if closing {
-            app.plugins.stop_all();
-            if let Some(to) = app.switch_to.take() {
-                desk.open(app, to);
-            } else if !desk.resume(app) {
-                break;
-            }
-        } else {
-            dirty |= desk.poll(app);
-        }
-        if closing || previous != app.desk.id {
-            terminal.clear()?;
-            dirty = true;
-        }
+            Step::Tick(changed) => changed,
+        };
     }
-    Ok(())
 }

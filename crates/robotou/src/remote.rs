@@ -676,7 +676,7 @@ struct CachedWorkspace {
     root_known: bool,
 }
 
-fn roots_overlap(left: &str, right: &str) -> bool {
+pub(crate) fn roots_overlap(left: &str, right: &str) -> bool {
     let left: Vec<&str> = left.split('/').filter(|part| !part.is_empty()).collect();
     let right: Vec<&str> = right.split('/').filter(|part| !part.is_empty()).collect();
     left.starts_with(&right) || right.starts_with(&left)
@@ -1295,6 +1295,14 @@ impl App {
             )
         };
         self.notify(problem.unwrap_or(message));
+        #[cfg(any(target_os = "linux", windows))]
+        if self.desk.drafts.is_some() && crate::drafts::remote_enabled() {
+            // An automatic host session can be brand new. Publish the committed
+            // target and ID before any encrypted snapshot can refer to it.
+            if let Err(err) = self.save_now() {
+                self.alert(t!("save failed: {err}", err));
+            }
+        }
         self.name_breakpoints_as_copies();
         for path in renamed {
             self.fetch_remote_file(&path);
@@ -1714,7 +1722,7 @@ impl App {
         }
         let requested = crate::workspaces::session_for_host_folder(key, root);
         let (name, lock) = if self.persist {
-            let (name, lock) = crate::workspaces::SessionLock::acquire_resolved(&requested)?;
+            let (name, lock) = crate::workspaces::SessionLock::acquire_bound(&requested)?;
             (name, Some(lock))
         } else {
             (requested, None)
@@ -1757,7 +1765,7 @@ impl App {
         let (name, lock) = if !self.persist || parked {
             (requested, None)
         } else {
-            let (name, lock) = crate::workspaces::SessionLock::acquire_resolved(&requested)?;
+            let (name, lock) = crate::workspaces::SessionLock::acquire_bound(&requested)?;
             (name, Some(lock))
         };
         self.save_now()?;

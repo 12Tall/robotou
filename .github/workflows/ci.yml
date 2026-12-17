@@ -152,7 +152,7 @@ jobs:
       - name: Build the tests
         run: |
           cargo test -p robotou-remote --test sshd --test sftp --test deploy --no-run
-          cargo test -p robotou --test server_ssh --no-run
+          cargo test --locked -p robotou --bin robotou --test server_ssh --no-run
       - name: SFTP client and server deploy against a local sftp-server
         run: |
           if [ ! -x /usr/lib/openssh/sftp-server ]; then
@@ -172,6 +172,10 @@ jobs:
           ROBOTOU_TEST_SSHD_CONFIG: ${{ runner.temp }}/sshd/ssh_config
       - name: Terminal server on a host (installed, survives a dropped connection, removed)
         run: cargo test -p robotou --test server_ssh -- --ignored
+        env:
+          ROBOTOU_TEST_SSHD_CONFIG: ${{ runner.temp }}/sshd/ssh_config
+      - name: Shared language tools and cross-host folder copy over SSH
+        run: sh ci/sshd/workspaces.sh
         env:
           ROBOTOU_TEST_SSHD_CONFIG: ${{ runner.temp }}/sshd/ssh_config
       - name: Server logs

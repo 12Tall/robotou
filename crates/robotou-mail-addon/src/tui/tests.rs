@@ -2173,7 +2173,15 @@ fn the_panel_says_what_the_one_mail_tab_shows() {
     wait(&mut tab, "the folder", |q| text(q).contains("Lunch"));
     assert!(text(&tab).contains("me@example.com ▸ Sent"));
     assert_eq!(tab.save_state(), state);
-    assert_eq!(tab.toolbar().len(), 1); // Web Mail is available for an unlocked account.
+    assert!(tab.toolbar().is_empty());
+    for pane in [&mut panel, &mut tab] {
+        assert!(pane
+            .context_menu()
+            .iter()
+            .any(|item| item.command.as_str() == "mail.web" && item.key == "W"));
+        assert_eq!(asked(pane, KeyCode::Char('W')), ask("mail.web", &[]));
+        assert!(pane.web_server.is_none());
+    }
     assert!(!tab.run_command("mail.write", &[], &mut Ctx::new()));
     let go = |tab: &mut MailPane, command: &str, args: &[&str]| {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
@@ -2274,7 +2282,15 @@ fn a_message_with_html_is_shown_in_the_browser() {
         wait(&mut p, "the inbox", |p| text(p).contains("Lunch"));
         press(&mut p, KeyCode::Enter);
         wait(&mut p, "the message", |p| p.wants_esc());
-        assert_eq!(p.toolbar().len(), 1 + usize::from(has_page));
+        assert!(p.toolbar().is_empty());
+        assert_eq!(
+            p.context_menu()
+                .iter()
+                .any(|i| i.command.as_str() == "mail.page"),
+            has_page
+        );
+        assert!(p.web_server.is_none());
+        assert_eq!(asked(&mut p, KeyCode::Char('W')), ask("mail.web", &[]));
         press(&mut p, KeyCode::Char('o'));
         assert!(p.wants_esc(), "the message stays");
         let shown = text(&p);
@@ -3227,6 +3243,40 @@ fn opened_with_account(dir: &std::path::Path, imap: Server) -> MailPane {
     };
     pane.add_account(account);
     pane
+}
+
+#[test]
+fn web_mail_shortcut_is_explicit_and_never_consumes_text_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let (imap, _) = fake_imap(imap_answers);
+    let mut pane = opened_with_account(dir.path(), imap);
+    pane.detect_gui = gui_available;
+    pane.launch_web = web_app_window;
+    wait(&mut pane, "the inbox", |p| text(p).contains("Lunch"));
+    assert!(pane.web_server.is_none());
+    press(&mut pane, KeyCode::Char('/'));
+    assert!(!pane.web_action_available());
+    assert!(asked(&mut pane, KeyCode::Char('W')).is_empty());
+    assert_eq!(
+        pane.open_mut().unwrap().boxes[0].search_input.as_deref(),
+        Some("W")
+    );
+    press(&mut pane, KeyCode::Esc);
+    let mut ctx = Ctx::new();
+    let mut repeat = key(KeyCode::Char('W'));
+    repeat.kind = KeyEventKind::Repeat;
+    pane.handle_key(repeat, &mut ctx);
+    assert!(ctx.take_requests().is_empty());
+    assert!(pane.run_command("mail.web", &[], &mut ctx));
+    assert!(pane.web_server.as_ref().is_some_and(|s| s.is_running()));
+    press(&mut pane, KeyCode::Char('c'));
+    assert!(matches!(&pane.state, State::Open(o) if matches!(o.view, View::Compose(_))));
+    assert!(!pane.web_action_available());
+    assert!(asked(&mut pane, KeyCode::Char('W')).is_empty());
+    pane.lock_on_purpose();
+    assert!(!pane.web_action_available());
+    assert!(pane.context_menu().is_empty());
+    assert!(asked(&mut pane, KeyCode::Char('W')).is_empty());
 }
 
 #[test]

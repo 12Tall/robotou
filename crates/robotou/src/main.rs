@@ -12,17 +12,19 @@ mod confirm;
 mod context_menu;
 mod debug;
 mod desk;
+#[cfg(any(target_os = "linux", windows))]
+mod drafts;
 mod file_actions;
 #[allow(dead_code, unused_imports)]
 mod file_web;
 mod find_files;
 mod hintbar;
 mod host_metrics;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod instance;
 mod jobs;
 mod live;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod live_ipc;
 mod logging;
 mod lsp;
@@ -47,6 +49,8 @@ mod remote_file_ops;
 mod remote_files;
 mod remote_server;
 mod replace_files;
+#[cfg(any(target_os = "linux", windows))]
+mod resident;
 mod run;
 mod ssh_password;
 mod statusbar;
@@ -95,6 +99,8 @@ use robotou_core::session::session_path;
 use robotou_core::t;
 
 const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--version]
+       robotou --resident [<folder>] [--session <name>] [--fresh]   (Linux/Windows)
+       robotou --resume | --resident-status                       (Linux/Windows)
        robotou update [--check] [--force] [--from <archive>]
        robotou collab <name> <folder|user@host:/folder> <relative-file> [--device <label>]
        robotou session list [--json]
@@ -107,6 +113,9 @@ const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--v
   <folder>          open this folder, with its own session (default: the last workspace)
   --session <name>  session to load and save
   --fresh           ignore the saved session and start a new workspace
+  --resident        start a persistent workspace; Ctrl+Alt+D detaches the display
+  --resume          reconnect to this profile's persistent workspace
+  --resident-status show whether a display is attached
   --version         print the version and exit
   update            install the latest stable release over this one
     --check         only say whether there is a newer one
@@ -224,6 +233,12 @@ fn workspace_operand(text: &str) -> WorkspaceOperand {
 #[derive(Debug, PartialEq, Eq)]
 enum Parsed {
     Run(Options),
+    #[cfg(any(target_os = "linux", windows))]
+    Resident(Options),
+    #[cfg(any(target_os = "linux", windows))]
+    Resume,
+    #[cfg(any(target_os = "linux", windows))]
+    ResidentStatus,
     Session(SessionCommand),
     Collab {
         name: String,
@@ -388,10 +403,32 @@ fn parse_grammar<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, Stri
         }
         return Ok(Parsed::Update { check, force, from });
     }
+    #[cfg(any(target_os = "linux", windows))]
+    let resident = match iter.peek().map(String::as_str) {
+        Some("--resume" | "--resident-status") => {
+            let command = iter.next().expect("peeked above");
+            if iter.next().is_some() {
+                return Err(format!("{command} takes no arguments"));
+            }
+            return Ok(if command == "--resume" {
+                Parsed::Resume
+            } else {
+                Parsed::ResidentStatus
+            });
+        }
+        Some("--resident") => {
+            iter.next();
+            true
+        }
+        _ => false,
+    };
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let resident = false;
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--version" | "-V"
-                if !opts.fresh
+                if !resident
+                    && !opts.fresh
                     && opts.session.is_none()
                     && opts.workspace.is_none()
                     && iter.peek().is_none() =>
@@ -420,6 +457,10 @@ fn parse_grammar<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, Stri
                 ))
             }
         }
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    if resident {
+        return Ok(Parsed::Resident(opts));
     }
     Ok(Parsed::Run(opts))
 }
@@ -583,8 +624,18 @@ fn main() -> Result<()> {
     if args.first().is_some_and(|a| a == "server") {
         std::process::exit(robotou_server::cli::main(&args[1..]));
     }
-    let opts = match parse_args(args) {
+    #[cfg(any(target_os = "linux", windows))]
+    if args.first().is_some_and(|arg| arg == resident::WORKER) {
+        return resident::worker(&args[1..]);
+    }
+    let opts = match parse_args(args.iter().cloned()) {
         Ok(Parsed::Run(opts)) => opts,
+        #[cfg(any(target_os = "linux", windows))]
+        Ok(Parsed::Resident(_)) => return resident::launch(&args),
+        #[cfg(any(target_os = "linux", windows))]
+        Ok(Parsed::Resume) => return resident::connect(true),
+        #[cfg(any(target_os = "linux", windows))]
+        Ok(Parsed::ResidentStatus) => return resident::connect(false),
         Ok(Parsed::Help) => {
             println!("{USAGE}");
             return Ok(());
@@ -644,6 +695,17 @@ fn main() -> Result<()> {
             std::process::exit(2);
         }
     };
+    start(
+        opts,
+        #[cfg(any(target_os = "linux", windows))]
+        None,
+    )
+}
+
+fn start(
+    opts: Options,
+    #[cfg(any(target_os = "linux", windows))] owner: Option<&mut resident::Owner>,
+) -> Result<()> {
     let mut local_link = None;
     if let Ok(exe) = std::env::current_exe() {
         robotou_term::kept::use_server(exe.clone());
@@ -726,9 +788,14 @@ fn main() -> Result<()> {
     if session_path(&next.session).is_none() {
         bail!(t!("invalid session name: {name}", name = next.session));
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let instance = if instance::enabled() {
-        match instance::Instance::claim(&next, opts.session.is_some(), initial_remote.as_ref())? {
+        match instance::Instance::claim(
+            &next,
+            opts.session.is_some(),
+            initial_remote.as_ref(),
+            owner.is_some(),
+        )? {
             Some(owner) => Some(owner),
             None => return Ok(()),
         }
@@ -741,7 +808,8 @@ fn main() -> Result<()> {
     // Only a bare, non-destructive named launch may join a live workspace. A
     // peer never reaches startup persistence, terminal restoration or plugins.
     #[cfg(target_os = "linux")]
-    let request = if workspace.is_none() && opts.session.is_some() && !opts.fresh {
+    let request = if owner.is_none() && workspace.is_none() && opts.session.is_some() && !opts.fresh
+    {
         workspaces::StartRequest::Join
     } else {
         request
@@ -790,9 +858,13 @@ fn main() -> Result<()> {
         std::env::set_current_dir(folder)
             .with_context(|| format!("cannot enter {}", folder.display()))?;
     }
-    let (mut terminal, guard) = term_setup::enter()?;
+    #[cfg(any(target_os = "linux", windows))]
+    let headless = owner.is_some();
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let headless = false;
+    let mut display = (!headless).then(term_setup::enter).transpose()?;
     let mut desk = desk::Desk::default();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         desk.instance = instance;
     }
@@ -811,12 +883,18 @@ fn main() -> Result<()> {
         app.notify(error.to_string());
     }
     workspaces::remember(workspaces::Place::Local(app.files_root()));
-    let result = run::run(&mut terminal, &mut app, &mut desk);
-    let detached = app.detached;
+    let result = match display.as_mut() {
+        Some((terminal, _)) => run::run(terminal, &mut app, &mut desk),
+        #[cfg(any(target_os = "linux", windows))]
+        None => owner.expect("headless owner").serve(&mut app, &mut desk),
+        #[cfg(not(any(target_os = "linux", windows)))]
+        None => unreachable!(),
+    };
+    let detached = !headless && app.detached;
     drop(app);
     drop(desk);
     // The screen is the shell's again before saying anything.
-    drop(guard);
+    drop(display);
     robotou_server::local::end();
     if detached && result.is_ok() {
         println!(

@@ -2396,6 +2396,27 @@ impl App {
                     self.activate_addon_launcher(addon.as_str(), launcher.as_str(), false)?;
                 }
             }
+            CommandTarget::PanelAction { launcher } => {
+                let owner = crate::addons::launcher(addon.as_str(), launcher.as_str())
+                    .context(t!("Not available now"))?;
+                let available = self.focus == Focus::Modal
+                    && crate::addons::is_enabled(addon.as_str())
+                    && self.addon_launcher_open(addon.as_str(), launcher.as_str())
+                    && self.panes.get(&self.focused_id()).is_some_and(|pane| {
+                        pane.context_menu()
+                            .iter()
+                            .any(|item| item.command.as_str() == descriptor.id)
+                    });
+                if !available {
+                    bail!(t!("Not available now"));
+                }
+                self.run_addon_panel_command(
+                    addon.as_str(),
+                    &owner.layout.panel,
+                    descriptor.id,
+                    &args,
+                );
+            }
             CommandTarget::MainView { launcher, command } => {
                 self.open_addon_main(&addon, &launcher, command, &args)?;
             }
@@ -2605,6 +2626,7 @@ impl App {
             matches!(
                 command.target,
                 robotou_addon_api::CommandTarget::AllViews
+                    | robotou_addon_api::CommandTarget::PanelAction { .. }
                     | robotou_addon_api::CommandTarget::NoticeAndClose { .. }
             )
         });
@@ -2759,6 +2781,7 @@ impl App {
                 }
                 self.open_in_stack(make_pane(&PaneKind::Editor, &Value::Null));
             }
+            "editor.save_new" => self.save_new_file(&args)?,
             "subtab.new" => self.send_subtab(PaneEvent::NewSubTab),
             "subtab.close" => self.close_subtab()?,
             "pane.send_esc" => {
@@ -2890,7 +2913,9 @@ impl App {
                         if crate::workspaces::resolve_session_name(name)?.is_some() {
                             bail!(t!("session {name} already exists", name));
                         }
-                        let captured = self.capture();
+                        let mut captured = self.capture();
+                        // Save As forks the layout, never the original checkpoint identity.
+                        lock.stamp(&mut captured);
                         let carried_reopen = captured.reopen.clone();
                         let text = serde_json::to_string_pretty(&captured)?;
                         crate::workspaces::create_session(name, &lock, text.as_bytes())?;
@@ -3083,6 +3108,10 @@ impl App {
             }
             "session.running" => self.running_menu(false),
             "session.activity" => self.running_menu(true),
+            #[cfg(any(target_os = "linux", windows))]
+            "session.recover" | "session.discard_drafts" => {
+                self.review_drafts(id == "session.discard_drafts")?;
+            }
             "session.next" | "session.prev" => self.desk.cycle(id == "session.next"),
             "session.focus" => {
                 if let Some(slot) = args.first().and_then(|id| id.parse().ok()) {
@@ -3191,6 +3220,15 @@ impl App {
                     recent = result.recent_removed,
                     sessions = result.sessions_removed
                 ));
+            }
+            // Keep the ordinary confirmed “leave terminals running” choice separate:
+            // that closes this workspace, whereas a direct detach parks the entire desk.
+            #[cfg(any(target_os = "linux", windows))]
+            "app.detach"
+                if self.desk.display == crate::resident::Attachment::Connected
+                    && args.is_empty() =>
+            {
+                self.desk.display = crate::resident::Attachment::Detaching;
             }
             "app.quit" | "app.detach" if self.replace_is_applying() => {
                 self.notify(t!("replacements are still being applied"));
@@ -4089,6 +4127,9 @@ fn build_registry() -> CommandRegistry {
             .slash("project replace")
             .args("[--regex] <text> --with <new text>"),
         CommandSpec::new("editor.save", "Save file").slash("editor save"),
+        CommandSpec::new("editor.save_new", "Save untitled file…")
+            .slash("editor save-new")
+            .args("<filename>"),
         CommandSpec::new("editor.overwrite", "Save file over changes made on disk")
             .slash("editor overwrite"),
         CommandSpec::new("editor.revert", "Take the file as it is on disk").slash("editor revert"),
@@ -4210,7 +4251,8 @@ fn build_registry() -> CommandRegistry {
             "remote.server_install",
             "Remote: install the robotou server on the host, to keep its terminals",
         )
-        .slash("remote server install"),
+        .slash("remote server install")
+        .args("[--from <archive> | --lsp rust,python]"),
         CommandSpec::new(
             "remote.server_remove",
             "Remote: remove the robotou server from the host",
@@ -4242,6 +4284,11 @@ fn build_registry() -> CommandRegistry {
             .args("[session]"),
         CommandSpec::new("session.running", "Running sessions").slash("session running"),
         CommandSpec::new("session.activity", "Workspace activity").slash("session activity"),
+        #[cfg(any(target_os = "linux", windows))]
+        CommandSpec::new("session.recover", "Recover editor drafts…").slash("session recover"),
+        #[cfg(any(target_os = "linux", windows))]
+        CommandSpec::new("session.discard_drafts", "Discard saved drafts…")
+            .slash("session discard-drafts"),
         CommandSpec::new("session.next", "Next workspace").slash("session next"),
         CommandSpec::new("session.prev", "Previous workspace").slash("session prev"),
         CommandSpec::new("session.load", "Load session")
@@ -4348,6 +4395,12 @@ fn build_registry() -> CommandRegistry {
             r.register(spec);
         }
         for command in descriptor.commands {
+            if matches!(
+                command.target,
+                robotou_addon_api::CommandTarget::PanelAction { .. }
+            ) {
+                continue;
+            }
             let mut spec = CommandSpec::new(command.id, command.title);
             if let Some(args) = command.args {
                 spec = spec.args(args);

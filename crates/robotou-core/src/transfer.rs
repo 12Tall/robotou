@@ -336,6 +336,12 @@ pub enum TransferOperation {
         sources: Vec<PathBuf>,
         destination: RelPath,
     },
+    /// Relay between two live remote workspaces. The app must also supply the
+    /// separately approved, read-only source capability; these paths alone cannot start it.
+    RemoteCopy {
+        sources: Vec<RelPath>,
+        destination: RelPath,
+    },
     /// Copy workspace files or folders into a local container directory.
     Download {
         sources: Vec<RelPath>,
@@ -401,6 +407,8 @@ pub struct TransferInventory {
 pub enum TransferPath {
     Local(PathBuf),
     Workspace(RelPath),
+    /// Display only: a host-qualified path, never a local cache name.
+    Remote(String),
 }
 
 /// The observed destination kind for a conflict prompt.

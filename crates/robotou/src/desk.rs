@@ -34,6 +34,10 @@ pub(crate) struct Tab {
 pub(crate) struct State {
     pub id: u64,
     pub parked: bool,
+    #[cfg(any(target_os = "linux", windows))]
+    pub display: crate::resident::Attachment,
+    #[cfg(any(target_os = "linux", windows))]
+    pub drafts: Option<crate::drafts::Recovery>,
     // Two named sessions can refer to the same cache journal. Only one may own
     // its unsent copies at a time, including while parked or during a reconnect.
     cache_owners: Arc<Mutex<HashMap<PathBuf, Weak<()>>>>,
@@ -280,19 +284,44 @@ impl App {
         };
         #[cfg(not(target_os = "linux"))]
         let changed = false;
+        #[cfg(any(target_os = "linux", windows))]
+        let changed = changed | self.poll_drafts();
         self.tick() | changed
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Desk {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub instance: Option<crate::instance::Instance>,
     parked: Vec<App>,
     next_tick: Option<Instant>,
 }
 
 impl Desk {
+    #[cfg(any(target_os = "linux", windows))]
+    pub fn disconnect_display(&mut self, app: &mut App) {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        app.desk.display = crate::resident::Attachment::Detached;
+        if let Some(instance) = &mut self.instance {
+            instance.cancel_pending();
+        }
+        // Cancel pending confirmations and partially typed SSH logins on display loss.
+        // Lock before the next client can request a frame, even if a vault job is pending.
+        robotou_vault::Keyring::shared().hold();
+        for slot in self.parked.iter_mut().chain(std::iter::once(app)) {
+            slot.set_application_focused(false);
+            if matches!(slot.mode, Mode::Password(_) | Mode::Confirm(_)) {
+                slot.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            }
+            slot.quit_armed = false;
+            slot.workspace_switch_armed = false;
+            if let Err(error) = slot.save_now() {
+                slot.alert(t!("save failed: {err}", err = error));
+            }
+        }
+    }
+
     pub fn sync(&self, app: &mut App) -> bool {
         app.desk.attach();
         let mut tabs: Vec<_> = self
@@ -312,6 +341,10 @@ impl Desk {
     fn activate(&mut self, app: &mut App, mut next: App, close: bool) {
         next.desk.parked = false;
         app.desk.parked = true;
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            next.desk.display = app.desk.display;
+        }
         let focused = app.application_focused();
         app.set_application_focused(false);
         app.close_modal();
@@ -384,12 +417,12 @@ impl Desk {
         if renamed {
             self.sync(app);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let routed = self
             .instance
             .as_mut()
             .is_some_and(|instance| instance.poll(app));
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let routed = false;
         if let Some(to) = app.switch_to.take() {
             self.open(app, to);

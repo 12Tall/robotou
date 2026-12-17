@@ -1821,6 +1821,8 @@ impl App {
     }
 
     pub(crate) fn workspace_changed(&mut self) {
+        self.transfers.revoke_source();
+        self.lsp_install_questions.clear();
         self.workspace_generation = self.workspace_generation.wrapping_add(1);
         self.replace_open_epochs.clear();
         self.replace_known_open.clear();

@@ -112,7 +112,29 @@ impl Session {
     }
 }
 
-/// The text of each screen row, trailing blanks removed.
+#[test]
+fn pending_remote_restore_does_not_offer_or_change_local_language_servers() {
+    let mut app = App::new_default();
+    app.session_reopen = Some(robotou_core::session::RemoteReopen {
+        target: "dev".into(),
+        root: "/home/dev/work".into(),
+        terminals: Vec::new(),
+    });
+    app.route_lsp(robotou_core::LspReply::InstallQuestion {
+        language: "python".into(),
+        server: "pyright-langserver".into(),
+    });
+    assert_eq!(app.lsp_install_questions.len(), 1);
+    assert!(matches!(app.mode, Mode::Normal));
+    for command in ["install", "uninstall"] {
+        let err = app
+            .lsp_command(&[command.into(), "python".into()])
+            .unwrap_err();
+        assert!(err.to_string().contains("pending remote workspace"));
+    }
+    assert!(app.lsp.take_jobs().is_empty());
+}
+
 #[test]
 fn missing_server_questions_wait_in_order_until_each_is_answered() {
     let mut app = App::new_default();
@@ -130,22 +152,36 @@ fn missing_server_questions_wait_in_order_until_each_is_answered() {
     };
     assert_eq!(
         first.question.as_deref(),
-        Some("Install pyright-langserver?")
+        Some("this computer: install pyright-langserver for all your projects?")
     );
     assert_eq!(app.lsp_install_questions.len(), 1);
 
-    app.answer_lsp_install(&["install".into(), "python".into()])
-        .unwrap();
+    let answer = first.items[0]
+        .command
+        .0
+        .split_whitespace()
+        .skip(1)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    app.answer_lsp_install(&answer).unwrap();
     let Mode::Context(second) = &app.mode else {
         panic!("the second question was lost");
     };
     assert_eq!(
         second.question.as_deref(),
-        Some("Install vscode-json-language-server?")
+        Some("this computer: install vscode-json-language-server for all your projects?")
     );
     assert!(app.lsp_install_questions.is_empty());
+    app.route_lsp(robotou_core::LspReply::InstallQuestion {
+        language: "rust".into(),
+        server: "rust-analyzer".into(),
+    });
+    app.workspace_changed();
+    assert!(app.lsp_install_questions.is_empty());
+    assert!(app.answer_lsp_install(&answer).is_err());
 }
 
+/// The text of each screen row, trailing blanks removed.
 fn rows(screen: &Buffer) -> Vec<String> {
     let area = screen.area;
     (0..area.height)

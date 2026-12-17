@@ -5,6 +5,8 @@
 //! the server running, whose terminals end; kept jobs go on). The binary is the latest stable release for the host's platform, checked against the
 //! release's SHA-256 here and again on the host (see `robotou_remote::deploy`).
 
+mod lsp;
+
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
@@ -66,6 +68,7 @@ pub struct InstallJob {
     pub upgrade: bool,
     /// A release archive copied here to install from, instead of downloading the newest build.
     pub archive: Option<std::path::PathBuf>,
+    pub(crate) tools: Vec<lsp::Tool>,
 }
 
 /// Installs the server for `job`; the installed path. The real one downloads the stable release and
@@ -159,6 +162,7 @@ fn stop_server(job: &InstallJob, transport: &dyn Transport) -> Result<(), String
 /// What the server commands keep between calls.
 pub struct ServerDeploy {
     pub install: InstallServer,
+    pub(crate) provision_lsp: fn(&InstallJob, &OpenSsh, &Job) -> String,
     /// The install or removal running now, and its host.
     running: Option<(String, Receiver<Result<String, String>>)>,
     /// Hosts told already that they have no server.
@@ -185,6 +189,11 @@ impl Default for ServerDeploy {
                 |_, _, _, _| Err("this test did not set ServerDeploy::install".into())
             } else {
                 install_from_release
+            },
+            provision_lsp: if cfg!(test) {
+                |_, _, _| panic!("test must provide a fake LSP installer")
+            } else {
+                lsp::provision
             },
             running: None,
             hinted: Vec::new(),
@@ -403,26 +412,21 @@ impl App {
         self.mode = crate::modes::Mode::Context(menu);
     }
 
-    /// `remote server install`: the first time says what it would do; the second, within 30
-    /// seconds, does it in the background. `agreed` names the host for which the question of
-    /// [`App::offer_server`] was answered: that is not asked again.
-    /// `remote server install [--from <archive>]`: the newest build, or the one in a release
-    /// archive copied here (no internet needed). A host name among the arguments is the one the
-    /// user agreed to in the box.
+    /// `remote server install [--from <archive> | --lsp rust,python]`. The ordinary
+    /// offer and automatic update never opt in to downloading language tools.
     pub(crate) fn remote_server_install(&mut self, args: &[String]) {
-        let mut archive = None;
-        let mut agreed = None;
-        let mut words = args.iter();
-        while let Some(word) = words.next() {
-            match word.as_str() {
-                "--from" => archive = words.next().map(std::path::PathBuf::from),
-                robotou_core::CONFIRMED => {}
-                other => agreed = Some(other),
+        let (archive, languages, agreed) = match args {
+            [] => (None, None, None),
+            [flag] if flag == "--from" => return self.notify(t!("--from needs an archive")),
+            [flag, file] if flag == "--from" => (Some(std::path::PathBuf::from(file)), None, None),
+            [flag, list] if flag == "--lsp" => (None, Some(list.as_str()), None),
+            [host] if !host.starts_with("--") => (None, None, Some(host.as_str())),
+            _ => {
+                return self.notify(t!(
+                    "usage: remote server install [--from <archive> | --lsp rust,python]"
+                ))
             }
-        }
-        if args.iter().any(|a| a == "--from") && archive.is_none() {
-            return self.notify(t!("--from needs an archive"));
-        }
+        };
         let (destination, caps) = match self.connected_host() {
             Ok(host) => host,
             Err(why) => return self.notify(why),
@@ -447,14 +451,29 @@ impl App {
                 return self.notify(t!("no such file: {path}", path = archive.display()));
             }
         }
+        let tools = match languages {
+            Some(list) => match lsp::plan(&self.lsp, list, target) {
+                Ok(tools) => tools,
+                Err(why) => return self.notify(why),
+            },
+            None => Vec::new(),
+        };
+        let job = InstallJob {
+            destination: destination.clone(),
+            home: caps.home.clone(),
+            target,
+            windows: caps.is_windows(),
+            upgrade,
+            archive,
+            tools,
+        };
         if agreed != Some(destination.as_str()) {
-            let mut box_args = Vec::new();
-            if let Some(archive) = &archive {
-                box_args.push("--from".to_string());
-                box_args.push(archive.to_string_lossy().into_owned());
+            let mut items = vec![path];
+            if !job.tools.is_empty() {
+                let languages = lsp::names(&job.tools);
+                items.push(t!("Download missing language servers for all your projects on {destination}: {languages}", destination, languages));
             }
-            box_args.push(destination.clone());
-            let source = match &archive {
+            let source = match &job.archive {
                 Some(archive) => t!(
                     "robotou takes the build for {target} from {archive} (checked against the SHA256SUMS beside it, when there is one)",
                     target,
@@ -465,7 +484,7 @@ impl App {
                     target
                 ),
             };
-            return self.ask(robotou_core::Confirm {
+            return self.ask_then(robotou_core::Confirm {
                 title: if upgrade {
                     t!("Upgrade the robotou server on {destination}?", destination)
                 } else {
@@ -482,25 +501,38 @@ impl App {
                         source
                     )
                 },
-                items: vec![path],
+                items,
                 yes: if upgrade { t!("Upgrade") } else { t!("Install") },
                 command: "remote.server_install".into(),
-                args: box_args,
-            });
+                args: Vec::new(),
+            }, crate::confirm::Then::InstallServer(Box::new(job)));
         }
-        let job = InstallJob {
-            destination: destination.clone(),
-            home: caps.home.clone(),
-            target,
-            windows: caps.is_windows(),
-            upgrade,
-            archive,
+        self.start_server_install(job);
+    }
+
+    pub(crate) fn start_server_install(&mut self, job: InstallJob) {
+        let (destination, caps) = match self.connected_host() {
+            Ok(host) => host,
+            Err(why) => return self.notify(why),
         };
+        if destination != job.destination
+            || caps.home != job.home
+            || deploy::target_for(&caps) != Some(job.target)
+            || caps.server.is_some() != job.upgrade
+        {
+            return self.notify(t!("Host changed. Run remote server install again."));
+        }
+        if self.remote.deploy.running.is_some() {
+            return self.notify(t!(
+                "the robotou server is being installed or removed already"
+            ));
+        }
         let install = self.remote.deploy.install;
+        let provision_lsp = self.remote.deploy.provision_lsp;
         let transport = Arc::clone(&self.remote.transport);
         let ssh = self.remote.ssh.clone();
         let (tx, rx) = channel();
-        let progress = Job::cancellable(if upgrade {
+        let progress = Job::cancellable(if job.upgrade {
             t!("upgrading the robotou server on {destination}", destination)
         } else {
             t!(
@@ -512,15 +544,20 @@ impl App {
         std::thread::spawn(move || {
             let result = robotou_remote::askpass::may_ask(|| {
                 install(&job, &transport, &ssh, &progress).and_then(|path| {
-                    if job.upgrade {
+                    let mut message = if job.upgrade {
                         // The server running is the old one: stopped, the next connection starts
                         // the new one.
                         progress.phase(t!("stopping the old server"));
                         stop_server(&job, transport.as_ref())?;
-                        Ok(t!("upgraded the robotou server: {path}", path))
+                        t!("upgraded the robotou server: {path}", path)
                     } else {
-                        Ok(t!("installed the robotou server: {path}", path))
+                        t!("installed the robotou server: {path}", path)
+                    };
+                    if !job.tools.is_empty() {
+                        let summary = provision_lsp(&job, &ssh, &progress);
+                        message = format!("{summary} · {message}");
                     }
+                    Ok(message)
                 })
             });
             let _ = tx.send(result);

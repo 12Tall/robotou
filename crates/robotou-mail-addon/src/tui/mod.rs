@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
-    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -1172,6 +1172,24 @@ impl MailPane {
 
     fn ask(&mut self, command: &str, args: Vec<String>) {
         self.asks.push((command.to_string(), args));
+    }
+
+    /// W belongs to fields, searches and the Agent while typing. Only the
+    /// unlocked account tree, message list and reader offer the Web action.
+    fn web_action_available(&self) -> bool {
+        let State::Open(open) = &self.state else {
+            return false;
+        };
+        !open.vault.accounts.is_empty()
+            && open.confirm.is_none()
+            && !open.agent.focused
+            && !self.takes_text()
+            && matches!(open.view, View::List | View::Read(_))
+            && open
+                .boxes
+                .get(open.current)
+                .is_some_and(|b| b.search_input.is_none())
+            && self.keyring.is_generation_unlocked(self.seen)
     }
 
     /// Starts or reuses Web Mail for the unlocked vault. Returns false when the TUI must remain
@@ -5412,25 +5430,40 @@ impl MailPane {
 }
 
 impl Pane for MailPane {
+    fn context_menu(&self) -> Vec<robotou_core::MenuItem> {
+        if !self.web_action_available() {
+            return Vec::new();
+        }
+        let item = |key: &str, command: &str, label: &str| robotou_core::MenuItem {
+            key: key.into(),
+            label: label.into(),
+            command: command.into(),
+        };
+        let mut items = Vec::new();
+        if self.part == Part::Panel {
+            items.push(item(
+                "c",
+                "mail.write",
+                "Write a message from the selected account",
+            ));
+            items.push(item("g", "mail.refresh", "Read the folders again"));
+        }
+        items.push(item("W", "mail.web", "Open Web Mail"));
+        if matches!(&self.state, State::Open(open) if matches!(&open.view, View::Read(r) if r.has_page))
+        {
+            items.push(item(
+                "o",
+                "mail.page",
+                "Show this message in the system's browser with network pictures",
+            ));
+        }
+        items
+    }
+
     fn toolbar(&self) -> Vec<robotou_core::Tool> {
         use robotou_core::Tool;
         if self.part != Part::Panel {
-            let State::Open(open) = &self.state else {
-                return Vec::new();
-            };
-            let mut tools = if open.vault.accounts.is_empty() {
-                Vec::new()
-            } else {
-                vec![Tool::new("W", "mail.web", "Open Web Mail")]
-            };
-            if matches!(&open.view, View::Read(r) if r.has_page) {
-                tools.push(Tool::new(
-                    "↗",
-                    "mail.page",
-                    "Show this message in the system's browser with network pictures",
-                ));
-            }
-            return tools;
+            return Vec::new();
         }
         let open = matches!(self.state, State::Open(_));
         vec![
@@ -5709,6 +5742,15 @@ impl Pane for MailPane {
             if self.part == Part::Whole && self.agent_key(key) {
                 return Handled::Yes;
             }
+            let web_key = (key.code == KeyCode::Char('W')
+                && KeyModifiers::SHIFT.contains(key.modifiers))
+                || (key.code == KeyCode::Char('w') && key.modifiers == KeyModifiers::SHIFT);
+            if web_key && self.web_action_available() {
+                if key.kind == KeyEventKind::Press {
+                    ctx.run("mail.web", Vec::new());
+                }
+                return Handled::Yes;
+            }
         }
         let handled = self.take_key(key);
         for (command, args) in self.asks.drain(..) {
@@ -5931,7 +5973,10 @@ impl Pane for MailPane {
                 true
             }
             "mail.web" => {
-                if self.open_web_mail() {
+                if self.web_action_available()
+                    && self.keyring.touch_generation(self.seen)
+                    && self.open_web_mail()
+                {
                     ctx.run("mail.web_opened", Vec::new());
                 }
                 true
@@ -6555,6 +6600,9 @@ impl MailPane {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
+        if self.web_action_available() {
+            hints.insert(1.min(hints.len()), ("W".into(), "Open Web Mail".into()));
+        }
         if self.part == Part::Whole && matches!(self.state, State::Open(_)) {
             hints.insert(0, ("F6".into(), "next region".into()));
         }

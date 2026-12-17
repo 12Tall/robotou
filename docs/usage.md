@@ -230,6 +230,12 @@ pane's action is always typed in full; typed bare, it is reported as unknown wit
 that have it (`run` from the editor: did you mean `term run` or `sql run`?). Sub-tabs of the
 focused pane are `subtab new`, `subtab close`, `subtab next` and `subtab prev`.
 
+**Untitled editor tabs.** In a local editor press Alt+T (`subtab new`) to start a
+blank tab. Ctrl+S opens `editor save-new ` in the command palette. Enter a filename
+(not a path) and confirm the destination in the workspace root. This only creates
+new files: Esc or a conflict leaves your draft untitled. After saving, Ctrl+S saves
+the same file normally. Remote workspaces do not fall back to a local destination.
+
 A pane of the main area can hold other panes as tabs, one shown at a time: its header then lists
 them (`untitled │ untitled`), a click shows one, its `×` or a middle click closes it (so do
 Alt+W and Ctrl+F4; unsaved text is asked about first), a right click opens its menu, and dragging one onto
@@ -363,16 +369,121 @@ shows the full list. File → Workspace activity (`session activity`) opens a jo
 notice in its originating session. Switching parks the old workspace in this process:
 its buffers, connection, running tasks and exclusive lock stay live. Alt+Q closes the
 current session after confirmation, returning to another one if present. This is not
-crash recovery: save edits before exiting. Detach can keep server terminals, not the TUI.
+crash recovery: save edits before exiting. In a regular launch, detach can keep server
+terminals but not the TUI. For a replaceable display use the resident mode below.
 
-**Single instance (Linux, opt-in).** Set `single_instance = true` in `[workspace]`
+**Resident workspace (Linux and Windows, opt-in).** Start with `robotou --resident` (optionally
+followed by the normal folder, host, `--session NAME` or `--fresh` arguments).
+This starts a background owner for the current profile and attaches this terminal.
+Use **Ctrl+Alt+D**, `detach` or File → Detach display to leave **all** sessions
+running, then `robotou --resume` in another terminal to continue. Check with
+`robotou --resident-status`; it prints the display state, number of sessions and
+owner PID, not buffer contents. Only one display can be attached. Resident workspaces do not accept additional live-editor
+peers via `--session NAME`; use `--resume` instead. Another `--resident`
+launch is rejected, not treated as a reset or as permission to replace the display.
+Use Alt+Q to close the current session; closing the last session ends the owner.
+
+The owner keeps unsaved buffers, cursor positions, connections and tasks in memory
+after an intentional detach or a lost client. Disconnecting locks the shared vault
+and cancels pending SSH password entry. Reconnecting redraws before reading input;
+failed input is never replayed. The display endpoint is scoped to the account and
+data directory: an abstract Unix socket on Linux, a local-only named pipe on Windows.
+Only use a trusted account: other processes under the same account can reconnect.
+On Windows use a VT-capable terminal (such as Windows Terminal). If the terminal
+intercepts Ctrl+Alt+D, use File → Detach display or the `detach` command instead.
+The owner inherits its environment at launch. This is **not** a disk backup: save
+before reboot, logout that kills user processes, or stopping the owner. The regular
+non-resident `detach` keeps only supported server terminals, as before.
+
+**Encrypted editor drafts (Linux and Windows, opt-in).** Independent of resident mode.
+Create an independent random key **once**, outside your projects, then set its absolute
+path before starting the TUI or resident owner. Keep the key private and backed up
+separately; losing it makes existing checkpoints unreadable. Do not use a password,
+SSH key or vault key.
+
+**Linux:** use a regular file owned by you, exactly 32 bytes, with no group or other
+permissions (e.g. mode 0600).
+
+```sh
+# Once only; noclobber protects an existing key.
+(umask 077; set -C; head -c 32 /dev/urandom > "$HOME/.robotou-draft-key")
+# Each launch, including after a reboot:
+export ROBOTOU_DRAFT_KEY_FILE="$HOME/.robotou-draft-key"
+robotou --session work
+```
+
+**Windows:** use PowerShell on the same machine and account that will run robotou.
+The file on disk holds a Windows DPAPI-protected random key, not raw key bytes.
+Use absolute drive paths for the key and profile, not UNC paths or symlinks.
+A copy of this file alone
+cannot restore the key if you lose access to the Windows user profile and its DPAPI keys.
+
+```powershell
+# Once only. CreateNew refuses to replace an existing key.
+Add-Type -AssemblyName System.Security
+$path = Join-Path $env:LOCALAPPDATA 'robotou-draft-key.dpapi'
+$key = New-Object byte[] 32
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+try {
+    $rng.GetBytes($key)
+    $purpose = [Text.Encoding]::ASCII.GetBytes('robotou/editor-draft-key/v1')
+    $wrapped = [Security.Cryptography.ProtectedData]::Protect($key, $purpose, 'CurrentUser')
+    $file = [IO.File]::Open($path, 'CreateNew', 'Write', 'None')
+    try { $file.Write($wrapped, 0, $wrapped.Length) } finally { $file.Dispose() }
+} finally {
+    [Array]::Clear($key, 0, $key.Length)
+    $rng.Dispose()
+}
+# Each launch:
+$env:ROBOTOU_DRAFT_KEY_FILE = Join-Path $env:LOCALAPPDATA 'robotou-draft-key.dpapi'
+robotou --session work
+```
+
+The key is not stored in session JSON. Checkpoints under `data/drafts` contain
+encrypted text, relative filenames or untitled tab numbers, and cursor positions. This protects a copied
+checkpoint, not against processes that can read your key or access the running UI.
+
+Reopen the same profile, session ID and local root (renaming the session is fine).
+**File → Recover editor
+drafts…** (`session recover`) lists the sources and proposed destinations. Confirm
+to open unsaved `.recovered` copies; Ctrl+S creates a new file, never the original.
+Untitled drafts are numbered separately, e.g. `untitled-1.recovered` in the workspace
+root. If a name is taken the review shows another available name.
+Esc preserves the checkpoint; **Discard saved drafts…** (`session discard-drafts`)
+asks before deleting it. While a previous checkpoint awaits review, new checkpoints
+are paused. Saving or discarding all edits, or confirming a normal session close,
+clears the current run's checkpoint. A rename keeps the same checkpoint. Save As,
+deleting and reusing a name, and changing the workspace root do not transfer it.
+Review pending drafts before deleting a session: deleting its JSON does not erase
+an encrypted checkpoint, but a new session cannot recover it by reusing the name.
+
+Checks run roughly every two seconds, not at every keystroke. This is best-effort
+crash recovery, not a substitute for saving before shutdown. It covers edited
+untitled tabs and dirty local editor files inside the workspace with printable
+UTF-8 paths (64 buffers, 4 MiB total). Unedited blank tabs, plugin panes, commands,
+terminal output and vault state are excluded. Like any editor backup it may contain
+sensitive text you typed into a project file. Nothing is restored automatically.
+
+**Remote drafts (Linux and Windows, separate opt-in).** To include unsaved edits to files opened
+from a remote workspace, also set `ROBOTOU_REMOTE_DRAFTS=1` before starting the TUI
+or resident owner. This stores encrypted copies of remote text on the local machine.
+Reopen the same profile and session with the same SSH target, destination, remote root
+and path style. This identifies the configured destination, not a host-key fingerprint.
+Once the workspace is open, review works even if connectivity drops. `session recover`
+shows each host path and the proposed **local** filename in the underlying local project.
+Confirm to open unsaved copies. Ctrl+S creates local files only. Recovery neither uploads
+nor updates the SSH cache or pending sync journal. Already saved but unsent changes
+remain managed by remote sync. Unnamed tabs in remote workspaces are not included.
+
+**Single instance (Linux and Windows, opt-in).** Set `single_instance = true` in `[workspace]`
 in config.toml, or set `ROBOTOU_SINGLE_INSTANCE=1` on both invocations (`0` overrides
 the setting). Subsequent launches under the same user and profile route a folder,
 host or `--session NAME` to the running TUI rather than opening a peer. Switch back
 to that terminal to interact. A bare launch keeps the current workspace. A reset
 (`--fresh`), a named host override or a busy modal interaction is refused, not replayed.
-The owner exits with its last workspace. The default independent-window and live-peer
-behavior described below remains available without this option.
+If used with `--resident`, routed opens are refused while detached; use `--resume`
+first. The owner exits with its last workspace. Without this option, launches retain
+the usual independent-window behavior and Linux named-session peer support.
 
 Recent and named-session rows include compact save age and open pane/file counts when a saved
 session is available. Missing local folders are marked `[missing]`. The bottom status bar shows the
@@ -483,6 +594,14 @@ restarts language servers, and reopens a saved remote workspace. A local-only se
 before the current workspace is left unless its root is an existing, readable directory; a
 remote-backed session still loads and uses a valid local fallback while reconnecting.
 
+**Session identity.** A saved session has a random 128-bit `session_id`, independent
+of its display name, runtime tab and host. A normal save, rename (including just
+letter case), `--fresh` layout reset or named-session folder change retains this ID.
+`session save <new name>` forks the layout with a different ID. Use it instead of
+copying session JSON by hand: duplicate IDs suspend encrypted draft recovery.
+Older v1 files remain readable; opening a valid session under its write lock or
+renaming it upgrades it in place. Listing alone does not change legacy files.
+
 A running robotou owns its current session (and a local session parked behind a remote workspace)
 with an OS file lock named from the lowercase session identity, so every case spelling and a
 not-yet-created destination share one lock. Other robotou processes refuse to rename, delete, prune,
@@ -491,7 +610,8 @@ short-held registry lock serializes changes to session filenames, recent workspa
 `last-session` across app and CLI processes.
 
 Outside the UI, `robotou session list [--json]` lists saved sessions with their save age, pane and
-open-file counts, local folder, and remote target/root. `robotou session rename <old> <new>` and
+open-file counts, local folder, and remote target/root. JSON also includes `session_id`
+when assigned. `robotou session rename <old> <new>` and
 `robotou session delete <name>` manage them. `robotou session prune [--json]` previews local folders
 confirmed absent while their parent is readable. `robotou session prune --yes` deletes the current
 eligible set at the time that command runs; it is a fresh scan, not a promise to reuse an earlier
@@ -542,8 +662,23 @@ In Files, Ctrl+Shift+C copies the absolute path. **Copy path** also offers relat
 names, stems, parent directories, shell quoting and, on a host, SSH paths. Marked entries
 produce one path per line. Alt+Enter shows properties. Ctrl+C copies local paths to the
 app's file clipboard; Ctrl+V in a destination folder reuses the transfer and conflict controls,
-including across sessions or uploading to a host. Ctrl+X moves one entry on paste within
-the same workspace only. Use download for remote sources, never the local cache.
+including across sessions or uploading to a host. Ctrl+X cuts the selected entry or
+marked roots for a move **within the same workspace** (local or remote). The marks
+clear so you can select a destination folder. Ctrl+V moves a single entry directly;
+for a group, review the sources and destination, then confirm. Esc in the confirmation
+keeps the clipboard. During the move, Esc stops after the current entry. Successful
+moves clear their marks; conflicts and unstarted entries remain marked for review.
+If several sources would have the same destination, move them separately.
+
+To **copy between remote workspaces**, mark the sources, press Ctrl+C, switch to
+another live remote session in the same TUI, select a folder and press Ctrl+V.
+Check both host names and paths before confirming. Keep both sessions open. The
+source is read from the host, not the editor cache; save and sync selected files
+first. Both hosts need support for scoped folder transfers. The client relays one
+file at a time in memory, without staging a local copy or deleting the originals.
+Conflicts use the usual transfer prompt. Esc or cancellation stops further work;
+already committed files stay in place. Overlapping roots on a known common host
+are refused. For remote-to-local copies, use Download (`d`).
 
 Two keys copy files between this machine and the workspace, which matters most in a remote
 workspace (the copy then goes through the host's robotou server):
@@ -1188,6 +1323,13 @@ While a remote workspace is open:
   `remote server install --from <archive>` takes the build from a release archive copied here
   instead (the host's `robotou-<target>.tar.gz`, checked against the `SHA256SUMS` beside it), so
   neither this machine nor the host needs to reach GitHub.
+  For an online deployment, `remote server install --lsp rust,python` also prepares the listed
+  language servers for your account on that host. Review the host and languages before confirming.
+  It checks the host PATH and robotou's shared copies after deploying the server. No project needs
+  to be open. Plain installs, automatic upgrades and `--from` do not request language tools.
+  Stopping during language setup or a missing prerequisite does not undo the server installation
+  or completed tools. To retry just one tool, open a folder there and use `lsp install python`;
+  do not redeploy a running server just to add a language.
   **Kept up to date:** before a folder opens on a host, robotou compares the commit its server was
   built from with the latest stable release, once per host each time robotou runs. When they differ and
   the confirm box offers the upgrade (saying when it would end terminals) and the folder opens
@@ -1281,8 +1423,14 @@ affirmative answer. Set `[lsp] install = "ask"`, `"always"` or `"never"`, and
 `[lsp.<language>] install = false`, in Settings or `config.toml`. A custom
 `[lsp.<language>] command = [...]` is never replaced; `enabled = false` disables it.
 
-Package installation runs on the machine where the language server will run and publishes only
-inside robotou's data folder. Go must already be on that installer's PATH. For npm on Unix,
+Each account shares the installed programs across projects and Sessions on the same machine.
+Robotou stores them under `lsp/<server>/<version>/` in that user's robotou data folder, not in
+project directories. Each project still starts its own process with its own document and diagnostic
+state. Concurrent installs on an updated host wait for the same package and reuse a runnable
+launcher of the requested version. `lsp uninstall` removes that shared copy, including any other
+languages provided by the same package; it never removes a program on PATH.
+
+Package installation runs on the machine where the language server will run. Go must already be on that installer's PATH. For npm on Unix,
 robotou first uses a usable `node` and `npm` pair from the installer's PATH. Otherwise it supports
 an already-installed fnm **default** selected by `FNM_DIR`, or by fnm's conventional user data
 location; it follows only the `aliases/default` runtime and does not scan other installed versions.
@@ -1302,7 +1450,8 @@ copy/download fallback remains available. Do not upgrade unconditionally just to
 an upgrade stops the hosted robotou server and terminates terminals it is hosting (kept jobs
 continue), so first distinguish an old-server capability error from a missing-tool error.
 
-`lsp` lists every default and its state. `lsp install <language>`, `lsp uninstall <language>`,
+`lsp` names the target and lists every default and its state. A language not yet checked on a
+remote host is marked as such, not inferred from this computer. `lsp install <language>`, `lsp uninstall <language>`,
 `lsp cancel <language>` and `lsp restart` are available from the palette. Installation runs in the
 background and errors can be retried.
 Ctrl+Space completes, Ctrl+Q shows documentation, Ctrl+B jumps to a definition,
@@ -1761,9 +1910,11 @@ draft can be saved to the mailbox.
 
 ### Web Mail window
 
-When a graphical desktop and Chromium, Edge, Chrome or Brave are available, the Mail launcher first
-opens a local app-mode browser window; otherwise it uses the system browser or keeps the terminal
-Mail box. This is a loopback Web application, not a native WebView2 host. It uses the language
+The Mail launcher, Alt+7 and `mail` always open the terminal Mail box. Web Mail starts
+only when you explicitly press **W** (Shift+W) or choose **Open Web Mail** from the
+right-click menu in the unlocked account tree, message list or reader. It opens a local
+app-mode window with Chromium, Edge, Chrome or Brave when available; otherwise it uses
+the system browser or keeps the terminal Mail box. This is a loopback Web application, not a native WebView2 host. It uses the language
 resolved from `[ui] language` (`en`, `zh-CN`, `ja` or `auto`), including controls, status and error
 text, Agent chrome and locale-specific dates. Message subjects and bodies, names, addresses,
 attachments and custom folder names remain unchanged.
@@ -1904,7 +2055,7 @@ with numbers: `1` to `9` save one (the path is asked, `~/Downloads` by default; 
 are not overwritten). While reading, `r`, `R`, `f` and `d` work as in the list, and a reply
 returns to the message when sent or discarded.
 
-`o` (or `↗` in the tab's title row) shows a message that has an HTML version in your system's
+`o` (or the reader's right-click action) shows a message that has an HTML version in your system's
 browser, as its sender laid it out, including pictures from the network. A fetched picture can tell
 the sender that you read the message; `O` opens it without network pictures. The page runs no
 scripts, is given out by robotou on this machine only for two minutes, and is not written

@@ -1,7 +1,6 @@
-//! Optional same-user, per-profile Linux instance routing. Only typed open requests cross
+//! Optional same-user, per-profile Linux and Windows instance routing. Only typed open requests cross
 //! this endpoint. Never forward keys, commands, credentials or an instruction to reset data.
 use std::io;
-use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
@@ -11,7 +10,11 @@ use serde::{Deserialize, Serialize};
 use crate::app::App;
 use crate::live_ipc as ipc;
 use crate::modes::Mode;
+use crate::resident::Attachment;
 use crate::workspaces::{self, SessionLock, Switch};
+
+#[cfg(test)]
+mod tests;
 
 // Reserved folder names cannot be named live peers.
 const ENDPOINT: &str = "folder-workspace-owner-v1";
@@ -28,8 +31,39 @@ enum Intent {
 type Reply = Result<(), String>;
 
 pub(crate) struct Instance {
-    socket: UnixListener,
-    pending: Option<Receiver<(Intent, SyncSender<Reply>)>>,
+    socket: ipc::Listener,
+    pending: Option<Pending>,
+}
+
+struct Pending {
+    request: Receiver<(Intent, SyncSender<Reply>)>,
+    slot: u64,
+    generation: u64,
+    accepted: Availability,
+}
+
+enum Availability {
+    Ready,
+    Busy,
+    Detached,
+}
+
+fn availability(app: &App) -> Availability {
+    if matches!(
+        app.desk.display,
+        Attachment::Detached | Attachment::Detaching
+    ) {
+        return Availability::Detached;
+    }
+    if app.quit
+        || app.switch_to.is_some()
+        || app.desk.request.is_some()
+        || app.modal.is_some()
+        || !matches!(app.mode, Mode::Normal)
+    {
+        return Availability::Busy;
+    }
+    Availability::Ready
 }
 
 pub(crate) fn enabled() -> bool {
@@ -49,6 +83,7 @@ impl Instance {
         next: &Switch,
         named: bool,
         remote: Option<&(String, String)>,
+        require_owner: bool,
     ) -> Result<Option<Self>> {
         let dir = robotou_core::config::data_dir().context("profile unavailable")?;
         std::fs::create_dir_all(&dir)?;
@@ -61,6 +96,9 @@ impl Instance {
             }
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
             Err(error) => return Err(error.into()),
+        }
+        if require_owner {
+            bail!("another workspace owner is running; cannot start a resident workspace");
         }
         if next.fresh || (named && remote.is_some()) {
             bail!("another workspace owner is running; cannot reset or retarget a session");
@@ -84,22 +122,38 @@ impl Instance {
         Ok(None)
     }
 
+    pub fn cancel_pending(&mut self) {
+        // Dropping the receiver also releases a worker waiting for its reply.
+        self.pending = None;
+    }
+
     pub fn poll(&mut self, app: &mut App) -> bool {
-        if let Some(pending) = &self.pending {
-            match pending.try_recv() {
+        if let Some(pending) = self.pending.take() {
+            match pending.request.try_recv() {
                 Ok((intent, reply)) => {
-                    self.pending = None;
-                    let result = intent.apply(app).map_err(|error| error.to_string());
+                    // Validate at accept AND dispatch: a slow reader cannot defer a
+                    // hidden switch until a modal closes or a display reconnects.
+                    let result = intent
+                        .apply(app, pending)
+                        .map_err(|error| error.to_string());
                     let _ = reply.try_send(result);
                     return true;
                 }
-                Err(mpsc::TryRecvError::Empty) => return false,
-                Err(mpsc::TryRecvError::Disconnected) => self.pending = None,
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.pending = Some(pending);
+                    return false;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {}
             }
         }
         if let Ok(mut stream) = ipc::accept(&self.socket) {
             let (tx, rx) = mpsc::sync_channel(1);
-            self.pending = Some(rx);
+            self.pending = Some(Pending {
+                request: rx,
+                slot: app.desk.id,
+                generation: app.workspace_generation,
+                accepted: availability(app),
+            });
             std::thread::spawn(move || {
                 let Ok(intent) = ipc::recv::<Intent>(&mut stream) else {
                     return;
@@ -124,20 +178,23 @@ fn checked_folder(path: &Path) -> Result<PathBuf> {
 }
 
 impl Intent {
-    fn apply(self, app: &mut App) -> Result<()> {
-        if matches!(self, Self::Current) {
-            return Ok(());
+    fn apply(self, app: &mut App, pending: Pending) -> Result<()> {
+        for state in [pending.accepted, availability(app)] {
+            match state {
+                Availability::Detached => {
+                    bail!("resident workspace is detached; use robotou --resume")
+                }
+                Availability::Busy if !matches!(self, Self::Current) => {
+                    bail!("workspace busy; finish the active interaction first")
+                }
+                _ => {}
+            }
         }
-        if app.quit
-            || app.switch_to.is_some()
-            || app.desk.request.is_some()
-            || app.modal.is_some()
-            || !matches!(app.mode, Mode::Normal)
-        {
-            bail!("workspace busy; finish the active interaction first");
+        if pending.slot != app.desk.id || pending.generation != app.workspace_generation {
+            bail!("workspace changed; retry the open request");
         }
         let (name, folder, recent_remote) = match self {
-            Self::Current => unreachable!(),
+            Self::Current => return Ok(()),
             Self::Named { name, cwd } => {
                 workspaces::validate_named_session(&name)?;
                 if app.desk.focus_named(&name) {
@@ -159,7 +216,7 @@ impl Intent {
             Self::Remote { target, root } => {
                 if target.is_empty()
                     || target.starts_with('-')
-                    || target.chars().any(char::is_whitespace)
+                    || target.chars().any(|c| c.is_control() || c.is_whitespace())
                     || root.chars().any(char::is_control)
                 {
                     bail!("invalid remote workspace");

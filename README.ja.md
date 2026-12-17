@@ -37,8 +37,20 @@ cargo run -- ~/src/app  # フォルダーを、そのフォルダー専用のセ
 
 引数なしで実行すると前回のワークスペースが開きます。Alt+O（または `≡` メニュー）で別のフォルダー、
 ホスト、最近使ったワークスペースを開けます。Alt+Shift+PageUp/PageDown でセッションを切り替え、
-Alt+Q で現在のセッションを閉じます。Linux では `ROBOTOU_SINGLE_INSTANCE=1` を設定すると、
-次の起動要求を同じプロファイルの TUI に転送できます。[詳細](docs/usage.md#workspaces)。
+Alt+Q で現在のセッションを閉じます。Linux と Windows では `ROBOTOU_SINGLE_INSTANCE=1` を設定すると、
+次の起動要求を同じプロファイルの TUI に転送できます。Linux と Windows の `robotou --resident` では、
+Ctrl+Alt+D で画面を切断した後も作業状態をメモリに保持します。`robotou --resume` で再接続、
+`robotou --resident-status` で状態を確認できます。
+
+ローカルのエディターで Alt+T を押すと無題のタブが開きます。初回の Ctrl+S でファイル名を入力し、
+ワークスペースのルートに新規作成します。`ROBOTOU_DRAFT_KEY_FILE` に Linux では非公開の 32 バイト鍵ファイル、
+Windows ではユーザーの DPAPI で保護した鍵ファイルを指定すると、
+無題のタブを含む下書きを暗号化して保存し、異常終了後に `session recover` でコピーを開けます。
+`ROBOTOU_REMOTE_DRAFTS=1` も設定すると、リモートファイルの未保存の編集も対象になります。
+復元したコピーはローカルにのみ保存され、ホストには送信されません。
+`robotou session list --json` の `session_id` は名前変更では変わりません。別名保存または削除後の同名での
+新規作成では別の ID が割り当てられます。[詳細](docs/usage.md#workspaces)。
+
 Git の機能には PATH 上の `git` が必要で、言語サーバーは
 別途インストールが必要です。エージェントのネットワークプロバイダーには、設定済みの認証情報が必要です。
 SQLite は同梱されています。ソースからビルドするには Rust に加えて C ツールチェーンが必要です。
