@@ -327,8 +327,8 @@ pub fn default_enabled(id: &str) -> bool {
     id == "otp"
 }
 
-/// Enabling is live; disabling is persisted but deliberately deferred until restart, when a
-/// disabled implementation is never constructed. Pass 03 will own reliable live revocation.
+/// Apply enables. Live OTP revocation needs the owning App to drop its pane first.
+/// Mail remains restart-deferred to protect running services and unsaved drafts.
 pub fn configure(text: &str) -> Result<(), String> {
     let mut saved = enablement_from_toml(text)?;
     let ids: Vec<AddonId> = registry()
@@ -390,7 +390,7 @@ pub fn enablement_from_toml(text: &str) -> Result<BTreeMap<AddonId, Enablement>,
     Ok(saved)
 }
 
-fn explicit_choice(text: &str, addon: &str) -> Result<Option<bool>, String> {
+pub(crate) fn explicit_choice(text: &str, addon: &str) -> Result<Option<bool>, String> {
     let table: toml::Table = text.parse().map_err(|error| format!("{error}"))?;
     let Some(addons) = table.get("addons") else {
         return Ok(None);

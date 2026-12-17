@@ -859,6 +859,13 @@ impl App {
                     // The databases list has the focus first, as the panel had.
                     BoxArea::beside(self.docks.db, &[console], self.docks.db)
                 }
+                // Never adopt a saved layout's inert OTP record as the live box.
+                Launcher::Otp => {
+                    let id = self.ws.alloc_pane_id();
+                    self.panes
+                        .insert(id, make_pane(&PaneKind::Otp, &Value::Null));
+                    BoxArea::leaf(id)
+                }
                 Launcher::Addon(alias) => {
                     let panel_kind = crate::addons::launcher_panel_kind(alias)
                         .unwrap_or_else(|| PaneKind::Placeholder(alias.to_string()));
@@ -1077,6 +1084,14 @@ impl App {
             })
             .collect();
         for (id, kind, state) in replacements {
+            if kind == crate::addons::canonical_kind(PaneKind::Otp)
+                && !self
+                    .boxes
+                    .get(&Launcher::Otp)
+                    .is_some_and(|area| area.focus == id)
+            {
+                continue;
+            }
             self.panes.insert(id, make_pane(&kind, &state));
         }
     }
@@ -3055,6 +3070,32 @@ impl App {
                         (id, enabled)
                     })
                     .collect();
+                // OTP has a single process-wide, ephemeral box (see Desk::activate).
+                // Drop it, including pending unlock receivers, before it can be transferred.
+                if crate::addons::explicit_choice(text, "otp").map_err(anyhow::Error::msg)?
+                    == Some(false)
+                {
+                    crate::addons::enablement_from_toml(text).map_err(anyhow::Error::msg)?;
+                    if self.modal == Some(Launcher::Otp) {
+                        self.close_modal();
+                    }
+                    if let Some(area) = self.boxes.remove(&Launcher::Otp) {
+                        for id in area.layout.pane_ids() {
+                            self.panes.remove(&id);
+                        }
+                    }
+                    // An old layout can still own a live tile outside the box.
+                    // Replace it in place so the layout keeps a valid pane id.
+                    for pane in self.panes.values_mut() {
+                        if pane.kind() == PaneKind::Otp {
+                            *pane = crate::panes::retired_otp_tile(&Value::Null);
+                        }
+                    }
+                    if crate::addons::is_enabled("otp") {
+                        crate::addons::set_runtime_enabled("otp", false)
+                            .map_err(anyhow::Error::msg)?;
+                    }
+                }
                 crate::addons::configure(text).map_err(anyhow::Error::msg)?;
                 for (id, enabled) in before {
                     if !enabled && crate::addons::is_enabled(&id) {
@@ -4264,6 +4305,8 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("ssh.disconnect", "SSH: disconnect").slash("ssh disconnect"),
         CommandSpec::new("ssh.status", "SSH: connection status").slash("ssh status"),
         CommandSpec::new("plugins.list", "Plugins: list").slash("plugin list"),
+        CommandSpec::new("plugins.builtin", "Plugins: manage built-in plugins")
+            .slash("plugin builtin"),
         CommandSpec::new("plugins.enable", "Plugins: enable one")
             .slash("plugin enable")
             .args("<name>"),

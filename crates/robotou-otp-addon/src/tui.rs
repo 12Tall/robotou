@@ -671,6 +671,14 @@ impl OtpPane {
 
     /// Follows the other tab: locks when it locked, opens when it unlocked.
     fn follow_keyring(&mut self) -> bool {
+        // OTP-only revocation deliberately leaves Mail's key generation intact.
+        // Do not cancel a new, explicitly typed authentication.
+        if matches!(self.state, State::Open(_) | State::Unlocking(_, None))
+            && self.keyring.otp_reauthentication_required()
+        {
+            self.lock_here();
+            return true;
+        }
         let (unlocked, generation) = self.keyring.get();
         if generation == self.seen {
             return false;
@@ -2552,8 +2560,12 @@ impl Pane for OtpPane {
         focused: bool,
         scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
     ) {
+        // A redraw can precede the next tick after revocation.
+        if matches!(self.state, State::Open(_)) && self.keyring.otp_reauthentication_required() {
+            self.lock_here();
+        }
         // Shown locked: open with the remembered passphrase, if there is one.
-        if matches!(self.state, State::Locked(_)) {
+        if matches!(self.state, State::Locked(_)) && !self.keyring.otp_reauthentication_required() {
             self.keyring.recall(self.vaults());
         }
         self.drawn_second = (self.now)();
@@ -3522,6 +3534,24 @@ mod tests {
         }
         assert!(matches!(next.state, State::Locked(_)), "{}", text(&next));
         assert!(text(&next).contains("Passphrase:"), "{}", text(&next));
+    }
+
+    #[test]
+    fn otp_only_reauthentication_locks_an_open_pane_without_a_shared_generation_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked(dir.path());
+        let keyring = p.keyring.clone();
+        assert!(matches!(p.state, State::Open(_)));
+        let generation = keyring.generation();
+        keyring.require_otp_reauthentication();
+        p.tick();
+        assert!(matches!(p.state, State::Locked(_)));
+        assert!(keyring.is_generation_unlocked(generation));
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        p.settle();
+        assert!(matches!(p.state, State::Open(_)));
+        assert!(!keyring.otp_reauthentication_required());
     }
 
     #[test]

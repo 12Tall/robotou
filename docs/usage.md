@@ -1807,9 +1807,10 @@ treat session files accordingly.
 
 ## 2FA codes (OTP box)
 
-OTP is a trusted bundled add-on, enabled by default. Set `enabled = false` in
-`[addons.otp]` and restart to disable it without deleting the vault. Enabling it
-from the launcher takes effect immediately. The live OTP box follows workspace
+OTP is a trusted bundled add-on, enabled by default. Switching it off in Settings
+closes the OTP box immediately without deleting the vault or locking Mail. Re-enabling it
+requires OTP authentication again. For manual edits, set `enabled = false` in
+`[addons.otp]` and restart. Enabling it from the launcher takes effect immediately. The live OTP box follows workspace
 switches; unlocked codes and passphrases are not saved in session files.
 
 The **⚷ OTP** launcher of the top row (or `otp` in the palette) opens a box with two-factor codes: TOTP (SHA1, SHA256 or
@@ -2094,6 +2095,12 @@ Agent web tools do not share browser cookies. Restored POST history entries are 
 GET, without saved form data.
 
 ## Plugins
+
+Use `plugin builtin` to choose a bundled add-on such as OTP and jump to its switch in Settings.
+`plugin list` shows the current runtime state separately from external plugins. Enabling a bundled
+add-on takes effect immediately. Switching OTP off in Settings closes it immediately;
+Mail stays active until restart to preserve drafts. Neither switch deletes private data.
+The external `plugin enable` and `plugin disable` commands do not manage bundled add-ons.
 
 A plugin is a program robotou starts and talks to: it adds commands, can show text, ask you to
 pick, read and change the workspace's files, run programs there, hear events and give the agent

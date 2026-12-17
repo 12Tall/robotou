@@ -651,6 +651,15 @@ impl App {
     /// `plugin.<plugin>.<command>` and `plugins.*`.
     pub(crate) fn run_plugin_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
         match id {
+            "plugins.builtin" => {
+                self.mode = crate::modes::Mode::Context(crate::context_menu::ContextMenu {
+                    at: (2, 2),
+                    question: Some(t!("Built-in plugins")),
+                    items: Self::builtin_plugin_items(),
+                    ..Default::default()
+                });
+                Ok(())
+            }
             "plugins.list" => {
                 self.plugins.rescan();
                 let text = self.plugins_list_text();
@@ -817,18 +826,43 @@ impl App {
             .map_or_else(|| "-".into(), |d| d.display().to_string())
     }
 
+    // Bundled add-ons never enter the external-plugin grants or process path.
+    // Route changes through the settings form so vault and restart rules still apply.
+    fn builtin_plugin_items() -> Vec<robotou_core::MenuItem> {
+        crate::addons::descriptors()
+            .into_iter()
+            .map(|descriptor| {
+                let state = if crate::addons::is_enabled(descriptor.id.as_str()) {
+                    t!("enabled")
+                } else {
+                    t!("disabled")
+                };
+                robotou_core::MenuItem {
+                    label: format!("{} · {state}", robotou_core::i18n::tr(descriptor.title)),
+                    key: String::new(),
+                    command: format!("settings.show addons.{}.enabled", descriptor.id).into(),
+                }
+            })
+            .collect()
+    }
+
     /// The `plugin list` page.
     fn plugins_list_text(&self) -> String {
         let mut text = format!(
-            "# {}\n\n{}: `{}`\n\n",
+            "# {}\n\n## {} · /plugin builtin\n{}\n\n## {}\n{}: `{}`\n\n",
             t!("Plugins"),
+            t!("Built-in plugins"),
+            Self::builtin_plugin_items()
+                .iter()
+                .map(|item| format!("- {}", item.label))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            t!("External plugins"),
             t!("Folder"),
             self.plugins_dir_text()
         );
         if self.plugins.found.is_empty() {
-            text.push_str(&t!(
-                "No plugins. A plugin is a folder there with a plugin.toml."
-            ));
+            text.push_str(&t!("No external plugins installed."));
             text.push_str("\n\n");
         }
         if !self.plugins.mcp.is_empty() {
