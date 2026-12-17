@@ -5954,7 +5954,8 @@ mod tests {
             .or_else(|| SPA_HTML.find(&marker))
             .expect("JavaScript function exists");
         let body = &SPA_HTML[start..];
-        let open = body.find('{').expect("function body starts");
+        // A default argument such as `fallback = {}` is not the function body.
+        let open = body.find(") {").expect("function body starts") + 2;
         let mut depth = 0usize;
         for (offset, ch) in body[open..].char_indices() {
             match ch {
@@ -5972,27 +5973,333 @@ mod tests {
     }
 
     #[test]
+    fn spa_recovery_is_bounded_and_requires_a_confirmed_session() {
+        let mut script = String::from("'use strict';\n");
+        for name in [
+            "stopLifecycleWork",
+            "clearSensitiveClientState",
+            "showPrivacyOverlay",
+            "hidePrivacyOverlay",
+            "enterConfirmedLock",
+            "enterTransportUncertain",
+            "scheduleReadRecovery",
+            "recoverReadOnly",
+            "retryService",
+            "localizedApiError",
+            "revalidateEstimatedLock",
+            "api",
+            "mutationApi",
+            "refreshState",
+            "loadMessages",
+            "buildUrl",
+            "connectAgentStream",
+            "startBackgroundPolling",
+            "setServiceStatus",
+            "confirmLockAndReadOutcomes",
+        ] {
+            script.push_str(javascript_function(name));
+            script.push('\n');
+        }
+        let start = SPA_HTML.find("const state = {").unwrap();
+        let end = SPA_HTML[start..].find("\n  };").unwrap();
+        script.push_str(&SPA_HTML[start..start + end + 5]);
+        script.push_str(r#"
+const assert = require('node:assert/strict');
+const TOKEN = 'synthetic', READ_RETRY_DELAYS = [1, 2, 3];
+const noop = () => {}, hasActiveSearch = () => false;
+const t = (key, vars = {}) => key.replace('{action}', vars.action);
+const renderAgent = noop, renderAccountTree = noop, renderMessages = noop,
+      resetIdleWarning = noop, closeMailboxCheck = noop, closeSafeDialog = noop,
+      renderLockedMutationOutcomes = noop, requestAnimationFrame = noop, showToast = noop;
+const elements = new Map();
+function $(id) {
+  if (!elements.has(id)) elements.set(id, {style:{}, classList:{add:noop,remove:noop}, focus:noop});
+  return elements.get(id);
+}
+const setTimeout = (run, delay) => ({run, delay}), setInterval = setTimeout;
+function clearTimeout(timer) { if (timer) timer.cancelled = true; }
+const clearInterval = clearTimeout;
+class EventSource {
+  addEventListener(type, callback) { this[type] = callback; }
+  close() { this.closed = true; }
+}
+const live = {locked:false, session_generation:7, accounts:[], active_account:'a', active_folder:'INBOX', folders:[]};
+let session = live, listDown = true, writes = 0, lists = 0;
+let heldRequest;
+function holdNextRequest() {
+  let resolve, reject;
+  heldRequest = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+  return {resolve, reject};
+}
+async function fetch(path, opts) {
+  if (opts.method === 'POST') writes++;
+  if (heldRequest) {
+    const pending = heldRequest;
+    heldRequest = null;
+    return pending;
+  }
+  if (opts.method === 'POST') throw Error('lost acknowledgement');
+  if (path.startsWith('/api/messages?')) {
+    lists++;
+    if (listDown === 'body') return {ok:true, json:async () => { throw TypeError('body interrupted'); }};
+    if (listDown) throw Error('list unreachable');
+    return {ok:true, json:async () => ({messages:[]})};
+  }
+  if (!session) throw Error('state unreachable');
+  return {ok:true, json:async () => session};
+}
+(async () => {
+  const failures = [];
+  function check(ok, message) { if (!ok) failures.push(message); }
+  await refreshState();
+  await assert.rejects(mutationApi('/api/send', {}, 'Send'), e => e.outcomeUnknown);
+  assert.ok(state.hidden && !state.locked && state.mutationUnknown);
+  for (const delay of READ_RETRY_DELAYS) {
+    const timer = state.readRetryTimer;
+    assert.ok(timer && !timer.cancelled);
+    check(timer.delay === delay, 'retry budget restarted after /state alone');
+    await timer.run();
+    assert.ok(state.hidden && !state.locked);
+  }
+  check(!state.readRetryTimer && !state.pollTimer && !state.sse, 'partial recovery kept retrying');
+  assert.equal(lists, READ_RETRY_DELAYS.length);
+  // A successful HTTP response is not by itself proof of an unlocked session.
+  listDown = false;
+  session = {};
+  await retryService();
+  check(state.hidden && !state.locked, 'missing lock status revealed mail');
+  enterTransportUncertain();
+  const pending = state.readRetryTimer;
+  session = live;
+  await retryService();
+  check(!state.readRetryTimer && pending?.cancelled, 'manual recovery left an old retry queued');
+  assert.ok(!state.hidden && state.pollTimer && state.sse);
+  assert.ok(state.mutationUnknown);
+  function checkSendWarning(context) {
+    const status = $('serviceStatus');
+    check(status.className.includes('danger') &&
+          status.textContent === 'Send result unknown. Check before trying again.',
+          context + ' hid the unresolved send warning');
+  }
+  checkSendWarning('recovery');
+  await assert.rejects(mutationApi('/api/send', {}, 'Send'));
+  assert.equal(writes, 1);
+  // Fetch can resolve at the headers and lose the connection during the body.
+  listDown = 'body';
+  await loadMessages(true);
+  check(state.hidden && !state.locked && state.readRetryTimer, 'truncated body left mailbox visible');
+  listDown = false;
+  await retryService();
+  assert.equal(writes, 1);
+  // Manual retry can win while the automatic /state request is already on the wire.
+  for (const result of ['success', 'failure', 'truncated']) {
+    enterTransportUncertain();
+    const old = holdNextRequest();
+    const automatic = state.readRetryTimer.run();
+    await retryService();
+    const {sse, pollTimer} = state;
+    const before = lists;
+    if (result === 'failure') old.reject(Error('late disconnect'));
+    else old.resolve({ok:true, json:async () => {
+      if (result === 'truncated') throw Error('late body failure');
+      return live;
+    }});
+    await automatic;
+    check(!state.hidden && !state.readRetryTimer && lists === before &&
+          state.sse === sse && !sse.closed && state.pollTimer === pollTimer,
+          'superseded retry disrupted recovered session: ' + result);
+    if (state.hidden) await retryService();
+  }
+  // The deferred-lock timer has its own failure handler. A failure from a
+  // previous session must reach it as stale, even if no JSON was received.
+  for (const result of ['failure', 'truncated']) {
+    session = {...live, idle_deferred:true, idle_deferred_millis_remaining:100};
+    await refreshState();
+    const lease = holdNextRequest();
+    state.leaseRefreshTimer.run();
+    enterTransportUncertain();
+    session = live;
+    await retryService();
+    if (result === 'failure') lease.reject(Error('old lease disconnected'));
+    else lease.resolve({ok:true, json:async () => { throw Error('old lease truncated'); }});
+    await new Promise(setImmediate);
+    check(!state.hidden && !state.readRetryTimer, 'stale lease check hid recovered mail: ' + result);
+    if (state.hidden) await retryService();
+  }
+  const idleRead = holdNextRequest();
+  const idle = revalidateEstimatedLock();
+  enterTransportUncertain();
+  await retryService();
+  idleRead.resolve({ok:true, json:async () => live});
+  await idle;
+  check(!state.hidden && !state.readRetryTimer, 'stale idle check hid recovered mail');
+  if (state.hidden) await retryService();
+  await revalidateEstimatedLock();
+  checkSendWarning('idle check');
+  assert.equal(writes, 1);
+
+  // Neither routine activity nor a failed background read resolves a write.
+  setServiceStatus('Session activity confirmed by an explicit user action.');
+  checkSendWarning('activity');
+  const background = holdNextRequest();
+  const poll = loadMessages(true);
+  background.resolve({ok:false, status:503, json:async () => ({})});
+  await poll;
+  checkSendWarning('background 503');
+
+  // Manual recovery may itself stall. Allow another attempt to take over.
+  enterTransportUncertain();
+  const held = holdNextRequest();
+  const first = retryService();
+  check($('overlayRetryBtn').style.display !== 'none', 'stalled manual recovery blocked retry');
+  await retryService();
+  held.reject(Error('superseded manual request'));
+  await first;
+  assert.ok(!state.hidden && !state.readRetryTimer && state.mutationUnknown);
+  assert.equal(writes, 1);
+
+  // A trusted lock notification is authoritative even if the outcome lookup fails.
+  // Warn about an in-flight send immediately, not only when its response arrives.
+  state.mutationUnknown = null; // user has checked the previous send
+  const pendingSend = holdNextRequest();
+  const send = mutationApi('/api/send', {}, 'Send');
+  session = null;
+  const stream = state.sse;
+  await stream.locked({data:'{"locked":true}'});
+  check(state.locked && state.hidden && !state.readRetryTimer && stream.closed,
+        'confirmed lock was downgraded to a retryable connection error');
+  check($('lockedText').textContent.includes('in-flight'), 'lock hid in-flight send warning');
+  pendingSend.resolve({ok:true, json:async () => ({ok:true})});
+  await assert.rejects(send, e => e.stale && e.outcomeUnknown);
+  assert.ok(state.locked && state.hidden && !state.mutationUnknown && !state.readRetryTimer);
+  assert.equal(writes, 2);
+  assert.deepEqual(failures, []);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"#);
+        run_spa_script(script);
+    }
+
+    #[test]
+    fn spa_bulk_actions_follow_the_loaded_selection() {
+        let mut script = String::from("'use strict';\n");
+        for name in ["messageIdentity", "messageKey", "updateBulkControls"] {
+            script.push_str(javascript_function(name));
+            script.push('\n');
+        }
+        script.push_str(
+            r#"
+const assert = require('node:assert/strict');
+const elements = new Map();
+function $(id) {
+  if (!elements.has(id)) elements.set(id, {});
+  return elements.get(id);
+}
+const state = {listStatus:'ready', selectedMessageKeys:new Set(), messages:[]};
+const all = $('selectAllBox');
+const document = {activeElement:null};
+$('bulkActions').contains = node => [ $('bulkReadBtn'), $('bulkMoveBtn'), $('bulkExportBtn') ].includes(node);
+$('msgList').focus = () => { document.activeElement = $('msgList'); };
+function check(hidden, checked, mixed, disabled) {
+  updateBulkControls();
+  assert.deepEqual([$('bulkActions').hidden, all.checked, all.indeterminate, all.disabled],
+                   [hidden, checked, mixed, disabled]);
+}
+check(true, false, false, true);
+state.messages = [1, 2].map(uid => ({uid, account:'a', folder:'INBOX', uid_validity:7}));
+check(true, false, false, false);
+const select = m => state.selectedMessageKeys.add(messageKey(messageIdentity(m)));
+select(state.messages[0]);
+check(false, false, true, false);
+assert.equal($('bulkMoveBtn').disabled, false);
+document.activeElement = $('bulkMoveBtn');
+state.messages[1].folder = 'Archive';
+select(state.messages[1]);
+check(false, true, false, false);
+assert.equal($('bulkMoveBtn').disabled, true);
+assert.equal($('bulkExportBtn').disabled, false);
+assert.equal(document.activeElement, $('msgList'));
+document.activeElement = $('bulkExportBtn');
+check(false, true, false, false);
+assert.equal(document.activeElement, $('bulkExportBtn'));
+state.listStatus = 'loading';
+check(true, false, false, true);
+assert.equal(document.activeElement, $('msgList'));
+state.listStatus = 'ready';
+state.messages = [{...state.messages[0], uid_validity:8}];
+check(true, false, false, false);
+"#,
+        );
+        run_spa_script(script);
+    }
+
+    #[test]
+    fn spa_distinguishes_sent_copy_uncertainty_from_an_unknown_send() {
+        let mut script = String::from("'use strict';\n");
+        for name in [
+            "localizedAgentText",
+            "sentCopyWarning",
+            "renderLockedMutationOutcomes",
+            "actionPresentation",
+            "buildConfirmationCard",
+            "renderAgent",
+        ] {
+            script.push_str(javascript_function(name));
+            script.push('\n');
+        }
+        script.push_str(r#"
+const assert = require('node:assert/strict');
+const t = text => text;
+function element() {
+  return {
+    style: {}, dataset: {}, children: [],
+    append(...nodes) { this.children.push(...nodes); },
+    appendChild(node) { this.children.push(node); }
+  };
+}
+const document = { createElement: element };
+const elements = new Map();
+function $(id) {
+  if (!elements.has(id)) elements.set(id, element());
+  return elements.get(id);
+}
+const copy = { action_id: 'copy', code: 'succeeded', copy_outcome: 'unknown', account: 'private@example.test' };
+const sent = { action_id: 'sent', code: 'succeeded' };
+const unknown = { action_id: 'unknown', code: 'unknown' };
+const warning = 'Email sent, but whether a copy was kept in Sent is unknown.';
+const state = {
+  agentAvailable: true, agentLeaseState: null, lockedMutationOutcomes: [],
+  agent: {
+    items: [{ kind: 'confirmation', decision: 'approved', action: { action: { kind: 'send_message' } }, outcome: copy }],
+    mutation_outcomes: [copy, sent, unknown]
+  }
+};
+renderAgent();
+const [card, retained, success, uncertain] = $('agentTimeline').children;
+assert.equal(retained.textContent, warning);
+assert.equal(card.children.at(-1).children.at(-1).textContent, warning);
+assert.equal(success.textContent, 'Mailbox change completed.');
+assert.match(uncertain.textContent, /Mailbox change outcome is unknown/);
+renderLockedMutationOutcomes([copy, sent]);
+const recovery = $('lockedRecoveryText');
+assert.ok(recovery.textContent.includes(warning));
+assert.doesNotMatch(recovery.textContent, /private|repeat|trying again|resend/i);
+renderLockedMutationOutcomes([copy, unknown]);
+assert.ok(recovery.textContent.includes(warning));
+assert.match(recovery.textContent, /Mailbox change outcome is unknown/);
+assert.doesNotMatch(recovery.textContent, /private/);
+renderLockedMutationOutcomes([sent]);
+assert.ok(!recovery.textContent.includes(warning));
+"#);
+        run_spa_script(script);
+    }
+
+    #[test]
     fn spa_characterizes_dirty_draft_navigation_and_lock_clearing() {
         assert!(SPA_HTML.contains("function canLeaveDirtyDraft()"));
         assert!(SPA_HTML.contains("if (!await canLeaveDirtyDraft()) return;"));
         assert!(!SPA_HTML.contains("window.confirm("));
         assert!(SPA_HTML.contains("$('dialogCancelBtn').focus()"));
         assert!(SPA_HTML.contains("state.selectedMessageKeys.clear();"));
-
-        let node = match std::process::Command::new("node").arg("--version").output() {
-            Ok(output) if output.status.success() => "node",
-            Ok(output) => panic!(
-                "node --version failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ),
-            Err(error) if std::env::var_os("CI").is_none() => {
-                eprintln!(
-                    "skipping Web Mail JavaScript execution because node is unavailable: {error}"
-                );
-                return;
-            }
-            Err(error) => panic!("node is required for Web Mail JavaScript tests in CI: {error}"),
-        };
 
         let script = format!(
             r#"
@@ -6140,6 +6447,25 @@ function seedDirty(subject) {{
             clear_sensitive = javascript_function("clearSensitiveClientState"),
             enter_lock = javascript_function("enterConfirmedLock"),
         );
+        run_spa_script(script);
+    }
+
+    fn run_spa_script(script: String) {
+        let node = match std::process::Command::new("node").arg("--version").output() {
+            Ok(output) if output.status.success() => "node",
+            Ok(output) => panic!(
+                "node --version failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            Err(error) if std::env::var_os("CI").is_none() => {
+                eprintln!(
+                    "skipping Web Mail JavaScript execution because node is unavailable: {error}"
+                );
+                return;
+            }
+            Err(error) => panic!("node is required for Web Mail JavaScript tests in CI: {error}"),
+        };
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mail-web-characterization.js");
         std::fs::write(&path, script).unwrap();

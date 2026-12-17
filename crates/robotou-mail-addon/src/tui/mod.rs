@@ -95,7 +95,6 @@ const NAME: &str = "Your name";
 const SIGN_IN: &str = "Sign in with";
 const PASSWORD: &str = "Password";
 const CLIENT_ID: &str = "Client ID";
-const CLIENT_SECRET: &str = "Client secret";
 const LOGIN: &str = "User name";
 const IMAP_HOST: &str = "IMAP server";
 const IMAP_PORT: &str = "IMAP port";
@@ -111,7 +110,6 @@ const ATTACHMENTS: &str = "Attachments";
 const BODY: &str = "Message";
 const BY_PASSWORD: &str = "password";
 const MICROSOFT: &str = "Microsoft";
-const GOOGLE: &str = "Google";
 const TLS: &str = "TLS";
 const STARTTLS: &str = "STARTTLS";
 const PLAIN: &str = "plain (this machine only)";
@@ -125,7 +123,6 @@ pub fn texts() -> Vec<&'static str> {
         SIGN_IN,
         PASSWORD,
         CLIENT_ID,
-        CLIENT_SECRET,
         LOGIN,
         IMAP_HOST,
         IMAP_PORT,
@@ -145,7 +142,6 @@ pub fn texts() -> Vec<&'static str> {
         "From",
         "Date",
         // What each provider signs in with (`account::Preset::note`).
-        "app password or Google sign-in",
         "Microsoft sign-in only: passwords are refused",
         "app-specific password",
         "app password",
@@ -1646,10 +1642,9 @@ impl MailPane {
             fields: vec![
                 FormField::text(ADDRESS, Field::line("")),
                 FormField::text(NAME, Field::line("")),
-                FormField::choice(SIGN_IN, vec![BY_PASSWORD, MICROSOFT, GOOGLE], 0),
+                FormField::choice(SIGN_IN, vec![BY_PASSWORD, MICROSOFT], 0),
                 FormField::text(PASSWORD, Field::secret()),
                 FormField::text(CLIENT_ID, Field::line("")),
-                FormField::text(CLIENT_SECRET, Field::secret()),
                 FormField::text(LOGIN, Field::line("")),
                 FormField::text(IMAP_HOST, Field::line("")),
                 FormField::text(IMAP_PORT, Field::line("993")),
@@ -1666,21 +1661,17 @@ impl MailPane {
 
     /// Shows the fields the chosen sign-in needs.
     fn form_shows(form: &mut Form) {
-        let how = form.get(SIGN_IN).to_string();
+        let microsoft = form.get(SIGN_IN) == MICROSOFT;
         for f in &mut form.fields {
             f.hidden = match f.label {
-                PASSWORD => how != BY_PASSWORD,
-                CLIENT_ID => how == BY_PASSWORD,
-                CLIENT_SECRET => how != GOOGLE,
+                PASSWORD => microsoft,
+                CLIENT_ID => !microsoft,
                 _ => false,
             };
             if f.label == CLIENT_ID {
-                f.note = if how == MICROSOFT {
+                f.note =
                     tr("empty: Thunderbird's public ID; or your own app's (see docs/usage.md)")
-                } else {
-                    tr("your app registration's ID (see docs/usage.md)")
-                }
-                .to_string();
+                        .to_string();
             }
         }
     }
@@ -1688,7 +1679,15 @@ impl MailPane {
     /// Fills the servers in from the address, unless they were typed.
     fn fill_from_address(form: &mut Form) {
         let address = form.get(ADDRESS).trim().to_string();
-        if !address.contains('@') {
+        let gmail = account::is_gmail_address(&address);
+        if let Some(field) = form.field_mut(ADDRESS) {
+            field.note = if gmail {
+                t!("Adding Gmail accounts is not supported.")
+            } else {
+                String::new()
+            };
+        }
+        if gmail || !address.contains('@') {
             return;
         }
         if form.get(LOGIN).is_empty() {
@@ -1761,14 +1760,6 @@ impl MailPane {
         })
     }
 
-    fn provider_of(form: &Form) -> Option<Provider> {
-        match form.get(SIGN_IN) {
-            MICROSOFT => Some(Provider::Microsoft),
-            GOOGLE => Some(Provider::Google),
-            _ => None,
-        }
-    }
-
     /// Ctrl+S on the account form: adds a password account, or starts the browser sign-in.
     fn submit_account(&mut self, form: Box<Form>) {
         let mut form = form;
@@ -1779,7 +1770,10 @@ impl MailPane {
                 open.view = View::AddAccount(form);
             }
         };
-        let Some(provider) = Self::provider_of(&form) else {
+        if account::is_gmail_address(form.get(ADDRESS)) {
+            return back(self, form, t!("Adding Gmail accounts is not supported."));
+        }
+        if form.get(SIGN_IN) != MICROSOFT {
             let password = form.get(PASSWORD).to_string();
             if password.is_empty() {
                 return back(self, form, t!("fill in the password"));
@@ -1792,7 +1786,7 @@ impl MailPane {
                 Err(problem) => back(self, form, problem),
             }
             return;
-        };
+        }
         if let Err(problem) = Self::form_account(
             &form,
             Auth::Password {
@@ -1801,22 +1795,12 @@ impl MailPane {
         ) {
             return back(self, form, problem);
         }
-        let id = match (form.get(CLIENT_ID).trim(), provider) {
-            ("", Provider::Microsoft) => oauth::THUNDERBIRD_MICROSOFT.to_string(),
-            (id, _) => id.to_string(),
+        let provider = Provider::Microsoft;
+        let id = match form.get(CLIENT_ID).trim() {
+            "" => oauth::THUNDERBIRD_MICROSOFT.to_string(),
+            id => id.to_string(),
         };
-        if id.is_empty() {
-            return back(
-                self,
-                form,
-                t!(
-                    "fill in the client ID of your {provider} app registration",
-                    provider = provider.name()
-                ),
-            );
-        }
-        let secret = form.get(CLIENT_SECRET).to_string();
-        let mut client = oauth::Client::new(provider, &id, Some(&secret));
+        let mut client = oauth::Client::new(provider, &id, None);
         client.endpoints.token = (self.endpoints)(provider).token;
         client.endpoints.authorize = (self.endpoints)(provider).authorize;
         let login = match form.get(LOGIN).trim() {
@@ -1871,11 +1855,10 @@ impl MailPane {
             }
             return;
         };
-        let secret = form.get(CLIENT_SECRET).trim().to_string();
         let auth = Auth::OAuth2 {
-            provider: Self::provider_of(&form).unwrap_or(Provider::Microsoft),
+            provider: Provider::Microsoft,
             client_id: form.get(CLIENT_ID).trim().to_string(),
-            client_secret: (!secret.is_empty()).then(|| Zeroizing::new(secret)),
+            client_secret: None,
             refresh_token: refresh,
             access_token: tokens.access,
             expires_at: tokens.expires_at,
@@ -2945,7 +2928,6 @@ impl MailPane {
 
     fn account_defaults(form: &mut Form) {
         let domains = [
-            "gmail.com",
             "outlook.com",
             "icloud.com",
             "yahoo.com",

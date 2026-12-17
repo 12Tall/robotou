@@ -80,15 +80,6 @@ pub fn preset(address: &str) -> Option<Preset> {
         )
     };
     let (imap, smtp, oauth, note) = match domain.as_str() {
-        "gmail.com" | "googlemail.com" => {
-            let (i, s) = tls("imap.gmail.com", "smtp.gmail.com");
-            (
-                i,
-                s,
-                Some(Provider::Google),
-                "app password or Google sign-in",
-            )
-        }
         "outlook.com" | "hotmail.com" | "live.com" | "msn.com" | "outlook.jp" | "hotmail.co.jp"
         | "live.jp" | "outlook.cn" => (
             Server::new("outlook.office365.com", 993, Security::Tls),
@@ -132,11 +123,26 @@ pub fn preset(address: &str) -> Option<Preset> {
     })
 }
 
+/// No Gmail onboarding without a Google client registered for this application.
+/// This does not affect sending to Gmail or loading existing accounts.
+pub fn is_gmail_address(address: &str) -> bool {
+    // The account form also accepts pasted "Name <address>" values.
+    let address = address.trim();
+    let address = address
+        .strip_suffix('>')
+        .and_then(|inner| inner.rsplit_once('<'))
+        .map_or(address, |(_, mailbox)| mailbox);
+    address.rsplit_once('@').is_some_and(|(_, domain)| {
+        let domain = domain.trim().trim_end_matches('.');
+        domain.eq_ignore_ascii_case("gmail.com") || domain.eq_ignore_ascii_case("googlemail.com")
+    })
+}
+
 /// A guess for a domain robotou does not know: `imap.<domain>` over TLS and
 /// `smtp.<domain>:465`.
 pub fn guess(address: &str) -> Option<(Server, Server)> {
     let domain = address.rsplit_once('@')?.1.trim().to_ascii_lowercase();
-    if domain.is_empty() || !domain.contains('.') {
+    if is_gmail_address(address) || domain.is_empty() || !domain.contains('.') {
         return None;
     }
     Some((
@@ -154,8 +160,15 @@ mod tests {
         let outlook = preset("Me@Outlook.com").unwrap();
         assert_eq!(outlook.oauth, Some(Provider::Microsoft));
         assert_eq!(outlook.smtp.security, Security::StartTls);
-        let gmail = preset("a@gmail.com").unwrap();
-        assert_eq!(gmail.imap.host, "imap.gmail.com");
+        for address in ["a@Gmail.com", "a@googlemail.com", "a@gmail.com."] {
+            assert!(preset(address).is_none());
+            assert!(guess(address).is_none());
+        }
+        assert!(guess("a@notgmail.com").is_some());
+        assert!(is_gmail_address("Name <a@gmail.com>"));
+        assert!(!is_gmail_address("Name <a@notgmail.com>"));
+        assert!(!is_gmail_address("a@gmail.com>>"));
+        assert!(!is_gmail_address("Name <a@googlemail.com>>"));
         assert_eq!(preset("a@163.com").unwrap().smtp.host, "smtp.163.com");
         assert!(preset("a@example.org").is_none());
         let (imap, smtp) = guess("a@example.org").unwrap();

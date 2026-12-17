@@ -1930,8 +1930,9 @@ and discarding a draft require a separate choice; Enter on the default or Esc ca
 
 At desktop widths the Web window has three independently scrolling columns: an account → folder
 tree, message summaries, and a reader or composer above Mail Agent. Expanding an account only shows
-its folders; choosing a folder changes the active mailbox. Checkboxes and star buttons do not open a
-message. Summary rows show sender, localized date, subject, flags, thread count and the real bounded
+its folders; choosing a folder changes the active mailbox. Expand **Folder actions** to manage
+folders. Select one or more messages to reveal bulk actions. Checkboxes and star buttons do not
+open a message. Summary rows show sender, localized date, subject, flags, thread count and the real bounded
 `BODY.PEEK` preview; a threaded preview is labelled as coming from its latest message. HTML mail
 stays sandboxed and loads remote images by default; **Hide remote images** disables them for the
 current message.
@@ -1939,7 +1940,7 @@ current message.
 Below desktop width the account tree becomes a drawer. At phone-like widths, or when height is too
 small, the **Accounts / Messages / Message / Mail Agent** navigation shows one usable region at a
 time and preserves the composer and Agent input while resizing. The reader/Agent divider supports
-both dragging and the visible **Reader larger / Equal split / Agent larger** controls; when focused,
+dragging and the **Layout** menu (Reader larger, Equal split, Agent larger); when focused,
 its arrow keys also adjust the split. Skip links and native buttons expose every region to keyboard
 navigation. Up/Down/Home/End move through message rows. In the composer, Ctrl/Cmd+Enter sends,
 Ctrl/Cmd+S saves, and Escape focuses **Discard**; IME composition does not trigger submission.
@@ -1976,14 +1977,14 @@ Account credentials are still managed by robotou's existing Mail account form. T
 
 ### Adding an account
 
-`A` (or `+ add account` in the panel) opens the account form in the mail pane. Type the address: for Gmail, Outlook.com/Hotmail, iCloud, Yahoo,
+`A` (or `+ add account` in the panel) opens the account form in the mail pane. Type the address: for Outlook.com/Hotmail, iCloud, Yahoo,
 Fastmail, QQ, 163/126/yeah.net and Aliyun the servers are filled in, and the form says what to
 sign in with; for other domains it guesses `imap.<domain>` (TLS, 993) and `smtp.<domain>`
 (TLS, 465), which you can change. Tab and Shift+Tab move between fields, ←→ change a choice,
 `Ctrl+S` adds the account.
 
 - **Password**: your password, or the app password or authorization code most providers want
-  for IMAP (Gmail, iCloud, Yahoo, QQ, 163 and others: see their security settings).
+  for IMAP (iCloud, Yahoo, QQ, 163 and others: see their security settings).
 - **Microsoft** (Outlook.com, Hotmail, Microsoft 365): Microsoft no longer accepts passwords
   for IMAP and SMTP, so robotou signs in through your browser (OAuth2). Leave *Client ID* empty
   to use Thunderbird's public client ID: Microsoft's sign-in page then names Mozilla
@@ -1993,9 +1994,10 @@ sign in with; for other domains it guesses `imap.<domain>` (TLS, 993) and `smtp.
   directory and personal Microsoft accounts; add a *Mobile and desktop applications* platform
   with the redirect URI `http://localhost`; under *API permissions* add `IMAP.AccessAsUser.All`
   and `SMTP.Send` (Office 365 Exchange Online) and `offline_access`.
-- **Google**: a *Desktop app* OAuth client from the Google Cloud console, with the Gmail API
-  scope `https://mail.google.com/`; give its client ID and client secret (a desktop app's
-  secret is not secret). An app password works too, without any of this.
+
+New Gmail accounts (`gmail.com` and `googlemail.com`) are not supported. The Microsoft
+client ID cannot be used for Google. Existing accounts are not removed, and you can still
+send messages to Gmail addresses.
 
 The browser sign-in comes back to a port on this machine, so it works where robotou runs on
 your own computer. When it cannot come back (robotou over SSH, or the browser ends on a page

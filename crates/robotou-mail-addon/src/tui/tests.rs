@@ -102,13 +102,17 @@ fn web_app_window(_: &str) -> crate::web::LaunchMode {
     crate::web::LaunchMode::AppWindow("test-browser".into())
 }
 
-fn post_web_lock(server: &crate::web::MailWebServer) -> String {
+fn web_request(server: &crate::web::MailWebServer, method: &str, path: &str, body: &str) -> String {
     let mut stream = TcpStream::connect(server.addr()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     write!(
         stream,
-        "POST /api/lock HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Robotou-Token: {}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Robotou-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         server.port(),
-        server.token()
+        server.token(),
+        body.len()
     )
     .unwrap();
     let mut response = String::new();
@@ -149,7 +153,7 @@ fn web_explicit_lock_invalidates_the_shared_tui_generation() {
     assert!(pane.open_web_mail());
     let old_token = pane.web_server.as_ref().unwrap().token().to_string();
 
-    let response = post_web_lock(pane.web_server.as_ref().unwrap());
+    let response = web_request(pane.web_server.as_ref().unwrap(), "POST", "/api/lock", "{}");
     assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
     assert!(pane.tick());
     assert!(matches!(pane.state, State::Locked(_)));
@@ -1743,9 +1747,32 @@ fn the_form_fills_known_servers_and_asks_for_what_is_missing() {
     assert!(text(&p).contains("No accounts yet"));
     // A paste goes to the field being typed.
     press(&mut p, KeyCode::Char('A'));
-    p.run_command("mail.paste", &["me@gmail.com\n".into()], &mut Ctx::new());
+    p.run_command("mail.paste", &["me@icloud.com\n".into()], &mut Ctx::new());
     press(&mut p, KeyCode::Tab);
-    assert_eq!(form(&mut p).get(IMAP_HOST), "imap.gmail.com");
+    assert_eq!(form(&mut p).get(IMAP_HOST), "imap.mail.me.com");
+}
+
+#[test]
+fn gmail_is_not_offered_or_submitted_as_a_new_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = opened(dir.path());
+    press(&mut p, KeyCode::Char('A'));
+    let f = form(&mut p);
+    f.choose(SIGN_IN, "Google");
+    assert_eq!(f.get(SIGN_IN), BY_PASSWORD);
+    typed(&mut p, "me@GoogleMail.com");
+    press(&mut p, KeyCode::Tab);
+    assert!(form(&mut p).get(IMAP_HOST).is_empty());
+    // Previously filled servers must not let a changed address through.
+    form(&mut p).set(ADDRESS, "user@GMAIL.com");
+    form(&mut p).set(IMAP_HOST, "imap.example.test");
+    form(&mut p).set(SMTP_HOST, "smtp.example.test");
+    ctrl(&mut p, 's');
+    assert_eq!(
+        p.message,
+        Some(("Adding Gmail accounts is not supported.".to_string(), true))
+    );
+    assert_eq!(form(&mut p).get(ADDRESS), "user@GMAIL.com");
 }
 
 static TOKEN_URL: OnceLock<String> = OnceLock::new();
@@ -4012,6 +4039,51 @@ mod lock_r2a {
         let area = Rect::new(0, 0, 80, 20);
         let mut buffer = Buffer::empty(area);
         pane.render(area, &mut buffer, true, &mut Vec::new());
+    }
+
+    #[test]
+    fn web_activity_survives_the_original_deadline_then_idle_keeps_a_locked_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::default());
+        let keyring = Keyring::new_with_clock(clock.clone());
+        let mut pane = MailPane::with(
+            Some(dir.path().join("mail/accounts.json")),
+            Cost::MIN,
+            Clipboard::internal_only(),
+        )
+        .sharing(keyring, None);
+        for _ in 0..2 {
+            typed(&mut pane, "long passphrase");
+            press(&mut pane, KeyCode::Enter);
+        }
+        pane.settle();
+        pane.detect_gui = gui_available;
+        pane.launch_web = web_app_window;
+        assert!(pane.open_web_mail());
+        let state = |pane: &MailPane| {
+            let response = web_request(pane.web_server.as_ref().unwrap(), "GET", "/api/state", "");
+            assert!(response.starts_with("HTTP/1.1 200"));
+            serde_json::from_str::<serde_json::Value>(response.split_once("\r\n\r\n").unwrap().1)
+                .unwrap()
+        };
+        let server = pane.web_server.as_ref().unwrap();
+        let addr = server.addr();
+        clock.advance(AUTO_LOCK - Duration::from_secs(1));
+        let body = serde_json::json!({ "generation": pane.seen }).to_string();
+        assert!(web_request(server, "POST", "/api/activity", &body).starts_with("HTTP/1.1 200"));
+
+        clock.advance(AUTO_LOCK - Duration::from_secs(1));
+        pane.tick();
+        assert!(matches!(pane.state, State::Open(_)));
+        assert_eq!(state(&pane)["locked"], false);
+        // Reading /state must not extend the shared idle deadline.
+        clock.advance(Duration::from_secs(1));
+        pane.tick();
+        assert!(matches!(pane.state, State::Locked(_)));
+        assert_eq!(pane.web_server.as_ref().unwrap().addr(), addr);
+        let locked = state(&pane);
+        assert_eq!(locked["locked"], true);
+        assert_eq!(locked["backend_released"], true);
     }
 
     #[test]

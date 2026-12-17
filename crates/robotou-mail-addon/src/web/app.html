@@ -79,7 +79,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .app-shell { height: 100vh; width: 100vw; overflow: auto; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto auto minmax(140px, 1fr); }
 .topbar { padding: 9px 12px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .brand-title { font-weight: 700; font-size: 14.5px; letter-spacing: 0.01em; display: flex; align-items: center; gap: 6px; }
-.top-actions, .layout-actions { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
+.top-actions { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
+#treeToggleBtn { display: none; }
 .lifecycle-bar { padding: 7px 10px; border-bottom: 1px solid var(--border); background: var(--panel-alt); display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 11.5px; }
 .lifecycle-status { flex: 1; min-width: 150px; color: var(--muted); }
 .lifecycle-status.warn { color: var(--warn); }
@@ -101,8 +102,10 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .folder-item { width: 100%; display: flex; align-items: center; justify-content: space-between; padding: 5px 7px; border: 1px solid transparent; border-radius: 6px; background: transparent; text-align: left; }
 .folder-item:hover { background: var(--panel-alt); }
 .folder-item.active { background: var(--sel-bg); border-color: var(--accent); font-weight: 600; }
-.tree-help { padding: 8px 10px; color: var(--muted); font-size: 11.5px; border-top: 1px solid var(--border); }
-.folder-actions { display: flex; gap: 4px; flex-wrap: wrap; padding: 7px; border-top: 1px solid var(--border); }
+.folder-tools { border-top: 1px solid var(--border); overflow-y: auto; }
+.folder-tools summary { padding: 8px 10px; cursor: pointer; font-weight: 600; }
+.tree-help { margin: 0; padding: 0 10px; color: var(--muted); font-size: 11.5px; }
+.folder-actions { display: flex; gap: 4px; flex-wrap: wrap; padding: 7px; }
 .folder-actions button { padding: 2px 6px; font-size: 11px; }
 .badge { background: var(--accent); color: #fff; border-radius: 999px; padding: 1px 7px; font-size: 11px; font-weight: 600; }
 .badge.muted { background: var(--panel-alt); color: var(--muted); border: 1px solid var(--border); }
@@ -115,6 +118,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .filter-pills { display: flex; gap: 5px; flex-wrap: wrap; }
 .bulk-bar { padding: 6px 10px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 5px; flex-wrap: wrap; background: var(--panel-alt); font-size: 12px; }
 .bulk-bar button { padding: 3px 7px; font-size: 11.5px; }
+#bulkActions:not([hidden]) { display: contents; }
 .msg-list { flex: 1; overflow-y: auto; }
 .msg-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 7px; padding: 9px 10px; border-bottom: 1px solid var(--border); align-items: start; }
 .msg-row:hover { background: var(--panel-alt); }
@@ -135,7 +139,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .star-btn { background: none; border: none; padding: 2px 4px; cursor: pointer; font-size: 15px; color: var(--muted); }
 .star-btn.starred { color: #f5b301; }
 .center { display: flex; flex-direction: column; background: var(--panel); }
-.center-top { flex: 1 1 60%; min-height: 180px; display: flex; flex-direction: column; overflow: hidden; background: var(--panel); }
+.center-top { flex: 1 1 0; min-height: 180px; display: flex; flex-direction: column; overflow: hidden; background: var(--panel); }
 .split-handle { height: 6px; background: var(--border); cursor: row-resize; flex-shrink: 0; display: flex; align-items: center; justify-content: center; }
 .split-handle:hover { background: var(--accent); }
 .split-handle::after { content: ""; width: 42px; height: 2px; border-radius: 2px; background: var(--muted); opacity: 0.6; }
@@ -225,22 +229,26 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .idle-warning { color: var(--warn); font-size: 12px; }
 
 @media (max-width: 1199px) {
+  #treeToggleBtn { display: inline-flex; }
   .mail-grid { grid-template-columns: minmax(300px, 360px) minmax(430px, 1fr); position: relative; }
   .tree-pane { position: absolute; inset: 0 auto 0 0; width: min(320px, 86vw); z-index: 40; box-shadow: var(--shadow); transform: translateX(-105%); transition: transform .15s ease; visibility: hidden; }
   .app-shell.tree-open .tree-pane { transform: none; visibility: visible; }
   .message-pane { grid-column: 1; }
   .center { grid-column: 2; }
-  .compact-nav { display: flex; }
 }
 @media (max-width: 760px), (max-height: 620px) {
+  .layout-actions { display: none; }
+  .compact-nav { display: flex; overflow-x: auto; }
+  .compact-nav [data-view="tree"], .compact-nav [data-view="list"] { display: none; }
   .notification-stack { max-height: min(20vh, 100px); max-height: min(20dvh, 100px); padding: 6px; gap: 5px; background: var(--bg); border-bottom: 1px solid var(--border); }
   .notification { padding: 6px 7px; box-shadow: none; }
 }
 @media (max-width: 760px) {
+  #treeToggleBtn { display: none; }
+  .compact-nav [data-view="tree"], .compact-nav [data-view="list"] { display: inline-flex; }
   .notification-stack { width: 100%; }
   .notification { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .topbar { align-items: flex-start; }
-  .layout-actions { display: none; }
   .mail-grid { display: block; position: relative; }
   .tree-pane, .message-pane, .center { position: absolute; inset: 0; width: 100%; border: 0; transform: none; box-shadow: none; display: none; visibility: visible; }
   .app-shell[data-compact-view="tree"] .tree-pane,
@@ -252,10 +260,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   .app-shell[data-compact-view="agent"] .center-bottom { height: 100% !important; max-height: none; border: 0; }
   .app-shell[data-compact-view="content"] .center-bottom { display: none; }
   .app-shell[data-compact-view="content"] .center-top { min-height: 0; }
-  .compact-nav { overflow-x: auto; }
 }
-@media (min-width: 761px) and (max-height: 620px) {
-  .compact-nav { display: flex; overflow-x: auto; }
+@media (max-height: 620px) {
   .center.compact-agent-only .center-top, .center.compact-agent-only .split-handle { display: none; }
   .center.compact-agent-only .center-bottom { height: 100% !important; max-height: none; }
   .center.compact-content-only .center-bottom, .center.compact-content-only .split-handle { display: none; }
@@ -272,15 +278,16 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 </nav>
 <div class="app-shell" id="app" data-compact-view="list">
   <header class="topbar">
-    <div class="brand-title"><span aria-hidden="true">&#9993;</span><span>robotou Mail</span><span class="status-pill" id="localePill"></span></div>
+    <div class="brand-title"><span aria-hidden="true">&#9993;</span><span>robotou Mail</span></div>
     <div class="top-actions">
       <button id="treeToggleBtn" aria-controls="accountTree" aria-expanded="false">Accounts</button>
       <button id="composeBtn" class="primary">Compose</button>
-      <div class="layout-actions" aria-label="Reader and Agent layout">
-        <button id="readerLargerBtn">Reader larger</button>
-        <button id="equalSplitBtn">Equal split</button>
-        <button id="agentLargerBtn">Agent larger</button>
-      </div>
+      <select id="layoutSelect" class="layout-actions" aria-label="Reader and Agent layout">
+        <option id="layoutLabel" value="" disabled selected>Layout</option>
+        <option id="readerLarger" value="0.28">Reader larger</option>
+        <option id="equalSplit" value="0.5">Equal split</option>
+        <option id="agentLarger" value="0.65">Agent larger</option>
+      </select>
       <button id="themeBtn" title="Toggle theme">Theme</button>
       <button id="lockBtn" class="danger" title="Lock Mail and OTP">Lock</button>
     </div>
@@ -306,13 +313,16 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     <nav class="tree-pane" id="treePane" aria-labelledby="treeHeading">
       <div class="region-head"><h2 id="treeHeading">Accounts and folders</h2><button id="manageAccountsBtn">Manage in robotou</button></div>
       <div class="account-tree" id="accountTree"></div>
-      <p class="tree-help">Expanding an account does not change the active folder. Choose a folder to switch.</p>
-      <div class="folder-actions">
-        <button id="newFolderBtn">+ New</button>
-        <button id="renameFolderBtn">Rename</button>
-        <button id="deleteFolderBtn">Delete</button>
-        <button id="emptyFolderBtn" class="danger">Empty</button>
-      </div>
+      <details class="folder-tools">
+        <summary id="folderActionsLabel">Folder actions</summary>
+        <p class="tree-help">Expanding an account does not change the active folder. Choose a folder to switch.</p>
+        <div class="folder-actions">
+          <button id="newFolderBtn">+ New</button>
+          <button id="renameFolderBtn">Rename</button>
+          <button id="deleteFolderBtn">Delete</button>
+          <button id="emptyFolderBtn" class="danger">Empty</button>
+        </div>
+      </details>
     </nav>
 
     <section class="message-pane" id="messagePane" aria-labelledby="listHeading">
@@ -333,7 +343,10 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       </div>
       <div class="bulk-bar">
         <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="selectAllBox"> <span>All loaded</span></label>
-        <button id="bulkReadBtn">Read</button><button id="bulkUnreadBtn">Unread</button><button id="bulkStarBtn">Star</button><button id="bulkMoveBtn">Move</button><button id="bulkExportBtn">Export</button><button id="bulkDeleteBtn" class="danger">Delete</button>
+        <div id="bulkActions" hidden>
+          <button id="bulkReadBtn">Read</button><button id="bulkUnreadBtn">Unread</button><button id="bulkStarBtn">Star</button>
+          <button id="bulkMoveBtn">Move</button><button id="bulkExportBtn">Export</button><button id="bulkDeleteBtn" class="danger">Delete</button>
+        </div>
         <span id="pollInfo" style="margin-left:auto;color:var(--muted);font-size:11px;">Auto 60s</span>
       </div>
       <div class="msg-list" id="msgList" tabindex="-1"></div>
@@ -494,10 +507,10 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 
   function localizeStatic() {
     document.title = t('robotou Mail');
-    $('localePill').textContent = WEB_LOCALE;
     const text = {
-      treeToggleBtn: 'Accounts', composeBtn: 'Compose', readerLargerBtn: 'Reader larger',
-      equalSplitBtn: 'Equal split', agentLargerBtn: 'Agent larger', themeBtn: 'Theme',
+      treeToggleBtn: 'Accounts', composeBtn: 'Compose', folderActionsLabel: 'Folder actions',
+      layoutLabel: 'Layout', readerLarger: 'Reader larger', equalSplit: 'Equal split',
+      agentLarger: 'Agent larger', themeBtn: 'Theme',
       lockBtn: 'Lock', continueSessionBtn: 'Continue session', retryServiceBtn: 'Retry connection',
       retryAgentBtn: 'Retry Agent stream', overlayRetryBtn: 'Retry connection', overlayReopenBtn: 'How to reopen Mail',
       checkMailboxBtn: 'Go to mailbox check', checkTitle: 'Check mailbox (read-only)',
@@ -915,6 +928,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   const SSE_RETRY_DELAYS = [1000, 2000, 5000, 10000, 30000];
 
   function setServiceStatus(text, kind = '') {
+    // Background reads and activity confirmations cannot resolve an uncertain write.
+    if (state.mutationUnknown && !state.hidden && !state.locked && kind !== 'danger') {
+      text = t('{action} result unknown. Check before trying again.', { action: state.mutationUnknown.label });
+      kind = 'danger';
+    }
     const el = $('serviceStatus');
     el.textContent = text;
     el.className = 'lifecycle-status' + (kind ? (' ' + kind) : '');
@@ -1010,6 +1028,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     for (const id of ['pillUnread', 'pillStarred', 'pillAttach']) $(id).classList.remove('active');
     $('pillThreaded').classList.add('active');
     $('selectAllBox').checked = false;
+    $('selectAllBox').indeterminate = false;
+    $('bulkActions').hidden = true;
     $('centerTop').textContent = '';
     $('agentTimeline').textContent = '';
     $('agentInput').value = '';
@@ -1045,18 +1065,33 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     $('app').inert = false;
   }
 
+  function sentCopyWarning(outcome, code = outcome.code) {
+    return code === 'succeeded' && outcome.copy_outcome === 'unknown'
+      ? t('Email sent, but whether a copy was kept in Sent is unknown.')
+      : '';
+  }
+
   function renderLockedMutationOutcomes(outcomes) {
     if (outcomes && outcomes.length > 0) state.lockedMutationOutcomes = outcomes;
-    const unresolved = state.lockedMutationOutcomes.filter((outcome) => !['succeeded', 'definitively_rejected', 'rejected'].includes(outcome.code));
-    const recovery = t('Confirmed drafts remain in Drafts after reopening. Unconfirmed edits may be lost. Any unresolved mailbox change may already have happened; check the mailbox before deciding whether to repeat it.');
-    $('lockedRecoveryText').textContent = unresolved.length > 0
-      ? unresolved.map((outcome) => localizedAgentText('mutation_' + outcome.code, '')).join(' ') + ' ' + recovery
-      : recovery;
+    const warnings = [];
+    let copyWarning = '';
+    for (const outcome of state.lockedMutationOutcomes) {
+      if (outcome.code === 'succeeded') {
+        copyWarning ||= sentCopyWarning(outcome);
+      } else if (!['definitively_rejected', 'rejected'].includes(outcome.code)) {
+        warnings.push(localizedAgentText('mutation_' + outcome.code, ''));
+      }
+    }
+    const recovery = copyWarning && warnings.length === 0
+      ? t('Confirmed drafts remain in Drafts after reopening. Unconfirmed edits may be lost.')
+      : t('Confirmed drafts remain in Drafts after reopening. Unconfirmed edits may be lost. Any unresolved mailbox change may already have happened; check the mailbox before deciding whether to repeat it.');
+    if (copyWarning) warnings.unshift(copyWarning);
+    $('lockedRecoveryText').textContent = [...warnings, recovery].join(' ');
   }
 
   function enterConfirmedLock(reason = 'locked', outcomes = null) {
     const retained = outcomes || (state.agent && state.agent.mutation_outcomes) || state.lockedMutationOutcomes;
-    const unresolvedMutation = state.mutationUnknown;
+    const unresolvedMutation = state.mutationUnknown || state.mutationInFlight;
     state.locked = true;
     clearSensitiveClientState();
     const lockedText = unresolvedMutation
@@ -1116,25 +1151,28 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       return;
     }
     const delay = READ_RETRY_DELAYS[state.readRetryAttempt++];
-    state.readRetryTimer = setTimeout(async () => {
+    state.readRetryTimer = setTimeout(() => {
       state.readRetryTimer = null;
-      try {
-        await recoverReadOnly();
-      } catch {
-        scheduleReadRecovery();
-      }
+      return recoverReadOnly();
     }, delay);
   }
 
   async function recoverReadOnly() {
-    await refreshState();
-    // Only the winning, authenticated refresh may remove the privacy overlay.
-    if (state.locked || state.hidden) return;
-    state.transportStatus = 'connected';
+    const epoch = state.sessionEpoch;
+    try {
+      await refreshState();
+    } catch {
+      // A manual retry or lock may have superseded this request in flight.
+      if (epoch === state.sessionEpoch) scheduleReadRecovery();
+      return;
+    }
+    if (epoch !== state.sessionEpoch || state.locked || state.hidden) return;
+    // A reachable state endpoint alone is not recovery: the list request
+    // can lose transport again and schedule the next bounded attempt.
+    await loadMessages();
+    if (epoch !== state.sessionEpoch || state.locked || state.hidden) return;
     state.readRetryAttempt = 0;
     $('retryServiceBtn').style.display = 'none';
-    setServiceStatus(t('Local service connected. Account status available.'), '');
-    await loadMessages();
     connectAgentStream();
     startBackgroundPolling();
   }
@@ -1165,28 +1203,27 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
     }
-    let res;
+    let res, data;
     try {
       res = await fetch(path, opts);
-    } catch (cause) {
-      const error = new Error(t('Cannot reach the local mail service.'));
-      error.transport = true;
-      error.cause = cause;
-      if (epoch === state.sessionEpoch) enterTransportUncertain();
-      throw error;
-    }
-    let data;
-    try {
       data = await res.json();
     } catch (cause) {
-      data = {};
-      if (res.ok) {
-        const error = new Error(t('The local mail service returned an invalid acknowledgement. Check the mailbox before trying again.'));
-        error.invalidResponse = true;
+      // A failure before headers or while reading a successful body is a
+      // disconnect. Preserve error statuses (especially 401/423) without JSON.
+      if (epoch === state.sessionEpoch && (!res || res.ok)) {
+        const error = new Error(res
+          ? t('The local mail service returned an invalid acknowledgement. Check the mailbox before trying again.')
+          : t('Cannot reach the local mail service.'));
+        if (res) error.invalidResponse = true;
+        else error.transport = true;
         error.cause = cause;
+        enterTransportUncertain();
         throw error;
       }
+      data = {};
     }
+    // Old failures must be stale too: lease and idle callbacks may otherwise
+    // hide the newly recovered mailbox a second time.
     if (epoch !== state.sessionEpoch) {
       const error = new Error(t('Ignored a response from an old session.'));
       error.stale = true;
@@ -1351,12 +1388,15 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 
   async function revalidateEstimatedLock() {
     if (state.locked || state.hidden) return;
-    setServiceStatus(t('Local inactivity estimate reached. Verifying shared lock status...'), 'warn');
+    const epoch = state.sessionEpoch;
+    if (!state.mutationUnknown) setServiceStatus(t('Local inactivity estimate reached. Verifying shared lock status...'), 'warn');
     try {
       await refreshState();
-      if (!state.locked) setServiceStatus(t('Shared session is still unlocked. Activity timing was refreshed.'), '');
-    } catch (error) {
-      if (!state.locked && !error.transport) enterTransportUncertain();
+      if (epoch === state.sessionEpoch && !state.locked && !state.hidden && !state.mutationUnknown) {
+        setServiceStatus(t('Shared session is still unlocked. Activity timing was refreshed.'), '');
+      }
+    } catch {
+      if (epoch === state.sessionEpoch) enterTransportUncertain();
     }
   }
 
@@ -1389,8 +1429,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     const q = requestedAccount ? ('?account=' + encodeURIComponent(requestedAccount)) : '';
     const data = await api('GET', '/api/state' + q);
     if (refreshSeq !== state.stateRefreshSeq || state.lockPending || state.locked) return;
-    state.locked = !!data.locked;
-    if (state.locked) {
+    if (typeof data?.locked !== 'boolean') {
+      enterTransportUncertain();
+      throw new Error(t('The local mail service returned an invalid acknowledgement. Check the mailbox before trying again.'));
+    }
+    if (data.locked) {
       enterConfirmedLock('locked', data.mutation_outcomes);
       return;
     }
@@ -1427,6 +1470,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       state.idleLockTimer = setTimeout(revalidateEstimatedLock, remaining + 2000);
     } else resetIdleWarning();
     if (!state.mutationUnknown) setServiceStatus(t('Local service connected. Account status available.'), '');
+    else setServiceStatus(t('{action} result unknown. Check before trying again.', { action: state.mutationUnknown.label }), 'danger');
     state.accounts = data.accounts || [];
     const navigationStillCurrent = navigationEpoch === state.navigationEpoch;
     if (navigationStillCurrent) {
@@ -1748,11 +1792,22 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     const first = selected[0];
     const oneMailbox = !!first && selected.every((target) => target.account === first.account
       && target.folder === first.folder && target.uidValidity === first.uidValidity);
+    const any = ready && selected.length > 0;
+    const actions = $('bulkActions');
+    const focused = document.activeElement;
+    // Mixed selections keep Export available but disable mailbox-specific actions.
+    if (actions.contains(focused) && (!any || (!oneMailbox && focused !== $('bulkExportBtn')))) {
+      $('msgList').focus({ preventScroll: true });
+    }
+    actions.hidden = !any;
     for (const id of ['bulkReadBtn', 'bulkUnreadBtn', 'bulkStarBtn', 'bulkMoveBtn', 'bulkDeleteBtn']) {
       $(id).disabled = !ready || !oneMailbox;
     }
     $('bulkExportBtn').disabled = !ready || selected.length === 0;
-    $('selectAllBox').disabled = !ready;
+    const all = $('selectAllBox');
+    all.disabled = !ready || state.messages.length === 0;
+    all.checked = any && selected.length === state.messages.length;
+    all.indeterminate = any && !all.checked;
   }
 
   function renderMessages() {
@@ -2947,7 +3002,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       const n = document.createElement('div');
       n.className = 'notice-item';
       n.dataset.itemId = 'outcome:' + outcome.action_id;
-      n.textContent = localizedAgentText('mutation_' + outcome.code, '');
+      n.textContent = sentCopyWarning(outcome) || localizedAgentText('mutation_' + outcome.code, '');
       timeline.appendChild(n);
     }
     if (stayAtBottom) timeline.scrollTop = timeline.scrollHeight;
@@ -3080,11 +3135,12 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
           rejected: 'Mailbox change was rejected before dispatch.',
           unknown: 'Mailbox change outcome is unknown. Check the mailbox before trying again.',
         };
+        const copyWarning = sentCopyWarning(item.outcome, outcomeState);
         out.style.fontSize = '12px';
-        out.style.color = outcomeState === 'succeeded' ? 'var(--ok)' : outcomeState === 'pending' ? 'var(--warn)' : 'var(--danger)';
+        out.style.color = copyWarning || outcomeState === 'pending' ? 'var(--warn)' : outcomeState === 'succeeded' ? 'var(--ok)' : 'var(--danger)';
         const detail = item.outcome.detail || item.outcome.message || '';
-        out.textContent = t(outcomeKeys[outcomeState] || 'Mailbox change outcome is unknown. Check the mailbox before trying again.')
-          + (detail ? t(' · Details: {detail}', { detail }) : '');
+        const summary = copyWarning || t(outcomeKeys[outcomeState] || 'Mailbox change outcome is unknown. Check the mailbox before trying again.');
+        out.textContent = summary + (detail ? t(' · Details: {detail}', { detail }) : '');
         actions.appendChild(out);
       }
     }
@@ -3170,8 +3226,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       }, 15000);
     };
     es.addEventListener('locked', () => {
-      if (epoch !== state.sessionEpoch) return;
-      refreshState().catch(() => enterTransportUncertain());
+      if (epoch !== state.sessionEpoch || state.sse !== es) return;
+      return confirmLockAndReadOutcomes();
     });
     es.addEventListener('snapshot', (ev) => {
       if (epoch !== state.sessionEpoch) return;
@@ -3210,7 +3266,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   localizeStatic();
 
   function updateDrawerAccessibility() {
-    const overlayDrawer = window.matchMedia('(min-width: 761px) and (max-width: 1199px)').matches;
+    const overlayDrawer = !narrowWidth.matches && window.matchMedia('(max-width: 1199px)').matches;
     const closed = overlayDrawer && !$('app').classList.contains('tree-open');
     $('treePane').inert = closed;
     $('treePane').setAttribute('aria-hidden', String(closed));
@@ -3242,6 +3298,18 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     const cur = document.documentElement.getAttribute('data-theme');
     document.documentElement.setAttribute('data-theme', cur === 'light' ? 'dark' : 'light');
   });
+  async function confirmLockAndReadOutcomes() {
+    // The authenticated lock event/acknowledgement is conclusive. A failed
+    // follow-up read must not reopen the session or retain a suspended draft.
+    enterConfirmedLock('locked');
+    try {
+      const response = await fetch('/api/state', { headers: { 'X-Robotou-Token': TOKEN } });
+      if (!response.ok) return;
+      const data = await response.json();
+      if (data.locked === true) renderLockedMutationOutcomes(data.mutation_outcomes);
+    } catch {} // Keep the redacted outcomes already available at lock time.
+  }
+
   $('lockBtn').addEventListener('click', async () => {
     state.lockPending = true;
     const pending = state.mutationInFlight;
@@ -3261,12 +3329,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         body: '{}',
       });
       if (res.ok) {
-        let outcomes = state.lockedMutationOutcomes;
-        try {
-          const lockedState = await fetch('/api/state', { headers: { 'X-Robotou-Token': TOKEN } });
-          if (lockedState.ok) outcomes = (await lockedState.json()).mutation_outcomes || outcomes;
-        } catch {}
-        enterConfirmedLock('locked', outcomes);
+        await confirmLockAndReadOutcomes();
       } else if (res.status === 401 || res.status === 423) {
         enterConfirmedLock('invalid');
       } else {
@@ -3283,10 +3346,16 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     if (!state.locked && !state.hidden) setServiceStatus(t('Session activity confirmed by an explicit user action.'), '');
   });
   async function retryService() {
+    // Clearing the timer alone cannot retire a recovery already awaiting
+    // headers or a body. Invalidate its callbacks without losing the draft.
+    if (state.hidden && !state.locked) state.sessionEpoch += 1;
+    clearTimeout(state.readRetryTimer);
+    state.readRetryTimer = null;
     state.readRetryAttempt = 0;
     $('retryServiceBtn').style.display = 'none';
-    $('overlayRetryBtn').style.display = 'none';
-    try { await recoverReadOnly(); } catch { scheduleReadRecovery(); }
+    // Keep the overlay retry reachable if /state hangs. A newer attempt
+    // supersedes this one, and successful recovery hides the entire overlay.
+    return recoverReadOnly();
   }
   $('retryServiceBtn').addEventListener('click', retryService);
   $('overlayRetryBtn').addEventListener('click', retryService);
@@ -3299,7 +3368,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     connectAgentStream();
   });
   $('resolveUnknownBtn').addEventListener('click', async () => {
-    if (state.mailCheck || state.mutationInFlight || state.locked || state.hidden || !state.mutationUnknown) return;
+    if (state.mailCheck || state.locked || state.hidden || !state.mutationUnknown) return;
+    if (state.mutationInFlight) {
+      showToast(t('Another change is still awaiting a result.'), 'notice');
+      return;
+    }
     if (state.draftOutcomeUnknown && state.compose) {
       const compose = state.compose;
       const composeSeq = state.composeSeq;
@@ -3590,6 +3663,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       const total = $('contentPane').clientHeight || window.innerHeight;
       return Math.max(160, Math.min(Math.max(160, total - 190), height));
     };
+    const layout = $('layoutSelect');
     const setHeight = (height) => {
       const total = $('contentPane').clientHeight || window.innerHeight;
       const value = clamp(height);
@@ -3598,21 +3672,27 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       handle.setAttribute('aria-valuemax', String(Math.max(160, total - 190)));
       handle.setAttribute('aria-valuenow', String(Math.round(value)));
     };
-    const ratio = (part) => setHeight(($('contentPane').clientHeight || window.innerHeight) * part);
+    const ratio = (part) => setHeight((($('contentPane').clientHeight || window.innerHeight) - handle.offsetHeight) * part);
     handle.addEventListener('mousedown', (event) => { dragging = true; event.preventDefault(); });
-    window.addEventListener('mousemove', (event) => { if (dragging) setHeight(window.innerHeight - event.clientY); });
+    window.addEventListener('mousemove', (event) => {
+      if (!dragging) return;
+      layout.value = '';
+      setHeight(window.innerHeight - event.clientY);
+    });
     window.addEventListener('mouseup', () => { dragging = false; });
     handle.addEventListener('keydown', (event) => {
+      if (!['ArrowUp', 'ArrowDown', 'Home'].includes(event.key)) return;
+      layout.value = '';
       const current = bottom.getBoundingClientRect().height;
       if (event.key === 'ArrowUp') { event.preventDefault(); setHeight(current + 30); }
       if (event.key === 'ArrowDown') { event.preventDefault(); setHeight(current - 30); }
       if (event.key === 'Home') { event.preventDefault(); ratio(.38); }
     });
-    $('readerLargerBtn').addEventListener('click', () => ratio(.28));
-    $('equalSplitBtn').addEventListener('click', () => ratio(.5));
-    $('agentLargerBtn').addEventListener('click', () => ratio(.65));
+    // Retain the selection so successive arrow keys can reach every preset.
+    layout.addEventListener('change', () => ratio(Number(layout.value)));
     window.addEventListener('resize', () => {
-      setHeight(bottom.getBoundingClientRect().height);
+      if (layout.value) ratio(Number(layout.value));
+      else setHeight(bottom.getBoundingClientRect().height);
       updateDrawerAccessibility();
     });
   })();
@@ -3638,6 +3718,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   });
 
   function startBackgroundPolling() {
+    if (state.locked || state.hidden) return;
     if (state.pollTimer) clearInterval(state.pollTimer);
     state.pollTimer = setInterval(() => {
       if (!state.locked && !state.hidden && state.transportStatus === 'connected') {
@@ -3654,7 +3735,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       startBackgroundPolling();
     })
     .catch((e) => {
-      if (!e.transport && !state.locked) showToast(t('Startup error: {detail}', { detail: e.message }), 'error');
+      if (e.stale || state.locked) return;
+      if (!e.transport) showToast(t('Startup error: {detail}', { detail: e.message }), 'error');
       scheduleReadRecovery();
     });
 })();
