@@ -3895,11 +3895,12 @@ mod tests {
                 }
             }
         }
-        fn forbidden_reference(source: &str, safety: bool, app: bool) -> bool {
-            if app {
+        fn forbidden_reference(crates: &Path, path: &Path, source: &str) -> bool {
+            let relative = path.strip_prefix(crates).unwrap();
+            if relative.starts_with("robotou/src") {
                 return source.contains("PrivilegedSysfs");
             }
-            if !safety {
+            if relative != Path::new("robotou-usb/src/linux/safety.rs") {
                 return source.contains("PrivilegedSysfs {")
                     || source.contains("PrivilegedSysfs::")
                     || source.contains("type PrivilegedAlias")
@@ -3912,40 +3913,46 @@ mod tests {
                 || source.contains("Self { seal:")
         }
 
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let mut sources = Vec::new();
-        rust_sources(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("src").as_path(),
-            &mut sources,
-        );
-        rust_sources(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../robotou/src")
-                .as_path(),
-            &mut sources,
-        );
+        rust_sources(&crates.join("robotou-usb/src"), &mut sources);
+        rust_sources(&crates.join("robotou/src"), &mut sources);
         for path in sources {
             let source = fs::read_to_string(&path).unwrap();
-            let is_safety = path.ends_with("linux/safety.rs");
-            let is_app = path
-                .components()
-                .any(|component| component.as_os_str() == "robotou");
             let production = source.split("#[cfg(test)]\nmod tests").next().unwrap();
             assert!(
-                !forbidden_reference(production, is_safety, is_app),
+                !forbidden_reference(crates, &path, production),
                 "privileged evidence reader became reachable in {}",
                 path.display()
             );
         }
-        for (source, safety) in [
-            ("fn make() -> PrivilegedSysfs { Self { seal: unsafe { unreachable_unchecked() } } }", true),
-            ("type PrivilegedAlias = PrivilegedSysfs;", false),
-            ("struct PrivilegedWrapper(PrivilegedSysfs);", false),
-            ("fn make_privileged() {}", true),
-            ("// app secondary file\nuse robotou_usb::PrivilegedSysfs;", false),
+        // Actions checks out the repository under a directory named like the app.
+        let checkout = Path::new("work/robotou/robotou/crates");
+        let safety = checkout.join("robotou-usb/src/linux/safety.rs");
+        let usb = checkout.join("robotou-usb/src/linux/mod.rs");
+        let app = checkout.join("robotou/src/secondary.rs");
+        assert!(!forbidden_reference(
+            checkout,
+            &safety,
+            "pub struct PrivilegedSysfs {}"
+        ));
+        assert!(!forbidden_reference(
+            checkout,
+            &usb,
+            "pub use safety::PrivilegedSysfs;"
+        ));
+        for (path, source) in [
+            (&safety, "fn make() -> PrivilegedSysfs { Self { seal: unsafe { unreachable_unchecked() } } }"),
+            (&usb, "PrivilegedSysfs::new()"),
+            (&usb, "type PrivilegedAlias = PrivilegedSysfs;"),
+            (&usb, "struct PrivilegedWrapper(PrivilegedSysfs);"),
+            (&safety, "fn make_privileged() {}"),
+            (&app, "use robotou_usb::PrivilegedSysfs;"),
         ] {
             assert!(
-                forbidden_reference(source, safety, !safety && source.contains("app secondary")),
-                "negative source fixture escaped scan"
+                forbidden_reference(checkout, path, source),
+                "negative source fixture escaped scan: {}",
+                path.display()
             );
         }
         let safety_production = include_str!("safety.rs")
