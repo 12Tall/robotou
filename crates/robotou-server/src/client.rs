@@ -1030,9 +1030,9 @@ impl Client {
     /// Follows changes under `root` (M8-3b): batches of paths relative to it, with `/`. Dropping
     /// the watch closes its channel, which stops it on the server; it ends with the connection.
     pub fn fs_watch(&self, root: &str) -> io::Result<robotou_core::watch::Watch<String>> {
-        use robotou_core::watch::{Changed, Watch};
+        use robotou_core::watch::{Changed, Watch, QUEUED_BATCHES};
         let (channel, _) = self.open(Op::FsWatch { root: root.into() })?;
-        let (tx, changes) = std::sync::mpsc::channel();
+        let (tx, changes) = std::sync::mpsc::sync_channel(QUEUED_BATCHES);
         let reader = channel.clone();
         std::thread::spawn(move || {
             while let Ok(Some(ChannelEvent::Data(bytes))) = reader.recv() {

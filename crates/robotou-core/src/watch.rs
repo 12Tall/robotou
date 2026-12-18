@@ -10,8 +10,8 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,8 @@ pub const QUIET: Duration = Duration::from_millis(150);
 pub const LONGEST: Duration = Duration::from_secs(1);
 /// More paths than this in one batch: [`Changed::All`].
 pub const MOST_PATHS: usize = 1000;
+/// Keep slow consumers from accumulating a backlog at each mapping step.
+pub const QUEUED_BATCHES: usize = 2;
 
 /// One batch of changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,7 +83,7 @@ impl<P: Send + 'static> Watch<P> {
     pub fn map<Q: Send + 'static>(self, f: impl Fn(P) -> Option<Q> + Send + 'static) -> Watch<Q> {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
-        let (tx, changes) = channel();
+        let (tx, changes) = sync_channel(QUEUED_BATCHES);
         thread::spawn(move || {
             while !stopped.load(Ordering::Relaxed) {
                 let batch = match self.next(Duration::from_millis(250)) {
@@ -117,14 +119,21 @@ impl Drop for StopOnDrop {
 /// Watches `root` and everything below it; the paths in the batches are absolute.
 pub fn watch_dir(root: &Path) -> io::Result<Watch<PathBuf>> {
     use notify::Watcher as _;
-    let (raw_tx, raw) = channel::<notify::Result<notify::Event>>();
-    let mut watcher = notify::recommended_watcher(raw_tx).map_err(to_io)?;
+    // Merge notices even while the consumer is stalled. One outstanding wakeup
+    // suffices: the callback never waits for channel credit or queues raw events.
+    let batch = Arc::new(Mutex::new(Batch::default()));
+    let pending = Arc::clone(&batch);
+    let (wake, notices) = sync_channel(1);
+    let mut watcher = notify::recommended_watcher(move |notice| {
+        pending.lock().unwrap().add(notice);
+        let _ = wake.try_send(());
+    })
+    .map_err(to_io)?;
     watcher
         .watch(root, notify::RecursiveMode::Recursive)
         .map_err(to_io)?;
-    let (tx, changes) = channel();
-    // Ends when the watcher, and with it `raw`'s sender, is dropped, or no one takes batches.
-    thread::spawn(move || gather(&raw, &tx));
+    let (tx, changes) = sync_channel(QUEUED_BATCHES);
+    thread::spawn(move || gather(&notices, &batch, &tx));
     Ok(Watch::new(changes, watcher))
 }
 
@@ -139,22 +148,24 @@ fn to_io(e: notify::Error) -> io::Error {
 }
 
 /// Gathers the system's notices into batches until either side goes away.
-fn gather(raw: &Receiver<notify::Result<notify::Event>>, tx: &Sender<Changed<PathBuf>>) {
-    let mut batch = Batch::default();
+fn gather(notices: &Receiver<()>, pending: &Mutex<Batch>, tx: &SyncSender<Changed<PathBuf>>) {
     loop {
-        let wait = match batch.first {
-            None => Duration::from_secs(3600),
-            Some(first) => QUIET.min(LONGEST.saturating_sub(first.elapsed())),
-        };
-        match raw.recv_timeout(wait) {
-            Ok(notice) => batch.add(notice),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+        let mut batch = pending.lock().unwrap();
+        let wait = batch.first.map_or(Duration::from_secs(3600), |first| {
+            QUIET
+                .saturating_sub(batch.last.elapsed())
+                .min(LONGEST.saturating_sub(first.elapsed()))
+        });
+        if wait.is_zero() {
+            let changes = batch.take();
+            drop(batch);
+            if tx.send(changes).is_err() {
+                return;
+            }
+            continue;
         }
-        let due = batch
-            .first
-            .is_some_and(|first| batch.last.elapsed() >= QUIET || first.elapsed() >= LONGEST);
-        if due && tx.send(batch.take()).is_err() {
+        drop(batch);
+        if notices.recv_timeout(wait) == Err(RecvTimeoutError::Disconnected) {
             return;
         }
     }
@@ -201,11 +212,12 @@ impl Batch {
             for path in event.paths {
                 if self.paths.insert(path.clone()) {
                     self.order.push(path);
+                    if self.order.len() > MOST_PATHS {
+                        self.all = true;
+                        break;
+                    }
                 }
             }
-        }
-        if self.order.len() > MOST_PATHS {
-            self.all = true;
         }
     }
 
@@ -276,6 +288,27 @@ mod tests {
         ))
         .add_path(PathBuf::from("/r/read"))));
         assert!(batch.first.is_none());
+    }
+
+    #[test]
+    fn a_stalled_mapped_watch_backpressures_and_drop_releases_the_producer() {
+        let (tx, rx) = sync_channel(0);
+        let mapped = Watch::new(rx, ()).map(Some);
+        // Two queued batches plus one being forwarded. The next send must wait.
+        for i in 0..=QUEUED_BATCHES {
+            tx.send(Changed::Paths(vec![i])).unwrap();
+        }
+        assert!(matches!(
+            tx.try_send(Changed::All),
+            Err(std::sync::mpsc::TrySendError::Full(_))
+        ));
+        assert_eq!(
+            mapped.next(Duration::from_secs(1)),
+            Ok(Some(Changed::Paths(vec![0])))
+        );
+        tx.send(Changed::All).unwrap();
+        drop(mapped);
+        assert!(tx.send(Changed::All).is_err());
     }
 
     #[test]

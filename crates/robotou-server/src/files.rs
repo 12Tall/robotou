@@ -67,6 +67,16 @@ pub fn stat(path: &str) -> io::Result<Option<FileStat>> {
 /// The regular file `path` (a link is followed) and its modification time; an error past
 /// `limit` bytes.
 pub fn read(path: &str, limit: u64) -> io::Result<(Vec<u8>, Option<u32>)> {
+    let (file, _, modified) = open_read(path, limit)?;
+    let mut data = Vec::new();
+    stream_read(file, path, limit, |chunk| {
+        data.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok((data, modified))
+}
+
+pub(crate) fn open_read(path: &str, limit: u64) -> io::Result<(fs::File, u64, Option<u32>)> {
     let meta = fs::metadata(path)?;
     if !meta.is_file() {
         return Err(io::Error::other(t!("not a regular file: {path}", path)));
@@ -82,17 +92,35 @@ pub fn read(path: &str, limit: u64) -> io::Result<(Vec<u8>, Option<u32>)> {
             ),
         ));
     }
-    let mut data = Vec::with_capacity(meta.len() as usize);
-    fs::File::open(path)?
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut data)?;
-    if data.len() as u64 > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::FileTooLarge,
-            t!("{path} grew past the limit of {limit} bytes", path, limit),
-        ));
+    Ok((fs::File::open(path)?, meta.len(), mtime(&meta)))
+}
+
+/// Read at most one frame ahead of the consumer, including when the client
+/// supplies an unlimited budget. Check growth before forwarding each chunk.
+pub(crate) fn stream_read(
+    mut file: fs::File,
+    path: &str,
+    limit: u64,
+    mut send: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut remaining = limit;
+    let mut buf = vec![0; crate::proto::CHUNK];
+    loop {
+        let len = remaining.saturating_add(1).min(buf.len() as u64) as usize;
+        let n = match file.read(&mut buf[..len]) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        remaining = remaining.checked_sub(n as u64).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                t!("{path} grew past the limit of {limit} bytes", path, limit),
+            )
+        })?;
+        send(&buf[..n])?;
     }
-    Ok((data, mtime(&meta)))
 }
 
 fn exists(path: &str) -> io::Error {
@@ -708,6 +736,40 @@ mod tests {
         Direct.make_folders(&deep).unwrap();
         fs::write(dir.path().join("file"), "").unwrap();
         assert!(Direct.make_folders(&dir.path().join("file/b")).is_err());
+    }
+
+    #[test]
+    fn streaming_reads_bound_chunks_honor_cancellation_and_check_growth() {
+        use crate::proto::CHUNK;
+        let dir = tempfile::tempdir().unwrap();
+        let path = s(&dir.path().join("stream"));
+        let size = (CHUNK * 3 + 1) as u64;
+        fs::File::create(&path).unwrap().set_len(size).unwrap();
+        let (file, reported, _) = open_read(&path, u64::MAX).unwrap();
+        assert_eq!(reported, size);
+        let mut sent = 0;
+        let result = stream_read(file, &path, u64::MAX, |bytes| {
+            sent += bytes.len();
+            Err(io::ErrorKind::BrokenPipe.into())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(sent, CHUNK);
+
+        let (file, _, _) = open_read(&path, size).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(size + 1)
+            .unwrap();
+        let mut sent = 0;
+        let result = stream_read(file, &path, size, |bytes| {
+            assert!(bytes.len() <= CHUNK);
+            sent += bytes.len() as u64;
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::FileTooLarge);
+        assert!(sent <= size);
     }
 
     #[test]
