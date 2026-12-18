@@ -220,7 +220,7 @@ mod tests {
                 }
             });
         }
-        for language in [Lang::ZhCn, Lang::Ja] {
+        for &language in &Lang::ALL[1..] {
             for key in USB_MESSAGE_KEYS {
                 let translated = catalog(language)
                     .get(key)

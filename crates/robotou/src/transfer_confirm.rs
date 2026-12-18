@@ -783,6 +783,49 @@ mod tests {
     }
 
     #[test]
+    fn cancel_has_the_same_position_for_delete_quit_and_overwrite() {
+        use crate::confirm::{ConfirmState, Then};
+        use robotou_core::i18n::{with_lang, Lang};
+
+        for lang in Lang::ALL {
+            with_lang(lang, || {
+                for width in [24, 40, 60, 80, 100] {
+                    let position = |text: &str| {
+                        text.lines()
+                            .enumerate()
+                            .find_map(|(y, row)| row.find(tr("Cancel")).map(|x| (x, y)))
+                            .expect("visible Cancel button")
+                    };
+                    let expected = position(&rendered(&prompt(true), width, 22));
+                    for (action, then) in [
+                        ("Delete session", Then::Run),
+                        ("Delete permanently", Then::Run),
+                        ("Close terminals", Then::Quit),
+                    ] {
+                        let mut state = ConfirmState::new(robotou_core::Confirm {
+                            title: "Confirm".into(),
+                            message: "Review".into(),
+                            items: vec![],
+                            yes: tr(action).to_string(),
+                            command: "test.confirm".into(),
+                            args: vec![],
+                        });
+                        state.then = then;
+                        let mut term = Terminal::new(TestBackend::new(width, 22)).unwrap();
+                        term.draw(|f| crate::confirm::render(f, f.area(), &state))
+                            .unwrap();
+                        assert_eq!(
+                            position(&term.backend().to_string()),
+                            expected,
+                            "{lang:?} {width} {action}"
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
     fn action_layout_is_cancel_first_equal_width_and_semantically_stacked() {
         let normal = place(Rect::new(0, 0, 100, 30));
         assert!(normal.cancel.x < normal.skip.x && normal.skip.x < normal.overwrite.x);

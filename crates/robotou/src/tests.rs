@@ -207,6 +207,25 @@ fn type_text(app: &mut App, text: &str) {
     }
 }
 
+/// Re-run a test that exercises persisted sessions with an isolated data directory.
+/// Unit tests must not depend on, lock or write the user's real robotou sessions.
+fn rerun_with_isolated_home(test: &str) -> bool {
+    const CHILD: &str = "ROBOTOU_ISOLATED_HOME_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return false;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg(test)
+        .args(["--exact", "--nocapture"])
+        .env(CHILD, "1")
+        .env(robotou_core::config::HOME_ENV, home.path())
+        .status()
+        .unwrap();
+    assert!(status.success(), "isolated test {test} ended {status}");
+    true
+}
+
 /// Ticks the app until the palette has the project's files.
 fn wait_for_goto_files(app: &mut App) {
     let start = Instant::now();
@@ -3850,6 +3869,9 @@ fn alt_o_opens_the_workspace_picker_and_open_folder_asks_for_one() {
 
 #[test]
 fn workspace_open_switches_to_the_folders_own_session() {
+    if rerun_with_isolated_home("tests::workspace_open_switches_to_the_folders_own_session") {
+        return;
+    }
     let here = TempFile::new("a.txt", "");
     let there = TempFile::new("b.txt", "");
     let mut app = App::new_with_root(&here.dir);
@@ -3877,7 +3899,13 @@ fn workspace_open_switches_to_the_folders_own_session() {
         vec![there.dir.to_string_lossy().into_owned()],
     )
     .unwrap();
-    let to = app.switch_to.as_ref().expect("switches");
+    let to = app.switch_to.as_ref().unwrap_or_else(|| {
+        panic!(
+            "switches; status: {:?}; mode: {}",
+            status_text(&app),
+            app.mode.label()
+        )
+    });
     let folder = std::fs::canonicalize(&there.dir).unwrap();
     assert_eq!(
         to.session,
@@ -4325,9 +4353,9 @@ fn workspace_picker_keys_run_quick_actions_rename_and_delete_confirmation() {
 fn status_bar_shows_only_named_session_badges() {
     let mut app = App::new_default();
     app.persist = true;
-    app.session_name = "team-ja".into();
+    app.session_name = "team-work".into();
     let (rows, _) = screen_rows(&mut app);
-    assert!(rows[28].contains("◆ team-ja"), "{}", rows[28]);
+    assert!(rows[28].contains("◆ team-work"), "{}", rows[28]);
 
     app.session_name = "folder-project-12345678".into();
     let (rows, _) = screen_rows(&mut app);
@@ -4336,6 +4364,11 @@ fn status_bar_shows_only_named_session_badges() {
 
 #[test]
 fn a_workspace_switch_asks_and_the_box_answers_by_key_or_mouse() {
+    if rerun_with_isolated_home(
+        "tests::a_workspace_switch_asks_and_the_box_answers_by_key_or_mouse",
+    ) {
+        return;
+    }
     for by_mouse in [false, true] {
         let parent = tempfile::tempdir().unwrap();
         let child = parent.path().join(if by_mouse { "mouse" } else { "keys" });
@@ -4365,6 +4398,12 @@ fn a_workspace_switch_asks_and_the_box_answers_by_key_or_mouse() {
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         }
         assert!(app.switch_to.is_none());
+        assert!(
+            matches!(app.mode, Mode::Confirm(_)),
+            "status: {:?}; mode: {}",
+            status_text(&app),
+            app.mode.label()
+        );
         assert!(crate::confirm::asked(&app).contains("note.txt"));
         if by_mouse {
             screen(&mut app);
@@ -4411,6 +4450,11 @@ fn a_failed_session_save_keeps_the_current_workspace_running() {
 
 #[test]
 fn quit_and_workspace_switch_questions_do_not_confirm_each_other() {
+    if rerun_with_isolated_home(
+        "tests::quit_and_workspace_switch_questions_do_not_confirm_each_other",
+    ) {
+        return;
+    }
     let parent = tempfile::tempdir().unwrap();
     let child = parent.path().join("child");
     let other = parent.path().join("other");
@@ -4433,6 +4477,12 @@ fn quit_and_workspace_switch_questions_do_not_confirm_each_other() {
     });
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(app.switch_to.is_none());
+    assert!(
+        matches!(app.mode, Mode::Confirm(_)),
+        "status: {:?}; mode: {}",
+        status_text(&app),
+        app.mode.label()
+    );
     assert!(crate::confirm::asked(&app).contains("Leave this workspace?"));
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
 
@@ -5108,20 +5158,15 @@ fn mail_off_toggle_keeps_dirty_composer_and_running_services_until_restart() {
 #[cfg(feature = "mail")]
 #[test]
 fn addon_enable_prompts_translate_descriptor_display_text() {
-    for (lang, translated) in [
-        (robotou_core::i18n::Lang::ZhCn, "邮件"),
-        (robotou_core::i18n::Lang::Ja, "メール"),
-    ] {
-        robotou_core::i18n::with_lang(lang, || {
-            crate::addons::set_runtime_enabled("mail", false).unwrap();
-            let mut app = App::new_default();
-            app.execute("addon.launch", vec!["mail".into(), "mail".into()])
-                .unwrap();
-            let asked = crate::confirm::asked(&app);
-            assert!(asked.contains(translated), "{asked}");
-            assert!(!asked.contains("Enable add-on Mail?"), "{asked}");
-        });
-    }
+    robotou_core::i18n::with_lang(robotou_core::i18n::Lang::ZhCn, || {
+        crate::addons::set_runtime_enabled("mail", false).unwrap();
+        let mut app = App::new_default();
+        app.execute("addon.launch", vec!["mail".into(), "mail".into()])
+            .unwrap();
+        let asked = crate::confirm::asked(&app);
+        assert!(asked.contains("邮件"), "{asked}");
+        assert!(!asked.contains("Enable add-on Mail?"), "{asked}");
+    });
 }
 
 #[cfg(feature = "mail")]
@@ -5152,18 +5197,13 @@ fn disabled_mail_is_gated_before_valid_and_malformed_argument_validators() {
     }
     assert_eq!(crate::app::addon_validator_invocations(), 0);
 
-    for (lang, expected) in [
-        (robotou_core::i18n::Lang::ZhCn, "邮件附加组件已禁用。"),
-        (robotou_core::i18n::Lang::Ja, "メールアドオンは無効です。"),
-    ] {
-        robotou_core::i18n::with_lang(lang, || {
-            let error = app
-                .execute("mail.open_folder", vec!["malformed".into()])
-                .unwrap_err()
-                .to_string();
-            assert_eq!(error, expected);
-        });
-    }
+    robotou_core::i18n::with_lang(robotou_core::i18n::Lang::ZhCn, || {
+        let error = app
+            .execute("mail.open_folder", vec!["malformed".into()])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "邮件附加组件已禁用。");
+    });
     assert_eq!(crate::app::addon_validator_invocations(), 0);
     crate::addons::set_runtime_enabled("mail", true).unwrap();
 }
@@ -7354,7 +7394,7 @@ fn otp_group_editor_mouse_save_preserves_pending_text_until_explicit_resolution(
 fn otp_scrolled_group_hits_follow_the_redrawn_viewport_after_focus_and_resize() {
     use robotou_core::i18n::{with_lang, Lang};
 
-    for lang in [Lang::En, Lang::ZhCn, Lang::Ja] {
+    for lang in Lang::ALL {
         with_lang(lang, || {
             let groups = (0..36).map(|n| format!("history-{n:02}"));
             let (_dir, mut app, path) = app_with_synthetic_otp_groups(groups);

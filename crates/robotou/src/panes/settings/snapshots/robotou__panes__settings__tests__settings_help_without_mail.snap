@@ -5,7 +5,7 @@ expression: screen(&mut p)
 Settings   changes apply after restarting robotou
 / Search settings · [ ] Sections
 › Appearance and language │  Appearance and language                                                                                       █
-  Keys                    │  language               ‹ auto › (default)            Language of robotou's text: auto, en, zh-CN, ja          █
+  Keys                    │  language               ‹ auto › (default)            Language of robotou's text: auto, en, zh-CN              █
   Agent                   │  hints                  ‹ smart › (default)           Key hints row: smart (learns), always or off             █
   Files                   │  scrollbars             ‹ auto › (default)            Vertical scrollbars when content does not fit: auto or o…│
   Terminal                │  tooltips               [x] on (default)              Tooltips when the pointer rests on a button, tab or stat…│

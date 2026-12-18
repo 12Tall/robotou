@@ -921,33 +921,24 @@ fn addon_toggle_persists_live_enable_and_restart_deferred_disable() {
 #[cfg(feature = "mail")]
 #[test]
 fn addon_descriptor_label_and_deferred_disable_notice_are_localized() {
-    for (lang, label, notice) in [
-        (
-            robotou_core::i18n::Lang::ZhCn,
-            "邮件",
-            "当前运行的窗格和服务保持不变",
-        ),
-        (
-            robotou_core::i18n::Lang::Ja,
-            "メール",
-            "実行中のペインとサービスは変更されません",
-        ),
-    ] {
-        robotou_core::i18n::with_lang(lang, || {
-            let dir = TempDir::new().unwrap();
-            fs::write(
-                dir.path().join("config.toml"),
-                "[addons.mail]\nenabled = true\n",
-            )
-            .unwrap();
-            let mut pane = SettingsPane::with_dir(Some(dir.path().into()));
-            assert!(pane.form.select("addons.mail.enabled"));
-            pane.handle_key(KeyEvent::from(KeyCode::Enter), &mut Ctx::new());
-            assert!(pane.message.contains(label), "{}", pane.message);
-            assert!(pane.message.contains(notice), "{}", pane.message);
-            assert!(!pane.message.contains("Mail"), "{}", pane.message);
-        });
-    }
+    robotou_core::i18n::with_lang(robotou_core::i18n::Lang::ZhCn, || {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("config.toml"),
+            "[addons.mail]\nenabled = true\n",
+        )
+        .unwrap();
+        let mut pane = SettingsPane::with_dir(Some(dir.path().into()));
+        assert!(pane.form.select("addons.mail.enabled"));
+        pane.handle_key(KeyEvent::from(KeyCode::Enter), &mut Ctx::new());
+        assert!(pane.message.contains("邮件"), "{}", pane.message);
+        assert!(
+            pane.message.contains("当前运行的窗格和服务保持不变"),
+            "{}",
+            pane.message
+        );
+        assert!(!pane.message.contains("Mail"), "{}", pane.message);
+    });
 }
 
 #[test]

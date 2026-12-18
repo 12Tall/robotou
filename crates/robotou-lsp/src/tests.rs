@@ -710,7 +710,6 @@ fn remote_install_status_binds_the_language_in_every_locale() {
     for (lang, expected) in [
         (Lang::En, "installing the python server…"),
         (Lang::ZhCn, "正在安装 python 服务器…"),
-        (Lang::Ja, "python サーバーをインストール中…"),
     ] {
         with_lang(lang, || {
             let root = project(&format!("remote-install-status-{}", lang.code()));

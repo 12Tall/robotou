@@ -533,7 +533,7 @@ fn ssh_error_chrome_is_localized_with_matching_parameters() {
         out.sort_unstable();
         out
     }
-    for lang in [crate::i18n::Lang::ZhCn, crate::i18n::Lang::Ja] {
+    for &lang in &crate::i18n::Lang::ALL[1..] {
         let catalog = crate::i18n::catalog(lang);
         for key in chrome() {
             let translated = catalog

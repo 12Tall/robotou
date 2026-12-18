@@ -1131,19 +1131,20 @@ enabled = false
 
 ### Language
 
-robotou's own text can be shown in English, Simplified Chinese (简体中文) or Japanese (日本語):
+robotou's own text can be shown in English or Simplified Chinese (简体中文):
 
 ```toml
 [ui]
-language = "auto"   # auto (default): the system's; or "en", "zh-CN", "ja"
+language = "auto"   # auto (default): the system's; or "en", "zh-CN"
 hints = "smart"     # the key hints row: smart (default, learns), always or off
 tooltips = true     # tooltips when the pointer rests on a button, tab or status item
 scrollbars = "auto" # vertical bars when content does not fit; "off" hides them
 ```
 
 `auto` takes the language from `LC_ALL`, `LC_MESSAGES` or `LANG` (the first that is set), else
-from the system's own setting (Windows). Any other language falls back to English. The
-setting is read at startup, so it takes effect after you restart robotou.
+from the system's own setting (Windows). Unsupported system languages and older configurations
+that specify `ja`, `jp` or `ja-JP` use English. This does not rewrite your configuration.
+Changes take effect after you restart robotou.
 
 The following are translated:
 - the status bar's items and the name of what is open
@@ -1980,7 +1981,7 @@ only when you explicitly press **W** (Shift+W) or choose **Open Web Mail** from 
 right-click menu in the unlocked account tree, message list or reader. It opens a local
 app-mode window with Chromium, Edge, Chrome or Brave when available; otherwise it uses
 the system browser or keeps the terminal Mail box. This is a loopback Web application, not a native WebView2 host. It uses the language
-resolved from `[ui] language` (`en`, `zh-CN`, `ja` or `auto`), including controls, status and error
+resolved from `[ui] language` (`en`, `zh-CN` or `auto`), including controls, status and error
 text, Agent chrome and locale-specific dates. Message subjects and bodies, names, addresses,
 attachments and custom folder names remain unchanged.
 

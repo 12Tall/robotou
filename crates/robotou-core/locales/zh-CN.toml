@@ -625,7 +625,7 @@
 "Keep shells running after robotou quits" = "robotou 退出后保持 shell 运行"
 "Key hints row: smart (learns), always or off" = "按键提示行：smart（会学习）、always 或 off"
 "Key preset: jetbrains (default) or vscode" = "按键方案：jetbrains（默认）或 vscode"
-"Language of robotou's text: auto, en, zh-CN, ja" = "robotou 界面文字的语言：auto、en、zh-CN、ja"
+"Language of robotou's text: auto, en, zh-CN" = "robotou 界面文字的语言：auto、en、zh-CN"
 "Language server on" = "启用语言服务器"
 "Language server: click shows its state" = "语言服务器：点击显示其状态"
 "language servers do not run on Windows hosts yet" = "Windows 主机暂不支持语言服务器"
