@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,6 +37,8 @@ const PENDING_LIMIT: usize = 4 << 20;
 const STUCK_CLIENT: Duration = Duration::from_secs(30);
 /// A kept process left without its client is ended after this long.
 pub const KEPT_PROCESS_IDLE: Duration = Duration::from_secs(2 * 60 * 60);
+/// Maximum queued writes ahead of a session's PTY writer.
+const SESSION_WRITE_QUEUE_CAP: usize = 4096;
 
 /// The default shell: `$SHELL` (else `/bin/sh`) on Unix. Windows prefers an available pwsh,
 /// then keeps the historical COMSPEC / Windows PowerShell fallback.
@@ -166,7 +168,7 @@ struct AttachmentInput {
 
 struct SessionInput {
     attachments: HashMap<u64, AttachmentInput>,
-    queue: Sender<SessionWrite>,
+    queue: SyncSender<SessionWrite>,
 }
 
 enum SessionWrite {
@@ -189,12 +191,12 @@ enum SessionWrite {
 }
 
 fn enqueue_terminal_data(
-    queue: &Sender<SessionWrite>,
+    queue: &SyncSender<SessionWrite>,
     attachment: u64,
     bytes: &[u8],
     credit: &Sender<u32>,
 ) {
-    let _ = queue.send(SessionWrite::Attachment {
+    let _ = queue.try_send(SessionWrite::Attachment {
         attachment,
         bytes: bytes.to_vec(),
         credit: credit.clone(),
@@ -376,7 +378,7 @@ struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = lock(&self.input).queue.send(SessionWrite::Stop);
+        let _ = lock(&self.input).queue.try_send(SessionWrite::Stop);
     }
 }
 
@@ -445,7 +447,7 @@ impl Session {
             subscribers: Vec::new(),
             watchers: HashMap::new(),
         }));
-        let (queue, writes) = channel();
+        let (queue, writes) = sync_channel(SESSION_WRITE_QUEUE_CAP);
         let input = Arc::new(Mutex::new(SessionInput {
             attachments: HashMap::new(),
             queue,
@@ -476,7 +478,7 @@ impl Session {
 
     fn write_reply(&self, bytes: &[u8]) {
         let queue = lock(&self.input).queue.clone();
-        let _ = queue.send(SessionWrite::Reply(bytes.to_vec()));
+        let _ = queue.try_send(SessionWrite::Reply(bytes.to_vec()));
     }
 
     fn probe(
@@ -490,7 +492,7 @@ impl Session {
         let queue = lock(&self.input).queue.clone();
         let (verdict, answer) = channel();
         queue
-            .send(SessionWrite::Probe {
+            .try_send(SessionWrite::Probe {
                 attachment,
                 written_bytes,
                 foreign_sequence,
@@ -498,7 +500,14 @@ impl Session {
                 bytes: bytes.to_vec(),
                 verdict,
             })
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "session writer ended"))?;
+            .map_err(|error| match error {
+                TrySendError::Full(_) => {
+                    io::Error::new(io::ErrorKind::WouldBlock, "session writer queue is full")
+                }
+                TrySendError::Disconnected(_) => {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "session writer ended")
+                }
+            })?;
         Ok(answer)
     }
 
@@ -2880,7 +2889,7 @@ mod tests {
     }
 
     type WriterFixture = (
-        Sender<SessionWrite>,
+        SyncSender<SessionWrite>,
         Arc<StdMutex<Vec<u8>>>,
         Arc<(StdMutex<bool>, Condvar)>,
     );
@@ -2892,7 +2901,7 @@ mod tests {
     fn writer_fixture_with_attachments(block_first: bool, count: usize) -> WriterFixture {
         let bytes = Arc::new(StdMutex::new(Vec::new()));
         let gate = Arc::new((StdMutex::new(!block_first), Condvar::new()));
-        let (queue, writes) = channel();
+        let (queue, writes) = sync_channel(SESSION_WRITE_QUEUE_CAP);
         let attachments = (0..count)
             .map(|index| (7 + index as u64, AttachmentInput::default()))
             .collect();
@@ -3074,6 +3083,33 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(&*bytes.lock().unwrap(), b"userreply");
+    }
+
+    #[test]
+    fn session_write_queue_is_bounded_when_writer_blocks() {
+        let (queue, bytes, gate) = writer_fixture(true);
+        let (credit, _credits) = channel::<u32>();
+        enqueue_terminal_data(&queue, 7, b"first", &credit);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(bytes.lock().unwrap().is_empty());
+
+        for _ in 0..(SESSION_WRITE_QUEUE_CAP + 32) {
+            enqueue_terminal_data(&queue, 7, b"x", &credit);
+        }
+        assert!(matches!(
+            queue.try_send(SessionWrite::Reply(b"overflow".to_vec())),
+            Err(TrySendError::Full(_))
+        ));
+
+        let (open, changed) = &*gate;
+        *open.lock().unwrap() = true;
+        changed.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while bytes.lock().unwrap().len() < 5 + SESSION_WRITE_QUEUE_CAP && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(bytes.lock().unwrap().len(), 5 + SESSION_WRITE_QUEUE_CAP);
     }
 
     #[test]
