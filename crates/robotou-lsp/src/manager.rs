@@ -7,6 +7,8 @@
 //! arrive through the client's reader thread and are read in [`LspManager::poll`].
 
 use std::borrow::Cow;
+pub mod recommend;
+
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -215,6 +217,7 @@ pub struct LspManager {
     deferred: HashSet<Key>,
     /// The latest connection recovery notification.
     remote_recovery: u64,
+    install_epoch: u64,
     /// The root of a remote workspace's cache and how its servers start (on the host): files
     /// under it belong to that root and its servers.
     remote: Option<(PathBuf, Arc<Mutex<Spawner>>, Option<RemoteInstaller>)>,
@@ -258,6 +261,7 @@ impl LspManager {
             remote_states: HashMap::new(),
             deferred: HashSet::new(),
             remote_recovery: 0,
+            install_epoch: 0,
             remote: None,
             out: Vec::new(),
         }
@@ -438,7 +442,7 @@ impl LspManager {
                 let _ = tx.send(result);
             });
         } else {
-            let Some(data) = robotou_core::config::data_dir() else {
+            let Ok(data) = crate::install::host_root() else {
                 self.out.push(LspReply::Error {
                     message: t!("no data folder for language servers"),
                 });
@@ -504,13 +508,7 @@ impl LspManager {
             });
             return Ok(());
         }
-        let data = robotou_core::config::data_dir()
-            .ok_or_else(|| io::Error::other(t!("no data folder for language servers")))?;
-        let dir = crate::install::install_dir(&data, spec);
-        if dir.exists() {
-            std::fs::remove_dir_all(dir)?;
-        }
-        Ok(())
+        crate::install::uninstall(spec)
     }
 
     fn poll_installations(&mut self) {
@@ -597,7 +595,12 @@ impl LspManager {
 
     /// Every configured language and the state of its default server.
     pub fn catalog(&self) -> Vec<(String, Vec<String>, CatalogState)> {
-        self.catalog_in(robotou_core::config::data_dir().as_deref())
+        let root = if self.remote.is_none() {
+            crate::install::host_root().ok()
+        } else {
+            None
+        };
+        self.catalog_in(root.as_deref())
     }
 
     /// [`Self::catalog`], with servers installed by robotou looked for under `data`.
@@ -627,7 +630,10 @@ impl LspManager {
                         .unwrap_or(CatalogState::Unchecked)
                 } else if data.is_some_and(|data| {
                     crate::install::spec(language).is_some_and(|spec| {
-                        crate::install::installed_executable(data, spec).is_file()
+                        crate::install::managed_executable(data, spec)
+                            .ok()
+                            .flatten()
+                            .is_some()
                     })
                 }) {
                     CatalogState::Installed
@@ -698,6 +704,7 @@ impl LspManager {
     }
 
     fn reset_install_target(&mut self) {
+        self.install_epoch = self.install_epoch.wrapping_add(1);
         // Drop the receivers too. A late success must not start clients on the next host.
         for (_, install) in self.installing.drain() {
             install.cancel.store(true, Ordering::Relaxed);
@@ -934,7 +941,7 @@ impl LspManager {
         });
         if !server.command_overridden && remote.is_none() {
             if let (Some(data), Some(spec)) = (
-                robotou_core::config::data_dir(),
+                crate::install::host_root().ok(),
                 crate::install::spec(&language),
             ) {
                 if let Some(program) =

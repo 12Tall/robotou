@@ -18,11 +18,11 @@ ureq.workspace = true
 sha2.workspace = true
 flate2.workspace = true
 zip.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 # This crate itself, for the tests in `tests/`.
 robotou-lsp = { path = ".", features = ["testing"] }
-tempfile.workspace = true
 
 [features]
 # Fake language server for tests of this crate and of the app.

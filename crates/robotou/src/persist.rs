@@ -886,7 +886,14 @@ fn restore_parts(mut file: SessionFile) -> Restored {
     }
     let mut panes: HashMap<PaneId, Box<dyn Pane>> = HashMap::new();
     for record in &records {
-        panes.insert(record.id, make_pane(&record.kind, &record.state));
+        let pane = if crate::addons::canonical_kind(record.kind.clone())
+            == crate::addons::canonical_kind(PaneKind::Otp)
+        {
+            crate::panes::retired_otp_tile(&record.state)
+        } else {
+            make_pane(&record.kind, &record.state)
+        };
+        panes.insert(record.id, pane);
     }
 
     let docks = DockPanes {

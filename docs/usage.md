@@ -103,6 +103,12 @@ again closes it, and what it showed is kept for the next time (`launcher toggle 
 first. DB and Mail open their boxes the same way (see [SQL](#sql-sqlite) and [Mail](#mail)). When the row is narrow, the launchers keep only
 their symbols, from the right; then the panel words at the right shrink to their first letter.
 
+In the Settings overview, click a section on the left or press `[` / `]` to jump
+between sections. The sidebar collapses on narrow screens. Press `/` and type a
+setting name, dotted key (such as `addons.otp.enabled`), or words from a section or
+description. Search uses names and descriptions, not values. Use ↑/↓ or Tab/Shift+Tab
+to cycle through matches, Enter to select without editing, or Esc to go back.
+
 robotou starts with one tab, the code tab, and shows no tab strip then. A session that has more
 tabs shows them after the launchers, numbered; when they do not fit, the ones other than the
 active one shrink to their numbers. Older sessions' web, OTP and settings tabs are left out.
@@ -1389,6 +1395,25 @@ it.
 
 ## Language servers
 
+**Installation folder.** Under Settings → Language servers, set the absolute
+installation root, or edit the user profile on the machine running the tools:
+
+```toml
+[lsp]
+install_root = '/srv/my-tools/lsp' # Windows example: 'D:\My tools\lsp'
+```
+
+Restart the app or the host's robotou server after changing it. SSH uses
+the remote user's profile, never the client's directory or a project file.
+Empty or unset keeps the existing `<data_dir>/lsp`. Choose a dedicated local
+directory you own. PATH and explicit commands take precedence. Existing
+installations aren't moved; switching back restores discovery. Upgraded
+hosts check ownership of custom installations before use or removal.
+Older unmarked installs in the default directory remain discoverable;
+inspect and move those aside manually before replacing them.
+Old servers retain their default path until upgraded.
+
+
 The language is detected from the extension, then names such as `Dockerfile`, `Makefile`,
 `CMakeLists.txt` and `.bashrc`, then a `#!` line, then an Emacs or Vim modeline near the start or
 end. Unknown files stay plain text. The detected language is shown in the status bar and is sent as
@@ -1449,6 +1474,15 @@ failure and suggests either installing the language server manually or upgrading
 copy/download fallback remains available. Do not upgrade unconditionally just to retry discovery:
 an upgrade stops the hosted robotou server and terminates terminals it is hosting (kept jobs
 continue), so first distinguish an old-server capability error from a missing-tool error.
+
+When a workspace opens, robotou checks up to 4096 entries in the background.
+It uses names such as `pyproject.toml`, `go.mod` and source file extensions, not
+source contents. It looks for tools on the execution host, never using the local
+PATH to guess what is installed over SSH. Run `lsp recommend` to review the
+missing packages and approve them together, or `lsp scan` to refresh after
+adding files. The scan itself never installs anything, even with `always`.
+Per-file installation policy is unchanged. Disabled languages, custom commands,
+manual-only installers and `never` are respected. Cancel leaves the project alone.
 
 `lsp` names the target and lists every default and its state. A language not yet checked on a
 remote host is marked as such, not inferred from this computer. `lsp install <language>`, `lsp uninstall <language>`,
@@ -1805,11 +1839,28 @@ Restored SQL panes stay disconnected until `sql connect`, and never replay saved
 placeholder sessions automatically upgrade to the real pane. Drafts may contain sensitive literals;
 treat session files accordingly.
 
+## Personal tasks
+
+Open `/todo` (or `todo.open`) to enable the optional built-in add-on.
+It is separate from the example that scans code comments. Press n, type a
+title and Enter. Optional fields use `Title | YYYY-MM-DD | priority | tags`,
+for example `Book tickets | 2027-01-04 | 1 | #trip #home`. Leave a field
+blank to skip it. Priority 1 is highest; 2 is the default. The date uses
+the local calendar. If this build includes Calendar and both add-ons are
+enabled, Calendar shows open tasks with due dates as read-only entries.
+
+1–4 select open, today, overdue and completed. ↑/↓ select a task, Space
+toggles completion, e edits, x then y deletes, Esc cancels, r reloads.
+Changes from another session are not overwritten by stale edits. The
+profile's `todo/local.sqlite3` is local and not encrypted. Disable in
+Settings → Add-ons without deleting data.
+
 ## 2FA codes (OTP box)
 
-OTP is a trusted bundled add-on, enabled by default. Set `enabled = false` in
-`[addons.otp]` and restart to disable it without deleting the vault. Enabling it
-from the launcher takes effect immediately. The live OTP box follows workspace
+OTP is a trusted bundled add-on, enabled by default. Switching it off in Settings
+closes the OTP box immediately without deleting the vault or locking Mail. Re-enabling it
+requires OTP authentication again. For manual edits, set `enabled = false` in
+`[addons.otp]` and restart. Enabling it from the launcher takes effect immediately. The live OTP box follows workspace
 switches; unlocked codes and passphrases are not saved in session files.
 
 The **⚷ OTP** launcher of the top row (or `otp` in the palette) opens a box with two-factor codes: TOTP (SHA1, SHA256 or
@@ -1843,10 +1894,24 @@ imports it with the same passphrase (import, choosing an Ente Auth encrypted exp
 | `v` / `e` | View / edit the selected entry's password-gated note |
 | `/` | Filter by name or group (Esc clears) |
 | `a` | Add one `otpauth://` URI (paste it) |
+| `s` | Select one OTP QR code on the local screen |
 | `i` | Import a file |
 | `d` | Delete, after `y` |
 | `n` | Next code of a counter (HOTP) entry |
 | `L` | Lock |
+
+**Scan a QR code.** Unlock OTP and press `s`, then drag around one visible QR code,
+including its white border. Check the account label: `y` adds that code, `n` skips it,
+and Esc stops without adding the remaining entries. Each accepted entry is saved
+immediately. For Google Authenticator migration codes, press Enter between entries to
+review the next account. Select each QR separately. Other URLs are not opened. Duplicate entries are not added.
+
+Screen capture runs locally, not on a remote workspace. The selection expires after
+45 seconds. robotou does not copy the image to the clipboard, save it or upload it.
+Windows uses the built-in Windows PowerShell and Windows Forms. Linux needs
+`/usr/bin/maim` for X11 or `/usr/bin/slurp` and `/usr/bin/grim` on a compatible
+Wayland compositor. For an SSH terminal, an unsupported compositor or blocked
+desktop permissions, use `a` to paste a setup URI instead.
 
 The selected-entry action row always shows **Edit groups (t)** and can be clicked, so group editing
 does not depend on the bottom hint bar. The editor keeps the entry's existing groups as structured
@@ -2093,7 +2158,35 @@ The browser does not run JavaScript, and its cookies are in-memory only.
 Agent web tools do not share browser cookies. Restored POST history entries are fetched using
 GET, without saved form data.
 
+## Local calendar
+
+Use `/calendar` (or `calendar.open`) to enable the optional local add-on. 1–4 show
+month, Monday-based week, day and the next 30 days as lists. Use ←/→ for
+adjacent periods, t for today, ↑/↓ to select, n to add, e to edit and x then
+y to delete. Edit/delete apply to the entire recurring series. Esc cancels.
+
+Enter `2027-01-04 09:30 +09:00 | Planning | weekly | 15 | 10:15`. The start
+and title are required. Omit the offset to use the local offset at that instant.
+The optional fifth field is the exclusive end, in the same offset. Use HH:MM
+for a later time that day or specify the date too, e.g.
+`2027-01-04 23:30 +09:00 | Review | once | | 2027-01-05 01:00`.
+Old entries and omitted ends default to 60 minutes. Editing shows the end.
+Daily, weekly and monthly series allow durations up to 1, 7 and 28 days.
+Events retain that **fixed UTC offset**; repeats do not track DST rules. Use
+once, daily, weekly or monthly (missing days are skipped). The optional
+reminder is 0–1439 minutes before start; notifications run while enabled and
+robotou is running. Events are local, not connected to Outlook.
+When Todo is enabled its open due tasks appear read-only. Press r to refresh.
+The profile's `calendar/local.sqlite3` is local, not encrypted; turning the add-on
+off does not delete it.
+
 ## Plugins
+
+Use `plugin builtin` to choose a bundled add-on such as OTP and jump to its switch in Settings.
+`plugin list` shows the current runtime state separately from external plugins. Enabling a bundled
+add-on takes effect immediately. Switching OTP off in Settings closes it immediately;
+Mail stays active until restart to preserve drafts. Neither switch deletes private data.
+The external `plugin enable` and `plugin disable` commands do not manage bundled add-ons.
 
 A plugin is a program robotou starts and talks to: it adds commands, can show text, ask you to
 pick, read and change the workspace's files, run programs there, hear events and give the agent

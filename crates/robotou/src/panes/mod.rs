@@ -103,6 +103,17 @@ fn make_addon_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane
     unavailable_addon(kind, state)
 }
 
+/// OTP is a single ephemeral box. A legacy session may also refer to the
+/// panel in a normal tab. Keep that layout and record, never a second vault.
+pub(crate) fn retired_otp_tile(state: &Value) -> Box<dyn robotou_core::Pane> {
+    Box::new(PlaceholderPane::unavailable_addon(
+        crate::addons::canonical_kind(PaneKind::Otp),
+        "OTP",
+        vec![t!("Open OTP from the launcher.")],
+        state,
+    ))
+}
+
 fn unavailable_addon(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> {
     let PaneKind::Addon { addon, view } = kind else {
         unreachable!("add-on placeholder kind")

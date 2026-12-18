@@ -7123,6 +7123,79 @@ fn the_mail_box_screen() {
 }
 
 #[test]
+fn otp_legacy_tile_cannot_keep_codes_visible_after_disable() {
+    let (_dir, mut source, _path) = app_with_synthetic_otp();
+    let otp = source.focused_id();
+    let base = App::new_default();
+    let tile = base.focused_id();
+    let mut session = base.capture();
+    let record = session.panes.iter_mut().find(|p| p.id == tile).unwrap();
+    record.kind = PaneKind::Otp;
+    record.state = serde_json::Value::Null;
+    let mut restored = App::from_session(session, "legacy-otp", Keymap::defaults());
+    assert_eq!(restored.focused_id(), tile);
+    assert!(!restored.boxes.contains_key(&Launcher::Otp));
+    assert_eq!(
+        restored.panes[&tile].kind(),
+        crate::addons::canonical_kind(PaneKind::Otp)
+    );
+    assert!(screen(&mut restored).contains("Open OTP from the launcher."));
+    // Stand in for an already unlocked legacy tile without opening a real vault.
+    restored
+        .panes
+        .insert(tile, source.panes.remove(&otp).unwrap());
+    assert!(screen(&mut restored).contains("Example (alice)"));
+    restored
+        .execute(
+            "addons.configure",
+            vec!["[addons.otp]\nenabled = false\n".into()],
+        )
+        .unwrap();
+    assert!(!screen(&mut restored).contains("Example (alice)"));
+    assert_ne!(restored.panes[&tile].kind(), PaneKind::Otp);
+    restored
+        .execute(
+            "addons.configure",
+            vec!["[addons.otp]\nenabled = true\n".into()],
+        )
+        .unwrap();
+    assert_ne!(restored.panes[&tile].kind(), PaneKind::Otp);
+    restored.execute("otp.open", vec![]).unwrap();
+    assert_ne!(restored.focused_id(), tile);
+    assert_eq!(restored.focused_kind(), PaneKind::Otp);
+}
+
+#[test]
+fn otp_live_disable_drops_open_codes_without_touching_the_vault_or_mail() {
+    let (_dir, mut app, path) = app_with_synthetic_otp();
+    let before = std::fs::read(&path).unwrap();
+    let mail = crate::addons::is_enabled("mail");
+    let otp = app.focused_id();
+    app.execute(
+        "addons.configure",
+        vec!["[addons.otp]\nenabled = false\n".into()],
+    )
+    .unwrap();
+    assert!(!crate::addons::is_enabled("otp"));
+    assert_eq!(crate::addons::is_enabled("mail"), mail);
+    assert_ne!(app.modal, Some(Launcher::Otp));
+    assert!(!app.panes.contains_key(&otp));
+    assert!(!app.boxes.contains_key(&Launcher::Otp));
+    assert!(!screen(&mut app).contains("Example (alice)"));
+    app.execute("otp.open", vec![]).unwrap();
+    assert!(matches!(app.mode, Mode::Confirm(_)));
+    assert!(!app.boxes.contains_key(&Launcher::Otp));
+    app.mode = Mode::Normal;
+    app.execute(
+        "addons.configure",
+        vec!["[addons.otp]\nenabled = true\n".into()],
+    )
+    .unwrap();
+    assert!(crate::addons::is_enabled("otp"));
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+#[test]
 fn otp_addon_disabled_is_inert_and_enabling_restores_the_legacy_pane() {
     crate::addons::set_runtime_enabled("otp", false).unwrap();
     let mut app = App::new_default();

@@ -126,7 +126,7 @@ fn pending_remote_restore_does_not_offer_or_change_local_language_servers() {
     });
     assert_eq!(app.lsp_install_questions.len(), 1);
     assert!(matches!(app.mode, Mode::Normal));
-    for command in ["install", "uninstall"] {
+    for command in ["install", "uninstall", "scan", "recommend"] {
         let err = app
             .lsp_command(&[command.into(), "python".into()])
             .unwrap_err();

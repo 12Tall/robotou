@@ -158,13 +158,15 @@ fn rewrite(value: Value, pairs: &[Pair<'_>]) -> Value {
     }
 }
 
-// Unix paths in the fixtures; the mapping code itself is the same everywhere.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
+    // Only the UriMap fixtures require a Unix client cache path.
+    #[cfg(unix)]
     use serde_json::json;
 
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn uris_and_root_paths_are_swapped_both_ways_and_nothing_else() {
         let map = UriMap::new(Path::new("/cache/dev/home/deb/my p"), "/home/deb/my p").unwrap();
@@ -193,6 +195,7 @@ mod tests {
         assert_eq!(map.to_local(remote), local);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_windows_host_root_is_sent_with_its_drive_and_taken_back_in_any_spelling() {
         let map = UriMap::new(Path::new("/cache/w/C:/work/p"), "/C:/work/p").unwrap();

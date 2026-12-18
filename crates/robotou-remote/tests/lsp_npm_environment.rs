@@ -68,7 +68,8 @@ assert len(args) == 6, args
 assert args[:4] == ['install', '--no-audit', '--no-fund', '--prefix'], args
 assert args[5] == 'bash-language-server@5.4.3', args
 stage = pathlib.Path(args[4])
-final = pathlib.Path(os.environ['XDG_DATA_HOME']) / 'robotou/lsp/bash-language-server/5.4.3'
+base = fixture / 'custom tools' if (fixture / 'config/robotou/config.toml').exists() else pathlib.Path(os.environ['XDG_DATA_HOME']) / 'robotou/lsp'
+final = base / 'bash-language-server/5.4.3'
 assert stage.is_absolute() and stage.parent == final.parent and stage != final
 assert not final.exists(), 'installation must be staged, not written into the final root'
 target = stage / os.environ['LSP_FIXTURE_TARGET']
@@ -161,6 +162,20 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
 
 #[test]
 fn fnm_default_installs_and_reopens_over_the_server_with_no_path_node() {
+    exercise(false, false);
+}
+
+#[test]
+fn custom_lsp_root_is_used_for_install_reopen_launch_and_uninstall() {
+    exercise(true, false);
+}
+
+#[test]
+fn linked_default_root_preserves_legacy_discovery() {
+    exercise(false, true);
+}
+
+fn exercise(custom: bool, linked: bool) {
     assert!(
         Path::new("/usr/bin/python3").is_file(),
         "fixture needs system Python"
@@ -223,7 +238,33 @@ fn fnm_default_installs_and_reopens_over_the_server_with_no_path_node() {
     let home_before = snapshot(&root.join(HOME));
     let runtime_before = snapshot(&installation);
 
+    if custom {
+        fs::create_dir_all(root.join("config/robotou")).unwrap();
+        fs::write(
+            root.join("config/robotou/config.toml"),
+            format!(
+                "[lsp]\ninstall_root = '{}'\n",
+                root.join("custom tools").display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("workspace/config.toml"),
+            "[lsp]\ninstall_root = '/workspace-override'",
+        )
+        .unwrap();
+    }
+    if linked {
+        fs::create_dir_all(root.join(DATA).join("robotou")).unwrap();
+        let external = root.join("other disk");
+        fs::create_dir(&external).unwrap();
+        symlink(external, root.join(DATA).join("robotou/lsp")).unwrap();
+    }
     run_child(root, "install");
+    if linked {
+        let dir = install::install_dir(&root.join("other disk"), install::spec("bash").unwrap());
+        fs::remove_file(dir.join(".robotou-installed-v1")).unwrap();
+    }
     let installed_before = snapshot(&root.join(DATA));
     assert_eq!(snapshot(&root.join(HOME)), home_before);
     assert_eq!(snapshot(&installation), runtime_before);
@@ -376,6 +417,31 @@ fn npm_environment_fixture_child() {
     let info = client.info().unwrap();
     assert_eq!(Path::new(&info.data_dir), data);
     assert_eq!(Path::new(&info.home), root.join(HOME));
+    if phase == "install"
+        && !root.join("config/robotou/config.toml").exists()
+        && !data.join("lsp").is_symlink()
+    {
+        use robotou_server::proto::Op;
+        let downloads = data.join("lsp/.downloads");
+        fs::create_dir_all(&downloads).unwrap();
+        let asset =
+            install::release_asset(install::spec("rust").unwrap(), &Platform::current()).unwrap();
+        let name = asset.url.rsplit('/').next().unwrap();
+        let token = "a".repeat(32);
+        let source = downloads.join(format!("{name}-{token}.part"));
+        fs::write(&source, b"truncated").unwrap();
+        let submit = |token: String| {
+            client.request(Op::LspInstall {
+                language: "rust".into(),
+                token,
+                source: Some(source.to_string_lossy().into_owned()),
+            })
+        };
+        assert!(submit("b".repeat(32)).is_err());
+        assert!(source.exists(), "unrelated file must be retained");
+        assert!(submit(token).is_err());
+        assert!(!source.exists(), "failed owned upload must be discarded");
+    }
     let workspace = root.join("workspace");
     let workspace = workspace.to_str().unwrap();
     // Observe the daemon's actual environment, not just the installer's discovery helper.
@@ -396,13 +462,31 @@ fn npm_environment_fixture_child() {
     assert!(missing.stdout.is_empty());
     let spec = install::spec("bash").unwrap();
     assert_eq!(spec.version, "5.4.3");
-    let final_dir = install::install_dir(&data, spec);
+    let custom = root.join("config/robotou/config.toml").exists();
+    let base = if custom {
+        root.join("custom tools")
+    } else {
+        data.join("lsp")
+    };
+    assert_eq!(info.lsp_root.as_deref(), base.to_str());
+    let final_dir = install::install_dir(&base, spec);
     let executable = final_dir.join(install::executable_relative(spec, &Platform::current()));
     if phase == "install" {
         assert!(!final_dir.exists());
+        let stale = final_dir.with_extension(format!("part-{}-1", std::process::id()));
+        if custom {
+            fs::create_dir_all(&stale).unwrap();
+            fs::write(stale.join("keep"), b"existing").unwrap();
+        }
         let installed = install_on_host(&link, "bash", &AtomicBool::new(false))
             .expect("server-backed Bash installation must discover the existing fnm default");
         assert_eq!(Path::new(&installed), final_dir);
+        if custom {
+            assert_eq!(fs::read(stale.join("keep")).unwrap(), b"existing");
+            // Move only the fixture out of the way before checking for
+            // any new staging debris left by the installer.
+            fs::rename(&stale, root.join("preserved-stale-directory")).unwrap();
+        }
     } else {
         assert!(std::env::var_os("FNM_DIR").is_none());
         assert!(!root.join(FNM).join("aliases/default").exists());
@@ -468,7 +552,10 @@ fn npm_environment_fixture_child() {
         handshake(server_process::start_on_host(&link, &argv, workspace, false).unwrap());
     assert_eq!(evidence["args"], json!(ARGS));
     assert_eq!(evidence["node"], json!(node));
-    assert_eq!(evidence["script"], json!(final_dir.join(TARGET)));
+    assert_eq!(
+        evidence["script"],
+        json!(final_dir.join(TARGET).canonicalize().unwrap())
+    );
     assert_eq!(evidence["home"], json!(root.join(HOME)));
     assert_eq!(evidence["cwd"], workspace);
     assert_eq!(evidence["preserved"], PRESERVED);
@@ -478,6 +565,25 @@ fn npm_environment_fixture_child() {
         .ends_with(root.join("minimal").to_str().unwrap()));
     if phase == "reopen" {
         assert!(evidence["fnm"].is_null());
+        if base.is_symlink() {
+            assert!(robotou_remote::lsp_install::uninstall_on_host(&link, "bash").is_err());
+            assert!(executable.is_file());
+        }
+        if custom {
+            assert!(base.join(".locks/bash-language-server").exists());
+            assert!(!data.join("lsp").exists());
+            robotou_remote::lsp_install::uninstall_on_host(&link, "bash").unwrap();
+            assert!(!final_dir.exists());
+            assert!(
+                resolve_on_host(&link, workspace, "bash", "bash-language-server", true)
+                    .unwrap()
+                    .is_none()
+            );
+            fs::create_dir_all(&final_dir).unwrap();
+            fs::write(final_dir.join("mine"), "keep").unwrap();
+            assert!(robotou_remote::lsp_install::uninstall_on_host(&link, "bash").is_err());
+            assert!(final_dir.join("mine").exists());
+        }
     }
     assert_eq!(
         std::env::vars_os().collect::<BTreeMap<_, _>>(),

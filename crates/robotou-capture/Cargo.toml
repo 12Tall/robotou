@@ -1,0 +1,12 @@
+[package]
+name = "robotou-capture"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+zeroize = "1"
+png = "0.18"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
