@@ -146,6 +146,7 @@ pub enum Reply {
 }
 
 struct QueuedRequest {
+    reports: Vec<Sender<bool>>,
     request: Request,
     background: bool,
 }
@@ -187,6 +188,7 @@ impl Worker {
             .send(QueuedRequest {
                 request,
                 background: false,
+                reports: vec![],
             })
             .is_ok()
     }
@@ -200,6 +202,7 @@ impl Worker {
             .send(QueuedRequest {
                 request,
                 background: true,
+                reports: vec![],
             })
             .is_ok()
     }
@@ -461,28 +464,36 @@ impl State {
     }
 }
 
-fn push_background(queue: &mut VecDeque<Request>, request: Request) {
-    match &request {
-        Request::Folders => {
-            if queue.iter().any(|r| matches!(r, Request::Folders)) {
-                return;
-            }
-        }
-        Request::List { folder, count } => {
-            if let Some(existing) = queue.iter_mut().find_map(|r| match r {
+fn push_background(queue: &mut VecDeque<QueuedRequest>, mut item: QueuedRequest) {
+    for existing in queue.iter_mut() {
+        match (&mut existing.request, &item.request) {
+            (Request::Folders, Request::Folders) => {}
+            (
+                Request::List { folder, count },
                 Request::List {
-                    folder: f,
-                    count: c,
-                } if f == folder => Some(c),
-                _ => None,
-            }) {
-                *existing = *count;
-                return;
-            }
+                    folder: other,
+                    count: next,
+                },
+            ) if folder == other => *count = *next,
+            _ => continue,
         }
-        _ => {}
+        existing.reports.append(&mut item.reports);
+        return;
     }
-    queue.push_back(request);
+    queue.push_back(item);
+}
+
+impl Worker {
+    /// The scheduler sees only success/failure of this exact background request.
+    pub fn track_refresh(&self, folder: String, count: u32) -> Receiver<bool> {
+        let (tx, rx) = channel();
+        let _ = self.tx.send(QueuedRequest {
+            request: Request::List { folder, count },
+            background: true,
+            reports: vec![tx],
+        });
+        rx
+    }
 }
 
 fn run(account: Account, requests: Receiver<QueuedRequest>, replies: Sender<Reply>) {
@@ -491,16 +502,16 @@ fn run(account: Account, requests: Receiver<QueuedRequest>, replies: Sender<Repl
         imap: None,
         replies: replies.clone(),
     };
-    let mut interactive: VecDeque<Request> = VecDeque::new();
-    let mut background: VecDeque<Request> = VecDeque::new();
+    let mut interactive = VecDeque::new();
+    let mut background = VecDeque::new();
     loop {
         if interactive.is_empty() && background.is_empty() {
             match requests.recv() {
                 Ok(item) => {
                     if item.background {
-                        push_background(&mut background, item.request);
+                        push_background(&mut background, item);
                     } else {
-                        interactive.push_back(item.request);
+                        interactive.push_back(item);
                     }
                 }
                 Err(_) => break,
@@ -508,16 +519,19 @@ fn run(account: Account, requests: Receiver<QueuedRequest>, replies: Sender<Repl
         }
         while let Ok(item) = requests.try_recv() {
             if item.background {
-                push_background(&mut background, item.request);
+                push_background(&mut background, item);
             } else {
-                interactive.push_back(item.request);
+                interactive.push_back(item);
             }
         }
         let next = interactive.pop_front().or_else(|| background.pop_front());
         let Some(request) = next else {
             continue;
         };
-        let reply = state.handle(request);
+        let reply = state.handle(request.request);
+        for report in request.reports {
+            let _ = report.send(matches!(reply, Reply::List { .. }));
+        }
         if replies.send(reply).is_err() {
             break;
         }
@@ -818,14 +832,9 @@ mod tests {
         // While busy, queue duplicate background refreshes followed by an interactive Read.
         worker.send_background(Request::Folders);
         worker.send_background(Request::Folders);
-        worker.send_background(Request::List {
-            folder: "INBOX".into(),
-            count: 10,
-        });
-        worker.send_background(Request::List {
-            folder: "INBOX".into(),
-            count: 50,
-        });
+        let first = worker.track_refresh("INBOX".into(), 10);
+        let second = worker.track_refresh("INBOX".into(), 50);
+        assert!(first.try_recv().is_err());
         worker.send(Request::Read {
             folder: "INBOX".into(),
             uid_validity: None,
@@ -841,6 +850,8 @@ mod tests {
         // 3. Coalesced background Folders (once) and List (once).
         assert!(matches!(worker.recv().unwrap(), Reply::Folders(_)));
         assert!(matches!(worker.recv().unwrap(), Reply::List { .. }));
+        assert!(first.recv().unwrap());
+        assert!(second.recv().unwrap());
     }
 
     fn assert_unknown(reply: Reply) {

@@ -1,12 +1,27 @@
 //! Small, local-only planner add-ons. No external process, workspace path or session payload.
+mod actions;
+mod almanac;
+mod china_schedule;
+mod form;
+mod link;
+mod lunar_years;
+mod month;
+mod picker;
+mod selection;
+mod solar_terms;
+pub use picker::Field;
+use picker::{Pick, Picker};
+mod view;
+mod week;
+
 use anyhow::{ensure, Context, Result};
+use chrono::NaiveDate;
 use ratatui::{
     buffer::Buffer,
-    crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    crossterm::event::{
+        KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    },
     layout::Rect,
-    style::{Color, Modifier, Style},
-    text::Line,
-    widgets::{Paragraph, Widget},
 };
 use robotou_addon_api::{
     AddonDescriptor, AddonId, AddonLifecycle, AddonRegistration, DataRootDescriptor, DataRootId,
@@ -80,14 +95,51 @@ pub fn register<B: Board>(registry: &mut Registry) {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Key(pub i64, pub i64);
+#[derive(Clone, Copy)]
+pub enum Schedule {
+    // Linked records belong to the Todo database, never to Row::key.
+    Due(Option<Key>),
+    Event {
+        start: chrono::NaiveDateTime,
+        last: chrono::NaiveDateTime,
+        all_day: bool,
+        recurring: bool,
+        color: Option<ratatui::style::Color>,
+    },
+}
+
 pub struct Row {
     pub key: Option<Key>,
     pub label: String,
-    pub date: Option<chrono::NaiveDate>,
+    pub date: Option<NaiveDate>,
+    pub schedule: Option<Schedule>,
     pub draft: String,
+}
+pub enum Form {
+    Main,
+    LinkedTask(Option<Key>),
+    Timing,
+    Snooze,
+    Child,
+    Details(Vec<String>),
+    ChildNote,
+}
+impl Form {
+    fn fields<B: Board>(&self) -> &'static [Field] {
+        match self {
+            Self::Details(_) => &[Field::List, Field::Note],
+            Self::ChildNote => &[Field::Note],
+            Self::LinkedTask(_) => crate::todo::Tasks::FIELDS,
+            Self::Timing => &[Field::Due, Field::Clock, Field::Repeat, Field::TaskAlert],
+            Self::Snooze => &[Field::Snooze],
+            _ => B::FIELDS,
+        }
+    }
 }
 pub enum Action {
     Ignore,
+    Jump(NaiveDate),
+    Edit(Form, String),
     Refresh { reset_selection: bool },
 }
 
@@ -98,21 +150,54 @@ pub trait Board: Default + 'static {
     const OPEN: &'static str;
     const COMMAND: &'static str;
     const SCHEMA: &'static str;
-    const HELP: &'static str;
+    const TABS: &'static [&'static str];
+    const CONTROLS: &'static [(KeyCode, &'static str)];
+    const FIELDS: &'static [Field];
+    const BATCH: bool = false;
+    fn completed_view(&self) -> bool {
+        false
+    }
+    fn view(&self) -> usize;
+    fn filter(&mut self) -> Option<&mut String> {
+        None
+    }
+    fn task_anchor(&self) -> Option<NaiveDate> {
+        None
+    }
+    fn grid_date(&self) -> Option<NaiveDate> {
+        None
+    }
+    fn focus_date(&mut self, _date: NaiveDate) {}
     const FORMAT: &'static str;
     fn header(&self) -> String;
     fn rows(&self, db: &Connection, root: &Path) -> Result<Vec<Row>>;
     fn save(&self, db: &Connection, key: Option<Key>, text: &str) -> Result<()>;
+    fn save_form(&self, db: &Connection, key: Option<Key>, text: &str, _: &Form) -> Result<()> {
+        self.save(db, key, text)
+    }
     fn delete(&self, db: &Connection, key: Key) -> Result<()>;
     // Route view and board-specific keys even when storage is unavailable.
     // Only a selected writable row carries a connection for mutations.
     fn action(&mut self, code: KeyCode, selected: Option<(&Connection, Key)>) -> Result<Action>;
-    fn initial(&self, _date: Option<chrono::NaiveDate>) -> String {
+    fn all_day(&self, _date: Option<NaiveDate>) -> Option<String> {
+        None
+    }
+    fn initial(&self, _date: Option<chrono::NaiveDate>, _hour: Option<u32>) -> String {
         String::new()
     }
 }
+#[derive(Debug)]
+struct Stale;
+
+impl std::fmt::Display for Stale {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(tr("Changed elsewhere; reload before editing"))
+    }
+}
+impl std::error::Error for Stale {}
+
 pub fn changed(n: usize) -> Result<()> {
-    ensure!(n == 1, "{}", tr("Changed elsewhere; reload before editing"));
+    ensure!(n == 1, Stale);
     Ok(())
 }
 
@@ -232,6 +317,7 @@ pub fn exercise<B: Board>(suffix: &str) -> Result<()> {
 // Both halves end at a UTF-8 boundary. Neither editing nor scrolling uses
 // byte offsets as screen columns.
 struct Draft {
+    form: Form,
     left: String,
     right: String,
 }
@@ -239,6 +325,7 @@ struct Draft {
 impl Draft {
     fn new(left: String) -> Self {
         Self {
+            form: Form::Main,
             left,
             right: String::new(),
         }
@@ -291,7 +378,11 @@ impl Draft {
 
 enum Mode {
     Browse,
+    Actions(actions::Menu),
     Edit(Option<Key>, Draft),
+    // No original key: a retry must never overwrite or resurrect the source.
+    Conflict(Draft),
+    Filter(Draft),
     Delete(Key),
 }
 struct Planner<B> {
@@ -300,8 +391,15 @@ struct Planner<B> {
     db: Option<Connection>,
     rows: Vec<Row>,
     selected: usize,
+    marked: std::collections::BTreeMap<i64, Key>,
     mode: Mode,
+    sync_panel: Option<crate::calendar::SyncPanel>,
+    typing_value: bool,
+    picker: Option<Picker>,
     message: String,
+    grid: Vec<view::Day>,
+    slot: Option<week::Slot>,
+    hits: Vec<(Rect, view::Hit)>,
 }
 impl<B: Board> Planner<B> {
     fn new(root: Option<PathBuf>) -> Self {
@@ -311,13 +409,34 @@ impl<B: Board> Planner<B> {
             db: None,
             rows: vec![],
             selected: 0,
+            marked: Default::default(),
             mode: Mode::Browse,
+            sync_panel: None,
+            typing_value: false,
+            picker: None,
             message: String::new(),
+            grid: vec![],
+            slot: None,
+            hits: vec![],
         };
         pane.refresh();
         pane
     }
+    fn select(&mut self, index: usize) {
+        self.slot = None;
+        self.selected = index.min(self.rows.len().saturating_sub(1));
+        // Only month/week can move their anchor without changing the period.
+        if self.board.grid_date().is_some() {
+            if let Some(date) = self.rows.get(self.selected).and_then(|r| r.date) {
+                self.board.focus_date(date);
+            }
+        }
+    }
     fn refresh(&mut self) {
+        self.slot = None;
+        self.marked.clear();
+        self.hits.clear();
+        self.grid.clear();
         let mut read = || -> Result<Vec<Row>> {
             let root = self.root.as_deref().context("No local profile")?;
             if self.db.is_none() {
@@ -329,6 +448,14 @@ impl<B: Board> Planner<B> {
             Ok(rows) => {
                 self.rows = rows;
                 self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+                if let Some(date) = self.board.grid_date() {
+                    self.grid = view::days(&self.rows);
+                    if self.rows.get(self.selected).and_then(|r| r.date) != Some(date) {
+                        if let Some(day) = self.grid.iter().find(|d| d.date == date) {
+                            self.selected = day.index;
+                        }
+                    }
+                }
                 self.message.clear();
             }
             Err(e) => {
@@ -337,39 +464,226 @@ impl<B: Board> Planner<B> {
             }
         }
     }
+    fn refresh_following(&mut self, id: Option<i64>) {
+        self.refresh();
+        if let Some(id) = id {
+            if let Some(i) = self
+                .rows
+                .iter()
+                .position(|r| r.key.is_some_and(|key| key.0 == id))
+            {
+                self.select(i);
+            }
+        }
+    }
+    fn pick(&mut self, action: Pick) -> Result<Handled> {
+        if matches!(action, Pick::Key(KeyCode::Esc)) {
+            self.picker = None;
+        } else if let Some(picker) = &mut self.picker {
+            if let Some(value) = picker.change(action) {
+                match &mut self.mode {
+                    Mode::Edit(_, draft) => draft.replace_field(picker.index, &value)?,
+                    Mode::Browse => {
+                        // The standalone date picker navigates, never edits the row.
+                        self.board.focus_date(value.parse()?);
+                        self.selected = 0;
+                        self.refresh();
+                    }
+                    _ => unreachable!("picker outside a form or calendar"),
+                }
+                self.picker = None;
+            }
+        }
+        if self.picker.is_none() {
+            self.typing_value = false;
+            self.hits.clear();
+        }
+        if matches!(self.mode, Mode::Edit(..)) {
+            self.message.clear();
+        }
+        Ok(Handled::Yes)
+    }
     fn apply(&mut self, code: KeyCode) -> Result<Handled> {
+        if self.picker.is_some() {
+            return self.pick(Pick::Key(if code == KeyCode::Char(' ') {
+                KeyCode::Enter
+            } else {
+                code
+            }));
+        }
+        let code = if let Mode::Actions(menu) = &mut self.mode {
+            if matches!(code, KeyCode::Esc | KeyCode::Char('o')) {
+                self.mode = Mode::Browse;
+                self.hits.clear();
+                return Ok(Handled::Yes);
+            }
+            let Some(chosen) = menu.choose(code) else {
+                return Ok(Handled::Yes);
+            };
+            self.mode = Mode::Browse;
+            self.hits.clear();
+            chosen
+        } else {
+            code
+        };
+        if !matches!(self.mode, Mode::Edit(..)) {
+            self.typing_value = false;
+        }
+        if matches!(self.mode, Mode::Conflict(_)) {
+            if code == KeyCode::F(4) {
+                if let Mode::Conflict(draft) = std::mem::replace(&mut self.mode, Mode::Browse) {
+                    self.mode = Mode::Edit(None, draft);
+                    self.refresh();
+                    if self.message.is_empty() {
+                        self.message = tr("New copy · Enter saves").to_owned();
+                    }
+                }
+            } else if code == KeyCode::Esc {
+                self.mode = Mode::Browse;
+                self.refresh();
+            }
+            return Ok(Handled::Yes);
+        }
         if code == KeyCode::Esc {
+            if matches!(self.mode, Mode::Browse) {
+                self.slot = None;
+            }
+            self.marked.clear();
             self.mode = Mode::Browse;
             self.message.clear();
             return Ok(Handled::Yes);
         }
+        if B::BATCH
+            && matches!(self.mode, Mode::Browse)
+            && (!self.marked.is_empty() || matches!(code, KeyCode::Char('m' | 'a')))
+        {
+            self.selection_key(code)?;
+            return Ok(Handled::Yes);
+        }
         if let Mode::Edit(_, text) = &mut self.mode {
             if code != KeyCode::Enter {
-                text.edit(code)?;
+                let fields = text.form.fields::<B>();
+                match code {
+                    KeyCode::F(2) | KeyCode::Char(' ')
+                        if code == KeyCode::F(2)
+                            || fields.get(text.field()).is_some_and(|f| {
+                                f.selectable()
+                                    && !(self.typing_value
+                                        && matches!(
+                                            f,
+                                            Field::List | Field::Tags | Field::Start | Field::End
+                                        ))
+                            }) =>
+                    {
+                        let index = text.field();
+                        if let Some(&field) = fields.get(index) {
+                            self.picker = Picker::new(field, index, text, &self.rows);
+                        }
+                    }
+                    KeyCode::Tab | KeyCode::Down | KeyCode::BackTab | KeyCode::Up => {
+                        let by = if matches!(code, KeyCode::Tab | KeyCode::Down) {
+                            1
+                        } else {
+                            -1
+                        };
+                        text.move_field(by, fields.len())?;
+                        self.typing_value = false;
+                    }
+                    _ => {
+                        text.edit(code)?;
+                        self.typing_value = !matches!(code, KeyCode::Char('|'));
+                    }
+                }
                 self.message.clear();
                 return Ok(Handled::Yes);
             }
+        }
+        if matches!(self.mode, Mode::Browse)
+            && matches!(
+                (B::ID, code),
+                ("calendar", KeyCode::Char('s')) | ("todo", KeyCode::Char('u'))
+            )
+        {
+            if self.db.is_some() {
+                self.sync_panel = Some(crate::calendar::SyncPanel::for_module(
+                    self.root.clone().context("No local profile")?,
+                    B::ID,
+                ));
+                self.hits.clear();
+            }
+            return Ok(Handled::Yes);
         }
         if matches!(self.mode, Mode::Browse) && code == KeyCode::Char('r') {
             self.refresh();
             return Ok(Handled::Yes);
         }
-        let row = self.rows.get(self.selected);
+        if matches!(self.mode, Mode::Browse) && self.db.is_some() && self.linked_action(code)? {
+            return Ok(Handled::Yes);
+        }
+        let row = self.active_index().and_then(|index| self.rows.get(index));
         let key = row.and_then(|r| r.key);
-        match (&self.mode, self.db.as_ref()) {
+        let mut follow = None;
+        match (&mut self.mode, self.db.as_ref()) {
+            (Mode::Filter(query), _) => {
+                if code != KeyCode::Enter {
+                    query.edit(code)?;
+                    self.message.clear();
+                    return Ok(Handled::Yes);
+                }
+                if let Some(filter) = self.board.filter() {
+                    *filter = format!("{}{}", query.left, query.right).trim().to_owned();
+                    self.selected = 0;
+                }
+            }
             (Mode::Edit(id, text), Some(db)) => {
-                self.board
-                    .save(db, *id, format!("{}{}", text.left, text.right).trim())?
+                let line = format!("{}{}", text.left, text.right);
+                match text.form {
+                    Form::LinkedTask(key) => link::save(self.root.as_deref(), key, line.trim())?,
+                    _ => {
+                        self.board.save_form(db, *id, line.trim(), &text.form)?;
+                        // Newly inserted tasks or slot events may sort after other rows
+                        // on the same day. Follow the inserted ID, not the old cursor.
+                        if B::BATCH || (self.slot.is_some() && id.is_none()) {
+                            follow = Some(match (*id, &text.form) {
+                                (None, _) | (_, Form::Child) => db.last_insert_rowid(),
+                                (Some(k), _) => k.0,
+                            });
+                        }
+                    }
+                }
             }
             (Mode::Delete(id), Some(db)) if code == KeyCode::Char('y') => {
                 self.board.delete(db, *id)?
             }
-            (Mode::Delete(_), _) | (Mode::Edit(..), None) => return Ok(Handled::Yes),
+            (Mode::Delete(_) | Mode::Conflict(_) | Mode::Actions(_), _)
+            | (Mode::Edit(..), None) => return Ok(Handled::Yes),
             (Mode::Browse, db) => {
+                let code = match code {
+                    KeyCode::Enter if self.slot.is_some_and(|s| !s.occupied) => KeyCode::Char('n'),
+                    other => other,
+                };
                 match code {
-                    KeyCode::Up => self.selected = self.selected.saturating_sub(1),
-                    KeyCode::Down => {
-                        self.selected = (self.selected + 1).min(self.rows.len().saturating_sub(1))
+                    KeyCode::PageUp | KeyCode::PageDown => {
+                        if !self.step_band(code == KeyCode::PageDown) {
+                            return Ok(Handled::No);
+                        }
+                    }
+                    KeyCode::Up => self.select(self.selected.saturating_sub(1)),
+                    KeyCode::Down => self.select(self.selected + 1),
+                    KeyCode::Char('o') => {
+                        self.mode = Mode::Actions(self.menu());
+                        self.hits.clear();
+                    }
+                    KeyCode::Char('f') if self.board.filter().is_some() => {
+                        self.mode = Mode::Filter(Draft::new(String::new()));
+                    }
+                    KeyCode::Char('a') => {
+                        if db.is_some() {
+                            let Some(text) = self.board.all_day(row.and_then(|r| r.date)) else {
+                                return Ok(Handled::No);
+                            };
+                            self.mode = Mode::Edit(None, Draft::new(text));
+                        }
                     }
                     KeyCode::Char('n') => {
                         if db.is_none() {
@@ -377,7 +691,10 @@ impl<B: Board> Planner<B> {
                         }
                         self.mode = Mode::Edit(
                             None,
-                            Draft::new(self.board.initial(row.and_then(|r| r.date))),
+                            Draft::new(self.board.initial(
+                                row.and_then(|r| r.date),
+                                self.slot.map(|slot| slot.hour),
+                            )),
                         )
                     }
                     KeyCode::Char('e') | KeyCode::Enter => {
@@ -391,8 +708,35 @@ impl<B: Board> Planner<B> {
                         }
                     }
                     other => {
+                        if matches!(other, KeyCode::Char('1'..='3')) {
+                            if let Some(date) = row.and_then(|r| r.date) {
+                                self.board.focus_date(date);
+                            }
+                        }
+                        let old_view = self.board.view();
                         match self.board.action(other, db.zip(key))? {
                             Action::Ignore => return Ok(Handled::No),
+                            Action::Jump(day) => {
+                                self.picker = Some(Picker::jump(day));
+                                self.hits.clear();
+                                return Ok(Handled::Yes);
+                            }
+                            Action::Edit(form, value) => {
+                                let mut draft = Draft {
+                                    form,
+                                    ..Draft::new(value)
+                                };
+                                if matches!(draft.form, Form::Timing) {
+                                    draft.goto_field(0)?;
+                                }
+                                if matches!(draft.form, Form::Snooze) {
+                                    self.picker = Picker::new(Field::Snooze, 0, &draft, &self.rows);
+                                }
+                                self.mode = Mode::Edit(key, draft);
+                                self.message.clear();
+                                self.hits.clear();
+                                return Ok(Handled::Yes);
+                            }
                             Action::Refresh { reset_selection } => {
                                 if reset_selection {
                                     self.selected = 0;
@@ -400,21 +744,45 @@ impl<B: Board> Planner<B> {
                             }
                         }
                         if db.is_some() {
-                            self.refresh();
+                            if B::BATCH && old_view == self.board.view() {
+                                follow = key.map(|k| k.0);
+                            }
+                            self.refresh_following(follow);
                         }
                         return Ok(Handled::Yes);
                     }
                 }
                 // Preserve the storage error until an explicit reload succeeds.
-                if db.is_some() {
+                if self.db.is_some() {
                     self.message.clear();
                 }
                 return Ok(Handled::Yes);
             }
         }
         self.mode = Mode::Browse;
-        self.refresh();
+        self.refresh_following(follow);
         Ok(Handled::Yes)
+    }
+    // Only complete edit forms can become independent records. Never reinterpret
+    // a failed timing, detail or subtask edit as an insert.
+    fn keep_conflicting_draft(&mut self) -> bool {
+        let Mode::Edit(id, draft) = &mut self.mode else {
+            return false;
+        };
+        match (&mut draft.form, *id) {
+            (Form::Main, Some(_)) => {}
+            (Form::LinkedTask(key), None) if key.is_some() => *key = None,
+            _ => return false,
+        }
+        let draft = std::mem::replace(draft, Draft::new(String::new()));
+        self.mode = Mode::Conflict(draft);
+        self.hits.clear();
+        self.message.clear();
+        true
+    }
+    fn close_sync(&mut self) {
+        self.sync_panel = None;
+        self.refresh();
     }
     fn input(&mut self, key: KeyEvent) -> Handled {
         if key.code == KeyCode::Esc && !self.wants_esc() {
@@ -436,19 +804,38 @@ impl<B: Board> Planner<B> {
         {
             return Handled::Yes;
         }
+        if let Some(panel) = &mut self.sync_panel {
+            if panel.key(key) {
+                self.close_sync();
+            }
+            return Handled::Yes;
+        }
         // Some terminals encode the AltGr field separator as Ctrl+Alt+|.
         // Do not capture other application shortcuts.
         let chord = KeyModifiers::CONTROL | KeyModifiers::ALT;
         let separator = matches!(self.mode, Mode::Edit(..))
             && key.code == KeyCode::Char('|')
             && key.modifiers.contains(chord);
-        if key.modifiers.intersects(chord) && !separator {
+        let save = robotou_core::suggest::save_key(&key) && matches!(self.mode, Mode::Edit(..));
+        if key.modifiers.intersects(chord) && !separator && !save {
             return Handled::No;
         }
-        match self.apply(key.code) {
+        let result = if save {
+            if self.picker.is_some() {
+                self.pick(Pick::Key(KeyCode::Enter))
+                    .and_then(|_| self.apply(KeyCode::Enter))
+            } else {
+                self.apply(KeyCode::Enter)
+            }
+        } else {
+            self.apply(key.code)
+        };
+        match result {
             Ok(handled) => handled,
             Err(e) => {
-                self.message = e.to_string();
+                if !e.is::<Stale>() || !self.keep_conflicting_draft() {
+                    self.message = e.to_string();
+                }
                 Handled::Yes
             }
         }
@@ -465,7 +852,11 @@ impl<B: Board> Pane for Planner<B> {
         tr(B::TITLE).to_string()
     }
     fn wants_esc(&self) -> bool {
-        !matches!(self.mode, Mode::Browse)
+        self.sync_panel.is_some()
+            || self.slot.is_some()
+            || self.picker.is_some()
+            || !matches!(self.mode, Mode::Browse)
+            || !self.marked.is_empty()
     }
     fn popup_key(&mut self, key: KeyEvent, _: &mut Ctx) -> Handled {
         if self.wants_esc() {
@@ -478,7 +869,15 @@ impl<B: Board> Pane for Planner<B> {
         self.input(key)
     }
     fn popup_paste(&mut self, s: &str, _: &mut Ctx) -> Handled {
-        if let Mode::Edit(_, text) = &mut self.mode {
+        if let Some(panel) = &mut self.sync_panel {
+            panel.paste(s);
+            return Handled::Yes;
+        }
+        if self.picker.is_some() || matches!(self.mode, Mode::Conflict(_) | Mode::Actions(_)) {
+            return Handled::Yes;
+        }
+        if let Mode::Edit(_, text) | Mode::Filter(text) = &mut self.mode {
+            self.typing_value = true;
             self.message = text
                 .insert(s)
                 .err()
@@ -492,47 +891,120 @@ impl<B: Board> Pane for Planner<B> {
         if id != "planner.refresh" {
             return false;
         }
-        if !self.wants_esc() {
+        if matches!(self.mode, Mode::Browse) && self.picker.is_none() && self.marked.is_empty() {
             self.refresh()
         }
         true
     }
+    fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        if let Some(panel) = &mut self.sync_panel {
+            if !ctx.double_click() && panel.mouse(ev) {
+                self.close_sync();
+            }
+            return Handled::Yes;
+        }
+        let hit = self
+            .hits
+            .iter()
+            .find(|(rect, _)| rect.contains((ev.column, ev.row).into()))
+            .map(|(_, hit)| *hit);
+        if self.picker.is_some() {
+            let action = match (ev.kind, hit) {
+                (MouseEventKind::Down(MouseButton::Left), Some(view::Hit::Pick(action))) => action,
+                (MouseEventKind::ScrollUp, _) => Pick::Key(KeyCode::Up),
+                (MouseEventKind::ScrollDown, _) => Pick::Key(KeyCode::Down),
+                _ => return Handled::Yes,
+            };
+            if let Err(error) = self.pick(action) {
+                self.message = error.to_string();
+            }
+            return Handled::Yes;
+        }
+        if let (MouseEventKind::Down(MouseButton::Left), Some(view::Hit::Dialog(key))) =
+            (ev.kind, hit)
+        {
+            if self.wants_esc() {
+                return self.input(key.into());
+            }
+        }
+        if matches!(self.mode, Mode::Actions(_)) {
+            return match ev.kind {
+                MouseEventKind::ScrollUp => self.input(KeyCode::Up.into()),
+                MouseEventKind::ScrollDown => self.input(KeyCode::Down.into()),
+                _ => Handled::Yes,
+            };
+        }
+        if let Mode::Edit(_, text) = &mut self.mode {
+            if let (MouseEventKind::Down(MouseButton::Left), Some(view::Hit::Field(index))) =
+                (ev.kind, hit)
+            {
+                let Some(&field) = text.form.fields::<B>().get(index) else {
+                    return Handled::Yes;
+                };
+                self.picker = Picker::new(field, index, text, &self.rows);
+                if self.picker.is_none() {
+                    if let Err(error) = text.goto_field(index) {
+                        self.message = error.to_string();
+                    }
+                }
+            }
+            return Handled::Yes;
+        }
+        if !matches!(self.mode, Mode::Browse) {
+            return Handled::Yes;
+        }
+        match ev.kind {
+            MouseEventKind::ScrollUp => self.input(KeyCode::Up.into()),
+            MouseEventKind::ScrollDown => self.input(KeyCode::Down.into()),
+            MouseEventKind::Down(MouseButton::Left) => match hit {
+                Some(view::Hit::Key(code)) => self.input(code.into()),
+                Some(view::Hit::Row(index)) => {
+                    self.select(index);
+                    if B::BATCH && ev.column < 2 {
+                        return self.input(KeyCode::Char('m').into());
+                    }
+                    if ctx.double_click() {
+                        return self.input(KeyCode::Enter.into());
+                    }
+                    Handled::Yes
+                }
+                Some(view::Hit::Band(band)) => {
+                    self.select_band(band);
+                    if ctx.double_click() {
+                        return self.input(KeyCode::Enter.into());
+                    }
+                    Handled::Yes
+                }
+                Some(view::Hit::Day(index)) => {
+                    self.select(index);
+                    if ctx.double_click() {
+                        return self.input(KeyCode::Char('3').into());
+                    }
+                    Handled::Yes
+                }
+                Some(view::Hit::Field(_) | view::Hit::Pick(_) | view::Hit::Dialog(_)) | None => {
+                    Handled::No
+                }
+            },
+            _ => Handled::No,
+        }
+    }
     fn render(&mut self, area: Rect, buf: &mut Buffer, _: bool, _: &mut Vec<ScrollbarRegion>) {
-        if area.is_empty() {
-            return;
+        if let Some(panel) = &mut self.sync_panel {
+            panel.draw(area, buf);
+        } else {
+            self.draw(area, buf);
         }
-        let highlight = Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD);
-        let mut lines = vec![Line::styled(self.board.header(), highlight)];
-        let (prompt, help) = match &self.mode {
-            Mode::Browse => (
-                tr(B::HELP).to_string(),
-                tr("n New · e Edit · x Delete · r Reload").to_string(),
-            ),
-            Mode::Edit(_, text) => (text.prompt(area.width), tr(B::FORMAT).to_string()),
-            Mode::Delete(_) => (tr("Delete selection? y / Esc").to_string(), String::new()),
-        };
-        if !self.message.is_empty() {
-            lines.push(Line::styled(
-                self.message.clone(),
-                Style::default().fg(Color::Yellow),
-            ));
-        }
-        lines.push(Line::from(prompt));
-        lines.push(Line::from(help));
-        let height = (area.height as usize).saturating_sub(lines.len());
-        let first = (self.selected + 1).saturating_sub(height);
-        for (i, row) in self.rows.iter().enumerate().skip(first).take(height) {
-            lines.push(if self.selected == i {
-                Line::styled(format!("› {}", row.label), highlight)
-            } else {
-                Line::from(format!("  {}", row.label))
-            });
-        }
-        Paragraph::new(lines).render(area, buf);
+    }
+    fn tick(&mut self) -> bool {
+        self.sync_panel
+            .as_mut()
+            .is_some_and(crate::calendar::SyncPanel::tick)
     }
 }
+
+#[cfg(test)]
+mod interactions;
 
 #[cfg(test)]
 pub(super) mod tests {
@@ -589,7 +1061,7 @@ pub(super) mod tests {
         );
         assert_eq!(p.popup_key(event, &mut Ctx::new()), Handled::Yes);
         assert!(matches!(p.mode, Mode::Edit(_, ref draft) if draft.left.ends_with('|')));
-        let ctrl = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        let ctrl = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
         assert_eq!(p.popup_key(ctrl, &mut Ctx::new()), Handled::No);
     }
 }

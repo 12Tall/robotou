@@ -940,7 +940,14 @@ impl TerminalPane {
         }
         let index = self.active;
         let mut gone = self.sessions.remove(index);
-        gone.kill();
+        if gone.host_is_shown() {
+            // Unlike workspace detach, an explicit close ends the displayed host shell.
+            // Its worker reserves the name before a replacement can attach to it.
+            gone.end_host_when_stalled();
+        } else {
+            // Never kill a disconnected or not-yet-shown host session by name.
+            gone.kill();
+        }
         // Closed by hand: its kept session goes too.
         if let Some(name) = &gone.kept {
             kept::end(name);

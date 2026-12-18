@@ -875,6 +875,15 @@ pub trait Pane: std::any::Any {
     fn save_state(&self) -> serde_json::Value {
         serde_json::Value::Null
     }
+    /// Hand periodic refresh to the workspace scheduler. Return one completion per
+    /// accepted request; a locked or busy pane may defer by returning none.
+    fn scheduled_refresh(
+        &mut self,
+        _managed: bool,
+        _start: bool,
+    ) -> Vec<std::sync::mpsc::Receiver<bool>> {
+        Vec::new()
+    }
     /// Periodic update; returns true when the pane needs a redraw.
     fn tick(&mut self) -> bool {
         false

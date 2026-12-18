@@ -1,21 +1,36 @@
 //! Fixed-offset local calendar. Each stored row is a series, not one row per occurrence.
-use crate::personal::{changed, Action, Board, Key, Row};
+mod sync;
+use crate::personal::{changed, Action, Board, Field, Key, Row, Schedule};
 use anyhow::{ensure, Context, Result};
 use chrono::{
     DateTime, Datelike, Days, FixedOffset, Local, Months, NaiveDate, NaiveDateTime, TimeDelta,
     TimeZone, Utc,
 };
-use ratatui::crossterm::event::KeyCode;
+use ratatui::{crossterm::event::KeyCode, style::Color};
 use robotou_core::i18n::tr;
 use rusqlite::{params, Connection, OpenFlags};
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+pub(crate) use sync::{outlook_sync, scheduled, SyncPanel};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outlook {
+    Client,
+    Sync,
+    Diagnose,
+}
 
 const VIEWS: [&str; 4] = ["Month view", "Week view", "Day view", "Agenda view"];
-const FORMAT: &str =
-    "YYYY-MM-DD HH:MM ±HH:MM | Title | once/daily/weekly/monthly | alert min | end";
+const FORMAT: &str = "Start | Title | Repeat | Alert (min) | End | Category";
+pub(crate) const CATEGORIES: &[(&str, &str, Color)] = &[
+    ("work", "Work", Color::Blue),
+    ("personal", "Personal", Color::Green),
+    ("family", "Family", Color::Magenta),
+    ("travel", "Travel", Color::Yellow),
+    ("health", "Health", Color::Red),
+];
 pub struct Calendar {
     date: NaiveDate,
     view: usize,
@@ -29,9 +44,12 @@ impl Default for Calendar {
     }
 }
 
+#[derive(PartialEq)]
 struct Event {
     start: DateTime<FixedOffset>,
     duration: TimeDelta,
+    all_day: bool,
+    category: Option<&'static (&'static str, &'static str, Color)>,
     title: String,
     repeat: String,
     alert: Option<i64>,
@@ -40,7 +58,14 @@ impl Event {
     fn parse(text: &str) -> Result<Self> {
         let mut fields = text.split('|').map(str::trim);
         let raw = fields.next().unwrap_or_default();
-        let start = if let Ok(t) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M") {
+        // Date-only starts use midnight as a civil coordinate. Never convert
+        // this placeholder across time zones; only alarms need a real instant.
+        let day = raw.parse::<NaiveDate>().ok();
+        let start = if let Some(day) = day {
+            day.and_time(chrono::NaiveTime::MIN)
+                .and_utc()
+                .fixed_offset()
+        } else if let Ok(t) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M") {
             Local
                 .from_local_datetime(&t)
                 .single()
@@ -58,6 +83,12 @@ impl Event {
             .map(str::parse::<i64>)
             .transpose()?;
         let duration = match fields.next().filter(|s| !s.is_empty()) {
+            None if day.is_some() => TimeDelta::days(1),
+            Some(raw) if day.is_some() => {
+                let through: NaiveDate = raw.parse()?;
+                ensure!((1..=9999).contains(&through.year()), "{}", tr(FORMAT));
+                (through - start.date_naive()) + TimeDelta::days(1)
+            }
             None => TimeDelta::hours(1),
             Some(raw) => {
                 let end = if let Ok(t) = chrono::NaiveTime::parse_from_str(raw, "%H:%M") {
@@ -74,11 +105,22 @@ impl Event {
                 end - start.naive_local()
             }
         };
-        // Recurrences are fixed-offset series. Disallow overlapping instances.
+        let category = fields
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                CATEGORIES
+                    .iter()
+                    .find(|(id, _, _)| *id == s)
+                    .context(tr(FORMAT))
+            })
+            .transpose()?;
+        // Disallow overlapping instances.
         let max_duration = match repeat {
             "daily" => TimeDelta::days(1),
             "weekly" => TimeDelta::days(7),
             "monthly" => TimeDelta::days(28),
+            "yearly" => TimeDelta::days(365),
             _ => TimeDelta::MAX,
         };
         ensure!(
@@ -87,7 +129,7 @@ impl Event {
                 && !title.is_empty()
                 && !text.chars().any(char::is_control)
                 && fields.next().is_none()
-                && matches!(repeat, "once" | "daily" | "weekly" | "monthly")
+                && matches!(repeat, "once" | "daily" | "weekly" | "monthly" | "yearly")
                 && alert.is_none_or(|n| (0..1440).contains(&n)),
             "{}",
             tr(FORMAT)
@@ -95,6 +137,8 @@ impl Event {
         Ok(Self {
             start,
             duration,
+            all_day: day.is_some(),
+            category,
             title: title.to_owned(),
             repeat: repeat.into(),
             alert,
@@ -108,12 +152,19 @@ impl Event {
     fn format(&self, editing: bool) -> String {
         let mut draft = format!(
             "{} | {} | {} | {}",
-            self.start.format("%Y-%m-%d %H:%M %:z"),
+            self.start.format(if self.all_day {
+                "%Y-%m-%d"
+            } else {
+                "%Y-%m-%d %H:%M %:z"
+            }),
             self.title,
             self.repeat,
             self.alert.map(|n| n.to_string()).unwrap_or_default()
         );
-        if editing || self.duration != TimeDelta::hours(1) {
+        if self.all_day {
+            let through = self.start.date_naive() + (self.duration - TimeDelta::days(1));
+            draft.push_str(&format!(" | {through}"));
+        } else if editing || self.duration != TimeDelta::hours(1) || self.category.is_some() {
             let end = self.start + self.duration;
             let pattern = if end.date_naive() == self.start.date_naive() {
                 "%H:%M"
@@ -122,6 +173,9 @@ impl Event {
             };
             draft.push_str(" | ");
             draft.push_str(&end.format(pattern).to_string());
+        }
+        if let Some((id, _, _)) = self.category {
+            draft.push_str(&format!(" | {id}"));
         }
         draft
     }
@@ -135,6 +189,7 @@ impl Event {
             "daily" => {}
             "weekly" if date.weekday() == first.weekday() => {}
             "monthly" if date.day() == first.day() => {}
+            "yearly" if date.month() == first.month() && date.day() == first.day() => {}
             _ => return None,
         }
         self.start
@@ -165,21 +220,60 @@ fn due_tasks(path: &Path, from: NaiveDate, end: NaiveDate) -> Result<Vec<(NaiveD
     )?;
     tasks.busy_timeout(Duration::from_millis(50))?;
     tasks.execute_batch("PRAGMA trusted_schema=OFF;")?;
-    let mut q = tasks.prepare(
-        "SELECT due,title FROM tasks WHERE done=0 AND due>=? AND due<? ORDER BY priority,id",
-    )?;
+    // Older projections without revisions and tags remain strictly read-only.
+    let writable = {
+        let schema = tasks.prepare("SELECT * FROM tasks LIMIT 0")?;
+        schema.column_index("revision").is_ok() && schema.column_index("tags").is_ok()
+    };
+    let timed = writable
+        && tasks.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_timing')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+    let mut q = tasks.prepare(if timed {
+        "SELECT due,title,id,revision,priority,tags,s.clock,s.rule FROM tasks
+         LEFT JOIN task_timing s ON s.task_id=id WHERE done=0 AND due>=? AND due<?
+         ORDER BY s.clock IS NULL,s.clock,priority,id"
+    } else if writable {
+        "SELECT due,title,id,revision,priority,tags FROM tasks WHERE done=0 AND due>=? AND due<? ORDER BY priority,id"
+    } else {
+        "SELECT due,title FROM tasks WHERE done=0 AND due>=? AND due<? ORDER BY priority,id"
+    })?;
     let mut rows = q.query([from.to_string(), end.to_string()])?;
     while let Some(r) = rows.next()? {
         let day: NaiveDate = r.get::<_, String>(0)?.parse()?;
         let title: String = r.get(1)?;
+        let (task, draft) = if writable {
+            let priority: i64 = r.get(4)?;
+            let tags: String = r.get(5)?;
+            (
+                Some(Key(r.get(2)?, r.get(3)?)),
+                format!("{title} | {day} | {priority} | {tags}"),
+            )
+        } else {
+            (None, String::new())
+        };
+        let prefix = if timed {
+            r.get::<_, Option<String>>(6)?
+                .map_or_else(String::new, |t| format!("{t} "))
+        } else {
+            String::new()
+        };
+        let repeat = if timed && r.get::<_, Option<String>>(7)?.is_some_and(|s| s != "once") {
+            " ↻"
+        } else {
+            ""
+        };
         lines.push((
             day,
             i64::MIN,
             Row {
                 key: None,
                 date: Some(day),
-                label: format!("{}  □  {title}", day.format("%m-%d")),
-                draft: String::new(),
+                schedule: Some(Schedule::Due(task)),
+                label: format!("{}  □  {prefix}{title}{repeat}", day.format("%m-%d")),
+                draft,
             },
         ))
     }
@@ -218,34 +312,71 @@ impl Calendar {
                 let Some(time) = event.occurs(from + TimeDelta::days(n)) else {
                     continue;
                 };
-                let local = time.with_timezone(&Local);
-                let finish = (time + event.duration).with_timezone(&Local);
-                let day = local.date_naive().max(from);
-                if day >= end || finish.naive_local() <= from.and_time(chrono::NaiveTime::MIN) {
+                let finish = time + event.duration;
+                let wall = |t: DateTime<FixedOffset>| {
+                    if event.all_day {
+                        t.naive_local()
+                    } else {
+                        t.with_timezone(&Local).naive_local()
+                    }
+                };
+                let start = wall(time);
+                let last = wall(finish - TimeDelta::seconds(1));
+                let day = start.date().max(from);
+                if day >= end || last.date() < from {
                     continue;
                 }
-                let end_format = if finish.date_naive() == local.date_naive() {
-                    "%H:%M"
+                let range = if event.all_day {
+                    let mut s = start.format("%m-%d").to_string();
+                    if start.date() != last.date() {
+                        s.push_str(&format!("–{}", last.format("%m-%d")));
+                    }
+                    format!("{s} {}", tr("All day"))
                 } else {
-                    "%Y-%m-%d %H:%M"
+                    let end = wall(finish);
+                    let format = if start.date() == end.date() {
+                        "%H:%M"
+                    } else {
+                        "%Y-%m-%d %H:%M"
+                    };
+                    format!("{}–{}", start.format("%m-%d %H:%M"), end.format(format))
                 };
+                let category = event
+                    .category
+                    .map_or_else(String::new, |(_, name, _)| format!("[{}] ", tr(name)));
                 let repeat = if event.repeat == "once" { "" } else { " ↻" };
                 let alarm = if event.alert.is_some() { " •" } else { "" };
-                lines.push((
-                    day,
-                    time.timestamp(),
-                    Row {
-                        key: Some(key),
-                        date: Some(day),
-                        label: format!(
-                            "{}–{}  {}{repeat}{alarm}",
-                            local.format("%m-%d %H:%M"),
-                            finish.format(end_format),
-                            event.title
-                        ),
-                        draft: event.format(true),
-                    },
-                ));
+                // Grid views need a real, editable row on every covered date.
+                // The agenda still lists a single row per occurrence.
+                let through = if self.view < 2 {
+                    last.date().min(end - Days::new(1))
+                } else {
+                    day
+                };
+                for date in day.iter_days().take_while(|d| *d <= through) {
+                    lines.push((
+                        date,
+                        if event.all_day {
+                            i64::MIN + 1
+                        } else {
+                            time.timestamp()
+                        },
+                        Row {
+                            key: Some(key),
+                            date: Some(date),
+                            // The end is exclusive, including for an event ending at midnight.
+                            schedule: Some(Schedule::Event {
+                                start,
+                                last,
+                                all_day: event.all_day,
+                                recurring: event.repeat != "once",
+                                color: event.category.map(|c| c.2),
+                            }),
+                            label: format!("{range}  {category}{}{repeat}{alarm}", event.title),
+                            draft: event.format(true),
+                        },
+                    ));
+                }
             }
         }
         if let Some(path) = tasks.filter(|path| path.is_file()) {
@@ -257,6 +388,7 @@ impl Calendar {
                     Row {
                         key: None,
                         date: None,
+                        schedule: None,
                         label: tr("Todo unavailable; press r to retry").to_string(),
                         draft: String::new(),
                     },
@@ -266,13 +398,14 @@ impl Calendar {
         if self.view != 3 {
             for n in 0..(end - from).num_days() {
                 let day = from + TimeDelta::days(n);
-                if !lines.iter().any(|(date, _, _)| *date == day) {
+                if !lines.iter().any(|(_, _, row)| row.date == Some(day)) {
                     lines.push((
                         day,
                         0,
                         Row {
                             key: None,
                             date: Some(day),
+                            schedule: None,
                             label: format!("{}  —", day.format("%m-%d %a")),
                             draft: String::new(),
                         },
@@ -291,12 +424,39 @@ impl Board for Calendar {
     const ICON: &'static str = "▦";
     const OPEN: &'static str = "Calendar: local events";
     const COMMAND: &'static str = "calendar.open";
-    const HELP: &'static str =
-        "1 Month · 2 Week · 3 Day · 4 Agenda · ← → · t Today · edits affect series";
+    const TABS: &'static [&'static str] = &["1 Month", "2 Week", "3 Day", "4 Agenda"];
+    const CONTROLS: &'static [(KeyCode, &'static str)] = &[
+        (KeyCode::Char('s'), "s Sync"),
+        (KeyCode::Char('g'), "g Go to date"),
+        (KeyCode::Left, "←"),
+        (KeyCode::Char('t'), "t Today"),
+        (KeyCode::Right, "→"),
+        (KeyCode::Char('a'), "a All day"),
+    ];
+    const FIELDS: &'static [Field] = &[
+        Field::Start,
+        Field::Title,
+        Field::Repeat,
+        Field::Alert,
+        Field::End,
+        Field::Category,
+    ];
     const FORMAT: &'static str = FORMAT;
     const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS events(
         id INTEGER PRIMARY KEY AUTOINCREMENT,revision INTEGER NOT NULL DEFAULT 1,
         spec TEXT NOT NULL,last_alert INTEGER)";
+    fn view(&self) -> usize {
+        self.view
+    }
+    fn task_anchor(&self) -> Option<NaiveDate> {
+        Some(self.date)
+    }
+    fn grid_date(&self) -> Option<NaiveDate> {
+        (self.view < 2).then_some(self.date)
+    }
+    fn focus_date(&mut self, date: NaiveDate) {
+        self.date = date;
+    }
     fn header(&self) -> String {
         let (from, end) = self.period();
         format!(
@@ -306,8 +466,15 @@ impl Board for Calendar {
             end - Days::new(1)
         )
     }
-    fn initial(&self, date: Option<NaiveDate>) -> String {
-        format!("{} 09:00 | ", date.unwrap_or(self.date))
+    fn all_day(&self, date: Option<NaiveDate>) -> Option<String> {
+        Some(format!("{} | ", date.unwrap_or(self.date)))
+    }
+    fn initial(&self, date: Option<NaiveDate>, hour: Option<u32>) -> String {
+        format!(
+            "{} {:02}:00 | ",
+            date.unwrap_or(self.date),
+            hour.unwrap_or(9)
+        )
     }
     fn rows(&self, db: &Connection, root: &Path) -> Result<Vec<Row>> {
         let tasks = if crate::addons::is_enabled("todo") {
@@ -339,6 +506,7 @@ impl Board for Calendar {
         match code {
             KeyCode::Char(n @ '1'..='4') => self.view = n as usize - '1' as usize,
             KeyCode::Char('t') => self.date = Local::now().date_naive(),
+            KeyCode::Char('g') => return Ok(Action::Jump(self.date)),
             KeyCode::Left | KeyCode::Right => {
                 let (from, end) = self.period();
                 let d = match (self.view, code) {
@@ -363,10 +531,22 @@ fn due(db: &Connection, now: DateTime<Utc>) -> Result<usize> {
     let mut count = 0;
     for (Key(id, rev), event) in events(db)? {
         let Some(minutes) = event.alert else { continue };
-        let date = now.with_timezone(event.start.offset()).date_naive();
+        let date = if event.all_day {
+            now.with_timezone(&Local).date_naive()
+        } else {
+            now.with_timezone(event.start.offset()).date_naive()
+        };
         for day in [date, date + Days::new(1)] {
             let Some(start) = event.occurs(day) else {
                 continue;
+            };
+            let start = if event.all_day {
+                let Some(local) = Local.from_local_datetime(&start.naive_local()).earliest() else {
+                    continue;
+                };
+                local.fixed_offset()
+            } else {
+                start
             };
             let alarm = start - TimeDelta::minutes(minutes);
             if now >= alarm && now < start + TimeDelta::minutes(1) {
@@ -394,23 +574,49 @@ impl Reminders {
             return None;
         }
         self.last = Some(Instant::now());
-        if !crate::addons::is_enabled("calendar") {
-            return None;
+        let now = Utc::now();
+        let root = |id: &str| -> Option<PathBuf> {
+            if !crate::addons::is_enabled(id) {
+                return None;
+            }
+            crate::addons::registry()
+                .lock()
+                .ok()?
+                .allocated_data_roots()
+                .into_iter()
+                .find(|r| r.addon.as_str() == id)
+                .map(|r| r.path)
+        };
+        Self::collect(now, root(Calendar::ID), root(crate::todo::Tasks::ID))
+    }
+
+    fn collect(
+        now: DateTime<Utc>,
+        calendar: Option<PathBuf>,
+        tasks: Option<PathBuf>,
+    ) -> Option<String> {
+        // Each add-on can run alone. A missing or locked store must not mask
+        // the other's alerts. Do not put private titles into global notices.
+        let mut messages = Vec::new();
+        if let Some(root) = calendar.filter(|p| p.join("local.sqlite3").is_file()) {
+            if let Ok(n) =
+                crate::personal::open(&root, Calendar::SCHEMA).and_then(|db| due(&db, now))
+            {
+                if n > 0 {
+                    messages.push(format!("{}: {n}", tr("Calendar reminder")));
+                }
+            }
         }
-        let root: PathBuf = crate::addons::registry()
-            .lock()
-            .ok()?
-            .allocated_data_roots()
-            .into_iter()
-            .find(|r| r.addon.as_str() == "calendar")?
-            .path;
-        if !root.join("local.sqlite3").is_file() {
-            return None;
+        if let Some(root) = tasks.filter(|p| p.join("local.sqlite3").is_file()) {
+            if let Ok(n) = crate::personal::open(&root, crate::todo::Tasks::SCHEMA)
+                .and_then(|db| crate::todo::timing::due(&db, now))
+            {
+                if n > 0 {
+                    messages.push(format!("{}: {n}", tr("Task reminders · Todo → 7")));
+                }
+            }
         }
-        let count = crate::personal::open(&root, Calendar::SCHEMA)
-            .and_then(|db| due(&db, Utc::now()))
-            .ok()?;
-        (count > 0).then(|| format!("{}: {count}", tr("Calendar reminder")))
+        (!messages.is_empty()).then(|| messages.join(" · "))
     }
 }
 
@@ -503,6 +709,49 @@ mod tests {
     }
 
     #[test]
+    fn all_day_ranges_are_civil_dates_and_yearly_skips_missing_days() -> Result<()> {
+        let mut c = Calendar {
+            date: "2028-02-29".parse()?,
+            view: 2,
+        };
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(Calendar::SCHEMA)?;
+        let spec = "2028-02-29 | Holiday | yearly | 0 | 2028-03-01 | travel";
+        c.save(&db, None, spec)?;
+        let row = c.agenda(&db, None)?.remove(0);
+        assert_eq!(row.draft, spec);
+        assert!(row.label.contains("Holiday") && !row.label.contains("00:00"));
+        assert!(
+            matches!(row.schedule,Some(Schedule::Event{start,last,..}) if start.date()==c.date && last.date()==c.date.succ_opt().unwrap())
+        );
+        let midnight = Local
+            .from_local_datetime(&c.date.and_hms_opt(0, 0, 0).unwrap())
+            .earliest()
+            .unwrap()
+            .to_utc();
+        assert_eq!(due(&db, midnight)?, 1);
+        assert_eq!(due(&db, midnight)?, 0);
+        for (day, expected) in [
+            ("2028-03-01", true),
+            ("2028-03-02", false),
+            ("2029-02-28", false),
+            ("2029-03-01", false),
+            ("2032-02-29", true),
+        ] {
+            c.date = day.parse()?;
+            assert_eq!(c.agenda(&db, None)?[0].key.is_some(), expected, "{day}");
+        }
+        for bad in [
+            "2028-02-29 | Trip | daily | | 2028-03-01",
+            "2028-02-29 | Trip | once | | 2028-02-28",
+            "2028-02-29 | Trip | once | | 14:30",
+        ] {
+            assert!(c.save(&db, None, bad).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fixed_offset_recurrence_and_reminder_survive_restart() -> Result<()> {
         let profile = tempfile::tempdir()?;
         let open = || crate::personal::open(profile.path(), Calendar::SCHEMA);
@@ -543,6 +792,22 @@ mod tests {
         calendar.save(&db, Some(key), &draft.replace("Meeting", "Team meeting"))?;
         assert_eq!(due(&db, now)?, 0);
         assert_eq!(due(&db, now + TimeDelta::days(1))?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn task_poll_without_calendar_is_private_and_delivers_once() -> Result<()> {
+        use crate::todo::Tasks;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("todo");
+        let db = crate::personal::open(&root, Tasks::SCHEMA)?;
+        Tasks::default().save(&db, None, "hidden personal text")?;
+        db.execute("INSERT INTO task_timing(task_id,snooze) VALUES(1,1)", [])?;
+        let now = Utc::now();
+        assert!(Reminders::collect(now, None, None).is_none());
+        let notice = Reminders::collect(now, None, Some(root.clone())).unwrap();
+        assert!(notice.contains('7') && !notice.contains("hidden personal text"));
+        assert!(Reminders::collect(now, None, Some(root)).is_none());
         Ok(())
     }
 

@@ -1,0 +1,340 @@
+//! One scheduler per running desk, not per calendar view or parked workspace.
+use crate::app::App;
+use robotou_core::{i18n::tr, Ctx, PaneKind};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc,
+};
+use std::time::{Duration, Instant};
+
+#[cfg(test)]
+mod tests;
+
+const MODULES: [&str; 3] = ["mail", "calendar", "todo"];
+#[derive(Default, Clone, PartialEq, Eq)]
+pub(crate) struct Settings {
+    managed: bool,
+    enabled: bool,
+    startup: bool,
+    retry: bool,
+    modules: [bool; 3],
+    seconds: [u64; 3],
+}
+impl Settings {
+    pub(crate) fn read(text: &str) -> anyhow::Result<Self> {
+        let table = text
+            .parse::<toml::Table>()
+            .map_err(|_| anyhow::anyhow!("Invalid configuration"))?;
+        let mut s = Self {
+            seconds: [60, 300, 300],
+            ..Default::default()
+        };
+        let Some(v) = table.get("sync") else {
+            return Ok(s);
+        };
+        let section = v
+            .as_table()
+            .ok_or_else(|| anyhow::anyhow!("Expected [sync]"))?;
+        let flag = |key: &str, default: bool| -> anyhow::Result<bool> {
+            match section.get(key) {
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| anyhow::anyhow!("sync.{key}: expected true/false")),
+                None => Ok(default),
+            }
+        };
+        s.managed = true;
+        s.enabled = flag("enabled", false)?;
+        s.startup = flag("startup", true)?;
+        s.retry = flag("retry", true)?;
+        for (i, key) in MODULES.iter().enumerate() {
+            s.modules[i] = flag(key, false)?;
+            if let Some(v) = section.get(&format!("{key}_minutes")) {
+                let n = v
+                    .as_integer()
+                    .filter(|n| (1..=1440).contains(n))
+                    .ok_or_else(|| anyhow::anyhow!("sync.{key}_minutes: 1..1440"))?;
+                s.seconds[i] = n as u64 * 60;
+            }
+        }
+        Ok(s)
+    }
+}
+
+struct Clock {
+    next: Instant,
+    seconds: u64,
+    failures: u32,
+}
+impl Clock {
+    fn new(now: Instant, seconds: u64, start: bool) -> Self {
+        Self {
+            next: if start {
+                now
+            } else {
+                now + Duration::from_secs(seconds)
+            },
+            seconds,
+            failures: 0,
+        }
+    }
+    fn due(&self, now: Instant, manual: bool) -> bool {
+        manual || now >= self.next
+    }
+    fn finish(&mut self, now: Instant, ok: bool, retry: bool) {
+        let delay = if ok {
+            self.failures = 0;
+            self.seconds
+        } else {
+            let delay = if retry { 15 } else { self.seconds };
+            let backoff = delay.saturating_mul(1 << self.failures.min(12));
+            self.failures += 1;
+            backoff.min(self.seconds.max(900))
+        };
+        self.next = now + Duration::from_secs(delay);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Synced,
+    Pending,
+    Failed,
+    Locked,
+    Authorize,
+    Busy,
+}
+impl Outcome {
+    pub(crate) fn label(self) -> &'static str {
+        tr(match self {
+            Self::Synced => "Synced",
+            Self::Pending => "Downloaded · review pending changes",
+            Self::Failed => "Sync failed · retry scheduled",
+            Self::Locked => "Unlock Mail or 2FA first",
+            Self::Authorize => "Open Sync → A to authorize",
+            Self::Busy => "Unavailable or busy",
+        })
+    }
+}
+
+enum Job {
+    Mail(Vec<mpsc::Receiver<bool>>, bool),
+    Graph(mpsc::Receiver<Outcome>, Arc<AtomicBool>),
+}
+impl Job {
+    fn poll(&mut self) -> Option<Outcome> {
+        use mpsc::TryRecvError::*;
+        match self {
+            Self::Mail(replies, ok) => {
+                replies.retain(|r| match r.try_recv() {
+                    Err(Empty) => true,
+                    result => {
+                        *ok &= result == Ok(true);
+                        false
+                    }
+                });
+                replies.is_empty().then_some(if *ok {
+                    Outcome::Synced
+                } else {
+                    Outcome::Failed
+                })
+            }
+            Self::Graph(rx, _) => match rx.try_recv() {
+                Ok(v) => Some(v),
+                Err(Empty) => None,
+                Err(Disconnected) => Some(Outcome::Failed),
+            },
+        }
+    }
+    fn cancel(&self) {
+        if let Self::Graph(_, stop) = self {
+            stop.store(true, Ordering::Release)
+        }
+    }
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Display {
+    pub now: bool,
+    pub reload: bool,
+    pub running: bool,
+    pub history: String,
+}
+pub(crate) struct Hub {
+    config: Settings,
+    clocks: [Clock; 3],
+    jobs: [Option<Job>; 3],
+    history: std::collections::VecDeque<String>,
+    next_check: Instant,
+}
+impl Hub {
+    pub fn new() -> Self {
+        Self::with_settings(Self::settings(), Instant::now())
+    }
+
+    fn configure(&mut self, config: Settings, now: Instant) {
+        for (i, job) in self.jobs.iter().enumerate() {
+            if self.config.enabled == config.enabled
+                && self.config.modules[i] == config.modules[i]
+                && self.config.seconds[i] == config.seconds[i]
+            {
+                continue;
+            }
+            if let Some(job) = job {
+                job.cancel();
+            }
+            self.clocks[i] = Clock::new(now, config.seconds[i], config.startup);
+        }
+        self.config = config;
+    }
+
+    fn with_settings(config: Settings, now: Instant) -> Self {
+        let clocks = config.seconds.map(|n| Clock::new(now, n, config.startup));
+
+        Self {
+            config,
+            clocks,
+            jobs: [None, None, None],
+            history: Default::default(),
+            next_check: now,
+        }
+    }
+    fn settings() -> Settings {
+        Settings::read(&crate::persist::user_config_text()).unwrap_or(Settings {
+            managed: true,
+            ..Settings::default()
+        })
+    }
+    pub fn managed(&self) -> bool {
+        self.config.managed
+    }
+    fn record(&mut self, i: usize, outcome: Outcome) {
+        let module = tr(["Mail", "Calendar", "Microsoft To Do"][i]);
+        self.history.push_front(format!(
+            "{}  {module}  {}",
+            chrono::Local::now().format("%m-%d %H:%M:%S"),
+            outcome.label()
+        ));
+        self.history.truncate(50);
+    }
+    fn start(&self, app: &mut App, i: usize) -> Result<Job, Outcome> {
+        if i == 0 {
+            if !crate::addons::is_enabled("mail")
+                || !robotou_vault::mail_vault_path().is_some_and(|p| p.is_file())
+            {
+                return Err(Outcome::Busy);
+            }
+            // Prefer the reader's selected folders. If only the account panel exists
+            // it has its own inbox worker. Never refresh both copies of an account.
+            let main = crate::addons::mail_kind("main");
+            let kind = if app
+                .panes
+                .values()
+                .any(|p| crate::addons::canonical_kind(p.kind()) == main)
+            {
+                main
+            } else {
+                app.ensure_box(crate::app::Launcher::Mail);
+                crate::addons::mail_kind("panel")
+            };
+            let replies = app
+                .panes
+                .values_mut()
+                .find(|p| crate::addons::canonical_kind(p.kind()) == kind)
+                .map(|pane| pane.scheduled_refresh(self.managed(), true))
+                .unwrap_or_default();
+            return if replies.is_empty() {
+                Err(Outcome::Busy)
+            } else {
+                Ok(Job::Mail(replies, true))
+            };
+        }
+        let module = MODULES[i];
+        if !crate::addons::is_enabled(module) {
+            return Err(Outcome::Busy);
+        }
+        let stop = Arc::<AtomicBool>::default();
+        let cancel = stop.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name(format!("sync-{module}"))
+            .spawn(move || {
+                let _ = tx.send(crate::calendar::scheduled(module, &cancel));
+            })
+            .map_err(|_| Outcome::Failed)?;
+        Ok(Job::Graph(rx, stop))
+    }
+    pub fn poll(&mut self, app: &mut App) -> bool {
+        let now = Instant::now();
+        let manual = std::mem::take(&mut app.sync_view.now);
+        let reload = std::mem::take(&mut app.sync_view.reload);
+        if now < self.next_check && !manual && !reload {
+            return false;
+        }
+        self.next_check = now + Duration::from_millis(500);
+        if reload || manual {
+            self.configure(Self::settings(), now);
+        }
+        Self::manage_mail(app, self.managed());
+        let mut dirty = manual;
+        let mut refresh = false;
+        for i in 0..3 {
+            if let Some(job) = &mut self.jobs[i] {
+                if let Some(outcome) = job.poll() {
+                    self.jobs[i] = None;
+                    self.record(i, outcome);
+                    self.clocks[i].finish(
+                        now,
+                        matches!(outcome, Outcome::Synced | Outcome::Pending),
+                        self.config.retry,
+                    );
+                    dirty = true;
+                    refresh |= i != 0;
+                }
+                continue;
+            }
+            if !self.config.modules[i]
+                || !(manual || self.config.enabled)
+                || !self.clocks[i].due(now, manual)
+            {
+                continue;
+            }
+            match self.start(app, i) {
+                Ok(job) => self.jobs[i] = Some(job),
+                Err(outcome) => {
+                    self.record(i, outcome);
+                    self.clocks[i].finish(now, false, self.config.retry);
+                }
+            }
+            dirty = true;
+        }
+        if refresh {
+            for pane in app.panes.values_mut().filter(|p|matches!(p.kind(), PaneKind::Addon{addon,..} if matches!(addon.as_str(),"calendar"|"todo"))) {
+                pane.run_command("planner.refresh", &[], &mut Ctx::new());
+            }
+        }
+        if manual && !self.config.modules.contains(&true) {
+            app.notify(tr("Select modules in Settings → Automatic sync").to_owned());
+        }
+        let running = self.jobs.iter().any(Option::is_some);
+        dirty |= app.sync_view.running != running;
+        app.sync_view.running = running;
+        if dirty || app.sync_view.history.lines().next() != self.history.front().map(String::as_str)
+        {
+            app.sync_view.history = self.history.iter().cloned().collect::<Vec<_>>().join("\n");
+        }
+        dirty
+    }
+    pub fn manage_mail(app: &mut App, managed: bool) {
+        for pane in app.panes.values_mut().filter(|p| {
+            matches!(crate::addons::canonical_kind(p.kind()), PaneKind::Addon { addon,.. } if addon.as_str()=="mail")
+        }) {
+            pane.scheduled_refresh(managed, false);
+        }
+    }
+}

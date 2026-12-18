@@ -2792,7 +2792,10 @@ fn failed_automatic_close_preparation_keeps_the_opening_running() {
 
     let marker = data.join("last-session");
     std::fs::create_dir(&marker).unwrap();
-    host.list_started.store(false, Ordering::SeqCst);
+    // The saved workspace may still have background reads of this folder.
+    // Only the restored workspace may signal that its listing has started.
+    let host = Arc::new(dir_files(host.root.clone()));
+    HOST.with(|slot| *slot.borrow_mut() = Some(host.clone()));
     host.hold_lists.store(true, Ordering::SeqCst);
     let (configured, transport) = app_with(probe_ok());
     let hosts = configured.remote.hosts;
@@ -2807,6 +2810,10 @@ fn failed_automatic_close_preparation_keeps_the_opening_running() {
         host.list_started.load(Ordering::SeqCst)
     });
 
+    assert!(
+        app.remote.opening_workspace(),
+        "startup listing must be held"
+    );
     app.execute("remote.close", Vec::new()).unwrap();
     assert!(message(&app).contains("cannot update last-session"));
     assert!(app.remote.opening_workspace());

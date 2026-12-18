@@ -38,6 +38,9 @@ pub(crate) fn advance(app: &mut App, desk: &mut Desk, input: Option<Event>) -> S
         return Step::Tick(false);
     }
     if !app.quit {
+        if let Some(hub) = &mut desk.sync {
+            dirty |= hub.poll(app);
+        }
         dirty |= app.tick_slot();
     }
     let previous = app.desk.id;

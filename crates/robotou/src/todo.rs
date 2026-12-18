@@ -1,6 +1,8 @@
 //! Personal tasks, not the source-comment TODO scanner.
-use crate::personal::{changed, Action, Board, Key, Row};
-use anyhow::{ensure, Result};
+mod details;
+pub(crate) mod timing;
+use crate::personal::{changed, Action, Board, Field, Form, Key, Row};
+use anyhow::{ensure, Context, Result};
 use chrono::{Datelike, Local, NaiveDate};
 use ratatui::crossterm::event::KeyCode;
 use robotou_core::i18n::tr;
@@ -8,44 +10,149 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 
 #[derive(Default)]
-pub struct Tasks(usize);
+pub struct Tasks {
+    view: usize,
+    priority_first: bool,
+    grouped: bool,
+    filter: String,
+}
 
-const VIEWS: [&str; 4] = [
+const VIEWS: [&str; 7] = [
     "Open tasks",
     "Due today",
     "Overdue tasks",
     "Completed tasks",
+    "Due tomorrow",
+    "Due this week",
+    "Task reminders",
 ];
 const FORMAT: &str = "Title | YYYY-MM-DD | 1-3 | tags · Enter / Esc";
 
 impl Tasks {
     fn list(&self, db: &Connection, today: NaiveDate) -> Result<Vec<Row>> {
+        self.list_at(db, today, Local::now().time())
+    }
+
+    fn list_at(
+        &self,
+        db: &Connection,
+        today: NaiveDate,
+        time: chrono::NaiveTime,
+    ) -> Result<Vec<Row>> {
+        let monday = today - chrono::Days::new(today.weekday().num_days_from_monday().into());
         let mut query = db.prepare(
-            "SELECT id,revision,title,due,priority,tags,done FROM tasks
-            WHERE CASE ?1 WHEN 0 THEN done=0 WHEN 1 THEN done=0 AND due=?2
-            WHEN 2 THEN done=0 AND due<?2 ELSE done=1 END
-            ORDER BY due IS NULL, due, priority, id",
+            "WITH visible AS (
+                SELECT t.*, COALESCE(pi.list_name,i.list_name,'') AS list_name,
+                    COALESCE(i.note,'') AS note, i.parent_id, p.title AS parent_title,
+                    s.clock,s.rule,s.lead,s.snooze,s.notified,
+                    (t.due<?2 OR (t.due=?2 AND s.clock<?8)) AS late
+                FROM tasks t LEFT JOIN task_info i ON i.task_id=t.id
+                LEFT JOIN task_timing s ON s.task_id=t.id
+                LEFT JOIN tasks p ON p.id=i.parent_id LEFT JOIN task_info pi ON pi.task_id=p.id
+                WHERE t.done=(?1=3) AND CASE ?1
+                    WHEN 1 THEN t.due=?2 WHEN 2 THEN late WHEN 4 THEN t.due=?3
+                    WHEN 5 THEN t.due BETWEEN ?4 AND ?5
+                    WHEN 6 THEN s.notified=1 OR s.snooze IS NOT NULL ELSE 1 END
+            )
+            SELECT id,revision,title,due,priority,tags,done,list_name,note,parent_title,
+                (SELECT COUNT(*) FROM task_info WHERE parent_id=visible.id),
+                clock, rule, lead, snooze, COALESCE(late,0),COALESCE(notified,0)
+            FROM visible
+            ORDER BY CASE WHEN ?7 THEN list_name END COLLATE NOCASE,
+                CASE WHEN ?7 THEN COALESCE(parent_id,id) END,
+                CASE WHEN ?7 THEN parent_id IS NOT NULL END,
+                CASE WHEN ?6 THEN priority END, due IS NULL, due, clock IS NULL, clock, priority, id",
         )?;
-        let rows = query.query_map(params![self.0 as i64, today.to_string()], |r| {
+        let today_iso = today.to_string();
+        let dates = params![
+            self.view as i64,
+            today_iso,
+            (today + chrono::Days::new(1)).to_string(),
+            monday.to_string(),
+            (monday + chrono::Days::new(6)).to_string(),
+            self.priority_first,
+            self.grouped,
+            time.format("%H:%M").to_string(),
+        ];
+        let filter = self.filter.to_lowercase();
+        let rows = query.query_map(dates, |r| {
             let title: String = r.get(2)?;
             let due = r.get::<_, Option<String>>(3)?.unwrap_or_default();
             let p: i64 = r.get(4)?;
             let tags: String = r.get(5)?;
+            let list: String = r.get(7)?;
+            let note: String = r.get(8)?;
+            let parent: Option<String> = r.get(9)?;
+            let children: i64 = r.get(10)?;
+            if !filter.is_empty()
+                && ![&title, &tags, &list, &note]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&filter))
+            {
+                return Ok(None);
+            }
             let mark = if r.get::<_, bool>(6)? {
                 "✓"
-            } else if !due.is_empty() && due < today.to_string() {
+            } else if r.get::<_, bool>(15)? {
                 "!"
             } else {
                 "·"
             };
-            Ok(Row {
+            let mut label = format!("{mark} P{p} ");
+            if !due.is_empty() {
+                label.push_str(&format!("{due} "));
+                if let Some(clock) = r.get::<_, Option<String>>(11)? {
+                    label.push_str(&format!("{clock} "));
+                }
+            }
+            if parent.is_some() {
+                label.push_str("  ↳ ");
+            }
+            label.push_str(&title);
+            if r.get::<_, Option<String>>(12)?
+                .is_some_and(|rule| rule != "once")
+            {
+                label.push_str(" ↻");
+            }
+            if let Some(until) = r
+                .get::<_, Option<i64>>(14)?
+                .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+            {
+                label.push_str(&format!(
+                    " ⏰ {}",
+                    until.with_timezone(&Local).format("%m-%d %H:%M")
+                ));
+            } else if r.get::<_, i64>(16)? == 1 {
+                label.push_str(" ⏰");
+            } else if r.get::<_, i64>(16)? == 0 && r.get::<_, Option<i64>>(13)?.is_some() {
+                label.push_str(" •");
+            }
+            if children > 0 {
+                label.push_str(&format!(" ({children})"));
+            }
+            if !list.is_empty() {
+                label.push_str(&format!(" [{list}]"));
+            }
+            if let Some(parent) = parent {
+                label.push_str(&format!(" ← {parent}"));
+            }
+            if !tags.is_empty() {
+                label.push_str(&format!("  {tags}"));
+            }
+            if !note.is_empty() {
+                label.push_str(&format!("  · {note}"));
+            }
+            Ok(Some(Row {
                 date: None,
+                schedule: None,
                 key: Some(Key(r.get(0)?, r.get(1)?)),
-                label: format!("{mark} P{p} {due:10}  {title}   {tags}"),
+                label,
                 draft: format!("{title} | {due} | {p} | {tags}"),
-            })
+            }))
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        Ok(rows
+            .filter_map(Result::transpose)
+            .collect::<rusqlite::Result<_>>()?)
     }
 }
 impl Board for Tasks {
@@ -54,14 +161,75 @@ impl Board for Tasks {
     const ICON: &'static str = "☑";
     const OPEN: &'static str = "Todo: personal tasks";
     const COMMAND: &'static str = "todo.open";
-    const HELP: &'static str = "1 Open · 2 Today · 3 Overdue · 4 Done · Space Toggle";
+    const TABS: &'static [&'static str] = &[
+        "1 Open",
+        "2 Today",
+        "3 Overdue",
+        "4 Done",
+        "5 Tomorrow",
+        "6 This week",
+        "7 Reminders",
+    ];
+    const CONTROLS: &'static [(KeyCode, &'static str)] = &[
+        (KeyCode::Char('f'), "f Filter"),
+        (KeyCode::Char('u'), "u Sync"),
+        (KeyCode::Char('s'), "s Sort"),
+        (KeyCode::Char('g'), "g Group"),
+        (KeyCode::Char('d'), "d Details"),
+        (KeyCode::Char('t'), "t Timing"),
+        (KeyCode::Char('z'), "z Snooze"),
+        (KeyCode::Char('+'), "+ Subtask"),
+        (KeyCode::Char('m'), "m Mark"),
+        (KeyCode::Char('a'), "a All"),
+    ];
+    const FIELDS: &'static [Field] = &[Field::Title, Field::Due, Field::Priority, Field::Tags];
+    fn view(&self) -> usize {
+        self.view
+    }
+    fn filter(&mut self) -> Option<&mut String> {
+        Some(&mut self.filter)
+    }
+    const BATCH: bool = true;
+    fn completed_view(&self) -> bool {
+        self.view == 3
+    }
     const FORMAT: &'static str = FORMAT;
     const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS tasks(
         id INTEGER PRIMARY KEY AUTOINCREMENT,revision INTEGER NOT NULL DEFAULT 1,
         title TEXT NOT NULL,due TEXT,priority INTEGER NOT NULL CHECK(priority BETWEEN 1 AND 3),
-        tags TEXT NOT NULL,done INTEGER NOT NULL DEFAULT 0)";
+        tags TEXT NOT NULL,done INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS task_info(
+            task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+            list_name TEXT NOT NULL DEFAULT '',note TEXT NOT NULL DEFAULT '',
+            parent_id INTEGER REFERENCES tasks(id) ON DELETE RESTRICT CHECK(parent_id<>task_id));
+        CREATE INDEX IF NOT EXISTS task_children ON task_info(parent_id);
+        CREATE TABLE IF NOT EXISTS task_timing(
+            task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+            clock TEXT,rule TEXT NOT NULL DEFAULT 'once',lead INTEGER CHECK(lead BETWEEN 0 AND 1439),
+            snooze INTEGER,notified INTEGER NOT NULL DEFAULT 0 CHECK(notified BETWEEN 0 AND 2));
+        CREATE TRIGGER IF NOT EXISTS task_reschedule AFTER UPDATE OF due ON tasks
+        WHEN NEW.due IS NOT OLD.due BEGIN
+            UPDATE task_timing SET snooze=NULL,notified=0 WHERE task_id=NEW.id;
+            DELETE FROM task_timing WHERE task_id=NEW.id AND NEW.due IS NULL;
+        END";
     fn header(&self) -> String {
-        format!("{}  /  {}", tr(Self::TITLE), tr(VIEWS[self.0]))
+        let sort = if self.grouped {
+            "Task list"
+        } else if self.priority_first {
+            "Priority"
+        } else {
+            "Due date"
+        };
+        let mut title = format!(
+            "{} / {} · ↑ {}",
+            tr(Self::TITLE),
+            tr(VIEWS[self.view]),
+            tr(sort)
+        );
+        if !self.filter.is_empty() {
+            title.push_str(&format!(" · {} {}", tr("Filtered:"), self.filter));
+        }
+        title
     }
     fn rows(&self, db: &Connection, _: &Path) -> Result<Vec<Row>> {
         self.list(db, Local::now().date_naive())
@@ -108,18 +276,46 @@ impl Board for Tasks {
         };
         changed(affected)
     }
-    fn delete(&self, db: &Connection, Key(id, rev): Key) -> Result<()> {
-        changed(db.execute("DELETE FROM tasks WHERE id=? AND revision=?", [id, rev])?)
+    fn save_form(&self, db: &Connection, key: Option<Key>, text: &str, form: &Form) -> Result<()> {
+        match form {
+            Form::Main => self.save(db, key, text),
+            Form::Timing => timing::save(db, key.context("Missing task")?, text),
+            Form::Snooze => {
+                timing::snooze(db, key.context("Missing task")?, text, chrono::Utc::now())
+            }
+            Form::LinkedTask(_) => anyhow::bail!("Expected a local task form"),
+            Form::Child => details::save_child(self, db, key.context("Missing parent")?, text),
+            Form::Details(_) | Form::ChildNote => {
+                details::save(db, key.context("Missing task")?, form, text)
+            }
+        }
+    }
+    fn delete(&self, db: &Connection, key: Key) -> Result<()> {
+        details::delete(db, key)
     }
     fn action(&mut self, code: KeyCode, selected: Option<(&Connection, Key)>) -> Result<Action> {
         match code {
-            KeyCode::Char(n @ '1'..='4') => self.0 = n as usize - '1' as usize,
+            KeyCode::Char(n @ '1'..='7') => self.view = n as usize - '1' as usize,
+            KeyCode::Char('s') => {
+                self.grouped = false;
+                self.priority_first = !self.priority_first;
+            }
+            KeyCode::Char('g') => self.grouped = !self.grouped,
+            KeyCode::Char('d' | '+' | 't' | 'z') => {
+                if let Some((db, key)) = selected {
+                    return match code {
+                        KeyCode::Char('d') => details::details(db, key),
+                        KeyCode::Char('+') => details::new_child(db, key),
+                        _ => timing::edit(db, key, code == KeyCode::Char('z')),
+                    };
+                }
+                return Ok(Action::Refresh {
+                    reset_selection: false,
+                });
+            }
             KeyCode::Char(' ') => {
-                if let Some((db, Key(id, rev))) = selected {
-                    changed(db.execute(
-                        "UPDATE tasks SET done=NOT done, revision=revision+1 WHERE id=? AND revision=?",
-                        [id,rev],
-                    )?)?;
+                if let Some((db, key)) = selected {
+                    timing::toggle(db, key)?;
                 }
                 return Ok(Action::Refresh {
                     reset_selection: false,
@@ -155,6 +351,38 @@ mod tests {
     }
     use super::*;
     #[test]
+    fn tomorrow_and_iso_week_exclude_done_and_undated_tasks() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(Tasks::SCHEMA)?;
+        let mut board = Tasks::default();
+        for task in [
+            "old | 2024-12-29",
+            "monday | 2024-12-30",
+            "tomorrow | 2025-01-01",
+            "sunday | 2025-01-05",
+            "next week | 2025-01-06",
+            "done | 2025-01-01",
+            "no date",
+        ] {
+            board.save(&db, None, task)?;
+        }
+        db.execute("UPDATE tasks SET done=1 WHERE title='done'", [])?;
+        let today = "2024-12-31".parse()?;
+        board.action(KeyCode::Char('5'), None)?;
+        let tomorrow = board.list(&db, today)?;
+        assert_eq!(tomorrow.len(), 1);
+        assert!(tomorrow[0].label.contains("tomorrow"));
+        board.action(KeyCode::Char('6'), None)?;
+        for date in [today, "2025-01-05".parse()?] {
+            let week = board.list(&db, date)?;
+            assert_eq!(week.len(), 3);
+            assert!(week[0].label.contains("monday"));
+            assert!(week[2].label.contains("sunday"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn todo_round_trip_filter_completion_and_stale_writes() -> Result<()> {
         let home = tempfile::tempdir()?;
         let open = || crate::personal::open(home.path(), Tasks::SCHEMA);
@@ -182,17 +410,20 @@ mod tests {
         drop(db);
         let db = open()?;
         assert_eq!(tasks.list(&db, now)?.len(), 3);
-        assert_eq!(Tasks(2).list(&db, now)?.len(), 1);
-        let row = Tasks(1).list(&db, now)?.remove(0);
+        tasks.action(KeyCode::Char('3'), None)?;
+        assert_eq!(tasks.list(&db, now)?.len(), 1);
+        tasks.action(KeyCode::Char('2'), None)?;
+        let row = tasks.list(&db, now)?.remove(0);
         assert!(row.label.contains("#dev") && row.label.contains("P1"));
         let key = row.key.unwrap();
         tasks.action(KeyCode::Char(' '), Some((&db, key)))?;
         assert!(tasks.save(&db, Some(key), "stale").is_err());
         assert!(tasks.delete(&db, key).is_err());
-        assert!(Tasks(1).list(&db, now)?.is_empty());
-        let done = Tasks(3).list(&open()?, now)?.remove(0);
+        assert!(tasks.list(&db, now)?.is_empty());
+        tasks.action(KeyCode::Char('4'), None)?;
+        let done = tasks.list(&open()?, now)?.remove(0);
         tasks.delete(&db, done.key.unwrap())?;
-        assert!(Tasks(3).list(&db, now)?.is_empty());
+        assert!(tasks.list(&db, now)?.is_empty());
         Ok(())
     }
 }

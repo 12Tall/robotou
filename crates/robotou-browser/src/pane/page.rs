@@ -157,6 +157,7 @@ pub struct PageTab {
     pub selected: Option<SpanRef>,
     /// A text field being edited: its field number and the working text.
     pub field_edit: Option<(usize, LineEdit)>,
+    pub(super) dropdown: robotou_core::suggest::SuggestionList,
     pub load: Load,
     pub raw: Option<Raw>,
     pub doc: Option<Doc>,
@@ -178,6 +179,7 @@ impl PageTab {
             hscroll: 0,
             selected: None,
             field_edit: None,
+            dropdown: Default::default(),
             load: Load::Idle,
             raw: None,
             doc: None,

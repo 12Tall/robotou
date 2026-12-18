@@ -16,7 +16,11 @@ const HINT_KEYS: &[u8] = b"asdfghjkl";
 const MAX_DIGITS: usize = 7;
 
 pub(super) fn popup_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
-    if p.address.is_some() {
+    if p.active_tab().dropdown.is_open() {
+        let action = p.active_tab_mut().dropdown.choice_key(&key);
+        p.accept_choice(action);
+        Handled::Yes
+    } else if p.address.is_some() {
         address_key(p, key, ctx)
     } else if p.hints.is_some() {
         hint_key(p, key, ctx);
@@ -306,6 +310,9 @@ fn page_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
             let end = p.max_scroll();
             p.set_scroll(end);
         }
+        KeyCode::Left | KeyCode::Right if p.selected_is(FieldKind::Radio) => {
+            p.step_radio(key.code == KeyCode::Right)
+        }
         KeyCode::Left if p.selected_is(FieldKind::Select) => p.step_select(-1),
         KeyCode::Right if p.selected_is(FieldKind::Select) => p.step_select(1),
         KeyCode::Left | KeyCode::Char('h') => p.hscroll_by(-1),
@@ -549,10 +556,23 @@ impl BrowserPane {
                     }
                     FieldKind::Radio => self.select_radio(n),
                     FieldKind::Select => {
-                        if let Some(field) = self.field_mut(n) {
-                            if !field.options.is_empty() {
-                                field.selected = (field.selected + 1) % field.options.len();
-                            }
+                        let tab = self.active_tab_mut();
+                        if let Some(field) = tab
+                            .doc
+                            .as_ref()
+                            .and_then(|d| d.field(n))
+                            .filter(|f| !f.disabled)
+                        {
+                            tab.dropdown.choices(
+                                field.options.iter().enumerate().map(|(i, o)| {
+                                    robotou_core::suggest::Candidate {
+                                        value: i.to_string(),
+                                        label: o.label.clone(),
+                                        folder: false,
+                                    }
+                                }),
+                                field.selected,
+                            );
                         }
                     }
                     FieldKind::Submit => self.submit_form(n, Some(n), ctx),
@@ -592,12 +612,62 @@ impl BrowserPane {
         let Some(SpanRef::Field(n)) = self.active_tab().selected else {
             return;
         };
-        if let Some(field) = self.field_mut(n) {
+        if let Some(field) = self.field_mut(n).filter(|f| !f.disabled) {
             let count = field.options.len() as isize;
             if count > 0 {
                 field.selected = (field.selected as isize + delta).rem_euclid(count) as usize;
             }
         }
+    }
+
+    pub(super) fn accept_choice(&mut self, action: robotou_core::suggest::Action) {
+        let robotou_core::suggest::Action::Accept(c) = action else {
+            return;
+        };
+        let Some(SpanRef::Field(n)) = self.active_tab().selected else {
+            return;
+        };
+        if let Some(field) = self
+            .field_mut(n)
+            .filter(|f| f.kind == FieldKind::Select && !f.disabled)
+        {
+            if let Ok(i) = c.value.parse::<usize>() {
+                if i < field.options.len() {
+                    field.selected = i;
+                }
+            }
+        }
+    }
+
+    fn step_radio(&mut self, forward: bool) {
+        let tab = self.active_tab();
+        let (Some(doc), Some(SpanRef::Field(n))) = (&tab.doc, tab.selected) else {
+            return;
+        };
+        let Some(current) = doc.field(n) else { return };
+        if current.name.as_deref().is_none_or(str::is_empty) {
+            return;
+        }
+        let group: Vec<_> = doc
+            .fields
+            .iter()
+            .filter(|f| {
+                f.kind == FieldKind::Radio
+                    && !f.disabled
+                    && f.form == current.form
+                    && f.name == current.name
+            })
+            .map(|f| (f.n, f.line))
+            .collect();
+        let Some(at) = group.iter().position(|&(id, _)| id == n) else {
+            return;
+        };
+        let (next, line) = group[(at + if forward { 1 } else { group.len() - 1 }) % group.len()];
+        if line < tab.scroll || line >= tab.scroll + self.page_height {
+            self.set_scroll(line);
+        }
+        self.active_tab_mut().selected = Some(SpanRef::Field(next));
+        self.select_radio(next);
     }
 
     fn field_mut(&mut self, n: usize) -> Option<&mut crate::layout::Field> {
@@ -614,14 +684,18 @@ impl BrowserPane {
         let Some(doc) = self.active_tab_mut().doc.as_mut() else {
             return;
         };
-        let Some((form, name)) = doc.field(n).map(|f| (f.form, f.name.clone())) else {
+        let Some((form, name)) = doc
+            .field(n)
+            .filter(|f| !f.disabled)
+            .map(|f| (f.form, f.name.clone()))
+        else {
             return;
         };
-        for field in doc
-            .fields
-            .iter_mut()
-            .filter(|f| f.kind == FieldKind::Radio && f.form == form && f.name == name)
-        {
+        for field in doc.fields.iter_mut().filter(|f| {
+            f.kind == FieldKind::Radio
+                && f.form == form
+                && (f.n == n || (name.as_deref().is_some_and(|s| !s.is_empty()) && f.name == name))
+        }) {
             field.checked = field.n == n;
         }
     }

@@ -1056,11 +1056,18 @@ restarted.
 | In the form | Key / mouse |
 | --- | --- |
 | Choose a setting | ↑↓, PgUp/PgDn, wheel; click a row |
-| Switch on/off, pick the next value | Space or Enter, ←/→ for the previous/next; click the value |
-| Type a number, text or command | Enter, type, Enter saves; Esc cancels |
+| Switch on/off | Space or click the checkbox |
+| Open a ▾ list | Space or click the value; arrows preview, Space/Enter or Ctrl+S accepts, Esc cancels |
+| Type a number, text or command | Enter, type, Ctrl+S saves; Esc backs out one layer |
 | Back to the default (removes it from the file) | Del |
 | Add a remote host | `Add a host…`, then `id destination root` |
 | Edit the file as text / `keymap.toml` / set up a provider | `c` / `k` / `p`, or the buttons at the end |
+
+Space stays literal in text fields. In a radio group use ←/→ to move the
+selection, or click an option. Space selects without unchecking the active
+option. In a browser form, accepting a dropdown does not submit the page.
+In the provider wizard, Space selects a row. Ctrl+S saves at the review
+step only. Esc closes the innermost list, edit or dialog first.
 
 Settings found in the palette (`keep running`, `language`) open the form at their row.
 
@@ -1314,8 +1321,11 @@ While a remote workspace is open:
   doubling) and may show `(ended)` while the host is still away; the workspace connection alone
   keeps trying about once a minute. When that connection comes back,
   the sub-tab reattaches once to the same session by itself. `remote terminal` later, even after
-  `detach`, also reattaches to it; choosing **Close terminals** when quitting ends it. Typing `exit` in it ends it for good. Sessions an
-  older robotou left in tmux on the host are not shown any more: attach to them there by hand
+  `detach`, also reattaches to it. **Alt+W**, **×** or `term close` on a connected terminal
+  ends that shell and its running commands. Reusing its tab name starts a fresh shell.
+  Closing a disconnected tab cannot reliably end the remote shell; check **Terminal sessions**
+  after reconnecting. Choosing **Close terminals** when quitting or typing `exit` also ends it.
+  Sessions an older robotou left in tmux on the host are not shown any more: attach to them there by hand
   (`tmux attach`). `remote close` closes the sub-tab and leaves the session running on the host (end
   it with `exit`, in the Sessions tab, or with `robotou server kill <name>` there;
   `robotou server interrupt <name>` types Ctrl+C into it);
@@ -1701,7 +1711,7 @@ color = "green"    # red, green, yellow, blue, magenta, cyan or #rrggbb
 
 The tree lists saved databases even when they are closed (`▸ ○ shop`, in their colour); Enter opens
 one. An open database that is saved shows under its saved name, also in `sql use`. In the form,
-Tab or ↑/↓ move between fields, Space ticks Create or Read only and changes the colour, Enter
+Tab or ↑/↓ move between fields, Space ticks Create or Read only or opens the colour list. Ctrl+S or Enter
 checks the file (it must exist, or must not when Create is ticked), saves the entry and opens the
 database, and Esc closes the form. A `connections.toml` that cannot be read is reported and never
 overwritten. `sql demo` makes `robotou-demo.db` in the data folder on a background thread the first
@@ -1848,12 +1858,59 @@ title and Enter. Optional fields use `Title | YYYY-MM-DD | priority | tags`,
 for example `Book tickets | 2027-01-04 | 1 | #trip #home`. Leave a field
 blank to skip it. Priority 1 is highest; 2 is the default. The date uses
 the local calendar. If this build includes Calendar and both add-ons are
-enabled, Calendar shows open tasks with due dates as read-only entries.
+enabled, Calendar shows open tasks with due dates. You can add, edit and
+complete them there using the same local Todo data.
 
-1–4 select open, today, overdue and completed. ↑/↓ select a task, Space
-toggles completion, e edits, x then y deletes, Esc cancels, r reloads.
-Changes from another session are not overwritten by stale edits. The
-profile's `todo/local.sqlite3` is local and not encrypted. Disable in
+Press o or click More to see available actions and views in Todo or Calendar.
+Use ↑/↓, PgUp/PgDn, Home/End or the wheel to move. Enter, a click, or
+the displayed shortcut runs an action. Esc closes the menu without changing
+the selection. Marked batches keep their own controls instead.
+
+1–4 select open, today, overdue and completed. 5 shows tomorrow and 6 shows
+this Monday through Sunday, including overdue tasks in that week. Click the
+tabs or use their numbers. Press f to filter titles, tags, lists and notes,
+Enter to apply (an empty filter clears it), Esc to cancel. Press s to switch
+between due and priority order. Filters and sorting stay in the open pane.
+
+- d opens task details. Enter a list name or choose an existing one with F2,
+  then Tab to add a one-line note. Clear the name to leave the list. Use g
+  to group by list and show subtasks immediately after their parent.
+- + creates a subtask of the selected top-level task. Subtasks inherit the
+  parent's list, have their own due date, note and completion status, and
+  remain searchable even if the parent isn't in the view. Remove subtasks
+  before deleting a parent; there is no cascading delete.
+- m or a click on the row checkbox marks a task. a selects or clears all
+  tasks in the current filtered view, including rows off screen. Space
+  completes the selection (reopens it in Done). Esc clears marks without
+  saving. If another session changed a selected task, the entire batch
+  rolls back; Esc then r reloads the list.
+- t opens timing for an open task. Use Tab, F2 or clicks to set the date,
+  local time, repeat rule and optional alert (0–1439 minutes before the
+  deadline). Date-only tasks become overdue the next day. Changing the
+  date resets a snooze; clearing the date also clears time and recurrence.
+- Completing a repeating task creates one next occurrence based on its
+  due date, not the completion date. Daily, weekly, monthly and yearly
+  rules skip absent dates (Jan 31 → Mar 31). The new task inherits priority,
+  tags, list, note, parent, time and alert, not child tasks. Reopening and
+  completing the old occurrence cannot create a second copy.
+- 7 shows delivered and snoozed reminders. Use z to choose a delay or
+  dismiss this occurrence, then Enter to save. Snoozing does not change
+  the deadline. Use r to refresh an already open view. A reminder missed
+  while offline is delivered once on the next poll with Todo enabled.
+  The global notification contains a count, not private task titles.
+  Calendar does not need to be enabled.
+
+Use ↑/↓ or the wheel to select a task, Space to toggle completion, e or a
+double click to edit, x then y to delete, Esc to cancel, r to reload.
+In the form, Tab moves between fields. Click Due date or Priority, or press
+F2 in that field, to pick a value. The Tags picker reuses up to 64 tag sets
+from the current list; Tab to the field to type new tags. Apply/Enter returns
+to the draft; save with Enter. You can still paste a complete pipe-separated task.
+If another session edits or deletes the task, saving a stale edit does not
+overwrite it. F4 prepares a new draft with just the four task fields above,
+not notes, lists, parent links, repetition or reminders. Review and press
+Enter to insert the copy, or Esc to discard. This also applies to task edits
+in Calendar. The profile's `todo/local.sqlite3` is local and not encrypted. Disable in
 Settings → Add-ons without deleting data.
 
 ## 2FA codes (OTP box)
@@ -2162,9 +2219,49 @@ GET, without saved form data.
 ## Local calendar
 
 Use `/calendar` (or `calendar.open`) to enable the optional local add-on. 1–4 show
-month, Monday-based week, day and the next 30 days as lists. Use ←/→ for
-adjacent periods, t for today, ↑/↓ to select, n to add, e to edit and x then
-y to delete. Edit/delete apply to the entire recurring series. Esc cancels.
+month, Monday-based week, day and the next 30 days. Click a date to select
+it; double-click for day view. Use ←/→ for adjacent periods, t for today,
+↑/↓ or the wheel to select, n to add on the selected date, e or double-click
+to edit and x then y to delete. Edit/delete apply to the entire recurring
+series. Esc cancels. If another session changes or deletes the event during
+an edit, Enter will not overwrite it. F4 prepares a separate copy of the
+event or its whole repeating series. Only Enter in that new draft saves it.
+
+Press o or click More for all available actions and views, even in a narrow pane.
+Press g in any Calendar view to jump to a date without opening an event.
+In the picker, use ‹ / › or PgUp/PgDn for months, « / » or [ / ] for years,
+and t for today. The day is clamped to the last day of short months. Enter
+or Apply moves the current view; Esc leaves the original selection untouched.
+In Todo, g still groups tasks.
+
+The month grid marks today with an underline, the selected date with brackets,
+events with • and due tasks with □. It shows a lunar date or festival and,
+when space permits, an item preview. The week grid shows occupied two- or
+four-hour blocks (■). Click a time block or use PgUp/PgDn to select one on
+the current date. Double-click or press Enter to start a draft in a free
+block, or edit a matching event in a busy block. Timed events take priority
+over all-day entries, then list order breaks ties. Press n to start a new
+draft at the block's start even when busy. Nothing is saved until you
+confirm the form. Esc clears the block selection; clicking a date or row
+also restores the default 09:00 start. Small panes fall back to a compact
+grid or just the list.
+Offline Chinese lunar dates cover 1900-01-31 through 2100-12-31, including
+leap months (L). The 24 solar terms for 1901–2100 use the dates in the
+[Hong Kong Observatory tables](https://www.hko.gov.hk/tc/gts/time/conversion1_text.htm).
+
+In month, week and date pickers, 休 (H) marks a day off and 班 (W) a make-up
+workday in mainland China. The selected date shows details even when the cell
+is too narrow for a badge. Only dates explicitly listed in the State Council
+General Office notices for 2020–2027 are marked, including the 2020 Spring
+Festival extension. No days off are inferred from festivals or weekends.
+These tables work offline; source references are in `personal/china_schedule.rs`.
+
+Tab between fields. Click a ▾ field or press Space or F2 for a date/time, recurrence
+or reminder picker. Arrows move by day or week, PgUp/PgDn by month,
+and [ / ] by year. This also works for Todo due dates. For
+times, Tab switches between the date, hours and minutes; use arrows or +/−.
+Space or Enter applies a pick, Esc returns without changing the draft. Ctrl+S
+applies the current pick and saves the form. Enter in the form still saves. The single-line syntax below also works for quick entry.
 
 Enter `2027-01-04 09:30 +09:00 | Planning | weekly | 15 | 10:15`. The start
 and title are required. Omit the offset to use the local offset at that instant.
@@ -2172,14 +2269,178 @@ The optional fifth field is the exclusive end, in the same offset. Use HH:MM
 for a later time that day or specify the date too, e.g.
 `2027-01-04 23:30 +09:00 | Review | once | | 2027-01-05 01:00`.
 Old entries and omitted ends default to 60 minutes. Editing shows the end.
-Daily, weekly and monthly series allow durations up to 1, 7 and 28 days.
-Events retain that **fixed UTC offset**; repeats do not track DST rules. Use
-once, daily, weekly or monthly (missing days are skipped). The optional
+Press a on a date for an all-day event. Date-only starts use civil dates,
+not instants. The optional Through date is **inclusive**: for example,
+`2027-05-01 | Trip | once | | 2027-05-03 | travel` covers three dates.
+Leave Through empty for one day. Reminders count back from local midnight.
+The sixth field is an optional category: work, personal, family, travel or
+health. Click Category or use F2. Each category has both a name and a color.
+Spanning events appear on every covered day in month and week views but
+only once per occurrence in the agenda.
+
+Daily, weekly, monthly and yearly series allow durations up to 1, 7, 28 and
+365 days. Timed events retain their **fixed UTC offset**; repeats do not track
+DST rules. Use once, daily, weekly, monthly or yearly (missing days such
+as Feb 29 in a non-leap year are skipped). The optional
 reminder is 0–1439 minutes before start; notifications run while enabled and
-robotou is running. Events are local, not connected to Outlook.
-When Todo is enabled its open due tasks appear read-only. Press r to refresh.
+robotou is running. Events stay local until you explicitly link an Outlook calendar.
+With Todo enabled, press + to add a task for the selected date, e or
+double-click a □ task to edit it, or Space to complete it. To delete or
+reopen a task use Todo. Calendar never deletes tasks. Task edits retain
+lists, notes and subtasks and check for changes from other sessions.
+Legacy records without revision data remain read-only. Press r to refresh
+after changes in another pane.
 The profile's `calendar/local.sqlite3` is local, not encrypted; turning the add-on
 off does not delete it.
+
+### Automatic sync (experimental)
+
+Open **Settings → Automatic sync** or run `sync.settings` from All Actions.
+Choose modules, check **enabled**, and set each interval in minutes (1–1440).
+The controls apply immediately. New scheduling is opt-in. Without a `[sync]`
+section the existing one-minute refresh of open, unlocked mail continues.
+Once configured, the master switch and the mail switch govern periodic mail
+refresh; normal interactive actions, including opening a folder, still work.
+
+```toml
+[sync]
+enabled = false
+startup = true
+retry = true
+mail = false
+mail_minutes = 1
+calendar = false
+calendar_minutes = 5
+todo = false
+todo_minutes = 5
+```
+
+- **Sync selected modules now** (`sync.now`) uses the same authorizations and
+  direction, even with the timer off. **Sync history** (`sync.history`) opens a
+  snapshot of the last 50 results in this process: local time, module and
+  outcome, not message subjects, event names, addresses or tokens.
+- The active workspace drives one scheduler across tabs. A running module
+  does not start twice. Sleep does not accumulate a backlog. Early retry
+  probes after 15 seconds, then backs off exponentially; this detects network
+  recovery on the next attempt, not via an OS network listener. Without early
+  retries the first retry waits the full interval. No system service is
+  installed. A detached resident robotou is still running; quit it to stop.
+- **Mail** uses the existing IMAP workers and their low-priority queue. It
+  refreshes the first page of each current folder (inbox for panel-only mail),
+  not an archive mirror. Locked accounts and busy views (compose, confirmation,
+  account changes or searches) wait. No scheduled sending or deleting.
+- **Calendar / To Do**: enable the relevant add-on. Create or unlock the
+  shared Mail or 2FA vault. In Calendar press **s**, or in Todo press **u**
+  (**s** still sorts). Select **A Auto** to configure the current module.
+  Use an authorized public Microsoft app with device-code support. Choose
+  **N** or Enter for download only or explicitly choose **Y** for automatic
+  uploads of new and edited items, **including pending changes**. Review
+  the permission prompt, verify the application and account at Microsoft,
+  then confirm the primary calendar or default task list. Select the module
+  in sync settings. Repeat **A** to change direction.
+- Each grant requests `offline_access` with `Calendars.Read` or `Tasks.Read`
+  (or the corresponding `.ReadWrite` permission for uploads). It is sealed
+  under the shared vault key in the module's `microsoft.grant` file, including
+  the app ID and binding. Each scheduled run renews access and checks the
+  resource ID before syncing. Locking pauses further requests; a saved vault
+  passphrase may unlock it on startup. If authorization expires, use **A**
+  again. **X Forget** and confirmation remove the local grant, not the
+  Microsoft consent or the database binding. Revoke permissions separately in
+  Microsoft account settings. Changing the default app ID does not change
+  existing grants.
+- **Y** on the *initial* sync screen runs one manual session instead. It
+  reviews uploads individually, including cloud deletions and conflicts.
+  Automatic runs never issue DELETE. Pause automatic uploads before manual
+  review if you want edits to remain pending. Previously sent requests may
+  still complete. Scheduler activity does not extend the vault idle timeout.
+
+#### Microsoft To Do (experimental)
+
+Only the account's **default list** is linked to this profile. The first
+binding does not upload existing private tasks. New ungrouped tasks, plain
+single-line notes, priority, completion and UTC midnight due dates can sync.
+Tags stay local. Named lists, parent/child relationships, active reminders,
+specific times, repeats and unsupported remote formats are not synchronized.
+Local tasks, sync baselines and pending changes are in **unencrypted** SQLite.
+A full paged list is read on each run, not an incremental feed. Missing items
+are verified by ID. After a verified remote removal,
+manual review can keep a private copy or remove an unchanged local task
+while retaining a recovery snapshot. Offline edits are never silently erased. Conflicts block uploads;
+manual sync can keep both versions. Updates and reviewed deletions use ETags.
+Creates include a random robotou linked-resource reference so lost replies
+can be reconciled. If the request body was never sent, an authorized upload
+can retry on the next sync. If delivery is uncertain, automatic sync checks
+all pages for the reference but does not post again. Check Microsoft To Do
+first, then open **u Sync → Y** for manual review. Compare the previous
+attempt and the current task. Approve a retry only if the task is missing:
+a delayed response can otherwise result in a duplicate. Declining leaves it
+pending. A matching reference alone does not prove which version arrived.
+If the returned task differs from both the last upload attempt and the
+current local task, automatic sync leaves it pending. Manual review can
+keep the local edit private and track the cloud task separately.
+Duplicate references are isolated rather than merged or deleted.
+
+### Outlook calendar (experimental, manual sync)
+
+Open `calendar.open` and click **s Sync** (or press **s**; on a narrow
+screen see **o More**). The panel asks before connecting. Check the
+calendar and each proposed change; scroll with ↑/↓ or PgDn. **Y** approves,
+**N** or Enter declines. **Esc** stops further steps and returns to the
+refreshed calendar. Requests already sent cannot be recalled. The command
+`robotou --outlook-sync` remains available in a terminal. There is no
+background service. The mail login is separate.
+Only use an application authorized for robotou with device code flow and
+delegated Microsoft Graph `Calendars.ReadWrite` for sync. Never paste a
+client secret, password or token.
+
+- `robotou --outlook-client` saves a **public application (client) ID** to
+  `outlook-client-id` in the current profile's config directory. Enter
+  `clear` to reset it or press Enter to cancel. No login is performed.
+  The profile default takes precedence over a distributor's build-time
+  `ROBOTOU_OUTLOOK_CLIENT_ID`. Without either, the command prompts for a
+  one-time ID. Sign-in and remote write confirmations are still required.
+- `robotou --outlook-diagnose` shows local counts and saved skip reasons
+  without signing in. If you opt in to a read-only check (`Calendars.Read`),
+  it checks the primary calendar binding and fetches only previously skipped
+  event IDs. It does not import, edit, delete or advance the sync cursor.
+  Counts are by linked event or series, not occurrence. Older records have no
+  original reason; a live check describes the **current** data only.
+
+1. Confirm sign-in, open the Microsoft verification page and check the app
+   and account. Do not share the code. Access is for this invocation only;
+   no refresh token is requested. You can revoke app consent in Microsoft
+   account settings.
+2. Verify the primary calendar owner before confirming the import. The first
+   run binds one calendar to this profile. The initial UTC window covers the
+   previous 90 days and next 366 days. Subsequent pulls use the same window
+   via Graph delta links; this version does not roll the window forward.
+   The panel refreshes on close. After a CLI sync press **r** in Calendar.
+3. Existing private rows are not uploaded. New local events after binding,
+   edits and deletions are proposed one at a time. Only **y** approves a
+   remote write. Declined changes remain pending. A deletion can affect an
+   entire series. Confirmed remote deletions remove the local row and keep a
+   recovery copy in the local SQLite database. Missing pages are not deletions.
+4. For conflicts, keep the local version private and track the Outlook
+   version separately, or decline and leave the conflict blocked. Calendar
+   data, synchronization state and recovery copies are **not encrypted**.
+   If automatic sync is enabled, turn it off separately in Settings.
+
+Supports single events, all-day dates and a subset of unbounded daily,
+weekly, monthly and yearly repeats. One-off timed events are sent in UTC.
+A series uses its own civil weekday and date, even if Graph returned a UTC
+start on the previous day. Supported fixed zones include modern China,
+Taiwan, Tokyo, Singapore and India (Windows or IANA names), plus explicit
+numeric offsets. Unknown or seasonally changing recurrence zones stay
+blocked rather than silently drifting during daylight saving time.
+On the next sync, older records skipped without a reason or because of the
+previous UTC-only restriction are checked again, even with an empty delta.
+A missing item during this check is **not** treated as a deletion.
+Unsupported or cancelled items are reported, not converted to deletions.
+After Outlook reports an edited or cancelled occurrence, the whole series
+stays blocked for import and upload, even across syncs. A later ordinary
+occurrence or master does not prove that all exceptions are gone.
+Meeting writes, unsupported recurrence changes and stale versions are
+refused. There is no Microsoft To Do sync in this command.
 
 ## Plugins
 

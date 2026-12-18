@@ -122,6 +122,10 @@ pub enum Change {
 }
 
 impl Change {
+    pub fn sync(&self) -> bool {
+        matches!(self, Self::Set(at, _) | Self::Remove(at) if matches!(at.first(),Some(Seg::Key(k)) if k=="sync"))
+    }
+
     /// The MCP server it changes or adds.
     pub fn mcp(&self) -> Option<&str> {
         match self {
@@ -520,6 +524,11 @@ impl Form {
         Outcome::None
     }
 
+    pub fn sync_selected(&self) -> bool {
+        self.selected_field()
+            .is_some_and(|f| matches!(f.path.first(),Some(Seg::Key(k)) if k=="sync"))
+    }
+
     pub fn selected_field(&self) -> Option<&Field> {
         match self.rows.get(self.selected) {
             Some(Row::Field(field)) => Some(field),
@@ -543,9 +552,53 @@ impl Form {
         }
     }
 
+    pub(super) fn choosing(&self) -> bool {
+        self.editing.is_none() && self.selected_is_choice() && self.suggestions.is_open()
+    }
+
+    fn open_choice(&mut self) -> Outcome {
+        if let Some(Field {
+            control: Control::Choice(options),
+            value,
+            default,
+            ..
+        }) = self.selected_field().cloned()
+        {
+            let at = options
+                .iter()
+                .position(|v| v == value.as_ref().unwrap_or(&default))
+                .unwrap_or(0);
+            self.suggestions.choices(
+                options
+                    .into_iter()
+                    .map(|value| robotou_core::suggest::Candidate {
+                        label: value.clone(),
+                        value,
+                        folder: false,
+                    }),
+                at,
+            );
+        }
+        Outcome::None
+    }
+
     pub fn handle_key(&mut self, key: &KeyEvent) -> Outcome {
         if self.searching() {
             return self.search_key(key);
+        }
+        if self.choosing() {
+            return match self.suggestions.choice_key(key) {
+                SuggestAction::Accept(candidate) => self.accept_suggestion(candidate),
+                _ => Outcome::None,
+            };
+        }
+        if self.editing.is_none()
+            && self.selected_is_choice()
+            && (key.code == KeyCode::Char(' ')
+                || (key.code == KeyCode::Enter && key.modifiers.is_empty()))
+            && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::CONTROL)
+        {
+            return self.open_choice();
         }
         let offers = self.selected_offers_suggestions();
         if offers && key.code == KeyCode::Char(' ') && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -648,19 +701,6 @@ impl Form {
             }
             KeyCode::End => self.step(isize::MAX),
             KeyCode::Enter | KeyCode::Char(' ') => self.activate(1),
-            KeyCode::Tab if self.selected_is_choice() => {
-                self.refresh_suggestions(false);
-                match self.suggestions.key(key) {
-                    SuggestAction::Accept(candidate) => {
-                        let field = self.selected_field().cloned().expect("choice field");
-                        Outcome::Change(
-                            Change::Set(field.path, Value::from(candidate.value)),
-                            field.label,
-                        )
-                    }
-                    _ => Outcome::None,
-                }
-            }
             KeyCode::Tab => self.section_step(true),
             KeyCode::Right => self.cycle(1),
             KeyCode::Left => self.cycle(-1),
@@ -1015,6 +1055,12 @@ impl Form {
             match self.suggestions.mouse(ev) {
                 SuggestAction::Accept(candidate) => return self.accept_suggestion(candidate),
                 SuggestAction::Consumed => return Outcome::None,
+                SuggestAction::Ignored
+                    if self.choosing() && matches!(ev.kind, MouseEventKind::Down(_)) =>
+                {
+                    self.suggestions.close();
+                    return Outcome::None;
+                }
                 SuggestAction::Ignored => {}
             }
         }
@@ -1047,6 +1093,9 @@ impl Form {
                     }))
                 );
                 if (on_value && quick || again) && self.editing.is_none() {
+                    if self.selected_is_choice() {
+                        return self.open_choice();
+                    }
                     return self.activate(1);
                 }
                 Outcome::None
@@ -1210,10 +1259,10 @@ impl Form {
             {
                 t!("Enter inserts a line · Ctrl+Enter finishes · Esc cancels")
             } else {
-                t!("Enter saves · Esc cancels")
+                t!("Ctrl+S/Enter save · Esc cancel")
             };
         }
-        t!("↑↓ choose · Enter/Space change · ←→ pick · Del default · c config.toml · k keymap.toml · p provider")
+        t!("Space choose/toggle · Ctrl+S save · Esc back · Del default · c config · k keys · p provider")
     }
 }
 
@@ -1279,7 +1328,7 @@ fn field_line(
                 format!("[ ] {}", tr("off"))
             }
         }
-        Control::Choice(_) => format!("‹ {shown} ›"),
+        Control::Choice(_) => format!("▾ {shown}"),
         _ if shown.is_empty() => "—".to_string(),
         _ => shown,
     };
@@ -1434,6 +1483,20 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
             vec![("vault", "remember", Control::Toggle, "true")],
         ),
         (
+            "Automatic sync",
+            vec![
+                ("sync", "enabled", Control::Toggle, "false"),
+                ("sync", "startup", Control::Toggle, "true"),
+                ("sync", "retry", Control::Toggle, "true"),
+                ("sync", "mail", Control::Toggle, "false"),
+                ("sync", "mail_minutes", Control::Number(1, 1440), "1"),
+                ("sync", "calendar", Control::Toggle, "false"),
+                ("sync", "calendar_minutes", Control::Number(1, 1440), "5"),
+                ("sync", "todo", Control::Toggle, "false"),
+                ("sync", "todo_minutes", Control::Number(1, 1440), "5"),
+            ],
+        ),
+        (
             "Status bar",
             vec![
                 ("ui", "status_metrics", Control::Toggle, "true"),
@@ -1480,6 +1543,15 @@ pub fn help_of(section: &str, key: &str) -> &'static str {
         ("files", "icons") => "Icons before names in the files tree",
         ("files", "watch") => "The files tree follows changes on disk and on the host",
         ("terminal", "keep_running") => "Keep shells running after robotou quits",
+        ("sync", "enabled") => "Enable automatic sync while robotou runs",
+        ("sync", "startup") => "Sync on startup or when enabled",
+        ("sync", "retry") => "Retry early after a connection failure",
+        ("sync", "mail") => "Refresh unlocked mail folders",
+        ("sync", "mail_minutes") => "Mail interval (minutes)",
+        ("sync", "calendar") => "Outlook calendar · authorize with s → A",
+        ("sync", "calendar_minutes") => "Calendar interval (minutes)",
+        ("sync", "todo") => "Microsoft To Do · authorize with u → A",
+        ("sync", "todo_minutes") => "To Do interval (minutes)",
         ("vault", "remember") => "Remember the 2FA and mail passphrase",
         _ => "",
     }
@@ -1551,7 +1623,14 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
                 on,
             }));
         }
-        if heading == "Agent" {
+        if heading == "Automatic sync" {
+            for (label, command) in [
+                ("Sync selected modules now", "sync.now"),
+                ("Sync history", "sync.history"),
+            ] {
+                out.push(Row::Button(label, String::new(), Button::Command(command)));
+            }
+        } else if heading == "Agent" {
             out.push(Row::Button(
                 "Set up an agent provider…",
                 String::new(),
@@ -2321,6 +2400,27 @@ mod tests {
         assert!(FileKind::Config
             .validate("[lsp]\ninstall_root = '../workspace'")
             .is_err());
+    }
+
+    #[test]
+    fn uniform_tab_never_saves_a_different_choice_and_outside_click_closes() {
+        let mut form = Form::new("[ui]\nlanguage = \"en\"\n");
+        assert!(form.select("ui.language"));
+        assert!(matches!(
+            form.handle_key(&KeyCode::Tab.into()),
+            Outcome::None
+        ));
+        assert!(form.select("ui.language"));
+        form.handle_key(&KeyCode::Char(' ').into());
+        assert!(form.choosing());
+        let ev = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            row: 0,
+            column: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(matches!(form.handle_mouse(&ev), Outcome::None));
+        assert!(!form.choosing());
     }
 
     #[test]

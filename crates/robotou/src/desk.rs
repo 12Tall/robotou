@@ -295,10 +295,15 @@ pub(crate) struct Desk {
     #[cfg(any(target_os = "linux", windows))]
     pub instance: Option<crate::instance::Instance>,
     parked: Vec<App>,
+    pub(crate) sync: Option<crate::sync_hub::Hub>,
     next_tick: Option<Instant>,
 }
 
 impl Desk {
+    pub(crate) fn start_sync(&mut self) {
+        self.sync = Some(crate::sync_hub::Hub::new());
+    }
+
     #[cfg(any(target_os = "linux", windows))]
     pub fn disconnect_display(&mut self, app: &mut App) {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -457,6 +462,9 @@ impl Desk {
         }
         self.next_tick = Some(now + Duration::from_millis(200));
         for other in &mut self.parked {
+            if let Some(hub) = &self.sync {
+                crate::sync_hub::Hub::manage_mail(other, hub.managed());
+            }
             other.tick_slot();
         }
         self.sync(app) || routed || renamed

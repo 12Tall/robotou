@@ -1869,8 +1869,10 @@ fn the_connection_form_saves_entries_that_the_tree_lists() {
     key(&mut p, KeyCode::Tab, KeyModifiers::NONE);
     type_in(&mut p, " ");
     key(&mut p, KeyCode::Tab, KeyModifiers::NONE);
-    type_in(&mut p, "  ");
-    key(&mut p, KeyCode::Enter, KeyModifiers::NONE);
+    type_in(&mut p, " "); // open colour list, preview green, then save
+    key(&mut p, KeyCode::Down, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Down, KeyModifiers::NONE);
+    key(&mut p, KeyCode::Char('s'), KeyModifiers::CONTROL);
     assert!(
         p.wizard.is_none(),
         "{:?}",

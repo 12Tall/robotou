@@ -436,6 +436,7 @@ pub struct App {
     /// The git branch for the status row, asked for in the background.
     pub git_badge: crate::statusbar::GitPoll,
     reminders: crate::calendar::Reminders,
+    pub(crate) sync_view: crate::sync_hub::Display,
     /// Target-host telemetry for Row 2 of the status bar, polled in the background.
     pub metrics: crate::host_metrics::MetricsPoll,
     /// The column each menu word of the top row starts at, for opening its menu there.
@@ -625,6 +626,7 @@ impl App {
             hidden_docks: Vec::new(),
             git_badge: crate::statusbar::GitPoll::default(),
             reminders: Default::default(),
+            sync_view: Default::default(),
             metrics: crate::host_metrics::MetricsPoll::default(),
             status_targets: Vec::new(),
             menu_words: Vec::new(),
@@ -3451,9 +3453,23 @@ impl App {
             "app.update" => self.update_command(args),
             "lsp.install_answer" => self.answer_lsp_install(&args)?,
             "problems.open" => self.open_problems(true),
+            "sync.settings" => self.run_settings_command("settings.show", vec!["sync".into()])?,
+            "sync.now" => self.sync_view.now = true,
+            "sync.history" => {
+                let history = if self.sync_view.history.is_empty() {
+                    t!("No sync attempts yet.")
+                } else {
+                    self.sync_view.history.clone()
+                };
+                self.show_in_editor(
+                    "editor.open_scratch",
+                    vec![t!("Sync history"), String::new(), history],
+                );
+            }
             "messages.show" => self.show_messages(),
             "messages.dismiss" => self.notices.dismiss(),
             "ui.reload_status_metrics" => {
+                self.sync_view.reload = true;
                 if let Some(text) = args.first() {
                     if let Ok(config) = crate::persist::ui_status_metrics(text) {
                         self.apply_status_metrics_config(config);
@@ -4408,6 +4424,9 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("nav.back", "Navigate back"),
         CommandSpec::new("nav.forward", "Navigate forward"),
         CommandSpec::new("problems.open", "Show problems").slash("problems"),
+        CommandSpec::new("sync.settings", "Automatic sync settings"),
+        CommandSpec::new("sync.now", "Sync selected modules now"),
+        CommandSpec::new("sync.history", "Sync history"),
         CommandSpec::new("messages.show", "Show the last messages").slash("messages"),
         CommandSpec::new("messages.dismiss", "Dismiss the first notification"),
         CommandSpec::new("menu.bar", "Open a menu of the top row (0 File … 5 Help)")

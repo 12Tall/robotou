@@ -156,6 +156,13 @@ fn dispatch_and_poll(
     panic!("request did not reach coordinator")
 }
 
+// These fixtures share the process-wide preview budget. Keep the guard
+// until the coordinator and its leases have been dropped.
+fn preview_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 fn remote_preview_fixture() -> (
     tempfile::TempDir,
     PathBuf,
@@ -181,25 +188,15 @@ fn remote_preview_fixture() -> (
         resources: Default::default(),
         remote: true,
     });
-    let prepared = (0..200)
-        .find_map(|_| {
-            match super::wiring::asset_wiring::prepare_local_preview(
-                root.path(),
-                &path,
-                b"old",
-                AssetKind::Markdown,
-                "http://127.0.0.1:42000",
-                OriginProfile::ActiveContent,
-            ) {
-                Ok(prepared) => Some(prepared),
-                Err(error) if error == "too many isolated previews are active" => {
-                    thread::sleep(Duration::from_millis(5));
-                    None
-                }
-                Err(error) => panic!("cannot prepare remote preview fixture: {error}"),
-            }
-        })
-        .expect("preview capacity did not become available");
+    let prepared = super::wiring::asset_wiring::prepare_local_preview(
+        root.path(),
+        &path,
+        b"old",
+        AssetKind::Markdown,
+        "http://127.0.0.1:42000",
+        OriginProfile::ActiveContent,
+    )
+    .unwrap();
     coordinator.register_local_preview(
         identity.document,
         LocalPreview {
@@ -240,6 +237,7 @@ fn document_state(
 
 #[test]
 fn remote_upload_confirmation_tracks_the_saved_editor_epoch() {
+    let _preview = preview_guard();
     let (_root, path, client, mut coordinator, mut bridge, context, identity) =
         remote_preview_fixture();
     let snapshot = bridge.snapshots.get_mut(&identity.document).unwrap();
@@ -258,6 +256,7 @@ fn remote_upload_confirmation_tracks_the_saved_editor_epoch() {
 
 #[test]
 fn queued_remote_saves_and_conflict_resolutions_end_in_terminal_host_state() {
+    let _preview = preview_guard();
     let (_root, path, client, mut coordinator, mut bridge, context, identity) =
         remote_preview_fixture();
     {
@@ -436,6 +435,7 @@ impl FrozenAssetSource for NoAssets {
 
 #[test]
 fn isolated_content_origin_has_no_control_api() {
+    let _preview = preview_guard();
     let prepared =
         super::wiring::asset_wiring::prepare_preview(super::wiring::asset_wiring::PreviewInput {
             source_reader: std::sync::Arc::new(NoAssets),
@@ -469,6 +469,7 @@ fn isolated_content_origin_has_no_control_api() {
 
 #[test]
 fn asset_references_are_rewritten_to_document_scoped_capabilities() {
+    let _preview = preview_guard();
     let root = tempfile::tempdir().unwrap();
     let page = root.path().join("index.html");
     std::fs::write(
@@ -551,6 +552,7 @@ fn preview_job_generations_are_never_reused_after_completion() {
 
 #[test]
 fn apply_tui_edit_and_refresh_publish_current_editor_text() {
+    let _preview = preview_guard();
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("notes.md");
     std::fs::write(&path, "opening").unwrap();
@@ -682,6 +684,7 @@ fn apply_tui_edit_and_refresh_publish_current_editor_text() {
 
 #[test]
 fn binary_refresh_reacquires_changed_image_bytes_before_advancing_generation() {
+    let _preview = preview_guard();
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("picture.png");
     std::fs::write(&path, b"old-image").unwrap();

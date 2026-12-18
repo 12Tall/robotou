@@ -735,6 +735,7 @@ enum State {
 
 /// The mail panel or the mail tab.
 pub struct MailPane {
+    managed_refresh: bool,
     part: Part,
     /// Where the tab goes once the vault is open.
     go: Option<Go>,
@@ -782,6 +783,7 @@ pub struct MailPane {
     region: MailRegion,
     /// Exact rectangles measured during the last Whole render, used for mouse routing.
     whole_layout: WholeLayout,
+    account_radios: Vec<(Rect, usize, usize)>,
     /// Non-sensitive Agent mutation outcomes retained when private open state is discarded.
     agent_outcomes: crate::agent::MutationOutcomeTracker,
     /// A waiting confirmation survives locking without retaining unlocked mailbox workers.
@@ -912,6 +914,7 @@ impl MailPane {
         CONSTRUCTIONS.with(|count| count.set(count.get() + 1));
         let (renewed_tx, renewed_rx) = channel();
         let mut pane = Self {
+            managed_refresh: false,
             part: Part::Whole,
             go: None,
             asks: Vec::new(),
@@ -953,6 +956,7 @@ impl MailPane {
             renewed_rx,
             region: MailRegion::List,
             whole_layout: WholeLayout::default(),
+            account_radios: Vec::new(),
             agent_outcomes: crate::agent::MutationOutcomeTracker::default(),
             parked_agent: None,
         };
@@ -5366,6 +5370,15 @@ impl MailPane {
                             compose.follow_caret = false;
                             lines = lines.into_iter().skip(compose.scroll).take(shown).collect();
                         }
+                        if let View::AddAccount(form) = &open.view {
+                            self.account_radios = form.account_rows(
+                                &mut lines,
+                                3 + usize::from(self.message.is_some())
+                                    + usize::from(open.confirm.is_some()),
+                                inner,
+                                origin,
+                            );
+                        }
                         render_text(inner, buf, lines);
                         if let Some(caret) = robotou_core::caret::position(buf, inner) {
                             let field = match &mut open.view {
@@ -5578,6 +5591,7 @@ impl Pane for MailPane {
         focused: bool,
         scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
     ) {
+        self.account_radios.clear();
         // Shown locked: open with the remembered passphrase, if there is one.
         if matches!(self.state, State::Locked(_)) {
             self.keyring.recall(self.vaults());
@@ -5632,7 +5646,17 @@ impl Pane for MailPane {
                 return;
             }
         }
-        let (lines, selected) = self.lines(area.width);
+        let (mut lines, selected) = self.lines(area.width);
+        if let State::Open(open) = &self.state {
+            if let View::AddAccount(form) = &open.view {
+                self.account_radios = form.account_rows(
+                    &mut lines,
+                    3 + usize::from(self.message.is_some()) + usize::from(open.confirm.is_some()),
+                    area,
+                    (area.x, area.y),
+                );
+            }
+        }
         let panel = self.part == Part::Panel;
         let metrics = match &self.state {
             State::Open(open) => match &open.view {
@@ -5712,6 +5736,16 @@ impl Pane for MailPane {
         }
     }
 
+    fn popup_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if (robotou_core::suggest::save_key(&key) || key.code == KeyCode::Esc)
+            && matches!(&self.state, State::Open(open) if open.confirm.is_none() &&
+                matches!(open.view,View::AddAccount(_) | View::Compose(_)))
+        {
+            return self.handle_key(key, ctx);
+        }
+        Handled::No
+    }
+
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         self.content.changed();
         if matches!(self.state, State::Open(_)) {
@@ -5769,6 +5803,24 @@ impl Pane for MailPane {
             }
             if open.confirm.is_some() {
                 return Handled::No;
+            }
+            if let (View::AddAccount(form), MouseEventKind::Down(MouseButton::Left)) =
+                (&mut open.view, ev.kind)
+            {
+                if let Some(&(_, i, j)) = self
+                    .account_radios
+                    .iter()
+                    .find(|(r, _, _)| r.contains((ev.column, ev.row).into()))
+                {
+                    if form.focused_label() == ADDRESS {
+                        Self::fill_from_address(form);
+                    }
+                    form.radio(i, j);
+                    Self::form_shows(form);
+                    self.account_radios.clear();
+                    self.region = MailRegion::Content;
+                    return Handled::Yes;
+                }
             }
         }
         if self.part == Part::Whole && matches!(self.state, State::Open(_)) {
@@ -5871,6 +5923,30 @@ impl Pane for MailPane {
             };
         }
         self.list_mouse(ev, selected_line, ctx)
+    }
+
+    fn scheduled_refresh(
+        &mut self,
+        managed: bool,
+        start: bool,
+    ) -> Vec<std::sync::mpsc::Receiver<bool>> {
+        self.managed_refresh = managed;
+        if start && matches!(self.state, State::Locked(_)) {
+            self.keyring.recall(self.vaults());
+        }
+        if !start || !self.keyring.is_generation_unlocked(self.seen) {
+            return vec![];
+        }
+        let Some(open) = self.open_mut().filter(|open| Self::may_refresh(open)) else {
+            return vec![];
+        };
+        open.boxes
+            .iter_mut()
+            .map(|mailbox| {
+                mailbox.last_bg_refresh = Instant::now();
+                mailbox.worker.track_refresh(mailbox.folder.clone(), PAGE)
+            })
+            .collect()
     }
 
     fn tick(&mut self) -> bool {
@@ -6310,6 +6386,19 @@ impl MailPane {
         }
     }
 
+    fn may_refresh(open: &Open) -> bool {
+        open.confirm.is_none()
+            && !matches!(
+                open.view,
+                View::Compose(_) | View::AddAccount(_) | View::SigningIn(_)
+            )
+            && !matches!(open.view, View::Folders(_, Some(_)))
+            && open
+                .boxes
+                .iter()
+                .all(|mailbox| mailbox.search_input.is_none() && !mailbox.search_active)
+    }
+
     fn tick_mail(&mut self) -> bool {
         let mut changed = false;
         if self
@@ -6426,20 +6515,11 @@ impl MailPane {
             return true;
         }
         let mut dirty = followed;
+        let legacy_refresh = !self.managed_refresh && self.part == Part::Whole;
         let Some(open) = self.open_mut() else {
             return followed;
         };
-        let may_refresh = open.confirm.is_none()
-            && !matches!(
-                open.view,
-                View::Compose(_) | View::AddAccount(_) | View::SigningIn(_)
-            )
-            && !matches!(open.view, View::Folders(_, Some(_)))
-            && open
-                .boxes
-                .iter()
-                .all(|mailbox| mailbox.search_input.is_none() && !mailbox.search_active);
-        if may_refresh {
+        if legacy_refresh && Self::may_refresh(open) {
             for mailbox in &mut open.boxes {
                 if mailbox.last_bg_refresh.elapsed() >= Duration::from_secs(60) {
                     mailbox.last_bg_refresh = Instant::now();

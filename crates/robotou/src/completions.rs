@@ -1052,6 +1052,19 @@ fn root_candidates(
                     t!("resident workspace status"),
                 );
             }
+            if context.cursor == Some(0) {
+                option(
+                    &mut out,
+                    "--outlook-client",
+                    t!("Set default Outlook application ID"),
+                );
+                option(&mut out, "--outlook-sync", t!("Sync Outlook calendar"));
+                option(
+                    &mut out,
+                    "--outlook-diagnose",
+                    t!("Check skipped Outlook events"),
+                );
+            }
             option(&mut out, "--fresh", t!("new workspace"));
             option(&mut out, "--version", t!("print the version"));
             option(&mut out, "-V", t!("print the version"));

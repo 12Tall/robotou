@@ -501,6 +501,13 @@ impl Wizard {
                 SuggestAction::Ignored => {}
             }
         }
+        if robotou_core::suggest::save_key(key) {
+            return if self.step == Step::Review {
+                Outcome::Save(self.plan())
+            } else {
+                Outcome::Stay
+            };
+        }
         if key.code == KeyCode::Esc {
             return if self.back() {
                 Outcome::Stay
@@ -520,9 +527,9 @@ impl Wizard {
                 &mut self.source
             };
             match key.code {
-                KeyCode::Up => *at = at.saturating_sub(1),
-                KeyCode::Down => *at = (*at + 1).min(len - 1),
-                KeyCode::Enter => {
+                KeyCode::Up | KeyCode::Left => *at = at.saturating_sub(1),
+                KeyCode::Down | KeyCode::Right => *at = (*at + 1).min(len - 1),
+                KeyCode::Enter | KeyCode::Char(' ') => {
                     if let Err(e) = self.next() {
                         self.problem = Some(e.to_string());
                     }
@@ -534,7 +541,7 @@ impl Wizard {
         if self.step == Step::Review {
             match key.code {
                 KeyCode::Char('t') if self.testing.is_none() => self.test(),
-                KeyCode::Char('d') => self.make_default = !self.make_default,
+                KeyCode::Char('d' | ' ') => self.make_default = !self.make_default,
                 KeyCode::Enter => return Outcome::Save(self.plan()),
                 _ => return Outcome::Ignored,
             }
@@ -769,7 +776,7 @@ impl Wizard {
                     (None, None) => {}
                 }
                 lines.push(Line::styled(
-                    tr("t test (one short request)   d default yes/no   Enter save   Esc back"),
+                    tr("t test · Space default yes/no · Ctrl+S save · Esc back"),
                     bold,
                 ));
             }

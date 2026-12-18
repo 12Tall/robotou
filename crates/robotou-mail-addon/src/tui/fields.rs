@@ -562,12 +562,93 @@ impl Form {
             Value::Choice { options, at } => {
                 match key.code {
                     KeyCode::Left => *at = (*at + options.len() - 1) % options.len(),
-                    KeyCode::Right | KeyCode::Char(' ') => *at = (*at + 1) % options.len(),
+                    KeyCode::Right => *at = (*at + 1) % options.len(),
+                    // Arrows move and check a radio. Space on an already
+                    // checked radio must never silently change the protocol.
+                    KeyCode::Char(' ') => {}
                     KeyCode::Up => self.step(false),
                     KeyCode::Down => self.step(true),
                     _ => return false,
                 }
                 true
+            }
+        }
+    }
+
+    /// The account fields are single-line. Derive hit targets from their
+    /// actual translated spans rather than a second set of label widths.
+    pub fn account_rows(
+        &self,
+        lines: &mut Vec<Line<'static>>,
+        header: usize,
+        area: ratatui::layout::Rect,
+        origin: (u16, u16),
+    ) -> Vec<(ratatui::layout::Rect, usize, usize)> {
+        let mut hits = vec![];
+        let focus = header
+            + self
+                .fields
+                .iter()
+                .take(self.focus)
+                .filter(|f| !f.hidden)
+                .count();
+        let skip = (focus + 1)
+            .saturating_sub(usize::from(area.height))
+            .min(lines.len());
+        for (row, (i, field)) in self
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !f.hidden)
+            .enumerate()
+        {
+            let Value::Choice { options, .. } = &field.value else {
+                continue;
+            };
+            let Some(y) = (row + header)
+                .checked_sub(skip)
+                .filter(|&y| y < usize::from(area.height))
+            else {
+                continue;
+            };
+            let Some(line) = lines.get(row + header) else {
+                continue;
+            };
+            let mut x = line.spans[0].width();
+            for (j, s) in line.spans.iter().skip(1).take(options.len()).enumerate() {
+                let end = x + s.width();
+                if end <= usize::from(area.width) {
+                    hits.push((
+                        ratatui::layout::Rect::new(
+                            area.x - origin.0 + x as u16,
+                            area.y - origin.1 + y as u16,
+                            s.width() as u16,
+                            1,
+                        ),
+                        i,
+                        j,
+                    ));
+                }
+                x = end;
+            }
+        }
+        lines.drain(..skip);
+        hits
+    }
+
+    pub fn radio(&mut self, i: usize, j: usize) {
+        if let Some(FormField {
+            value: Value::Choice { options, at },
+            hidden: false,
+            ..
+        }) = self.fields.get_mut(i)
+        {
+            if j < options.len() {
+                *at = j;
+                if let Some(f) = self.focused_text_mut() {
+                    f.suggestions.close();
+                }
+                self.focus = i;
             }
         }
     }
@@ -598,7 +679,7 @@ impl Form {
                 Value::Choice { options, at } => {
                     let mut spans = vec![label];
                     for (j, o) in options.iter().enumerate() {
-                        let text = format!(" {} ", tr(o));
+                        let text = format!(" {}{} ", if j == *at { "●" } else { "○" }, tr(o));
                         spans.push(if j == *at {
                             Span::styled(text, Style::default().add_modifier(Modifier::REVERSED))
                         } else {
@@ -741,11 +822,45 @@ mod tests {
         assert_eq!(form.focused_label(), "Sign in with");
         form.key(&KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
         assert_eq!(form.get("Sign in with"), "Microsoft");
+        form.key(&KeyEvent::from(KeyCode::Char(' ')));
+        assert_eq!(
+            form.get("Sign in with"),
+            "Microsoft",
+            "Space reselects, never advances a radio group"
+        );
         form.choose("Sign in with", "password");
         assert_eq!(form.get("Sign in with"), "password");
         form.key(&KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
         form.paste("me@example.com");
         assert_eq!(form.get("Address"), "me@example.com");
+    }
+
+    #[test]
+    fn uniform_radio_targets_follow_scrolled_rows_and_wide_labels() {
+        use ratatui::layout::Rect;
+        let mut form = Form {
+            fields: vec![
+                FormField::text("名称", Field::line("a b")),
+                FormField::choice("传输", vec!["开启", "关闭"], 0),
+            ],
+            focus: 1,
+        };
+        let mut lines = vec![Line::from("form")];
+        lines.extend(form.draw());
+        let targets = form.account_rows(&mut lines, 1, Rect::new(9, 7, 35, 1), (4, 2));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(targets.len(), 2);
+        let (r, i, j) = targets[1];
+        assert_eq!(r.y, 5);
+        assert_eq!(
+            r.x,
+            5 + lines[0].spans[..2]
+                .iter()
+                .map(|s| s.width() as u16)
+                .sum::<u16>()
+        );
+        form.radio(i, j);
+        assert_eq!(form.get("传输"), "关闭");
     }
 
     #[test]

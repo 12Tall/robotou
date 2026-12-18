@@ -819,6 +819,33 @@ fn section_clicks_are_pane_relative_and_collapse_on_narrow_screens() {
 }
 
 #[test]
+fn uniform_choice_preview_cancel_and_save() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(&path, "[ui]\nlanguage = \"en\"\n").unwrap();
+    let mut p = SettingsPane::with_dir(Some(dir.path().into()));
+    let mut ctx = Ctx::new();
+    p.run_command("settings.show", &["ui.language".into()], &mut ctx);
+    for cancel in [true, false] {
+        key(&mut p, KeyCode::Char(' '));
+        assert!(p.wants_esc());
+        assert_eq!(p.popup_key(KeyCode::Down.into(), &mut ctx), Handled::Yes);
+        assert!(!fs::read_to_string(&path).unwrap().contains("zh-CN"));
+        let k = if cancel {
+            KeyCode::Esc.into()
+        } else {
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)
+        };
+        assert_eq!(p.popup_key(k, &mut ctx), Handled::Yes);
+        assert!(!p.wants_esc());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap().contains("zh-CN"),
+            !cancel
+        );
+    }
+}
+
+#[test]
 fn the_form_saves_each_change_to_config_toml_keeping_the_rest() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("config.toml");
@@ -995,4 +1022,22 @@ fn an_mcp_server_is_added_checked_tested_and_removed_in_the_form() {
     let left = fs::read_to_string(&file).unwrap();
     assert!(!left.contains("mcp") && left.contains("# mine"), "{left}");
     assert!(p.message.contains("Removed MCP server web"));
+}
+
+#[test]
+fn sync_settings_save_live_and_reject_out_of_range_values() {
+    let temp = TempDir::new().unwrap();
+    let mut p = SettingsPane::with_dir(Some(temp.path().into()));
+    assert!(p.form.select("sync.enabled"));
+    key(&mut p, KeyCode::Char(' '));
+    assert!(!p.restart_required);
+    let path = temp.path().join("config.toml");
+    let original = fs::read_to_string(&path).unwrap();
+    assert!(original.contains("enabled = true"));
+    assert!(!screen(&mut p).contains("after restarting"));
+    assert!(p.form.select("sync.todo_minutes"));
+    key(&mut p, KeyCode::Enter);
+    key(&mut p, KeyCode::Char('0'));
+    key(&mut p, KeyCode::Enter);
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
 }

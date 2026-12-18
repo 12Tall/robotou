@@ -192,7 +192,7 @@ impl SettingsPane {
         }
         if updated != text {
             document.save(&updated)?;
-            self.restart_required |= change.addon().is_none()
+            self.restart_required |= (!change.sync() && change.addon().is_none())
                 || (!matches!(change.addon(), Some("otp" | "todo" | "calendar"))
                     && change.addon_enabled() == Some(false));
         }
@@ -214,6 +214,7 @@ impl SettingsPane {
             name.to_string()
         };
         self.message = match &change {
+            _ if change.sync() => t!("Saved {name}.", name=tr(name)),
             _ if change.addon() == Some("otp") && change.addon_enabled() == Some(false) => t!("OTP disabled. The vault is unchanged."),
             _ if matches!(change.addon(),Some("todo"|"calendar")) => t!("Saved {name}.", name = display_name),
             _ if change.addon_enabled() == Some(false) => t!(
@@ -466,6 +467,7 @@ impl Pane for SettingsPane {
         if self.showing_form() && self.wizard.is_none() {
             return [
                 ("Space", "change"),
+                ("Ctrl+S", "validate/save"),
                 ("Del", "default"),
                 ("c", "edit as text"),
                 ("p", "provider wizard"),
@@ -578,7 +580,9 @@ impl Pane for SettingsPane {
                 Style::default().fg(Color::Yellow),
             ));
         }
-        header.push(if self.restart_required {
+        header.push(if self.showing_form() && self.form.sync_selected() {
+            Span::styled(format!("   {}", tr("Sync settings apply immediately")), dim)
+        } else if self.restart_required {
             Span::styled(
                 format!("   {}", tr("RESTART REQUIRED — active settings unchanged")),
                 Style::default()
@@ -701,7 +705,10 @@ impl Pane for SettingsPane {
             return true;
         }
         // The app's: what Settings' buttons open elsewhere.
-        if matches!(id, "plugins.list" | "plugins.test_mcp") {
+        if matches!(
+            id,
+            "plugins.list" | "plugins.test_mcp" | "sync.now" | "sync.history"
+        ) {
             ctx.run(id, args.to_vec());
             return true;
         }
@@ -773,7 +780,8 @@ impl Pane for SettingsPane {
     }
     fn wants_esc(&self) -> bool {
         self.wizard.is_some()
-            || (self.showing_form() && (self.form.editing.is_some() || self.form.searching()))
+            || (self.showing_form()
+                && (self.form.editing.is_some() || self.form.searching() || self.form.choosing()))
             || self.error.is_some()
             || self.pending.is_some()
             || (self.document.is_some() && (self.help || self.editor.wants_esc()))
@@ -825,7 +833,16 @@ impl Pane for SettingsPane {
             self.form.handle_key(&key);
             return Handled::Yes;
         }
-        if self.showing_form() && self.form.editing.is_some() {
+        if self.showing_form() && !self.form.choosing() && robotou_core::suggest::save_key(&key) {
+            if self.form.editing.is_some() || self.document.is_some() {
+                let result = self.save_live(ctx);
+                self.report(result, ctx);
+            } else {
+                self.message = t!("Settings changes are saved automatically.");
+            }
+            return Handled::Yes;
+        }
+        if self.showing_form() && (self.form.editing.is_some() || self.form.choosing()) {
             let result = match self.form.handle_key(&key) {
                 form::Outcome::Change(change, name) => self.change_setting_live(change, &name, ctx),
                 form::Outcome::Run(id, args) => {
@@ -900,6 +917,7 @@ impl Pane for SettingsPane {
                         self.help = false;
                         Ok(())
                     }
+                    KeyCode::Esc => return Handled::No,
                     _ => Ok(()),
                 },
             };

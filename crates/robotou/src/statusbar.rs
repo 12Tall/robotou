@@ -431,6 +431,13 @@ fn render_row1(
             item: None,
         });
     }
+    if app.sync_view.running {
+        left.push(Piece {
+            text: format!(" ↻ {} ", tr("Syncing")),
+            style: strong,
+            item: None,
+        });
+    }
     let remote = app.remote.status(now);
     if let Some(text) = app.notices.badge() {
         left.push(Piece {

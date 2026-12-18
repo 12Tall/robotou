@@ -1,0 +1,409 @@
+//! Run the same reviewed sync as the CLI without blocking the TUI. Each
+//! proposal owns a fresh reply channel. Closing the panel drops that channel;
+//! keystrokes or clicks cannot approve a later proposal.
+use super::*;
+use ratatui::{
+    buffer::Buffer,
+    crossterm::event::{KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
+    layout::Rect,
+    style::{Color, Style},
+    widgets::{Paragraph, Widget},
+};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc,
+};
+
+enum Screen {
+    Start,
+    Client(String),
+    Waiting(String),
+    Question(String, mpsc::Sender<bool>),
+    Done(String),
+}
+
+struct Worker {
+    module: &'static str,
+    send: mpsc::Sender<Screen>,
+    cancelled: Arc<AtomicBool>,
+}
+impl Worker {
+    fn show(&self, screen: Screen) -> Result<()> {
+        ensure!(self.active(), "cancelled");
+        self.send
+            .send(screen)
+            .map_err(|_| anyhow::anyhow!("closed"))
+    }
+}
+impl Dialog for Worker {
+    fn active(&self) -> bool {
+        !self.cancelled.load(Ordering::Acquire) && crate::addons::is_enabled(self.module)
+    }
+    fn challenge(&self, message: String) -> Result<()> {
+        self.show(Screen::Waiting(message))
+    }
+    fn ask(&self, message: String) -> Result<bool> {
+        let (tx, rx) = mpsc::channel();
+        self.show(Screen::Question(message, tx))?;
+        let answer = rx.recv()?;
+        ensure!(self.active(), "cancelled");
+        Ok(answer)
+    }
+    fn finish(&self, message: String) -> Result<()> {
+        self.show(Screen::Done(message))
+    }
+}
+
+pub(crate) struct SyncPanel {
+    module: &'static str,
+    action: automatic::Action,
+    root: PathBuf,
+    screen: Screen,
+    rx: Option<mpsc::Receiver<Screen>>,
+    cancelled: Arc<AtomicBool>,
+    scroll: usize,
+    buttons: Vec<(Rect, KeyCode)>,
+    reviewed: bool,
+}
+
+impl Drop for SyncPanel {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+impl SyncPanel {
+    #[cfg(test)]
+    pub(crate) fn new(root: PathBuf) -> Self {
+        Self::for_module(root, Calendar::ID)
+    }
+    pub(crate) fn for_module(root: PathBuf, module: &'static str) -> Self {
+        Self {
+            module,
+            action: automatic::Action::Once,
+            root,
+            screen: Screen::Start,
+            rx: None,
+            cancelled: Arc::default(),
+            scroll: 0,
+            buttons: vec![],
+            reviewed: false,
+        }
+    }
+    fn replace(&mut self, screen: Screen) {
+        self.screen = screen;
+        self.buttons.clear();
+        self.scroll = 0;
+        self.reviewed = false;
+    }
+    fn start(&mut self, manual: Option<&str>) -> Result<()> {
+        ensure!(
+            crate::addons::is_enabled(self.module),
+            "{}",
+            tr("Enable Calendar first (calendar.open)")
+        );
+        if self.action == automatic::Action::Forget {
+            return self.launch(String::new());
+        }
+        let ring = robotou_vault::Keyring::shared();
+        if self.action == automatic::Action::Enroll
+            && !ring.is_generation_unlocked(ring.generation())
+        {
+            self.replace(Screen::Done(tr("Unlock Mail or 2FA first").into()));
+            return Ok(());
+        }
+        let path = robotou_core::config::config_dir()
+            .context("no profile directory")?
+            .join("outlook-client-id");
+        let saved = saved_client(&path)?;
+        let configured = saved
+            .as_deref()
+            .or(option_env!("ROBOTOU_OUTLOOK_CLIENT_ID"));
+        let Some(client) = choose_client(configured, || Ok(manual.unwrap_or_default().to_owned()))?
+        else {
+            self.replace(Screen::Client(String::new()));
+            return Ok(());
+        };
+        self.launch(client)
+    }
+    fn launch(&mut self, client: String) -> Result<()> {
+        let action = self.action;
+        let module = self.module;
+        let (send, rx) = mpsc::channel();
+        let worker = Worker {
+            module,
+            send,
+            cancelled: self.cancelled.clone(),
+        };
+        let root = self.root.clone();
+        let lang = robotou_core::i18n::current();
+        std::thread::Builder::new()
+            .name(format!("{module}-sync"))
+            .spawn(move || {
+                robotou_core::i18n::with_lang(lang, || {
+                    // Never forward raw transport errors, account data or cursors to a status log.
+                    if automatic::interactive(&root,module,&client,action,&worker).is_err() {
+                        let _ = worker.finish(
+                            tr("Sync failed. Check sign-in, permissions, connection and other running syncs.")
+                                .to_owned(),
+                        );
+                    }
+                });
+            })?;
+        self.rx = Some(rx);
+        self.wait();
+        Ok(())
+    }
+    fn wait(&mut self) {
+        self.replace(Screen::Waiting(tr("Syncing…").to_owned()));
+    }
+    pub(crate) fn tick(&mut self) -> bool {
+        let Some(rx) = &self.rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(next) => {
+                if matches!(next, Screen::Done(_)) {
+                    self.rx = None;
+                }
+                self.replace(next);
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.rx = None;
+                self.replace(Screen::Done(
+                    tr("Sync stopped. Already applied changes are kept.").into(),
+                ));
+                true
+            }
+        }
+    }
+    pub(crate) fn paste(&mut self, text: &str) {
+        if let Screen::Client(id) = &mut self.screen {
+            let value = text.trim();
+            if id.len() + value.len() <= 64
+                && value.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            {
+                id.push_str(value);
+            }
+        }
+    }
+    // true closes this panel. Only an explicit Y can grant consent.
+    pub(crate) fn key(&mut self, key: KeyEvent) -> bool {
+        if !matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
+            return false;
+        }
+        match key.code {
+            KeyCode::Esc => return true,
+            KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(5),
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(5),
+            _ => {}
+        }
+        let result = match (&mut self.screen, key.code) {
+            (Screen::Start, KeyCode::Char('a' | 'A' | 'x' | 'X')) => {
+                self.action = if matches!(key.code, KeyCode::Char('a' | 'A')) {
+                    automatic::Action::Enroll
+                } else {
+                    automatic::Action::Forget
+                };
+                self.start(None)
+            }
+            (Screen::Start, KeyCode::Char('y' | 'Y')) if self.reviewed => self.start(None),
+            (Screen::Start, KeyCode::Char('n' | 'N') | KeyCode::Enter) => return true,
+            (Screen::Client(id), KeyCode::Char(c))
+                if (c.is_ascii_hexdigit() || c == '-') && id.len() < 64 =>
+            {
+                id.push(c);
+                Ok(())
+            }
+            (Screen::Client(id), KeyCode::Backspace) => {
+                id.pop();
+                Ok(())
+            }
+            (Screen::Client(id), KeyCode::Enter) => {
+                let input = std::mem::take(id);
+                if input.is_empty() {
+                    return true;
+                }
+                self.start(Some(&input))
+            }
+            (Screen::Question(_, reply), KeyCode::Char('y' | 'Y' | 'n' | 'N') | KeyCode::Enter) => {
+                let yes = matches!(key.code, KeyCode::Char('y' | 'Y'));
+                if yes && !self.reviewed {
+                    return false;
+                }
+                let _ = reply.send(yes);
+                self.wait();
+                Ok(())
+            }
+            (Screen::Done(_), KeyCode::Enter) => return true,
+            _ => Ok(()),
+        };
+        if let Err(err) = result {
+            self.replace(Screen::Done(err.to_string()));
+        }
+        false
+    }
+    pub(crate) fn mouse(&mut self, ev: MouseEvent) -> bool {
+        let code = match ev.kind {
+            MouseEventKind::ScrollUp => KeyCode::Up,
+            MouseEventKind::ScrollDown => KeyCode::Down,
+            MouseEventKind::Down(MouseButton::Left) => {
+                let Some(&(_, code)) = self
+                    .buttons
+                    .iter()
+                    .find(|(r, _)| r.contains((ev.column, ev.row).into()))
+                else {
+                    return false;
+                };
+                code
+            }
+            _ => return false,
+        };
+        self.key(code.into())
+    }
+    pub(crate) fn draw(&mut self, area: Rect, buf: &mut Buffer) {
+        self.buttons.clear();
+        self.reviewed = false;
+        if area.width == 0 || area.height < 3 {
+            return;
+        }
+        use robotou_core::cells::{rows, width};
+        let text = match &self.screen {
+            Screen::Start => format!("{}\n{}",tr("Sign in to Microsoft for this sync only?"),tr("A: Set up automatic sync · X: Forget saved authorization")) ,
+            Screen::Client(id) => format!(
+                "{}\n{}\n{id}▏",
+                tr("Use only a Microsoft app authorized for robotou. Do not enter a client secret."),
+                tr("Application (client) ID for this run (Enter to cancel):")
+            ),
+            Screen::Question(s, _) | Screen::Waiting(s) | Screen::Done(s) => s.clone(),
+        };
+        let lines: Vec<String> = text
+            .lines()
+            .flat_map(|line| {
+                let mut chars = line.chars();
+                rows(line, area.width.into())
+                    .into_iter()
+                    .map(move |range| chars.by_ref().take(range.len()).collect::<String>())
+            })
+            .collect();
+        let page = usize::from(area.height - 2);
+        let last = lines.len().saturating_sub(page);
+        self.scroll = self.scroll.min(last);
+        self.reviewed = self.scroll == last;
+        let accent = Style::default().fg(Color::Cyan);
+        let name = if self.module == "todo" {
+            "Microsoft To Do"
+        } else {
+            "Outlook"
+        };
+        let header = if last > 0 {
+            format!("{name} ↑↓ {}/{}", self.scroll + 1, last + 1)
+        } else {
+            name.into()
+        };
+        Paragraph::new(header)
+            .style(accent)
+            .render(Rect::new(area.x, area.y, area.width, 1), buf);
+        let body = lines
+            .iter()
+            .skip(self.scroll)
+            .take(page)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        Paragraph::new(body).render(
+            Rect::new(area.x, area.y + 1, area.width, area.height - 2),
+            buf,
+        );
+        let mut x = 0;
+        let mut button = |label: &str, code: KeyCode| {
+            let text = format!(" {} ", tr(label));
+            let w = width(&text) as u16;
+            if x + w <= area.width {
+                Paragraph::new(text)
+                    .style(accent)
+                    .render(Rect::new(area.x + x, area.bottom() - 1, w, 1), buf);
+                self.buttons
+                    .push((Rect::new(x, area.height - 1, w, 1), code));
+                x += w;
+            }
+        };
+        match self.screen {
+            Screen::Question(..) | Screen::Start => {
+                if self.reviewed {
+                    button("Y Yes", KeyCode::Char('y'));
+                } else {
+                    button("↓ More", KeyCode::PageDown);
+                }
+                button("N No", KeyCode::Char('n'));
+            }
+            Screen::Client(_) => button("Enter", KeyCode::Enter),
+            _ => {}
+        }
+        if matches!(self.screen, Screen::Start) {
+            button("A Auto", KeyCode::Char('a'));
+            button("X Forget", KeyCode::Char('x'));
+        }
+        button("Esc Close", KeyCode::Esc);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn render(p: &mut SyncPanel, width: u16, height: u16) {
+        let area = Rect::new(7, 4, width, height);
+        p.draw(area, &mut Buffer::empty(area));
+    }
+
+    #[test]
+    fn uniform_sync_review_requires_explicit_consent_after_display() {
+        let mut p = SyncPanel::new(PathBuf::new());
+        let (tx, rx) = mpsc::channel();
+        p.replace(Screen::Question("日程预览\n".repeat(9), tx));
+        for (w, h) in [(0, 0), (1, 3), (27, 5)] {
+            render(&mut p, w, h);
+            p.key(KeyCode::Char('y').into());
+            assert!(rx.try_recv().is_err());
+        }
+        render(&mut p, 65, 18);
+        p.key(KeyCode::Char(' ').into());
+        p.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(rx.try_recv().is_err());
+        p.key(KeyCode::Enter.into());
+        assert!(!rx.try_recv().unwrap());
+        let (tx, rx) = mpsc::channel();
+        p.replace(Screen::Question("second proposal".into(), tx));
+        p.key(KeyCode::Char('y').into());
+        assert!(rx.try_recv().is_err());
+        render(&mut p, 65, 18);
+        let rect = p.buttons[0].0;
+        assert!(!p.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.right() - 1,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE
+        }));
+        assert!(rx.try_recv().unwrap());
+        assert!(p.buttons.is_empty());
+    }
+
+    #[test]
+    fn dropping_sync_panel_unblocks_pending_review_and_cancels_worker() {
+        let mut p = SyncPanel::new(PathBuf::new());
+        let cancel = p.cancelled.clone();
+        let (tx, rx) = mpsc::channel();
+        let (reply, waiting) = mpsc::channel();
+        p.rx = Some(rx);
+        assert!(tx.send(Screen::Question("proposal".into(), reply)).is_ok());
+        assert!(p.tick());
+        assert!(p.key(KeyCode::Esc.into()));
+        drop(p);
+        assert!(cancel.load(Ordering::Acquire));
+        assert_eq!(waiting.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+}

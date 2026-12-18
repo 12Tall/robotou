@@ -334,6 +334,22 @@ fn fragment_links_jump_without_fetching_again() {
 }
 
 #[test]
+fn uniform_radio_arrows_and_space_do_not_uncheck_the_selection() {
+    let (base, _) = site();
+    let mut pane = BrowserPane::new();
+    open(&mut pane, &format!("{base}/form"));
+    draw(&mut pane, W, H);
+    for _ in 0..3 {
+        press(&mut pane, KeyCode::Tab);
+    }
+    press(&mut pane, KeyCode::Char(' '));
+    press(&mut pane, KeyCode::Char(' '));
+    assert!(field(&pane, 3).checked && !field(&pane, 4).checked);
+    press(&mut pane, KeyCode::Right);
+    assert!(!field(&pane, 3).checked && field(&pane, 4).checked);
+}
+
+#[test]
 fn form_get_submit_with_text_radio_select_and_checkbox() {
     let (base, _) = site();
     let mut pane = BrowserPane::new();
@@ -349,9 +365,12 @@ fn form_get_submit_with_text_radio_select_and_checkbox() {
     press(&mut pane, KeyCode::Enter);
     assert_eq!(
         field(&pane, 5).selected,
-        1,
-        "select cycles to the next option"
+        0,
+        "opening leaves the form unchanged"
     );
+    press(&mut pane, KeyCode::Down);
+    press(&mut pane, KeyCode::Enter);
+    assert_eq!(field(&pane, 5).selected, 1);
     type_text(&mut pane, "1");
     press(&mut pane, KeyCode::Enter);
     type_text(&mut pane, "hi");
@@ -381,7 +400,13 @@ fn space_and_arrows_drive_checkboxes_selects_and_submit_buttons() {
     );
     press(&mut pane, KeyCode::Left);
     press(&mut pane, KeyCode::Char(' '));
-    assert_eq!(field(&pane, 5).selected, 1, "space cycles the select");
+    press(&mut pane, KeyCode::Down);
+    press(&mut pane, KeyCode::Esc);
+    assert_eq!(field(&pane, 5).selected, 0, "Esc discards the preview");
+    press(&mut pane, KeyCode::Char(' '));
+    press(&mut pane, KeyCode::Down);
+    press(&mut pane, KeyCode::Char(' '));
+    assert_eq!(field(&pane, 5).selected, 1, "space accepts the preview");
     press(&mut pane, KeyCode::Tab);
     press(&mut pane, KeyCode::Char(' '));
     settle(&mut pane);

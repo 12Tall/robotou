@@ -56,6 +56,7 @@ mod resident;
 mod run;
 mod ssh_password;
 mod statusbar;
+mod sync_hub;
 mod term_sessions;
 mod term_setup;
 mod todo;
@@ -104,6 +105,7 @@ use robotou_core::t;
 const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--version]
        robotou --resident [<folder>] [--session <name>] [--fresh]   (Linux/Windows)
        robotou --resume | --resident-status                       (Linux/Windows)
+       robotou --outlook-client | --outlook-sync | --outlook-diagnose
        robotou update [--check] [--force] [--from <archive>]
        robotou collab <name> <folder|user@host:/folder> <relative-file> [--device <label>]
        robotou session list [--json]
@@ -120,6 +122,9 @@ const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--v
   --resume          reconnect to this profile's persistent workspace
   --resident-status show whether a display is attached
   --version         print the version and exit
+  --outlook-client   set or clear the default Outlook application ID
+  --outlook-sync     review and sync the primary Outlook calendar (interactive)
+  --outlook-diagnose inspect skipped Outlook events (read-only)
   update            install the latest stable release over this one
     --check         only say whether there is a newer one
     --force         install it even over a local build, or the same build
@@ -243,6 +248,7 @@ enum Parsed {
     #[cfg(any(target_os = "linux", windows))]
     ResidentStatus,
     Session(SessionCommand),
+    Outlook(calendar::Outlook),
     Collab {
         name: String,
         folder: String,
@@ -429,14 +435,19 @@ fn parse_grammar<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, Stri
     let resident = false;
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--version" | "-V"
+            "--outlook-sync" | "--outlook-client" | "--outlook-diagnose" | "--version" | "-V"
                 if !resident
                     && !opts.fresh
                     && opts.session.is_none()
                     && opts.workspace.is_none()
                     && iter.peek().is_none() =>
             {
-                return Ok(Parsed::Version);
+                return Ok(match arg.as_str() {
+                    "--outlook-client" => Parsed::Outlook(calendar::Outlook::Client),
+                    "--outlook-sync" => Parsed::Outlook(calendar::Outlook::Sync),
+                    "--outlook-diagnose" => Parsed::Outlook(calendar::Outlook::Diagnose),
+                    _ => Parsed::Version,
+                });
             }
             "-h" | "--help"
                 if !opts.fresh
@@ -660,6 +671,7 @@ fn main() -> Result<()> {
         }) => {
             return live::join(&name, &folder, path, device);
         }
+        Ok(Parsed::Outlook(command)) => return calendar::outlook_sync(command),
         Ok(Parsed::Session(command)) => {
             if let Err(message) = run_session_cli(command) {
                 eprintln!("{message:#}");
@@ -867,6 +879,7 @@ fn start(
     let headless = false;
     let mut display = (!headless).then(term_setup::enter).transpose()?;
     let mut desk = desk::Desk::default();
+    desk.start_sync();
     #[cfg(any(target_os = "linux", windows))]
     {
         desk.instance = instance;
@@ -985,6 +998,17 @@ mod main_tests {
             "one folder"
         );
         assert_eq!(parse_args(["--version".to_string()]), Ok(Parsed::Version));
+        for flag in ["--outlook-sync", "--outlook-client", "--outlook-diagnose"] {
+            assert!(parse_args([flag.to_string()]).is_ok());
+            assert!(parse_args([flag, "argument"].map(String::from)).is_err());
+        }
+        for args in [
+            ["--outlook-sync", "--fresh"],
+            ["--outlook-sync", "path"],
+            ["--fresh", "--outlook-sync"],
+        ] {
+            assert!(parse_args(args.map(String::from)).is_err());
+        }
         assert!(matches!(
             parse_args(["--session", "work", "dev:/src"].map(String::from)),
             Ok(Parsed::Run(Options {
