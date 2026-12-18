@@ -213,6 +213,12 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     // Tabs and buttons in the panes' headers.
     let mut controls = Vec::new();
     for &(id, rect) in &rects {
+        if id == app.docks.terminal {
+            let opening = app.remote.workspace.is_none() && app.remote.opening_outstanding();
+            if let Some(terminal) = app.terminal_pane_mut() {
+                terminal.set_opening_host(opening);
+            }
+        }
         hits.push(rect, Hit::Pane(id));
         // The panes of the main area as tabs in the header.
         let stack = app.ws.active_tab().layout.stack_of(id);

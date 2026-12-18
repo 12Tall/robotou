@@ -7821,6 +7821,86 @@ fn in_a_remote_workspace_the_terminal_panel_is_on_the_host_and_closes() {
     assert!(has(&app, "shell 1"), "a local shell");
 }
 
+fn opening_with_visible_terminal(tag: &str, saved: &[&str], local: bool) -> App {
+    let host = new_host(tag);
+    *host.link.lock().unwrap() = Some(unreachable_link());
+    let (mut app, _) = app_with(probe_ok());
+    app.remote.open_files = open_host_files;
+    app.remote.cache_base = Some(scratch(&format!("cache-{tag}")));
+    app.remote.reopen_terminals = saved.iter().map(|name| name.to_string()).collect();
+    let root = scratch(&format!("local-{tag}"));
+    // The detached test pane never starts a shell on render. Use the real restore path.
+    let mut sessions = Vec::new();
+    if local {
+        sessions.push(serde_json::json!({"name": "saved-local", "cwd": root}));
+    }
+    let pane = robotou_term::TerminalPane::from_state(&serde_json::json!({
+        "root": root, "sessions": sessions, "active": 0
+    }));
+    app.panes.insert(app.docks.terminal, Box::new(pane));
+    crate::app::DockKind::Terminal.set_visible(app.ws.active_tab_mut(), true);
+    assert!(app.remote_open_at("dev", Some("/home/deb/p".into())));
+    assert!(app.remote.opening_outstanding());
+    app
+}
+
+#[test]
+fn resume_visible_terminal_does_not_spawn_a_local_shell_during_open() {
+    let mut app = opening_with_visible_terminal("resume-visible", &[""], false);
+    let terminal = app.docks.terminal;
+    for _ in 0..2 {
+        screen_text(&mut app);
+        assert_eq!(app.panes[&terminal].sub_tab_count(), 0);
+    }
+    settle(&mut app);
+    screen_text(&mut app);
+    assert!(app.terminal_has("dev (remote)"));
+    assert_eq!(app.panes[&terminal].sub_tab_count(), 1);
+}
+
+#[test]
+fn resume_visible_terminal_does_not_recreate_a_closed_first_host_tab() {
+    let mut app = opening_with_visible_terminal("resume-extra", &["2"], false);
+    settle(&mut app);
+    screen_text(&mut app);
+    assert!(app.terminal_has("dev (remote) 2"));
+    assert!(!app.terminal_has("dev (remote)"));
+    assert_eq!(app.panes[&app.docks.terminal].sub_tab_count(), 1);
+}
+
+#[test]
+fn resume_visible_terminal_with_no_saved_tabs_starts_on_the_host() {
+    let mut app = opening_with_visible_terminal("resume-empty", &[], false);
+    screen_text(&mut app);
+    assert_eq!(app.panes[&app.docks.terminal].sub_tab_count(), 0);
+    settle(&mut app);
+    screen_text(&mut app);
+    assert!(app.terminal_has("dev (remote)"));
+    assert_eq!(app.panes[&app.docks.terminal].sub_tab_count(), 1);
+}
+
+#[test]
+fn resume_visible_terminal_preserves_a_saved_local_shell() {
+    let mut app = opening_with_visible_terminal("resume-mixed", &[""], true);
+    screen_text(&mut app);
+    assert!(app.terminal_has("saved-local"));
+    settle(&mut app);
+    screen_text(&mut app);
+    assert!(app.terminal_has("saved-local"));
+    assert!(app.terminal_has("dev (remote)"));
+    assert_eq!(app.panes[&app.docks.terminal].sub_tab_count(), 2);
+}
+
+#[test]
+fn resume_visible_terminal_allows_a_local_shell_after_cancel() {
+    let mut app = opening_with_visible_terminal("resume-cancel", &[""], false);
+    screen_text(&mut app);
+    assert_eq!(app.panes[&app.docks.terminal].sub_tab_count(), 0);
+    app.remote.cancel_opening();
+    screen_text(&mut app);
+    assert_eq!(app.panes[&app.docks.terminal].sub_tab_count(), 1);
+}
+
 #[test]
 fn remote_terminal_needs_a_remote_workspace() {
     let (mut app, _) = app_with(probe_ok());

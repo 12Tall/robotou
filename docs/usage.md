@@ -1310,7 +1310,9 @@ While a remote workspace is open:
 - sessions keep the local project, so the next start opens it as before;
 - the terminal panel is on the host: showing it (Alt+F12) opens a terminal there, and Alt+T or
   `term new [name]` opens another (`<profile> (remote) 2`, … each its own kept session). Local
-  sessions restored from the last run stay until closed; no new local shell starts;
+  sessions restored from the last run stay until closed. While the workspace reconnects, an
+  empty panel waits instead of starting a local shell. If you kept only the second remote
+  tab, resuming brings back just that tab;
 - `remote terminal` opens a sub-tab `<profile> (remote)` in the terminal panel: the workspace's
   own session, `robotou-<profile>-<folder>-<hash of the root>` (two folders on one host never
   share one), kept by robotou's server on the host and shown on the workspace's connection (no

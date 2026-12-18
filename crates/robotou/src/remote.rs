@@ -1318,9 +1318,9 @@ impl App {
         for rule in approved {
             self.remote_forward(&rule);
         }
-        // A terminal panel on screen follows the workspace to the host at once; a hidden one
-        // does when it is shown.
-        if crate::app::DockKind::Terminal.visible(self.ws.active_tab()) {
+        // A visible panel needs a default terminal only when there is nothing to restore.
+        // The saved list can omit the first tab if it was explicitly closed.
+        if terminals.is_empty() && crate::app::DockKind::Terminal.visible(self.ws.active_tab()) {
             if let Err(why) = self.open_remote_terminal_named(None, false) {
                 self.notify(why);
             }
@@ -1448,10 +1448,13 @@ impl App {
         }
     }
 
+    pub(crate) fn terminal_pane_mut(&mut self) -> Option<&mut robotou_term::TerminalPane> {
+        let pane = self.panes.get_mut(&self.docks.terminal)?;
+        (pane.as_mut() as &mut dyn std::any::Any).downcast_mut()
+    }
+
     fn bind_terminal_host(&mut self, dialer: Option<robotou_term::session::HostDialer>) {
-        if let Some(terminal) = self.panes.get_mut(&self.docks.terminal).and_then(|pane| {
-            (pane.as_mut() as &mut dyn std::any::Any).downcast_mut::<robotou_term::TerminalPane>()
-        }) {
+        if let Some(terminal) = self.terminal_pane_mut() {
             terminal.bind_host(dialer);
         }
     }

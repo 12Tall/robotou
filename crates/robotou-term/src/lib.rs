@@ -196,6 +196,8 @@ pub struct TerminalPane {
     /// A remote workspace is open: new sessions are terminals on its host, which the app opens
     /// (`remote.terminal_new`), and no local shell starts by itself.
     remote: bool,
+    /// The workspace is still opening. Only defer the implicit shell on an empty panel.
+    opening_host: bool,
     /// The app is to be asked for a terminal on the host at the next tick: set when the pane is
     /// shown with none in a remote workspace, or a new session is wanted there.
     want_remote: Option<String>,
@@ -234,6 +236,7 @@ impl TerminalPane {
             clipboard: Clipboard::new(),
             host_dialer: None,
             remote: false,
+            opening_host: false,
             want_remote: None,
             asked_remote: false,
             hide: false,
@@ -267,6 +270,12 @@ impl TerminalPane {
     /// Bind only this workspace's terminal; never replace another window's dialer.
     pub fn bind_host(&mut self, dialer: Option<session::HostDialer>) {
         self.host_dialer = dialer;
+    }
+
+    /// Set before rendering while the app resolves a remote workspace. Saved local
+    /// sessions can start immediately; an empty panel must wait for its destination.
+    pub fn set_opening_host(&mut self, opening: bool) {
+        self.opening_host = opening;
     }
 
     /// Rebuilds the sessions from a saved state. Shells start lazily, on the first render, in
@@ -1408,9 +1417,15 @@ impl Pane for TerminalPane {
             return;
         }
         self.resize((area.height.saturating_sub(1), area.width));
-        self.ensure_started();
-        // While the panel is about to be hidden (its last session was just closed) nothing starts.
-        if self.sessions.is_empty() && !self.hide && self.start_error.is_none() {
+        if !self.opening_host || !self.pending.is_empty() {
+            self.ensure_started();
+        }
+        // Don't replace a just-closed session or race a pending host connection.
+        if self.sessions.is_empty()
+            && !self.hide
+            && !self.opening_host
+            && self.start_error.is_none()
+        {
             if self.remote {
                 // Shown with nothing on the host yet: ask for a terminal there, once.
                 if !self.asked_remote {
@@ -1427,7 +1442,7 @@ impl Pane for TerminalPane {
         if self.sessions.is_empty() {
             let text = match &self.start_error {
                 Some(message) => t!("terminal: {message}", message),
-                None if self.remote => {
+                None if self.remote || self.opening_host => {
                     t!("terminal on the host: opening… (remote terminal opens one)")
                 }
                 None => t!("terminal (not started)"),
