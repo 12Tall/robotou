@@ -409,16 +409,15 @@ fn case_only_rename_rolls_back_and_keeps_the_same_file_and_cache() {
     apply(&mut src, &drive, RENAME, 2, 2, b"DATA").unwrap();
     assert_eq!(drive.bytes("DATA").unwrap(), b"aZc");
     assert!(!src.files[1].removed);
-    assert_eq!(
-        src.files[1]
-            .cache
-            .as_ref()
-            .unwrap()
-            .source
-            .file_name()
-            .unwrap(),
-        "DATA"
-    );
+    let cache = src.files[1].cache.as_ref().unwrap();
+    assert_eq!(cache.source.file_name().unwrap(), "DATA");
+    let cached = fs::read_dir(cache.temp.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(cached.file_name(), "DATA");
+    assert_eq!(fs::read(cached.path()).unwrap(), b"aZc");
     apply(&mut src, &drive, WRITE, 2, 3, b"d").unwrap();
     apply(&mut src, &drive, COMMIT, 2, 0, b"").unwrap();
     assert_eq!(drive.bytes("DATA").unwrap(), b"aZcd");
