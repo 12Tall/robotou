@@ -1,0 +1,20 @@
+[package]
+name = "robotou-otp-addon"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+ratatui.workspace = true
+robotou-addon-api = { path = "../robotou-addon-api" }
+robotou-core = { path = "../robotou-core" }
+robotou-capture = { path = "../robotou-capture" }
+rqrr = { version = "0.11", default-features = false }
+robotou-otp = { path = "../robotou-otp" }
+robotou-vault = { path = "../robotou-vault" }
+serde_json.workspace = true
+zeroize = "1"
+
+[dev-dependencies]
+tempfile.workspace = true
+qrcode = { version = "0.15", default-features = false, features = ["std"] }

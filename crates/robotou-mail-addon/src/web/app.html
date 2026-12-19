@@ -79,7 +79,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .app-shell { height: 100vh; width: 100vw; overflow: auto; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto auto minmax(140px, 1fr); }
 .topbar { padding: 9px 12px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .brand-title { font-weight: 700; font-size: 14.5px; letter-spacing: 0.01em; display: flex; align-items: center; gap: 6px; }
-.top-actions, .layout-actions { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
+.top-actions { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
+#treeToggleBtn { display: none; }
 .lifecycle-bar { padding: 7px 10px; border-bottom: 1px solid var(--border); background: var(--panel-alt); display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 11.5px; }
 .lifecycle-status { flex: 1; min-width: 150px; color: var(--muted); }
 .lifecycle-status.warn { color: var(--warn); }
@@ -101,8 +102,10 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .folder-item { width: 100%; display: flex; align-items: center; justify-content: space-between; padding: 5px 7px; border: 1px solid transparent; border-radius: 6px; background: transparent; text-align: left; }
 .folder-item:hover { background: var(--panel-alt); }
 .folder-item.active { background: var(--sel-bg); border-color: var(--accent); font-weight: 600; }
-.tree-help { padding: 8px 10px; color: var(--muted); font-size: 11.5px; border-top: 1px solid var(--border); }
-.folder-actions { display: flex; gap: 4px; flex-wrap: wrap; padding: 7px; border-top: 1px solid var(--border); }
+.folder-tools { border-top: 1px solid var(--border); overflow-y: auto; }
+.folder-tools summary { padding: 8px 10px; cursor: pointer; font-weight: 600; }
+.tree-help { margin: 0; padding: 0 10px; color: var(--muted); font-size: 11.5px; }
+.folder-actions { display: flex; gap: 4px; flex-wrap: wrap; padding: 7px; }
 .folder-actions button { padding: 2px 6px; font-size: 11px; }
 .badge { background: var(--accent); color: #fff; border-radius: 999px; padding: 1px 7px; font-size: 11px; font-weight: 600; }
 .badge.muted { background: var(--panel-alt); color: var(--muted); border: 1px solid var(--border); }
@@ -115,7 +118,10 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .filter-pills { display: flex; gap: 5px; flex-wrap: wrap; }
 .bulk-bar { padding: 6px 10px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 5px; flex-wrap: wrap; background: var(--panel-alt); font-size: 12px; }
 .bulk-bar button { padding: 3px 7px; font-size: 11.5px; }
-.msg-list { flex: 1; overflow-y: auto; }
+#bulkActions:not([hidden]) { display: contents; }
+.page-nav:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px; padding: 6px 10px; border-top: 1px solid var(--border); }
+.page-nav span { font-size: 12px; color: var(--muted); }
+.msg-list { overflow-anchor: none; flex: 1; overflow-y: auto; }
 .msg-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 7px; padding: 9px 10px; border-bottom: 1px solid var(--border); align-items: start; }
 .msg-row:hover { background: var(--panel-alt); }
 .msg-row.unread { background: var(--unread-bg); }
@@ -135,7 +141,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .star-btn { background: none; border: none; padding: 2px 4px; cursor: pointer; font-size: 15px; color: var(--muted); }
 .star-btn.starred { color: #f5b301; }
 .center { display: flex; flex-direction: column; background: var(--panel); }
-.center-top { flex: 1 1 60%; min-height: 180px; display: flex; flex-direction: column; overflow: hidden; background: var(--panel); }
+.center-top { flex: 1 1 0; min-height: 180px; display: flex; flex-direction: column; overflow: hidden; background: var(--panel); }
 .split-handle { height: 6px; background: var(--border); cursor: row-resize; flex-shrink: 0; display: flex; align-items: center; justify-content: center; }
 .split-handle:hover { background: var(--accent); }
 .split-handle::after { content: ""; width: 42px; height: 2px; border-radius: 2px; background: var(--muted); opacity: 0.6; }
@@ -143,6 +149,18 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 
 .reader-toolbar { padding: 8px 12px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; background: var(--panel-alt); }
 .reader-content { flex: 1; overflow-y: auto; display: flex; flex-direction: column; padding: 14px 16px; gap: 10px; }
+.category-panel { margin: 10px 0 16px; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; overflow-wrap: anywhere; }
+.category-panel summary { font-weight: 600; cursor: pointer; }
+.category-panel .category-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0; }
+.category-panel :is(select, input, button, label) { max-width: 100%; min-width: 0; }
+.category-panel .category-rule { border-top: 1px solid var(--border); padding-top: 8px; margin-top: 12px; }
+.category-panel p { margin: 6px 0; }
+.category-panel .category-hit { font-weight: 600; }
+.invite-card { margin: 0 0 14px; padding: 14px; border: 1px solid var(--border); border-radius: 8px; overflow-wrap: anywhere; }
+.invite-card h3 { margin: 0 0 8px; }
+.invite-card p { margin: 5px 0; white-space: pre-wrap; }
+.invite-card select { max-width: 100%; margin: 6px 6px 6px 0; }
+.invite-card button { margin: 6px 6px 0 0; }
 .reader-headers { border-bottom: 1px solid var(--border); padding-bottom: 10px; }
 .reader-subject { font-size: 17px; font-weight: 700; margin: 0 0 6px; }
 .reader-kv { font-size: 12.5px; color: var(--muted); display: flex; flex-direction: column; gap: 2px; }
@@ -159,9 +177,25 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .empty-state { margin: auto; text-align: center; color: var(--muted); padding: 24px; }
 
 .composer { flex: 1; display: flex; flex-direction: column; padding: 12px 16px; gap: 8px; overflow-y: auto; }
-.compose-row { display: flex; align-items: center; gap: 8px; }
+.contact-menu { position: absolute; top: 100%; left: 72px; right: 0; z-index: 2; max-height: 150px; overflow: auto; background: var(--panel); border: 1px solid var(--border); box-shadow: var(--shadow); border-radius: 6px; }
+.contact-menu [role=option] { cursor: pointer; padding: 6px 9px; overflow-wrap: anywhere; }
+.contact-menu [role=option]:hover, .contact-menu [aria-selected=true] { background: var(--sel-bg); }
+.compose-row { position: relative; display: flex; align-items: center; gap: 8px; }
+.compose-account { flex-wrap: wrap; }
+.compose-account #composeAccount { flex: 1 1 150px; }
+.cached-row { display:block; width:100%; text-align:left; white-space:normal; overflow-wrap:anywhere; margin-bottom:4px; }
+#localMail small { overflow-wrap:anywhere; color:var(--muted); }
+#localMail .check-content p { white-space:pre-wrap; overflow-wrap:anywhere; }
+#localMail input { min-width:0; flex:1; }
+#localMail input[type="search"], #localMail .check-tools select { flex:1 1 140px; }
+#localMail .check-tools label { display:flex; gap:4px; align-items:center; }
+#localMail .check-actions { align-items:center; }
+#localMail { overflow:auto; }
+.contact-book h2 { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.contact-book input { flex-shrink: 0; width: 100%; }
+.contact-book small { overflow-wrap: anywhere; color: var(--muted); }
 .compose-row label { width: 64px; font-size: 12.5px; color: var(--muted); flex-shrink: 0; }
-.compose-row input { flex: 1; }
+.compose-row input, .compose-row select { flex: 1; min-width: 0; }
 .compose-body { flex: 1; min-height: 140px; resize: vertical; font-family: inherit; }
 .compose-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 
@@ -225,22 +259,26 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .idle-warning { color: var(--warn); font-size: 12px; }
 
 @media (max-width: 1199px) {
+  #treeToggleBtn { display: inline-flex; }
   .mail-grid { grid-template-columns: minmax(300px, 360px) minmax(430px, 1fr); position: relative; }
   .tree-pane { position: absolute; inset: 0 auto 0 0; width: min(320px, 86vw); z-index: 40; box-shadow: var(--shadow); transform: translateX(-105%); transition: transform .15s ease; visibility: hidden; }
   .app-shell.tree-open .tree-pane { transform: none; visibility: visible; }
   .message-pane { grid-column: 1; }
   .center { grid-column: 2; }
-  .compact-nav { display: flex; }
 }
 @media (max-width: 760px), (max-height: 620px) {
+  .layout-actions { display: none; }
+  .compact-nav { display: flex; overflow-x: auto; }
+  .compact-nav [data-view="tree"], .compact-nav [data-view="list"] { display: none; }
   .notification-stack { max-height: min(20vh, 100px); max-height: min(20dvh, 100px); padding: 6px; gap: 5px; background: var(--bg); border-bottom: 1px solid var(--border); }
   .notification { padding: 6px 7px; box-shadow: none; }
 }
 @media (max-width: 760px) {
+  #treeToggleBtn { display: none; }
+  .compact-nav [data-view="tree"], .compact-nav [data-view="list"] { display: inline-flex; }
   .notification-stack { width: 100%; }
   .notification { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .topbar { align-items: flex-start; }
-  .layout-actions { display: none; }
   .mail-grid { display: block; position: relative; }
   .tree-pane, .message-pane, .center { position: absolute; inset: 0; width: 100%; border: 0; transform: none; box-shadow: none; display: none; visibility: visible; }
   .app-shell[data-compact-view="tree"] .tree-pane,
@@ -252,10 +290,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   .app-shell[data-compact-view="agent"] .center-bottom { height: 100% !important; max-height: none; border: 0; }
   .app-shell[data-compact-view="content"] .center-bottom { display: none; }
   .app-shell[data-compact-view="content"] .center-top { min-height: 0; }
-  .compact-nav { overflow-x: auto; }
 }
-@media (min-width: 761px) and (max-height: 620px) {
-  .compact-nav { display: flex; overflow-x: auto; }
+@media (max-height: 620px) {
   .center.compact-agent-only .center-top, .center.compact-agent-only .split-handle { display: none; }
   .center.compact-agent-only .center-bottom { height: 100% !important; max-height: none; }
   .center.compact-content-only .center-bottom, .center.compact-content-only .split-handle { display: none; }
@@ -272,15 +308,17 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 </nav>
 <div class="app-shell" id="app" data-compact-view="list">
   <header class="topbar">
-    <div class="brand-title"><span aria-hidden="true">&#9993;</span><span>robotou Mail</span><span class="status-pill" id="localePill"></span></div>
+    <div class="brand-title"><span aria-hidden="true">&#9993;</span><span>robotou Mail</span></div>
     <div class="top-actions">
       <button id="treeToggleBtn" aria-controls="accountTree" aria-expanded="false">Accounts</button>
       <button id="composeBtn" class="primary">Compose</button>
-      <div class="layout-actions" aria-label="Reader and Agent layout">
-        <button id="readerLargerBtn">Reader larger</button>
-        <button id="equalSplitBtn">Equal split</button>
-        <button id="agentLargerBtn">Agent larger</button>
-      </div>
+      <button id="localBtn">Offline mail</button>
+      <select id="layoutSelect" class="layout-actions" aria-label="Reader and Agent layout">
+        <option id="layoutLabel" value="" disabled selected>Layout</option>
+        <option id="readerLarger" value="0.28">Reader larger</option>
+        <option id="equalSplit" value="0.5">Equal split</option>
+        <option id="agentLarger" value="0.65">Agent larger</option>
+      </select>
       <button id="themeBtn" title="Toggle theme">Theme</button>
       <button id="lockBtn" class="danger" title="Lock Mail and OTP">Lock</button>
     </div>
@@ -306,13 +344,18 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     <nav class="tree-pane" id="treePane" aria-labelledby="treeHeading">
       <div class="region-head"><h2 id="treeHeading">Accounts and folders</h2><button id="manageAccountsBtn">Manage in robotou</button></div>
       <div class="account-tree" id="accountTree"></div>
-      <p class="tree-help">Expanding an account does not change the active folder. Choose a folder to switch.</p>
-      <div class="folder-actions">
-        <button id="newFolderBtn">+ New</button>
-        <button id="renameFolderBtn">Rename</button>
-        <button id="deleteFolderBtn">Delete</button>
-        <button id="emptyFolderBtn" class="danger">Empty</button>
-      </div>
+      <details class="folder-tools">
+        <summary id="folderActionsLabel">Folder actions</summary>
+        <p class="tree-help">Expanding an account does not change the active folder. Choose a folder to switch.</p>
+        <div class="folder-actions">
+          <button id="junkFolderBtn">Set Junk folder</button>
+          <button id="junkLocaleBtn">日本語</button>
+          <button id="newFolderBtn">+ New</button>
+          <button id="renameFolderBtn">Rename</button>
+          <button id="deleteFolderBtn">Delete</button>
+          <button id="emptyFolderBtn" class="danger">Empty</button>
+        </div>
+      </details>
     </nav>
 
     <section class="message-pane" id="messagePane" aria-labelledby="listHeading">
@@ -333,10 +376,19 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       </div>
       <div class="bulk-bar">
         <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="selectAllBox"> <span>All loaded</span></label>
-        <button id="bulkReadBtn">Read</button><button id="bulkUnreadBtn">Unread</button><button id="bulkStarBtn">Star</button><button id="bulkMoveBtn">Move</button><button id="bulkExportBtn">Export</button><button id="bulkDeleteBtn" class="danger">Delete</button>
+        <div id="bulkActions" hidden>
+          <button id="bulkReadBtn">Read</button><button id="bulkUnreadBtn">Unread</button><button id="bulkStarBtn">Star</button>
+          <button id="bulkSpamBtn">Spam</button><button id="bulkNotSpamBtn">Not spam</button>
+          <button id="bulkMoveBtn">Move</button><button id="bulkExportBtn">Export</button><button id="bulkDeleteBtn" class="danger">Delete</button>
+        </div>
         <span id="pollInfo" style="margin-left:auto;color:var(--muted);font-size:11px;">Auto 60s</span>
       </div>
       <div class="msg-list" id="msgList" tabindex="-1"></div>
+      <div id="pageNav" class="page-nav" hidden>
+        <button id="newerBtn">Newer</button>
+        <span id="pageNumber" aria-live="polite"></span>
+        <button id="olderBtn">Older</button>
+      </div>
     </section>
 
     <main class="center" id="contentPane">
@@ -379,6 +431,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   <div class="safe-dialog" id="safeDialog" role="alertdialog" aria-modal="true" aria-labelledby="dialogTitle" aria-describedby="dialogMessage" tabindex="-1">
     <h2 id="dialogTitle"></h2>
     <p id="dialogMessage"></p>
+    <textarea id="dialogText" rows="6" maxlength="2048" aria-labelledby="dialogMessage" hidden></textarea>
     <input id="dialogInput" type="text" aria-labelledby="dialogMessage" hidden>
     <label id="dialogNested" hidden><input type="checkbox" id="dialogInside"> <span id="dialogParent"></span></label>
     <div class="safe-dialog-actions">
@@ -402,6 +455,13 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   'use strict';
   const WEB_LOCALE = __ROBOTOU_LOCALE_JSON__;
   const I18N = __ROBOTOU_I18N_JSON__;
+  const scheduleJa = __ROBOTOU_SCHEDULE_JA__;
+  let japanese = false;
+  const scheduleText = (key, vars = {}) => japanese && Object.hasOwn(scheduleJa,key)
+    ? scheduleJa[key].replace('{n}',vars.n ?? '') : t(key,vars);
+  const dueLabel = due => due.local+' UTC'+due.offset+' ('+due.zone+')';
+  const policy = () => scheduleText('Only sends while robotou is running with Mail enabled and the vault unlocked.')+' '+
+    scheduleText('Missed mail stays encrypted for review on unlock. No background service or wake-up.');
   const t = (key, vars = {}) => {
     let value = Object.prototype.hasOwnProperty.call(I18N, key) ? I18N[key] : key;
     for (const [name, replacement] of Object.entries(vars)) value = value.split('{' + name + '}').join(String(replacement));
@@ -452,12 +512,22 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     listFolder: null,
     listUidValidity: null,
     listTotal: 0,
+    pageAnchors: [],
+    loadedAnchors: [],
+    nextAnchor: null,
+    extended: false,
+    loadingOlder: false,
+    olderFailed: false,
+    lastListScroll: 0,
+    refreshSuggested: false,
+    contacts: new Map(),
     listTruncated: false,
     listApproximate: false,
     folders: [],
     folderCache: new Map(),
     expandedAccounts: new Set(),
     folderLoadSeq: new Map(),
+    mailSync: new Map(),
     messages: [],
     threads: null,
     selectedMessageKeys: new Set(),
@@ -494,10 +564,10 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 
   function localizeStatic() {
     document.title = t('robotou Mail');
-    $('localePill').textContent = WEB_LOCALE;
     const text = {
-      treeToggleBtn: 'Accounts', composeBtn: 'Compose', readerLargerBtn: 'Reader larger',
-      equalSplitBtn: 'Equal split', agentLargerBtn: 'Agent larger', themeBtn: 'Theme',
+      treeToggleBtn: 'Accounts', composeBtn: 'Compose', localBtn:'Offline mail', folderActionsLabel: 'Folder actions',
+      layoutLabel: 'Layout', readerLarger: 'Reader larger', equalSplit: 'Equal split',
+      agentLarger: 'Agent larger', themeBtn: 'Theme',
       lockBtn: 'Lock', continueSessionBtn: 'Continue session', retryServiceBtn: 'Retry connection',
       retryAgentBtn: 'Retry Agent stream', overlayRetryBtn: 'Retry connection', overlayReopenBtn: 'How to reopen Mail',
       checkMailboxBtn: 'Go to mailbox check', checkTitle: 'Check mailbox (read-only)',
@@ -505,8 +575,10 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       resolveUnknownBtn: 'I checked the mailbox', treeHeading: 'Accounts and folders',
       manageAccountsBtn: 'Manage in robotou', newFolderBtn: '+ New', renameFolderBtn: 'Rename',
       deleteFolderBtn: 'Delete', emptyFolderBtn: 'Empty', listHeading: 'Messages', searchBtn: 'Search',
+      newerBtn: 'Newer', olderBtn: 'Older',
       pillUnread: 'Unread', pillStarred: 'Starred', pillAttach: 'Attachment',
       pillThreaded: 'Threaded', bulkReadBtn: 'Read', bulkUnreadBtn: 'Unread',
+      bulkSpamBtn:'Spam', bulkNotSpamBtn:'Not spam', junkFolderBtn:'Set Junk folder',
       bulkStarBtn: 'Star', bulkMoveBtn: 'Move', bulkExportBtn: 'Export', bulkDeleteBtn: 'Delete',
       agentHeading: 'Mail Agent', agentTargetBtn: 'Use current folder', openAgentDraftBtn: 'Open Agent Draft', agentClearBtn: 'Clear',
       agentSendBtn: 'Send', agentStopBtn: 'Stop', lockedTitle: 'Mail Vault Locked',
@@ -856,8 +928,9 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     activeDialog = null;
     $('dialogBackdrop').classList.remove('show');
     $('app').inert = dialog.appWasInert;
-    const input = confirmed && dialog.input ? { value: $('dialogInput').value.trim(), inside: $('dialogInside').checked } : null;
+    const input = confirmed && dialog.input ? { value: (dialog.input.multiline ? $('dialogText') : $('dialogInput')).value.trim(), inside: $('dialogInside').checked } : null;
     $('dialogInput').value = '';
+    $('dialogText').value = '';
     $('dialogMessage').textContent = '';
     $('dialogParent').textContent = '';
     $('notificationStack').inert = false;
@@ -876,13 +949,14 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       closeSafeDialog(false);
       return;
     }
+    if (event.key === 'Enter' && document.activeElement === $('dialogText')) return;
     if (event.key === 'Enter' && ![$('dialogCancelBtn'), $('dialogConfirmBtn')].includes(document.activeElement)) {
       event.preventDefault();
       closeSafeDialog(false);
       return;
     }
     if (event.key !== 'Tab') return;
-    const controls = [$('dialogInput'), $('dialogInside'), $('dialogCancelBtn'), $('dialogConfirmBtn')].filter(el => !el.disabled && !el.closest('[hidden]'));
+    const controls = [$('dialogText'), $('dialogInput'), $('dialogInside'), $('dialogCancelBtn'), $('dialogConfirmBtn')].filter(el => !el.disabled && !el.closest('[hidden]'));
     const index = controls.indexOf(document.activeElement);
     event.preventDefault();
     controls[(index + (event.shiftKey ? -1 : 1) + controls.length) % controls.length].focus();
@@ -892,8 +966,10 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     if (state.locked || state.hidden || activeDialog || state.mailCheck) return Promise.resolve(false);
     return new Promise((resolve) => {
       activeDialog = { resolve, input, returnFocus: document.activeElement, appWasInert: $('app').inert };
-      $('dialogInput').hidden = !input;
-      $('dialogInput').value = input?.value || '';
+      $('dialogInput').hidden = !input || !!input.multiline;
+      $('dialogText').hidden = !input?.multiline;
+      $(input?.multiline ? 'dialogText' : 'dialogInput').value = input?.value || '';
+      $('dialogConfirmBtn').className = input?.multiline ? 'primary' : 'danger';
       $('dialogInside').checked = false;
       $('dialogNested').hidden = !input?.parent;
       $('dialogParent').textContent = input?.parent || '';
@@ -904,7 +980,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       $('notificationStack').inert = true;
       $('dialogBackdrop').classList.add('show');
       document.addEventListener('keydown', trapDialogKeydown, true);
-      $('dialogCancelBtn').focus();
+      if (input?.multiline) $('dialogText').focus();
+      else $('dialogCancelBtn').focus();
     });
   }
 
@@ -915,6 +992,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   const SSE_RETRY_DELAYS = [1000, 2000, 5000, 10000, 30000];
 
   function setServiceStatus(text, kind = '') {
+    // Background reads and activity confirmations cannot resolve an uncertain write.
+    if (state.mutationUnknown && !state.hidden && !state.locked && kind !== 'danger') {
+      text = t('{action} result unknown. Check before trying again.', { action: state.mutationUnknown.label });
+      kind = 'danger';
+    }
     const el = $('serviceStatus');
     el.textContent = text;
     el.className = 'lifecycle-status' + (kind ? (' ' + kind) : '');
@@ -967,10 +1049,34 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     state.listFolder = null;
     state.listUidValidity = null;
     state.listTotal = 0;
+    state.pageAnchors = [];
+    state.loadedAnchors = [];
+    state.nextAnchor = null;
+    state.extended = state.loadingOlder = state.olderFailed = state.refreshSuggested = false;
+    state.lastListScroll = 0;
+    clearTimeout(state.compose?.recovery?.timer);
+    if (state.localDialog) {
+      state.localDialog.close();
+      state.localDialog.replaceChildren();
+      state.localDialog.remove();
+      state.localDialog=null;
+    }
+    state.contacts = new Map();
+    state.contactRequest = null;
+    if (state.contactDialog) {
+      state.contactDialog.close();
+      state.contactDialog.replaceChildren();
+      state.contactDialog.remove();
+      state.contactDialog = null;
+    }
+    $('pageNav').hidden = true;
+    $('pageNumber').textContent = '';
     state.listTruncated = false;
     state.listApproximate = false;
     state.folders = [];
     state.folderCache.clear();
+    state.mailSync.clear();
+    document.title = t('robotou Mail');
     state.expandedAccounts.clear();
     state.folderLoadSeq.clear();
     state.messages = [];
@@ -1004,12 +1110,15 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     state.sessionGeneration = null;
     state.activityLastSentAt = 0;
     $('accountTree').textContent = '';
+    historyObserver?.disconnect();
     $('msgList').textContent = '';
     $('listContext').textContent = '';
     $('searchInput').value = '';
     for (const id of ['pillUnread', 'pillStarred', 'pillAttach']) $(id).classList.remove('active');
     $('pillThreaded').classList.add('active');
     $('selectAllBox').checked = false;
+    $('selectAllBox').indeterminate = false;
+    $('bulkActions').hidden = true;
     $('centerTop').textContent = '';
     $('agentTimeline').textContent = '';
     $('agentInput').value = '';
@@ -1045,18 +1154,33 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     $('app').inert = false;
   }
 
+  function sentCopyWarning(outcome, code = outcome.code) {
+    return code === 'succeeded' && outcome.copy_outcome === 'unknown'
+      ? t('Email sent, but whether a copy was kept in Sent is unknown.')
+      : '';
+  }
+
   function renderLockedMutationOutcomes(outcomes) {
     if (outcomes && outcomes.length > 0) state.lockedMutationOutcomes = outcomes;
-    const unresolved = state.lockedMutationOutcomes.filter((outcome) => !['succeeded', 'definitively_rejected', 'rejected'].includes(outcome.code));
-    const recovery = t('Confirmed drafts remain in Drafts after reopening. Unconfirmed edits may be lost. Any unresolved mailbox change may already have happened; check the mailbox before deciding whether to repeat it.');
-    $('lockedRecoveryText').textContent = unresolved.length > 0
-      ? unresolved.map((outcome) => localizedAgentText('mutation_' + outcome.code, '')).join(' ') + ' ' + recovery
-      : recovery;
+    const warnings = [];
+    let copyWarning = '';
+    for (const outcome of state.lockedMutationOutcomes) {
+      if (outcome.code === 'succeeded') {
+        copyWarning ||= sentCopyWarning(outcome);
+      } else if (!['definitively_rejected', 'rejected'].includes(outcome.code)) {
+        warnings.push(localizedAgentText('mutation_' + outcome.code, ''));
+      }
+    }
+    const recovery = copyWarning && warnings.length === 0
+      ? t('Confirmed drafts remain in Drafts after reopening. Unconfirmed edits may be lost.')
+      : t('Confirmed drafts remain in Drafts after reopening. Unconfirmed edits may be lost. Any unresolved mailbox change may already have happened; check the mailbox before deciding whether to repeat it.');
+    if (copyWarning) warnings.unshift(copyWarning);
+    $('lockedRecoveryText').textContent = [...warnings, recovery].join(' ');
   }
 
   function enterConfirmedLock(reason = 'locked', outcomes = null) {
     const retained = outcomes || (state.agent && state.agent.mutation_outcomes) || state.lockedMutationOutcomes;
-    const unresolvedMutation = state.mutationUnknown;
+    const unresolvedMutation = state.mutationUnknown || state.mutationInFlight;
     state.locked = true;
     clearSensitiveClientState();
     const lockedText = unresolvedMutation
@@ -1116,25 +1240,28 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       return;
     }
     const delay = READ_RETRY_DELAYS[state.readRetryAttempt++];
-    state.readRetryTimer = setTimeout(async () => {
+    state.readRetryTimer = setTimeout(() => {
       state.readRetryTimer = null;
-      try {
-        await recoverReadOnly();
-      } catch {
-        scheduleReadRecovery();
-      }
+      return recoverReadOnly();
     }, delay);
   }
 
   async function recoverReadOnly() {
-    await refreshState();
-    // Only the winning, authenticated refresh may remove the privacy overlay.
-    if (state.locked || state.hidden) return;
-    state.transportStatus = 'connected';
+    const epoch = state.sessionEpoch;
+    try {
+      await refreshState();
+    } catch {
+      // A manual retry or lock may have superseded this request in flight.
+      if (epoch === state.sessionEpoch) scheduleReadRecovery();
+      return;
+    }
+    if (epoch !== state.sessionEpoch || state.locked || state.hidden) return;
+    // A reachable state endpoint alone is not recovery: the list request
+    // can lose transport again and schedule the next bounded attempt.
+    await loadMessages();
+    if (epoch !== state.sessionEpoch || state.locked || state.hidden) return;
     state.readRetryAttempt = 0;
     $('retryServiceBtn').style.display = 'none';
-    setServiceStatus(t('Local service connected. Account status available.'), '');
-    await loadMessages();
     connectAgentStream();
     startBackgroundPolling();
   }
@@ -1149,6 +1276,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       rejected: 'The request was rejected before dispatch.',
       unknown: 'The request outcome is unknown. Check the mailbox before trying again.',
     };
+    if (data?.error==='outbox unavailable' || data?.error==='invalid attachment')
+      return {summary:t('Not queued. Check storage, addresses and attachments.'),rawDetail:''};
     const summary = t(keys[code] || 'Mail request failed.');
     const rawDetail = data && (data.detail || data.error);
     return { summary, rawDetail: rawDetail || ('HTTP ' + status) };
@@ -1165,28 +1294,27 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
     }
-    let res;
+    let res, data;
     try {
       res = await fetch(path, opts);
-    } catch (cause) {
-      const error = new Error(t('Cannot reach the local mail service.'));
-      error.transport = true;
-      error.cause = cause;
-      if (epoch === state.sessionEpoch) enterTransportUncertain();
-      throw error;
-    }
-    let data;
-    try {
       data = await res.json();
     } catch (cause) {
-      data = {};
-      if (res.ok) {
-        const error = new Error(t('The local mail service returned an invalid acknowledgement. Check the mailbox before trying again.'));
-        error.invalidResponse = true;
+      // A failure before headers or while reading a successful body is a
+      // disconnect. Preserve error statuses (especially 401/423) without JSON.
+      if (epoch === state.sessionEpoch && (!res || res.ok)) {
+        const error = new Error(res
+          ? t('The local mail service returned an invalid acknowledgement. Check the mailbox before trying again.')
+          : t('Cannot reach the local mail service.'));
+        if (res) error.invalidResponse = true;
+        else error.transport = true;
         error.cause = cause;
+        enterTransportUncertain();
         throw error;
       }
+      data = {};
     }
+    // Old failures must be stale too: lease and idle callbacks may otherwise
+    // hide the newly recovered mailbox a second time.
     if (epoch !== state.sessionEpoch) {
       const error = new Error(t('Ignored a response from an old session.'));
       error.stale = true;
@@ -1255,6 +1383,10 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   async function exportMessages(messages) {
     if (!messages || messages.length === 0) {
       showToast(t('Select one or more messages to export.'));
+      return;
+    }
+    if (messages.length > 200) {
+      showToast(t('Select up to 200 messages per export.'), 'notice');
       return;
     }
     try {
@@ -1351,12 +1483,15 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 
   async function revalidateEstimatedLock() {
     if (state.locked || state.hidden) return;
-    setServiceStatus(t('Local inactivity estimate reached. Verifying shared lock status...'), 'warn');
+    const epoch = state.sessionEpoch;
+    if (!state.mutationUnknown) setServiceStatus(t('Local inactivity estimate reached. Verifying shared lock status...'), 'warn');
     try {
       await refreshState();
-      if (!state.locked) setServiceStatus(t('Shared session is still unlocked. Activity timing was refreshed.'), '');
-    } catch (error) {
-      if (!state.locked && !error.transport) enterTransportUncertain();
+      if (epoch === state.sessionEpoch && !state.locked && !state.hidden && !state.mutationUnknown) {
+        setServiceStatus(t('Shared session is still unlocked. Activity timing was refreshed.'), '');
+      }
+    } catch {
+      if (epoch === state.sessionEpoch) enterTransportUncertain();
     }
   }
 
@@ -1389,8 +1524,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     const q = requestedAccount ? ('?account=' + encodeURIComponent(requestedAccount)) : '';
     const data = await api('GET', '/api/state' + q);
     if (refreshSeq !== state.stateRefreshSeq || state.lockPending || state.locked) return;
-    state.locked = !!data.locked;
-    if (state.locked) {
+    if (typeof data?.locked !== 'boolean') {
+      enterTransportUncertain();
+      throw new Error(t('The local mail service returned an invalid acknowledgement. Check the mailbox before trying again.'));
+    }
+    if (data.locked) {
       enterConfirmedLock('locked', data.mutation_outcomes);
       return;
     }
@@ -1427,7 +1565,10 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       state.idleLockTimer = setTimeout(revalidateEstimatedLock, remaining + 2000);
     } else resetIdleWarning();
     if (!state.mutationUnknown) setServiceStatus(t('Local service connected. Account status available.'), '');
+    else setServiceStatus(t('{action} result unknown. Check before trying again.', { action: state.mutationUnknown.label }), 'danger');
     state.accounts = data.accounts || [];
+    state.mailOffline = !!data.offline;
+    if (state.mailOffline) setServiceStatus(t('Mailbox unreachable. Open Offline mail for saved messages and local drafts.'), 'warn');
     const navigationStillCurrent = navigationEpoch === state.navigationEpoch;
     if (navigationStillCurrent) {
       state.activeAccount = data.active_account;
@@ -1459,6 +1600,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         : (state.draftDirty ? t('Unsaved changes') : '');
       renderCenterTop();
       setCompactView('content');
+      loadContacts(state.compose);
       if (state.compose.attachmentLoadError) showToast(state.compose.attachmentLoadError, 'error', attachmentRecoveryAction());
       if (state.mutationUnknown) showToast(t('{action} result unknown. Check before trying again.', { action: state.mutationUnknown.label }), 'unknown');
     }
@@ -1509,7 +1651,9 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         t('Discard'),
         t('Unsaved changes')
       );
-      return confirmed && epoch === state.sessionEpoch && state.compose === compose && state.composeSeq === composeSeq && compose.editVersion === version && !state.locked && !state.hidden;
+      if (!confirmed || epoch !== state.sessionEpoch || state.compose !== compose || state.composeSeq !== composeSeq || compose.editVersion !== version || state.locked || state.hidden) return false;
+      if (compose.recovery && !await removeLocal(compose, version)) return false;
+      return epoch === state.sessionEpoch && state.compose === compose && state.composeSeq === composeSeq && compose.editVersion === version && !state.locked && !state.hidden;
     } finally {
       state.confirmingDiscard = false;
       // Navigation clears/replaces this composer. If it stays, resume autosave.
@@ -1549,7 +1693,25 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     await loadMessages();
   }
 
+  function mailTitle() {
+    const base = t('robotou Mail');
+    if (state.locked || state.hidden) return base;
+    let total = 0;
+    const counted = new Set();
+    for (const acc of state.accounts) {
+      const key = acc.address.toLowerCase();
+      if (counted.has(key)) continue;
+      counted.add(key);
+      const sync = state.mailSync.get(acc.address);
+      const unread = sync ? sync.folders.INBOX?.unread : acc.unread;
+      if (!Number.isSafeInteger(unread) || unread < 0) return base;
+      total += unread;
+    }
+    return total ? '(' + (total > 99 ? '99+' : total) + ') ' + base : base;
+  }
+
   function renderAccountTree() {
+    document.title = mailTitle();
     const box = $('accountTree');
     const focusedAccount = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.account : null;
     const focusedFolder = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.folder : null;
@@ -1570,10 +1732,17 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       name.className = 'account-name';
       name.textContent = acc.display_name ? acc.display_name + ' <' + acc.address + '>' : acc.address;
       toggle.append(arrow, name);
-      if (acc.unread > 0) {
+      const sync = state.mailSync.get(acc.address);
+      const unreadInbox = sync ? sync.folders.INBOX?.unread : acc.unread;
+      if (sync && sync.mode !== 'manual') {
+        const mode = document.createElement('small');
+        mode.textContent = sync.mode === 'idle' ? 'IDLE' : sync.mode === 'polling' ? t('Scheduled checks') : t('Reconnecting to Inbox…');
+        toggle.appendChild(mode);
+      }
+      if (unreadInbox > 0) {
         const unread = document.createElement('span');
         unread.className = 'badge';
-        unread.textContent = String(acc.unread);
+        unread.textContent = String(unreadInbox);
         toggle.appendChild(unread);
       }
       toggle.addEventListener('click', () => {
@@ -1606,10 +1775,12 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
             const label = document.createElement('span');
             label.textContent = folderShown(folder);
             button.appendChild(label);
-            if (folder.unread > 0) {
+            const key = folder.name.toUpperCase() === 'INBOX' ? 'INBOX' : folder.name;
+            const count = sync ? sync.folders[key]?.unread : folder.unread;
+            if (count > 0) {
               const unread = document.createElement('span');
               unread.className = 'badge';
-              unread.textContent = String(folder.unread);
+              unread.textContent = String(count);
               button.appendChild(unread);
             }
             button.addEventListener('click', () => activateFolder(acc.address, folder).catch((error) => showToast(t('Switch folder failed: {detail}', { detail: error.message }), 'error')));
@@ -1642,20 +1813,214 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     return !!(state.filters.query.trim() || state.filters.unread || state.filters.starred || state.filters.attach);
   }
 
-  async function loadMessages(isBackground = false) {
-    if (state.locked || !state.activeAccount) return;
+  // Keep a bounded window. Only explicit navigation may replace a full
+  // window. Each automatic request asks for 50 UIDs below the last one.
+  const HISTORY_LIMIT = 500;
+
+  function renderHistoryControls() {
+    const ready = state.listStatus === 'ready' && !hasActiveSearch();
+    $('pageNav').hidden = !ready || (!state.nextAnchor && !state.pageAnchors.length && !state.extended);
+    $('newerBtn').disabled = state.loadingOlder || (!state.pageAnchors.length && !state.extended);
+    $('newerBtn').textContent = state.pageAnchors.length ? t('Newer') : t('Back to top');
+    $('olderBtn').disabled = state.loadingOlder || !state.nextAnchor;
+    $('olderBtn').textContent = state.olderFailed ? t('Retry loading older mail')
+      : state.messages.length + 50 > HISTORY_LIMIT ? t('Next batch') : t('Load older');
+    $('pageNumber').textContent = state.loadingOlder ? t('Loading older mail…')
+      : t('{count} loaded', { count: state.messages.length });
+  }
+
+  // Use the server's normalized subjects and the same two phases as
+  // robotou_mail::group_threads. Combining already-grouped pages by subject
+  // alone would conflate independent replies and miss cross-page references.
+  function groupLoadedMessages(messages) {
+    const ordered = [...messages].sort((a, b) => a.date - b.date || a.uid - b.uid);
+    const parent = ordered.map((_, i) => i);
+    function root(i) {
+      while (i !== parent[i]) {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+      }
+      return i;
+    }
+    function join(a, b) {
+      const x = root(a), y = root(b);
+      parent[Math.max(x, y)] = Math.min(x, y);
+    }
+    const owners = new Map(), replies = new Set();
+    ordered.forEach((message, i) => {
+      const ids = [message.message_id, message.in_reply_to, ...(message.references || [])];
+      ids.forEach((raw, index) => {
+        const id = (raw || '').trim().replace(/^<+|>+$/g, '').trim().replace(/[A-Z]/g, c => c.toLowerCase());
+        if (!id) return;
+        if (index) replies.add(i);
+        if (owners.has(id)) join(i, owners.get(id));
+        else owners.set(id, i);
+      });
+    });
+    const linked = new Set([...replies].map(root));
+    const subjects = new Map(), bySubject = new Map();
+    ordered.forEach((message, i) => {
+      const r = root(i);
+      if (message.threadSubject && !subjects.has(r)) subjects.set(r, message.threadSubject.toLowerCase());
+    });
+    for (const [r, key] of subjects) {
+      if (linked.has(r) && !bySubject.has(key)) bySubject.set(key, r);
+    }
+    for (const [r, key] of subjects) {
+      if (linked.has(r)) continue;
+      if (bySubject.has(key)) join(r, bySubject.get(key));
+      else bySubject.set(key, r);
+    }
+    const groups = new Map();
+    ordered.forEach((message, i) => {
+      const r = root(i);
+      if (!groups.has(r)) groups.set(r, []);
+      groups.get(r).push(message);
+    });
+    // Order conversations by their newest UID. The reader presents the
+    // members of each conversation in chronological order.
+    const threads = [];
+    for (const members of groups.values()) {
+      const participants = new Map();
+      let newest = 0;
+      for (const m of members) {
+        newest = Math.max(newest, m.uid);
+        const name = (m.from || '').trim();
+        if (name && !participants.has(name.toLowerCase())) participants.set(name.toLowerCase(), name);
+      }
+      threads.push({
+        messages: members, newest, latest_timestamp: members.at(-1).date,
+        subject: members.find(m => m.threadSubject)?.threadSubject || members[0].subject,
+        unread_count: members.filter(m => !m.seen).length, starred: members.some(m => m.flagged),
+        participants: [...participants.values()],
+      });
+    }
+    return threads.sort((a, b) => b.newest - a.newest);
+  }
+
+  function folderPage(data, before = Infinity) {
+    const rows = data.messages || [];
+    if (rows.length > 50 || (data.more && !rows.length)
+        || rows.some((m, i) => !Number.isSafeInteger(m.uid) || m.uid <= 0 || m.uid >= (i ? rows[i-1].uid : before))) {
+      throw new Error(t('The mailbox changed. Refresh the folder and try again.'));
+    }
+    for (let i = 0; i < rows.length; i++) rows[i].threadSubject = data.thread_subjects?.[i] ?? rows[i].subject;
+    return rows;
+  }
+
+  function regroupFolder() {
+    state.threads = state.filters.threaded ? groupLoadedMessages(state.messages) : null;
+    const msg = state.activeMessage;
+    if (!state.threads || !state.currentThread || !msg || msg.account !== state.listAccount
+        || msg.folder !== state.listFolder || msg.uidValidity !== state.listUidValidity) return;
+    const group = state.threads.find(thread => thread.messages.some(m => m.uid === msg.uid));
+    if (!group || group.messages.length === state.currentThread.messages.length
+        && group.messages.every((m, i) => state.currentThread.messages[i].uid === m.uid)) return;
+    state.currentThread = group;
+    // Don't recreate the reader iframe, lose a body scroll position or
+    // disturb a draft when more of the current conversation arrives.
+    const content = $('centerTop').querySelector('.reader-content');
+    if (content && state.mode === 'reader') renderConversation(content, msg);
+  }
+
+  async function loadOlder(manual = false) {
+    const before = state.nextAnchor;
+    if (state.locked || state.hidden || !before || state.loadingOlder || state.listStatus !== 'ready'
+        || hasActiveSearch() || state.listAccount !== state.activeAccount || state.listFolder !== state.activeFolder
+        || !state.listUidValidity || (!manual && state.olderFailed)) return;
+    if (state.messages.length + 50 > HISTORY_LIMIT) {
+      if (manual) await loadMessages(false, [...state.pageAnchors, ...state.loadedAnchors, before]);
+      return;
+    }
     const seq = ++state.listSeq;
+    const account = state.listAccount, folder = state.listFolder, epoch = state.listUidValidity;
+    const current = () => seq === state.listSeq && account === state.activeAccount && folder === state.activeFolder
+      && epoch === state.listUidValidity && !hasActiveSearch() && !state.locked && !state.hidden;
+    state.loadingOlder = true;
+    state.olderFailed = false;
+    renderHistoryControls();
+    try {
+      const q = new URLSearchParams({ account, folder, before, uid_validity:epoch,
+        threaded:state.filters.threaded ? 'keys' : '0' });
+      const data = await api('GET', '/api/messages?' + q);
+      if (!current()) return;
+      if (data.account !== account || data.folder !== folder || data.uid_validity !== epoch) {
+        throw new Error(t('The mailbox changed. Refresh the folder and try again.'));
+      }
+      const rows = folderPage(data, before);
+      if (rows.length) state.loadedAnchors.push(before);
+      state.messages.push(...rows);
+      state.extended = true;
+      state.nextAnchor = data.more ? rows.at(-1).uid : null;
+      state.listTotal = data.total;
+      regroupFolder();
+      renderMessages(true);
+    } catch (error) {
+      if (!current() || error.stale) return;
+      if (error.status === 409) return loadMessages();
+      state.olderFailed = true;
+      showToast(t('Failed to load messages: {detail}', {detail:error.message}), 'error');
+    } finally {
+      if (seq === state.listSeq) {
+        state.loadingOlder = false;
+        renderHistoryControls();
+      }
+    }
+  }
+
+  // Observe the last row even in a short, collapsed conversation list
+  // where there may be no scrollbar. Discard callbacks for replaced rows.
+  const historyObserver = typeof IntersectionObserver === 'undefined' ? null
+    : new IntersectionObserver(entries => {
+      const list = $('msgList');
+      if (list.clientHeight && entries.some(e => e.target === list.lastElementChild && e.isIntersecting)) loadOlder();
+    }, {root:$('msgList'), rootMargin:'0px 0px 160px 0px'});
+
+  function nearHistoryEnd() {
+    const list = $('msgList');
+    return list.clientHeight > 0 && list.scrollHeight - list.scrollTop <= 2 * list.clientHeight;
+  }
+
+  $('msgList').addEventListener('scroll', () => {
+    const top = $('msgList').scrollTop;
+    const down = top > state.lastListScroll;
+    state.lastListScroll = top;
+    if (down && nearHistoryEnd()) loadOlder();
+  }, { passive:true });
+  $('msgList').addEventListener('wheel', event => {
+    if (event.deltaY > 0 && nearHistoryEnd()) loadOlder();
+  }, { passive:true });
+  $('olderBtn').addEventListener('click', () => loadOlder(true));
+  $('newerBtn').addEventListener('click', () => {
+    if (state.pageAnchors.length) return loadMessages(false, state.pageAnchors.slice(0, -1));
+    const list = $('msgList');
+    list.scrollTop = 0;
+    (list.querySelector('.msg-open') || list).focus({preventScroll:true});
+  });
+
+  async function loadMessages(isBackground = false, anchors = null) {
+    if (state.locked || !state.activeAccount) return;
+    if (isBackground && (state.listStatus === 'loading' || state.loadingOlder)) return;
+    state.loadingOlder = false;
+    const seq = ++state.listSeq;
+    const before = anchors?.at(-1);
+    const searching = hasActiveSearch();
+    const paging = !!anchors;
     const reqAccount = state.activeAccount;
     const reqFolder = state.activeFolder;
     if (!isBackground) {
       state.listStatus = 'loading';
       state.listError = '';
-      state.selectedMessageKeys.clear();
+      if (!anchors) {
+        state.pageAnchors = [];
+        state.nextAnchor = null;
+        state.selectedMessageKeys.clear();
+      }
       renderMessages();
     }
     try {
       let data;
-      if (hasActiveSearch()) {
+      if (searching) {
         data = await api('POST', '/api/search', {
           account: reqAccount,
           folder: reqFolder,
@@ -1671,22 +2036,52 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         const q = new URLSearchParams({
           account: reqAccount,
           folder: reqFolder,
-          limit: '100',
-          threaded: state.filters.threaded ? '1' : '0',
+          limit: '50',
+          threaded: state.filters.threaded ? 'keys' : '0',
         });
+        if (before) {
+          q.set('before', String(before));
+          q.set('uid_validity', String(state.listUidValidity));
+        }
         data = await api('GET', '/api/messages?' + q.toString());
       }
       if (seq !== state.listSeq || reqAccount !== state.activeAccount || reqFolder !== state.activeFolder) {
         return;
       }
       const list = $('msgList');
-      const keepScroll = isBackground && state.listAccount === reqAccount && state.listFolder === reqFolder ? list.scrollTop : 0;
+      const sameFolder = state.listAccount === reqAccount && state.listFolder === reqFolder;
       const validityChanged = state.listAccount === reqAccount
         && state.listFolder === reqFolder
         && state.listUidValidity !== null
         && data.uid_validity !== state.listUidValidity;
+      if (isBackground && reqFolder.toUpperCase() === 'INBOX' && !state.mailSync?.has(reqAccount) && data.new_unread && data.new_unread.length > 0) {
+        showToast(t('{n} new unread message(s)', {n:data.new_unread.length}), 'notice');
+      }
+      const keep = isBackground && sameFolder && !validityChanged && !searching;
+      if (keep && state.pageAnchors.length) return;
+      const rows = searching ? data.messages || [] : folderPage(data, before);
+      const continuing = keep && state.extended && data.more;
+      if (continuing) {
+        // Only splice at a verified overlap. A burst beyond the live page
+        // must not silently leave a hole or evict checked older rows.
+        const overlap = state.messages.findIndex(m => m.uid === rows.at(-1)?.uid);
+        if (overlap < 0 || rows.length + state.messages.length - overlap - 1 > HISTORY_LIMIT) {
+          if (!state.refreshSuggested) showToast(t('Refresh the folder to see the newest messages.'), 'notice');
+          state.refreshSuggested = true;
+          return;
+        }
+        rows.push(...state.messages.slice(overlap + 1));
+      } else {
+        state.extended = false;
+        state.loadedAnchors = [];
+        state.nextAnchor = !searching && data.more && data.uid_validity ? rows.at(-1)?.uid : null;
+      }
+      state.refreshSuggested = false;
+      if (!keep) state.olderFailed = false;
+      if (anchors) state.selectedMessageKeys.clear();
+      state.pageAnchors = (validityChanged || searching) ? [] : (anchors || []);
       if (validityChanged) {
-            state.selectedMessageKeys.clear();
+        state.selectedMessageKeys.clear();
         state.currentThread = null;
         state.focusedMessageKey = null;
         if (state.activeMessage && state.activeMessage.account === reqAccount && state.activeMessage.folder === reqFolder) {
@@ -1704,25 +2099,23 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       state.listApproximate = !!data.approximate;
       state.listStatus = 'ready';
       state.listError = '';
-      state.messages = data.messages || [];
-      state.threads = data.threads || null;
+      state.messages = rows;
+      if (searching) state.threads = data.threads || null;
+      else regroupFolder();
       const presentKeys = new Set(state.messages.map((message) => messageKey(messageIdentity(message, {
         account: reqAccount,
         folder: reqFolder,
         uidValidity: data.uid_validity,
       }))));
       for (const key of [...state.selectedMessageKeys]) if (!presentKeys.has(key)) state.selectedMessageKeys.delete(key);
-      if (isBackground && data.new_unread && data.new_unread.length > 0) {
-        const first = data.new_unread[0];
-        const extra = data.new_unread.length > 1 ? t(' (+{count} more)', { count: data.new_unread.length - 1 }) : '';
-        showToast(t('New mail from {sender}: {subject}{extra}', { sender: first.from, subject: first.subject, extra }), 'notice');
-      }
-      renderMessages();
-      if (keepScroll) list.scrollTop = keepScroll;
+      renderMessages(keep);
+      if (!isBackground || validityChanged) list.scrollTop = state.lastListScroll = 0;
+      if (paging) (list.querySelector('.msg-open') || list).focus({ preventScroll: true });
     } catch (e) {
       if (seq !== state.listSeq) return;
       if (!isBackground && !e.stale) {
-        state.listStatus = 'error';
+        if (before && e.status === 409) return loadMessages();
+        state.listStatus = paging ? 'ready' : 'error';
         state.listError = t('Failed to load messages: {detail}', { detail: e.message });
         renderMessages();
         showToast(state.listError, 'error');
@@ -1748,18 +2141,35 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     const first = selected[0];
     const oneMailbox = !!first && selected.every((target) => target.account === first.account
       && target.folder === first.folder && target.uidValidity === first.uidValidity);
-    for (const id of ['bulkReadBtn', 'bulkUnreadBtn', 'bulkStarBtn', 'bulkMoveBtn', 'bulkDeleteBtn']) {
+    const any = ready && selected.length > 0;
+    const actions = $('bulkActions');
+    const focused = document.activeElement;
+    // Mixed selections keep Export available but disable mailbox-specific actions.
+    if (actions.contains(focused) && (!any || (!oneMailbox && focused !== $('bulkExportBtn')))) {
+      $('msgList').focus({ preventScroll: true });
+    }
+    actions.hidden = !any;
+    for (const id of ['bulkReadBtn', 'bulkUnreadBtn', 'bulkStarBtn', 'bulkMoveBtn', 'bulkSpamBtn', 'bulkNotSpamBtn', 'bulkDeleteBtn']) {
       $(id).disabled = !ready || !oneMailbox;
     }
     $('bulkExportBtn').disabled = !ready || selected.length === 0;
-    $('selectAllBox').disabled = !ready;
+    const all = $('selectAllBox');
+    all.disabled = !ready || state.messages.length === 0;
+    all.checked = any && selected.length === state.messages.length;
+    all.indeterminate = any && !all.checked;
   }
 
-  function renderMessages() {
+  function renderMessages(preservePosition = false) {
     const list = $('msgList');
-    updateBulkControls();
-    const focusedKey = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.focusKey : null;
+    historyObserver?.disconnect();
     const previousScroll = list.scrollTop;
+    const top = list.getBoundingClientRect().top;
+    const anchor = preservePosition && previousScroll > 0
+      ? [...list.children].find(row => row.dataset.messageKey && row.getBoundingClientRect().bottom > top) : null;
+    const offset = anchor ? anchor.getBoundingClientRect().top - top : 0;
+    updateBulkControls();
+    renderHistoryControls();
+    const focusedKey = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.focusKey : null;
     list.textContent = '';
     $('listHeading').textContent = state.activeFolder || t('Messages');
     $('listContext').textContent = state.activeAccount
@@ -1805,6 +2215,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       const row = document.createElement('article');
       const latestMessageKey = messageKey(messageIdentity(latest, rowTarget));
       row.dataset.messageKey = latestMessageKey;
+      row.memberKeys = rowKeys;
       row.className = 'msg-row'
         + (unread ? ' unread' : '')
         + (state.activeMessage
@@ -1817,6 +2228,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       cb.type = 'checkbox';
       cb.dataset.focusKey = latestMessageKey + ':select';
       cb.checked = rowKeys.every((key) => state.selectedMessageKeys.has(key));
+      cb.indeterminate = !cb.checked && rowKeys.some(key => state.selectedMessageKeys.has(key));
       cb.setAttribute('aria-label', t('Mark this message for bulk actions'));
       cb.addEventListener('change', () => {
         if (state.listAccount !== listTarget.account || state.listFolder !== listTarget.folder || state.listUidValidity !== listTarget.uidValidity) return;
@@ -1910,10 +2322,21 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     } else {
       for (const message of state.messages) appendRow({ messages: [message], latest: message, participants: message.from, subject: message.subject, unread: !message.seen, starred: message.flagged, timestamp: message.date, threaded: false });
     }
-    list.scrollTop = previousScroll;
+    const replacement = anchor && [...list.children].find(row => row.memberKeys.includes(anchor.dataset.messageKey));
+    list.scrollTop = replacement
+      ? list.scrollTop + replacement.getBoundingClientRect().top - list.getBoundingClientRect().top - offset
+      : previousScroll;
+    state.lastListScroll = list.scrollTop;
+    if (state.nextAnchor && !hasActiveSearch()) historyObserver?.observe(list.lastElementChild);
     if (focusedKey) {
       const target = [...list.querySelectorAll('[data-focus-key]')].find((node) => node.dataset.focusKey === focusedKey);
       if (target) target.focus({ preventScroll: true });
+      else {
+        const split = focusedKey.lastIndexOf(':');
+        const row = [...list.children].find(row => row.memberKeys.includes(focusedKey.slice(0, split)));
+        const selector = {open:'.msg-open', star:'.star-btn', select:'input'}[focusedKey.slice(split + 1)];
+        if (row && selector) row.querySelector(selector).focus({ preventScroll: true });
+      }
     }
   }
 
@@ -1944,14 +2367,43 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         objectKey: targetKey,
       };
       state.mode = 'reader';
-      state.loadRemotePictures = true;
-      state.forcePlainText = false;
+      state.loadRemotePictures = !detail.invitation;
+      state.forcePlainText = !!detail.invitation;
       renderMessages();
       renderCenterTop();
       setCompactView('content');
     } catch (e) {
       if (seq !== state.msgSeq || e.stale) return;
       showToast(t('Failed to read message: {detail}', { detail: e.message }), 'error');
+    }
+  }
+
+  function renderConversation(content, msg) {
+    content.querySelector('.thread-strip')?.remove();
+    if (state.currentThread && state.currentThread.messages.length > 1) {
+      const strip = document.createElement('div');
+      strip.className = 'thread-strip';
+      const title = document.createElement('div');
+      title.style.fontSize = '12px';
+      title.style.color = 'var(--muted)';
+      title.textContent = t('Conversation ({count} messages)', { count: state.currentThread.messages.length });
+      strip.appendChild(title);
+      for (const m of state.currentThread.messages) {
+        const ti = document.createElement('button');
+        ti.type = 'button';
+        ti.className = 'thread-item' + (m.uid === msg.uid ? ' active' : '');
+        const left = document.createElement('span');
+        left.textContent = (m.from || t('(unknown sender)')) + ' \u2014 ' + (m.subject || t('(no subject)'));
+        const right = document.createElement('span');
+        right.style.color = 'var(--muted)';
+        const threadDate = fmtDate(m.date);
+        right.textContent = threadDate.short;
+        right.title = threadDate.title;
+        ti.append(left, right);
+        ti.addEventListener('click', () => openMessage(m.uid, msg.account, msg.folder, msg.uidValidity));
+        strip.appendChild(ti);
+      }
+      content.prepend(strip);
     }
   }
 
@@ -1984,11 +2436,19 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     addBtn(t('Reply'), () => openReply(msg, false));
     addBtn(t('Reply All'), () => openReply(msg, true));
     addBtn(t('Forward message'), () => openForward(msg));
+    addBtn(t('Keep offline'), () => keepOffline(msg));
     if (isDraftsFolder(msg.folder)) {
       addBtn(t('Edit Draft'), () => openEditDraft(msg), 'primary');
     }
     addBtn(t('Mark Unread'), () => setFlags([msg.uid], false, null, msgTarget));
     addBtn(t('Star'), () => setFlags([msg.uid], null, true, msgTarget));
+    addBtn(scheduleText('Spam'),()=>classify([msg.uid],msgTarget,true));
+    addBtn(scheduleText('Not spam'),()=>classify([msg.uid],msgTarget,false));
+    if(msg.one_click?.status==='ready' && msg.one_click.confirmation && msg.one_click.host)
+      addBtn(scheduleText('One-click unsubscribe'),()=>confirmOneClick(msg));
+    for (const [index,offer] of (msg.unsubscribe || []).entries()) {
+      addBtn(scheduleText('Unsubscribe by email')+(msg.unsubscribe.length>1?' '+(index+1):''),()=>unsubscribeDraft(msg,offer));
+    }
     addBtn(t('Move'), () => promptMove([msg.uid], msgTarget));
     addBtn(t('Export'), () => exportMessages([{ ...msgTarget, uid: msg.uid }]));
     addBtn(t('Delete'), () => deleteMessages([msg.uid], false, msgTarget), 'danger');
@@ -2007,30 +2467,13 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     const content = document.createElement('div');
     content.className = 'reader-content';
 
-    if (state.currentThread && state.currentThread.messages.length > 1) {
-      const strip = document.createElement('div');
-      strip.className = 'thread-strip';
-      const title = document.createElement('div');
-      title.style.fontSize = '12px';
-      title.style.color = 'var(--muted)';
-      title.textContent = t('Conversation ({count} messages)', { count: state.currentThread.messages.length });
-      strip.appendChild(title);
-      for (const m of state.currentThread.messages) {
-        const ti = document.createElement('button');
-        ti.type = 'button';
-        ti.className = 'thread-item' + (m.uid === msg.uid ? ' active' : '');
-        const left = document.createElement('span');
-        left.textContent = (m.from || t('(unknown sender)')) + ' \u2014 ' + (m.subject || t('(no subject)'));
-        const right = document.createElement('span');
-        right.style.color = 'var(--muted)';
-        const threadDate = fmtDate(m.date);
-        right.textContent = threadDate.short;
-        right.title = threadDate.title;
-        ti.append(left, right);
-        ti.addEventListener('click', () => openMessage(m.uid, msg.account, msg.folder, msg.uidValidity));
-        strip.appendChild(ti);
-      }
-      content.appendChild(strip);
+    renderConversation(content, msg);
+    if(msg.invitation)renderInvitation(content,msg);
+    if(msg.one_click && msg.one_click.status!=='ready'){
+      const info=document.createElement('p');
+      info.className='reader-headers';info.setAttribute('role','status');
+      info.textContent=oneClickLabel(msg.one_click.status);
+      content.append(info);
     }
 
     const hdr = document.createElement('div');
@@ -2058,6 +2501,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     addKv(t('Date'), formatHeaderDate(msg.date));
     hdr.appendChild(kv);
     content.appendChild(hdr);
+    if(msg.categories && msg.uidValidity)renderCategories(content,msg);
 
     if (msg.attachments && msg.attachments.length > 0) {
       const ab = document.createElement('div');
@@ -2153,6 +2597,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     state.draftStatus = '';
     renderCenterTop();
     setCompactView('content');
+    loadContacts(state.compose);
     return true;
   }
 
@@ -2248,6 +2693,946 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     });
   }
 
+  function localRequest(account, action, fields = {}) {
+    return api('POST', '/api/local', {account, action, ...fields});
+  }
+
+  function localStatus(c, text, failed = false) {
+    if (state.compose !== c || state.locked || state.hidden) return;
+    c.localStatus = text;
+    const label = $('localStatus');
+    if (label) label.textContent = text;
+    if (failed) showToast(text, 'error');
+  }
+
+  // Serialize writes per editor. A concurrent editor must present the exact
+  // last durable revision, including when removing a recovery copy.
+  function saveLocal(c) {
+    if (!c || !c.account || state.compose !== c || state.locked || state.hidden) return;
+    const epoch = state.sessionEpoch, account = c.account;
+    const slot = c.recovery ||= {account};
+    const current = () => epoch === state.sessionEpoch && state.compose === c &&
+      c.account === account && slot === c.recovery && !state.locked && !state.hidden;
+    clearTimeout(slot.timer);
+    slot.pending = Promise.resolve(slot.pending).then(async () => {
+      if (!current() || slot.closing) return;
+      await awaitStableAttachments(c);
+      if (!current() || slot.closing) return;
+      if (attachmentProblem(c)) throw Error();
+      const version = c.editVersion;
+      if (slot.revision && slot.version === version) return;
+      const edit = {to:c.to, cc:c.cc, bcc:c.bcc, subject:c.subject, body:c.body,
+        references:c.references, in_reply_to:c.in_reply_to, attachments:c.attachments};
+      const data = await localRequest(account, 'save', {revision:slot.revision, edit});
+      if (!current() || !data.revision) return;
+      slot.revision = data.revision;
+      slot.version = version;
+      if (c.editVersion === version) localStatus(c, t('Saved locally'));
+    }).catch(() => {
+      if (current()) localStatus(c, t('Local save failed. Check storage, attachments or a newer revision. Keep this editor open.'), true);
+    });
+    return slot.pending;
+  }
+
+  async function removeLocal(c, version) {
+    const slot = c.recovery;
+    if (!slot) return true;
+    clearTimeout(slot.timer);
+    slot.closing = true;
+    try {
+      await slot.pending;
+      if (c.recovery !== slot || c.editVersion !== version || state.locked || state.hidden) return false;
+      if (slot.revision) await localRequest(slot.account, 'discard', {revision:slot.revision});
+      if (c.recovery === slot) {
+        c.recovery = null;
+        localStatus(c, '');
+        if (state.compose === c && version !== c.editVersion) saveLocal(c);
+      }
+      return true;
+    } catch {
+      localStatus(c, t('Local draft unavailable or changed. Reopen the list.'), true);
+      return false;
+    } finally { slot.closing = false; }
+  }
+
+  async function keepOffline(msg) {
+    try {
+      await localRequest(msg.account, 'keep', {message:{folder:msg.folder, epoch:msg.uidValidity, uid:msg.uid}});
+      showToast(t('Saved for offline reading.'), 'success');
+    } catch (e) {
+      if (!e.stale) showToast(t('Offline save failed. Enable caching and refresh the folder first.'), 'error');
+    }
+  }
+
+  async function downloadOffline(account, message, index, name, fields) {
+    const epoch = state.sessionEpoch;
+    const response = await fetch('/api/local', {
+      method:'POST', headers:{'X-Robotou-Token':TOKEN,'Content-Type':'application/json'},
+      body:JSON.stringify(fields ? {account,action:'export_orphan',...fields} : {account, action:'raw', message, index})
+    });
+    if (response.status === 423 || response.status === 401) return enterConfirmedLock();
+    if (!response.ok) throw Error();
+    const blob = await response.blob();
+    if (epoch !== state.sessionEpoch || state.locked || state.hidden) return;
+    const link = document.createElement('a');
+    const url = URL.createObjectURL(blob);
+    link.href = url;
+    link.download = name || 'attachment';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function schedulePicker(parent,account,due,active,commit,back) {
+    const form=document.createElement('div');
+    form.className='check-content';
+    parent.append(form);
+    const make=(tag,text='')=>{
+      const el=document.createElement(tag);
+      el.textContent=text;
+      form.append(el);
+      return el;
+    };
+    const language=make('button','日本語 / '+WEB_LOCALE);
+    const policyText=make('p');
+    const dateLabel=make('label'), date=document.createElement('input');
+    date.type='datetime-local';
+    date.required=true;
+    if(due)date.value=due.local.replace(' ','T');
+    const zoneLabel=make('label'),zone=document.createElement('input');
+    zone.value=due?.zone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    zone.required=true;
+    const preview=make('button'),cancel=make('button'),status=make('p'),choices=make('div');
+    status.setAttribute('role','status');
+    choices.className='check-tools';
+    let serial=0, busy=false;
+    const reset=()=>{++serial; choices.replaceChildren();status.textContent='';};
+    const labels=()=>{
+      reset();
+      policyText.textContent=policy();
+      dateLabel.textContent=scheduleText('Local date and time');dateLabel.append(date);
+      zoneLabel.textContent=scheduleText('Time zone');zoneLabel.append(zone);
+      preview.textContent=scheduleText('Preview');
+      cancel.textContent=scheduleText('Cancel');
+    };
+    language.onclick=()=>{toggleMailLanguage();labels();};
+    labels();
+    date.oninput=zone.oninput=reset;
+    cancel.onclick=back;
+    preview.onclick=async()=>{
+      if(!date.reportValidity() || !zone.reportValidity() || !active())return;
+      reset();
+      const version=serial;
+      try {
+        const result=await localRequest(account,'resolve_time',{local:date.value,zone:zone.value.trim()});
+        if(!active() || version!==serial)return;
+        if(!result.choices.length) status.textContent=scheduleText('Check the time and zone. This minute may not exist.');
+        else if(result.choices.every(d=>d.utc<=result.now))status.textContent=scheduleText('Choose a future time.');
+        else if(result.choices.length>1)status.textContent=scheduleText('Choose the first or second occurrence.');
+        for(const option of result.choices) {
+          const confirm=document.createElement('button');
+          confirm.textContent=scheduleText(due?'Reschedule':'Schedule')+' · '+dueLabel(option);
+          confirm.disabled=option.utc<=result.now;
+          confirm.onclick=async()=>{
+            if(!active() || busy || version!==serial)return;
+            busy=true;
+            try{await commit(option);}
+            catch{if(active())status.textContent=scheduleText('Check the value or reopen the list.');}
+            finally{busy=false;}
+          };
+          choices.append(confirm);
+        }
+      } catch {if(active() && version===serial)status.textContent=scheduleText('Check the value or reopen the list.');}
+    };
+    date.focus();
+  }
+  function openSchedule(c) {
+    if(state.localDialog || state.locked || state.hidden || c.sending)return;
+    const version=c.editVersion,account=c.account;
+    const dialog=document.createElement('dialog');
+    state.localDialog=dialog;
+    dialog.className='mail-check';
+    dialog.id='mailSchedule';
+    dialog.setAttribute('aria-label',t('Schedule'));
+    const close=()=>{dialog.close();dialog.remove();if(state.localDialog===dialog)state.localDialog=null;};
+    dialog.oncancel=e=>{e.preventDefault();close();};
+    document.body.append(dialog);
+    dialog.showModal();
+    const active=()=>dialog.open && !state.hidden && !state.locked && state.compose===c &&
+        c.account===account && c.editVersion===version && !c.sending;
+    schedulePicker(dialog,account,null,active,due=>{close();return sendComposed(false,due);},close);
+  }
+
+  async function reviewScheduled() {
+    const epoch=state.sessionEpoch;
+    try{
+      const {account}=await localRequest('','review_account');
+      if(account && epoch===state.sessionEpoch && !state.locked && !state.hidden)
+        showToast(scheduleText('Needs review')+' · '+scheduleText('Outbox'),'notice',
+          {label:scheduleText('Outbox'),run:()=>openLocal(account,null,true)});
+    } catch { /* Local data may still be locked. */ }
+  }
+
+  async function openLocal(startAccount, startHit, showOutbox=false) {
+    if (state.localDialog || state.locked || state.hidden) return;
+    const dialog = document.createElement('dialog');
+    dialog.id = 'localMail';
+    dialog.className = 'mail-check';
+    dialog.setAttribute('aria-labelledby', 'localTitle');
+    const add = (parent, tag, text, cls) => {
+      const el = document.createElement(tag);
+      if (cls) el.className = cls;
+      if (text) el.textContent = text;
+      parent.appendChild(el);
+      return el;
+    };
+    const button = (parent, text, action) => {
+      const el = add(parent, 'button', text);
+      el.addEventListener('click', async () => {
+        try { await action(); }
+        catch { if (dialog.open) status.textContent = t('Local data unavailable or changed. Reopen the list.'); }
+      });
+      return el;
+    };
+    const close = () => {
+      dialog.close();
+      dialog.remove();
+      if (state.localDialog === dialog) state.localDialog = null;
+    };
+    dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
+    const heading = add(dialog, 'div', '', 'check-tools');
+    add(heading, 'h2', t('Offline mail')).id = 'localTitle';
+    button(heading, t('Close'), close);
+    const select = add(dialog, 'select');
+    select.setAttribute('aria-label',t('Account'));
+    select.style.flex = 'none';
+    const tabs = add(dialog, 'div', '', 'check-tools');
+    button(tabs, t('Cached messages'), () => load(false));
+    button(tabs, t('Local drafts'), () => load(true));
+    button(tabs,t('Outbox'),outbox);
+    const status = add(dialog, 'small');
+    status.setAttribute('role', 'status');
+    const tools = add(dialog, 'div', '', 'check-tools');
+    const list = add(dialog, 'div', '', 'check-content');
+    const actions = add(dialog, 'div', '', 'check-actions');
+    let seq = 0, drafts = false, debounce;
+    const initialSearch = () => ({filter:{query:''}, folder:null, all_accounts:false, cursor:null});
+    let query = initialSearch();
+    const reset = () => {
+      clearTimeout(debounce);
+      tools.replaceChildren(); list.replaceChildren(); actions.replaceChildren();
+      status.textContent = '';
+      list.scrollTop = 0;
+      return ++seq;
+    };
+    const valid = id => dialog.open && id === seq && !state.locked && !state.hidden;
+    const confirm = (prompt, run) => {
+      reset();
+      status.textContent = prompt;
+      button(actions,t('Cancel'),()=>load(drafts)).focus();
+      button(actions,t('Confirm'),run).className = 'danger';
+    };
+    async function read(hit) {
+      const id = reset(), account = hit.account || select.value;
+      const message = {folder:hit.folder,epoch:hit.epoch,uid:hit.summary.uid};
+      const date = fmtDate(hit.synced).title;
+      status.textContent = t('Offline snapshot · {date} · Server read status unchanged', {date});
+      button(actions, t('Back to messages'), () => load(false, true));
+      add(list,'strong', hit.summary.subject || t('(no subject)'));
+      add(list,'p', hit.body?.participants || hit.summary.from);
+      for (const [i,name] of hit.attachments.entries()) {
+        button(list, '📎 ' + name, () => downloadOffline(account,message,i,name));
+      }
+      if (!hit.complete && hit.summary.has_attachments) add(list,'p',t('Attachments not downloaded.'));
+      if (hit.body) add(list,'p',hit.body.text);
+      else if (hit.complete) {
+        const content = await localRequest(account,'raw',{message});
+        if (valid(id)) add(list,'p',content.text);
+      } else {
+        add(list,'p',t('Body not cached · preview only'));
+        add(list,'p',hit.summary.preview?.text);
+      }
+    }
+    async function outbox() {
+      drafts=false;
+      const id=reset(),account=select.value;
+      const data=await localRequest(account,'outbox');
+      if (!valid(id)) return;
+      status.textContent=scheduleText('Check Outbox and Sent before trying again.');
+      button(tools,'日本語 / '+WEB_LOCALE,()=>{toggleMailLanguage();return outbox();});
+      add(list,'p',policy());
+      const label=add(tools,'label',scheduleText('Undo delay in seconds (0–30)'));
+      const delay=add(label,'input');delay.type='number';delay.min='0';delay.max='30';delay.value=data.seconds;
+      button(tools,scheduleText('Save'),async()=>{
+        if(!delay.value || !delay.checkValidity())return delay.reportValidity();
+        await localRequest(account,'undo_seconds',{seconds:Number(delay.value)});
+        if(valid(id))await outbox();
+      });
+      button(tools,scheduleText('Reload'),outbox);
+      if(data.items.some(e=>e.due && ['scheduled','needs_review','dispatching'].includes(e.phase))){
+        const poll=async()=>{
+          if(!valid(id))return;
+          try{
+            const fresh=await localRequest(account,'outbox_version');
+            if(!valid(id))return;
+            if(data.version!==fresh.version)return await outbox();
+            setTimeout(poll,1500);
+          }catch{if(valid(id))status.textContent=t('Cannot open encrypted mail data.');}
+        };
+        setTimeout(poll,1500);
+      }
+      for(const item of data.items) {
+        const fields={id:item.id,revision:item.revision};
+        const scheduled=item.due && ['scheduled','needs_review'].includes(item.phase);
+        add(list,'strong',item.subject || t('(no subject)'));
+        const info=add(list,'p',deliveryLabel(item)); info.setAttribute('role','status');
+        if(item.due)add(list,'p',dueLabel(item.due));
+        if(scheduled){
+          if(item.orphan){
+            add(list,'p',scheduleText('Identity unavailable')+' · '+item.from);
+            button(list,scheduleText('Export .eml'),()=>downloadOffline(account,null,null,'message.eml',fields));
+          }else{
+            button(list,scheduleText('Send now'),()=>{
+              const ver=reset();
+              status.textContent=scheduleText('Send now without an undo window?');
+              add(list,'p',item.subject);
+              button(actions,scheduleText('Cancel'),outbox).focus();
+              button(actions,scheduleText('Send now'),async()=>{
+                if(!valid(ver))return;
+                await localRequest(account,'send_scheduled',fields);
+                if(valid(ver))await outbox();
+              });
+            });
+            button(list,scheduleText('Reschedule'),()=>{
+              const ver=reset();
+              schedulePicker(list,account,item.due,()=>valid(ver),async due=>{
+                await localRequest(account,'change_schedule',{...fields,due});
+                if(valid(ver))await outbox();
+              },outbox);
+            });
+          }
+          button(list,scheduleText('Cancel schedule'),async()=>{
+            await localRequest(account,'cancel_schedule',fields);
+            if(valid(id))await outbox();
+          });
+        }
+        const undo=button(list,scheduleText('Undo send'),async()=>{
+          await localRequest(account,'undo',fields);
+          if(valid(id))await outbox();
+        });
+        const edit=button(list,scheduleText('Recover as new'),async()=>{
+          if (scheduled)await localRequest(account,'cancel_schedule',fields);
+          else if (item.phase==='needs_review')await localRequest(account,'undo',fields);
+          const {edit}=await localRequest(account,'outbox_edit',fields);
+          if(!valid(id))return;
+          close();
+          if(await startCompose({...edit,account})){
+            state.compose.localOnly=true;state.draftDirty=true;await saveLocal(state.compose);
+          }
+        });
+        const remove=button(list,scheduleText('Delete'),()=>confirm(t('Delete this entry?'),async()=>{
+          await localRequest(account,'outbox_forget',fields);
+          if(dialog.open && select.value===account)await outbox();
+        }));
+        const update=async()=>{
+          info.textContent=deliveryLabel(item);
+          undo.hidden=!['undo_wait','ready'].includes(item.phase);
+          edit.hidden=item.invitation || item.orphan || (!scheduled && !['definitively_rejected','canceled','needs_review'].includes(item.phase));
+          remove.hidden=!['succeeded','definitively_rejected','canceled'].includes(item.phase);
+          if(!undo.hidden || item.phase==='dispatching')setTimeout(async()=>{
+            if(!valid(id))return;
+            try {
+              const result=await localRequest(account,'send_status',fields);
+              if(valid(id)){Object.assign(item,result.status);update();}
+            } catch {if(valid(id))info.textContent=t('Cannot open encrypted mail data.');}
+          },500);
+        };
+        update();
+      }
+    }
+    async function load(showDrafts, resume = false) {
+      if (!resume) query = initialSearch();
+      drafts = showDrafts;
+      const id = reset(), account = select.value;
+      if (!account) return;
+      status.textContent = t('Reading encrypted cache…');
+      try {
+        const data = await localRequest(account,drafts?'drafts':'list',drafts ? {} : query);
+        if (!valid(id)) return;
+        if (drafts) {
+          status.textContent = t('Recover as a new message. Check Drafts and Sent before sending.');
+          if (!data.drafts.length) add(list,'p',t('No local drafts.'));
+          for (const d of data.drafts) {
+            const title = d.date + ' · 📎 ' + d.files + ' · ' + (d.subject || t('(no subject)'));
+            button(list,title,async () => {
+              const detail = reset();
+              status.textContent = title;
+              button(actions,t('Back to messages'),()=>load(true));
+              button(actions,t('Delete'),()=>confirm(t('Delete this local draft?'),async()=>{
+                await localRequest(account,'discard',{revision:d.revision});
+                if (dialog.open && select.value === account) await load(true);
+              }));
+              const {edit} = await localRequest(account,'read',{revision:d.revision});
+              if (!valid(detail)) return;
+              add(list,'p',edit.to); add(list,'p',edit.body);
+              button(actions,t('Recover as new'),async () => {
+                if (!valid(detail)) return;
+                close();
+                if (!await startCompose({...edit,account})) return;
+                const c = state.compose;
+                c.recovery = {account,revision:d.revision,version:c.editVersion};
+                c.localOnly = true;
+                state.draftDirty = true;
+                localStatus(c,t('Recovered as a new message. Check Drafts and Sent before sending.'));
+              }).className='primary';
+            });
+          }
+          return;
+        }
+        if (!data.enabled) {
+          status.textContent = t('Enable encrypted caching for this account? Saves synchronized headers and opened text. Choose Keep offline to include attachments.');
+          button(actions,t('Enable caching'),async () => {
+            await localRequest(account,'enable');
+            if (!valid(id)) return;
+            if (state.activeAccount === account) await loadMessages();
+            if (valid(id)) await load(false);
+          });
+          return;
+        }
+        const search = add(tools,'input');
+        search.type = 'search';
+        search.maxLength = 512;
+        search.placeholder = t('Search cached mail');
+        search.setAttribute('aria-label', search.placeholder);
+        search.value = query.filter.query;
+        const scope = add(tools,'select');
+        scope.setAttribute('aria-label',t('Search scope'));
+        add(scope,'option',t('All folders')).value = 'account';
+        add(scope,'option',t('All cached accounts')).value = 'all';
+        for (const f of data.folders) add(scope,'option',f.label).value = 'folder:' + f.name;
+        scope.value = query.all_accounts ? 'all' : query.folder === null ? 'account' : 'folder:' + query.folder;
+        if (!scope.value) {
+          add(scope,'option',query.folder).value = 'folder:' + query.folder;
+          scope.value = 'folder:' + query.folder;
+        }
+        const render = page => {
+          list.replaceChildren();
+          list.scrollTop = 0;
+          actions.replaceChildren();
+          if (page.stale) {
+            status.textContent = t('Cached mail changed. Restart the search.');
+            button(actions,t('Reload'),()=>request());
+            return;
+          }
+          status.textContent = t('Offline snapshot · {headers}/{known} headers · {bodies} bodies · Profile {used}/{quota} MiB', {
+            headers:page.headers,known:page.known,bodies:page.bodies,used:Math.ceil(page.bytes/1048576),quota:page.quota/1048576
+          });
+          if (!query.all_accounts) button(actions,t('Clear cache'),()=>confirm(t('Clear cached mail and disable caching for this account? Local drafts will stay.'),async()=>{
+            await localRequest(account,'disable');
+            if (dialog.open && select.value === account) await load(false);
+          }));
+          button(actions,t('Previous page'),()=>request(page.previous)).disabled = !page.previous;
+          add(actions,'small',t('{matches} matches · {page}/{pages}',{matches:page.matches,page:page.page,pages:page.pages}));
+          button(actions,t('Next page'),()=>request(page.next)).disabled = !page.next;
+          for (const h of page.hits) {
+            const who = query.all_accounts ? h.account + ' · ' : '';
+            const folder = page.folders.find(f => f.name === h.folder)?.label || h.folder;
+            button(list,(h.complete?'◆ ':h.body?'● ':'○ ') + who + fmtDate(h.synced).title + ' · ' + folder + ' · ' + h.summary.from + ' · ' + (h.summary.subject || t('(no subject)')),()=>read(h));
+          }
+          if (!list.childElementCount) add(list,'p',t('No cached matches'));
+        };
+        const request = (cursor = null, delay = 0) => {
+          clearTimeout(debounce);
+          const ticket = ++seq;
+          query.cursor = cursor;
+          query.filter.query = search.value;
+          query.all_accounts = scope.value === 'all';
+          query.folder = scope.value.startsWith('folder:') ? scope.value.slice(7) : null;
+          status.textContent = t('Reading encrypted cache…');
+          list.replaceChildren();
+          actions.replaceChildren();
+          debounce = setTimeout(async () => {
+            if (!valid(ticket)) return;
+            try {
+              const page = await localRequest(account,'list',query);
+              if (!valid(ticket)) return;
+              if (!page.enabled) return load(false);
+              render(page);
+            } catch {
+              if (valid(ticket)) status.textContent = t('Local data unavailable or changed. Reopen the list.');
+            }
+          },delay);
+        };
+        search.addEventListener('input',e=>{ if (!e.isComposing) request(null,180); });
+        search.addEventListener('compositionend',()=>request(null,180));
+        search.addEventListener('keydown',e=>{ if (e.key === 'Enter' && !e.isComposing) request(); });
+        scope.addEventListener('change',()=>request());
+        for (const [field,key] of [['unread_only','Unread'],['starred_only','Starred'],['has_attachment','Attachments']]) {
+          const label = add(tools,'label');
+          const flag = add(label,'input');
+          flag.type = 'checkbox';
+          flag.checked = !!query.filter[field];
+          label.append(t(key));
+          flag.addEventListener('change',()=>{query.filter[field] = flag.checked; request();});
+        }
+        render(data);
+      } catch {
+        if (valid(id)) status.textContent = t('Local data unavailable or changed. Reopen the list.');
+      }
+    }
+    state.localDialog = dialog;
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    select.addEventListener('change',()=>load(drafts));
+    try {
+      const {accounts}=await localRequest('','accounts');
+      if (!dialog.open) return;
+      for (const address of accounts) add(select,'option',address).value=address;
+      const requested=startAccount || state.activeAccount;
+      if (accounts.includes(requested)) select.value=requested;
+      if(showOutbox)await outbox();
+      else if (startHit && select.value === startAccount) await read(startHit);
+      else await load(false);
+    } catch { if (dialog.open) status.textContent=t('Offline copy unavailable. Download again.'); }
+  }
+
+  async function showRecentCache() {
+    const epoch=state.sessionEpoch, seq=state.listSeq;
+    try {
+      const {accounts}=await localRequest('','accounts');
+      const account=accounts?.[0];
+      if (!account) return;
+      const data=await localRequest(account,'list');
+      if (state.sessionEpoch!==epoch || state.locked || state.hidden || state.listSeq!==seq ||
+          state.mode==='composer' || !data.hits?.length || (state.activeAccount && state.activeAccount!==account)) return;
+      const list=$('msgList');
+      list.replaceChildren();
+      const note=document.createElement('div');
+      note.className='empty-state';
+      note.textContent=t('Offline snapshot · {account} · Refreshing…',{account});
+      list.appendChild(note);
+      for (const hit of data.hits.slice(0,50)) {
+        const row=document.createElement('button');
+        row.className='cached-row';
+        row.textContent=fmtDate(hit.synced).title+' · '+hit.summary.from+' · '+(hit.summary.subject || t('(no subject)'));
+        row.onclick=()=>openLocal(account,hit);
+        list.appendChild(row);
+      }
+    } catch { /* The live view and manual offline controls remain available. */ }
+  }
+
+  async function loadContacts(compose, change) {
+    const account = compose.account, epoch = state.sessionEpoch;
+    const request = state.contactRequest = {};
+    const current = () => state.sessionEpoch === epoch && state.compose === compose &&
+      compose.account === account && state.contactRequest === request && !state.locked && !state.hidden;
+    if (!change) state.contacts.clear();
+    if (!account || !current()) return;
+    try {
+      const book = change ? await api('POST', '/api/contacts', { account, change })
+        : await api('GET', '/api/contacts?' + new URLSearchParams({ account }));
+      if (!current() || !Array.isArray(book.contacts)) return;
+      for (const c of book.contacts) c.search = (c.name + ' ' + c.address).toLowerCase();
+      state.contacts.set(account, book);
+      for (const key of ['to','cc','bcc']) $('compose-' + key)?.refreshContacts?.();
+      return book;
+    } catch {
+      if (current()) showToast(t('Could not open or save contacts.'));
+    }
+  }
+
+  function contactLabel(c) {
+    const source = c.manual ? t('Saved contact') : c.use_count ? t('Sent to') : t('From headers');
+    return [c.pinned ? '★ ' + c.address : c.address, c.name, source, c.blocked && t('Blocked')].filter(Boolean).join(' · ');
+  }
+
+  async function manageContacts(compose) {
+    const account = compose.account;
+    let book = await loadContacts(compose);
+    if (!book || state.contactDialog || compose.sending) return;
+    const dialog = document.createElement('dialog');
+    dialog.className = 'mail-check contact-book';
+    dialog.id = 'contactBook';
+    dialog.setAttribute('aria-labelledby', 'contactTitle');
+    const element = (tag, text, parent = dialog) => {
+      const el = document.createElement(tag);
+      if (text) el.textContent = text;
+      parent.appendChild(el);
+      return el;
+    };
+    const button = (parent, text, run) => {
+      const el = element('button', text, parent);
+      el.type = 'button';
+      el.addEventListener('click', run);
+      return el;
+    };
+    const input = (label, id) => {
+      const el = element('input');
+      el.id = id;
+      el.autocomplete = 'off';
+      el.placeholder = label;
+      el.setAttribute('aria-label', label);
+      return el;
+    };
+    const top = element('div');
+    top.className = 'check-tools';
+    element('h2', t('Contacts') + ' · ' + account, top).id = 'contactTitle';
+    function dismiss() {
+      if (state.contactDialog === dialog) state.contactDialog = null;
+      dialog.close();
+      dialog.remove();
+    }
+    button(top, t('Close'), dismiss);
+    dialog.addEventListener('cancel', event => { event.preventDefault(); dismiss(); });
+    element('small', t('Encrypted on this device. Learning uses message headers and sent To/Cc addresses. Check unfamiliar addresses before sending.'));
+    const settings = element('div');
+    settings.className = 'check-tools';
+    const learning = button(settings, '', () => apply({action:'learning', enabled:!book.learning}));
+    button(settings, t('Clear learned addresses'), () => confirmChange(t('Clear learned addresses? Saved, pinned and blocked contacts will stay.'), {action:'clear'}));
+    const filter = input(t('Search contacts'), 'contactSearch');
+    const list = element('div');
+    list.className = 'check-content';
+    const address = input(t('Email address'), 'contactAddress');
+    const name = input(t('Display name'), 'contactName');
+    const actions = element('div');
+    actions.className = 'check-actions';
+    const status = element('small');
+    status.setAttribute('role', 'status');
+    let selected = null, busy = false;
+    function edit(c) {
+      selected = c;
+      address.value = c?.address || '';
+      address.readOnly = !!c;
+      name.value = c?.name || '';
+      status.textContent = '';
+      actions.replaceChildren();
+      if (c) {
+        button(actions, t('New contact'), () => { edit(null); address.focus(); });
+        button(actions, c.pinned ? t('Unpin') : t('Pin'), () => apply({action:'pin', address:c.address, pinned:!c.pinned}));
+        button(actions, c.blocked ? t('Unblock') : t('Block'), () => apply({action:'block', address:c.address, blocked:!c.blocked}));
+        button(actions, t('Forget'), () => confirmChange(t('Forget {address}?', {address:c.address}), {action:'forget', address:c.address}));
+      }
+      button(actions, t('Save contact'), () => apply({action:'save', address:address.value.trim(), name:name.value})).className = 'primary';
+    }
+    function confirmChange(prompt, change) {
+      status.textContent = prompt;
+      actions.replaceChildren();
+      button(actions, t('Cancel'), () => edit(selected)).focus();
+      button(actions, t('Confirm'), () => apply(change)).className = 'danger';
+    }
+    async function apply(change) {
+      if (busy || !dialog.open || compose.account !== account || state.compose !== compose) return;
+      busy = true;
+      dialog.inert = true;
+      const updated = await loadContacts(compose, change);
+      dialog.inert = false;
+      busy = false;
+      if (!dialog.open) return;
+      if (!updated) {
+        status.textContent = t('Could not open or save contacts.');
+        return;
+      }
+      book = updated;
+      render();
+      edit(book.contacts.find(c => c.address === change.address));
+    }
+    function render() {
+      learning.textContent = book.learning ? t('Pause learning') : t('Resume learning');
+      list.replaceChildren();
+      const query = filter.value.trim().toLowerCase();
+      let shown = 0;
+      for (const c of book.contacts) {
+        if (!c.search.includes(query)) continue;
+        if (++shown > 100) { element('small', t('Search to narrow the results.'), list); break; }
+        button(list, contactLabel(c), () => { edit(c); name.focus(); });
+      }
+      if (!shown) element('small', t('No contacts found.'), list);
+    }
+    filter.addEventListener('input', render);
+    render();
+    edit(null);
+    state.contactDialog = dialog;
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    filter.focus();
+  }
+
+  function recipientParts(value) {
+    const parts = [];
+    let quoted = false, start = 0;
+    for (let i = 0; i < value.length; i++) {
+      if (value[i] === '"') quoted = !quoted;
+      if (!quoted && (value[i] === ',' || value[i] === ';')) {
+        parts.push({ start, end: i, text: value.slice(start, i) });
+        start = i + 1;
+      }
+    }
+    parts.push({ start, end: value.length, text: value.slice(start) });
+    return parts;
+  }
+
+  function attachContacts(row, input, compose) {
+    const menu = document.createElement('div');
+    menu.id = input.id + '-contacts';
+    menu.className = 'contact-menu';
+    menu.setAttribute('role', 'listbox');
+    menu.setAttribute('aria-label', t('Recent contacts'));
+    input.autocomplete = 'off';
+    input.setAttribute('role', 'combobox');
+    input.setAttribute('aria-autocomplete', 'list');
+    input.setAttribute('aria-controls', menu.id);
+    row.appendChild(menu);
+    let active, composing = false, dismissed = false;
+    function close() {
+      active = -1;
+      menu.hidden = true;
+      menu.replaceChildren();
+      input.setAttribute('aria-expanded', 'false');
+      input.removeAttribute('aria-activedescendant');
+    }
+    function suggest() {
+      close();
+      const book = state.contacts.get(compose.account);
+      if (composing || !book || input.selectionStart !== input.selectionEnd) return;
+      const value = input.value;
+      const part = recipientParts(value).find(p => p.end >= input.selectionStart);
+      const query = part.text.trim().toLowerCase();
+      if (!query) return;
+      for (const c of book.contacts) {
+        const {address} = c;
+        if (c.blocked || !c.search.includes(query) || address.toLowerCase() === query) continue;
+        const option = document.createElement('div');
+        option.id = menu.id + '-' + menu.childElementCount;
+        option.setAttribute('role', 'option');
+        option.textContent = contactLabel(c);
+        option.addEventListener('mousedown', event => event.preventDefault());
+        option.addEventListener('click', () => {
+          if (state.compose !== compose || state.contacts.get(compose.account) !== book || value !== input.value || compose.sending) return;
+          const start = part.start + part.text.length - part.text.trimStart().length;
+          input.setRangeText(address, start, start + part.text.trim().length, 'end');
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          close();
+          input.focus();
+        });
+        menu.appendChild(option);
+        if (menu.childElementCount === 6) break;
+      }
+      menu.hidden = !menu.childElementCount;
+      input.setAttribute('aria-expanded', String(!menu.hidden));
+    }
+    close();
+    input.closeContacts = close;
+    input.refreshContacts = () => { if (!dismissed && input === document.activeElement) suggest(); };
+    input.addEventListener('compositionstart', () => { composing = true; close(); });
+    input.addEventListener('compositionend', () => { composing = false; suggest(); });
+    input.addEventListener('input', event => {
+      dismissed = false;
+      if (event.isComposing) close(); else suggest();
+    });
+    input.addEventListener('click', suggest);
+    input.addEventListener('blur', close);
+    input.addEventListener('keydown', event => {
+      if (event.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.key === 'Escape') dismissed = true;
+      if (event.key === 'ArrowDown' && menu.hidden) suggest();
+      if (menu.hidden) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        close();
+      } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        const count = menu.childElementCount;
+        active = event.key === 'ArrowDown' ? (active + 1) % count : (active <= 0 ? count - 1 : active - 1);
+        for (const item of menu.children) item.setAttribute('aria-selected', String(item === menu.children[active]));
+        input.setAttribute('aria-activedescendant', menu.children[active].id);
+        menu.children[active].scrollIntoView({ block: 'nearest' });
+      } else if (event.key === 'Enter' && active >= 0) {
+        event.preventDefault();
+        menu.children[active].click();
+      } else if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) close();
+    });
+  }
+
+  async function editSignature(compose) {
+    const account = compose.account, epoch = state.sessionEpoch;
+    const current = () => state.compose === compose && account === compose.account && epoch === state.sessionEpoch
+      && !state.hidden && !state.locked && !compose.sending;
+    const body = compose.body;
+    const position = $('compose-body').selectionStart;
+    try {
+      const saved = await api('GET', '/api/signature?' + new URLSearchParams({ account }));
+      if (!current()) return;
+      const result = await confirmAction(
+        t('Plain text for {account}. Leave blank to remove the saved signature.', { account }),
+        t('Save and insert'), t('Signature'), { value: saved.signature, multiline: true });
+      if (!result || !current()) return;
+      const signature = result.value;
+      if (signature !== saved.signature) await api('POST', '/api/signature', { account, signature });
+      if (!current()) return;
+      if (!signature) return showToast(t('Saved signature cleared.'), 'success');
+      if (compose.body !== body) return showToast(t('The draft changed. Insert the signature again.'), 'notice');
+      const block = '\n\n-- \n' + signature;
+      const editor = $('compose-body');
+      const previous = compose.insertedSignature;
+      // Only replace an exact, untouched block we inserted in this composer.
+      // Leave quoted text, reopened drafts and manual edits alone.
+      const start = previous && previous.account === account && body.startsWith(previous.block, previous.start)
+        ? previous.start : -1;
+      if (start < 0 && body.includes(block)) return showToast(t('Signature already present.'), 'notice');
+      if (start >= 0 && previous.block === block) return showToast(t('Signature already present.'), 'notice');
+      const offset = start >= 0 ? start : position;
+      editor.setRangeText(block, offset, start >= 0 ? start + previous.block.length : offset, 'end');
+      compose.insertedSignature = { account, start: offset, block };
+      compose.body = editor.value;
+      markDraftDirty();
+      editor.focus();
+    } catch (error) {
+      if (current() && !error.stale) showToast(t('Could not open or save the signature.'), 'error');
+    }
+  }
+
+  function deliveryLabel(s) {
+    switch (s.phase) {
+      case 'scheduled': return scheduleText('Scheduled');
+      case 'undo_wait': case 'ready': return scheduleText('Undo send · {n}s',{n:s.seconds});
+      case 'dispatching': return scheduleText('Sending · too late to undo');
+      case 'canceled': return scheduleText('Send canceled');
+      case 'succeeded': return s.copy==='failed' ? scheduleText('Sent · copy failed') : s.copy==='unknown' ? scheduleText('Sent · copy unconfirmed') : scheduleText('Email sent');
+      case 'definitively_rejected': return scheduleText('Not sent');
+      case 'needs_review': return s.due ? scheduleText('Needs review') : scheduleText('Interrupted · review before sending');
+      default: return scheduleText('Delivery unknown · check Sent');
+    }
+  }
+
+  async function undoQueued(c) {
+    const id=c.queued?.id;
+    if (!id || state.compose!==c || c.undoPending) return;
+    c.undoPending=true;
+    try { await localRequest(c.account,'undo',{id}); }
+    catch { if (state.compose===c) showToast(t('Cannot undo. Check the outbox.'),'error'); }
+    finally {c.undoPending=false;}
+  }
+
+  async function waitForDelivery(c,s) {
+    const id=s.id;
+    try {
+      while (state.compose===c && !state.locked && !state.hidden) {
+        if (s.phase==='succeeded') return {ok:true,copy_outcome:s.copy};
+        if (s.phase==='canceled') {
+          c.localOnly=true;
+          state.draftDirty=true;
+          await saveLocal(c);
+          if (state.compose===c) showToast(t('Send canceled'),'notice');
+          return null;
+        }
+        if (s.phase==='definitively_rejected') throw Error(t('Not sent'));
+        if (!['undo_wait','ready','dispatching'].includes(s.phase)) break;
+        const first=!c.queued;
+        c.queued=s;
+        const undo=$('composeUndo');
+        if (undo) {
+          undo.hidden=false;
+          undo.disabled=s.phase==='dispatching';
+          const message=deliveryLabel(s);
+          if (undo.textContent!==message) undo.textContent=message;
+          if (first && !undo.disabled) undo.focus();
+        }
+        await new Promise(resolve=>setTimeout(resolve,300));
+        if (state.compose!==c || state.locked || state.hidden) return null;
+        s=(await localRequest(c.account,'send_status',{id})).status;
+      }
+    } catch (error) {
+      if (s.phase==='definitively_rejected') throw error;
+    } finally { c.queued=null; }
+    if (state.compose!==c || state.locked || state.hidden) return null;
+    state.mutationUnknown={id:++state.mutationSerial,label:t('Send'),path:'/api/send',account:c.account};
+    $('checkMailboxBtn').hidden=false;
+    $('resolveUnknownBtn').style.display='';
+    throw Object.assign(Error(t('Check Outbox and Sent before trying again.')),{outcomeUnknown:true});
+  }
+
+  async function openTemplates(c) {
+    if (state.localDialog || state.locked || state.hidden || c.sending) return;
+    const account=c.account, version=c.editVersion;
+    const dialog=document.createElement('dialog');
+    state.localDialog=dialog;
+    dialog.id='mailTemplates';
+    dialog.className='mail-check';
+    dialog.setAttribute('aria-label',t('Templates'));
+    const active=()=>dialog.open && state.compose===c && c.account===account && !c.sending &&
+        !state.hidden && !state.locked && c.editVersion===version;
+    const close=()=>{dialog.close();dialog.remove();if(state.localDialog===dialog)state.localDialog=null;};
+    dialog.oncancel=e=>{e.preventDefault();close();};
+    const add=(parent,tag,text='')=>{
+      const el=document.createElement(tag);el.textContent=text;parent.append(el);return el;
+    };
+    const button=(parent,label,action)=>{
+      const el=add(parent,'button',label);
+      el.onclick=async()=>{
+        if (!active()) return close();
+        el.disabled=true;
+        try {await action();}
+        catch {if(active())status.textContent=t('Check the value or reopen the list.');}
+        finally {el.disabled=false;}
+      };
+      return el;
+    };
+    const head=add(dialog,'div');head.className='check-tools';
+    add(head,'h2',t('Templates'));button(head,t('Close'),close);
+    const status=add(dialog,'small');status.setAttribute('role','status');
+    const tools=add(dialog,'div');tools.className='check-tools';
+    const list=add(dialog,'div');list.className='check-content';
+    const actions=add(dialog,'div');actions.className='check-actions';
+    const reset=()=>{list.replaceChildren();tools.replaceChildren();actions.replaceChildren();};
+    function apply(preview,replace) {
+      if (!active()) return;
+      if (replace || !c.subject) c.subject=preview.subject;
+      if (replace) {
+        const sig=c.insertedSignature;
+        const block=sig && sig.account===account && c.body.startsWith(sig.block,sig.start) ? sig.block : '';
+        c.body=preview.body;
+        if (block && !c.body.includes(block)) c.body+=block;
+        c.insertedSignature=block ? {account,block,start:c.body.indexOf(block)} : null;
+      } else c.body=[c.body,preview.body].filter(Boolean).join('\n\n');
+      close();markDraftDirty();renderCenterTop();$('compose-body')?.focus();
+    }
+    async function library(){
+      const data=await localRequest(account,'templates');
+      if (!active()) return;
+      reset();status.textContent=t('Use {{name}} for the first recipient and {{date}} for today.');
+      const name=add(tools,'input');name.placeholder=t('Template name');name.setAttribute('aria-label',name.placeholder);
+      button(tools,t('Save subject and body'),async()=>{
+        if (!name.value.trim()) {name.focus();return;}
+        let body=c.body;
+        const sig=c.insertedSignature;
+        if (sig && sig.account===account && body.startsWith(sig.block,sig.start))
+          body=body.slice(0,sig.start)+body.slice(sig.start+sig.block.length);
+        await localRequest(account,'template_save',{name:name.value.trim(),subject:c.subject,body});
+        if (active()) await library();
+      });
+      for(const item of data.items) button(list,item.name,async()=>{
+        const {preview}=await localRequest(account,'template_preview',{revision:item.revision,to:c.to});
+        if (!active()) return;
+        reset();status.textContent=t('Append keeps the current subject. Replace changes subject and body.');
+        add(list,'strong',preview.subject);add(list,'p',preview.body);
+        button(actions,t('Back'),library).focus();
+        button(actions,t('Delete'),()=>{
+          reset();status.textContent=t('Delete this template?');
+          button(actions,t('Cancel'),library).focus();
+          button(actions,t('Delete'),async()=>{
+            await localRequest(account,'template_delete',{revision:item.revision});
+            if(active()) await library();
+          });
+        });
+        button(actions,t('Append'),()=>apply(preview,false));
+        button(actions,t('Replace'),()=>apply(preview,true));
+      });
+    }
+    document.body.appendChild(dialog);dialog.showModal();
+    try {await library();} catch {if(active())status.textContent=t('Cannot open encrypted mail data.');}
+  }
+
   function renderComposer(container) {
     const c = state.compose;
     const form = document.createElement('div');
@@ -2270,14 +3655,39 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     accountSelect.disabled = !!c.draftIdentity || !!c.sending || state.draftSaving;
     accountSelect.title = c.draftIdentity ? t('The account is fixed while editing this saved draft.') : '';
     accountSelect.addEventListener('change', () => {
+      if (c.recovery) {
+        clearTimeout(c.recovery.timer);
+        c.recovery = null;
+        localStatus(c, '');
+      }
       c.account = accountSelect.value;
+      for (const key of ['to','cc','bcc']) $('compose-' + key)?.closeContacts?.();
+      loadContacts(c);
       c.folder = null;
       c.replace_uid = null;
       c.uid_validity = null;
       c.draftIdentity = null;
       markDraftDirty();
     });
-    accountRow.append(accountLabel, accountSelect);
+    const signature = document.createElement('button');
+    signature.id = 'composeSignature';
+    signature.type = 'button';
+    signature.textContent = t('Signature');
+    signature.disabled = !!c.sending || !c.account;
+    signature.addEventListener('click', () => editSignature(c));
+    const contacts = document.createElement('button');
+    contacts.id = 'composeContacts';
+    contacts.type = 'button';
+    contacts.textContent = t('Contacts');
+    contacts.disabled = !!c.sending || !c.account;
+    contacts.addEventListener('click', () => manageContacts(c));
+    accountRow.classList.add('compose-account');
+    const templates=document.createElement('button');
+    templates.id='composeTemplates';
+    templates.textContent=t('Templates');
+    templates.disabled=!!c.sending || !c.account;
+    templates.onclick=()=>openTemplates(c);
+    accountRow.append(accountLabel, accountSelect, contacts, signature,templates);
     form.appendChild(accountRow);
 
     const makeField = (label, key, placeholder = '') => {
@@ -2297,6 +3707,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         markDraftDirty();
       });
       row.append(lbl, inp);
+      if (key !== 'subject') attachContacts(row, inp, c);
       form.appendChild(row);
     };
 
@@ -2388,12 +3799,29 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     const leftBtns = document.createElement('div');
     leftBtns.style.display = 'flex';
     leftBtns.style.gap = '8px';
+    leftBtns.style.flexWrap = 'wrap';
     const sendBtn = document.createElement('button');
     sendBtn.id = 'composeSendBtn';
     sendBtn.className = 'primary';
     sendBtn.textContent = c.sending ? t('Sending...') : t('Send');
     sendBtn.disabled = !!c.sending;
-    sendBtn.addEventListener('click', sendComposed);
+    sendBtn.addEventListener('click', ()=>sendComposed());
+    const instant=document.createElement('button');
+    instant.textContent=t('Send now');
+    instant.disabled=!!c.sending;
+    instant.onclick=async()=>{
+      const version=c.editVersion;
+      if (await confirmAction(t('Send now without an undo window?'),t('Send now')) &&
+          state.compose===c && c.editVersion===version && !state.locked && !state.hidden) sendComposed(true);
+    };
+    const undo=document.createElement('button');
+    undo.id='composeUndo';
+    undo.className='primary';
+    undo.setAttribute('aria-live','polite');
+    undo.hidden=!c.queued;
+    undo.disabled=c.queued?.phase==='dispatching';
+    undo.textContent=c.queued ? deliveryLabel(c.queued) : t('Undo send');
+    undo.onclick=()=>undoQueued(c);
     const saveBtn = document.createElement('button');
     saveBtn.id = 'composeSaveBtn';
     saveBtn.textContent = t('Save Draft');
@@ -2415,14 +3843,27 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       state.mode = 'reader';
       renderCenterTop();
     });
-    leftBtns.append(sendBtn, saveBtn, discardBtn);
+    const localSave = document.createElement('button');
+    localSave.id = 'saveLocalBtn';
+    localSave.textContent = t('Save locally');
+    localSave.disabled = !!c.sending;
+    localSave.addEventListener('click', () => saveLocal(c));
+    const later=document.createElement('button');
+    later.textContent=t('Schedule');
+    later.disabled=!!c.sending;
+    later.onclick=()=>openSchedule(c);
+    leftBtns.append(undo,sendBtn,later,instant, saveBtn, localSave, discardBtn);
 
     const status = document.createElement('span');
     status.id = 'draftStatusLabel';
     status.style.fontSize = '12px';
     status.style.color = 'var(--muted)';
     status.textContent = state.draftStatus;
-    footer.append(leftBtns, status);
+    const localLabel=document.createElement('small');
+    localLabel.id='localStatus';
+    localLabel.setAttribute('role','status');
+    localLabel.textContent=c.localStatus || '';
+    footer.append(leftBtns, localLabel, status);
     form.appendChild(footer);
     container.appendChild(form);
   }
@@ -2529,6 +3970,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   function markDraftDirty() {
     if (state.compose) {
       state.compose.editVersion = (state.compose.editVersion || 0) + 1;
+      const c = state.compose;
+      const slot = c.recovery ||= {account:c.account};
+      clearTimeout(slot.timer);
+      localStatus(c,'');
+      slot.timer = setTimeout(() => saveLocal(c), 750);
     }
     state.draftDirty = true;
     state.draftStatus = t('Unsaved changes');
@@ -2540,6 +3986,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   function scheduleDraftSave() {
     clearTimeout(state.autoSaveTimer);
     const compose = state.compose;
+    if (compose?.localOnly || state.mailOffline) return;
     state.autoSaveTimer = setTimeout(() => {
       if (state.mode === 'composer' && compose && state.compose === compose && state.draftDirty && !state.locked && !state.hidden) {
         saveComposedDraft(true);
@@ -2625,6 +4072,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         if ((targetCompose.editVersion || 0) === savedVersion) {
           state.draftDirty = false;
           state.draftStatus = isAuto ? t('Draft auto-saved') : t('Draft saved');
+          targetCompose.localOnly=false;
+          if (targetCompose.recovery) removeLocal(targetCompose,savedVersion);
         } else {
           state.draftDirty = true;
           state.draftSaveQueued = true;
@@ -2667,7 +4116,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     }
   }
 
-  async function sendComposed() {
+  async function sendComposed(sendNow = false, due) {
     if (!state.compose || state.compose.sending || state.mailCheck) return;
     if (state.mutationUnknown) {
       showToast(t('{action} result is unknown. Check before trying again.', { action: state.mutationUnknown.label }), 'unknown');
@@ -2690,6 +4139,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         return;
       }
       const payload = {
+        due, send_now: sendNow===true,
         account: targetCompose.account,
         to: targetCompose.to,
         cc: targetCompose.cc,
@@ -2700,8 +4150,13 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         references: targetCompose.references,
         attachments: targetCompose.attachments,
       };
-      const res = await mutationApi('/api/send', payload, t('Send'));
-      if (!res || res.ok !== true) {
+      const sentVersion = targetCompose.editVersion;
+      let res = await mutationApi('/api/send', payload, due ? t('Schedule') : t('Send'));
+      if (!due && res?.queued) {
+        res=await waitForDelivery(targetCompose,res.queued);
+        if (!res) return;
+      }
+      if (!res || res.ok !== true || (due && !res.scheduled)) {
         const error = new Error(t('The local mail service returned an invalid acknowledgement. Check the mailbox before trying again.'));
         error.outcomeUnknown = true;
         state.mutationUnknown = state.mutationUnknown || { id: ++state.mutationSerial, label: t('Send'), path: '/api/send', account: payload.account };
@@ -2710,12 +4165,16 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         throw error;
       }
       showToast(
-        res.copy_outcome === 'unknown'
+        due ? scheduleText('Scheduled')+' · '+dueLabel(due) : res.copy_outcome === 'failed' ? t('Sent · copy failed') : res.copy_outcome === 'unknown'
           ? t('Email sent, but whether a copy was kept in Sent is unknown.')
           : t('Email sent'),
-        res.copy_outcome === 'unknown' ? 'unknown' : 'success'
+        res.copy_outcome ? 'unknown' : 'success'
       );
       if (state.composeSeq === seq && state.compose === targetCompose) {
+        if (targetCompose.recovery && !await removeLocal(targetCompose,sentVersion)) {
+          showToast(t('Mailbox updated, but the local recovery copy could not be removed.'),'error');
+        }
+        if (state.composeSeq !== seq || state.compose !== targetCompose) return;
         clearTimeout(state.autoSaveTimer);
         state.composeSeq += 1;
         state.compose = null;
@@ -2737,10 +4196,33 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     }
   }
 
+  // A confirmed action on a deep row shouldn't jump back to the first 50
+  // or replay the mutation. Only apply it to its original folder generation.
+  async function afterMessageChange(account, folder, validity, uids, flags = null) {
+    if (state.listStatus !== 'ready') return;
+    if (hasActiveSearch()) return loadMessages();
+    if (state.listAccount !== account || state.listFolder !== folder || state.listUidValidity !== validity) return;
+    if (!state.extended && !state.pageAnchors.length && !state.loadingOlder) return loadMessages();
+    const changed = new Set(uids);
+    state.messages = state.messages.filter(message => {
+      if (!changed.has(message.uid)) return true;
+      state.selectedMessageKeys.delete(messageKey({account, folder, uidValidity:validity, uid:message.uid}));
+      if (!flags) return false;
+      if (flags.read != null) message.seen = flags.read;
+      if (flags.starred != null) message.flagged = flags.starred;
+      return true;
+    });
+    if (!flags) state.listTotal = Math.max(0, state.listTotal - changed.size);
+    regroupFolder();
+    renderMessages(true);
+    if (!state.messages.length && state.nextAnchor) await loadOlder(true);
+  }
+
   async function setFlags(uids, read, starred, target) {
     if (!uids || uids.length === 0) return;
     const account = (target && target.account) || state.activeAccount;
     const folder = (target && target.folder) || state.activeFolder;
+    const validity = target && target.uidValidity !== undefined ? target.uidValidity : state.listUidValidity;
     try {
       await mutationApi('/api/message/flags', {
         account,
@@ -2748,12 +4230,479 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         uids,
         read,
         starred,
-        uid_validity: target && target.uidValidity !== undefined ? target.uidValidity : state.listUidValidity,
+        uid_validity: validity,
       }, t('Update message flags'));
-      await loadMessages();
+      await afterMessageChange(account, folder, validity, uids, {read, starred});
     } catch (e) {
       showToast(e.outcomeUnknown ? e.message : t('Update flags failed: {detail}', { detail: e.message }), e.outcomeUnknown ? 'unknown' : 'error');
     }
+  }
+
+  function junkDestination(folders,mapped) {
+    const eligible=folders.filter(f=>f.name.toUpperCase()!=='INBOX' && (!f.special_use || f.role==='junk'));
+    const special=eligible.filter(f=>f.special_use);
+    if(special.length===1)return special[0];
+    return (special.length ? special : eligible).find(f=>f.name===mapped);
+  }
+
+  async function setJunkFolder() {
+    const account=state.activeAccount, folder=state.activeFolder, epoch=state.sessionEpoch;
+    const selected=junkDestination(state.folders,folder);
+    if(!selected || selected.name!==folder)return showToast(scheduleText('Choose an eligible folder. A unique server Junk folder takes priority.'),'error');
+    const label=scheduleText('Set Junk folder');
+    if(!await confirmAction([account,folderShown(selected),scheduleText('Use this existing folder as Junk for this account?')].join('\n'),label))return;
+    if(epoch!==state.sessionEpoch || state.activeAccount!==account || state.activeFolder!==folder || state.locked || state.hidden)return;
+    try {
+      await localRequest(account,'set_junk_folder',{name:folder});
+      showToast(scheduleText('Junk folder saved.'),'success');
+    } catch {showToast(t('Cannot open encrypted mail data.'),'error');}
+  }
+
+  async function classify(uids,target,spam) {
+    const {account,folder,uidValidity}=target;
+    const epoch=state.sessionEpoch,navigation=state.navigationEpoch;
+    const current=()=>epoch===state.sessionEpoch && navigation===state.navigationEpoch && !state.locked && !state.hidden;
+    if(!uidValidity || !uids.length || state.mutationUnknown)return showToast(scheduleText('Check the Junk folder and refresh the mailbox.'),'error');
+    try {
+      const {folder:mapped}=await localRequest(account,'junk_folder');
+      if(!current())return;
+      const folders=state.folderCache.get(account) || (account===state.activeAccount?state.folders:[]);
+      const junk=junkDestination(folders,mapped);
+      if(!junk)return showToast(scheduleText('Open the intended folder and choose Set Junk folder under Folder actions.'),'error');
+      if((folder===junk.name)===spam)return showToast(scheduleText('Check the Junk folder and refresh the mailbox.'),'error');
+      const destination=spam?junk.name:'INBOX';
+      const label=scheduleText(spam?'Spam':'Not spam');
+      const preview=[account,label+' · '+uids.length+' · '+folder+' → '+destination,
+        scheduleText('Move and update Junk keywords where supported. This does not unsubscribe or guarantee spam training.')];
+      if(!await confirmAction(preview.join('\n'),label) || !current())return;
+      const result=await mutationApi('/api/message/move',{account,from_folder:folder,to_folder:destination,spam,uids,uid_validity:uidValidity},label);
+      if(!current())return;
+      if(state.activeMessage?.account===account && state.activeMessage.folder===folder && state.activeMessage.uidValidity===uidValidity && uids.includes(state.activeMessage.uid)){
+        state.activeMessage=null;renderCenterTop();
+      }
+      showToast(scheduleText(result.message==='Moved and updated the Junk keyword.'?'Moved and updated the Junk keyword.':'Moved. Junk keyword update unavailable.'),'success');
+      await afterMessageChange(account,folder,uidValidity,uids);
+    } catch(e) {
+      if(current())showToast(e.outcomeUnknown?e.message:t('Move failed: {detail}',{detail:e.message}),e.outcomeUnknown?'unknown':'error');
+    }
+  }
+
+  function renderCategories(content,msg) {
+    const tr=scheduleText, panel=document.createElement('details');
+    panel.className='category-panel';
+    panel.open=!!msg.categoriesOpen;
+    panel.ontoggle=()=>{if(panel.isConnected)msg.categoriesOpen=panel.open;};
+    content.append(panel);
+    const fields={category:'Category',from:'Sender contains',to:'To contains',cc:'Cc contains',subject:'Subject contains',body:'Body contains',list_id:'List ID contains',folder:'Folder',
+      has_attachment:'Has an attachment',no_attachment:'No attachments',larger_than:'Larger than (bytes)',smaller_than:'Smaller than (bytes)',
+      read:'Is read',unread:'Is unread',starred:'Is starred',unstarred:'Is not starred',answered:'Has been replied to'};
+    const effects={star:'Would star',read:'Would mark read',unread:'Would mark unread',move:'Would move to'};
+    const verdicts={match:'Matches',miss:'No match',unknown:'Insufficient data',stopped:'Skipped after a match',paused:'Preview paused'};
+    const el=(tag,parent,text='',cls='')=>{
+      const node=document.createElement(tag);
+      if(cls)node.className=cls;
+      node.textContent=text;parent.append(node);return node;
+    };
+    const row=parent=>el('div',parent,'','category-row');
+    const button=(parent,key,fn)=>{
+      const b=el('button',parent,tr(key));b.type='button';b.onclick=fn;return b;
+    };
+    const input=(parent,key,limit,value='')=>{
+      const label=el('label',parent,tr(key)+' ');
+      const box=el('input',label);box.value=value;box.maxLength=limit;box.autocomplete='off';return box;
+    };
+    const select=(parent,key,options)=>{
+      const label=el('label',parent,tr(key)+' '),box=el('select',label);
+      for(const [value,label] of Object.entries(options))el('option',box,tr(label)).value=value;
+      return box;
+    };
+    const epoch=state.sessionEpoch;
+    const active=()=>panel.isConnected && state.activeMessage===msg && state.mode==='reader' &&
+      epoch===state.sessionEpoch && !state.locked && !state.hidden;
+    const message={folder:msg.folder,epoch:msg.uidValidity,uid:msg.uid};
+    async function send(edit){
+      if(!active()||msg.categoryBusy)return;
+      msg.categoryBusy=true;
+      const {key,revision}=msg.categories;
+      try{
+        const data=await localRequest(msg.account,'categories',{message,change:edit?{key,revision,edit}:null});
+        if(epoch!==state.sessionEpoch||state.activeMessage!==msg)return;
+        msg.categories=data;
+        if(active())draw();
+        else if(state.mode==='reader'&&!state.locked&&!state.hidden)renderCenterTop();
+      }catch{
+        if(!active())return;
+        const error=el('p',panel,tr('Check the values or reopen this message.'));error.setAttribute('role','alert');
+      }finally{msg.categoryBusy=false;}
+    }
+    function ruleText(rule){
+      const parts=[];
+      if(rule.additional?.length)parts.push(tr(rule.any?'Match any condition':'Match all conditions'));
+      for(const c of [rule,...(rule.additional||[])]){
+        parts.push(tr(fields[c.field]));
+        if(c.value)parts.push(c.value);
+      }
+      parts.push(tr(effects[rule.effect])+(rule.effect==='move'?' '+rule.destination:''));
+      if(rule.stop)parts.push(tr('Stop on match'));
+      if(rule.paused)parts.push(tr('Preview paused'));
+      return parts.join(' · ');
+    }
+    function describe(parent,{rule,verdict}){
+      el('p',parent,ruleText(rule)+(verdict==='paused'?'':' · '+tr(verdicts[verdict])),
+        verdict==='match'?'category-hit':'');
+    }
+    function ruleEditor(parent,best,initial,index){
+      parent.replaceChildren();
+      const editing=Number.isInteger(index);
+      if(editing)el('strong',parent,tr('Edit rule')+' #'+(index+1));
+      const header=row(parent);
+      const mode=select(header,'Condition',{all:'Match all conditions',any:'Match any condition'});
+      mode.value=initial?.any?'any':'all';
+      const list=el('div',parent);
+      const inputs=[];
+      const add=button(header,'Add condition',()=>append({field:'subject',value:''}));
+      const unary=new Set(['has_attachment','no_attachment','read','unread','starred','unstarred','answered']);
+      function refresh(){
+        add.disabled=inputs.length>=8;
+        for(const item of inputs)item.remove.disabled=inputs.length===1;
+      }
+      function append(c){
+        const line=row(list);
+        const field=select(line,'Condition',fields),value=input(line,'Match text',128,c.value);
+        field.value=c.field;
+        function update(){
+          value.parentElement.hidden=unary.has(field.value);
+          value.inputMode=['larger_than','smaller_than'].includes(field.value)?'numeric':'text';
+        }
+        field.onchange=()=>{value.value=field.value==='category'?(best||''):'';update();};
+        update();
+        const item={field,value};
+        item.remove=button(line,'Remove condition',()=>{
+          inputs.splice(inputs.indexOf(item),1);line.remove();refresh();
+        });
+        inputs.push(item);refresh();
+      }
+      append(initial||{field:'category',value:best||''});
+      for(const c of initial?.additional||[])append(c);
+      const edit=row(parent),effect=select(edit,'Preview effect',effects);
+      effect.value=initial?.effect||'star';
+      const dest=input(edit,'Destination folder',256,initial?.destination||'');
+      effect.onchange=()=>{dest.parentElement.hidden=effect.value!=='move';};effect.onchange();
+      const label=el('label',edit),stop=el('input',label);stop.type='checkbox';stop.checked=!!initial?.stop;
+      label.append(' '+tr('Stop on match'));
+      button(edit,'Test rule',()=>{
+        const [first,...additional]=inputs.map(({field,value})=>({
+          field:field.value,value:unary.has(field.value)?'':value.value.trim()
+        }));
+        const rule={...first,additional,any:mode.value==='any',paused:!!initial?.paused,effect:effect.value,
+          destination:effect.value==='move'?dest.value.trim():'',stop:stop.checked};
+        send(editing?{op:'test_replacement',index,rule}:{op:'preview',rule});
+      });
+      if(initial)button(edit,'Cancel',()=>draw());
+      if(initial)inputs[0].field.focus();
+    }
+    function automaticControls(data){
+      const {enabled,waiting,history}=data.automation;
+      const section=el('section',panel,'','category-rule');
+      const controls=row(section);
+      el('strong',controls,tr('Automatic rules')+' · '+enabled.length);
+      if(waiting)el('p',section,tr('Waiting for the first Inbox sync'));
+      el('p',section,tr('Only enabled rules run, in order. Changing rules or training turns them all off.'));
+      button(controls,'Stop all automatic rules',async()=>{
+        if(!active())return;
+        try{
+          await localRequest(msg.account,'stop_automation');
+          if(!active())return;
+          msg.categories.automation.enabled=[];
+          msg.categories.automation.waiting=false;
+          draw();
+        }catch{
+          if(active())el('p',section,tr('Check the values or reopen this message.')).setAttribute('role','alert');
+        }
+      });
+      const details=el('details',section);
+      el('summary',details,tr('Recent rule activity')+' · '+history.length);
+      button(details,'Refresh activity',()=>send(null));
+      const states={applied:'Applied',failed:'Failed',skipped:'Skipped',unknown:'Unknown · Check the mailbox before enabling again'};
+      if(!history.length)el('p',details,tr('No rule activity yet.'));
+      if(history[0]?.outcome==='unknown')details.open=true;
+      for(const r of history){
+        const date=new Date(1000*r.time).toISOString().slice(0,16).replace('T',' ')+' UTC';
+        el('p',details,[date,'UID '+r.epoch+'/'+r.uid,'v'+r.revision+' #'+(r.index+1),
+          tr(effects[r.effect])+' '+r.destination,tr(states[r.outcome])].join(' · '));
+      }
+    }
+    function automaticButton(item,data,rule,index){
+      const on=data.automation.enabled.includes(index);
+      if(rule.paused&&!on)return;
+      if(on)el('strong',item,tr('Automatic this session'));
+      const toggle=button(item,on?'Turn off rule':'Enable for new mail',async()=>{
+        if(!active()||msg.categoryBusy)return;
+        if(!on){
+          const prompt=[msg.account,'#'+(index+1)+' · '+ruleText(rule),
+            tr('This will change your mailbox. Check the account, conditions and action.'),
+            tr('The first Inbox sync sets the starting point. Only later arrivals qualify until you lock or close Mail.'),
+            tr('Only enabled rules run, in order. Changing rules or training turns them all off.'),
+            tr('Up to 10 new messages per sync, each up to 1 MiB. A move ends processing.')];
+          if(data.automation.history[0]?.outcome==='unknown')prompt.push(tr('Unknown · Check the mailbox before enabling again'));
+          if(!await confirmAction(prompt.join('\n'),tr('Enable for new mail')))return;
+        }
+        if(active()&&toggle.isConnected&&msg.categories===data)send({op:'automatic',index,enabled:!on});
+      });
+    }
+    function batchControls(data){
+      const section=el('section',panel,'','category-rule');
+      const {selected,count,limit}=data.batch;
+      el('strong',section,tr('Test batch · This session only')+' · '+count+'/'+limit);
+      const actions=row(section);
+      if(!data.trial)button(actions,selected?'Remove from test batch':'Add to test batch',
+        ()=>send({op:'select',selected:!selected})).disabled=!selected&&count>=limit;
+      if(count&&!data.trial)button(actions,'Clear test batch',()=>send({op:'clear_batch'}));
+      const result=el('div',section);
+      result.setAttribute('aria-live','polite');
+      const run=button(actions,data.trial?'Compare on test batch':'Evaluate and preview batch',async()=>{
+        if(!active()||msg.categoryBusy)return;
+        const current=()=>active()&&section.isConnected&&msg.categories===data;
+        run.disabled=true;
+        result.textContent=tr('Evaluating local examples…');
+        try{
+          const proposal=data.trial?{rule:data.trial.rule,index:data.trial_index??null}:null;
+          const report=await localRequest(msg.account,'category_report',{revision:data.revision,proposal});
+          if(!current())return;
+          result.replaceChildren();
+          el('strong',result,tr('Leave-one-out evaluation'));
+          el('p',result,tr('Each label is hidden in turn. A single category or the only example of a category is skipped.'));
+          const ratio=(n,d)=>d?(100*n/d).toFixed(1)+'% ('+n+'/'+d+')':'—';
+          const {correct,wrong,abstained}=report.total,guesses=correct+wrong;
+          el('p',result,tr('Suggestion accuracy')+' · '+ratio(correct,guesses));
+          el('p',result,tr('Suggestion coverage')+' · '+ratio(guesses,guesses+abstained));
+          el('strong',result,tr('Correct / Wrong / No suggestion / Skipped'));
+          for(const [name,c] of [[tr('All categories'),report.total],...Object.entries(report.categories)])
+            el('p',result,name+' · '+[c.correct,c.wrong,c.abstained,c.skipped].join(' / '));
+          const preview=el('section',result,'','category-rule');
+          el('strong',preview,tr('Batch preview')+' · '+report.trials.length);
+          if(!report.trials.length){
+            el('p',preview,tr('Add messages to the test batch to preview saved rules.'));
+            return;
+          }
+          if(!report.matches.length)el('p',preview,tr('No preview rules yet.'));
+          if(proposal)el('strong',preview,tr('Saved → Proposed · No changes saved'));
+          report.matches.forEach((n,i)=>{
+            const before=proposal?(report.previous_matches[i]??'—')+' → ':'';
+            if(proposal?.index===i)el('p',preview,'#'+(i+1)+' · '+ruleText(data.rules[i].rule)+' →');
+            el('p',preview,['#'+(i+1),tr('Matches')+' '+before+n+'/'+report.trials.length,
+              ruleText(report.rules[i])].join(' · '));
+          });
+          report.trials.forEach((item,i)=>{
+            const kind=item.manual?'Your label':'Suggested category';
+            const label=item.category?tr(kind)+' · '+item.category:tr('No suggestion');
+            const entry=el('section',preview,'','category-rule');
+            el('strong',entry,[i+1,item.folder,item.subject].join(' · '));
+            el('p',entry,label);
+            if(item.verdicts.length)el('p',entry,item.verdicts.map((v,j)=>{
+              const before=item.previous?(item.previous[j]?tr(verdicts[item.previous[j]]):'—')+' → ':'';
+              return '#'+(j+1)+' '+before+tr(verdicts[v]);
+            }).join(' · '));
+          });
+        }catch{
+          if(current())result.textContent=tr('Check the values or reopen this message.');
+        }finally{run.disabled=false;}
+      });
+    }
+    function draw(){
+      const data=msg.categories;
+      panel.replaceChildren();
+      const best=data.label||data.suggestion?.name;
+      const status=data.label?'Your label':data.suggestion?'Suggested category':'Local categories';
+      el('summary',panel,tr(status)+(best?' · '+best:''));
+      el('p',panel,tr('Only your labels train this account. Saving a preview does not enable it.'));
+      if(data.suggestion)el('p',panel,tr('Clues')+' · '+data.suggestion.terms.join(' · '));
+      if(data.categories.length<2)el('p',panel,tr('Label examples in at least two categories to get suggestions.'));
+      else if(!best)el('p',panel,tr('No clear suggestion. Choose a category.'));
+      const labels=row(panel);
+      for(const c of data.categories){
+        const b=el('button',labels,c.name+' ('+c.count+')');b.type='button';
+        b.onclick=()=>send({op:'label',name:c.name});
+        b.setAttribute('aria-pressed',String(data.label===c.name));b.disabled=data.label===c.name;
+      }
+      const training=row(panel),name=input(training,'New category',40);
+      const apply=()=>{if(name.value.trim())send({op:'label',name:name.value.trim()});};
+      button(training,'Label this message',apply);
+      name.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();apply();}};
+      if(data.label)button(training,'Forget this label',()=>send({op:'forget'}));
+      if(data.categories.length)button(training,'Clear training',async()=>{
+        if(await confirmAction(msg.account+'\n'+tr('Forget all labels for this account? Preview rules will stay.'),tr('Clear training'))&&active())
+          send({op:'clear_training'});
+      });
+      automaticControls(data);
+      if(!data.trial||data.batch.count)batchControls(data);
+      const rules=el('section',panel,'','category-rule');
+      el('strong',rules,tr('Rule preview for this message'));
+      const editor=el('section',rules,'','category-rule');
+      for(const [index,result] of data.rules.entries()){
+        const item=row(rules);
+        el('strong',item,String(index+1));describe(item,result);
+        if(data.trial)continue;
+        automaticButton(item,data,result.rule,index);
+        button(item,'Edit rule',()=>ruleEditor(editor,best,result.rule,index));
+        button(item,result.rule.paused?'Resume preview':'Pause preview',
+          ()=>send({op:'pause',index,paused:!result.rule.paused}));
+        if(index)button(item,'Move earlier',()=>send({op:'earlier',index}));
+        button(item,'Remove preview',()=>send({op:'remove',index}));
+      }
+      rules.append(editor);
+      if(data.trial){
+        const index=data.trial_index,rule=data.trial.rule,editing=Number.isInteger(index);
+        if(editing)el('strong',editor,tr('Edit rule')+' #'+(index+1));
+        describe(editor,data.trial);
+        const r=row(editor);
+        button(r,editing?'Replace preview':'Save preview only',
+          ()=>send(editing?{op:'replace',index,rule}:{op:'save',rule}));
+        button(r,'Edit rule',()=>ruleEditor(editor,best,rule,index));
+        button(r,'Discard preview',()=>{data.trial=null;draw();});
+        return;
+      }
+      ruleEditor(editor,best);
+    }
+    draw();
+  }
+
+  function renderInvitation(content,msg) {
+    const card=msg.invitation,e=card.event, tr=scheduleText;
+    const panel=document.createElement('section');
+    panel.className='invite-card';
+    content.append(panel);
+    const add=(tag,value,parent=panel)=>{
+      const el=document.createElement(tag);el.textContent=value;parent.append(el);return el;
+    };
+    const date=s=>s && (japanese || document.documentElement.lang.startsWith('zh'))
+      ? s.replace(/^(\d{4})-(\d\d)-(\d\d)/,'$1年$2月$3日') : s;
+    const line=(key,value)=>{if(value)add('p',tr(key)+' · '+value);};
+    const actions={accept:'Accept invitation',tentative:'Tentative',decline:'Decline invitation'};
+    add('h3',tr(e?.canceled?'Canceled meeting':'Calendar invitation'));
+    let scope='';
+    if(e){
+      scope=tr(({event:'This event',instance:'Only this occurrence',series:'Entire series'})[e.scope]);
+      add('p',[e.method,scope,e.title].filter(Boolean).join(' · '));
+      line('Organizer',e.organizer);
+      line('Starts',date(e.start));
+      line(e.all_day?'Ends (exclusive)':'Ends',date(e.end));
+      line('Location',e.location);
+      line('Recurrence',e.recurrence);
+      line('Occurrence',date(e.recurrence_id));
+      line('Attendees',e.attendees.map(a=>[a.name,a.email,a.partstat].filter(Boolean).join(' ')).join(', '));
+      line('Revision',String(e.sequence));
+    }
+    if(card.previous){
+      const h=card.previous;
+      line('Previous response',[h.sender,h.attendee,tr(actions[h.choice]),h.phase==='undo_wait'?tr('Check the outbox'):deliveryLabel(h)].join(' · '));
+    }
+    if(card.state!=='available'||!msg.uidValidity||!e) {
+      add('p',tr(({stale:'Newer or conflicting invitation. Reply disabled.',pending:'Check the outbox',canceled:'Canceled meeting'})[card.state]||'Read only. Export the original message for manual handling.'));
+      return;
+    }
+    const addresses=state.accounts.map(a=>a.address).filter(a=>a.toLowerCase()!==e.organizer.toLowerCase());
+    if(!addresses.length)return;
+    const select=(key,options)=>{
+      const label=add('label',tr(key)+' ');
+      const el=add('select','',label);
+      for(const value of options)add('option',value,el).value=value;
+      return el;
+    };
+    const sender=select('Reply from',addresses),attendee=select('Attendee',e.attendees.map(a=>a.email));
+    const matches=(a,b)=>a.toLowerCase()===b.toLowerCase();
+    const exact=a=>e.attendees.find(person=>matches(person.email,a));
+    sender.value=addresses.find(a=>a===msg.account&&exact(a))||addresses.find(exact)||addresses[0];
+    const controls=add('div','');
+    const active=()=>state.activeMessage===msg && state.mode==='reader' && !state.locked && !state.hidden && panel.isConnected;
+    function choose(bound=false){
+      controls.replaceChildren();
+      const alias=!matches(sender.value,attendee.value);
+      if(alias&&!bound){
+        const bind=add('button',tr('Use this attendee as my alias'),controls);
+        bind.onclick=()=>choose(true);
+        return;
+      }
+      const from=sender.value,as=attendee.value;
+      add('p',[tr('Reply from'),from,'→',e.organizer,tr('Attendee'),as].join(' '),controls);
+      for(const [choice,key] of Object.entries(actions)){
+        const button=add('button',tr(key),controls);
+        button.onclick=async()=>{
+          const prompt=[card.previous?tr('Send another response?'):'',e.title,scope,date(e.recurrence_id||e.start),
+            tr('Reply from')+' · '+from,tr('Attendee')+' · '+as,tr('Organizer')+' · '+e.organizer,tr(key),
+            tr('Check the organizer address before sending.')].filter(Boolean).join('\n');
+          if(!await confirmAction(prompt,tr('Queue response'),tr('Calendar invitation'))||!active()||!button.isConnected)return;
+          const selection={sender:from,attendee:as,alias,choice,scope:e.scope,digest:card.digest,previous:card.previous?.id||null};
+          const message={folder:msg.folder,epoch:msg.uidValidity,uid:msg.uid};
+          sender.disabled=attendee.disabled=true;controls.replaceChildren();
+          card.state='pending';
+          const result=add('p',tr('Check the outbox'),controls);
+          try{
+            const data=await localRequest(msg.account,'calendar_reply',{message,selection});
+            if(!active())return;
+            card.previous={...data.status,...selection};
+            result.textContent=deliveryLabel(data.status);
+            const show=add('button',tr('Check the outbox'),controls);
+            show.onclick=()=>openLocal(from,null,true);
+          }catch{if(active())result.textContent=tr('Reopen the invitation and check the outbox.');}
+        };
+      }
+    }
+    sender.onchange=()=>{attendee.value=exact(sender.value)?.email||e.attendees[0].email;choose();};
+    attendee.onchange=()=>choose();
+    sender.onchange();
+  }
+
+  function oneClickLabel(status){
+    const labels={
+      manual:'No verified one-click option. Use a mail draft if available or manage subscriptions on the official site.',
+      invalid:'Invalid unsubscribe headers or destination. HTTPS disabled.',
+      denied:'Unsubscribe request blocked. Reopen the message to check permissions.',
+      unavailable:'Could not connect securely. No request sent.',
+      sending:'Sending unsubscribe request…',
+      accepted:'Request accepted. The list has not confirmed removal.',
+      refused:'The site refused or redirected the request. No redirect was followed.',
+      unknown:'Unsubscribe result unknown. Check with the list before retrying.',
+    };
+    return scheduleText(labels[status] || labels.unknown);
+  }
+
+  async function confirmOneClick(msg){
+    const epoch=state.sessionEpoch,offer=msg.one_click;
+    const active=()=>state.activeMessage===msg && state.mode==='reader' && epoch===state.sessionEpoch && !state.locked && !state.hidden;
+    if(!active() || offer.status!=='ready' || !msg.uidValidity)return;
+    const prompt=[msg.account,'HTTPS · '+offer.host,scheduleText('Delivery of this request reveals your subscription to this host.')].join('\n');
+    if(!await confirmAction(prompt,scheduleText('Send HTTPS request'),scheduleText('One-click unsubscribe')) || !active() || msg.one_click!==offer)return;
+    const message={folder:msg.folder,uid:msg.uid,epoch:msg.uidValidity};
+    msg.one_click={status:'sending'};renderCenterTop();
+    let status='unknown';
+    try{
+      const result=await localRequest(msg.account,'one_click',{message,confirmation:offer.confirmation});
+      status=result.status || 'unknown';
+    }catch{ /* A lost reply is never permission to retry. */ }
+    msg.one_click={status};
+    if(active())renderCenterTop();
+    if(epoch===state.sessionEpoch)showToast(oneClickLabel(status),status==='accepted'?'success':'error');
+  }
+
+  async function unsubscribeDraft(msg,offer) {
+    const epoch=state.sessionEpoch;
+    const current=()=>state.activeMessage===msg && state.mode==='reader' && epoch===state.sessionEpoch && !state.locked && !state.hidden;
+    if(!current() || !msg.uidValidity)return;
+    const message={folder:msg.folder,epoch:msg.uidValidity,uid:msg.uid};
+    try {
+      const {count}=await localRequest(msg.account,'unsubscribe_history',{message});
+      if(!current())return;
+      const lines=[msg.account,'mailto:'+offer.to,scheduleText('Review the draft before sending. Sending reveals your address to this recipient.')];
+      if(count)lines.push(scheduleText('A draft was already requested for this message.'));
+      lines.push(offer.subject,offer.body);
+      if(!await confirmAction(lines.join('\n'),scheduleText('Create draft'),scheduleText('Unsubscribe by email')) || !current())return;
+      await localRequest(msg.account,'unsubscribe_history',{message,confirm:count});
+      if(!current())return;
+      if(await startCompose({account:msg.account,to:offer.to,subject:offer.subject,body:offer.body})){
+        state.compose.localOnly=true;state.draftDirty=true;await saveLocal(state.compose);
+      }
+    } catch {if(current())showToast(t('Local data unavailable or changed. Reopen the list.'),'error');}
   }
 
   async function promptMove(uids, target) {
@@ -2774,7 +4723,6 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         uids,
         uid_validity: validity,
       }, t('Move'));
-        state.selectedMessageKeys.clear();
       if (state.activeMessage
         && state.activeMessage.account === account
         && state.activeMessage.folder === fromFolder
@@ -2783,13 +4731,13 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         renderCenterTop();
       }
       showToast(t('Messages moved.'), 'success');
-      await loadMessages();
+      await afterMessageChange(account, fromFolder, validity, uids);
     } catch (e) {
       showToast(e.outcomeUnknown ? e.message : t('Move failed: {detail}', { detail: e.message }), e.outcomeUnknown ? 'unknown' : 'error');
     }
   }
 
-  async function deleteMessages(uids, permanent, target) {
+  async function deleteMessages(uids, permanent, target, fromKeyboard = false) {
     if (!uids || uids.length === 0) return;
     const account = (target && target.account) || state.activeAccount;
     const folder = (target && target.folder) || state.activeFolder;
@@ -2797,10 +4745,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     const navigation = state.navigationEpoch;
     const validity = target && target.uidValidity !== undefined ? target.uidValidity : state.listUidValidity;
     const isPermanent = !!permanent || isTrashFolder(folder);
-    if (isPermanent) {
+    if (isPermanent || fromKeyboard) {
       const confirmed = await confirmAction(
-        t('Permanently delete {count} message(s) from "{folder}"? This cannot be undone.', { count: uids.length, folder }),
-        t('Permanently delete {count} message(s)', { count: uids.length }),
+        isPermanent ? t('Permanently delete {count} message(s) from "{folder}"? This cannot be undone.', { count: uids.length, folder })
+          : t('Move {count} message(s) to Trash', { count: uids.length }),
+        isPermanent ? t('Permanently delete {count} message(s)', { count: uids.length }) : t('Delete'),
         t('Delete')
       );
       if (!confirmed || epoch !== state.sessionEpoch || navigation !== state.navigationEpoch || state.locked || state.hidden) return;
@@ -2813,7 +4762,6 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         permanent: isPermanent,
         uid_validity: validity,
       }, t('Delete'));
-        state.selectedMessageKeys.clear();
       if (state.activeMessage
         && state.activeMessage.account === account
         && state.activeMessage.folder === folder
@@ -2822,7 +4770,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         renderCenterTop();
       }
       showToast(t('Messages deleted.'), 'success');
-      await loadMessages();
+      await afterMessageChange(account, folder, validity, uids);
     } catch (e) {
       showToast(e.outcomeUnknown ? e.message : t('Delete failed: {detail}', { detail: e.message }), e.outcomeUnknown ? 'unknown' : 'error');
     }
@@ -2947,7 +4895,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       const n = document.createElement('div');
       n.className = 'notice-item';
       n.dataset.itemId = 'outcome:' + outcome.action_id;
-      n.textContent = localizedAgentText('mutation_' + outcome.code, '');
+      n.textContent = sentCopyWarning(outcome) || localizedAgentText('mutation_' + outcome.code, '');
       timeline.appendChild(n);
     }
     if (stayAtBottom) timeline.scrollTop = timeline.scrollHeight;
@@ -2993,7 +4941,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         lines.push(t('Subject: {value}', { value: action.subject || '' }));
         lines.push(t('Body preview:'));
         lines.push((action.body || '').slice(0, 320) || t('(empty)'));
-        lines.push(t('Warning: sending an email cannot be undone.'));
+        lines.push(t('Approval freezes this message. Undo in Outbox for {n}s. No recall after dispatch.',{n:act.undo_seconds ?? 10}));
         return { title: t('Send email to {value}', { value: action.to || '' }), lines };
       case 'save_draft':
         lines.push(t('To: {value}', { value: action.to || '' }));
@@ -3080,11 +5028,12 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
           rejected: 'Mailbox change was rejected before dispatch.',
           unknown: 'Mailbox change outcome is unknown. Check the mailbox before trying again.',
         };
+        const copyWarning = sentCopyWarning(item.outcome, outcomeState);
         out.style.fontSize = '12px';
-        out.style.color = outcomeState === 'succeeded' ? 'var(--ok)' : outcomeState === 'pending' ? 'var(--warn)' : 'var(--danger)';
+        out.style.color = copyWarning || outcomeState === 'pending' ? 'var(--warn)' : outcomeState === 'succeeded' ? 'var(--ok)' : 'var(--danger)';
         const detail = item.outcome.detail || item.outcome.message || '';
-        out.textContent = t(outcomeKeys[outcomeState] || 'Mailbox change outcome is unknown. Check the mailbox before trying again.')
-          + (detail ? t(' · Details: {detail}', { detail }) : '');
+        const summary = copyWarning || t(outcomeKeys[outcomeState] || 'Mailbox change outcome is unknown. Check the mailbox before trying again.');
+        out.textContent = summary + (detail ? t(' · Details: {detail}', { detail }) : '');
         actions.appendChild(out);
       }
     }
@@ -3151,6 +5100,20 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     }, delay);
   }
 
+  function applyMailSync({account, initial, snapshot}) {
+    if (!snapshot || state.locked || state.hidden || !state.accounts.some(a => a.address === account)) return;
+    const old = state.mailSync.get(account);
+    if (!initial && old && snapshot.revision <= old.revision) return;
+    state.mailSync.set(account, snapshot);
+    renderAccountTree();
+    if (initial || !old) return;
+    const n = snapshot.arrivals - old.arrivals;
+    if (n > 0) showToast(t('{n} new unread message(s)', {n}), 'notice');
+    if (snapshot.pushes !== old.pushes && account === state.activeAccount &&
+        state.activeFolder?.toUpperCase() === 'INBOX' && state.mode !== 'composer' &&
+        !hasActiveSearch() && !state.pageAnchors.length) loadMessages(true);
+  }
+
   function connectAgentStream() {
     if (state.sse) { state.sse.close(); state.sse = null; }
     if (typeof EventSource === 'undefined' || state.locked || state.hidden) return;
@@ -3169,9 +5132,13 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         }
       }, 15000);
     };
+    es.addEventListener('mail-sync', (ev) => {
+      if (epoch !== state.sessionEpoch || state.sse !== es) return;
+      try { applyMailSync(JSON.parse(ev.data)); } catch {}
+    });
     es.addEventListener('locked', () => {
-      if (epoch !== state.sessionEpoch) return;
-      refreshState().catch(() => enterTransportUncertain());
+      if (epoch !== state.sessionEpoch || state.sse !== es) return;
+      return confirmLockAndReadOutcomes();
     });
     es.addEventListener('snapshot', (ev) => {
       if (epoch !== state.sessionEpoch) return;
@@ -3199,7 +5166,13 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       clearTimeout(state.sseHealthyTimer);
       state.sseHealthyTimer = null;
       es.close();
-      if (state.sse === es) state.sse = null;
+      if (state.sse === es) {
+        state.sse = null;
+        state.mailSync.clear();
+        for (const acc of state.accounts) acc.unread = null;
+        for (const folders of state.folderCache.values()) for (const f of folders) f.unread = null;
+        if (!state.locked && !state.hidden) renderAccountTree();
+      }
       if (epoch !== state.sessionEpoch || state.locked || state.hidden) return;
       // Agent stream failure is separate from vault/account/service status.
       scheduleAgentReconnect();
@@ -3210,7 +5183,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   localizeStatic();
 
   function updateDrawerAccessibility() {
-    const overlayDrawer = window.matchMedia('(min-width: 761px) and (max-width: 1199px)').matches;
+    const overlayDrawer = !narrowWidth.matches && window.matchMedia('(max-width: 1199px)').matches;
     const closed = overlayDrawer && !$('app').classList.contains('tree-open');
     $('treePane').inert = closed;
     $('treePane').setAttribute('aria-hidden', String(closed));
@@ -3242,6 +5215,18 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     const cur = document.documentElement.getAttribute('data-theme');
     document.documentElement.setAttribute('data-theme', cur === 'light' ? 'dark' : 'light');
   });
+  async function confirmLockAndReadOutcomes() {
+    // The authenticated lock event/acknowledgement is conclusive. A failed
+    // follow-up read must not reopen the session or retain a suspended draft.
+    enterConfirmedLock('locked');
+    try {
+      const response = await fetch('/api/state', { headers: { 'X-Robotou-Token': TOKEN } });
+      if (!response.ok) return;
+      const data = await response.json();
+      if (data.locked === true) renderLockedMutationOutcomes(data.mutation_outcomes);
+    } catch {} // Keep the redacted outcomes already available at lock time.
+  }
+
   $('lockBtn').addEventListener('click', async () => {
     state.lockPending = true;
     const pending = state.mutationInFlight;
@@ -3261,12 +5246,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         body: '{}',
       });
       if (res.ok) {
-        let outcomes = state.lockedMutationOutcomes;
-        try {
-          const lockedState = await fetch('/api/state', { headers: { 'X-Robotou-Token': TOKEN } });
-          if (lockedState.ok) outcomes = (await lockedState.json()).mutation_outcomes || outcomes;
-        } catch {}
-        enterConfirmedLock('locked', outcomes);
+        await confirmLockAndReadOutcomes();
       } else if (res.status === 401 || res.status === 423) {
         enterConfirmedLock('invalid');
       } else {
@@ -3283,10 +5263,16 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     if (!state.locked && !state.hidden) setServiceStatus(t('Session activity confirmed by an explicit user action.'), '');
   });
   async function retryService() {
+    // Clearing the timer alone cannot retire a recovery already awaiting
+    // headers or a body. Invalidate its callbacks without losing the draft.
+    if (state.hidden && !state.locked) state.sessionEpoch += 1;
+    clearTimeout(state.readRetryTimer);
+    state.readRetryTimer = null;
     state.readRetryAttempt = 0;
     $('retryServiceBtn').style.display = 'none';
-    $('overlayRetryBtn').style.display = 'none';
-    try { await recoverReadOnly(); } catch { scheduleReadRecovery(); }
+    // Keep the overlay retry reachable if /state hangs. A newer attempt
+    // supersedes this one, and successful recovery hides the entire overlay.
+    return recoverReadOnly();
   }
   $('retryServiceBtn').addEventListener('click', retryService);
   $('overlayRetryBtn').addEventListener('click', retryService);
@@ -3299,7 +5285,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     connectAgentStream();
   });
   $('resolveUnknownBtn').addEventListener('click', async () => {
-    if (state.mailCheck || state.mutationInFlight || state.locked || state.hidden || !state.mutationUnknown) return;
+    if (state.mailCheck || state.locked || state.hidden || !state.mutationUnknown) return;
+    if (state.mutationInFlight) {
+      showToast(t('Another change is still awaiting a result.'), 'notice');
+      return;
+    }
     if (state.draftOutcomeUnknown && state.compose) {
       const compose = state.compose;
       const composeSeq = state.composeSeq;
@@ -3339,8 +5329,13 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       focusVisible($('composeBtn'));
     }
   });
+  $('localBtn').addEventListener('click', () => openLocal());
   $('composeBtn').addEventListener('click', () => startCompose({}));
   window.addEventListener('keydown', (event) => {
+    if (state.localDialog?.open) return;
+    if (state.compose?.queued && (event.ctrlKey || event.metaKey) && event.key.toLowerCase()==='z' && !event.isComposing && !state.localDialog) {
+      event.preventDefault();undoQueued(state.compose);return;
+    }
     const composer = event.target && event.target.closest ? event.target.closest('.composer') : null;
     if (event.defaultPrevented || !composer || state.mode !== 'composer' || !state.compose || event.isComposing || event.keyCode === 229) return;
     const modifier = event.ctrlKey || event.metaKey;
@@ -3472,7 +5467,36 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   wirePill('pillAttach', 'attach');
   wirePill('pillThreaded', 'threaded');
 
+  // Keep browser editing, composition, modal dialogs and the mail agent independent.
   $('msgList').addEventListener('keydown', (event) => {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+        state.locked || state.hidden || state.compose || state.localDialog?.open ||
+        $('dialogBackdrop').classList.contains('show') || event.altKey || event.shiftKey ||
+        event.target.isContentEditable || event.target.closest('textarea, select, input:not([type=checkbox])')) return;
+    const row = event.target.closest('.msg-row');
+    const shortcut = event.ctrlKey || event.metaKey ? 'Ctrl+' + event.key.toLowerCase() : event.key;
+    const action = {
+      'Ctrl+f': () => { $('searchInput').focus(); $('searchInput').select(); },
+      'Ctrl+a': () => $('selectAllBox').click(),
+      n: () => $('composeBtn').click(),
+      F5: () => $('refreshBtn').click(),
+      ' ': () => row?.querySelector('input[type=checkbox]')?.click(),
+      Delete: () => {
+        if (!row || state.listStatus !== 'ready') return;
+        if (!state.selectedMessageKeys.size) row.querySelector('input[type=checkbox]')?.click();
+        const selection = bulkSelection();
+        if (selection) deleteMessages(selection.uids, false, selection.target, true);
+      },
+    };
+    if (Object.hasOwn(action, shortcut) && (shortcut !== ' ' || event.target.matches('.msg-open'))) {
+      event.preventDefault();
+      if (!event.repeat) action[shortcut]();
+      return;
+    }
+    if (event.key === 'PageDown') {
+      if (nearHistoryEnd()) loadOlder();
+      return;
+    }
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
     const buttons = [...$('msgList').querySelectorAll('.msg-open')];
     if (buttons.length === 0) return;
@@ -3484,6 +5508,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     if (event.key === 'End') next = buttons.length - 1;
     event.preventDefault();
     buttons[next].focus();
+    if (event.key === 'End' || (event.key === 'ArrowDown' && nearHistoryEnd())) loadOlder();
   });
 
   $('selectAllBox').addEventListener('change', (e) => {
@@ -3526,6 +5551,22 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     const selection = bulkSelection();
     if (selection) setFlags(selection.uids, null, true, selection.target);
   });
+  $('junkFolderBtn').addEventListener('click',setJunkFolder);
+  function toggleMailLanguage(){
+    japanese=!japanese;
+    $('junkLocaleBtn').textContent=japanese?WEB_LOCALE:'日本語';
+    $('bulkSpamBtn').textContent=scheduleText('Spam');
+    $('bulkNotSpamBtn').textContent=scheduleText('Not spam');
+    $('junkFolderBtn').textContent=scheduleText('Set Junk folder');
+    if(state.mode==='reader')renderCenterTop();
+  }
+  $('junkLocaleBtn').addEventListener('click',toggleMailLanguage);
+  for(const [button,spam] of [['bulkSpamBtn',true],['bulkNotSpamBtn',false]]){
+    $(button).addEventListener('click',()=>{
+      const selection=bulkSelection();
+      if(selection)classify(selection.uids,selection.target,spam);
+    });
+  }
   $('bulkMoveBtn').addEventListener('click', () => {
     const selection = bulkSelection();
     if (selection) promptMove(selection.uids, selection.target);
@@ -3590,6 +5631,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       const total = $('contentPane').clientHeight || window.innerHeight;
       return Math.max(160, Math.min(Math.max(160, total - 190), height));
     };
+    const layout = $('layoutSelect');
     const setHeight = (height) => {
       const total = $('contentPane').clientHeight || window.innerHeight;
       const value = clamp(height);
@@ -3598,21 +5640,27 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       handle.setAttribute('aria-valuemax', String(Math.max(160, total - 190)));
       handle.setAttribute('aria-valuenow', String(Math.round(value)));
     };
-    const ratio = (part) => setHeight(($('contentPane').clientHeight || window.innerHeight) * part);
+    const ratio = (part) => setHeight((($('contentPane').clientHeight || window.innerHeight) - handle.offsetHeight) * part);
     handle.addEventListener('mousedown', (event) => { dragging = true; event.preventDefault(); });
-    window.addEventListener('mousemove', (event) => { if (dragging) setHeight(window.innerHeight - event.clientY); });
+    window.addEventListener('mousemove', (event) => {
+      if (!dragging) return;
+      layout.value = '';
+      setHeight(window.innerHeight - event.clientY);
+    });
     window.addEventListener('mouseup', () => { dragging = false; });
     handle.addEventListener('keydown', (event) => {
+      if (!['ArrowUp', 'ArrowDown', 'Home'].includes(event.key)) return;
+      layout.value = '';
       const current = bottom.getBoundingClientRect().height;
       if (event.key === 'ArrowUp') { event.preventDefault(); setHeight(current + 30); }
       if (event.key === 'ArrowDown') { event.preventDefault(); setHeight(current - 30); }
       if (event.key === 'Home') { event.preventDefault(); ratio(.38); }
     });
-    $('readerLargerBtn').addEventListener('click', () => ratio(.28));
-    $('equalSplitBtn').addEventListener('click', () => ratio(.5));
-    $('agentLargerBtn').addEventListener('click', () => ratio(.65));
+    // Retain the selection so successive arrow keys can reach every preset.
+    layout.addEventListener('change', () => ratio(Number(layout.value)));
     window.addEventListener('resize', () => {
-      setHeight(bottom.getBoundingClientRect().height);
+      if (layout.value) ratio(Number(layout.value));
+      else setHeight(bottom.getBoundingClientRect().height);
       updateDrawerAccessibility();
     });
   })();
@@ -3638,6 +5686,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   });
 
   function startBackgroundPolling() {
+    if (state.locked || state.hidden) return;
     if (state.pollTimer) clearInterval(state.pollTimer);
     state.pollTimer = setInterval(() => {
       if (!state.locked && !state.hidden && state.transportStatus === 'connected') {
@@ -3647,14 +5696,17 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   }
 
   // Initial read-only load + bounded recovery + separately bounded Agent stream.
+  showRecentCache();
+  reviewScheduled();
   refreshState()
-    .then(() => loadMessages())
+    .then(() => { if (!state.mailOffline) return loadMessages(); })
     .then(() => {
       connectAgentStream();
       startBackgroundPolling();
     })
     .catch((e) => {
-      if (!e.transport && !state.locked) showToast(t('Startup error: {detail}', { detail: e.message }), 'error');
+      if (e.stale || state.locked) return;
+      if (!e.transport) showToast(t('Startup error: {detail}', { detail: e.message }), 'error');
       scheduleReadRecovery();
     });
 })();

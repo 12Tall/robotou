@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use robotou_core::t;
@@ -13,9 +15,21 @@ use robotou_server::proto::{HostInfo, Op, WriteBase, CAN_LSP_INSTALL};
 
 use crate::HostLink;
 
-static NEXT_STAGE: AtomicU64 = AtomicU64::new(1);
-
 type Downloaded = Result<(ReleaseAsset, Vec<u8>), String>;
+
+// Different SSH clients can have identical process IDs and counters on the same host.
+fn request_id() -> io::Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::getrandom(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(format!("{:032x}", u128::from_le_bytes(bytes)))
+}
+
+// A fallback upload shares its unique nonce with the install RPC, so
+// the daemon can dispose of a failed transfer without guessing its owner.
+struct Upload<'a> {
+    path: &'a str,
+    nonce: &'a str,
+}
 
 trait InstallHost {
     fn info(&self) -> io::Result<HostInfo>;
@@ -23,7 +37,7 @@ trait InstallHost {
     fn install(
         &self,
         language: &str,
-        source: Option<&str>,
+        source: Option<Upload<'_>>,
         cancel: &AtomicBool,
     ) -> io::Result<String>;
     fn mkdir(&self, path: &str) -> io::Result<()>;
@@ -51,18 +65,17 @@ impl InstallHost for LinkedHost<'_> {
     fn install(
         &self,
         language: &str,
-        source: Option<&str>,
+        source: Option<Upload<'_>>,
         cancel: &AtomicBool,
     ) -> io::Result<String> {
         let (client, _) = self.link.client()?;
-        let token = format!(
-            "{}-{}",
-            std::process::id(),
-            NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
-        );
+        let token = match &source {
+            Some(upload) => upload.nonce.to_owned(),
+            None => request_id()?,
+        };
         let request = client.clone();
         let language = language.to_string();
-        let source = source.map(str::to_string);
+        let source = source.map(|upload| upload.path.to_owned());
         let request_token = token.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -106,7 +119,7 @@ impl InstallHost for LinkedHost<'_> {
     fn write(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
         self.link.with_once(|client| {
             client
-                .fs_write(path, WriteBase::Any, bytes)?
+                .fs_write(path, WriteBase::New, bytes)?
                 .map(drop)
                 .map_err(io::Error::other)
         })
@@ -307,21 +320,64 @@ pub fn resolve_on_host(
         let Some(spec) = install::spec(language) else {
             return Ok(None);
         };
-        let root = join(
-            &join(
-                &join(&fallback_data_dir(&info), "lsp", platform.windows()),
-                spec.server,
-                platform.windows(),
-            ),
-            &spec.folder(),
-            platform.windows(),
-        );
-        let relative = install::executable_relative(spec, &platform);
-        let executable = join(&root, &relative.to_string_lossy(), platform.windows());
+        if info.lsp_root.is_some() {
+            return serde_json::from_value(client.request(Op::LspLookup {
+                language: language.into(),
+            })?)
+            .map_err(io::Error::other);
+        }
+        let executable = managed_launcher(&info, spec)?;
         client.fs_stat(&executable).map(|stat| {
             stat.filter(|stat| stat.is_file || stat.is_symlink)
                 .map(|_| executable.clone())
         })
+    })
+}
+
+fn managed_root(info: &HostInfo) -> io::Result<String> {
+    let windows = info.os == "windows";
+    match info.lsp_root.as_deref() {
+        None => Ok(join(&fallback_data_dir(info), "lsp", windows)),
+        Some(path) if absolute_on_host(path, windows) => Ok(path.to_owned()),
+        _ => Err(io::Error::other("invalid remote LSP installation root")),
+    }
+}
+fn managed_launcher(info: &HostInfo, spec: &install::InstallSpec) -> io::Result<String> {
+    let platform = Platform::new(&info.os, &info.arch);
+    let relative = install::executable_relative(spec, &platform);
+    let folder = format!("{}/{}", spec.server, spec.folder());
+    let root = join(&managed_root(info)?, &folder, platform.windows());
+    Ok(join(&root, &relative.to_string_lossy(), platform.windows()))
+}
+
+/// A deployment has no project directory. Probe only the host's PATH and user data;
+/// a failed lookup is not permission to download a replacement.
+pub fn available_on_host(link: &HostLink, language: &str, command: &str) -> io::Result<bool> {
+    let spec = install::spec(language)
+        .ok_or_else(|| io::Error::other(t!("no installer is known for {language}", language)))?;
+    link.with(|client| {
+        let info = client.info()?;
+        let found: BTreeMap<String, String> =
+            serde_json::from_value(client.request(Op::Which {
+                names: vec![command.to_owned()],
+            })?)
+            .map_err(io::Error::other)?;
+        if found
+            .get(command)
+            .is_some_and(|path| info.os != "windows" || windows_lookup_is_launchable(command, path))
+        {
+            return Ok(true);
+        }
+        if info.lsp_root.is_some() {
+            let path: Option<String> = serde_json::from_value(client.request(Op::LspLookup {
+                language: language.into(),
+            })?)
+            .map_err(io::Error::other)?;
+            return Ok(path.is_some());
+        }
+        Ok(client
+            .fs_stat(&managed_launcher(&info, spec)?)?
+            .is_some_and(|stat| stat.is_file || stat.is_symlink))
     })
 }
 
@@ -331,6 +387,12 @@ pub fn uninstall_on_host(link: &HostLink, language: &str) -> io::Result<()> {
         .ok_or_else(|| io::Error::other(t!("no installer is known for {language}", language)))?;
     link.with_once(|client| {
         let info = client.info()?;
+        if info.lsp_root.is_some() {
+            client.request(Op::LspUninstall {
+                language: language.into(),
+            })?;
+            return Ok(());
+        }
         let data = fallback_data_dir(&info);
         let relative = format!("lsp/{}/{}", spec.server, spec.folder());
         match client.fs_remove(&data, &relative) {
@@ -338,14 +400,6 @@ pub fn uninstall_on_host(link: &HostLink, language: &str) -> io::Result<()> {
             result => result,
         }
     })
-}
-
-fn local_stage() -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "robotou-lsp-remote-{}-{}",
-        std::process::id(),
-        NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
-    ))
 }
 
 fn files_under(root: &Path) -> io::Result<Vec<(PathBuf, Vec<u8>)>> {
@@ -378,8 +432,8 @@ fn copy_old_server(
     cancel: &AtomicBool,
 ) -> Result<String, String> {
     install::verify_release(bytes, &asset.sha256).map_err(|error| error.to_string())?;
-    let local = local_stage();
-    let _ = fs::remove_dir_all(&local);
+    let private = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let local = private.path().join("unpacked");
     install::unpack_release(asset, bytes, &local).map_err(|error| error.to_string())?;
     let windows = info.os == "windows";
     let data = fallback_data_dir(info);
@@ -387,7 +441,7 @@ fn copy_old_server(
     let final_dir = join(&parent_dir, &spec.folder(), windows);
     let staging = format!(
         "{final_dir}.part-{}",
-        NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
+        request_id().map_err(|e| e.to_string())?
     );
     let result = (|| -> io::Result<()> {
         mkdir_all(host, &parent_dir, windows)?;
@@ -413,7 +467,6 @@ fn copy_old_server(
         host.make_executable(&executable, windows)?;
         host.rename(&staging, &final_dir)
     })();
-    let _ = fs::remove_dir_all(local);
     result.map_err(|error| error.to_string())?;
     Ok(final_dir)
 }
@@ -431,7 +484,11 @@ where
         .ok_or_else(|| t!("no installer is known for {language}", language))?;
     let info = host.info().map_err(|error| error.to_string())?;
     let platform = Platform::new(&info.os, &info.arch);
+    let root = managed_root(&info).map_err(|e| e.to_string())?;
     let can_install = host.can_install();
+    if !can_install && info.lsp_root.is_some() {
+        return Err("remote server cannot install into its managed root".into());
+    }
     if can_install {
         match host.install(language, None, cancel) {
             Ok(root) => return Ok(root),
@@ -471,14 +528,22 @@ where
         return copy_old_server(host, &info, spec, &asset, &bytes, cancel);
     }
     let windows = info.os == "windows";
-    let downloads = join(&fallback_data_dir(&info), "lsp/.downloads", windows);
+    let downloads = join(&root, ".downloads", windows);
     mkdir_all(host, &downloads, windows).map_err(|error| error.to_string())?;
     let name = asset.url.rsplit('/').next().unwrap_or("server.asset");
-    let source = join(&downloads, &format!("{name}.part"), windows);
+    let id = request_id().map_err(|e| e.to_string())?;
+    let source = join(&downloads, &format!("{name}-{id}.part"), windows);
     host.write(&source, &bytes)
         .map_err(|error| error.to_string())?;
-    host.install(language, Some(&source), cancel)
-        .map_err(|error| error.to_string())
+    host.install(
+        language,
+        Some(Upload {
+            path: &source,
+            nonce: &id,
+        }),
+        cancel,
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// Installs `language` on the host, using a local download and copy when the host cannot download.
@@ -488,10 +553,10 @@ pub fn install_on_host(
     cancel: &AtomicBool,
 ) -> Result<String, String> {
     install_with(&LinkedHost { link }, language, cancel, &|asset| {
-        let staging = local_stage();
+        let private = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let staging = private.path().join("release.part");
         let result = install::download_release(asset, &staging)
             .and_then(|()| fs::read(&staging).map_err(Into::into));
-        let _ = fs::remove_file(staging);
         result
             .map(|bytes| (asset.clone(), bytes))
             .map_err(|error| error.to_string())
@@ -578,6 +643,7 @@ mod tests {
                     version: String::new(),
                     tools: BTreeMap::new(),
                     now: 0,
+                    lsp_root: None,
                     data_dir: if os == "windows" { "C:\\data" } else { "/data" }.into(),
                 },
                 can,
@@ -603,9 +669,13 @@ mod tests {
         fn install(
             &self,
             _language: &str,
-            source: Option<&str>,
+            source: Option<Upload<'_>>,
             cancel: &AtomicBool,
         ) -> io::Result<String> {
+            let source = source.map(|upload| {
+                assert!(upload.path.ends_with(&format!("-{}.part", upload.nonce)));
+                upload.path
+            });
             self.installs
                 .lock()
                 .unwrap()
@@ -709,6 +779,18 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn deployment_checks_the_server_path_without_a_workspace() {
+        let server = TestServer::start();
+        let place = server.place.clone();
+        let link = HostLink::new(move || {
+            robotou_server::Client::connect(&place).map(crate::server_files::Link::client)
+        });
+        assert!(available_on_host(&link, "python", "sh").unwrap());
+        assert!(available_on_host(&link, "not-a-language", "sh").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn workspace_relative_override_is_resolved_and_launched_from_the_host_workspace() {
         use std::io::Read as _;
         use std::os::unix::fs::PermissionsExt as _;
@@ -734,6 +816,19 @@ mod tests {
         started.stdout.read_to_string(&mut output).unwrap();
 
         assert_eq!(output, format!("started in {}", workspace.path().display()));
+    }
+
+    #[test]
+    fn advertised_root_is_authoritative_on_both_platforms() {
+        let spec = install::spec("python").unwrap();
+        for (os, root) in [("windows", r"D:\Tools Here"), ("linux", "/srv/my tools")] {
+            let mut info = FakeHost::new(os, "x86_64", true, Ok(String::new())).info;
+            assert!(managed_launcher(&info, spec).unwrap().contains("data"));
+            info.lsp_root = Some(root.into());
+            assert!(managed_launcher(&info, spec).unwrap().starts_with(root));
+            info.lsp_root = Some(String::new());
+            assert!(managed_launcher(&info, spec).is_err());
+        }
     }
 
     #[test]

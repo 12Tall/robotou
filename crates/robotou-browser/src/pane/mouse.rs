@@ -18,6 +18,16 @@ pub(super) const ADDRESS_TEXT_COLUMN: u16 = 7;
 const WHEEL_LINES: isize = 3;
 
 pub(super) fn handle(p: &mut BrowserPane, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+    if p.active_tab().dropdown.is_open() {
+        let action = p.active_tab_mut().dropdown.mouse(&ev);
+        if matches!(action, robotou_core::suggest::Action::Ignored)
+            && matches!(ev.kind, MouseEventKind::Down(_))
+        {
+            p.active_tab_mut().dropdown.close();
+        }
+        p.accept_choice(action);
+        return Handled::Yes;
+    }
     if p.address.is_some() {
         match p.address_suggestions.mouse(&ev) {
             robotou_core::suggest::Action::Accept(candidate) => {

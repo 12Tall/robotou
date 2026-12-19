@@ -729,9 +729,14 @@ impl Pane for SessionsPane {
         if self.cursor.handle_key(&key, count) {
             return Handled::Yes;
         }
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        if robotou_core::keymap::control(&key, 'c') {
+            return self.on_job('c', ctx);
+        }
+        let find = robotou_core::keymap::control(&key, 'f');
+        if !find
+            && key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
             return Handled::No;
         }
@@ -753,7 +758,7 @@ impl Pane for SessionsPane {
                 }
                 self.cursor.selected = (self.cursor.selected + 1).min(count.saturating_sub(1));
             }
-            KeyCode::Char('x') | KeyCode::Delete if !self.marks.is_empty() => {
+            KeyCode::Char('x') if !self.marks.is_empty() => {
                 let items = self.marked_items();
                 let keys = self.marked_keys();
                 self.confirm = Some(Confirm::Many {
@@ -762,7 +767,7 @@ impl Pane for SessionsPane {
                     items,
                 });
             }
-            KeyCode::Char('x') | KeyCode::Delete => match self.selected() {
+            KeyCode::Char('x') => match self.selected() {
                 Some(Item::Session(row)) => self.confirm = Some(Confirm::Session(row)),
                 Some(Item::Job(job)) if job.running => self.confirm = Some(Confirm::Job(job)),
                 Some(Item::Job(job)) => {
@@ -773,7 +778,7 @@ impl Pane for SessionsPane {
                 )),
                 None => {}
             },
-            KeyCode::Char('/') => {
+            _ if find => {
                 self.filtering = true;
                 self.cursor.selected = 0;
             }
@@ -804,17 +809,17 @@ impl Pane for SessionsPane {
                     "R restarts a language server: choose one under Attached",
                 )),
             },
-            KeyCode::Char('n') => match self.selected() {
+            KeyCode::F(2) => match self.selected() {
                 Some(Item::Job(job)) => ctx.run(
                     "cmdline.prefill",
                     vec!["sessions rename".into(), job.id, String::new()],
                 ),
                 _ => ctx.notify(tr("that is for a job: choose one under Jobs on the host")),
             },
-            KeyCode::Char(c @ ('i' | 'a' | 'c' | 'f')) => return self.on_job(c, ctx),
+            KeyCode::Char(c @ ('i' | 'a' | 'f')) => return self.on_job(c, ctx),
             KeyCode::Char('F') => ctx.run("sessions.job_forget", vec!["--finished".into()]),
             KeyCode::Char('o') => ctx.run("sessions.others", Vec::new()),
-            KeyCode::Char('r') => ctx.run("sessions.refresh", Vec::new()),
+            KeyCode::F(5) => ctx.run("sessions.refresh", Vec::new()),
             _ => return Handled::No,
         }
         Handled::Yes
@@ -833,8 +838,8 @@ impl Pane for SessionsPane {
                     menu.push(menu_item("f", "forget", "list.key_f"));
                 }
                 menu.push(menu_item("a", "run again", "list.key_a"));
-                menu.push(menu_item("n", "rename…", "list.key_n"));
-                menu.push(menu_item("c", "copy command", "list.key_c"));
+                menu.push(menu_item("F2", "rename…", "list.key_n"));
+                menu.push(menu_item("Ctrl+C", "copy command", "list.key_c"));
             }
             Some(Item::Session(_)) => {
                 menu.push(menu_item("i", "interrupt (Ctrl+C)", "list.key_i"));
@@ -844,11 +849,11 @@ impl Pane for SessionsPane {
                 if row.restart.is_some() {
                     menu.push(menu_item("R", "restart", "list.key_R"));
                 }
-                menu.push(menu_item("c", "copy", "list.key_c"));
+                menu.push(menu_item("Ctrl+C", "copy", "list.key_c"));
             }
             None => {}
         }
-        menu.push(menu_item("/", "filter…", "list.key_/"));
+        menu.push(menu_item("Ctrl+F", "filter…", "list.key_/"));
         menu.push(menu_item("s", "sort jobs", "list.key_s"));
         menu.push(menu_item(
             "F",
@@ -856,12 +861,21 @@ impl Pane for SessionsPane {
             "list.key_F",
         ));
         menu.push(menu_item("w", "other workspaces' jobs", "list.key_o"));
-        menu.push(menu_item("r", "refresh", "sessions.refresh"));
+        menu.push(menu_item("F5", "refresh", "sessions.refresh"));
         menu
     }
 
     fn run_command(&mut self, id: &str, _args: &[String], ctx: &mut Ctx) -> bool {
+        if matches!(id, "list.key_/" | "list.key_c") {
+            let letter = if id == "list.key_/" { 'f' } else { 'c' };
+            self.handle_key(
+                KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL),
+                ctx,
+            );
+            return true;
+        }
         let key = match id {
+            "list.key_n" => KeyCode::F(2),
             OPEN => KeyCode::Enter,
             "list.end" => KeyCode::Char('x'),
             _ => match id.strip_prefix("list.key_").and_then(|k| k.chars().next()) {
@@ -993,19 +1007,21 @@ impl Pane for SessionsPane {
                 ("x", "end…"),
                 ("i", "interrupt"),
                 ("d", "detach others"),
-                ("/", "filter"),
-                ("r", "refresh"),
+                ("Ctrl+F", "filter"),
+                ("F5", "refresh"),
             ],
-            (None, Some(Item::Attached(_))) => &[("R", "restart"), ("c", "copy"), ("/", "filter")],
+            (None, Some(Item::Attached(_))) => {
+                &[("R", "restart"), ("Ctrl+C", "copy"), ("Ctrl+F", "filter")]
+            }
             (None, Some(Item::Job(job))) if job.running => &[
                 ("Space", "mark"),
                 ("Enter", "output"),
                 ("x", "end…"),
                 ("i", "interrupt"),
                 ("a", "run again"),
-                ("n", "rename"),
+                ("F2", "rename"),
                 ("s", "sort"),
-                ("/", "filter"),
+                ("Ctrl+F", "filter"),
                 ("o", "all workspaces"),
             ],
             (None, Some(Item::Job(_))) => &[
@@ -1014,14 +1030,14 @@ impl Pane for SessionsPane {
                 ("a", "run again"),
                 ("f", "forget"),
                 ("F", "forget finished"),
-                ("n", "rename"),
+                ("F2", "rename"),
                 ("s", "sort"),
-                ("/", "filter"),
+                ("Ctrl+F", "filter"),
             ],
             _ => &[
                 ("Enter", "show"),
                 ("x", "end…"),
-                ("r", "refresh"),
+                ("F5", "refresh"),
                 ("↑↓", "move"),
             ],
         };
@@ -1253,7 +1269,10 @@ mod tests {
             ]
         );
         // Its command is copied.
-        pane.handle_key(key(KeyCode::Char('c')), &mut ctx);
+        pane.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut ctx,
+        );
         assert_eq!(pane.clipboard.get().as_deref(), Some("make j1"));
     }
 
@@ -1409,10 +1428,7 @@ mod tests {
             .merge_toml("[[bind]]\nkey='ctrl+y'\ncommand='palette.open'")
             .unwrap();
 
-        app.handle_key(KeyEvent::new(
-            KeyCode::Char('a'),
-            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-        ));
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT));
         assert!(matches!(app.mode, crate::modes::Mode::Palette(_)));
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
@@ -1473,10 +1489,13 @@ mod tests {
     }
 
     #[test]
-    fn typing_after_a_slash_filters_every_group_and_esc_clears_it() {
+    fn typing_after_ctrl_f_filters_every_group_and_esc_clears_it() {
         let mut pane = with_jobs();
         let mut ctx = Ctx::new();
-        pane.handle_key(key(KeyCode::Char('/')), &mut ctx);
+        pane.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            &mut ctx,
+        );
         for c in "J2".chars() {
             pane.handle_key(key(KeyCode::Char(c)), &mut ctx);
         }
@@ -1530,7 +1549,7 @@ mod tests {
         pane.handle_key(key(KeyCode::Char('i')), &mut ctx);
         pane.handle_key(key(KeyCode::Char('d')), &mut ctx);
         pane.cursor.selected = 2;
-        pane.handle_key(key(KeyCode::Char('n')), &mut ctx);
+        pane.handle_key(key(KeyCode::F(2)), &mut ctx);
         pane.cursor.selected = 4;
         pane.handle_key(key(KeyCode::Char('R')), &mut ctx);
         let session = || vec!["local".to_string(), "robotou-12345678-1".to_string()];

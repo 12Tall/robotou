@@ -253,7 +253,7 @@ get it), also in the settings form.
 2. UX-9.6b: the top row and the menus.
 3. UX-9.6c: the hint row, its learning and `[ui] hints`.
 
-Each with snapshots at 80, 120 and 200 columns, click tests on every item, zh-CN and ja.
+Each with snapshots at 80, 120 and 200 columns, click tests on every item, English and zh-CN.
 
 ## Order of work and checks
 
@@ -267,7 +267,7 @@ Each with snapshots at 80, 120 and 200 columns, click tests on every item, zh-CN
    pane. Tests on hit maps with synthetic mouse events and a fake clock.
 4. **UX-9.4b panels**, one PR per two or three panels, in the order: files, editor (including
    completion as you type), terminal, git, SQL, agent, the list panes, the rest.
-5. docs/usage.md rewritten for each step; zh-CN and ja for every new text.
+5. docs/usage.md rewritten for each step; zh-CN for every new text.
 
 Saved sessions, user keymaps (`[[bind]]`) and config files keep working: `cmdline.open` and
 `menu.open` still open the palette on actions, so a user binding to them keeps doing something

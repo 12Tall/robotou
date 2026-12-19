@@ -258,7 +258,7 @@ pub fn english(app: &App) -> (Vec<Hint>, usize) {
     hints.retain(|hint| !known(hint, KNOWN));
     let palette = match app.chord_of("palette.open") {
         key if !key.is_empty() => key,
-        _ => "Ctrl+Shift+A".to_string(),
+        _ => "Alt+A".to_string(),
     };
     let esc_hint = app
         .panes
@@ -277,7 +277,7 @@ pub fn english(app: &App) -> (Vec<Hint>, usize) {
         if app.focused_kind() == PaneKind::Terminal {
             let leave = match app.chord_of("panel.toggle_terminal") {
                 key if !key.is_empty() => key,
-                _ => "Alt+F12".to_string(),
+                _ => "Alt+4".to_string(),
             };
             global.push(Hint::command(
                 leave,
@@ -290,7 +290,7 @@ pub fn english(app: &App) -> (Vec<Hint>, usize) {
     } else {
         let search = match app.chord_of("goto.file") {
             key if !key.is_empty() => key,
-            _ => "Ctrl+Shift+N".to_string(),
+            _ => "Alt+N".to_string(),
         };
         vec![
             Hint::command(search, "search", "goto.file"),

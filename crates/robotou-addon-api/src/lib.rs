@@ -231,6 +231,11 @@ pub enum CommandTarget {
         web_first: bool,
         toggle: bool,
     },
+    /// A pane shortcut or context action sent to the launcher's owning panel.
+    /// Not a global palette command and never invoked by opening the launcher.
+    PanelAction {
+        launcher: LauncherId,
+    },
     MainView {
         launcher: LauncherId,
         command: &'static str,
@@ -339,7 +344,7 @@ pub struct DisableTicket {
 /// Lifecycle of one registered implementation. Calls are serialized by the composition root.
 ///
 /// `prepare_disable` may pause new work. A cancelled preparation is followed by `resume_disable`.
-/// A committed disable is always `lock` → `revoke` → `shutdown`: `lock` must synchronously stop
+/// A committed disable is `lock_for_disable` → `revoke` → `shutdown`: the lock must synchronously stop
 /// admission and clear private plaintext, `revoke` invalidates externally held capabilities, and
 /// `shutdown` joins workers/releases resources. `lock_all` performs `lock` → `revoke` without
 /// shutting the implementation down.
@@ -359,6 +364,11 @@ pub trait AddonLifecycle: Send + Sync {
     }
     fn resume_disable(&self) {}
     fn lock(&self) {}
+    /// Lock only this implementation during disable. By default use the global
+    /// lock behavior. Shared services can keep unrelated add-ons running.
+    fn lock_for_disable(&self) {
+        self.lock();
+    }
     fn revoke(&self) {}
     fn shutdown(&self) {}
 }
@@ -624,7 +634,7 @@ impl Registry {
         {
             return Err(RegistryError::StaleDisable(ticket.addon));
         }
-        entry.registration.lifecycle.lock();
+        entry.registration.lifecycle.lock_for_disable();
         entry.registration.lifecycle.revoke();
         entry.registration.lifecycle.shutdown();
         entry.state.enabled = false;

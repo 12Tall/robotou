@@ -231,6 +231,18 @@ fn mailboxes(list: Option<AddressList>) -> Vec<Mailbox> {
     .unwrap_or_default()
 }
 
+/// Use only top-level envelope headers, even when opening a full message.
+pub(crate) fn contact_headers(raw: &[u8]) -> Vec<Mailbox> {
+    let Some(m) = MessageParser::default().parse_headers(raw) else {
+        return vec![];
+    };
+    [m.from(), m.reply_to(), m.to(), m.cc()]
+        .into_iter()
+        .flat_map(mailboxes)
+        .take(64)
+        .collect()
+}
+
 /// Reads a whole message (RFC 5322 bytes).
 pub fn parse(raw: &[u8]) -> Message {
     let Some(m) = MessageParser::default().parse(raw) else {
@@ -369,7 +381,19 @@ pub(crate) fn summary_with_date_fallback(
                 .map(|b| b.short().to_string())
                 .unwrap_or_default(),
             m.subject().unwrap_or_default().to_string(),
-            m.date().map(|d| d.to_timestamp()).unwrap_or(date_fallback),
+            m.date()
+                .filter(|d| {
+                    // The parser checks day <= 31, but to_timestamp normalizes e.g. 31 Feb.
+                    d.is_valid()
+                        && chrono::NaiveDate::from_ymd_opt(
+                            d.year.into(),
+                            d.month.into(),
+                            d.day.into(),
+                        )
+                        .is_some()
+                })
+                .map(|d| d.to_timestamp())
+                .unwrap_or(date_fallback),
             m.message_id().map(str::to_string),
             m.in_reply_to()
                 .and_then(|l| l.iter().next())
@@ -609,6 +633,27 @@ mod tests {
         assert_eq!(parsed.preview.state, PreviewState::Unavailable);
         let json = serde_json::to_value(&parsed).unwrap();
         assert_eq!(json["preview"]["state"], "unavailable");
+    }
+
+    #[test]
+    fn invalid_sent_dates_fall_back_without_normalizing_impossible_days() {
+        let read = |value: &str| {
+            let header = format!("Date: {value}\r\n\r\n");
+            summary_with_date_fallback(1, header.as_bytes(), &[], 0, 42).date
+        };
+        for value in [
+            "31 Feb 2026 12:00:00 +0000",
+            "29 Feb 2025 12:00:00 +0000",
+            "31 Apr 2026 12:00:00 +0000",
+            "00 Dec 2026 12:00:00 +0000",
+            "01 Dec 2026 25:00:00 +0000",
+            "not a date",
+        ] {
+            assert_eq!(read(value), 42, "{value}");
+        }
+        assert_eq!(read("29 Feb 2024 00:00:00 +0000"), 1_709_164_800);
+        assert_eq!(read("01 Jan 1970 01:00:00 +0100"), 0);
+        assert_eq!(read("31 Dec 1969 23:59:59 +0000"), -1);
     }
 
     #[test]

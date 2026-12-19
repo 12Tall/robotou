@@ -124,7 +124,8 @@ pub fn restore() {
     // bytes) may not produce another poll event, but the shell would read it.
     #[cfg(unix)]
     let _ = rustix::termios::tcflush(io::stdin(), rustix::termios::QueueSelector::IFlush);
-    let _ = execute!(out, LeaveAlternateScreen);
+    // A resident client relays cursor changes made by the owner, not its own backend.
+    let _ = execute!(out, ratatui::crossterm::cursor::Show, LeaveAlternateScreen);
     let _ = disable_raw_mode();
 }
 

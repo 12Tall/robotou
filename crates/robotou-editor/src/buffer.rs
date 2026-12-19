@@ -514,6 +514,15 @@ impl Buffer {
         }
     }
 
+    /// An unsaved recovery copy, including when the edit deleted all text. No disk
+    /// version is adopted: ordinary Save must refuse any pre-existing destination.
+    pub(crate) fn recovered(path: PathBuf, text: &str, cursor: Pos) -> Self {
+        let mut buf = Self::from_text(Some(path), text);
+        buf.cursor = buf.clamp(cursor);
+        buf.touch();
+        buf
+    }
+
     /// Reads a file. Refuses files over [`MAX_FILE_BYTES`] and files that are not UTF-8.
     pub fn open(path: &Path) -> Result<Buffer, OpenError> {
         let (text, version) = read_file(path)?;
@@ -546,11 +555,22 @@ impl Buffer {
     }
 
     fn save_with_base(&mut self, base: WriteBase) -> Result<(), SaveError> {
+        self.write_to(base, None)
+    }
+
+    /// Adopt the filename only after exclusive creation succeeded. A conflict or
+    /// I/O failure leaves an untitled buffer, its dirty state and undo history intact.
+    pub(crate) fn save_untitled(&mut self, path: PathBuf) -> Result<(), SaveError> {
+        debug_assert!(self.path.is_none());
+        self.write_to(WriteBase::New, Some(path))
+    }
+
+    fn write_to(&mut self, base: WriteBase, new_path: Option<PathBuf>) -> Result<(), SaveError> {
         let refused = |why| Err(SaveError::Io(io::Error::other(why)));
         if self.read_only {
             return refused(t!("read-only buffer cannot be saved"));
         }
-        let Some(path) = &self.path else {
+        let Some(path) = new_path.as_ref().or(self.path.as_ref()) else {
             return refused(t!("untitled buffer has no file name"));
         };
         let data = self.rope.to_string().into_bytes();
@@ -562,6 +582,9 @@ impl Buffer {
                 self.on_disk = Some(version);
                 if was_dirty {
                     self.notify_dirty(false);
+                }
+                if let Some(path) = new_path {
+                    self.set_path(path);
                 }
                 Ok(())
             }
@@ -602,7 +625,7 @@ impl Buffer {
     }
 
     /// Stable identity of this open buffer, independent of its current path or tab position.
-    pub(crate) fn identity(&self) -> u64 {
+    pub fn identity(&self) -> u64 {
         self.identity
     }
 

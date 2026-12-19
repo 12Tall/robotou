@@ -228,6 +228,11 @@ impl EditorPane {
         }
     }
 
+    /// Open a writable recovery copy without reading or creating its destination.
+    pub fn open_recovered(&mut self, path: PathBuf, text: &str, cursor: (usize, usize)) {
+        self.insert_after_active(Buffer::recovered(path, text, cursor));
+    }
+
     /// Opens a read-only buffer (a diff or other generated text) as a new sub-tab. `language`
     /// is an extension such as `diff` for highlighting.
     pub fn open_scratch(&mut self, title: &str, text: &str, language: Option<&str>) {
@@ -624,6 +629,47 @@ impl EditorPane {
         &self.buffers
     }
 
+    /// Only ordinary editor tabs can be backed up. Embedded editors (SQL, settings,
+    /// peer views) and generated text have separate owners. The host must map
+    /// opted-in remote copies to the active workspace's real relative paths.
+    pub fn checkpoint_buffers(&self, include_remote: bool) -> impl Iterator<Item = &Buffer> {
+        self.buffers.iter().filter(move |buf| {
+            !self.embedded
+                && buf.dirty()
+                && (include_remote || !buf.remote_copy)
+                && !buf.read_only
+                && buf.title.is_none()
+        })
+    }
+
+    /// Active ordinary untitled tab, never an embedding pane's pathless draft.
+    pub fn untitled_tab(&self) -> Option<&Buffer> {
+        self.active_buffer().filter(|buf| {
+            !self.embedded
+                && buf.path.is_none()
+                && buf.title.is_none()
+                && !buf.remote_copy
+                && !buf.read_only
+        })
+    }
+
+    /// First save of an untitled tab; the host checks the workspace and reserves the path.
+    pub fn save_untitled(&mut self, path: PathBuf, ctx: &mut Ctx) -> Result<(), String> {
+        if self.untitled_tab().is_none() {
+            return Err(t!("Select an untitled editor tab first."));
+        }
+        self.buffers[self.active]
+            .save_untitled(path.clone())
+            .map_err(|err| match err {
+                buffer::SaveError::Conflict(_) => t!("File already exists"),
+                buffer::SaveError::Io(err) => t!("save failed: {err}", err),
+            })?;
+        self.request_marks(&path);
+        ctx.notify(t!("saved {path}", path = path.display()));
+        ctx.file_saved(path);
+        Ok(())
+    }
+
     /// `name  Ln 3, Col 7` for the active buffer; empty when nothing is open.
     pub fn cursor_info(&self) -> String {
         match self.active_buffer() {
@@ -702,6 +748,10 @@ impl EditorPane {
         }
         if self.active_read_only() {
             ctx.notify(t!("read-only: cannot save"));
+            return;
+        }
+        if !over && self.untitled_tab().is_some() {
+            ctx.run("editor.save_new", vec![]);
             return;
         }
         // The servers must see the text that is written, so the pending edits go first.
@@ -1564,8 +1614,8 @@ impl Pane for EditorPane {
             ("n", "next matching cursor", "editor.cursor_next_match"),
             ("o", "remove last cursor", "editor.cursor_remove_last"),
             ("p", "all matching cursors", "editor.cursor_all_matches"),
-            ("u", "undo", "editor.undo"),
-            ("r", "redo", "editor.redo"),
+            ("Ctrl+Z", "undo", "editor.undo"),
+            ("Ctrl+Shift+Z", "redo", "editor.redo"),
             ("i", "find", "editor.find"),
             ("x", "replace", "editor.replace"),
             ("m", "go to line", "editor.goto_line"),
@@ -1585,18 +1635,18 @@ impl Pane for EditorPane {
             return Vec::new();
         }
         [
-            ("t", "cut", "editor.cut"),
-            ("c", "copy", "editor.copy"),
-            ("p", "paste", "editor.paste"),
-            ("a", "select all", "editor.select_all"),
+            ("Ctrl+X", "cut", "editor.cut"),
+            ("Ctrl+C", "copy", "editor.copy"),
+            ("Ctrl+V", "paste", "editor.paste"),
+            ("Ctrl+A", "select all", "editor.select_all"),
             ("d", "go to definition", "lsp.goto_definition"),
             ("y", "usages", "lsp.references"),
-            ("n", "rename symbol", "lsp.rename"),
+            ("F2", "rename symbol", "lsp.rename"),
             ("q", "quick fix", "lsp.code_action"),
             ("f", "format", "lsp.format"),
             ("m", "toggle comment", "editor.toggle_comment"),
-            ("u", "undo", "editor.undo"),
-            ("r", "redo", "editor.redo"),
+            ("Ctrl+Z", "undo", "editor.undo"),
+            ("Ctrl+Shift+Z", "redo", "editor.redo"),
         ]
         .into_iter()
         .map(|(key, label, command)| MenuItem {
@@ -2134,6 +2184,64 @@ mod tests {
         pane.active_buffer()
             .map(|b| b.rope.to_string())
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn untitled_checkpoint_excludes_embedded_generated_clean_and_remote_tabs() {
+        let mut editor = EditorPane::new();
+        editor.handle_event(&PaneEvent::NewSubTab, &mut Ctx::new());
+        assert_eq!(editor.checkpoint_buffers(false).count(), 0);
+        editor.insert_text("note");
+        let id = editor.active_buffer().unwrap().identity();
+        editor.with_buf(Buffer::select_all);
+        editor.with_buf(Buffer::backspace);
+        assert_eq!(text_of(&editor), "");
+        editor.open_scratch("diff", "generated", None);
+        let mut remote = Buffer::untitled();
+        remote.remote_copy = true;
+        remote.insert_text("remote");
+        editor.insert_after_active(remote);
+        assert_eq!(editor.checkpoint_buffers(true).count(), 2);
+        assert_eq!(
+            editor
+                .checkpoint_buffers(false)
+                .map(Buffer::identity)
+                .collect::<Vec<_>>(),
+            vec![id]
+        );
+        let mut embedded = EditorPane::draft("SQL", "secret");
+        embedded.insert_text("hidden");
+        assert!(embedded.active_buffer().unwrap().dirty());
+        assert!(embedded.untitled_tab().is_none());
+        assert_eq!(embedded.checkpoint_buffers(true).count(), 0);
+    }
+
+    #[test]
+    fn untitled_first_save_refuses_a_race_then_preserves_undo_and_conflict_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.txt");
+        let mut pane = EditorPane::new();
+        pane.handle_event(&PaneEvent::NewSubTab, &mut Ctx::new());
+        pane.insert_text("draft");
+        let id = pane.untitled_tab().unwrap().identity();
+        std::fs::write(&path, "occupied").unwrap();
+        let mut ctx = Ctx::new();
+        assert!(pane.save_untitled(path.clone(), &mut ctx).is_err());
+        assert!(ctx.take_requests().is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "occupied");
+        assert!(pane.untitled_tab().unwrap().dirty());
+        std::fs::remove_file(&path).unwrap();
+        pane.save_untitled(path.clone(), &mut ctx).unwrap();
+        assert_eq!(pane.active_buffer().unwrap().identity(), id);
+        assert!(!pane.active_buffer().unwrap().dirty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "draft");
+        press(&mut pane, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(text_of(&pane), "");
+        assert!(pane.active_buffer().unwrap().dirty());
+        std::fs::write(&path, "external").unwrap();
+        press(&mut pane, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "external");
+        assert!(pane.active_buffer().unwrap().dirty());
     }
 
     #[test]

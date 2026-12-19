@@ -38,8 +38,9 @@ pub use history::HistoryPane;
 #[cfg(any(test, feature = "testing"))]
 pub use repo::{git_available, LocalGit};
 pub use repo::{
-    line_marks_for, local_host, parse_hunks, parse_log, parse_porcelain, use_local_host,
-    use_marks_host, Change, Commit, GitHost, GitOutput, GitRepo, LineMark, MarkKind,
+    line_marks_for, local_host, parse_hunks, parse_log, parse_porcelain, register_marks_host,
+    use_local_host, use_marks_host, Change, Commit, GitHost, GitOutput, GitRepo, LineMark,
+    MarkKind,
 };
 pub use view::relative_time;
 pub use worker::{BatchWrite, GitJob, GitResult, GitWorker};
@@ -1080,10 +1081,6 @@ impl Pane for GitPane {
                     ctx.run("cmdline.prefill", vec!["git commit ".into()]);
                     return Handled::Yes;
                 }
-                if alt {
-                    self.push(ctx);
-                    return Handled::Yes;
-                }
             }
         }
         if self.sub == SubTab::Changes && ctrl && key.code == KeyCode::Char('a') {
@@ -1140,7 +1137,7 @@ impl Pane for GitPane {
             }
             KeyCode::Char('i') if self.sub == SubTab::Changes => self.toggle_stage(ctx),
             KeyCode::Char('v') => self.toggle_flat(),
-            KeyCode::Char('r') | KeyCode::F(5) => {
+            KeyCode::F(5) => {
                 self.refresh_pending = false;
                 self.refresh();
             }
@@ -1209,14 +1206,14 @@ impl Pane for GitPane {
 
     fn menu(&self) -> Vec<MenuItem> {
         [
-            ("c", "commit", "git.commit_prompt"),
-            ("u", "push", "git.push"),
-            ("r", "refresh", "git.refresh"),
+            ("Ctrl+K", "commit", "git.commit_prompt"),
+            ("Ctrl+Shift+K", "push", "git.push"),
+            ("F5", "refresh", "git.refresh"),
             ("d", "diff", "git.diff"),
             ("i", "stage / unstage", "git.toggle_stage"),
-            ("x", "tree / flat", "git.toggle_tree"),
-            ("o", "open the file (F4)", "git.open_file"),
-            ("b", "discard changes… (Delete)", "git.discard"),
+            ("v", "tree / flat", "git.toggle_tree"),
+            ("F4", "open the file (F4)", "git.open_file"),
+            ("Delete", "discard changes… (Delete)", "git.discard"),
         ]
         .into_iter()
         .map(|(key, label, command)| MenuItem {

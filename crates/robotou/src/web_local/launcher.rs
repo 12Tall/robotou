@@ -1,6 +1,4 @@
 use std::path::Path;
-#[cfg(target_os = "windows")]
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, OnceLock};
 use std::thread;
@@ -229,12 +227,12 @@ fn find_binary_on_path(name: &str) -> Option<String> {
     }
 
     #[cfg(target_os = "windows")]
-    for extra in windows_browser_paths(name) {
-        if PathBuf::from(&extra).is_file() {
-            return Some(extra);
-        }
+    {
+        windows_browser_paths(name)
+            .into_iter()
+            .find(|extra| Path::new(extra).is_file())
     }
-
+    #[cfg(not(target_os = "windows"))]
     None
 }
 
@@ -265,17 +263,14 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
-    if !metadata.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        metadata.permissions().mode() & 0o111 != 0
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        metadata.is_file()
     }
 }
 

@@ -532,6 +532,8 @@ pub struct MockMessage {
 /// One mailbox inside [`MockImapState`].
 #[derive(Debug, Clone)]
 pub struct MockFolder {
+    pub permanent_flags: Option<String>,
+    pub reject_keywords: bool,
     pub name: String,
     pub attributes: Vec<String>,
     pub uid_validity: u32,
@@ -543,6 +545,8 @@ impl MockFolder {
     pub fn new(name: impl Into<String>, attributes: &[&str], uid_validity: u32) -> Self {
         Self {
             name: name.into(),
+            permanent_flags: None,
+            reject_keywords: false,
             attributes: attributes.iter().map(|s| (*s).to_string()).collect(),
             uid_validity,
             next_uid: 1,
@@ -900,6 +904,28 @@ fn dispatch_stateful(
             false,
         );
     }
+    if upper.starts_with("STATUS ") {
+        let (name, _) = parse_imap_atom_or_quoted(command[7..].trim());
+        let Some(folder) = state.folder(&name) else {
+            return (vec![], "NO no such mailbox".into(), false);
+        };
+        let unread = folder
+            .messages
+            .iter()
+            .filter(|m| !m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen")))
+            .count();
+        return (
+            vec![format!(
+                "* STATUS \"{}\" (MESSAGES {} UIDVALIDITY {} UNSEEN {unread})",
+                escape_imap(&folder.name),
+                folder.messages.len(),
+                folder.uid_validity
+            )
+            .into_bytes()],
+            "OK STATUS completed".into(),
+            false,
+        );
+    }
     if upper.starts_with("LIST ") {
         let lines = state
             .folders
@@ -922,10 +948,13 @@ fn dispatch_stateful(
             return (vec![], format!("NO no such mailbox {name}"), false);
         };
         *selected = Some(folder.name.clone());
-        let lines = vec![
+        let mut lines = vec![
             format!("* {} EXISTS", folder.messages.len()).into_bytes(),
             format!("* OK [UIDVALIDITY {}] ok", folder.uid_validity).into_bytes(),
         ];
+        if let Some(flags) = &folder.permanent_flags {
+            lines.push(format!("* OK [PERMANENTFLAGS ({flags})] ok").into_bytes());
+        }
         return (lines, "OK [READ-WRITE] SELECT completed".into(), false);
     }
     if upper.starts_with("CREATE ") {
@@ -1037,20 +1066,21 @@ fn dispatch_stateful(
             .filter(|m| exprs.iter().all(|e| eval_search_key(e, m)))
             .map(|m| {
                 let header = split_header(&m.raw);
-                let sent_date = message::summary(m.uid, header, &[], m.raw.len() as u32).date;
-                (
-                    if sent_date == 0 {
-                        m.internal_date
-                    } else {
-                        sent_date
-                    },
+                let summary = message::summary_with_date_fallback(
                     m.uid,
-                )
+                    header,
+                    &[],
+                    m.raw.len() as u32,
+                    m.internal_date,
+                );
+                (summary.date, m.uid)
             })
             .collect();
-        matched.sort_by_key(|&(date, uid)| (date, uid));
+        // Stable sorting keeps mailbox sequence order for equal dates, even in reverse.
         if sort.to_ascii_uppercase().contains("REVERSE DATE") {
-            matched.reverse();
+            matched.sort_by_key(|&(date, _)| std::cmp::Reverse(date));
+        } else {
+            matched.sort_by_key(|&(date, _)| date);
         }
         let ids: Vec<String> = matched
             .into_iter()
@@ -1189,6 +1219,9 @@ fn dispatch_stateful(
         } else {
             folder.messages.len() as u32
         };
+        if folder.reject_keywords && action.contains('$') {
+            return (vec![], "NO keywords disabled".into(), false);
+        }
         let action_trim = action.trim();
         let mode = if action_trim.starts_with('+') {
             '+'
@@ -1528,12 +1561,33 @@ pub fn fake_smtp_server_with_data_ack(
     accept: bool,
     acknowledge_data: bool,
 ) -> FakeSmtpServer {
+    let behavior = if acknowledge_data {
+        SmtpBehavior::Accept
+    } else {
+        SmtpBehavior::DropAfterData
+    };
+    scripted_smtp(auth, accept, behavior)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SmtpBehavior {
+    Accept,
+    #[cfg(test)]
+    DropOnRecipient,
+    DropAfterData,
+}
+
+pub(crate) fn scripted_smtp(
+    auth: &'static str,
+    accept: bool,
+    behavior: SmtpBehavior,
+) -> FakeSmtpServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let log = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&log);
     let runtime = ServerRuntime::spawn(listener, move |stream, cancellation| {
-        serve_fake_smtp_connection(stream, &seen, auth, accept, acknowledge_data, &cancellation);
+        serve_fake_smtp_connection(stream, &seen, auth, accept, behavior, &cancellation);
     });
     FakeSmtpServer {
         server: Server::new("127.0.0.1", port, Security::Plain),
@@ -1569,7 +1623,7 @@ fn serve_fake_smtp_connection(
     seen: &Mutex<Vec<String>>,
     auth: &str,
     accept: bool,
-    acknowledge_data: bool,
+    behavior: SmtpBehavior,
     cancellation: &TestCancellation,
 ) {
     let Ok(mut w) = s.try_clone() else { return };
@@ -1589,7 +1643,7 @@ fn serve_fake_smtp_connection(
         seen.lock().unwrap().push(line.clone());
         if in_data {
             if line == "." {
-                if !acknowledge_data {
+                if matches!(behavior, SmtpBehavior::DropAfterData) {
                     return;
                 }
                 in_data = false;
@@ -1614,6 +1668,10 @@ fn serve_fake_smtp_connection(
             continue;
         }
         let upper = line.to_ascii_uppercase();
+        #[cfg(test)]
+        if upper.starts_with("RCPT TO:") && matches!(behavior, SmtpBehavior::DropOnRecipient) {
+            return;
+        }
         if upper.starts_with("EHLO") {
             if !say("250-fake") || !say("250-SIZE 1000000") || !say(&format!("250 AUTH {auth}")) {
                 return;

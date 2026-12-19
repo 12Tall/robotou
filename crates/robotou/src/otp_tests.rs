@@ -6,7 +6,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, 
 use robotou_core::{Ctx, Pane};
 use robotou_otp::{Cost, Keyring};
 
-use crate::panes::otp::OtpPane;
+use robotou_otp_addon::tui::OtpPane;
 
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent {

@@ -331,6 +331,7 @@ impl BrowserPane {
 
     /// Loads `req` into tab `i`: `about:` pages at once, everything else on a worker thread.
     fn load(&mut self, i: usize, req: FetchRequest) {
+        self.tabs[i].dropdown.close();
         if req.url.scheme() == "about" {
             let name = req.url.path().to_string();
             let html = about::page(&name, &self.settings.search_url, &self.history_pairs());
@@ -395,6 +396,7 @@ impl BrowserPane {
         }
         tab.current_mut().title = title.clone();
         tab.doc_width = width;
+        tab.dropdown.close();
         tab.doc = Some(doc);
         tab.raw = Some(raw);
         tab.content.changed();
@@ -899,11 +901,11 @@ impl Pane for BrowserPane {
 
     fn menu(&self) -> Vec<MenuItem> {
         [
-            ("c", "new page tab", "browser.new_tab"),
-            ("x", "close page tab", "subtab.close"),
+            ("Alt+T", "new page tab", "browser.new_tab"),
+            ("Alt+W", "close page tab", "subtab.close"),
             ("b", "back", "browser.back"),
-            ("r", "reload", "browser.reload"),
-            ("y", "copy URL", "browser.copy_url"),
+            ("F5", "reload", "browser.reload"),
+            ("Ctrl+C", "copy URL", "browser.copy_url"),
             ("u", "home", "browser.home"),
             ("i", "send page to agent", "browser.send_page"),
         ]
@@ -923,8 +925,8 @@ impl Pane for BrowserPane {
             ("Tab", "select"),
             ("Enter", "follow"),
             ("b", "back"),
-            ("/", "find"),
-            ("t", "new tab"),
+            ("Ctrl+F", "find"),
+            ("Alt+T", "new tab"),
         ]
         .into_iter()
         .map(|(key, label)| (key.to_string(), label.to_string()))
@@ -977,7 +979,8 @@ impl Pane for BrowserPane {
     }
 
     fn wants_esc(&self) -> bool {
-        self.address.is_some()
+        self.active_tab().dropdown.is_open()
+            || self.address.is_some()
             || self.hints.is_some()
             || !self.pending.is_empty()
             || self.active_tab().field_edit.is_some()

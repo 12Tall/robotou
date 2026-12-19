@@ -62,7 +62,7 @@ lists the editor's files and the stack's other panes alike (`main.rs × │ app.
 2. UX-10.2: the db panel and SQL consoles in stacks; the `sql` tab goes.
 3. UX-10.3: the mail panel, folder and message tabs; the `mail` tab goes.
 4. UX-10.4: session migration (a saved `sql` tab's consoles and a `mail` tab open as panels and
-   tabs), usage.md, zh-CN and ja.
+   tabs), usage.md and zh-CN.
 
 Each with tests at the app level (keys, clicks, sessions) and screen snapshots at 100 and 200
 columns.

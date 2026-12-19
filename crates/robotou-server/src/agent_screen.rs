@@ -4,12 +4,17 @@
 
 use vt100::{Callbacks, Parser, Screen};
 
+/// Reattaching panes accept this many rows. Bound the daemon's live grid and
+/// its checkpoint at the source, before vt100 clones any scrollback cells.
+pub(crate) const HISTORY_ROWS: usize = 2_000;
+
 #[derive(Default)]
 pub struct AgentScreen {
     prompt_column: Option<u16>,
     saved: Option<Box<Screen>>,
     interactive: bool,
     marked: bool,
+    awaiting_prompt: bool,
 }
 
 impl AsMut<AgentScreen> for AgentScreen {
@@ -21,11 +26,12 @@ impl AsMut<AgentScreen> for AgentScreen {
 impl Callbacks for AgentScreen {
     fn unhandled_osc(&mut self, screen: &mut Screen, params: &[&[u8]]) {
         match params {
-            [b"777", b"robotou-agent-v1", kind @ (b"marked" | b"plain")]
+            [b"777", b"robotou-agent-v1", kind @ (b"marked" | b"plain" | b"returning")]
                 if self.saved.is_none() =>
             {
                 self.saved = Some(Box::new(screen.clone()));
                 self.marked = *kind == b"marked";
+                self.awaiting_prompt = *kind == b"returning";
                 self.interactive = true;
             }
             [b"133", b"B"] => self.prompt_column = Some(screen.cursor_position().1),
@@ -86,6 +92,7 @@ impl AgentScreen {
 
     fn finish(&mut self, screen: &mut Screen) {
         self.marked = false;
+        self.awaiting_prompt = false;
         self.prompt_column = None;
         let Some(mut saved) = self.saved.take() else {
             return;
@@ -100,9 +107,18 @@ impl AgentScreen {
         }
     }
 
-    fn modes(&mut self, screen: &mut Screen, was_pasting: bool, was_hidden: bool) {
+    fn modes(&mut self, screen: &mut Screen, was_pasting: bool, was_hidden: bool, was_alt: bool) {
         if screen.alternate_screen() {
+            if self.saved.is_some() {
+                self.interactive = true;
+            }
             return;
+        }
+        // Pi disables paste *inside* the alternate screen, then replays its UI
+        // onto the main screen. Without OSC 133, readline enabling paste is
+        // the first reliable boundary before the returning shell prompt.
+        if was_alt && self.saved.is_some() && !self.marked {
+            self.awaiting_prompt = !screen.bracketed_paste();
         }
         if self.saved.is_some()
             && ((!was_hidden && screen.hide_cursor())
@@ -156,20 +172,31 @@ fn agent_command(command: &str) -> bool {
 /// before painting the current screen. Only replay rendered cells, never the
 /// original PTY bytes (which can contain clipboard writes and queries).
 /// Raw `server attach` clients must never receive this private prelude.
-pub(crate) fn snapshot(parser: &Parser<AgentScreen>, pane: bool) -> Vec<u8> {
-    let agent = parser.callbacks();
+pub(crate) fn snapshot(parser: &mut Parser<AgentScreen>, pane: bool) -> Vec<u8> {
+    let (screen, agent) = parser.screen_and_callbacks_mut();
     let mut bytes = Vec::new();
-    if let Some(saved) = agent.saved.as_ref().filter(|_| pane && agent.interactive) {
-        let mut before = saved.as_ref().clone();
-        let (rows, cols) = parser.screen().size();
-        if before.size() != (rows, cols) {
-            before.set_size(rows, cols);
-        }
+    if let Some(saved) = agent
+        .saved
+        .as_deref_mut()
+        .filter(|_| pane && agent.interactive)
+    {
+        let (rows, cols) = screen.size();
+        // Scroll the checkpoint in place. Only a resize needs a scratch grid:
+        // narrowing the original would discard cells before the agent exits.
+        let mut resized;
+        let before = if saved.size() == (rows, cols) {
+            saved
+        } else {
+            resized = saved.clone();
+            resized.set_size(rows, cols);
+            &mut resized
+        };
+        let original_offset = before.scrollback();
         // Match the pane's 2,000 row history capacity and bound the extra
         // traffic even for extremely wide or heavily decorated terminals.
         let mut history = std::collections::VecDeque::new();
         let mut size = 0;
-        let count = before.scrollback_len().min(2_000);
+        let count = before.scrollback_len().min(HISTORY_ROWS);
         for offset in 1..=count {
             before.set_scrollback(offset);
             let line = before.rows(0, cols.get()).next().unwrap_or_default();
@@ -191,15 +218,22 @@ pub(crate) fn snapshot(parser: &Parser<AgentScreen>, pane: bool) -> Vec<u8> {
             }
         }
         bytes.extend_from_slice(before.state_formatted().as_bytes());
+        before.set_scrollback(original_offset);
         bytes.extend_from_slice(if agent.marked {
             b"\x1b]777;robotou-agent-v1;marked\x07"
+        } else if agent.awaiting_prompt {
+            b"\x1b]777;robotou-agent-v1;returning\x07"
         } else {
             b"\x1b]777;robotou-agent-v1;plain\x07"
         });
         // RIS resets the reconstructed display, not the callback checkpoint.
         bytes.extend_from_slice(b"\x1bc");
+        // state_formatted renders the visible grid but not the screen switch.
+        if screen.alternate_screen() {
+            bytes.extend_from_slice(b"\x1b[?1049h");
+        }
     }
-    bytes.extend_from_slice(parser.screen().state_formatted().as_bytes());
+    bytes.extend_from_slice(screen.state_formatted().as_bytes());
     bytes
 }
 
@@ -208,10 +242,24 @@ pub fn process<C: Callbacks + AsMut<AgentScreen>>(parser: &mut Parser<C>, bytes:
     for chunk in bytes.split_inclusive(|b| matches!(b, b'h' | b'l')) {
         let paste = parser.screen().bracketed_paste();
         let hidden = parser.screen().hide_cursor();
+        let alt = parser.screen().alternate_screen();
         parser.process(chunk);
         let (screen, callbacks) = parser.screen_and_callbacks_mut();
-        if paste != screen.bracketed_paste() || hidden != screen.hide_cursor() {
-            callbacks.as_mut().modes(screen, paste, hidden);
+        if paste != screen.bracketed_paste()
+            || hidden != screen.hide_cursor()
+            || alt != screen.alternate_screen()
+        {
+            let agent = callbacks.as_mut();
+            agent.modes(screen, paste, hidden, alt);
+            if agent.awaiting_prompt
+                && !screen.alternate_screen()
+                && !paste
+                && screen.bracketed_paste()
+            {
+                agent.finish(screen);
+                // The checkpoint predates readline's mode change.
+                parser.process(b"\x1b[?2004h");
+            }
         }
     }
 }
@@ -250,8 +298,8 @@ mod tests {
                 b"\x1b[?2004h\x1b[?25l\x1b[2J\x1b[Hagent running",
             );
             let mut joined = parser();
-            let wire = snapshot(&server, true);
-            assert!(!String::from_utf8_lossy(&snapshot(&server, false)).contains("past"));
+            let wire = snapshot(&mut server, true);
+            assert!(!String::from_utf8_lossy(&snapshot(&mut server, false)).contains("past"));
             for part in wire.chunks(3) {
                 process(&mut joined, part);
             }
@@ -266,6 +314,35 @@ mod tests {
             assert!(joined.screen().contents().starts_with("past\nsecond"));
             assert!(joined.callbacks().saved.is_none());
         }
+    }
+
+    #[test]
+    fn long_history_is_bounded_and_repeated_joins_leave_the_checkpoint_intact() {
+        let mut server = Parser::new_with_callbacks(
+            5.try_into().unwrap(),
+            24.try_into().unwrap(),
+            HISTORY_ROWS,
+            AgentScreen::default(),
+        );
+        for n in 0..10_000 {
+            process(&mut server, format!("line {n}\r\n").as_bytes());
+        }
+        process(&mut server, b"\x1b[?2004huser$ pi\r\n\x1b[?2004l");
+        let before = server.screen().contents();
+        process(&mut server, b"\x1b[?2004h\x1b[?25lagent");
+        let wire = snapshot(&mut server, true);
+        assert_eq!(wire, snapshot(&mut server, true));
+        assert!(wire.starts_with(b"line 7997\r\n"));
+        server.set_size(5.try_into().unwrap(), 4.try_into().unwrap());
+        let _ = snapshot(&mut server, true);
+        server.set_size(5.try_into().unwrap(), 24.try_into().unwrap());
+        let saved = server.callbacks().saved.as_ref().unwrap();
+        assert_eq!(saved.scrollback_len(), 2_000);
+        assert_eq!(saved.scrollback(), 0);
+        process(&mut server, b"\x1b[?25h\x1b[?2004l");
+        assert_eq!(server.screen().contents(), before);
+        assert_eq!(server.screen().scrollback_len(), 2_000);
+        assert!(server.callbacks().saved.is_none());
     }
 
     #[test]
@@ -308,6 +385,38 @@ mod tests {
                 "cut {cut}"
             );
             assert!(p.callbacks().saved.is_none());
+        }
+    }
+
+    #[test]
+    fn alternate_agent_replay_is_gone_at_the_first_shell_prompt() {
+        // Pi turns paste off on the alternate screen, then prints a copy of
+        // the UI on the main screen. Readline turns paste back on *before*
+        // drawing the prompt, not when the next command is accepted.
+        let launch = b"prior\r\n\x1b[?2004huser$ pi\r\n\x1b[?2004l\r";
+        let ui = b"\x1b[?1049h\x1b[?25l\x1b[?2004hagent";
+        let exit = b"\x1b[?25h\x1b[?2004l\x1b[?1049lreplay\r\n\x1b[?25l\x1b[?25h\x1b[?2004l";
+        let mut server = parser();
+        process(&mut server, launch);
+        process(&mut server, ui);
+        let mut during = parser();
+        process(&mut during, &snapshot(&mut server, true));
+        assert!(during.screen().contents().contains("agent"));
+        for byte in exit {
+            process(&mut server, &[*byte]);
+            process(&mut during, &[*byte]);
+        }
+        let mut returning = parser();
+        process(&mut returning, &snapshot(&mut server, true));
+        for mut p in [server, during, returning] {
+            for byte in b"\x1b[?2004huser$ " {
+                process(&mut p, &[*byte]);
+            }
+            assert_eq!(p.screen().contents(), "prior\nuser$ pi\nuser$ ");
+            assert!(p.screen().bracketed_paste());
+            assert!(p.callbacks().saved.is_none());
+            process(&mut p, b"echo ok\r\n\x1b[?2004lok\r\n");
+            assert!(p.screen().contents().contains("echo ok\nok"));
         }
     }
 

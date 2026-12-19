@@ -78,7 +78,9 @@ impl Owner {
     /// one request per peer per tick. Only the live, locked workspace can reply.
     pub(crate) fn tick(&mut self, app: &mut App) -> bool {
         let name = &app.session_name;
-        if !app.persist
+        // A resident desk grants input to a single display, not additional live editors.
+        if app.desk.display != crate::resident::Attachment::Direct
+            || !app.persist
             || app.remote.workspace.is_some()
             || app.remote.opening_outstanding()
             || workspaces::is_folder_session(name)

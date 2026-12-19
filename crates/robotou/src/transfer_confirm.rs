@@ -531,6 +531,7 @@ fn display_path(path: &TransferPath) -> String {
     match path {
         TransferPath::Local(path) => path.display().to_string(),
         TransferPath::Workspace(path) => path.to_string(),
+        TransferPath::Remote(path) => path.clone(),
     }
 }
 
@@ -779,6 +780,49 @@ mod tests {
             .answer_prompt(job, conflict, TransferConflictDecision::Overwrite)
             .is_none());
         assert!(state.is_active());
+    }
+
+    #[test]
+    fn cancel_has_the_same_position_for_delete_quit_and_overwrite() {
+        use crate::confirm::{ConfirmState, Then};
+        use robotou_core::i18n::{with_lang, Lang};
+
+        for lang in Lang::ALL {
+            with_lang(lang, || {
+                for width in [24, 40, 60, 80, 100] {
+                    let position = |text: &str| {
+                        text.lines()
+                            .enumerate()
+                            .find_map(|(y, row)| row.find(tr("Cancel")).map(|x| (x, y)))
+                            .expect("visible Cancel button")
+                    };
+                    let expected = position(&rendered(&prompt(true), width, 22));
+                    for (action, then) in [
+                        ("Delete session", Then::Run),
+                        ("Delete permanently", Then::Run),
+                        ("Close terminals", Then::Quit),
+                    ] {
+                        let mut state = ConfirmState::new(robotou_core::Confirm {
+                            title: "Confirm".into(),
+                            message: "Review".into(),
+                            items: vec![],
+                            yes: tr(action).to_string(),
+                            command: "test.confirm".into(),
+                            args: vec![],
+                        });
+                        state.then = then;
+                        let mut term = Terminal::new(TestBackend::new(width, 22)).unwrap();
+                        term.draw(|f| crate::confirm::render(f, f.area(), &state))
+                            .unwrap();
+                        assert_eq!(
+                            position(&term.backend().to_string()),
+                            expected,
+                            "{lang:?} {width} {action}"
+                        );
+                    }
+                }
+            });
+        }
     }
 
     #[test]

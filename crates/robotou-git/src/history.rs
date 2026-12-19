@@ -538,28 +538,26 @@ impl Pane for HistoryPane {
                 self.all = !self.all;
                 self.reload();
             }
-            KeyCode::Char('r') | KeyCode::F(5) => self.reload(),
+            KeyCode::F(5) => self.reload(),
             _ if self.in_files => match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    self.choose_file(self.file_sel.saturating_sub(1))
-                }
-                KeyCode::Down | KeyCode::Char('j') => self.choose_file(self.file_sel + 1),
+                KeyCode::Up => self.choose_file(self.file_sel.saturating_sub(1)),
+                KeyCode::Down => self.choose_file(self.file_sel + 1),
                 KeyCode::PageUp => self.choose_file(self.file_sel.saturating_sub(page)),
                 KeyCode::PageDown => self.choose_file(self.file_sel + page),
                 KeyCode::Home => self.choose_file(0),
                 KeyCode::End => self.choose_file(usize::MAX),
-                KeyCode::Left | KeyCode::Char('h') => self.set_fold(true),
-                KeyCode::Right | KeyCode::Char('l') => self.set_fold(false),
-                KeyCode::Enter | KeyCode::Char(' ') => self.open_file(),
+                KeyCode::Left => self.set_fold(true),
+                KeyCode::Right => self.set_fold(false),
+                KeyCode::Enter => self.open_file(),
                 _ => return Handled::No,
             },
-            KeyCode::Up | KeyCode::Char('k') => self.choose(self.sel.saturating_sub(1)),
-            KeyCode::Down | KeyCode::Char('j') => self.choose(self.sel + 1),
+            KeyCode::Up => self.choose(self.sel.saturating_sub(1)),
+            KeyCode::Down => self.choose(self.sel + 1),
             KeyCode::PageUp => self.choose(self.sel.saturating_sub(page)),
             KeyCode::PageDown => self.choose(self.sel + page),
             KeyCode::Home => self.choose(0),
             KeyCode::End => self.choose(usize::MAX),
-            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+            KeyCode::Enter => {
                 self.in_files = !self.rows.is_empty();
             }
             _ => return Handled::No,
@@ -621,7 +619,7 @@ impl Pane for HistoryPane {
             ("Tab".to_string(), t!("commit / files")),
             ("Enter".to_string(), t!("diff")),
             ("a".to_string(), t!("all branches / this one")),
-            ("r".to_string(), t!("reload")),
+            ("F5".to_string(), t!("reload")),
         ];
         if self.in_files {
             hints.push(("←/→".to_string(), t!("fold")));

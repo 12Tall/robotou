@@ -165,11 +165,51 @@ impl<'de> Deserialize<'de> for PaneRecord {
     }
 }
 
+/// Opaque persistent identity, distinct from the mutable filename and any live slot.
+/// This is public metadata, not a capability. Only canonical 128-bit values are valid.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct SessionId(String);
+
+impl SessionId {
+    pub fn generate() -> Self {
+        let mut bytes = [0; 16];
+        getrandom::getrandom(&mut bytes).expect("OS randomness for session identity");
+        Self(format!("{:032x}", u128::from_be_bytes(bytes)))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for SessionId {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.len() == 32
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            Ok(Self(value))
+        } else {
+            Err("invalid session id")
+        }
+    }
+}
+
 /// A saved session: workspace layout plus pane records.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionFile {
     /// Format version, always [`SESSION_VERSION`] when written.
     pub version: u32,
+    /// Absent on legacy files and snapshots not bound to a storage owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    /// Old name only for a pre-ID encrypted checkpoint awaiting review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_draft_name: Option<String>,
     /// Tabs with their layouts and docks.
     pub tabs: Vec<Tab>,
     /// Active tab index.
@@ -307,6 +347,8 @@ impl SessionFile {
     pub fn capture(ws: &Workspace, panes: Vec<PaneRecord>) -> Self {
         SessionFile {
             version: SESSION_VERSION,
+            session_id: None,
+            legacy_draft_name: None,
             tabs: ws.tabs.clone(),
             active: ws.active,
             docks: ws.docks,
@@ -477,6 +519,37 @@ mod tests {
             ),
         ];
         SessionFile::capture(&ws, panes)
+    }
+
+    #[test]
+    fn legacy_snapshots_are_read_only_until_the_owner_supplies_an_id() {
+        let mut file = sample();
+        let legacy = serde_json::to_string(&file).unwrap();
+        assert!(!legacy.contains("session_id"));
+        assert!(serde_json::from_str::<SessionFile>(&legacy)
+            .unwrap()
+            .session_id
+            .is_none());
+        let id = SessionId::generate();
+        assert_ne!(id, SessionId::generate());
+        file.session_id = Some(id.clone());
+        let mut json = serde_json::to_value(&file).unwrap();
+        assert_eq!(json["session_id"], id.as_str());
+        assert_eq!(
+            serde_json::from_value::<SessionFile>(json.clone())
+                .unwrap()
+                .session_id,
+            Some(id)
+        );
+        for bad in [
+            "",
+            "../A",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "0123456789abcdef0123456789abcdeg",
+        ] {
+            json["session_id"] = bad.into();
+            assert!(serde_json::from_value::<SessionFile>(json.clone()).is_err());
+        }
     }
 
     #[test]

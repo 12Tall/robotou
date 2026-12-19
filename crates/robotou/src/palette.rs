@@ -1388,7 +1388,7 @@ pub const SETTINGS: &[(&str, &str, &str)] = &[
     (
         "ui",
         "language",
-        "Language of robotou's text: auto, en, zh-CN, ja",
+        "Language of robotou's text: auto, en, zh-CN",
     ),
     (
         "ui",

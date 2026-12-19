@@ -137,6 +137,19 @@ impl Wizard {
     }
 
     pub(super) fn key(&mut self, key: KeyEvent) -> Action {
+        let save = robotou_core::suggest::save_key(&key);
+        if self.field == Field::Color && self.suggestions.is_open() {
+            if let SuggestAction::Accept(c) = self.suggestions.choice_key(&key) {
+                self.color = COLORS
+                    .iter()
+                    .position(|s| *s == c.value)
+                    .unwrap_or(self.color);
+            }
+            return if save { Action::Submit } else { Action::None };
+        }
+        if save {
+            return Action::Submit;
+        }
         let offers = self.field == Field::Name || self.field == Field::Path && self.local_paths;
         if offers {
             if key.code == KeyCode::Char(' ') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -199,7 +212,18 @@ impl Wizard {
                     None if c == ' ' => match self.field {
                         Field::Create => self.create = !self.create,
                         Field::ReadOnly => self.read_only = !self.read_only,
-                        Field::Color => self.color = (self.color + 1) % COLORS.len(),
+                        Field::Color => self.suggestions.choices(
+                            COLORS.iter().map(|&name| robotou_core::suggest::Candidate {
+                                label: if name.is_empty() {
+                                    tr("none").into()
+                                } else {
+                                    name.into()
+                                },
+                                value: name.into(),
+                                folder: false,
+                            }),
+                            self.color,
+                        ),
                         _ => {}
                     },
                     None => {}
@@ -278,7 +302,16 @@ impl Wizard {
     }
 
     pub(super) fn mouse(&mut self, ev: &ratatui::crossterm::event::MouseEvent) -> bool {
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+        let choosing = self.field == Field::Color && self.suggestions.is_open();
         match self.suggestions.mouse(ev) {
+            SuggestAction::Accept(c) if choosing => {
+                self.color = COLORS
+                    .iter()
+                    .position(|s| *s == c.value)
+                    .unwrap_or(self.color);
+                true
+            }
             SuggestAction::Accept(candidate) => {
                 match self.field {
                     Field::Name => self.name = candidate.value,
@@ -289,6 +322,19 @@ impl Wizard {
                 true
             }
             SuggestAction::Consumed => true,
+            SuggestAction::Ignored if ev.kind == MouseEventKind::Down(MouseButton::Left) => {
+                self.suggestions.close();
+                if !choosing {
+                    if let Some(&field) = ev.row.checked_sub(3).and_then(|i| FIELDS.get(i as usize))
+                    {
+                        self.field = field;
+                        if !matches!(field, Field::Name | Field::Path) {
+                            self.key(KeyCode::Char(' ').into());
+                        }
+                    }
+                }
+                true
+            }
             SuggestAction::Ignored => false,
         }
     }
@@ -365,7 +411,7 @@ impl Wizard {
         lines.push(Line::raw(""));
         lines.push(Line::styled(
             self.suggestions.hints().unwrap_or_else(|| {
-                tr("Tab/↑↓ field · Space toggles · Enter saves and opens · Esc cancels").to_string()
+                tr("Space choose/toggle · Ctrl+S/Enter save and open · Esc cancel").to_string()
             }),
             Style::default().fg(Color::DarkGray),
         ));
@@ -373,7 +419,18 @@ impl Wizard {
             lines.push(Line::styled(error.clone(), Style::default().fg(Color::Red)));
         }
         Paragraph::new(lines).render(area, buf);
-        if self.field == Field::Name || self.field == Field::Path && self.local_paths {
+        if self.field == Field::Color && self.suggestions.is_open() {
+            let field = Rect::new(
+                area.x,
+                area.y
+                    .saturating_add(6)
+                    .min(area.bottom().saturating_sub(1)),
+                area.width,
+                1,
+            );
+            self.suggestions
+                .render(area, field, (area.x, area.y.saturating_sub(1)), buf);
+        } else if self.field == Field::Name || self.field == Field::Path && self.local_paths {
             let value_x = area.x + 4 + width as u16;
             let row = if self.field == Field::Name { 2 } else { 3 };
             let field = Rect::new(
@@ -403,6 +460,25 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn uniform_color_selection_and_save() {
+        let mut form = Wizard::new(true);
+        form.field = Field::Color;
+        key(&mut form, KeyCode::Char(' '));
+        key(&mut form, KeyCode::Down);
+        assert_eq!(form.color, 0);
+        key(&mut form, KeyCode::Esc);
+        assert_eq!(form.color, 0);
+        key(&mut form, KeyCode::Char(' '));
+        key(&mut form, KeyCode::Down);
+        key(&mut form, KeyCode::Enter);
+        assert_eq!(form.color, 1);
+        assert!(matches!(
+            form.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            Action::Submit
+        ));
     }
 
     #[test]

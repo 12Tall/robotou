@@ -2,8 +2,11 @@
 //! requests, connects again when it broke, refreshes OAuth2 tokens, and answers on a channel the
 //! pane reads when it draws.
 
+mod service;
+pub(crate) mod watch;
 use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 
 use crate::account::Account;
@@ -20,6 +23,13 @@ pub enum Request {
     List {
         folder: String,
         count: u32,
+    },
+    /// A bounded, exclusive history cursor; never used for search.
+    Older {
+        folder: String,
+        epoch: u32,
+        before: u32,
+        id: u64,
     },
     /// Message `uid` of `folder`, which is then marked read.
     Read {
@@ -54,6 +64,7 @@ pub enum Request {
         trash: Option<String>,
     },
     Move {
+        junk: Option<crate::junk::Classification>,
         batch: Option<u64>,
         folder: String,
         uid_validity: u32,
@@ -99,6 +110,29 @@ pub enum Request {
 /// An answer from an account's thread.
 #[derive(Debug)]
 pub enum Reply {
+    Older {
+        folder: String,
+        epoch: u32,
+        before: u32,
+        id: u64,
+        messages: Vec<Summary>,
+        total: u32,
+        more: bool,
+    },
+    /// Authoritative count after a change to read flags or membership.
+    InboxCount {
+        epoch: u32,
+        unread: u32,
+    },
+    /// TUI-only INBOX snapshots, never delivered to Agent/Web clients.
+    Inbox {
+        folder: String,
+        messages: Vec<Summary>,
+        total: u32,
+        uid_validity: u32,
+        unread: Option<u32>,
+        push: bool,
+    },
     Folders(Vec<Folder>),
     List {
         folder: String,
@@ -145,36 +179,119 @@ pub enum Reply {
     },
 }
 
+impl Reply {
+    /// A successful operation can have concurrent effects on other clients.
+    /// Invalidate locally; don't infer a new count by subtracting visible rows.
+    pub fn changes_inbox_count(&self) -> bool {
+        let inbox = |s: &str| s.eq_ignore_ascii_case("INBOX");
+        match self {
+            Self::Read { folder, .. } | Self::FolderEmptied { folder, .. } => inbox(folder),
+            Self::Done(Request::SetFlag { folder, flag, .. }) => inbox(folder) && flag == "\\Seen",
+            Self::Done(Request::Delete { folder, trash, .. }) => {
+                inbox(folder) || trash.as_deref().is_some_and(inbox)
+            }
+            Self::Done(Request::Move { folder, to, .. }) => inbox(folder) || inbox(to),
+            _ => false,
+        }
+    }
+}
+
 struct QueuedRequest {
+    outgoing: Option<(crate::outbox::Receipt, Arc<service::Service>)>,
+    route: Option<Arc<service::Route>>,
+    reports: Vec<Sender<bool>>,
     request: Request,
     background: bool,
 }
 
 /// The thread of one account.
 pub struct Worker {
-    tx: Sender<QueuedRequest>,
+    route: Option<Arc<service::Route>>,
+    service: Option<Arc<service::Service>>,
+    tx: Sender<Option<QueuedRequest>>,
+    control: watch::Control,
     rx: Receiver<Reply>,
 }
 
 impl Worker {
     pub fn spawn(account: Account) -> Self {
-        let (tx, requests) = channel::<QueuedRequest>();
+        Self::start(account, false)
+    }
+    pub fn mailbox(account: Account) -> Self {
+        Self::start(account, true)
+    }
+    fn start(account: Account, counts: bool) -> Self {
+        let (tx, requests) = channel();
+        let control = watch::Control::default();
+        let signal = control.clone();
         let (replies, rx) = channel::<Reply>();
         thread::Builder::new()
             .name(format!("mail {}", account.address))
-            .spawn(move || run(account, requests, replies))
+            .spawn(move || {
+                run(
+                    account,
+                    requests,
+                    replies,
+                    signal,
+                    counts,
+                    std::sync::Weak::new(),
+                )
+            })
             .expect("a thread starts");
-        Self { tx, rx }
+        Self {
+            tx,
+            rx,
+            control,
+            route: None,
+            service: None,
+        }
+    }
+    fn queue(&self, item: QueuedRequest) -> bool {
+        if self.route.as_ref().is_some_and(|r| !r.valid()) {
+            return false;
+        }
+        let sent = self.tx.send(Some(item)).is_ok();
+        self.control.interrupt();
+        sent
+    }
+
+    /// Accept one real queue submission, then drop the reply channel without acknowledging it.
+    #[cfg(feature = "testing")]
+    pub fn disconnect_after_submission() -> (Self, thread::JoinHandle<Request>) {
+        let (tx, requests) = channel::<Option<QueuedRequest>>();
+        let (replies, rx) = channel::<Reply>();
+        let handle = thread::spawn(move || {
+            let item = requests.recv().unwrap().expect("test request submitted");
+            drop(requests);
+            drop(replies);
+            item.request
+        });
+        (
+            Self {
+                tx,
+                rx,
+                control: watch::Control::default(),
+                route: None,
+                service: None,
+            },
+            handle,
+        )
     }
 
     /// Queues an interactive `request`; false when the thread has ended.
     pub fn send(&self, request: Request) -> bool {
-        self.tx
-            .send(QueuedRequest {
-                request,
-                background: false,
-            })
-            .is_ok()
+        if self.service.is_some() {
+            if let Request::Send { draft, sent } = request {
+                return self.submit(&draft, sent, None, None).is_some();
+            }
+        }
+        self.queue(QueuedRequest {
+            outgoing: None,
+            route: self.route.clone(),
+            request,
+            background: false,
+            reports: vec![],
+        })
     }
 
     /// Queues a low-priority background refresh `request` (such as periodic `List`/`Folders`).
@@ -182,12 +299,16 @@ impl Worker {
     /// Interactive requests sent via [`Worker::send`] always run ahead of queued background
     /// refreshes, and duplicate pending background `Folders`/`List` refreshes are coalesced.
     pub fn send_background(&self, request: Request) -> bool {
-        self.tx
-            .send(QueuedRequest {
-                request,
-                background: true,
-            })
-            .is_ok()
+        if matches!(request, Request::Send { .. }) {
+            return false;
+        }
+        self.queue(QueuedRequest {
+            outgoing: None,
+            route: self.route.clone(),
+            request,
+            background: true,
+            reports: vec![],
+        })
     }
 
     /// The next answer, if one is ready.
@@ -197,6 +318,9 @@ impl Worker {
 
     /// Waits for the next answer (tests).
     pub fn recv(&self) -> Option<Reply> {
+        if self.service.is_some() {
+            return self.shared_recv();
+        }
         self.rx.recv().ok()
     }
 
@@ -217,6 +341,7 @@ fn server_keeps_sent(account: &Account) -> bool {
 }
 
 struct State {
+    contacts: std::sync::Weak<crate::contacts::Book>,
     account: Account,
     imap: Option<Imap>,
     replies: Sender<Reply>,
@@ -242,7 +367,9 @@ impl State {
         for attempt in 0..2 {
             if self.imap.is_none() {
                 let c = self.credentials()?;
-                self.imap = Some(Imap::connect(&self.account.imap, &c)?);
+                let mut imap = Imap::connect(&self.account.imap, &c)?;
+                imap.contacts = self.contacts.clone();
+                self.imap = Some(imap);
             }
             let imap = self.imap.as_mut().expect("just connected");
             match f(imap) {
@@ -263,7 +390,9 @@ impl State {
     ) -> Result<T, MailError> {
         if self.imap.is_none() {
             let c = self.credentials()?;
-            self.imap = Some(Imap::connect(&self.account.imap, &c)?);
+            let mut imap = Imap::connect(&self.account.imap, &c)?;
+            imap.contacts = self.contacts.clone();
+            self.imap = Some(imap);
         }
         let result = f(self.imap.as_mut().expect("just connected"));
         match result {
@@ -276,9 +405,25 @@ impl State {
         }
     }
 
-    fn handle(&mut self, request: Request) -> Reply {
+    fn handle(&mut self, request: Request, route: Option<&service::Route>) -> Reply {
         let result = match &request {
             Request::Folders => self.with_imap(|i| i.folders()).map(Reply::Folders),
+            Request::Older {
+                folder,
+                epoch,
+                before,
+                id,
+            } => self.with_imap(|i| i.older(folder, *epoch, *before)).map(
+                |(messages, total, more)| Reply::Older {
+                    folder: folder.clone(),
+                    epoch: *epoch,
+                    before: *before,
+                    id: *id,
+                    messages,
+                    total,
+                    more,
+                },
+            ),
             Request::List { folder, count } => {
                 self.with_imap(|i| i.list(folder, *count))
                     .map(|(messages, total, uid_validity)| Reply::List {
@@ -358,6 +503,34 @@ impl State {
                 uid_validity,
                 uids,
                 to,
+                junk: Some(mode),
+                ..
+            } => self
+                .with_imap_mutation("classify message", |i| {
+                    i.classify(folder, *uid_validity, uids, to, mode.spam, || {
+                        // Re-read the mapping after LIST and SELECT. A folder
+                        // from a stale preview cannot become a user mapping.
+                        let Some(r) = route else { return Some(None) };
+                        let mapping = r.local()?.junk_folder()?;
+                        r.valid().then_some(mapping)
+                    })
+                })
+                .map(|keywords| {
+                    let mut done = request.clone();
+                    if let Request::Move {
+                        junk: Some(ref mut mode),
+                        ..
+                    } = done
+                    {
+                        mode.keywords = keywords;
+                    }
+                    Reply::Done(done)
+                }),
+            Request::Move {
+                folder,
+                uid_validity,
+                uids,
+                to,
                 ..
             } => self
                 .with_imap_mutation("move message", |i| {
@@ -365,7 +538,12 @@ impl State {
                     i.move_many(folder, uids, to)
                 })
                 .map(|_| Reply::Done(request.clone())),
+            // Only isolated transport fixtures have no vault. All live
+            // accounts are admitted by the durable queue in run().
+            #[cfg(any(test, feature = "testing"))]
             Request::Send { draft, sent } => self.send_mail(draft, sent.as_deref()),
+            #[cfg(not(any(test, feature = "testing")))]
+            Request::Send { .. } => Err(MailError::Smtp("outbox required".into())),
             Request::Search {
                 folder,
                 filter,
@@ -424,12 +602,40 @@ impl State {
         })
     }
 
+    #[cfg(any(test, feature = "testing"))]
     fn send_mail(&mut self, draft: &Draft, sent: Option<&str>) -> Result<Reply, MailError> {
         let recipients = draft.recipients().map_err(MailError::Compose)?;
         let raw = draft
             .build(&self.account.display_name, &self.account.address)
             .map_err(MailError::Compose)?;
+        self.deliver(
+            crate::outbox::Envelope {
+                raw: zeroize::Zeroizing::new(raw),
+                recipients,
+                sent: sent.map(str::to_owned),
+                to: draft.to.clone(),
+                cc: draft.cc.clone(),
+            },
+            |_| true,
+        )
+    }
+
+    fn deliver(
+        &mut self,
+        envelope: crate::outbox::Envelope,
+        allowed: impl FnOnce(&Account) -> bool,
+    ) -> Result<Reply, MailError> {
+        let crate::outbox::Envelope {
+            raw,
+            recipients,
+            sent,
+            to,
+            cc,
+        } = envelope;
         let c = self.credentials()?;
+        if !allowed(&self.account) {
+            return Err(MailError::Smtp("check outbox before sending".into()));
+        }
         smtp::send(
             &self.account.smtp,
             &c,
@@ -437,7 +643,14 @@ impl State {
             &recipients,
             &raw,
         )?;
-        let not_kept = match sent {
+        if let Some(book) = self.contacts.upgrade() {
+            let now = chrono::Utc::now().timestamp_millis();
+            let mailboxes = [&to, &cc]
+                .into_iter()
+                .flat_map(|field| crate::compose::parse_addresses(field).unwrap_or_default());
+            book.learn(mailboxes.map(|m| (m, now)), true);
+        }
+        let not_kept = match sent.as_deref() {
             Some(folder) if !server_keeps_sent(&self.account) => self
                 .with_imap_mutation("keep sent copy", |i| i.append(folder, &raw))
                 .err(),
@@ -447,64 +660,319 @@ impl State {
     }
 }
 
-fn push_background(queue: &mut VecDeque<Request>, request: Request) {
-    match &request {
-        Request::Folders => {
-            if queue.iter().any(|r| matches!(r, Request::Folders)) {
-                return;
-            }
+fn push_background(queue: &mut VecDeque<QueuedRequest>, mut item: QueuedRequest) {
+    for existing in queue.iter_mut() {
+        if !service::same(&item.route, &existing.route) {
+            continue;
         }
-        Request::List { folder, count } => {
-            if let Some(existing) = queue.iter_mut().find_map(|r| match r {
+        match (&mut existing.request, &item.request) {
+            (Request::Folders, Request::Folders) => {}
+            (
+                Request::List { folder, count },
                 Request::List {
-                    folder: f,
-                    count: c,
-                } if f == folder => Some(c),
-                _ => None,
-            }) {
-                *existing = *count;
-                return;
-            }
+                    folder: other,
+                    count: next,
+                },
+            ) if folder == other => *count = *next,
+            _ => continue,
         }
-        _ => {}
+        existing.reports.append(&mut item.reports);
+        return;
     }
-    queue.push_back(request);
+    queue.push_back(item);
 }
 
-fn run(account: Account, requests: Receiver<QueuedRequest>, replies: Sender<Reply>) {
+impl Worker {
+    /// The scheduler sees only success/failure of this exact background request.
+    pub fn track_refresh(&self, folder: String, count: u32) -> Receiver<bool> {
+        let (tx, rx) = channel();
+        let _ = self.queue(QueuedRequest {
+            outgoing: None,
+            route: self.route.clone(),
+            request: Request::List { folder, count },
+            background: true,
+            reports: vec![tx],
+        });
+        rx
+    }
+}
+
+fn run(
+    account: Account,
+    requests: Receiver<Option<QueuedRequest>>,
+    replies: Sender<Reply>,
+    control: watch::Control,
+    counts: bool,
+    contacts: std::sync::Weak<crate::contacts::Book>,
+) {
+    let mut monitor = watch::Monitor::default();
+    let mut recount: Option<(Sender<Reply>, Option<Arc<service::Route>>)> = None;
     let mut state = State {
+        contacts,
         account,
         imap: None,
         replies: replies.clone(),
     };
-    let mut interactive: VecDeque<Request> = VecDeque::new();
-    let mut background: VecDeque<Request> = VecDeque::new();
+    // One bounded warm page belongs to this account worker, not to the UI
+    // or a global address/UID map. Manual refresh always goes to the server.
+    let mut warm: Option<(String, u32, Vec<Summary>)> = None;
+    let mut interactive = VecDeque::new();
+    let mut background = VecDeque::new();
     loop {
-        if interactive.is_empty() && background.is_empty() {
-            match requests.recv() {
-                Ok(item) => {
-                    if item.background {
-                        push_background(&mut background, item.request);
-                    } else {
-                        interactive.push_back(item.request);
-                    }
-                }
-                Err(_) => break,
+        control.reset();
+        while let Ok(item) = requests.try_recv() {
+            let Some(item) = item else { continue };
+            if item.background {
+                push_background(&mut background, item);
+            } else {
+                interactive.push_back(item);
             }
         }
-        while let Ok(item) = requests.try_recv() {
-            if item.background {
-                push_background(&mut background, item.request);
-            } else {
-                interactive.push_back(item.request);
+        if interactive.is_empty() && background.is_empty() {
+            if let Some((replies, route)) = recount.take() {
+                if route.as_ref().is_some_and(|r| !r.valid()) {
+                    continue;
+                }
+                if let Some(imap) = &mut state.imap {
+                    let status = imap.unseen("INBOX");
+                    if let Some(local) = route.as_ref().and_then(|r| r.local()) {
+                        local.status("INBOX", status.as_ref().ok().copied().flatten());
+                    }
+                    match status {
+                        Ok(Some((epoch, _, unread))) => {
+                            if route.as_ref().is_none_or(|r| r.counts) {
+                                let _ = replies.send(Reply::InboxCount { epoch, unread });
+                            }
+                        }
+                        Err(err) if err.is_connection() => {
+                            state.imap = None;
+                            monitor.disconnected(&control);
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
             }
+            if monitor.wait(&mut state, &mut warm, &control) {
+                continue;
+            }
+            let next = if let Some(delay) = monitor.delay(&control) {
+                match requests.recv_timeout(delay) {
+                    Ok(job) => Ok(job),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(_) => break,
+                }
+            } else {
+                requests.recv()
+            };
+            match next {
+                Ok(Some(item)) if item.background => push_background(&mut background, item),
+                Ok(Some(item)) => interactive.push_back(item),
+                Ok(None) => {}
+                Err(_) => break,
+            }
+            continue;
         }
         let next = interactive.pop_front().or_else(|| background.pop_front());
         let Some(request) = next else {
             continue;
         };
-        let reply = state.handle(request);
-        if replies.send(reply).is_err() {
+        let counts = request.route.as_ref().map_or(counts, |r| r.counts);
+        let replies = request.route.as_ref().map_or(&replies, |r| &r.replies);
+        let scheduled = request
+            .outgoing
+            .as_ref()
+            .is_some_and(|(ticket, _)| ticket.scheduled());
+        if request.route.as_ref().is_some_and(|r| !r.valid()) {
+            if scheduled {
+                continue;
+            }
+            let _ = replies.send(Reply::Failed {
+                request: request.request,
+                error: MailError::SignIn("locked".into()),
+            });
+            continue;
+        }
+        state.replies = replies.clone();
+        let peek = matches!(request.request, Request::Peek { .. });
+        let list = match &request.request {
+            Request::List { folder, count }
+                if request.route.is_some() || (counts && folder.eq_ignore_ascii_case("INBOX")) =>
+            {
+                Some((folder.clone(), *count))
+            }
+            _ => None,
+        };
+        let automation = list
+            .as_ref()
+            .filter(|(name, count)| *count > 1 && name.eq_ignore_ascii_case("INBOX"))
+            .and_then(|_| request.route.as_ref()?.local())
+            .and_then(|l| Some((l.automation_token()?, l)));
+        let mut reply = match (&request.request, &warm) {
+            (Request::List { folder, count }, Some((previous, epoch, rows)))
+                if request.background && previous == folder && *count <= 200 =>
+            {
+                match state.with_imap(|i| i.refresh_page(folder, *count, *epoch, rows)) {
+                    Ok((messages, total, uid_validity)) => Reply::List {
+                        folder: folder.clone(),
+                        messages,
+                        total,
+                        uid_validity,
+                    },
+                    Err(error) => Reply::Failed {
+                        request: request.request,
+                        error,
+                    },
+                }
+            }
+            _ if request.outgoing.is_some() => {
+                let (ticket, _keep_alive) = request.outgoing.unwrap();
+                match ticket.admit(&state.account, std::time::Instant::now()) {
+                    Some(envelope) => {
+                        let reply = state
+                            .deliver(envelope, |account| {
+                                ticket.may_send(account)
+                                    && (!scheduled
+                                        || request.route.as_ref().is_some_and(|r| r.valid()))
+                            })
+                            .unwrap_or_else(|error| Reply::Failed {
+                                request: request.request,
+                                error,
+                            });
+                        ticket.finish(&reply);
+                        reply
+                    }
+                    None => ticket.stopped(),
+                }
+            }
+            _ => state.handle(request.request, request.route.as_deref()),
+        };
+        if let (
+            Some((version, local)),
+            Some((folder, limit)),
+            Some(imap),
+            Reply::List {
+                messages,
+                total,
+                uid_validity,
+                ..
+            },
+        ) = (automation, &list, &mut state.imap, &mut reply)
+        {
+            let valid = || request.route.as_ref().is_some_and(|r| r.valid());
+            let result = local
+                .automate(imap, version, *uid_validity, messages, *total, valid)
+                .and_then(|changed| {
+                    if changed && valid() {
+                        (*messages, *total, *uid_validity) = imap.list(folder, *limit)?;
+                    }
+                    Ok(())
+                });
+            if let Err(error) = result {
+                warm = None;
+                reply = Reply::Failed {
+                    request: Request::List {
+                        folder: folder.clone(),
+                        count: *limit,
+                    },
+                    error,
+                };
+            }
+        }
+        match &reply {
+            Reply::List {
+                folder,
+                messages,
+                uid_validity,
+                ..
+            } => {
+                warm = (*uid_validity != 0 && !messages.is_empty() && messages.len() <= 200)
+                    .then(|| (folder.clone(), *uid_validity, messages.clone()));
+            }
+            Reply::Done(
+                Request::RenameFolder { .. }
+                | Request::DeleteFolder { .. }
+                | Request::CreateFolder { .. },
+            )
+            | Reply::Failed {
+                error: MailError::MailboxChanged,
+                ..
+            } => warm = None,
+            _ => {}
+        }
+        let mut unread = None;
+        let reply = match (list, &mut state.imap, reply) {
+            (
+                Some((folder, limit)),
+                Some(imap),
+                Reply::List {
+                    messages,
+                    total,
+                    uid_validity,
+                    ..
+                },
+            ) => match watch::count(imap, &folder, uid_validity, total, &messages) {
+                Ok(n) => {
+                    unread = n;
+                    if counts && folder.eq_ignore_ascii_case("INBOX") {
+                        Reply::Inbox {
+                            folder,
+                            messages,
+                            total,
+                            uid_validity,
+                            unread,
+                            push: false,
+                        }
+                    } else {
+                        Reply::List {
+                            folder,
+                            messages,
+                            total,
+                            uid_validity,
+                        }
+                    }
+                }
+                Err(error) => Reply::Failed {
+                    request: Request::List {
+                        folder,
+                        count: limit,
+                    },
+                    error,
+                },
+            },
+            (_, _, reply) => reply,
+        };
+        monitor.observe(&reply, request.background);
+        if let Some(local) = request
+            .route
+            .as_ref()
+            .filter(|r| r.valid())
+            .and_then(|r| r.local())
+        {
+            local.publish(&reply, unread, peek);
+        }
+        for report in request.reports {
+            let _ = report.send(matches!(reply, Reply::List { .. } | Reply::Inbox { .. }));
+        }
+        if matches!(&reply,Reply::Failed{error,..} if error.is_connection()) {
+            state.imap = None;
+            monitor.disconnected(&control);
+        }
+        if let Some(route) = &request.route {
+            route.update(&state.account);
+        }
+        if !peek && reply.changes_inbox_count() {
+            if counts || request.route.is_some() {
+                recount = Some((replies.clone(), request.route.clone()));
+            }
+            if !counts {
+                monitor.refresh = true;
+            }
+        }
+        if matches!(reply, Reply::Inbox { .. }) {
+            recount = None;
+        }
+        if !scheduled && replies.send(reply).is_err() && request.route.is_none() {
             break;
         }
     }
@@ -747,6 +1215,78 @@ mod tests {
     }
 
     #[test]
+    fn offline_background_reuses_only_the_same_folder_and_epoch_and_refreshes_flags() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let round = AtomicUsize::new(0);
+        let (imap, log) = fake_server(move |c| {
+            if c.starts_with("SELECT") {
+                let n = round.fetch_add(1, Ordering::SeqCst) + 1;
+                return vec![
+                    format!("* {} EXISTS", if n == 3 { 2 } else { 1 }),
+                    format!("* OK [UIDVALIDITY {}] ok", if n >= 4 { 91 } else { 90 }),
+                ];
+            }
+            let n = round.load(Ordering::SeqCst);
+            if c.starts_with("FETCH") && !c.contains("HEADER") {
+                let mut resp =
+                    vec![r"* 1 FETCH (UID 7 FLAGS (\Seen \Flagged) RFC822.SIZE 120)".into()];
+                if n == 3 {
+                    resp.push("* 2 FETCH (UID 9 FLAGS () RFC822.SIZE 123)".into());
+                }
+                return resp;
+            }
+            if c.contains("HEADER") {
+                let (seq, uid, size) = if n == 3 { (2, 9, 123) } else { (1, 7, 120) };
+                let header = format!("From: fixture@example.invalid\r\nSubject: round-{n}\r\n\r\n");
+                return vec![format!("* {seq} FETCH (UID {uid} FLAGS () RFC822.SIZE {size} BODY[HEADER] {{{}}}\r\n{header})",header.len())];
+            }
+            if c.starts_with("UID FETCH") {
+                let uid = if n == 3 { 9 } else { 7 };
+                return vec![format!(
+                    "* 1 FETCH (UID {uid} BODY[] {{10}}\r\n\r\nContents)"
+                )];
+            }
+            vec![]
+        });
+        let worker = Worker::spawn(Account {
+            address: "fixture@example.invalid".into(),
+            display_name: String::new(),
+            login: "me".into(),
+            imap,
+            smtp: Server::new("127.0.0.1", 9, Security::Plain),
+            auth: Auth::Password {
+                password: Zeroizing::new("pw".into()),
+            },
+        });
+        for (n, folder) in ["INBOX", "INBOX", "INBOX", "INBOX", "Other"]
+            .into_iter()
+            .enumerate()
+        {
+            let receipt = worker.track_refresh(folder.into(), 50);
+            let Reply::List { messages, .. } = worker.recv().unwrap() else {
+                panic!("missing list")
+            };
+            assert!(receipt.recv().unwrap());
+            match n {
+                1 => {
+                    assert!(messages[0].seen && messages[0].flagged);
+                    assert_eq!(messages[0].subject, "round-1");
+                }
+                2 => {
+                    assert_eq!(messages.len(), 2);
+                    assert_eq!(messages[0].subject, "round-3");
+                    assert_eq!(messages[1].subject, "round-1");
+                }
+                _ => assert_eq!(messages[0].subject, format!("round-{}", n + 1)),
+            }
+        }
+        let log = log.lock().unwrap();
+        assert_eq!(log.iter().filter(|s| s.contains("HEADER")).count(), 4);
+        assert_eq!(log.iter().filter(|s| s.contains("BODY.PEEK[]")).count(), 4);
+        assert!(!log.iter().any(|s| s.contains("STORE")));
+    }
+
+    #[test]
     fn background_refreshes_coalesce_and_yield_to_interactive_reads() {
         use std::sync::{Arc, Barrier};
 
@@ -804,14 +1344,9 @@ mod tests {
         // While busy, queue duplicate background refreshes followed by an interactive Read.
         worker.send_background(Request::Folders);
         worker.send_background(Request::Folders);
-        worker.send_background(Request::List {
-            folder: "INBOX".into(),
-            count: 10,
-        });
-        worker.send_background(Request::List {
-            folder: "INBOX".into(),
-            count: 50,
-        });
+        let first = worker.track_refresh("INBOX".into(), 10);
+        let second = worker.track_refresh("INBOX".into(), 50);
+        assert!(first.try_recv().is_err());
         worker.send(Request::Read {
             folder: "INBOX".into(),
             uid_validity: None,
@@ -827,6 +1362,8 @@ mod tests {
         // 3. Coalesced background Folders (once) and List (once).
         assert!(matches!(worker.recv().unwrap(), Reply::Folders(_)));
         assert!(matches!(worker.recv().unwrap(), Reply::List { .. }));
+        assert!(first.recv().unwrap());
+        assert!(second.recv().unwrap());
     }
 
     fn assert_unknown(reply: Reply) {
@@ -836,6 +1373,71 @@ mod tests {
                 ..
             } => {}
             other => panic!("expected unknown outcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn create_timeout_and_malformed_completion_discard_session_without_replay() {
+        use crate::testing::{fake_imap_server, TestBarrier};
+        use std::time::Duration;
+
+        for timeout in [true, false] {
+            let release = TestBarrier::default();
+            let gate = release.clone();
+            let server = fake_imap_server(move |command| {
+                if !command.starts_with("CREATE ") {
+                    return vec![];
+                }
+                if timeout {
+                    // Leave the socket open until the client has classified the read timeout.
+                    gate.wait(Duration::from_secs(5));
+                    vec![]
+                } else {
+                    vec!["!GARBLED invalid completion".into()]
+                }
+            });
+            let mut state = State {
+                contacts: std::sync::Weak::new(),
+                account: Account {
+                    address: "me@example.com".into(),
+                    display_name: String::new(),
+                    login: "me@example.com".into(),
+                    imap: server.server(),
+                    smtp: Server::new("127.0.0.1", 9, Security::Plain),
+                    auth: Auth::Password {
+                        password: Zeroizing::new("pw".into()),
+                    },
+                },
+                imap: timeout.then(|| {
+                    // Allow time for the loopback greeting and login, but expire
+                    // well before the server's five-second CREATE gate opens.
+                    Imap::test_session_with_deadline(&server.server(), Duration::from_secs(1))
+                }),
+                replies: channel().0,
+            };
+            let reply = state.handle(
+                Request::CreateFolder {
+                    name: "Once".into(),
+                },
+                None,
+            );
+            release.release();
+            assert_unknown(reply);
+            assert!(state.imap.is_none());
+            assert!(matches!(
+                state.handle(Request::Folders, None),
+                Reply::Folders(_)
+            ));
+            let log = server.log();
+            let log = log.lock().unwrap();
+            assert_eq!(
+                log.iter().filter(|cmd| cmd.starts_with("CREATE ")).count(),
+                1
+            );
+            assert_eq!(
+                log.iter().filter(|cmd| cmd.starts_with("LOGIN ")).count(),
+                2
+            );
         }
     }
 
@@ -1149,6 +1751,7 @@ mod tests {
         };
         let worker = Worker::spawn(account);
         worker.send(Request::Move {
+            junk: None,
             batch: None,
             folder: "INBOX".into(),
             uid_validity: 1,
@@ -1198,6 +1801,7 @@ mod tests {
             },
         });
         worker.send(Request::Move {
+            junk: None,
             batch: None,
             folder: "INBOX".into(),
             uid_validity: 1,
@@ -1245,6 +1849,7 @@ mod tests {
             },
         });
         worker.send(Request::Move {
+            junk: None,
             batch: None,
             folder: "INBOX".into(),
             uid_validity: 1,
@@ -1410,6 +2015,49 @@ mod tests {
             "the fake counts completed DATA transactions at the terminating dot"
         );
         assert_eq!(log.iter().filter(|line| line.as_str() == "DATA").count(), 1);
+    }
+
+    #[test]
+    fn smtp_disconnect_during_rcpt_is_definite_and_never_sends_data() {
+        use crate::testing::{scripted_smtp, SmtpBehavior};
+
+        let server = scripted_smtp("PLAIN", true, SmtpBehavior::DropOnRecipient);
+        let worker = Worker::spawn(Account {
+            address: "me@example.com".into(),
+            display_name: String::new(),
+            login: "me@example.com".into(),
+            imap: Server::new("127.0.0.1", 9, Security::Plain),
+            smtp: server.server(),
+            auth: Auth::Password {
+                password: Zeroizing::new("pw".into()),
+            },
+        });
+        assert!(worker.send(Request::Send {
+            draft: Draft {
+                to: "you@example.com".into(),
+                body: "not accepted".into(),
+                ..Draft::default()
+            },
+            sent: None,
+        }));
+        assert!(matches!(
+            worker
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Reply::Failed {
+                error: MailError::Smtp(_),
+                ..
+            }
+        ));
+        let log = server.log();
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log.iter()
+                .filter(|line| line.starts_with("RCPT TO:"))
+                .count(),
+            1
+        );
+        assert!(!log.iter().any(|line| line == "DATA" || line == "."));
     }
 
     #[test]

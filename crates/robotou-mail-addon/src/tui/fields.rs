@@ -5,6 +5,8 @@
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use robotou_mail::contacts::Snapshot;
+use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 use zeroize::Zeroizing;
 
@@ -23,6 +25,7 @@ pub struct Field {
     accepted_folder: bool,
     address: bool,
     values: Vec<Candidate>,
+    contacts: Option<Arc<Snapshot>>,
     pub suggestions: Box<SuggestionList>,
 }
 
@@ -53,6 +56,31 @@ impl Field {
         field.many_paths = true;
         field.suggestions.allow_file_marks();
         field
+    }
+
+    fn has_values(&self) -> bool {
+        self.contacts.is_some() || !self.values.is_empty()
+    }
+
+    pub fn set_contacts(&mut self, contacts: Option<Arc<Snapshot>>) {
+        if self.secret
+            || self
+                .contacts
+                .as_ref()
+                .zip(contacts.as_ref())
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            return;
+        }
+        self.address = true;
+        self.values.clear();
+        let first = self.contacts.is_none();
+        self.contacts = contacts;
+        if self.contacts.is_none() {
+            self.suggestions.close();
+        } else if self.suggestions.is_open() || (first && !self.typed_value().is_empty()) {
+            self.update_values(!first);
+        }
     }
 
     pub fn set_values(&mut self, values: impl IntoIterator<Item = String>, address: bool) {
@@ -89,7 +117,7 @@ impl Field {
     pub fn set(&mut self, text: &str) {
         self.text = Zeroizing::new(text.to_string());
         self.cursor = text.chars().count();
-        if !self.values.is_empty() {
+        if self.has_values() {
             self.refresh_values();
         }
     }
@@ -152,7 +180,7 @@ impl Field {
         }
         if self.path {
             self.refresh_path(false);
-        } else if !self.values.is_empty() {
+        } else if self.has_values() {
             self.refresh_values();
         }
     }
@@ -162,14 +190,19 @@ impl Field {
             return (0, self.len());
         }
         let chars: Vec<char> = self.text.chars().collect();
-        let start = chars[..self.cursor]
-            .iter()
-            .rposition(|c| matches!(c, ',' | ';'))
-            .map_or(0, |at| at + 1);
-        let end = chars[self.cursor..]
-            .iter()
-            .position(|c| matches!(c, ',' | ';'))
-            .map_or(chars.len(), |at| self.cursor + at);
+        let (mut start, mut end) = (0, chars.len());
+        let mut quoted = false;
+        for (i, c) in chars.iter().enumerate() {
+            match c {
+                '"' => quoted = !quoted,
+                ',' | ';' if !quoted && i < self.cursor => start = i + 1,
+                ',' | ';' if !quoted => {
+                    end = i;
+                    break;
+                }
+                _ => {}
+            }
+        }
         let start = start
             + chars[start..end]
                 .iter()
@@ -197,20 +230,38 @@ impl Field {
     }
 
     fn refresh_values(&mut self) {
-        if self.secret || self.values.is_empty() {
+        self.update_values(false);
+    }
+
+    fn update_values(&mut self, refreshing: bool) {
+        if self.secret || !self.has_values() {
             self.suggestions.close();
             return;
         }
-        self.suggestions
-            .values(&self.typed_value(), self.values.clone());
+        let typed = self.typed_value();
+        if let Some(book) = &self.contacts {
+            let candidates = book
+                .matches(&typed)
+                .take(6)
+                .map(|c| Candidate {
+                    label: super::contacts::label(c),
+                    value: c.address.clone(),
+                    folder: false,
+                })
+                .collect();
+            self.suggestions
+                .ranked_values(&typed, candidates, refreshing);
+        } else {
+            self.suggestions.values(&typed, self.values.clone());
+        }
     }
 
     /// Edits for a key; false for keys it does not take (Enter in a one-line field, Tab, …).
     pub fn key(&mut self, key: &KeyEvent) -> bool {
         self.accepted_folder = false;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let old_value = (!self.values.is_empty()).then(|| self.typed_value());
-        if !self.secret && !self.values.is_empty() {
+        let old_value = self.has_values().then(|| self.typed_value());
+        if !self.secret && self.has_values() {
             if key.code == KeyCode::Char(' ') && ctrl {
                 self.refresh_values();
                 return true;
@@ -308,7 +359,7 @@ impl Field {
         let value_changed = old_value.is_some_and(|value| value != self.typed_value());
         if edited && self.path {
             self.refresh_path(false);
-        } else if !self.values.is_empty() && (edited || value_changed) {
+        } else if self.has_values() && (edited || value_changed) {
             self.refresh_values();
         }
         true
@@ -562,12 +613,93 @@ impl Form {
             Value::Choice { options, at } => {
                 match key.code {
                     KeyCode::Left => *at = (*at + options.len() - 1) % options.len(),
-                    KeyCode::Right | KeyCode::Char(' ') => *at = (*at + 1) % options.len(),
+                    KeyCode::Right => *at = (*at + 1) % options.len(),
+                    // Arrows move and check a radio. Space on an already
+                    // checked radio must never silently change the protocol.
+                    KeyCode::Char(' ') => {}
                     KeyCode::Up => self.step(false),
                     KeyCode::Down => self.step(true),
                     _ => return false,
                 }
                 true
+            }
+        }
+    }
+
+    /// The account fields are single-line. Derive hit targets from their
+    /// actual translated spans rather than a second set of label widths.
+    pub fn account_rows(
+        &self,
+        lines: &mut Vec<Line<'static>>,
+        header: usize,
+        area: ratatui::layout::Rect,
+        origin: (u16, u16),
+    ) -> Vec<(ratatui::layout::Rect, usize, usize)> {
+        let mut hits = vec![];
+        let focus = header
+            + self
+                .fields
+                .iter()
+                .take(self.focus)
+                .filter(|f| !f.hidden)
+                .count();
+        let skip = (focus + 1)
+            .saturating_sub(usize::from(area.height))
+            .min(lines.len());
+        for (row, (i, field)) in self
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !f.hidden)
+            .enumerate()
+        {
+            let Value::Choice { options, .. } = &field.value else {
+                continue;
+            };
+            let Some(y) = (row + header)
+                .checked_sub(skip)
+                .filter(|&y| y < usize::from(area.height))
+            else {
+                continue;
+            };
+            let Some(line) = lines.get(row + header) else {
+                continue;
+            };
+            let mut x = line.spans[0].width();
+            for (j, s) in line.spans.iter().skip(1).take(options.len()).enumerate() {
+                let end = x + s.width();
+                if end <= usize::from(area.width) {
+                    hits.push((
+                        ratatui::layout::Rect::new(
+                            area.x - origin.0 + x as u16,
+                            area.y - origin.1 + y as u16,
+                            s.width() as u16,
+                            1,
+                        ),
+                        i,
+                        j,
+                    ));
+                }
+                x = end;
+            }
+        }
+        lines.drain(..skip);
+        hits
+    }
+
+    pub fn radio(&mut self, i: usize, j: usize) {
+        if let Some(FormField {
+            value: Value::Choice { options, at },
+            hidden: false,
+            ..
+        }) = self.fields.get_mut(i)
+        {
+            if j < options.len() {
+                *at = j;
+                if let Some(f) = self.focused_text_mut() {
+                    f.suggestions.close();
+                }
+                self.focus = i;
             }
         }
     }
@@ -598,7 +730,7 @@ impl Form {
                 Value::Choice { options, at } => {
                     let mut spans = vec![label];
                     for (j, o) in options.iter().enumerate() {
-                        let text = format!(" {} ", tr(o));
+                        let text = format!(" {}{} ", if j == *at { "●" } else { "○" }, tr(o));
                         spans.push(if j == *at {
                             Span::styled(text, Style::default().add_modifier(Modifier::REVERSED))
                         } else {
@@ -741,11 +873,45 @@ mod tests {
         assert_eq!(form.focused_label(), "Sign in with");
         form.key(&KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
         assert_eq!(form.get("Sign in with"), "Microsoft");
+        form.key(&KeyEvent::from(KeyCode::Char(' ')));
+        assert_eq!(
+            form.get("Sign in with"),
+            "Microsoft",
+            "Space reselects, never advances a radio group"
+        );
         form.choose("Sign in with", "password");
         assert_eq!(form.get("Sign in with"), "password");
         form.key(&KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
         form.paste("me@example.com");
         assert_eq!(form.get("Address"), "me@example.com");
+    }
+
+    #[test]
+    fn uniform_radio_targets_follow_scrolled_rows_and_wide_labels() {
+        use ratatui::layout::Rect;
+        let mut form = Form {
+            fields: vec![
+                FormField::text("名称", Field::line("a b")),
+                FormField::choice("传输", vec!["开启", "关闭"], 0),
+            ],
+            focus: 1,
+        };
+        let mut lines = vec![Line::from("form")];
+        lines.extend(form.draw());
+        let targets = form.account_rows(&mut lines, 1, Rect::new(9, 7, 35, 1), (4, 2));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(targets.len(), 2);
+        let (r, i, j) = targets[1];
+        assert_eq!(r.y, 5);
+        assert_eq!(
+            r.x,
+            5 + lines[0].spans[..2]
+                .iter()
+                .map(|s| s.width() as u16)
+                .sum::<u16>()
+        );
+        form.radio(i, j);
+        assert_eq!(form.get("传输"), "关闭");
     }
 
     #[test]

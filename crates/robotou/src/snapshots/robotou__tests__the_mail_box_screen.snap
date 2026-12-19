@@ -29,6 +29,6 @@ expression: screen(&mut app)
 "     └────────────────────────────────────────────────────────────────────────────────────────┘     "
 "                           │                                                                        "
 "                           │                                                                        "
-"  Ctrl+Shift+N search  Ctrl+Shift+A all actions                                                     "
+"  Alt+N search  Alt+A all actions                                                                   "
 " ⌂ local │ ⊘ 0  ⚠ 0  Mail › Mail (locked) · locked                                                  "
 " ⌂ local                                                                                            "

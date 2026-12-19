@@ -781,7 +781,7 @@ pub fn is_text_field_key(key: &KeyEvent) -> bool {
 }
 
 /// The contract every pane implements.
-pub trait Pane {
+pub trait Pane: std::any::Any {
     /// The kind of this pane.
     fn kind(&self) -> PaneKind;
     /// Title shown in the pane header.
@@ -844,6 +844,11 @@ pub trait Pane {
     fn context_menu(&self) -> Vec<MenuItem> {
         self.menu()
     }
+
+    /// File-tree command targets, in visible order. Never includes the synthetic `..` row.
+    fn file_selection(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
     /// The tooltip for the cell `(column, row)` of the pane's inner area, when the pointer rests
     /// there: one or two short lines.
     fn tooltip(&self, _column: u16, _row: u16) -> Option<Vec<String>> {
@@ -870,6 +875,24 @@ pub trait Pane {
     fn save_state(&self) -> serde_json::Value {
         serde_json::Value::Null
     }
+    /// Hand periodic refresh to the workspace scheduler. Return one completion per
+    /// accepted request; a locked or busy pane may defer by returning none.
+    fn scheduled_refresh(
+        &mut self,
+        _managed: bool,
+        _start: bool,
+    ) -> Vec<std::sync::mpsc::Receiver<bool>> {
+        Vec::new()
+    }
+    /// Exact count for this pane's launcher. Unknown or private state has no badge.
+    /// Multiple views of the same data report the same total.
+    fn launcher_badge(&self) -> Option<u64> {
+        None
+    }
+    /// Permit live updates only for the active workspace's chosen refresh owner.
+    fn set_live_refresh(&mut self, _enabled: bool) {}
+    /// Enable generic desktop alerts only for the active live-update owner.
+    fn set_desktop_notifications(&mut self, _enabled: bool) {}
     /// Periodic update; returns true when the pane needs a redraw.
     fn tick(&mut self) -> bool {
         false

@@ -3,7 +3,6 @@
 
 pub(crate) mod debug;
 mod list;
-pub mod otp;
 pub mod placeholder;
 mod problems;
 mod replace;
@@ -57,7 +56,9 @@ pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> 
         PaneKind::Problems => return Box::new(ProblemsPane::from_state(state)),
         PaneKind::Debug => return Box::new(debug::DebugPane::from_state(state)),
         PaneKind::Sessions => return Box::new(sessions::SessionsPane::new()),
-        PaneKind::Otp => return Box::new(otp::OtpPane::new()),
+        PaneKind::Otp => {
+            return make_addon_pane(&crate::addons::canonical_kind(PaneKind::Otp), state)
+        }
         PaneKind::Mail => return make_addon_pane(&crate::addons::mail_kind("main"), state),
         PaneKind::Addon { .. } => return make_addon_pane(kind, state),
         PaneKind::Usages => return Box::new(UsagesPane::from_state(state)),
@@ -100,6 +101,17 @@ fn make_addon_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane
         }
     }
     unavailable_addon(kind, state)
+}
+
+/// OTP is a single ephemeral box. A legacy session may also refer to the
+/// panel in a normal tab. Keep that layout and record, never a second vault.
+pub(crate) fn retired_otp_tile(state: &Value) -> Box<dyn robotou_core::Pane> {
+    Box::new(PlaceholderPane::unavailable_addon(
+        crate::addons::canonical_kind(PaneKind::Otp),
+        "OTP",
+        vec![t!("Open OTP from the launcher.")],
+        state,
+    ))
 }
 
 fn unavailable_addon(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> {

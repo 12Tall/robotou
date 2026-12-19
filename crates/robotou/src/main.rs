@@ -5,20 +5,27 @@ mod agent;
 mod agent_remote;
 mod agent_tools;
 mod app;
+mod calendar;
 mod changes;
 mod cmdbar;
 mod completions;
 mod confirm;
 mod context_menu;
 mod debug;
+mod desk;
+#[cfg(any(target_os = "linux", windows))]
+mod drafts;
+mod file_actions;
 #[allow(dead_code, unused_imports)]
 mod file_web;
 mod find_files;
 mod hintbar;
 mod host_metrics;
+#[cfg(any(target_os = "linux", windows))]
+mod instance;
 mod jobs;
 mod live;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod live_ipc;
 mod logging;
 mod lsp;
@@ -31,6 +38,7 @@ mod palette;
 mod palette_view;
 mod panes;
 mod persist;
+mod personal;
 mod plugin_requests;
 mod plugins;
 mod ports;
@@ -43,11 +51,15 @@ mod remote_file_ops;
 mod remote_files;
 mod remote_server;
 mod replace_files;
+#[cfg(any(target_os = "linux", windows))]
+mod resident;
 mod run;
 mod ssh_password;
 mod statusbar;
+mod sync_hub;
 mod term_sessions;
 mod term_setup;
+mod todo;
 mod tooltip;
 mod transfer;
 mod transfer_confirm;
@@ -91,6 +103,9 @@ use robotou_core::session::session_path;
 use robotou_core::t;
 
 const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--version]
+       robotou --resident [<folder>] [--session <name>] [--fresh]   (Linux/Windows)
+       robotou --resume | --resident-status                       (Linux/Windows)
+       robotou --outlook-client | --outlook-sync | --outlook-diagnose
        robotou update [--check] [--force] [--from <archive>]
        robotou collab <name> <folder|user@host:/folder> <relative-file> [--device <label>]
        robotou session list [--json]
@@ -103,7 +118,13 @@ const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--v
   <folder>          open this folder, with its own session (default: the last workspace)
   --session <name>  session to load and save
   --fresh           ignore the saved session and start a new workspace
+  --resident        start a persistent workspace; Ctrl+Alt+D detaches the display
+  --resume          reconnect to this profile's persistent workspace
+  --resident-status show whether a display is attached
   --version         print the version and exit
+  --outlook-client   set or clear the default Outlook application ID
+  --outlook-sync     review and sync the primary Outlook calendar (interactive)
+  --outlook-diagnose inspect skipped Outlook events (read-only)
   update            install the latest stable release over this one
     --check         only say whether there is a newer one
     --force         install it even over a local build, or the same build
@@ -220,7 +241,14 @@ fn workspace_operand(text: &str) -> WorkspaceOperand {
 #[derive(Debug, PartialEq, Eq)]
 enum Parsed {
     Run(Options),
+    #[cfg(any(target_os = "linux", windows))]
+    Resident(Options),
+    #[cfg(any(target_os = "linux", windows))]
+    Resume,
+    #[cfg(any(target_os = "linux", windows))]
+    ResidentStatus,
     Session(SessionCommand),
+    Outlook(calendar::Outlook),
     Collab {
         name: String,
         folder: String,
@@ -384,15 +412,42 @@ fn parse_grammar<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, Stri
         }
         return Ok(Parsed::Update { check, force, from });
     }
+    #[cfg(any(target_os = "linux", windows))]
+    let resident = match iter.peek().map(String::as_str) {
+        Some("--resume" | "--resident-status") => {
+            let command = iter.next().expect("peeked above");
+            if iter.next().is_some() {
+                return Err(format!("{command} takes no arguments"));
+            }
+            return Ok(if command == "--resume" {
+                Parsed::Resume
+            } else {
+                Parsed::ResidentStatus
+            });
+        }
+        Some("--resident") => {
+            iter.next();
+            true
+        }
+        _ => false,
+    };
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let resident = false;
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--version" | "-V"
-                if !opts.fresh
+            "--outlook-sync" | "--outlook-client" | "--outlook-diagnose" | "--version" | "-V"
+                if !resident
+                    && !opts.fresh
                     && opts.session.is_none()
                     && opts.workspace.is_none()
                     && iter.peek().is_none() =>
             {
-                return Ok(Parsed::Version);
+                return Ok(match arg.as_str() {
+                    "--outlook-client" => Parsed::Outlook(calendar::Outlook::Client),
+                    "--outlook-sync" => Parsed::Outlook(calendar::Outlook::Sync),
+                    "--outlook-diagnose" => Parsed::Outlook(calendar::Outlook::Diagnose),
+                    _ => Parsed::Version,
+                });
             }
             "-h" | "--help"
                 if !opts.fresh
@@ -416,6 +471,10 @@ fn parse_grammar<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, Stri
                 ))
             }
         }
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    if resident {
+        return Ok(Parsed::Resident(opts));
     }
     Ok(Parsed::Run(opts))
 }
@@ -579,8 +638,18 @@ fn main() -> Result<()> {
     if args.first().is_some_and(|a| a == "server") {
         std::process::exit(robotou_server::cli::main(&args[1..]));
     }
-    let opts = match parse_args(args) {
+    #[cfg(any(target_os = "linux", windows))]
+    if args.first().is_some_and(|arg| arg == resident::WORKER) {
+        return resident::worker(&args[1..]);
+    }
+    let opts = match parse_args(args.iter().cloned()) {
         Ok(Parsed::Run(opts)) => opts,
+        #[cfg(any(target_os = "linux", windows))]
+        Ok(Parsed::Resident(_)) => return resident::launch(&args),
+        #[cfg(any(target_os = "linux", windows))]
+        Ok(Parsed::Resume) => return resident::connect(true),
+        #[cfg(any(target_os = "linux", windows))]
+        Ok(Parsed::ResidentStatus) => return resident::connect(false),
         Ok(Parsed::Help) => {
             println!("{USAGE}");
             return Ok(());
@@ -602,6 +671,7 @@ fn main() -> Result<()> {
         }) => {
             return live::join(&name, &folder, path, device);
         }
+        Ok(Parsed::Outlook(command)) => return calendar::outlook_sync(command),
         Ok(Parsed::Session(command)) => {
             if let Err(message) = run_session_cli(command) {
                 eprintln!("{message:#}");
@@ -640,6 +710,17 @@ fn main() -> Result<()> {
             std::process::exit(2);
         }
     };
+    start(
+        opts,
+        #[cfg(any(target_os = "linux", windows))]
+        None,
+    )
+}
+
+fn start(
+    opts: Options,
+    #[cfg(any(target_os = "linux", windows))] owner: Option<&mut resident::Owner>,
+) -> Result<()> {
     let mut local_link = None;
     if let Ok(exe) = std::env::current_exe() {
         robotou_term::kept::use_server(exe.clone());
@@ -659,7 +740,7 @@ fn main() -> Result<()> {
     }
     // Classifying an operand can touch the filesystem, so it happens only after grammar parsing.
     let workspace = opts.workspace.as_deref().map(workspace_operand);
-    let mut initial_remote = match &workspace {
+    let initial_remote = match &workspace {
         Some(WorkspaceOperand::Remote { target, root }) => Some((target.clone(), root.clone())),
         _ => None,
     };
@@ -679,6 +760,7 @@ fn main() -> Result<()> {
                 folder: Some(folder),
                 fresh: opts.fresh,
                 follow_named: false,
+                recent_remote: None,
                 select: None,
             }
         }
@@ -692,6 +774,7 @@ fn main() -> Result<()> {
                 folder: Some(folder),
                 fresh: opts.fresh,
                 follow_named: false,
+                recent_remote: None,
                 select: None,
             }
         }
@@ -703,6 +786,7 @@ fn main() -> Result<()> {
                 folder: None,
                 fresh: opts.fresh,
                 follow_named: false,
+                recent_remote: None,
                 select: None,
             }
         }
@@ -712,19 +796,35 @@ fn main() -> Result<()> {
             folder: None,
             fresh: opts.fresh,
             follow_named: false,
+            recent_remote: None,
             select: None,
         },
     };
     if session_path(&next.session).is_none() {
         bail!(t!("invalid session name: {name}", name = next.session));
     }
+    #[cfg(any(target_os = "linux", windows))]
+    let instance = if instance::enabled() {
+        match instance::Instance::claim(
+            &next,
+            opts.session.is_some(),
+            initial_remote.as_ref(),
+            owner.is_some(),
+        )? {
+            Some(owner) => Some(owner),
+            None => return Ok(()),
+        }
+    } else {
+        None
+    };
     let request = start_request(workspace.as_ref(), opts.session.as_deref());
     // Canonical, as for `robotou .`, so a folder reached through a link has one session.
     let cwd = std::env::current_dir().and_then(std::fs::canonicalize).ok();
     // Only a bare, non-destructive named launch may join a live workspace. A
     // peer never reaches startup persistence, terminal restoration or plugins.
     #[cfg(target_os = "linux")]
-    let request = if workspace.is_none() && opts.session.is_some() && !opts.fresh {
+    let request = if owner.is_none() && workspace.is_none() && opts.session.is_some() && !opts.fresh
+    {
         workspaces::StartRequest::Join
     } else {
         request
@@ -743,7 +843,7 @@ fn main() -> Result<()> {
     };
     let mut last_session = workspaces::LastSessionMarker::new(&start);
     // Said once the first workspace is open.
-    let mut start_notice = start.notice;
+    let start_notice = start.notice;
     if start.folder.is_some() {
         next.folder = start.folder;
     }
@@ -763,81 +863,54 @@ fn main() -> Result<()> {
     // The vaults' passphrase is remembered in the system's credential store, unless
     // `[vault] remember = false`.
     if robotou_vault::remember_enabled(&persist::user_config_text()) {
-        robotou_otp::Keyring::shared().set_store(std::sync::Arc::new(robotou_vault::SystemStore));
+        robotou_vault::Keyring::shared().set_store(std::sync::Arc::new(robotou_vault::SystemStore));
     }
     term_setup::install_panic_hook();
     update::clean_up();
-    let mut fresh = next.fresh;
-    let mut initial_start = true;
-    let (mut terminal, guard) = term_setup::enter()?;
-    let mut detached = false;
-    // Each workspace runs until it quits, or switches to another (`workspace open`, the picker).
-    let result = loop {
-        if let Some(folder) = &next.folder {
-            if let Err(e) = std::env::set_current_dir(folder) {
-                tracing::warn!("cannot enter {}: {e}", folder.display());
-            }
-        }
-        let lock = match next.lock.take() {
-            Some(lock) => lock,
-            None => match workspaces::SessionLock::acquire_resolved(&next.session) {
-                Ok((resolved, lock)) => {
-                    next.session = resolved;
-                    lock
-                }
-                Err(error) => break Err(error),
-            },
-        };
-        let mut app = match (initial_start, initial_remote.is_some()) {
-            (true, true) => {
-                persist::start_without_reopen(&next.session, fresh, local_link.clone(), Some(lock))
-            }
-            (true, false) => persist::start(&next.session, fresh, local_link.clone(), Some(lock)),
-            (false, true) => persist::start_workspace_without_reopen(
-                &next.session,
-                fresh,
-                local_link.clone(),
-                Some(lock),
-            ),
-            (false, false) => {
-                persist::start_workspace(&next.session, fresh, local_link.clone(), Some(lock))
-            }
-        };
-        initial_start = false;
-        if let Some((target, root)) = initial_remote.take() {
-            app.remote_open_at(&target, Some(root));
-        }
-        if let Some(path) = next.select.take() {
-            app.broadcast(&robotou_core::PaneEvent::FilesChanged(Some(path)));
-        }
-        if let Some(notice) = start_notice.take() {
-            app.notify(notice);
-        }
-        if let Err(error) = last_session.opened(&next.session) {
-            app.notify(error.to_string());
-        }
-        workspaces::remember(workspaces::Place::Local(app.files_root()));
-        if let Err(err) = run::run(&mut terminal, &mut app) {
-            break Err(err);
-        }
-        match app.switch_to.take() {
-            Some(to) => {
-                fresh = to.fresh;
-                next = to;
-            }
-            None => {
-                detached = app.detached;
-                break Ok(());
-            }
-        }
-        // Nothing of the workspace left behind stays on screen, images included.
-        drop(app);
-        if let Err(err) = terminal.clear() {
-            break Err(err.into());
-        }
+    // Only the initial launch may change the process directory. Parked workspaces
+    // continue running workers while Desk opens subsequent roots explicitly.
+    if let Some(folder) = &next.folder {
+        std::env::set_current_dir(folder)
+            .with_context(|| format!("cannot enter {}", folder.display()))?;
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    let headless = owner.is_some();
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let headless = false;
+    let mut display = (!headless).then(term_setup::enter).transpose()?;
+    let mut desk = desk::Desk::default();
+    desk.start_sync();
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        desk.instance = instance;
+    }
+    let mut app = if let Some((target, root)) = initial_remote {
+        let mut app =
+            persist::start_without_reopen(&next.session, next.fresh, local_link, next.lock);
+        app.remote_open_at(&target, Some(root));
+        app
+    } else {
+        persist::start(&next.session, next.fresh, local_link, next.lock)
     };
+    if let Some(notice) = start_notice {
+        app.notify(notice);
+    }
+    if let Err(error) = last_session.opened(&next.session) {
+        app.notify(error.to_string());
+    }
+    workspaces::remember(workspaces::Place::Local(app.files_root()));
+    let result = match display.as_mut() {
+        Some((terminal, _)) => run::run(terminal, &mut app, &mut desk),
+        #[cfg(any(target_os = "linux", windows))]
+        None => owner.expect("headless owner").serve(&mut app, &mut desk),
+        #[cfg(not(any(target_os = "linux", windows)))]
+        None => unreachable!(),
+    };
+    let detached = !headless && app.detached;
+    drop(app);
+    drop(desk);
     // The screen is the shell's again before saying anything.
-    drop(guard);
+    drop(display);
     robotou_server::local::end();
     if detached && result.is_ok() {
         println!(
@@ -925,6 +998,17 @@ mod main_tests {
             "one folder"
         );
         assert_eq!(parse_args(["--version".to_string()]), Ok(Parsed::Version));
+        for flag in ["--outlook-sync", "--outlook-client", "--outlook-diagnose"] {
+            assert!(parse_args([flag.to_string()]).is_ok());
+            assert!(parse_args([flag, "argument"].map(String::from)).is_err());
+        }
+        for args in [
+            ["--outlook-sync", "--fresh"],
+            ["--outlook-sync", "path"],
+            ["--fresh", "--outlook-sync"],
+        ] {
+            assert!(parse_args(args.map(String::from)).is_err());
+        }
         assert!(matches!(
             parse_args(["--session", "work", "dev:/src"].map(String::from)),
             Ok(Parsed::Run(Options {

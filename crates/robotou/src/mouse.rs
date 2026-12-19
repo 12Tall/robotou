@@ -43,6 +43,9 @@ fn dock_size(value: i32, lo: u16, hi: u16) -> u16 {
 impl App {
     /// Handles a mouse event using the current time for double clicks.
     pub fn handle_mouse(&mut self, ev: MouseEvent) {
+        if self.desk_mouse(ev) {
+            return;
+        }
         self.handle_mouse_at(ev, Instant::now());
     }
 
@@ -479,7 +482,7 @@ impl App {
         self.pane_rects(self.screen)
             .into_iter()
             .find(|(p, _)| *p == id)
-            .map(|(_, rect)| ui::chrome(rect, ui::regions(self.screen, self.hint_row()).body).inner)
+            .map(|(_, rect)| ui::chrome(rect, ui::workspace_regions(self.screen, self).body).inner)
     }
 
     /// The area a divider divides on the current screen.

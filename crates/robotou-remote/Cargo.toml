@@ -18,9 +18,9 @@ serde_json.workspace = true
 toml.workspace = true
 thiserror.workspace = true
 zeroize = "1"
+tempfile.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 url.workspace = true
 flate2.workspace = true
 sha2.workspace = true

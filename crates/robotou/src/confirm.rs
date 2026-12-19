@@ -20,7 +20,8 @@ use crate::workspaces::Switch;
 
 const WIDTH: u16 = 64;
 const MAX_HEIGHT: u16 = 13;
-const BUTTON_GAP: u16 = 2;
+// Three slots plus two one-cell gaps fit the inner width at 60 columns.
+const BUTTON_WIDTH: u16 = 18;
 
 /// Keep title and actions on the same rows when the explanation, locale or item count changes.
 /// Extra content scrolls inside the frame instead of moving it.
@@ -90,46 +91,59 @@ pub(crate) fn point_in(rect: Rect, column: u16, row: u16) -> bool {
         && row < rect.y.saturating_add(rect.height)
 }
 
-/// Lay out a semantic action sequence with equal-width buttons. It is right aligned when it fits
-/// on one row and stacked in the same order when it does not.
+/// Reserve the same three slots for Cancel, an optional middle action and
+/// the affirmative action. Changing the labels must not move the hit targets.
 pub(crate) fn decision_layout<T: Copy>(
     inner: Rect,
     labels: &[(T, String)],
 ) -> (Vec<(T, String, Rect)>, u16) {
-    if labels.is_empty() || inner.width == 0 || inner.height == 0 {
+    if labels.is_empty() || inner.is_empty() {
         return (Vec::new(), 0);
     }
-    let width = labels
+    let longest = labels
         .iter()
-        .map(|(_, label)| label.width() as u16 + 2)
+        .map(|(_, label)| label.width())
         .max()
-        .unwrap_or(1)
-        .min(inner.width);
-    let horizontal = width
-        .saturating_mul(labels.len() as u16)
-        .saturating_add(BUTTON_GAP.saturating_mul(labels.len().saturating_sub(1) as u16))
-        <= inner.width;
-    let rows = if horizontal { 1 } else { labels.len() as u16 };
-    let first_y = inner.bottom().saturating_sub(rows);
-    let total = width
-        .saturating_mul(labels.len() as u16)
-        .saturating_add(BUTTON_GAP.saturating_mul(labels.len().saturating_sub(1) as u16));
-    let mut x = inner
-        .right()
-        .saturating_sub(if horizontal { total } else { width });
-    let mut y = first_y;
+        .unwrap_or(0);
+    let width = if labels.len() == 1 {
+        longest + 2
+    } else {
+        longest.max(usize::from(BUTTON_WIDTH))
+    }
+    .min(usize::from(inner.width)) as u16;
+    let horizontal = labels.len() == 1 || 3 * width + 2 <= inner.width;
+    // Keep the middle row free for two-action dialogs unless that would
+    // leave fewer than two rows of context in a short pane.
+    let rows = if horizontal {
+        1
+    } else if inner.height < 6 {
+        labels.len() as u16
+    } else {
+        3
+    };
     let mut placed = Vec::with_capacity(labels.len());
-    for (choice, label) in labels {
+    for (index, (choice, label)) in labels.iter().enumerate() {
+        let last = index + 1 == labels.len();
+        let x = if !horizontal || last {
+            inner.right() - width
+        } else if index == 0 {
+            inner.x
+        } else {
+            inner.x + (inner.width - width) / 2
+        };
+        let y = if horizontal || last {
+            inner.bottom() - 1
+        } else {
+            inner
+                .bottom()
+                .saturating_sub(rows)
+                .saturating_add(index as u16)
+        };
         placed.push((
             *choice,
             label.clone(),
             Rect::new(x, y, width, 1).intersection(inner),
         ));
-        if horizontal {
-            x = x.saturating_add(width + BUTTON_GAP);
-        } else {
-            y = y.saturating_add(1);
-        }
     }
     (placed, rows)
 }
@@ -147,6 +161,13 @@ pub enum Then {
     Quit,
     /// Open another workspace.
     Switch(Switch),
+    InstallServer(Box<crate::remote_server::InstallJob>),
+    InstallRecommendations(Box<crate::lsp::recommend::Batch>),
+    SaveNew(crate::file_actions::NewFile),
+    MoveCut(Box<crate::file_actions::MovePlan>),
+    CopyRemote(Box<crate::file_actions::CopyPlan>),
+    #[cfg(any(target_os = "linux", windows))]
+    Drafts(crate::drafts::Approval),
     /// Nothing: the box only tells something, with one button that closes it.
     Info,
 }
@@ -496,6 +517,29 @@ impl App {
             Then::Switch(to) => {
                 self.workspace_switch_armed = true;
                 self.switch_workspace(to);
+            }
+            Then::InstallServer(job) => self.start_server_install(*job),
+            Then::InstallRecommendations(batch) => self.install_recommendations(*batch),
+            Then::CopyRemote(approved) => {
+                if let Err(err) = self.confirm_remote_copy(*approved) {
+                    self.alert(err.to_string());
+                }
+            }
+            Then::MoveCut(approved) => {
+                if let Err(err) = self.confirm_cut(*approved) {
+                    self.alert(err.to_string());
+                }
+            }
+            Then::SaveNew(approved) => {
+                if let Err(err) = self.confirm_new_file(approved) {
+                    self.alert(err.to_string());
+                }
+            }
+            #[cfg(any(target_os = "linux", windows))]
+            Then::Drafts(approval) => {
+                if let Err(err) = self.accept_drafts(approval) {
+                    self.alert(err.to_string());
+                }
             }
             Then::Info => {}
         }

@@ -1,0 +1,82 @@
+name: Mail regressions (Windows)
+
+on:
+  # The main CI covers main and PRs. A push also works before dispatch is
+  # available on the default branch, including the first push of this file.
+  push:
+    branches-ignore: [main]
+    paths:
+      - .github/workflows/mail-windows.yml
+      - crates/robotou-mail/src/account.rs
+      - crates/robotou-mail/src/imap.rs
+      - crates/robotou-mail/src/message.rs
+      - crates/robotou-mail/src/testing.rs
+      - crates/robotou-mail/src/worker.rs
+      - crates/robotou-mail-addon/src/agent.rs
+      - crates/robotou-mail-addon/src/tui/**
+      - crates/robotou-mail-addon/src/web/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mail:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@v2
+      - name: Test mail accounts, Agent, search, transport failures and Web Mail
+        shell: bash
+        run: |
+          set -euo pipefail
+          tests=(
+            account::tests::presets_know_the_big_providers_and_guess_the_rest
+            agent::tests::lost_mutation_worker_preserves_unknown_in_history
+            agent::tests::move_destination_must_be_named_in_the_user_task
+            agent::tests::queued_read_completion_is_not_continued_by_background_poll_after_lock
+            agent::tests::started_agent_mutation_remains_unknown_after_stop_and_generation_change
+            agent::tests::unknown_mutation_stops_but_preserves_the_round_on_the_next_request
+            agent::tests::worker_channel_closure_after_mutation_submission_is_unknown
+            imap::tests::search_keeps_server_sort_order_when_fetched_headers_lack_dates
+            imap::tests::search_ranks_epoch_invalid_dates_and_ties_consistently
+            imap::tests::sort_and_local_ranking_use_internal_date_for_an_undated_recent_message
+            message::tests::invalid_sent_dates_fall_back_without_normalizing_impossible_days
+            worker::tests::create_timeout_and_malformed_completion_discard_session_without_replay
+            worker::tests::lost_smtp_data_acknowledgement_is_unknown_and_data_is_sent_once
+            worker::tests::smtp_disconnect_during_rcpt_is_definite_and_never_sends_data
+            tui::tests::the_form_fills_known_servers_and_asks_for_what_is_missing
+            tui::tests::gmail_is_not_offered_or_submitted_as_a_new_account
+            tui::tests::microsoft_sign_in_goes_through_the_browser_and_keeps_the_refresh_token
+            tui::tests::without_a_client_id_microsoft_uses_thunderbirds_and_a_pasted_address_finishes
+            tui::tests::web_explicit_lock_invalidates_the_shared_tui_generation
+            tui::tests::lock_r2a::web_activity_survives_the_original_deadline_then_idle_keeps_a_locked_service
+            web::tests::all_folder_search_does_not_compare_uids_across_mailboxes_on_date_ties
+            web::tests::web_explicit_lock_invalidates_generation_before_a_blocked_read_finishes
+            web::tests::web_explicit_lock_holds_remembered_credentials_and_retains_locked_shell
+            web::tests::web_send_returns_structured_sent_copy_unknown_success
+            web::tests::spa_recovery_is_bounded_and_requires_a_confirmed_session
+            web::tests::spa_distinguishes_sent_copy_uncertainty_from_an_unknown_send
+            web::tests::spa_characterizes_dirty_draft_navigation_and_lock_clearing
+            web::tests::spa_bulk_actions_follow_the_loaded_selection
+            web::tests::app_page_captures_each_selected_locale_without_changing_global_language
+            i18n_tests::every_web_mail_key_is_translated_with_the_same_placeholders
+          )
+          results=$(mktemp)
+          cargo test --locked -p robotou-mail -p robotou-mail-addon -p robotou --lib --bin robotou \
+            -- --exact --format pretty --color never "${tests[@]}" | tr -d '\r' | tee "$results"
+
+          # Cargo returns success even when a filter matches no tests or only ignored tests.
+          for test in "${tests[@]}"; do
+            if ! grep -Fxq "test $test ... ok" "$results"; then
+              echo "::error::Missing or skipped mail regression: $test"
+              exit 1
+            fi
+          done

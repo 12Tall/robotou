@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use interprocess::local_socket::{prelude::*, ListenerOptions, Stream};
@@ -29,14 +29,14 @@ use robotou_core::shell_integration::{
 use robotou_core::t;
 use robotou_core::workspace_fs::{FileSystemBackend as _, LocalBackend, RelPath};
 
-/// Rows of scrollback each session keeps.
-const SCROLLBACK: usize = 10_000;
 /// Output a client may have queued before its session stops reading the PTY.
 const PENDING_LIMIT: usize = 4 << 20;
 /// How long a session waits for a stuck client before dropping it.
 const STUCK_CLIENT: Duration = Duration::from_secs(30);
 /// A kept process left without its client is ended after this long.
 pub const KEPT_PROCESS_IDLE: Duration = Duration::from_secs(2 * 60 * 60);
+/// Maximum queued writes ahead of a session's PTY writer.
+const SESSION_WRITE_QUEUE_CAP: usize = 4096;
 
 /// The default shell: `$SHELL` (else `/bin/sh`) on Unix. Windows prefers an available pwsh,
 /// then keeps the historical COMSPEC / Windows PowerShell fallback.
@@ -135,15 +135,127 @@ enum Out {
     Detached,
 }
 
+#[derive(Default)]
+struct PendingState {
+    bytes: usize,
+    over_budget_since: Option<Instant>,
+}
+
+/// Bytes queued for a subscriber and the start of its current continuous over-budget interval.
+struct PendingOutput {
+    state: Mutex<PendingState>,
+}
+
+enum BudgetState {
+    Within,
+    Wait(Duration),
+    Expired,
+}
+
+impl PendingOutput {
+    fn new(bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(PendingState {
+                bytes,
+                over_budget_since: None,
+            }),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        lock(&self.state).bytes
+    }
+
+    fn add(&self, bytes: usize, now: Instant) {
+        let mut state = lock(&self.state);
+        state.bytes = state.bytes.saturating_add(bytes);
+        if state.bytes > PENDING_LIMIT && state.over_budget_since.is_none() {
+            state.over_budget_since = Some(now);
+        }
+    }
+
+    fn try_add_with_limit(&self, bytes: usize, now: Instant) -> bool {
+        let mut state = lock(&self.state);
+        if state.bytes.saturating_add(bytes) > PENDING_LIMIT {
+            return false;
+        }
+        state.bytes = state.bytes.saturating_add(bytes);
+        if state.bytes > PENDING_LIMIT && state.over_budget_since.is_none() {
+            state.over_budget_since = Some(now);
+        }
+        true
+    }
+
+    fn subtract_with(&self, bytes: usize, before_clear: &dyn Fn()) {
+        let mut state = lock(&self.state);
+        state.bytes = state.bytes.saturating_sub(bytes);
+        if state.bytes <= PENDING_LIMIT {
+            before_clear();
+            state.over_budget_since = None;
+        }
+    }
+
+    fn subtract(&self, bytes: usize) {
+        self.subtract_with(bytes, &|| {});
+    }
+
+    fn budget(&self, now: Instant, stuck_window: Duration) -> BudgetState {
+        let mut state = lock(&self.state);
+        if state.bytes <= PENDING_LIMIT {
+            state.over_budget_since = None;
+            return BudgetState::Within;
+        }
+        let since = *state.over_budget_since.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(since);
+        match stuck_window.checked_sub(elapsed) {
+            Some(left) if !left.is_zero() => BudgetState::Wait(left.min(Duration::from_secs(1))),
+            _ => BudgetState::Expired,
+        }
+    }
+}
+
 /// A client showing a session.
 struct Subscriber {
     id: u64,
+    generation: u64,
     /// The connection it shows the session on.
     conn: usize,
     integration: bool,
     tx: Sender<Out>,
-    /// Bytes queued for it and not yet written to its socket.
-    pending: Arc<AtomicUsize>,
+    pending: Arc<PendingOutput>,
+}
+
+impl Subscriber {
+    fn within_budget(&self, now: Instant, stuck_window: Duration) -> bool {
+        !matches!(self.pending.budget(now, stuck_window), BudgetState::Expired)
+    }
+
+    fn send_foreign(&self, bytes: &[u8], now: Instant, stuck_window: Duration) -> bool {
+        if !self.within_budget(now, stuck_window) || !self.send(bytes, now) {
+            return false;
+        }
+        self.within_budget(now, stuck_window)
+    }
+
+    fn send(&self, bytes: &[u8], now: Instant) -> bool {
+        self.pending.add(bytes.len(), now);
+        if self.tx.send(Out::Bytes(bytes.to_vec())).is_err() {
+            self.pending.subtract(bytes.len());
+            return false;
+        }
+        true
+    }
+
+    fn send_watcher(&self, bytes: &[u8], now: Instant) -> bool {
+        if !self.pending.try_add_with_limit(bytes.len(), now) {
+            return false;
+        }
+        if self.tx.send(Out::Bytes(bytes.to_vec())).is_err() {
+            self.pending.subtract(bytes.len());
+            return false;
+        }
+        true
+    }
 }
 
 /// The screen and the clients showing it, under one lock so a new client's first screen and
@@ -156,9 +268,53 @@ struct Screen {
     watchers: HashMap<u64, Vec<Subscriber>>,
 }
 
-/// One shell kept running.
+impl Screen {
+    fn remove_watchers(&mut self, id: u64) {
+        self.watchers.remove(&id);
+    }
+}
+
+fn new_session_screen(
+    rows: std::num::NonZeroU16,
+    cols: std::num::NonZeroU16,
+    integration: IntegrationState,
+) -> Screen {
+    Screen {
+        parser: vt100::Parser::new_with_callbacks(
+            rows,
+            cols,
+            crate::agent_screen::HISTORY_ROWS,
+            Default::default(),
+        ),
+        decoder: OscDecoder::default(),
+        integration,
+        subscribers: Vec::new(),
+        watchers: HashMap::new(),
+    }
+}
+
+/// A client may reuse its attachment id while old PTY writes are still pending.
+#[derive(Clone, Copy)]
+struct Subscription {
+    id: u64,
+    generation: u64,
+}
+
+struct SubscriptionOutput {
+    rx: Receiver<Out>,
+    pending: Arc<PendingOutput>,
+    snapshot_len: usize,
+    metadata: Option<IntegrationMetadata>,
+    foreign_sequence: u64,
+    foreign_count: u64,
+}
+
 #[derive(Clone, Copy, Default)]
 struct AttachmentInput {
+    generation: u64,
+    // Writer bookkeeping lives only as long as this attachment.
+    written: u64,
+    last_probe: Option<u64>,
     foreign_sequence: u64,
     foreign_count: u64,
     foreign_tail: bool,
@@ -166,20 +322,28 @@ struct AttachmentInput {
 
 struct SessionInput {
     attachments: HashMap<u64, AttachmentInput>,
-    queue: Sender<SessionWrite>,
+    queue: SyncSender<SessionWrite>,
+}
+
+impl SessionInput {
+    fn current_mut(&mut self, key: Subscription) -> Option<&mut AttachmentInput> {
+        self.attachments
+            .get_mut(&key.id)
+            .filter(|s| s.generation == key.generation)
+    }
 }
 
 enum SessionWrite {
     Stop,
     Attachment {
-        attachment: u64,
+        attachment: Subscription,
         bytes: Vec<u8>,
         /// Reports PTY progress to this attachment's socket-credit worker.
         credit: Sender<u32>,
     },
     Reply(Vec<u8>),
     Probe {
-        attachment: u64,
+        attachment: Subscription,
         written_bytes: u64,
         foreign_sequence: u64,
         foreign_count: u64,
@@ -189,12 +353,12 @@ enum SessionWrite {
 }
 
 fn enqueue_terminal_data(
-    queue: &Sender<SessionWrite>,
-    attachment: u64,
+    queue: &SyncSender<SessionWrite>,
+    attachment: Subscription,
     bytes: &[u8],
     credit: &Sender<u32>,
 ) {
-    let _ = queue.send(SessionWrite::Attachment {
+    let _ = queue.try_send(SessionWrite::Attachment {
         attachment,
         bytes: bytes.to_vec(),
         credit: credit.clone(),
@@ -248,11 +412,13 @@ fn foreign_updates(
     updates
 }
 
-fn publish_foreign(screen: &Mutex<Screen>, updates: Vec<(u64, AttachmentInput)>) {
-    if updates.is_empty() {
-        return;
-    }
-    let screen = lock(screen);
+fn publish_foreign_locked(
+    input: &SessionInput,
+    screen: &mut Screen,
+    updates: Vec<(u64, AttachmentInput)>,
+    stuck_window: Duration,
+    now: &dyn Fn() -> Instant,
+) {
     let Some(token) = screen
         .integration
         .metadata()
@@ -261,35 +427,89 @@ fn publish_foreign(screen: &Mutex<Screen>, updates: Vec<(u64, AttachmentInput)>)
         return;
     };
     for (attachment, state) in updates {
+        if input
+            .attachments
+            .get(&attachment)
+            .is_none_or(|current| current.generation != state.generation)
+        {
+            continue;
+        }
         let bytes = integration_frame(&IntegrationEvent::ForeignInput {
             token: token.clone(),
             sequence: state.foreign_sequence,
             count: state.foreign_count,
             tail: state.foreign_tail,
         });
-        for subscriber in screen
-            .subscribers
-            .iter()
-            .filter(|subscriber| subscriber.id == attachment && subscriber.integration)
-            .chain(screen.watchers.get(&attachment).into_iter().flatten())
-        {
-            subscriber.pending.fetch_add(bytes.len(), Ordering::Relaxed);
-            let _ = subscriber.tx.send(Out::Bytes(bytes.clone()));
+        let now = now();
+        screen.subscribers.retain(|subscriber| {
+            subscriber.id != attachment
+                || !subscriber.integration
+                || subscriber.generation != state.generation
+                || subscriber.send_foreign(&bytes, now, stuck_window)
+        });
+        if let Some(watchers) = screen.watchers.get_mut(&attachment) {
+            watchers.retain(|watcher| watcher.send_watcher(&bytes, now));
+            if watchers.is_empty() {
+                screen.watchers.remove(&attachment);
+            }
         }
     }
+}
+
+fn lock_for_publication<'a, T>(mutex: &'a Mutex<T>, on_wait: &dyn Fn()) -> MutexGuard<'a, T> {
+    match mutex.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            on_wait();
+            lock(mutex)
+        }
+    }
+}
+
+fn publish_foreign_with(
+    input: &Mutex<SessionInput>,
+    screen: &Mutex<Screen>,
+    updates: Vec<(u64, AttachmentInput)>,
+    stuck_window: Duration,
+    now: &dyn Fn() -> Instant,
+    on_input_wait: &dyn Fn(),
+) {
+    if updates.is_empty() {
+        return;
+    }
+    // Lock order for attachment lifecycle and publication is always input, then screen.
+    let input = lock_for_publication(input, on_input_wait);
+    let mut screen = lock(screen);
+    publish_foreign_locked(&input, &mut screen, updates, stuck_window, now);
+}
+
+fn publish_foreign_with_window(
+    input: &Mutex<SessionInput>,
+    screen: &Mutex<Screen>,
+    updates: Vec<(u64, AttachmentInput)>,
+    stuck_window: Duration,
+) {
+    publish_foreign_with(input, screen, updates, stuck_window, &Instant::now, &|| {});
+}
+
+fn publish_foreign(
+    input: &Mutex<SessionInput>,
+    screen: &Mutex<Screen>,
+    updates: Vec<(u64, AttachmentInput)>,
+) {
+    publish_foreign_with_window(input, screen, updates, STUCK_CLIENT);
 }
 
 fn spawn_session_writer(
     mut writer: Box<dyn Write + Send>,
     writes: Receiver<SessionWrite>,
-    input: Arc<Mutex<SessionInput>>,
+    input: Weak<Mutex<SessionInput>>,
     screen: Arc<Mutex<Screen>>,
-) {
+) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("robotou-session-writer".into())
         .spawn(move || {
-            let mut written: HashMap<u64, u64> = HashMap::new();
-            let mut last_probe: HashMap<u64, u64> = HashMap::new();
             while let Ok(item) = writes.recv() {
                 match item {
                     SessionWrite::Stop => break,
@@ -299,23 +519,31 @@ fn spawn_session_writer(
                         credit,
                     } => {
                         let (progress, _result) = write_attachment(&mut *writer, &bytes, &credit);
-                        let total = written.entry(attachment).or_default();
-                        *total = total.saturating_add(progress as u64);
                         let (count, tail) = conservative_input_count(&bytes[..progress]);
+                        let Some(input) = input.upgrade() else {
+                            continue;
+                        };
                         let updates = {
                             let mut input = lock(&input);
-                            foreign_updates(&mut input, Some(attachment), count, tail)
+                            let source = input.current_mut(attachment).map(|state| {
+                                state.written = state.written.saturating_add(progress as u64);
+                                attachment.id
+                            });
+                            foreign_updates(&mut input, source, count, tail)
                         };
-                        publish_foreign(&screen, updates);
+                        publish_foreign(&input, &screen, updates);
                     }
                     SessionWrite::Reply(bytes) => {
                         let _ = writer.write_all(&bytes).and_then(|()| writer.flush());
                         let (count, tail) = conservative_input_count(&bytes);
+                        let Some(input) = input.upgrade() else {
+                            continue;
+                        };
                         let updates = {
                             let mut input = lock(&input);
                             foreign_updates(&mut input, None, count, tail)
                         };
-                        publish_foreign(&screen, updates);
+                        publish_foreign(&input, &screen, updates);
                     }
                     SessionWrite::Probe {
                         attachment,
@@ -326,39 +554,100 @@ fn spawn_session_writer(
                         verdict,
                     } => {
                         use crate::proto::ProbeVerdict;
-                        let current_written = written.get(&attachment).copied().unwrap_or(0);
-                        let admitted = {
-                            let input = lock(&input);
-                            input.attachments.len() == 1
-                                && input.attachments.get(&attachment).is_some_and(|state| {
-                                    state.foreign_sequence == foreign_sequence
-                                        && state.foreign_count == foreign_count
-                                })
-                                && last_probe
-                                    .get(&attachment)
-                                    .is_none_or(|last| written_bytes > *last)
+                        let Some(input) = input.upgrade() else {
+                            let _ = verdict.send(Ok(crate::proto::ProbeVerdict::Rejected));
+                            continue;
                         };
-                        let answer = if !admitted {
-                            Ok(ProbeVerdict::Rejected)
-                        } else if current_written < written_bytes {
-                            Ok(ProbeVerdict::Deferred)
-                        } else if current_written > written_bytes {
-                            Ok(ProbeVerdict::Rejected)
-                        } else {
-                            match writer.write_all(&bytes).and_then(|()| writer.flush()) {
+                        let state = {
+                            let input = lock(&input);
+                            input
+                                .attachments
+                                .get(&attachment.id)
+                                .copied()
+                                .filter(|state| {
+                                    input.attachments.len() == 1
+                                        && state.generation == attachment.generation
+                                        && state.foreign_sequence == foreign_sequence
+                                        && state.foreign_count == foreign_count
+                                        && state.last_probe.is_none_or(|last| written_bytes > last)
+                                })
+                        };
+                        let answer = match state {
+                            None => Ok(ProbeVerdict::Rejected),
+                            Some(s) if s.written < written_bytes => Ok(ProbeVerdict::Deferred),
+                            Some(s) if s.written > written_bytes => Ok(ProbeVerdict::Rejected),
+                            Some(_) => match writer.write_all(&bytes).and_then(|()| writer.flush())
+                            {
                                 Ok(()) => {
-                                    last_probe.insert(attachment, written_bytes);
+                                    if let Some(state) = lock(&input).current_mut(attachment) {
+                                        state.last_probe = Some(written_bytes);
+                                    }
                                     Ok(ProbeVerdict::Written)
                                 }
                                 Err(error) => Err(error),
-                            }
+                            },
                         };
                         let _ = verdict.send(answer);
                     }
                 }
             }
         })
-        .expect("session writer thread");
+        .expect("session writer thread")
+}
+
+fn subscribe_to_session(
+    input: &Mutex<SessionInput>,
+    screen: &Mutex<Screen>,
+    key: Subscription,
+    conn: usize,
+    integration: bool,
+    agent_checkpoint: bool,
+    after_registration: impl FnOnce(),
+) -> Option<SubscriptionOutput> {
+    let id = key.id;
+    let (tx, rx) = channel();
+    let pending = Arc::new(PendingOutput::new(0));
+    // Publication and attachment lifecycle always lock input before screen.
+    let mut input = lock(input);
+    if input.attachments.contains_key(&id) {
+        return None;
+    }
+    let updates = foreign_updates(&mut input, None, 0, true);
+    let state = input.attachments.entry(id).or_default();
+    state.generation = key.generation;
+    state.foreign_sequence = 1;
+    state.foreign_tail = true;
+    after_registration();
+    let foreign_sequence = state.foreign_sequence;
+    let foreign_count = state.foreign_count;
+    let mut screen = lock(screen);
+    publish_foreign_locked(&input, &mut screen, updates, STUCK_CLIENT, &Instant::now);
+    let metadata = integration
+        .then(|| screen.integration.metadata().cloned())
+        .flatten();
+    let mut first = crate::agent_screen::snapshot(&mut screen.parser, agent_checkpoint);
+    if let Some(current) = &metadata {
+        first.extend(integration_snapshot(current));
+    }
+    let snapshot_len = first.len();
+    pending.add(snapshot_len, Instant::now());
+    let _ = tx.send(Out::Bytes(first));
+    screen.subscribers.push(Subscriber {
+        id,
+        generation: key.generation,
+        conn,
+        integration,
+        tx,
+        pending: Arc::clone(&pending),
+    });
+    Some(SubscriptionOutput {
+        rx,
+        pending,
+        snapshot_len,
+        metadata,
+        foreign_sequence,
+        foreign_count,
+    })
 }
 
 struct Session {
@@ -376,7 +665,7 @@ struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = lock(&self.input).queue.send(SessionWrite::Stop);
+        let _ = lock(&self.input).queue.try_send(SessionWrite::Stop);
     }
 }
 
@@ -429,28 +718,22 @@ impl Session {
         let child = pair.slave.spawn_command(cmd).map_err(io::Error::other)?;
         drop(pair.slave);
         let writer = pair.master.take_writer().map_err(io::Error::other)?;
-        let screen = Arc::new(Mutex::new(Screen {
-            parser: vt100::Parser::new_with_callbacks(
-                nonzero(size.rows),
-                nonzero(size.cols),
-                SCROLLBACK,
-                Default::default(),
-            ),
-            decoder: OscDecoder::default(),
-            integration: plan
-                .integration
-                .ok()
-                .map(|launch| IntegrationState::awaiting(launch.token))
-                .unwrap_or(IntegrationState::Unavailable),
-            subscribers: Vec::new(),
-            watchers: HashMap::new(),
-        }));
-        let (queue, writes) = channel();
+        let integration = plan
+            .integration
+            .ok()
+            .map(|launch| IntegrationState::awaiting(launch.token))
+            .unwrap_or(IntegrationState::Unavailable);
+        let screen = Arc::new(Mutex::new(new_session_screen(
+            nonzero(size.rows),
+            nonzero(size.cols),
+            integration,
+        )));
+        let (queue, writes) = sync_channel(SESSION_WRITE_QUEUE_CAP);
         let input = Arc::new(Mutex::new(SessionInput {
             attachments: HashMap::new(),
             queue,
         }));
-        spawn_session_writer(writer, writes, Arc::clone(&input), Arc::clone(&screen));
+        spawn_session_writer(writer, writes, Arc::downgrade(&input), Arc::clone(&screen));
         Ok(Session {
             name: name.to_string(),
             cwd: cwd.to_path_buf(),
@@ -476,7 +759,7 @@ impl Session {
 
     fn write_reply(&self, bytes: &[u8]) {
         let queue = lock(&self.input).queue.clone();
-        let _ = queue.send(SessionWrite::Reply(bytes.to_vec()));
+        let _ = queue.try_send(SessionWrite::Reply(bytes.to_vec()));
     }
 
     fn probe(
@@ -487,18 +770,33 @@ impl Session {
         foreign_count: u64,
         bytes: &[u8],
     ) -> io::Result<Receiver<io::Result<crate::proto::ProbeVerdict>>> {
-        let queue = lock(&self.input).queue.clone();
         let (verdict, answer) = channel();
-        queue
-            .send(SessionWrite::Probe {
-                attachment,
+        let input = lock(&self.input);
+        let Some(state) = input.attachments.get(&attachment) else {
+            let _ = verdict.send(Ok(crate::proto::ProbeVerdict::Rejected));
+            return Ok(answer);
+        };
+        input
+            .queue
+            .try_send(SessionWrite::Probe {
+                attachment: Subscription {
+                    id: attachment,
+                    generation: state.generation,
+                },
                 written_bytes,
                 foreign_sequence,
                 foreign_count,
                 bytes: bytes.to_vec(),
                 verdict,
             })
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "session writer ended"))?;
+            .map_err(|error| match error {
+                TrySendError::Full(_) => {
+                    io::Error::new(io::ErrorKind::WouldBlock, "session writer queue is full")
+                }
+                TrySendError::Disconnected(_) => {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "session writer ended")
+                }
+            })?;
         Ok(answer)
     }
 
@@ -525,67 +823,48 @@ impl Session {
     /// live output under the same lock.
     fn subscribe(
         &self,
-        id: u64,
+        key: Subscription,
         conn: usize,
         integration: bool,
         agent_checkpoint: bool,
-    ) -> (
-        Receiver<Out>,
-        Arc<AtomicUsize>,
-        usize,
-        Option<IntegrationMetadata>,
-        u64,
-    ) {
-        let (tx, rx) = channel();
-        let pending = Arc::new(AtomicUsize::new(0));
-        let (foreign_sequence, updates) = {
-            let mut input = lock(&self.input);
-            let updates = foreign_updates(&mut input, None, 0, true);
-            let state = input.attachments.entry(id).or_default();
-            state.foreign_sequence = state.foreign_sequence.wrapping_add(1).max(1);
-            state.foreign_tail = true;
-            (state.foreign_sequence, updates)
-        };
-        publish_foreign(&self.screen, updates);
-        let mut screen = lock(&self.screen);
-        let metadata = integration
-            .then(|| screen.integration.metadata().cloned())
-            .flatten();
-        let mut first = crate::agent_screen::snapshot(&screen.parser, agent_checkpoint);
-        if let Some(current) = &metadata {
-            first.extend(integration_snapshot(current));
-        }
-        let snapshot_len = first.len();
-        pending.fetch_add(snapshot_len, Ordering::Relaxed);
-        let _ = tx.send(Out::Bytes(first));
-        screen.subscribers.push(Subscriber {
-            id,
+    ) -> Option<SubscriptionOutput> {
+        subscribe_to_session(
+            &self.input,
+            &self.screen,
+            key,
             conn,
             integration,
-            tx,
-            pending: Arc::clone(&pending),
-        });
-        (rx, pending, snapshot_len, metadata, foreign_sequence)
+            agent_checkpoint,
+            || {},
+        )
     }
 
-    fn unsubscribe(&self, id: u64) {
-        lock(&self.screen).subscribers.retain(|s| s.id != id);
+    fn unsubscribe(&self, key: Subscription) {
+        let id = key.id;
         let updates = {
             let mut input = lock(&self.input);
+            if input.current_mut(key).is_none() {
+                return;
+            }
+            let mut screen = lock(&self.screen);
+            screen.subscribers.retain(|s| s.id != id);
+            screen.remove_watchers(id);
             input.attachments.remove(&id);
             foreign_updates(&mut input, None, 0, true)
         };
-        publish_foreign(&self.screen, updates);
+        publish_foreign(&self.input, &self.screen, updates);
     }
 
     fn watch(
         &self,
         attachment: u64,
         watcher: u64,
-    ) -> Option<(Receiver<Out>, Arc<AtomicUsize>, AttachmentInput)> {
-        let state = lock(&self.input).attachments.get(&attachment).copied()?;
+    ) -> Option<(Receiver<Out>, Arc<PendingOutput>, AttachmentInput)> {
+        // Serialize validation and registration with unsubscribe.
+        let input = lock(&self.input);
+        let state = input.attachments.get(&attachment).copied()?;
         let (tx, rx) = channel();
-        let pending = Arc::new(AtomicUsize::new(0));
+        let pending = Arc::new(PendingOutput::new(0));
         let mut screen = lock(&self.screen);
         if let Some(token) = screen
             .integration
@@ -598,7 +877,7 @@ impl Session {
                 count: state.foreign_count,
                 tail: state.foreign_tail,
             });
-            pending.fetch_add(bytes.len(), Ordering::Relaxed);
+            pending.add(bytes.len(), Instant::now());
             let _ = tx.send(Out::Bytes(bytes));
         }
         screen
@@ -607,6 +886,7 @@ impl Session {
             .or_default()
             .push(Subscriber {
                 id: watcher,
+                generation: state.generation,
                 conn: 0,
                 integration: true,
                 tx,
@@ -627,33 +907,28 @@ impl Session {
 
     /// Stops showing the session on every connection but `conn`; how many were showing it.
     fn detach_others(&self, conn: usize) -> usize {
+        let mut input = lock(&self.input);
         let mut screen = lock(&self.screen);
-        let mut detached = 0;
+        let mut detached = Vec::new();
         screen.subscribers.retain(|s| {
             if s.conn == conn {
                 return true;
             }
             let _ = s.tx.send(Out::Detached);
-            detached += 1;
+            detached.push(s.id);
             false
         });
-        drop(screen);
-        if detached > 0 {
-            let updates = {
-                let mut input = lock(&self.input);
-                let live: std::collections::HashSet<u64> = lock(&self.screen)
-                    .subscribers
-                    .iter()
-                    .map(|subscriber| subscriber.id)
-                    .collect();
-                input
-                    .attachments
-                    .retain(|attachment, _| live.contains(attachment));
-                foreign_updates(&mut input, None, 0, true)
-            };
-            publish_foreign(&self.screen, updates);
+        for &id in &detached {
+            screen.remove_watchers(id);
+            input.attachments.remove(&id);
         }
-        detached
+        drop(screen);
+        if !detached.is_empty() {
+            let updates = foreign_updates(&mut input, None, 0, true);
+            drop(input);
+            publish_foreign(&self.input, &self.screen, updates);
+        }
+        detached.len()
     }
 }
 
@@ -779,10 +1054,8 @@ fn read_output(session: Arc<Session>, mut reader: Box<dyn Read + Send>) {
                         );
                         answers.extend(answer);
                         if !shown.is_empty() {
-                            screen.subscribers.retain(|s| {
-                                s.pending.fetch_add(shown.len(), Ordering::Relaxed);
-                                s.tx.send(Out::Bytes(shown.clone())).is_ok()
-                            });
+                            let now = Instant::now();
+                            screen.subscribers.retain(|s| s.send(&shown, now));
                         }
                     }
                     OscPart::CommandStart(bytes) => {
@@ -793,32 +1066,24 @@ fn read_output(session: Arc<Session>, mut reader: Box<dyn Read + Send>) {
                         );
                         answers.extend(answer);
                         if !shown.is_empty() {
-                            screen.subscribers.retain(|s| {
-                                s.pending.fetch_add(shown.len(), Ordering::Relaxed);
-                                s.tx.send(Out::Bytes(shown.clone())).is_ok()
-                            });
+                            let now = Instant::now();
+                            screen.subscribers.retain(|s| s.send(&shown, now));
                         }
                         if let Some(event) = screen.integration.command_started() {
                             let bytes = integration_frame(&event);
-                            screen.subscribers.retain(|s| {
-                                if !s.integration {
-                                    return true;
-                                }
-                                s.pending.fetch_add(bytes.len(), Ordering::Relaxed);
-                                s.tx.send(Out::Bytes(bytes.clone())).is_ok()
-                            });
+                            let now = Instant::now();
+                            screen
+                                .subscribers
+                                .retain(|s| !s.integration || s.send(&bytes, now));
                         }
                     }
                     OscPart::Event(event) => {
                         if screen.integration.apply(event.clone()) {
                             let bytes = integration_frame(&event);
-                            screen.subscribers.retain(|s| {
-                                if !s.integration {
-                                    return true;
-                                }
-                                s.pending.fetch_add(bytes.len(), Ordering::Relaxed);
-                                s.tx.send(Out::Bytes(bytes.clone())).is_ok()
-                            });
+                            let now = Instant::now();
+                            screen
+                                .subscribers
+                                .retain(|s| !s.integration || s.send(&bytes, now));
                         }
                     }
                 }
@@ -828,17 +1093,16 @@ fn read_output(session: Arc<Session>, mut reader: Box<dyn Read + Send>) {
         if !answers.is_empty() {
             session.write_reply(&answers);
         }
-        let since = Instant::now();
         loop {
             let mut screen = lock(&session.screen);
-            let stuck = since.elapsed() > STUCK_CLIENT;
+            let now = Instant::now();
             screen
                 .subscribers
-                .retain(|s| !(stuck && s.pending.load(Ordering::Relaxed) > PENDING_LIMIT));
+                .retain(|subscriber| subscriber.within_budget(now, STUCK_CLIENT));
             let behind = screen
                 .subscribers
                 .iter()
-                .any(|s| s.pending.load(Ordering::Relaxed) > PENDING_LIMIT);
+                .any(|s| s.pending.bytes() > PENDING_LIMIT);
             drop(screen);
             if !behind {
                 break;
@@ -859,10 +1123,10 @@ fn read_output(session: Arc<Session>, mut reader: Box<dyn Read + Send>) {
                 screen = lock(&session.screen);
             }
             if !shown.is_empty() {
-                screen.subscribers.retain(|subscriber| {
-                    subscriber.pending.fetch_add(shown.len(), Ordering::Relaxed);
-                    subscriber.tx.send(Out::Bytes(shown.clone())).is_ok()
-                });
+                let now = Instant::now();
+                screen
+                    .subscribers
+                    .retain(|subscriber| subscriber.send(&shown, now));
             }
         }
     }
@@ -1279,6 +1543,12 @@ impl Chan {
 
     fn credit(&self, count: u32) {
         match self {
+            Chan::Terminal(showing) => {
+                if count != 0 {
+                    showing.credit_grants.fetch_add(1, Ordering::Relaxed);
+                }
+                showing.window.give(count);
+            }
             Chan::KeptMain(channel) => channel.output.credit(count),
             Chan::KeptError(output) => output.credit(count),
             _ => {
@@ -1308,11 +1578,13 @@ impl Watching {
 struct Showing {
     session: Arc<Session>,
     /// Its id among the session's subscribers.
-    subscriber: u64,
+    subscriber: Subscription,
     /// What the client still takes of its output.
     window: Arc<Window>,
     /// Credit is socket work and never delays ingress into the session writer queue.
     credit: Sender<u32>,
+    /// Changes for every non-empty client credit grant, so delivery can restart only that deadline.
+    credit_grants: Arc<AtomicU64>,
 }
 
 impl Showing {
@@ -1615,23 +1887,33 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             };
             session.resize(rows, cols);
             let channel = conn.next_channel.fetch_add(1, Ordering::Relaxed);
-            let subscriber = attachment
-                .filter(|id| *id != 0)
-                .unwrap_or_else(|| server.next_id.fetch_add(1, Ordering::Relaxed).max(1));
-            if lock(&session.input).attachments.contains_key(&subscriber) {
+            let generation = server.next_id.fetch_add(1, Ordering::Relaxed).max(1);
+            let subscriber = Subscription {
+                id: attachment.filter(|id| *id != 0).unwrap_or(generation),
+                generation,
+            };
+            let Some(SubscriptionOutput {
+                rx,
+                pending,
+                snapshot_len,
+                metadata,
+                foreign_sequence,
+                foreign_count,
+            }) = session.subscribe(
+                subscriber,
+                conn_id(conn),
+                subscribe_integration,
+                agent_checkpoint,
+            )
+            else {
                 return conn.reply(&Reply::error(
                     rid,
                     "exists",
                     "attachment identity is already in use",
                 ));
-            }
-            let (rx, pending, snapshot_len, metadata, foreign_sequence) = session.subscribe(
-                subscriber,
-                conn_id(conn),
-                subscribe_integration,
-                agent_checkpoint,
-            );
+            };
             let window = Arc::new(Window::default());
+            let credit_grants = Arc::new(AtomicU64::new(0));
             let (credit, credits) = std::sync::mpsc::channel();
             {
                 let conn = Arc::clone(conn);
@@ -1644,6 +1926,7 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                     subscriber,
                     window: Arc::clone(&window),
                     credit,
+                    credit_grants: Arc::clone(&credit_grants),
                 }),
             );
             // The reply first: the client learns of the channel before its first data.
@@ -1651,16 +1934,26 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                 rid,
                 Opened {
                     channel,
-                    attachment: subscribe_integration.then_some(subscriber),
+                    attachment: subscribe_integration.then_some(subscriber.id),
                     foreign_sequence,
-                    foreign_count: 0,
+                    foreign_count,
                     created,
                     snapshot_bytes: Some(snapshot_len as u64),
                     integration: metadata,
                 },
             ))?;
             let conn = Arc::clone(conn);
-            std::thread::spawn(move || forward(&conn, channel, &rx, &pending, &window));
+            std::thread::spawn(move || {
+                forward(
+                    &conn,
+                    channel,
+                    &rx,
+                    &pending,
+                    true,
+                    &window,
+                    Some(&credit_grants),
+                );
+            });
             Ok(())
         }
         Op::ProbeWatch { name, attachment } => {
@@ -1693,7 +1986,9 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                 },
             ))?;
             let conn = Arc::clone(conn);
-            std::thread::spawn(move || forward(&conn, channel, &rx, &pending, &window));
+            std::thread::spawn(move || {
+                forward(&conn, channel, &rx, &pending, false, &window, None);
+            });
             Ok(())
         }
         Op::Resize {
@@ -1804,19 +2099,20 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                     let spec = robotou_lsp::install::spec(&language).ok_or_else(|| {
                         io::Error::other(t!("no installer is known for {language}", language))
                     })?;
-                    let data = robotou_core::config::data_dir().ok_or_else(|| {
-                        io::Error::other(t!("no data folder for language servers"))
-                    })?;
+                    let data = robotou_lsp::install::host_root()?;
                     let platform = robotou_lsp::install::Platform::current();
                     let root = match source {
                         Some(source) => {
-                            let bytes = std::fs::read(&source)?;
-                            let result = robotou_lsp::install::install_release_bytes(
-                                &data, spec, &platform, &bytes,
+                            let bytes = robotou_lsp::install::take_upload(
+                                &data,
+                                Path::new(&source),
+                                spec,
+                                &token,
+                            )?;
+                            robotou_lsp::install::install_release_bytes(
+                                &data, spec, &platform, &bytes, &cancel,
                             )
-                            .map_err(io::Error::other);
-                            let _ = std::fs::remove_file(source);
-                            result?
+                            .map_err(io::Error::other)?
                         }
                         None => robotou_lsp::install::install(&data, spec, &platform, &cancel)
                             .map_err(io::Error::other)?,
@@ -1831,6 +2127,35 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                 let _ = conn.reply(&reply);
             });
             Ok(())
+        }
+        Op::LspLookup { language } => {
+            let result = robotou_lsp::install::spec(&language)
+                .ok_or_else(|| {
+                    io::Error::other(t!("no installer is known for {language}", language))
+                })
+                .and_then(|spec| {
+                    robotou_lsp::install::managed_executable(
+                        &robotou_lsp::install::host_root()?,
+                        spec,
+                    )
+                });
+            let reply = match result {
+                Ok(path) => Reply::ok(rid, path),
+                Err(error) => io_error(rid, &error),
+            };
+            conn.reply(&reply)
+        }
+        Op::LspUninstall { language } => {
+            let result = robotou_lsp::install::spec(&language)
+                .ok_or_else(|| {
+                    io::Error::other(t!("no installer is known for {language}", language))
+                })
+                .and_then(robotou_lsp::install::uninstall);
+            let reply = match result {
+                Ok(()) => Reply::ok(rid, ()),
+                Err(error) => io_error(rid, &error),
+            };
+            conn.reply(&reply)
         }
         Op::LspCancel { token } => {
             if let Some(cancel) = lock(&server.lsp_installs).get(&token) {
@@ -2608,7 +2933,7 @@ fn send_changes(
 
 /// `FsRead`: the file on a new channel, as the client's credit allows, then the channel's end.
 fn download(conn: &Arc<Conn>, rid: u64, path: &str, limit: u64) {
-    let (data, mtime) = match crate::files::read(path, limit) {
+    let (file, size, mtime) = match crate::files::open_read(path, limit) {
         Ok(read) => read,
         Err(e) => {
             let _ = conn.reply(&io_error(rid, &e));
@@ -2617,37 +2942,30 @@ fn download(conn: &Arc<Conn>, rid: u64, path: &str, limit: u64) {
     };
     let window = Arc::new(Window::default());
     let channel = conn.open_channel(Chan::Download(Arc::clone(&window)));
-    let opened = serde_json::json!({ "channel": channel, "size": data.len(), "mtime": mtime });
+    let opened = serde_json::json!({ "channel": channel, "size": size, "mtime": mtime });
     if conn.reply(&Reply::ok(rid, opened)).is_err() {
         conn.drop_channel(channel);
         return;
     }
-    for chunk in data.chunks(CHUNK) {
-        let why = match window.take(chunk.len(), Some(STUCK_CLIENT)) {
-            Taken::Yes => match conn.send(&Frame::data(channel, chunk)) {
-                Ok(()) => continue,
-                Err(_) => "the connection ended",
-            },
-            Taken::Closed => "closed",
-            Taken::TimedOut => "too far behind",
-        };
-        if conn.drop_channel(channel).is_some() {
-            let how = Closed {
-                error: Some(why.into()),
-                ..Closed::default()
-            };
-            let _ = conn.send(&Frame::close(channel, &how));
+    let result = crate::files::stream_read(file, path, limit, |chunk| {
+        match window.take(chunk.len(), Some(STUCK_CLIENT)) {
+            Taken::Yes => conn.send(&Frame::data(channel, chunk)),
+            Taken::Closed => Err(io::Error::other("closed")),
+            Taken::TimedOut => Err(io::Error::other("too far behind")),
         }
-        return;
-    }
+    });
     if conn.drop_channel(channel).is_some() {
-        let _ = conn.send(&Frame::close(
-            channel,
-            &Closed {
+        let how = match result {
+            Ok(()) => Closed {
                 code: Some(0),
                 ..Closed::default()
             },
-        ));
+            Err(e) => Closed {
+                error: Some(e.to_string()),
+                ..Closed::default()
+            },
+        };
+        let _ = conn.send(&Frame::close(channel, &how));
     }
 }
 
@@ -2786,26 +3104,107 @@ fn receive(conn: &Conn, channel: u32, mut upload: ReceiveUpload, parts: &Receive
     // temporary file.
 }
 
+struct DeliveryTiming<'a> {
+    stuck_window: Duration,
+    now: &'a dyn Fn() -> Instant,
+    credit_grants: Option<&'a AtomicU64>,
+    before_pending_clear: &'a dyn Fn(),
+}
+
+fn forward_bytes_with(
+    pending: &PendingOutput,
+    enforce_budget: bool,
+    window: &Window,
+    bytes: &[u8],
+    timing: DeliveryTiming<'_>,
+    mut send: impl FnMut(&[u8]) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let DeliveryTiming {
+        stuck_window,
+        now,
+        credit_grants,
+        before_pending_clear,
+    } = timing;
+    let mut result = Ok(());
+    for chunk in bytes.chunks(CHUNK) {
+        let mut credit_since = now();
+        let mut seen_credit = credit_grants.map_or(0, |grants| grants.load(Ordering::Relaxed));
+        loop {
+            let current = now();
+            if let Some(grants) = credit_grants {
+                let generation = grants.load(Ordering::Relaxed);
+                if generation != seen_credit {
+                    seen_credit = generation;
+                    credit_since = current;
+                }
+            }
+            let credit_left = stuck_window
+                .checked_sub(current.saturating_duration_since(credit_since))
+                .filter(|left| !left.is_zero());
+            let Some(mut wait) = credit_left else {
+                result = Err("too far behind");
+                break;
+            };
+            if enforce_budget {
+                match pending.budget(current, stuck_window) {
+                    BudgetState::Expired => {
+                        result = Err("too far behind");
+                        break;
+                    }
+                    BudgetState::Wait(left) => wait = wait.min(left),
+                    BudgetState::Within => wait = wait.min(Duration::from_secs(1)),
+                }
+            }
+            match window.take(chunk.len(), Some(wait)) {
+                Taken::Yes => {
+                    result = send(chunk);
+                    break;
+                }
+                Taken::Closed => {
+                    result = Err("closed");
+                    break;
+                }
+                Taken::TimedOut => {}
+            }
+        }
+        if result.is_err() {
+            break;
+        }
+    }
+    pending.subtract_with(bytes.len(), before_pending_clear);
+    result
+}
+
 /// Writes a session's output to a client's channel, as the client's credit allows, until the
 /// session ends, the client stops showing it, or the client is stuck too long.
-fn forward(conn: &Conn, channel: u32, rx: &Receiver<Out>, pending: &AtomicUsize, window: &Window) {
+fn forward(
+    conn: &Conn,
+    channel: u32,
+    rx: &Receiver<Out>,
+    pending: &PendingOutput,
+    enforce_budget: bool,
+    window: &Window,
+    credit_grants: Option<&AtomicU64>,
+) {
     for out in rx {
         match out {
             Out::Bytes(bytes) => {
-                let mut sent = Ok(());
-                for chunk in bytes.chunks(CHUNK) {
-                    sent = match window.take(chunk.len(), Some(STUCK_CLIENT)) {
-                        Taken::Yes => conn
-                            .send(&Frame::data(channel, chunk))
-                            .map_err(|_| "the connection ended"),
-                        Taken::Closed => Err("closed"),
-                        Taken::TimedOut => Err("too far behind"),
-                    };
-                    if sent.is_err() {
-                        break;
-                    }
-                }
-                pending.fetch_sub(bytes.len(), Ordering::Relaxed);
+                let sent = forward_bytes_with(
+                    pending,
+                    enforce_budget,
+                    window,
+                    &bytes,
+                    DeliveryTiming {
+                        stuck_window: STUCK_CLIENT,
+                        now: &Instant::now,
+                        credit_grants,
+                        before_pending_clear: &|| {},
+                    },
+                    |chunk| {
+                        conn.send(&Frame::data(channel, chunk))
+                            .map_err(|_| "the connection ended")
+                    },
+                );
                 if let Err(why) = sent {
                     if conn.drop_channel(channel).is_some() {
                         let how = Closed {
@@ -2855,19 +3254,52 @@ mod tests {
     use super::*;
     use std::sync::{Condvar, Mutex as StdMutex};
 
+    const FIRST: Subscription = Subscription {
+        id: 7,
+        generation: 0,
+    };
+
+    #[derive(Clone)]
+    struct TestClock {
+        now: Arc<StdMutex<Instant>>,
+    }
+
+    impl TestClock {
+        fn new() -> Self {
+            Self {
+                now: Arc::new(StdMutex::new(Instant::now())),
+            }
+        }
+
+        fn now(&self) -> Instant {
+            *self.now.lock().unwrap()
+        }
+
+        fn advance(&self, duration: Duration) {
+            let mut now = self.now.lock().unwrap();
+            *now += duration;
+        }
+    }
+
+    struct GateState {
+        open: bool,
+    }
+
     struct GateWriter {
         bytes: Arc<StdMutex<Vec<u8>>>,
-        gate: Arc<(StdMutex<bool>, Condvar)>,
+        gate: Arc<(StdMutex<GateState>, Condvar)>,
+        entered: Sender<()>,
         block_first: bool,
     }
 
     impl Write for GateWriter {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             if std::mem::take(&mut self.block_first) {
-                let (open, changed) = &*self.gate;
-                let mut open = open.lock().unwrap();
-                while !*open {
-                    open = changed.wait(open).unwrap();
+                let (gate, changed) = &*self.gate;
+                let mut state = gate.lock().unwrap();
+                let _ = self.entered.send(());
+                while !state.open {
+                    state = changed.wait(state).unwrap();
                 }
             }
             self.bytes.lock().unwrap().extend_from_slice(bytes);
@@ -2880,9 +3312,12 @@ mod tests {
     }
 
     type WriterFixture = (
-        Sender<SessionWrite>,
+        SyncSender<SessionWrite>,
         Arc<StdMutex<Vec<u8>>>,
-        Arc<(StdMutex<bool>, Condvar)>,
+        Arc<(StdMutex<GateState>, Condvar)>,
+        Receiver<()>,
+        Arc<Mutex<SessionInput>>,
+        std::thread::JoinHandle<()>,
     );
 
     fn writer_fixture(block_first: bool) -> WriterFixture {
@@ -2891,8 +3326,12 @@ mod tests {
 
     fn writer_fixture_with_attachments(block_first: bool, count: usize) -> WriterFixture {
         let bytes = Arc::new(StdMutex::new(Vec::new()));
-        let gate = Arc::new((StdMutex::new(!block_first), Condvar::new()));
-        let (queue, writes) = channel();
+        let gate = Arc::new((
+            StdMutex::new(GateState { open: !block_first }),
+            Condvar::new(),
+        ));
+        let (entered, gate_entered) = channel();
+        let (queue, writes) = sync_channel(SESSION_WRITE_QUEUE_CAP);
         let attachments = (0..count)
             .map(|index| (7 + index as u64, AttachmentInput::default()))
             .collect();
@@ -2912,26 +3351,505 @@ mod tests {
             subscribers: Vec::new(),
             watchers: HashMap::new(),
         }));
-        spawn_session_writer(
+        let writer = spawn_session_writer(
             Box::new(GateWriter {
                 bytes: Arc::clone(&bytes),
                 gate: Arc::clone(&gate),
+                entered,
                 block_first,
             }),
             writes,
-            input,
+            Arc::downgrade(&input),
             screen,
         );
-        (queue, bytes, gate)
+        (queue, bytes, gate, gate_entered, input, writer)
+    }
+
+    fn test_integration() -> IntegrationState {
+        use robotou_core::shell_integration::{LaunchToken, PathFlavor, ShellKind};
+        IntegrationState::Prompt(
+            IntegrationMetadata {
+                token: LaunchToken::new("foreignstate123".into()).unwrap(),
+                shell: ShellKind::Bash,
+                shell_version: "5.2".into(),
+                path_flavor: PathFlavor::Unix,
+                phase: ShellPhase::Prompt,
+                prompt_epoch: 1,
+                ready: false,
+                keymap: None,
+            },
+            0,
+        )
+    }
+
+    fn foreign_test_state_without_attachments() -> (Arc<Mutex<SessionInput>>, Arc<Mutex<Screen>>) {
+        let (queue, _writes) = sync_channel(1);
+        let input = Arc::new(Mutex::new(SessionInput {
+            attachments: HashMap::new(),
+            queue,
+        }));
+        let screen = Arc::new(Mutex::new(Screen {
+            parser: vt100::Parser::new_with_callbacks(
+                nonzero(2),
+                nonzero(10),
+                0,
+                Default::default(),
+            ),
+            decoder: OscDecoder::default(),
+            integration: test_integration(),
+            subscribers: Vec::new(),
+            watchers: HashMap::new(),
+        }));
+        (input, screen)
+    }
+
+    fn foreign_test_state(generation: u64) -> (Arc<Mutex<SessionInput>>, Arc<Mutex<Screen>>) {
+        let (input, screen) = foreign_test_state_without_attachments();
+        lock(&input).attachments.insert(
+            7,
+            AttachmentInput {
+                generation,
+                ..AttachmentInput::default()
+            },
+        );
+        (input, screen)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unsubscribe_closes_watches_and_resets_writer_state_for_a_reused_id() {
+        use crate::proto::ProbeVerdict;
+        let session =
+            Session::spawn("reuse", Path::new("/"), "/bin/cat", 5, 24, None, None).unwrap();
+        let probe = |written, seq| {
+            session
+                .probe(7, written, seq, 0, b"")
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap()
+        };
+        let first = session.subscribe(FIRST, 1, true, false).unwrap();
+        let (watch, _, _) = session.watch(7, 11).unwrap();
+        enqueue_terminal_data(&lock(&session.input).queue, FIRST, b"x", &channel().0);
+        assert_eq!(probe(1, first.foreign_sequence), ProbeVerdict::Written);
+        assert_eq!(probe(1, first.foreign_sequence), ProbeVerdict::Rejected);
+        session.unsubscribe(FIRST);
+        assert!(matches!(
+            watch.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+        assert!(session.watch(7, 12).is_none());
+        let next = Subscription {
+            id: 7,
+            generation: 1,
+        };
+        let seq = session
+            .subscribe(next, 2, true, false)
+            .unwrap()
+            .foreign_sequence;
+        assert_eq!(probe(0, seq), ProbeVerdict::Written);
+        let (watch, _, _) = session.watch(7, 13).unwrap();
+        // Delayed writes and close notifications from the old attachment
+        // must not increment or remove the replacement's counters.
+        session.unsubscribe(FIRST);
+        let (credit, credits) = channel();
+        enqueue_terminal_data(&lock(&session.input).queue, FIRST, b"y", &credit);
+        credits.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(probe(1, seq), ProbeVerdict::Rejected);
+        let state = lock(&session.input).attachments[&7];
+        assert_eq!(state.written, 0);
+        assert_eq!(state.foreign_sequence, seq + 1);
+        assert_eq!(session.detach_others(1), 1);
+        assert!(matches!(
+            watch.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+        assert!(lock(&session.input).attachments.is_empty());
+        session.kill();
+        lock(&session.child).wait().unwrap();
+    }
+
+    #[test]
+    fn foreign_updates_prune_disconnected_and_over_budget_watchers() {
+        use robotou_core::shell_integration::{LaunchToken, PathFlavor, ShellKind};
+        let integration = IntegrationState::Prompt(
+            IntegrationMetadata {
+                token: LaunchToken::new("watchretention123".into()).unwrap(),
+                shell: ShellKind::Bash,
+                shell_version: "5.2".into(),
+                path_flavor: PathFlavor::Unix,
+                phase: ShellPhase::Prompt,
+                prompt_epoch: 1,
+                ready: false,
+                keymap: None,
+            },
+            0,
+        );
+        let subscriber = |id, queued| {
+            let (tx, rx) = channel();
+            (
+                Subscriber {
+                    id,
+                    generation: 0,
+                    conn: 0,
+                    integration: true,
+                    tx,
+                    pending: Arc::new(PendingOutput::new(queued)),
+                },
+                rx,
+            )
+        };
+        let (dead, rx) = subscriber(11, 0);
+        let failed_pending = Arc::clone(&dead.pending);
+        drop(rx);
+        let (full, stalled) = subscriber(12, PENDING_LIMIT - 1);
+        let (live, received) = subscriber(13, 0);
+        let (other, _other_rx) = subscriber(14, 0);
+        let (closed, closed_rx) = subscriber(1, 0);
+        drop(closed_rx);
+        let (behind, behind_rx) = subscriber(2, PENDING_LIMIT + 1);
+        let screen = Mutex::new(Screen {
+            parser: vt100::Parser::new_with_callbacks(
+                nonzero(2),
+                nonzero(10),
+                0,
+                Default::default(),
+            ),
+            decoder: OscDecoder::default(),
+            integration,
+            subscribers: vec![closed, behind],
+            watchers: HashMap::from([(1, vec![dead, full]), (2, vec![live, other])]),
+        });
+        let (queue, _writes) = sync_channel(1);
+        let input = Mutex::new(SessionInput {
+            attachments: HashMap::from([
+                (1, AttachmentInput::default()),
+                (2, AttachmentInput::default()),
+            ]),
+            queue,
+        });
+        publish_foreign(
+            &input,
+            &screen,
+            vec![
+                (1, AttachmentInput::default()),
+                (2, AttachmentInput::default()),
+            ],
+        );
+        assert_eq!(failed_pending.bytes(), 0);
+        assert!(matches!(
+            stalled.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+        let mut screen = lock(&screen);
+        assert_eq!(screen.subscribers.len(), 1);
+        assert_eq!(screen.subscribers[0].id, 2);
+        assert!(!screen.watchers.contains_key(&1));
+        let Out::Bytes(bytes) = received.try_recv().unwrap() else {
+            panic!("missing update")
+        };
+        assert_eq!(screen.watchers[&2][0].pending.bytes(), bytes.len());
+        assert!(matches!(behind_rx.try_recv(), Ok(Out::Bytes(data)) if data == bytes));
+        assert_eq!(
+            screen.subscribers[0].pending.bytes(),
+            PENDING_LIMIT + 1 + bytes.len()
+        );
+        screen.remove_watchers(13);
+        assert_eq!(screen.watchers[&2].len(), 2);
+        assert_eq!(screen.watchers[&2][0].id, 13);
+        screen.remove_watchers(2);
+        assert!(screen.watchers.is_empty());
+    }
+
+    #[test]
+    fn foreign_updates_drop_a_main_subscriber_only_after_the_stuck_window() {
+        let (input, screen) = foreign_test_state(1);
+        let (tx, rx) = channel();
+        let pending = Arc::new(PendingOutput::new(PENDING_LIMIT + 1));
+        let clock = TestClock::new();
+        lock(&screen).subscribers.push(Subscriber {
+            id: 7,
+            generation: 1,
+            conn: 0,
+            integration: true,
+            tx,
+            pending: Arc::clone(&pending),
+        });
+        let update = || vec![(7, lock(&input).attachments[&7])];
+        let stuck = Duration::from_millis(20);
+        let now = || clock.now();
+
+        publish_foreign_with(&input, &screen, update(), stuck, &now, &|| {});
+        assert_eq!(lock(&screen).subscribers.len(), 1);
+        clock.advance(stuck);
+        publish_foreign_with(&input, &screen, update(), stuck, &now, &|| {});
+        assert!(lock(&screen).subscribers.is_empty());
+        drop(rx);
+    }
+
+    #[test]
+    fn delivery_without_returned_credit_expires_below_the_pending_limit() {
+        let pending = PendingOutput::new(0);
+        let bytes = vec![b'x'; crate::proto::WINDOW as usize + 1];
+        pending.add(bytes.len(), Instant::now());
+        let window = Window::default();
+
+        assert_eq!(
+            forward_bytes_with(
+                &pending,
+                true,
+                &window,
+                &bytes,
+                DeliveryTiming {
+                    stuck_window: Duration::from_millis(20),
+                    now: &Instant::now,
+                    credit_grants: None,
+                    before_pending_clear: &|| {},
+                },
+                |_| Ok(()),
+            ),
+            Err("too far behind")
+        );
+    }
+
+    #[test]
+    fn returned_credit_keeps_delivery_alive_past_each_credit_window() {
+        let pending = PendingOutput::new(0);
+        let bytes = vec![b'x'; crate::proto::WINDOW as usize * 2];
+        let clock = TestClock::new();
+        let started = clock.now();
+        pending.add(bytes.len(), started);
+        let window = Window::default();
+        let credit_grants = AtomicU64::new(0);
+        let now = || clock.now();
+
+        let result = forward_bytes_with(
+            &pending,
+            true,
+            &window,
+            &bytes,
+            DeliveryTiming {
+                stuck_window: Duration::from_millis(20),
+                now: &now,
+                credit_grants: Some(&credit_grants),
+                before_pending_clear: &|| {},
+            },
+            |_| {
+                credit_grants.fetch_add(1, Ordering::Relaxed);
+                window.give(CHUNK as u32);
+                clock.advance(Duration::from_millis(15));
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Ok(()));
+        assert!(clock.now().duration_since(started) > Duration::from_millis(20));
+    }
+
+    #[test]
+    fn idle_delivery_expires_while_credit_keeps_arriving_over_budget() {
+        let pending = PendingOutput::new(0);
+        let bytes = vec![b'x'; PENDING_LIMIT + 1];
+        let clock = TestClock::new();
+        pending.add(bytes.len(), clock.now());
+        let window = Window::default();
+        let credit_grants = AtomicU64::new(0);
+        let now = || clock.now();
+        let mut sent = 0;
+
+        let result = forward_bytes_with(
+            &pending,
+            true,
+            &window,
+            &bytes,
+            DeliveryTiming {
+                stuck_window: Duration::from_millis(30),
+                now: &now,
+                credit_grants: Some(&credit_grants),
+                before_pending_clear: &|| {},
+            },
+            |_| {
+                sent += 1;
+                credit_grants.fetch_add(1, Ordering::Relaxed);
+                window.give(CHUNK as u32);
+                clock.advance(Duration::from_millis(5));
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Err("too far behind"));
+        assert!(sent > 0);
+        assert!(window.taken() < bytes.len() as u64);
+    }
+
+    #[test]
+    fn draining_below_the_limit_then_crossing_again_starts_a_fresh_window() {
+        let (input, screen) = foreign_test_state(1);
+        let (tx, rx) = channel();
+        let pending = Arc::new(PendingOutput::new(0));
+        let clock = TestClock::new();
+        lock(&screen).subscribers.push(Subscriber {
+            id: 7,
+            generation: 1,
+            conn: 0,
+            integration: true,
+            tx,
+            pending: Arc::clone(&pending),
+        });
+        let bytes = vec![b'x'; PENDING_LIMIT + 1];
+        assert!(lock(&screen).subscribers[0].send(&bytes, clock.now()));
+        let Out::Bytes(first) = rx.recv().unwrap() else {
+            panic!("missing queued output")
+        };
+        let stuck = Duration::from_millis(100);
+        clock.advance(Duration::from_millis(60));
+        let window = Window::default();
+        window.give(u32::MAX);
+        let (start_crossing, cross) = channel();
+        let (crossing, crossing_started) = channel();
+        let pending_for_crossing = Arc::clone(&pending);
+        let clock_for_crossing = clock.clone();
+        let bytes_for_crossing = bytes.clone();
+        let crossing_thread = std::thread::spawn(move || {
+            cross.recv().unwrap();
+            crossing.send(()).unwrap();
+            pending_for_crossing.add(bytes_for_crossing.len(), clock_for_crossing.now());
+        });
+        let now = || clock.now();
+        forward_bytes_with(
+            &pending,
+            true,
+            &window,
+            &first,
+            DeliveryTiming {
+                stuck_window: stuck,
+                now: &now,
+                credit_grants: None,
+                before_pending_clear: &|| {
+                    start_crossing.send(()).unwrap();
+                    crossing_started.recv().unwrap();
+                },
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        crossing_thread.join().unwrap();
+
+        clock.advance(Duration::from_millis(40));
+        let update = || vec![(7, lock(&input).attachments[&7])];
+        publish_foreign_with(&input, &screen, update(), stuck, &now, &|| {});
+        assert_eq!(lock(&screen).subscribers.len(), 1);
+
+        clock.advance(Duration::from_millis(60));
+        publish_foreign_with(&input, &screen, update(), stuck, &now, &|| {});
+        assert!(lock(&screen).subscribers.is_empty());
+    }
+
+    #[test]
+    fn delayed_foreign_update_does_not_reach_a_reused_attachment() {
+        let (input, screen) = foreign_test_state(2);
+        let (tx, main_rx) = channel();
+        let (watch_tx, watch_rx) = channel();
+        let subscriber = |id, tx| Subscriber {
+            id,
+            generation: 2,
+            conn: 0,
+            integration: true,
+            tx,
+            pending: Arc::new(PendingOutput::new(0)),
+        };
+        {
+            let mut screen = lock(&screen);
+            screen.subscribers.push(subscriber(7, tx));
+            screen.watchers.insert(7, vec![subscriber(11, watch_tx)]);
+        }
+        let stale = AttachmentInput {
+            generation: 1,
+            foreign_sequence: 9,
+            foreign_count: 3,
+            foreign_tail: true,
+            ..AttachmentInput::default()
+        };
+
+        publish_foreign(&input, &screen, vec![(7, stale)]);
+
+        assert!(main_rx.try_recv().is_err());
+        assert!(watch_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn subscribe_serializes_registration_snapshot_and_foreign_publication() {
+        let (input, screen) = foreign_test_state_without_attachments();
+        let (registered, registration_seen) = channel();
+        let (continue_subscribe, proceed) = channel();
+        let input_for_subscribe = Arc::clone(&input);
+        let screen_for_subscribe = Arc::clone(&screen);
+        let subscriber = std::thread::spawn(move || {
+            subscribe_to_session(
+                &input_for_subscribe,
+                &screen_for_subscribe,
+                FIRST,
+                1,
+                true,
+                false,
+                || {
+                    registered.send(()).unwrap();
+                    proceed.recv().unwrap();
+                },
+            )
+            .unwrap()
+        });
+        registration_seen
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        let input_for_publish = Arc::clone(&input);
+        let screen_for_publish = Arc::clone(&screen);
+        let (events, event_rx) = channel();
+        let publisher = std::thread::spawn(move || {
+            let waiting = events.clone();
+            publish_foreign_with(
+                &input_for_publish,
+                &screen_for_publish,
+                vec![(
+                    FIRST.id,
+                    AttachmentInput {
+                        generation: FIRST.generation,
+                        foreign_sequence: 2,
+                        foreign_count: 3,
+                        foreign_tail: true,
+                        ..AttachmentInput::default()
+                    },
+                )],
+                STUCK_CLIENT,
+                &Instant::now,
+                &|| waiting.send("waiting").unwrap(),
+            );
+            events.send("finished").unwrap();
+        });
+        assert_eq!(
+            event_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            "waiting"
+        );
+        continue_subscribe.send(()).unwrap();
+        let output = subscriber.join().unwrap();
+        assert_eq!(
+            event_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            "finished"
+        );
+        publisher.join().unwrap();
+
+        let delivered_after_snapshot = output.pending.bytes() > output.snapshot_len;
+        assert!(output.foreign_count >= 3 || delivered_after_snapshot);
     }
 
     #[test]
     fn probe_is_deferred_until_relay_bytes_arrive_then_written() {
-        let (queue, bytes, _) = writer_fixture(false);
+        let (queue, bytes, _, _, _input, _writer) = writer_fixture(false);
         let (answer, verdict) = channel();
         queue
             .send(SessionWrite::Probe {
-                attachment: 7,
+                attachment: FIRST,
                 written_bytes: 1,
                 foreign_sequence: 0,
                 foreign_count: 0,
@@ -2945,7 +3863,7 @@ mod tests {
         );
         queue
             .send(SessionWrite::Attachment {
-                attachment: 7,
+                attachment: FIRST,
                 bytes: b"u".to_vec(),
                 credit: channel().0,
             })
@@ -2953,7 +3871,7 @@ mod tests {
         let (answer, verdict) = channel();
         queue
             .send(SessionWrite::Probe {
-                attachment: 7,
+                attachment: FIRST,
                 written_bytes: 1,
                 foreign_sequence: 0,
                 foreign_count: 0,
@@ -2970,10 +3888,10 @@ mod tests {
 
     #[test]
     fn sole_subscriber_check_rejects_an_otherwise_admissible_probe() {
-        let (queue, bytes, _) = writer_fixture_with_attachments(false, 2);
+        let (queue, bytes, _, _, _input, _writer) = writer_fixture_with_attachments(false, 2);
         queue
             .send(SessionWrite::Attachment {
-                attachment: 7,
+                attachment: FIRST,
                 bytes: b"u".to_vec(),
                 credit: channel().0,
             })
@@ -2981,7 +3899,7 @@ mod tests {
         let (answer, verdict) = channel();
         queue
             .send(SessionWrite::Probe {
-                attachment: 7,
+                attachment: FIRST,
                 written_bytes: 1,
                 foreign_sequence: 0,
                 foreign_count: 0,
@@ -2998,10 +3916,11 @@ mod tests {
 
     #[test]
     fn session_writer_stops_on_explicit_end_item() {
-        let (queue, _, _) = writer_fixture(false);
+        let (queue, _, _, _, _input, writer) = writer_fixture(false);
         queue.send(SessionWrite::Stop).unwrap();
         for _ in 0..100 {
             if queue.send(SessionWrite::Reply(Vec::new())).is_err() {
+                writer.join().unwrap();
                 return;
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -3011,15 +3930,23 @@ mod tests {
 
     #[test]
     fn stalled_credit_cannot_reorder_ingress_from_attachments_and_replies() {
-        let (queue, bytes, gate) = writer_fixture(true);
+        let (queue, bytes, gate, _, _input, _writer) = writer_fixture(true);
         let (credit, credits) = channel::<u32>();
-        enqueue_terminal_data(&queue, 7, b"first", &credit);
+        enqueue_terminal_data(&queue, FIRST, b"first", &credit);
         queue.send(SessionWrite::Reply(b"reply".to_vec())).unwrap();
-        enqueue_terminal_data(&queue, 8, b"second", &credit);
+        enqueue_terminal_data(
+            &queue,
+            Subscription {
+                id: 8,
+                generation: 0,
+            },
+            b"second",
+            &credit,
+        );
         std::thread::sleep(Duration::from_millis(20));
         assert!(credits.try_recv().is_err(), "blocked PTY returned credit");
-        let (open, changed) = &*gate;
-        *open.lock().unwrap() = true;
+        let (gate, changed) = &*gate;
+        gate.lock().unwrap().open = true;
         changed.notify_all();
         let deadline = Instant::now() + Duration::from_secs(1);
         while bytes.lock().unwrap().as_slice() != b"firstreplysecond" && Instant::now() < deadline {
@@ -3055,10 +3982,10 @@ mod tests {
 
     #[test]
     fn reply_queued_behind_blocked_attachment_write_is_not_dropped() {
-        let (queue, bytes, gate) = writer_fixture(true);
+        let (queue, bytes, gate, _, _input, _writer) = writer_fixture(true);
         queue
             .send(SessionWrite::Attachment {
-                attachment: 7,
+                attachment: FIRST,
                 bytes: b"user".to_vec(),
                 credit: channel().0,
             })
@@ -3066,14 +3993,96 @@ mod tests {
         queue.send(SessionWrite::Reply(b"reply".to_vec())).unwrap();
         std::thread::sleep(Duration::from_millis(20));
         assert!(bytes.lock().unwrap().is_empty());
-        let (open, changed) = &*gate;
-        *open.lock().unwrap() = true;
+        let (gate, changed) = &*gate;
+        gate.lock().unwrap().open = true;
         changed.notify_all();
         let deadline = Instant::now() + Duration::from_secs(1);
         while bytes.lock().unwrap().len() < 9 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(&*bytes.lock().unwrap(), b"userreply");
+    }
+
+    #[test]
+    fn session_write_queue_is_bounded_when_writer_blocks() {
+        let (queue, bytes, gate, _, _input, _writer) = writer_fixture(true);
+        let (credit, _credits) = channel::<u32>();
+        enqueue_terminal_data(&queue, FIRST, b"first", &credit);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(bytes.lock().unwrap().is_empty());
+
+        for _ in 0..(SESSION_WRITE_QUEUE_CAP + 32) {
+            enqueue_terminal_data(&queue, FIRST, b"x", &credit);
+        }
+        assert!(matches!(
+            queue.try_send(SessionWrite::Reply(b"overflow".to_vec())),
+            Err(TrySendError::Full(_))
+        ));
+
+        let (gate, changed) = &*gate;
+        gate.lock().unwrap().open = true;
+        changed.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while bytes.lock().unwrap().len() < 5 + SESSION_WRITE_QUEUE_CAP && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(bytes.lock().unwrap().len(), 5 + SESSION_WRITE_QUEUE_CAP);
+    }
+
+    #[test]
+    fn full_writer_queue_cannot_keep_the_writer_alive_after_its_owner_drops() {
+        let (queue, _, gate, gate_entered, input, writer) = writer_fixture(true);
+        enqueue_terminal_data(&queue, FIRST, b"first", &channel().0);
+        gate_entered
+            .recv_timeout(Duration::from_secs(1))
+            .expect("writer did not enter its gate");
+        for _ in 0..SESSION_WRITE_QUEUE_CAP {
+            enqueue_terminal_data(&queue, FIRST, b"x", &channel().0);
+        }
+        assert!(matches!(
+            queue.try_send(SessionWrite::Stop),
+            Err(TrySendError::Full(_))
+        ));
+        drop(input);
+        drop(queue);
+
+        let (gate, changed) = &*gate;
+        gate.lock().unwrap().open = true;
+        changed.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !writer.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(writer.is_finished(), "session writer did not exit");
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn daemon_screen_uses_the_history_cap() {
+        let mut screen = new_session_screen(nonzero(2), nonzero(12), IntegrationState::Unavailable);
+        for n in 0..(crate::agent_screen::HISTORY_ROWS + 50) {
+            screen.parser.process(format!("line {n}\r\n").as_bytes());
+        }
+        assert_eq!(
+            screen.parser.screen().scrollback_len(),
+            crate::agent_screen::HISTORY_ROWS
+        );
+    }
+
+    #[test]
+    fn download_call_site_streams_instead_of_reading_eagerly() {
+        let source = include_str!("daemon.rs");
+        let body = source
+            .split_once("fn download(")
+            .unwrap()
+            .1
+            .split_once("fn scoped_download(")
+            .unwrap()
+            .0;
+        assert!(body.contains("crate::files::open_read"));
+        assert!(body.contains("crate::files::stream_read"));
+        assert!(!body.contains("crate::files::read("));
     }
 
     #[test]

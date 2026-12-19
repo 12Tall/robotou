@@ -172,7 +172,7 @@ impl SettingsPane {
             && self.dirty()
         {
             bail!(t!(
-                "save or discard the config draft first (Ctrl+S, or r to reload)"
+                "save or discard the config draft first (Ctrl+S, or F5 to reload)"
             ));
         }
         let dir = self
@@ -192,8 +192,9 @@ impl SettingsPane {
         }
         if updated != text {
             document.save(&updated)?;
-            self.restart_required |=
-                change.addon().is_none() || change.addon_enabled() == Some(false);
+            self.restart_required |= (!change.sync() && change.addon().is_none())
+                || (!matches!(change.addon(), Some("otp" | "todo" | "calendar"))
+                    && change.addon_enabled() == Some(false));
         }
         if self
             .document
@@ -213,6 +214,9 @@ impl SettingsPane {
             name.to_string()
         };
         self.message = match &change {
+            _ if change.sync() => t!("Saved {name}.", name=tr(name)),
+            _ if change.addon() == Some("otp") && change.addon_enabled() == Some(false) => t!("OTP disabled. The vault is unchanged."),
+            _ if matches!(change.addon(),Some("todo"|"calendar")) => t!("Saved {name}.", name = display_name),
             _ if change.addon_enabled() == Some(false) => t!(
                 "Saved {name}. Restart robotou to turn this add-on off; running panes and services are unchanged.",
                 name = display_name
@@ -284,12 +288,14 @@ impl SettingsPane {
     fn perform(&mut self, action: Pending) -> Result<()> {
         match action {
             Pending::Open(kind) => self.open(kind),
-            Pending::Reload => self.open(
-                self.document
-                    .as_ref()
-                    .context(t!("no configuration file is open"))?
-                    .kind,
-            ),
+            Pending::Reload => {
+                if let Some(document) = &self.document {
+                    self.open(document.kind)
+                } else {
+                    self.refresh_form();
+                    Ok(())
+                }
+            }
             Pending::Close => {
                 self.document = None;
                 self.editor = EditorPane::draft("settings", "");
@@ -327,7 +333,7 @@ impl SettingsPane {
     fn open_wizard(&mut self) -> Result<()> {
         if self.dirty() {
             bail!(t!(
-                "save or discard the config draft first (Ctrl+S, or r to reload)"
+                "save or discard the config draft first (Ctrl+S, or F5 to reload)"
             ));
         }
         let dir = self
@@ -463,6 +469,7 @@ impl Pane for SettingsPane {
         if self.showing_form() && self.wizard.is_none() {
             return [
                 ("Space", "change"),
+                ("Ctrl+S", "validate/save"),
                 ("Del", "default"),
                 ("c", "edit as text"),
                 ("p", "provider wizard"),
@@ -484,8 +491,8 @@ impl Pane for SettingsPane {
         [
             ("c", "config.toml", "settings.config"),
             ("k", "keymap.toml", "settings.keymap"),
-            ("b", "save", "settings.save"),
-            ("r", "reload", "settings.reload"),
+            ("Ctrl+S", "save", "settings.save"),
+            ("F5", "reload", "settings.reload"),
             ("p", "provider wizard", "settings.providers"),
         ]
         .into_iter()
@@ -575,7 +582,9 @@ impl Pane for SettingsPane {
                 Style::default().fg(Color::Yellow),
             ));
         }
-        header.push(if self.restart_required {
+        header.push(if self.showing_form() && self.form.sync_selected() {
+            Span::styled(format!("   {}", tr("Sync settings apply immediately")), dim)
+        } else if self.restart_required {
             Span::styled(
                 format!("   {}", tr("RESTART REQUIRED — active settings unchanged")),
                 Style::default()
@@ -593,7 +602,10 @@ impl Pane for SettingsPane {
             buf,
         );
         // The open file's path; the overview lists both files itself.
-        if let Some(doc) = &self.document {
+        if self.showing_form() && area.height > 1 {
+            Paragraph::new(Span::styled(self.form.navigation_line(), accent))
+                .render(Rect::new(area.x, area.y + 1, area.width, 1), buf);
+        } else if let Some(doc) = &self.document {
             Paragraph::new(Span::styled(home_short(&doc.path), dim)).render(
                 Rect::new(
                     area.x,
@@ -695,7 +707,10 @@ impl Pane for SettingsPane {
             return true;
         }
         // The app's: what Settings' buttons open elsewhere.
-        if matches!(id, "plugins.list" | "plugins.test_mcp") {
+        if matches!(
+            id,
+            "plugins.list" | "plugins.test_mcp" | "sync.now" | "sync.history"
+        ) {
             ctx.run(id, args.to_vec());
             return true;
         }
@@ -721,6 +736,22 @@ impl Pane for SettingsPane {
                     self.report(result, ctx);
                 }
             }
+            return true;
+        }
+        if id == "editor.find"
+            && self.showing_form()
+            && self.form.editing.is_none()
+            && !self.form.choosing()
+            && self.pending.is_none()
+            && self.error.is_none()
+        {
+            self.form
+                .handle_key(&KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+            return true;
+        }
+        if id == "editor.insert_text" && self.showing_form() && self.form.searching() {
+            self.form
+                .update_search(args.first().map(String::as_str).unwrap_or_default());
             return true;
         }
         if let (true, Some(input), "editor.insert_text") =
@@ -762,7 +793,8 @@ impl Pane for SettingsPane {
     }
     fn wants_esc(&self) -> bool {
         self.wizard.is_some()
-            || (self.showing_form() && self.form.editing.is_some())
+            || (self.showing_form()
+                && (self.form.editing.is_some() || self.form.searching() || self.form.choosing()))
             || self.error.is_some()
             || self.pending.is_some()
             || (self.document.is_some() && (self.help || self.editor.wants_esc()))
@@ -810,7 +842,20 @@ impl Pane for SettingsPane {
             self.report(result, ctx);
             return Handled::Yes;
         }
-        if self.showing_form() && self.form.editing.is_some() {
+        if self.showing_form() && self.form.searching() {
+            self.form.handle_key(&key);
+            return Handled::Yes;
+        }
+        if self.showing_form() && !self.form.choosing() && robotou_core::suggest::save_key(&key) {
+            if self.form.editing.is_some() || self.document.is_some() {
+                let result = self.save_live(ctx);
+                self.report(result, ctx);
+            } else {
+                self.message = t!("Settings changes are saved automatically.");
+            }
+            return Handled::Yes;
+        }
+        if self.showing_form() && (self.form.editing.is_some() || self.form.choosing()) {
             let result = match self.form.handle_key(&key) {
                 form::Outcome::Change(change, name) => self.change_setting_live(change, &name, ctx),
                 form::Outcome::Run(id, args) => {
@@ -838,6 +883,10 @@ impl Pane for SettingsPane {
             wizard.paste(text);
             return Handled::Yes;
         }
+        if self.showing_form() && self.form.searching() {
+            self.form.update_search(text);
+            return Handled::Yes;
+        }
         if self.showing_form() && self.form.editing.is_some() {
             self.form.paste(text);
             return Handled::Yes;
@@ -853,12 +902,18 @@ impl Pane for SettingsPane {
         if self.popup_key(key, ctx) == Handled::Yes {
             return Handled::Yes;
         }
+        if key.code == KeyCode::F(5) && key.modifiers.is_empty() {
+            if self.form.editing.is_none() {
+                self.run_command("settings.reload", &[], ctx);
+            }
+            return Handled::Yes;
+        }
         if key.code == KeyCode::F(1) {
             self.help = !self.help;
             self.info_scroll = 0;
             return Handled::Yes;
         }
-        if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if robotou_core::keymap::control(&key, 's') {
             let result = self.save_live(ctx);
             self.report(result, ctx);
             return Handled::Yes;
@@ -881,6 +936,7 @@ impl Pane for SettingsPane {
                         self.help = false;
                         Ok(())
                     }
+                    KeyCode::Esc => return Handled::No,
                     _ => Ok(()),
                 },
             };

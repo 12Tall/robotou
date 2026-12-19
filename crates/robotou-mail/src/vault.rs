@@ -160,6 +160,15 @@ impl Vault {
     }
 }
 
+impl Vault {
+    // Read-only identity check. Never migrate or rekey on behalf of a timer.
+    pub(crate) fn accounts_with_key(path: &Path, key: &SealKey) -> Option<Vec<Account>> {
+        let sealed = std::fs::read_to_string(path).ok()?;
+        let plain = ente::open_with_key(&sealed, key).ok()?;
+        Some(serde_json::from_str::<Contents>(&plain).ok()?.accounts)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

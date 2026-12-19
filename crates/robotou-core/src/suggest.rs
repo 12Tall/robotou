@@ -161,7 +161,43 @@ impl Clone for SuggestionList {
     }
 }
 
+/// The save chord belongs to an active form, never to an unrelated editor.
+/// AltGr, modified shortcuts and key repeats must not trigger a submit.
+pub fn save_key(key: &KeyEvent) -> bool {
+    key.kind == ratatui::crossterm::event::KeyEventKind::Press
+        && key.code == KeyCode::Char('s')
+        && key.modifiers == KeyModifiers::CONTROL
+}
+
 impl SuggestionList {
+    /// Open a fixed choice list without sorting/filtering the options. Preview
+    /// starts at the stored value. Only acceptance changes the caller's value.
+    pub fn choices(&mut self, options: impl IntoIterator<Item = Candidate>, current: usize) {
+        self.close();
+        self.install(options.into_iter().collect(), false, "", false);
+        if self.is_open() {
+            self.selected = Some(current.min(self.candidates.len() - 1));
+        }
+    }
+
+    /// Unlike editable completions, fixed choices own Space and Enter. An
+    /// enclosing form can save after first applying a highlighted option.
+    pub fn choice_key(&mut self, key: &KeyEvent) -> Action {
+        if !self.is_open() {
+            return Action::Ignored;
+        }
+        if save_key(key)
+            || (key.modifiers.is_empty() && matches!(key.code, KeyCode::Char(' ') | KeyCode::Enter))
+        {
+            return self.accept_selected();
+        }
+        match key.code {
+            KeyCode::Left => self.key(&KeyCode::Up.into()),
+            KeyCode::Right => self.key(&KeyCode::Down.into()),
+            _ => self.key(key),
+        }
+    }
+
     /// Allows file candidates to be marked. Other fields keep the ordinary one-value behavior.
     pub fn allow_file_marks(&mut self) {
         self.file_marks.get_or_insert_default();
@@ -225,6 +261,23 @@ impl SuggestionList {
         candidates.sort_by(|a, b| value_order(a, b, &typed_lower));
         candidates.truncate(CANDIDATE_LIMIT);
         self.install(candidates, true, typed, false);
+    }
+
+    /// Installs matches already filtered and ranked by their source.
+    /// On a background refresh, keep the same value highlighted or clear
+    /// the highlight if that choice disappeared. Never silently retarget Tab.
+    pub fn ranked_values(&mut self, typed: &str, mut candidates: Vec<Candidate>, refreshing: bool) {
+        candidates.truncate(CANDIDATE_LIMIT);
+        let moved = self.moved;
+        let selection = self
+            .selected
+            .and_then(|i| self.candidates.get(i))
+            .and_then(|c| candidates.iter().position(|item| item.value == c.value));
+        self.install(candidates, true, typed, false);
+        if refreshing {
+            self.selected = selection;
+            self.moved = moved && selection.is_some();
+        }
     }
 
     /// Lists a local path on a worker. Relative paths use `cwd`; `~` uses HOME/USERPROFILE.

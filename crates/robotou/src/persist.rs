@@ -46,6 +46,13 @@ fn configure_addons(run_startup_migration: bool) -> String {
     text
 }
 
+pub(crate) enum Reopen {
+    Saved,
+    ExplicitOperand,
+    Folder(std::path::PathBuf),
+    Recent { target: String, root: String },
+}
+
 /// Starts the app for real: keys from defaults plus the user keymap, then the saved session
 /// unless `fresh`. A session that cannot be read starts fresh with a message.
 pub fn start(
@@ -59,27 +66,8 @@ pub fn start(
         fresh,
         local_link,
         session_lock,
+        Reopen::Saved,
         true,
-        true,
-        |_| {},
-    )
-}
-
-/// Starts a workspace after the process's initial app has exited for a workspace switch. The
-/// compatibility migration is deliberately not retried, even if its initial attempt failed.
-pub fn start_workspace(
-    session_name: &str,
-    fresh: bool,
-    local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
-    session_lock: Option<crate::workspaces::SessionLock>,
-) -> App {
-    start_with_setup(
-        session_name,
-        fresh,
-        local_link,
-        session_lock,
-        true,
-        false,
         |_| {},
     )
 }
@@ -97,26 +85,8 @@ pub fn start_without_reopen(
         fresh,
         local_link,
         session_lock,
-        false,
+        Reopen::ExplicitOperand,
         true,
-        |_| {},
-    )
-}
-
-/// The workspace-switch counterpart of [`start_without_reopen`].
-pub fn start_workspace_without_reopen(
-    session_name: &str,
-    fresh: bool,
-    local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
-    session_lock: Option<crate::workspaces::SessionLock>,
-) -> App {
-    start_with_setup(
-        session_name,
-        fresh,
-        local_link,
-        session_lock,
-        false,
-        false,
         |_| {},
     )
 }
@@ -128,7 +98,15 @@ pub(crate) fn start_for_test(
     session_lock: Option<crate::workspaces::SessionLock>,
     setup: impl FnOnce(&mut App),
 ) -> App {
-    start_with_setup(session_name, fresh, None, session_lock, true, true, setup)
+    start_with_setup(
+        session_name,
+        fresh,
+        None,
+        session_lock,
+        Reopen::Saved,
+        true,
+        setup,
+    )
 }
 
 #[cfg(test)]
@@ -138,22 +116,32 @@ pub(crate) fn start_without_reopen_for_test(
     session_lock: Option<crate::workspaces::SessionLock>,
     setup: impl FnOnce(&mut App),
 ) -> App {
-    start_with_setup(session_name, fresh, None, session_lock, false, true, setup)
+    start_with_setup(
+        session_name,
+        fresh,
+        None,
+        session_lock,
+        Reopen::ExplicitOperand,
+        true,
+        setup,
+    )
 }
 
-fn start_with_setup(
+pub(crate) fn start_with_setup(
     session_name: &str,
     fresh: bool,
     local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
-    session_lock: Option<crate::workspaces::SessionLock>,
-    restore_reopen: bool,
+    mut session_lock: Option<crate::workspaces::SessionLock>,
+    requested: Reopen,
     run_startup_migration: bool,
     setup: impl FnOnce(&mut App),
 ) -> App {
     // First, so that every message from here on is in the selected language. Only the process's
     // initial start attempts compatibility migration; workspace switches merely apply config.
     let config_text = configure_addons(run_startup_migration);
-    let saved_session = (!fresh).then(|| load_named_file(session_name));
+    // --fresh resets the workspace, not the identity of an existing owner. A
+    // following named window uses this same path when replacing its local root.
+    let saved_session = load_named_file(session_name);
     let language_notice = set_language(&config_text);
     let mut notice: Option<String> = None;
     let (mut keymap, preset_notice) = preset_keymap(&config_text);
@@ -182,11 +170,28 @@ fn start_with_setup(
     let mut keep_saved = false;
     // The remote workspace that was open when this session was left.
     let mut reopen = None;
+    let new_workspace = |keymap| match &requested {
+        Reopen::Folder(root) => {
+            App::fresh_with(keymap, session_name, &serde_json::json!({"root": root}))
+        }
+        _ => App::fresh(keymap, session_name),
+    };
     let mut app = if fresh {
-        App::fresh(keymap, session_name)
+        if let (Ok(Some(file)), Some(lock)) = (&saved_session, session_lock.as_mut()) {
+            if let Err(err) = lock.bind_saved(session_name, file) {
+                notice = Some(t!("save failed: {err}", err));
+                keep_saved = true;
+            }
+        }
+        new_workspace(keymap)
     } else {
-        match saved_session.expect("non-fresh startup loaded the saved session") {
-            Ok(Some(mut file)) => match check_openable(&file, session_name) {
+        match saved_session {
+            Ok(Some(mut file)) => match check_openable(&file, session_name).and_then(|()| {
+                if let Some(lock) = session_lock.as_mut() {
+                    lock.bind_saved(session_name, &file)?;
+                }
+                Ok(())
+            }) {
                 Ok(()) => {
                     reopen = file.reopen.clone();
                     if reopen.is_some() {
@@ -200,17 +205,34 @@ fn start_with_setup(
                     App::fresh(keymap, session_name)
                 }
             },
-            Ok(None) => App::fresh(keymap, session_name),
+            Ok(None) => new_workspace(keymap),
             Err(err) => {
                 tracing::warn!("saved session {session_name} not loaded: {err:#}");
                 notice = Some(t!("saved session was invalid; started fresh"));
-                App::fresh(keymap, session_name)
+                keep_saved = true;
+                new_workspace(keymap)
             }
         }
     };
     app.persist = !keep_saved;
     app.session_lock = session_lock;
-    app.session_reopen = restore_reopen.then(|| reopen.clone()).flatten();
+    let restore_reopen = !matches!(requested, Reopen::ExplicitOperand);
+    if let Reopen::Recent { target, root } = requested {
+        // Never dial a different saved target or carry its terminal names into the selection.
+        if !reopen
+            .as_ref()
+            .is_some_and(|saved| saved.target == target && saved.root == root)
+        {
+            reopen = Some(robotou_core::session::RemoteReopen {
+                target,
+                root,
+                terminals: Vec::new(),
+            });
+        }
+    }
+    // An explicit operand suppresses the old connection attempt, not its durable fallback:
+    // a failed or interrupted open must not erase the previous named destination.
+    app.session_reopen = reopen.clone();
     let (config, lsp_notice) = user_lsp_config();
     let root = app.files_root();
     app.local_link = local_link.clone();
@@ -331,6 +353,8 @@ fn start_with_setup(
         app.notify(message);
     }
     setup(&mut app);
+    #[cfg(any(target_os = "linux", windows))]
+    app.configure_drafts();
     // A new session is written at once, so `robotou --session <Tab>` in another shell offers it
     // while this one runs (not only after it quits).
     if session_path(session_name).is_some_and(|path| !path.exists()) {
@@ -625,6 +649,13 @@ impl App {
             })
             .collect();
         let mut file = SessionFile::capture(&self.ws, Vec::new());
+        if let Some(lock) = self
+            .session_lock
+            .as_ref()
+            .filter(|lock| lock.owns(&self.session_name))
+        {
+            lock.stamp(&mut file);
+        }
         for tab in &mut file.tabs {
             for id in &preview_ids {
                 if tab.layout.contains(*id) && !tab.layout.remove(*id) {
@@ -855,7 +886,14 @@ fn restore_parts(mut file: SessionFile) -> Restored {
     }
     let mut panes: HashMap<PaneId, Box<dyn Pane>> = HashMap::new();
     for record in &records {
-        panes.insert(record.id, make_pane(&record.kind, &record.state));
+        let pane = if crate::addons::canonical_kind(record.kind.clone())
+            == crate::addons::canonical_kind(PaneKind::Otp)
+        {
+            crate::panes::retired_otp_tile(&record.state)
+        } else {
+            make_pane(&record.kind, &record.state)
+        };
+        panes.insert(record.id, pane);
     }
 
     let docks = DockPanes {

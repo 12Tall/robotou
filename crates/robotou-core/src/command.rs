@@ -144,11 +144,8 @@ impl CommandRegistry {
         self.specs.iter().find(|s| s.slash.as_deref() == Some(name))
     }
 
-    /// The command `words` name. Names are `<scope> <action>` for a pane's commands and one
-    /// word for the others; the focused pane's `scope` (such as `sql`) may be left out. In
-    /// order: the first two words as a full name; the first word as an action of the focused
-    /// pane; the first word as a one-word name. A bare action of another pane is not guessed:
-    /// it is unknown, with the full names that have it as suggestions.
+    /// Prefer the longest explicit multi-word command, then a bare action of the focused
+    /// pane, then a one-word command. A bare action of another pane is not guessed.
     pub fn resolve(&self, words: &[String], scope: Option<&str>) -> Resolved<'_> {
         let Some(first) = words.first() else {
             return Resolved::Unknown(Vec::new());
@@ -157,9 +154,30 @@ impl CommandRegistry {
             self.find_slash(name)
                 .map(|spec| Resolved::Found { spec, words })
         };
-        if let Some(second) = words.get(1) {
-            if let Some(hit) = found(&format!("{first} {second}"), 2) {
-                return hit;
+        if words.len() > 1 {
+            // Bound the search by registered names, not the size of a pasted argument.
+            let mut used = 1;
+            let mut best = None;
+            for spec in &self.specs {
+                let Some(rest) = spec
+                    .slash
+                    .as_deref()
+                    .and_then(|name| name.strip_prefix(first.as_str()))
+                    .and_then(|rest| rest.strip_prefix(' '))
+                else {
+                    continue;
+                };
+                let mut args = words[1..].iter().map(String::as_str);
+                if rest.split(' ').all(|part| args.next() == Some(part)) {
+                    let count = words.len() - args.len();
+                    if count > used {
+                        used = count;
+                        best = Some(spec);
+                    }
+                }
+            }
+            if let Some(spec) = best {
+                return Resolved::Found { spec, words: used };
             }
         }
         if let Some(hit) = scope.and_then(|scope| found(&format!("{scope} {first}"), 1)) {
@@ -279,6 +297,34 @@ mod tests {
             Resolved::Found { spec, words } => Some((spec.id.0.clone(), words)),
             _ => None,
         }
+    }
+
+    #[test]
+    fn multi_word_commands_consume_only_the_longest_registered_name() {
+        let mut r = CommandRegistry::new();
+        for name in ["remote", "remote server install", "remote server"] {
+            r.register(CommandSpec::new(name, name).slash(name));
+        }
+        assert_eq!(
+            resolved(
+                &r,
+                "remote server install --lsp rust,python",
+                Some("editor")
+            ),
+            Some(("remote server install".into(), 3))
+        );
+        assert_eq!(
+            resolved(&r, "remote server", None),
+            Some(("remote server".into(), 2))
+        );
+        assert_eq!(
+            resolved(&r, "remote server other", None),
+            Some(("remote server".into(), 2))
+        );
+        assert_eq!(
+            resolved(&r, "remote servers", None),
+            Some(("remote".into(), 1))
+        );
     }
 
     #[test]

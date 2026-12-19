@@ -97,6 +97,8 @@ impl App {
         cmd.env("TERM", "xterm-256color");
         cmd.env_remove(robotou_core::config::HOME_ENV);
         cmd.env_remove("ROBOTOU_SERVER_DIR");
+        cmd.env_remove("ROBOTOU_DRAFT_KEY_FILE");
+        cmd.env_remove("ROBOTOU_REMOTE_DRAFTS");
         cmd.env(robotou_core::config::HOME_ENV, home);
         cmd.env("ROBOTOU_SERVER_DIR", &server_dir);
         cmd.env("TMPDIR", &temp_dir);
@@ -206,6 +208,13 @@ impl App {
         drop(input);
         // Separate presses, so an Escape prefix is not read as a lone Escape key or vice versa.
         thread::sleep(Duration::from_millis(150));
+    }
+
+    /// Simulate a lost TUI without also stopping this test's project server.
+    #[cfg(any(target_os = "linux", windows))]
+    pub fn kill_display(&mut self) {
+        self.child.kill().expect("kill the PTY client");
+        assert!(!self.wait_exit());
     }
 
     /// Waits for the process to end and returns whether it succeeded.

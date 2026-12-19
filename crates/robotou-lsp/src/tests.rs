@@ -710,7 +710,6 @@ fn remote_install_status_binds_the_language_in_every_locale() {
     for (lang, expected) in [
         (Lang::En, "installing the python server…"),
         (Lang::ZhCn, "正在安装 python 服务器…"),
-        (Lang::Ja, "python サーバーをインストール中…"),
     ] {
         with_lang(lang, || {
             let root = project(&format!("remote-install-status-{}", lang.code()));
@@ -736,6 +735,140 @@ fn remote_install_status_binds_the_language_in_every_locale() {
                 |reply| matches!(reply, LspReply::Status { message } if message.as_str() == expected)
             ));
         });
+    }
+}
+
+#[test]
+fn automatic_installs_wait_for_a_committed_target_and_do_not_cross_hosts() {
+    let root = project("pending-install-target");
+    let config = LspConfig::from_toml("[lsp]\ninstall = 'always'\n").unwrap();
+    let mut manager = LspManager::new(config, root.clone());
+    let (started, wait) = channel();
+    for host in ["a", "b"] {
+        let tx = started.clone();
+        let remote = crate::RemoteInstaller {
+            platform: crate::install::Platform::new("linux", "x86_64"),
+            install: Arc::new(move |_, _| {
+                tx.send(host).unwrap();
+                Err("test only".into())
+            }),
+            resolve: Arc::new(|_, _, _| Ok(None)),
+            uninstall: Arc::new(|_| unreachable!()),
+        };
+        let cache = root.join(host);
+        manager.set_remote_with_installer(
+            cache.clone(),
+            Box::new(|_, _, _, _| unreachable!()),
+            Some(remote),
+        );
+        manager.poll();
+        assert!(manager.take_jobs().is_empty());
+        manager.sync(open(&cache.join("main.py"), 1, "print(1)"));
+        let start = std::time::Instant::now();
+        while !manager.poll_with_install_target(false).iter().any(
+            |reply| matches!(reply, LspReply::Status { message } if message.contains("not found")),
+        ) {
+            assert!(start.elapsed() < TIMEOUT);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(manager.take_jobs().is_empty());
+    }
+    manager.poll();
+    assert_eq!(wait.recv_timeout(TIMEOUT).unwrap(), "b");
+    assert_eq!(manager.take_jobs().len(), 1);
+}
+
+#[test]
+fn remote_catalog_and_actions_never_fall_back_to_local_installations() {
+    let data = tempfile::tempdir().unwrap();
+    let exe =
+        crate::install::installed_executable(data.path(), crate::install::spec("python").unwrap());
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::write(&exe, b"local").unwrap();
+    let python = crate::install::spec("python").unwrap();
+    fs::write(
+        crate::install::install_dir(data.path(), python).join(".robotou-installed-v1"),
+        python.server,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let state = |manager: &LspManager| {
+        manager
+            .catalog_in(Some(data.path()))
+            .into_iter()
+            .find(|(l, _, _)| l == "python")
+            .unwrap()
+            .2
+    };
+    let mut manager = LspManager::new(LspConfig::defaults(), project("catalog-offline"));
+    assert_eq!(state(&manager), crate::CatalogState::Installed);
+    manager.set_remote(
+        project("host-offline"),
+        Box::new(|_, _, _, _| panic!("not invoked")),
+    );
+    assert_eq!(state(&manager), crate::CatalogState::Unchecked);
+    manager.install("python");
+    assert!(manager.take_jobs().is_empty());
+    assert!(manager
+        .poll()
+        .iter()
+        .any(|reply| matches!(reply, LspReply::Error { message } if message.contains("host"))));
+    assert!(manager.uninstall("python").is_err());
+    manager.clear_remote();
+    assert_eq!(state(&manager), crate::CatalogState::Installed);
+}
+
+#[test]
+fn remote_install_completion_and_missing_questions_cannot_follow_a_host_switch() {
+    let root = project("switch-while-installing");
+    let (started, wait) = channel();
+    let (finished, stopped) = channel();
+    let remote = crate::RemoteInstaller {
+        platform: crate::install::Platform::new("linux", "x86_64"),
+        install: Arc::new(move |_, cancel| {
+            started.send(()).unwrap();
+            let until = std::time::Instant::now() + TIMEOUT;
+            while !cancel.load(Ordering::Relaxed) && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            finished.send(cancel.load(Ordering::Relaxed)).unwrap();
+            Ok("/old/lsp".into())
+        }),
+        resolve: Arc::new(|_, _, _| Ok(None)),
+        uninstall: Arc::new(|_| unreachable!()),
+    };
+    let mut manager = LspManager::new(LspConfig::defaults(), root.clone());
+    for host in ["a", "b"] {
+        let cache = root.join(host);
+        manager.set_remote_with_installer(
+            cache.clone(),
+            Box::new(|_, _, _, _| unreachable!()),
+            Some(remote.clone()),
+        );
+        if host == "b" {
+            assert!(stopped.recv_timeout(TIMEOUT).unwrap());
+            assert!(!manager.poll().iter().any(
+                |reply| matches!(reply, LspReply::Status { message } if message.contains("/old/"))
+            ));
+        }
+        manager.sync(open(&cache.join("main.py"), 1, "print(1)"));
+        collect(&mut manager, |all| {
+            all.iter().any(
+                |r| matches!(r, LspReply::InstallQuestion { language, .. } if language == "python"),
+            )
+        });
+        assert!(manager
+            .catalog()
+            .iter()
+            .any(|(l, _, s)| l == "python" && *s == crate::CatalogState::Missing));
+        if host == "a" {
+            manager.install("python");
+            wait.recv_timeout(TIMEOUT).unwrap();
+        }
     }
 }
 

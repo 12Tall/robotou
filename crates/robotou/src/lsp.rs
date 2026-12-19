@@ -2,6 +2,8 @@
 //! go to the Problems store and to every editor, hover to the editor showing the file, and
 //! locations to a jump or the Usages list. Also the jump list and `lsp`.
 
+pub(crate) mod recommend;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,11 +30,12 @@ impl App {
     /// Takes every reply the language servers have sent and routes it. Returns true when there
     /// was anything to route, so that the screen gets redrawn.
     pub(crate) fn poll_lsp(&mut self) -> bool {
-        let replies = self.lsp.poll();
+        let ready = self.lsp_target_ready();
+        let replies = self.lsp.poll_with_install_target(ready);
         for job in self.lsp.take_jobs() {
             self.add_job(job);
         }
-        let any = !replies.is_empty();
+        let any = self.poll_recommendations() || !replies.is_empty();
         for reply in replies {
             self.route_lsp(reply);
         }
@@ -83,22 +86,45 @@ impl App {
         }
     }
 
+    fn lsp_target_ready(&self) -> bool {
+        self.session_reopen.is_none() && !self.remote.opening_outstanding()
+    }
+
+    fn require_lsp_target(&self) -> anyhow::Result<()> {
+        if !self.lsp_target_ready() {
+            bail!(
+                "{}",
+                t!("Open or close the pending remote workspace before changing language servers.")
+            );
+        }
+        Ok(())
+    }
+
+    fn lsp_target(&self) -> String {
+        self.remote
+            .workspace
+            .as_ref()
+            .map_or_else(|| t!("this computer"), |ws| ws.destination.clone())
+    }
+
     pub(crate) fn show_next_lsp_install_question(&mut self) -> bool {
-        if !matches!(self.mode, crate::modes::Mode::Normal) {
+        if !matches!(self.mode, crate::modes::Mode::Normal) || !self.lsp_target_ready() {
             return false;
         }
         let Some((language, server)) = self.lsp_install_questions.pop_front() else {
             return false;
         };
+        let generation = self.workspace_generation;
         let item = |label: String, answer: &str| MenuItem {
             key: String::new(),
             label,
-            command: format!("lsp.install_answer {answer} {language}").into(),
+            command: format!("lsp.install_answer {answer} {language} {generation}").into(),
         };
+        let target = self.lsp_target();
         self.notify(t!(
-            "{server} is missing; install a private copy for {language}?",
-            server,
-            language
+            "{language}: one installation for all your projects on {target}.",
+            language,
+            target
         ));
         self.mode = crate::modes::Mode::Context(crate::context_menu::ContextMenu {
             at: (2, self.screen.height.saturating_sub(5)),
@@ -108,7 +134,11 @@ impl App {
                 item(t!("Never"), "never"),
             ],
             selected: 0,
-            question: Some(t!("Install {server}?", server)),
+            question: Some(t!(
+                "{target}: install {server} for all your projects?",
+                target,
+                server
+            )),
             ..Default::default()
         });
         true
@@ -511,8 +541,12 @@ impl App {
     }
 
     pub(crate) fn answer_lsp_install(&mut self, args: &[String]) -> anyhow::Result<()> {
+        self.require_lsp_target()?;
         let answer = args.first().context(t!("missing install answer"))?;
         let language = args.get(1).context(t!("missing language"))?;
+        if args.get(2).and_then(|value| value.parse().ok()) != Some(self.workspace_generation) {
+            bail!("{}", t!("Workspace changed. Run lsp install again."));
+        }
         let answer = match answer.as_str() {
             "install" => robotou_lsp::InstallAnswer::Install,
             "always" => {
@@ -557,13 +591,18 @@ impl App {
 
     /// `lsp`: a read-only list, `lsp restart`, or install/uninstall for one language.
     pub(crate) fn lsp_command(&mut self, args: &[String]) -> anyhow::Result<()> {
+        if let Some("recommend" | "scan") = args.first().map(String::as_str) {
+            return self.review_recommendations(args[0] == "scan");
+        }
         if args.first().map(String::as_str) == Some("install") {
             let language = args.get(1).context(t!("usage: lsp install <language>"))?;
+            self.require_lsp_target()?;
             self.lsp.install(language);
             return Ok(());
         }
         if args.first().map(String::as_str) == Some("uninstall") {
             let language = args.get(1).context(t!("usage: lsp uninstall <language>"))?;
+            self.require_lsp_target()?;
             self.lsp.uninstall(language)?;
             self.notify(t!("uninstalled the {language} server", language));
             return Ok(());
@@ -592,12 +631,20 @@ impl App {
         Ok(())
     }
 
-    fn lsp_status_text(&self) -> String {
-        let mut out = format!("{}\n", t!("language  command  state"));
+    pub(crate) fn lsp_status_text(&self) -> String {
+        let mut out = format!(
+            "{}\n{}\n",
+            t!(
+                "{target} · installations shared across your projects",
+                target = self.lsp_target()
+            ),
+            t!("language  command  state")
+        );
         for (language, command, state) in self.lsp.catalog() {
             let state = match state {
                 robotou_lsp::CatalogState::Running => t!("running"),
                 robotou_lsp::CatalogState::Found => t!("found on PATH"),
+                robotou_lsp::CatalogState::Unchecked => t!("not checked on host"),
                 robotou_lsp::CatalogState::Missing => t!("missing"),
                 robotou_lsp::CatalogState::Installing => t!("installing"),
                 robotou_lsp::CatalogState::Installed => t!("installed by robotou"),

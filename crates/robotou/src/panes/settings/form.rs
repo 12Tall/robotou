@@ -3,6 +3,8 @@
 //! and remote hosts. A change is one edit of the file with `toml_edit`, so comments and the rest
 //! of the file stay as they were; the pane checks and saves it.
 
+mod navigation;
+
 use anyhow::{bail, Context, Result};
 use ratatui::{
     buffer::Buffer,
@@ -120,6 +122,10 @@ pub enum Change {
 }
 
 impl Change {
+    pub fn sync(&self) -> bool {
+        matches!(self, Self::Set(at, _) | Self::Remove(at) if matches!(at.first(),Some(Seg::Key(k)) if k=="sync"))
+    }
+
     /// The MCP server it changes or adds.
     pub fn mcp(&self) -> Option<&str> {
         match self {
@@ -147,10 +153,10 @@ impl Change {
     }
 
     pub fn addon_enabled(&self) -> Option<bool> {
-        self.addon()?;
+        let addon = self.addon()?;
         match self {
             Change::Set(_, value) => value.as_bool(),
-            Change::Remove(_) => Some(false),
+            Change::Remove(_) => Some(crate::addons::default_enabled(addon)),
             _ => None,
         }
     }
@@ -219,6 +225,7 @@ pub struct Form {
     scroll: usize,
     /// Where each row was drawn, for clicks: (y, row).
     targets: Vec<(u16, usize)>,
+    navigation: navigation::Navigation,
     /// The x where values start, for clicks on them.
     value_x: u16,
     /// Why the file could not be read as settings, shown instead of the rows' values.
@@ -341,6 +348,7 @@ impl Form {
             armed: false,
             scroll: 0,
             targets: Vec::new(),
+            navigation: navigation::Navigation::default(),
             value_x: 0,
             problem: None,
             suggestions: SuggestionList::default(),
@@ -364,6 +372,7 @@ impl Form {
         };
         self.problem = problem;
         self.rows = rows(&table, text);
+        self.navigation = navigation::Navigation::default();
         self.editing = None;
         self.suggestions.close();
         self.armed = false;
@@ -375,6 +384,10 @@ impl Form {
 
     /// Reloads values changed elsewhere while retaining an in-progress field draft.
     pub fn reload_preserving_edit(&mut self, text: &str) {
+        if self.searching() {
+            self.reload_search(text);
+            return;
+        }
         let editing = self.editing.take();
         let selected = self.selected_field().map(|field| field.path.clone());
         self.reload(text);
@@ -458,6 +471,7 @@ impl Form {
             }
             _ => false,
         })?;
+        self.navigation.search = None;
         Some(self.leave_to(found))
     }
 
@@ -465,10 +479,42 @@ impl Form {
         robotou_core::ScrollPosition::new(self.rows.len(), shown, self.scroll)
     }
 
+    /// Fit the selection after either a scrollbar request or a layout change.
+    fn first_for_selection(&self, first: usize, shown: usize) -> usize {
+        let first = first.min(self.selected);
+        // The scrollbar counts logical rows. Reserve one screen line for the
+        // selection, then fit whole preceding rows including list continuations.
+        let mut remaining = shown.saturating_sub(1);
+        for i in (first..self.selected).rev() {
+            let height = match &self.rows[i] {
+                Row::Field(field) if field.control == Control::List => field
+                    .value
+                    .as_deref()
+                    .unwrap_or(&field.default)
+                    .split('\n')
+                    .take(remaining + 1)
+                    .count(),
+                _ => 1,
+            };
+            if height > remaining {
+                return i + 1;
+            }
+            remaining -= height;
+        }
+        first
+    }
+
     pub fn set_first_row(&mut self, first: usize, shown: usize) -> Outcome {
-        self.scroll = first.min(self.rows.len().saturating_sub(shown));
-        let end = self.scroll.saturating_add(shown.max(1));
-        if self.selected < self.scroll || self.selected >= end {
+        let position = self.scroll_position(shown);
+        let first = first.min(position.last());
+        // A multiline row can put the rendered top past the scrollbar's last
+        // logical position. Repeating that position must not leave a draft.
+        if first == position.first {
+            return Outcome::None;
+        }
+        self.scroll = first;
+        if self.first_for_selection(self.scroll, shown) != self.scroll {
+            let end = self.scroll.saturating_add(shown.max(1));
             let target = (self.scroll..end.min(self.rows.len()))
                 .find(|&i| self.selectable(i))
                 .or_else(|| (0..self.rows.len()).rev().find(|&i| self.selectable(i)))
@@ -476,6 +522,11 @@ impl Form {
             return self.leave_to(target);
         }
         Outcome::None
+    }
+
+    pub fn sync_selected(&self) -> bool {
+        self.selected_field()
+            .is_some_and(|f| matches!(f.path.first(),Some(Seg::Key(k)) if k=="sync"))
     }
 
     pub fn selected_field(&self) -> Option<&Field> {
@@ -501,7 +552,54 @@ impl Form {
         }
     }
 
+    pub(super) fn choosing(&self) -> bool {
+        self.editing.is_none() && self.selected_is_choice() && self.suggestions.is_open()
+    }
+
+    fn open_choice(&mut self) -> Outcome {
+        if let Some(Field {
+            control: Control::Choice(options),
+            value,
+            default,
+            ..
+        }) = self.selected_field().cloned()
+        {
+            let at = options
+                .iter()
+                .position(|v| v == value.as_ref().unwrap_or(&default))
+                .unwrap_or(0);
+            self.suggestions.choices(
+                options
+                    .into_iter()
+                    .map(|value| robotou_core::suggest::Candidate {
+                        label: value.clone(),
+                        value,
+                        folder: false,
+                    }),
+                at,
+            );
+        }
+        Outcome::None
+    }
+
     pub fn handle_key(&mut self, key: &KeyEvent) -> Outcome {
+        if self.searching() {
+            return self.search_key(key);
+        }
+        if self.choosing() {
+            return match self.suggestions.choice_key(key) {
+                SuggestAction::Accept(candidate) => self.accept_suggestion(candidate),
+                _ => Outcome::None,
+            };
+        }
+        if self.editing.is_none()
+            && self.selected_is_choice()
+            && (key.code == KeyCode::Char(' ')
+                || (key.code == KeyCode::Enter && key.modifiers.is_empty()))
+            && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::CONTROL)
+        {
+            return self.open_choice();
+        }
         let offers = self.selected_offers_suggestions();
         if offers && key.code == KeyCode::Char(' ') && key.modifiers.contains(KeyModifiers::CONTROL)
         {
@@ -585,6 +683,12 @@ impl Form {
             self.armed = false;
         }
         match key.code {
+            _ if robotou_core::keymap::control(key, 'f') => {
+                self.start_search();
+                Outcome::None
+            }
+            KeyCode::Char('[') | KeyCode::BackTab => self.section_step(false),
+            KeyCode::Char(']') => self.section_step(true),
             KeyCode::Up => self.step(-1),
             KeyCode::Down => self.step(1),
             KeyCode::PageUp => self.step(-10),
@@ -597,19 +701,7 @@ impl Form {
             }
             KeyCode::End => self.step(isize::MAX),
             KeyCode::Enter | KeyCode::Char(' ') => self.activate(1),
-            KeyCode::Tab if self.selected_is_choice() => {
-                self.refresh_suggestions(false);
-                match self.suggestions.key(key) {
-                    SuggestAction::Accept(candidate) => {
-                        let field = self.selected_field().cloned().expect("choice field");
-                        Outcome::Change(
-                            Change::Set(field.path, Value::from(candidate.value)),
-                            field.label,
-                        )
-                    }
-                    _ => Outcome::None,
-                }
-            }
+            KeyCode::Tab => self.section_step(true),
             KeyCode::Right => self.cycle(1),
             KeyCode::Left => self.cycle(-1),
             KeyCode::Delete | KeyCode::Backspace => self.reset(),
@@ -953,10 +1045,22 @@ impl Form {
     }
 
     pub fn handle_mouse(&mut self, ev: &MouseEvent) -> Outcome {
+        if self.searching() {
+            if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
+                self.navigation.search = None;
+            }
+            return Outcome::None;
+        }
         if self.selected_offers_suggestions() {
             match self.suggestions.mouse(ev) {
                 SuggestAction::Accept(candidate) => return self.accept_suggestion(candidate),
                 SuggestAction::Consumed => return Outcome::None,
+                SuggestAction::Ignored
+                    if self.choosing() && matches!(ev.kind, MouseEventKind::Down(_)) =>
+                {
+                    self.suggestions.close();
+                    return Outcome::None;
+                }
                 SuggestAction::Ignored => {}
             }
         }
@@ -964,6 +1068,9 @@ impl Form {
             MouseEventKind::ScrollDown => self.step(3),
             MouseEventKind::ScrollUp => self.step(-3),
             MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(outcome) = self.sidebar_click(ev) {
+                    return outcome;
+                }
                 let Some(&(_, row)) = self.targets.iter().find(|(y, _)| *y == ev.row) else {
                     return Outcome::None;
                 };
@@ -986,6 +1093,9 @@ impl Form {
                     }))
                 );
                 if (on_value && quick || again) && self.editing.is_none() {
+                    if self.selected_is_choice() {
+                        return self.open_choice();
+                    }
                     return self.activate(1);
                 }
                 Outcome::None
@@ -998,6 +1108,7 @@ impl Form {
     /// to it.
     pub fn render(&mut self, area: Rect, origin: (u16, u16), buf: &mut Buffer, focused: bool) {
         self.targets.clear();
+        let area = self.render_sidebar(area, origin, buf);
         if area.height == 0 || area.width == 0 {
             return;
         }
@@ -1012,15 +1123,16 @@ impl Form {
             top = 1;
         }
         let visible = (area.height as usize).saturating_sub(top);
+        // A section jump or taller viewport can put the top beyond the bar's last page.
+        self.scroll = self.scroll.min(self.rows.len().saturating_sub(visible));
         if self.selected < self.scroll {
             self.scroll = self.selected;
             // Its heading too.
             if self.scroll > 0 && matches!(self.rows[self.scroll - 1], Row::Heading(_)) {
                 self.scroll -= 1;
             }
-        } else if self.selected >= self.scroll + visible {
-            self.scroll = self.selected + 1 - visible;
         }
+        self.scroll = self.first_for_selection(self.scroll, visible);
         self.value_x = (area.x + LABEL_WIDTH as u16).saturating_sub(origin.0);
         let mut suggestion_field = None;
         for i in self.scroll..self.rows.len() {
@@ -1134,6 +1246,9 @@ impl Form {
 
     /// The keys, for the pane's hint line.
     pub fn keys(&self) -> String {
+        if self.searching() {
+            return t!("↑↓ Matches · Enter select · Esc cancel");
+        }
         if let Some(hints) = self.suggestions.hints() {
             return hints;
         }
@@ -1144,10 +1259,10 @@ impl Form {
             {
                 t!("Enter inserts a line · Ctrl+Enter finishes · Esc cancels")
             } else {
-                t!("Enter saves · Esc cancels")
+                t!("Ctrl+S/Enter save · Esc cancel")
             };
         }
-        t!("↑↓ choose · Enter/Space change · ←→ pick · Del default · c config.toml · k keymap.toml · p provider")
+        t!("Space choose/toggle · Ctrl+S save · Esc back · Del default · c config · k keys · p provider")
     }
 }
 
@@ -1213,7 +1328,7 @@ fn field_line(
                 format!("[ ] {}", tr("off"))
             }
         }
-        Control::Choice(_) => format!("‹ {shown} ›"),
+        Control::Choice(_) => format!("▾ {shown}"),
         _ if shown.is_empty() => "—".to_string(),
         _ => shown,
     };
@@ -1303,12 +1418,7 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
         (
             "Appearance and language",
             vec![
-                (
-                    "ui",
-                    "language",
-                    choice(&["auto", "en", "zh-CN", "ja"]),
-                    "auto",
-                ),
+                ("ui", "language", choice(&["auto", "en", "zh-CN"]), "auto"),
                 ("ui", "hints", choice(&["smart", "always", "off"]), "smart"),
                 ("ui", "scrollbars", choice(&["auto", "off"]), "auto"),
                 ("ui", "tooltips", Control::Toggle, "true"),
@@ -1373,6 +1483,22 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
             vec![("vault", "remember", Control::Toggle, "true")],
         ),
         (
+            "Automatic sync",
+            vec![
+                ("sync", "enabled", Control::Toggle, "false"),
+                ("sync", "startup", Control::Toggle, "true"),
+                ("sync", "retry", Control::Toggle, "true"),
+                ("sync", "mail", Control::Toggle, "false"),
+                ("sync", "mail_minutes", Control::Number(1, 1440), "1"),
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+                ("sync", "mail_desktop", Control::Toggle, "false"),
+                ("sync", "calendar", Control::Toggle, "false"),
+                ("sync", "calendar_minutes", Control::Number(1, 1440), "5"),
+                ("sync", "todo", Control::Toggle, "false"),
+                ("sync", "todo_minutes", Control::Number(1, 1440), "5"),
+            ],
+        ),
+        (
             "Status bar",
             vec![
                 ("ui", "status_metrics", Control::Toggle, "true"),
@@ -1391,7 +1517,7 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
 /// What each fixed setting does.
 pub fn help_of(section: &str, key: &str) -> &'static str {
     match (section, key) {
-        ("ui", "language") => "Language of robotou's text: auto, en, zh-CN, ja",
+        ("ui", "language") => "Language of robotou's text: auto, en, zh-CN",
         ("terminal", "suggestions") => "Shell-confirmed terminal suggestions and command recording",
         ("terminal", "history_exclude") => "Command globs never kept in robotou terminal history",
         ("ui", "hints") => "Key hints row: smart (learns), always or off",
@@ -1419,6 +1545,16 @@ pub fn help_of(section: &str, key: &str) -> &'static str {
         ("files", "icons") => "Icons before names in the files tree",
         ("files", "watch") => "The files tree follows changes on disk and on the host",
         ("terminal", "keep_running") => "Keep shells running after robotou quits",
+        ("sync", "enabled") => "Enable automatic sync while robotou runs",
+        ("sync", "startup") => "Sync on startup or when enabled",
+        ("sync", "retry") => "Retry early after a connection failure",
+        ("sync", "mail") => "Refresh unlocked mail folders",
+        ("sync", "mail_minutes") => "Mail interval (minutes)",
+        ("sync","mail_desktop")=>"Desktop mail notifications",
+        ("sync", "calendar") => "Outlook calendar · authorize with Shift+S → A",
+        ("sync", "calendar_minutes") => "Calendar interval (minutes)",
+        ("sync", "todo") => "Microsoft To Do · authorize with Shift+S → A",
+        ("sync", "todo_minutes") => "To Do interval (minutes)",
         ("vault", "remember") => "Remember the 2FA and mail passphrase",
         _ => "",
     }
@@ -1464,6 +1600,11 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
                 control,
                 default,
                 value: set.map(|value| {
+                    if (section, key) == ("ui", "language") {
+                        if let Some(code) = value.as_str() {
+                            return robotou_core::i18n::normalize_setting(code).to_string();
+                        }
+                    }
                     if list_control {
                         value
                             .as_array()
@@ -1485,7 +1626,14 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
                 on,
             }));
         }
-        if heading == "Agent" {
+        if heading == "Automatic sync" {
+            for (label, command) in [
+                ("Sync selected modules now", "sync.now"),
+                ("Sync history", "sync.history"),
+            ] {
+                out.push(Row::Button(label, String::new(), Button::Command(command)));
+            }
+        } else if heading == "Agent" {
             out.push(Row::Button(
                 "Set up an agent provider…",
                 String::new(),
@@ -1511,10 +1659,23 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
         default: "ask".into(),
         on: false,
     }));
+    let root = path(&["lsp", "install_root"]);
+    out.push(Row::Field(Field {
+        value: lookup(table, &root).map(shown),
+        path: root,
+        label: tr("LSP installation root").to_string(),
+        help: "Absolute folder on this host; restart to apply. Empty uses the default",
+        control: Control::Text,
+        default: String::new(),
+        on: false,
+    }));
     let defaults = robotou_lsp::LspConfig::defaults();
     let mut languages: Vec<String> = defaults.languages().map(|(l, _)| l.to_string()).collect();
     if let Some(toml::Value::Table(lsp)) = table.get("lsp") {
-        for name in lsp.keys().filter(|name| name.as_str() != "install") {
+        for name in lsp
+            .keys()
+            .filter(|name| !matches!(name.as_str(), "install" | "install_root"))
+        {
             if !languages.contains(name) {
                 languages.push(name.clone());
             }
@@ -1564,14 +1725,15 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
     for descriptor in crate::addons::descriptors() {
         let enabled_path = path(&["addons", descriptor.id.as_str(), "enabled"]);
         let enabled = lookup(table, &enabled_path);
+        let default = crate::addons::default_enabled(descriptor.id.as_str());
         out.push(Row::Field(Field {
             path: enabled_path,
             label: descriptor.title.to_string(),
             help: "Bundled add-on enabled for this profile",
             control: Control::Toggle,
-            default: "false".into(),
+            default: default.to_string(),
             value: enabled.map(shown),
-            on: enabled.and_then(toml::Value::as_bool).unwrap_or(false),
+            on: enabled.and_then(toml::Value::as_bool).unwrap_or(default),
         }));
         for contribution in descriptor.settings {
             out.push(Row::Button(
@@ -1894,7 +2056,12 @@ mod tests {
     #[test]
     fn values_come_from_the_file_and_defaults_fill_the_rest() {
         let form = Form::new("[ui]\nlanguage = \"ja\"\n[files]\nicons = false\n");
-        assert_eq!(field(&form, "language").value.as_deref(), Some("ja"));
+        let language = field(&form, "language");
+        assert_eq!(language.value.as_deref(), Some("en"));
+        let Control::Choice(options) = &language.control else {
+            panic!()
+        };
+        assert_eq!(options, &["auto", "en", "zh-CN"]);
         assert!(!field(&form, "icons").on);
         let keep = field(&form, "keep_running");
         assert!(keep.value.is_none() && keep.on);
@@ -1927,21 +2094,16 @@ mod tests {
     fn addon_descriptor_field_label_is_translated_when_rendered() {
         let form = Form::new("[addons.mail]\nenabled = true\n");
         let mail = field(&form, "Mail");
-        for (lang, translated) in [
-            (robotou_core::i18n::Lang::ZhCn, "邮件"),
-            (robotou_core::i18n::Lang::Ja, "メール"),
-        ] {
-            robotou_core::i18n::with_lang(lang, || {
-                let line = field_line(mail, false, false, None, 80);
-                let rendered: String = line
-                    .spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect();
-                assert!(rendered.contains(translated), "{rendered}");
-                assert!(!rendered.contains(" Mail "), "{rendered}");
-            });
-        }
+        robotou_core::i18n::with_lang(robotou_core::i18n::Lang::ZhCn, || {
+            let line = field_line(mail, false, false, None, 80);
+            let rendered: String = line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            assert!(rendered.contains("邮件"), "{rendered}");
+            assert!(!rendered.contains(" Mail "), "{rendered}");
+        });
     }
 
     #[test]
@@ -2211,6 +2373,60 @@ mod tests {
     }
 
     #[test]
+    fn lsp_install_root_round_trips_in_user_settings() {
+        use crate::panes::settings::storage::FileKind;
+        let text = "# keep\n[lsp]\ninstall = 'ask'\n[lsp.rust]\nenabled = false\n";
+        let mut form = Form::new(text);
+        let path = if cfg!(windows) {
+            r"D:\开发 Tools\LSP"
+        } else {
+            "/opt/开发 Tools/LSP"
+        };
+        assert!(form.select("lsp.install_root"));
+        form.handle_key(&KeyCode::Enter.into());
+        form.paste(path);
+        let Outcome::Change(set, _) = form.handle_key(&KeyCode::Enter.into()) else {
+            panic!("expected root edit")
+        };
+        let edited = apply(text, &set).unwrap();
+        FileKind::Config.validate(&edited).unwrap();
+        assert!(edited.contains("# keep") && edited.contains("enabled = false"));
+        let mut form = Form::new(&edited);
+        assert!(form.select("lsp.install_root"));
+        assert_eq!(form.selected_field().unwrap().value.as_deref(), Some(path));
+        let Outcome::Change(reset, _) = form.handle_key(&KeyCode::Delete.into()) else {
+            panic!("expected reset")
+        };
+        let cleared = apply(&edited, &reset).unwrap();
+        FileKind::Config.validate(&cleared).unwrap();
+        assert!(!cleared.contains("install_root"));
+        assert!(FileKind::Config
+            .validate("[lsp]\ninstall_root = '../workspace'")
+            .is_err());
+    }
+
+    #[test]
+    fn uniform_tab_never_saves_a_different_choice_and_outside_click_closes() {
+        let mut form = Form::new("[ui]\nlanguage = \"en\"\n");
+        assert!(form.select("ui.language"));
+        assert!(matches!(
+            form.handle_key(&KeyCode::Tab.into()),
+            Outcome::None
+        ));
+        assert!(form.select("ui.language"));
+        form.handle_key(&KeyCode::Char(' ').into());
+        assert!(form.choosing());
+        let ev = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            row: 0,
+            column: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(matches!(form.handle_mouse(&ev), Outcome::None));
+        assert!(!form.choosing());
+    }
+
+    #[test]
     fn keys_toggle_cycle_type_and_reset() {
         let mut form = Form::new("[ui]\nlanguage = \"en\"\n");
         let press = |form: &mut Form, code| form.handle_key(&KeyEvent::from(code));
@@ -2242,6 +2458,96 @@ mod tests {
         assert!(form.editing.is_some());
         press(&mut form, KeyCode::Esc);
         assert!(form.editing.is_none());
+    }
+
+    #[test]
+    fn last_section_stays_visible_when_a_multiline_list_moves_onto_the_page() {
+        let mut form = Form::new("[terminal]\nhistory_exclude = ['one', 'two', 'three']\n");
+        let list = form
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::Field(field) if field.control == Control::List))
+            .unwrap();
+        form.handle_key(&KeyEvent::from(KeyCode::Char('[')));
+        assert!(matches!(
+            form.rows[form.selected],
+            Row::Button(_, _, Button::Command("settings.config"))
+        ));
+        let tall = (form.rows.len() - list) as u16;
+        for height in [8, tall, tall + 2, tall] {
+            let area = Rect::new(0, 0, 110, height);
+            let mut buf = Buffer::empty(area);
+            form.render(area, (0, 0), &mut buf, true);
+            assert!(
+                form.targets.iter().any(|&(_, i)| i == form.selected),
+                "selected row {} off screen at height {height}",
+                form.selected
+            );
+        }
+    }
+
+    // The last logical page starts at history_exclude, but its continuation
+    // lines force the rendered page to start further down.
+    fn last_page_with_list(form: &Form) -> Rect {
+        let list = form
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::Field(field) if field.control == Control::List))
+            .unwrap();
+        Rect::new(0, 0, 110, (form.rows.len() - list) as u16)
+    }
+
+    #[test]
+    fn bottom_scroll_request_preserves_selected_row() {
+        let mut form = Form::new("[terminal]\nhistory_exclude = ['one', 'two', 'three']\n");
+        let area = last_page_with_list(&form);
+        let mut buf = Buffer::empty(area);
+        form.handle_key(&KeyEvent::from(KeyCode::Char('[')));
+        form.render(area, (0, 0), &mut buf, true);
+        let pos = form.scroll_position(area.height as usize);
+        assert_eq!(pos.first, pos.last());
+        let before = (form.selected, form.scroll);
+        form.set_first_row(pos.first, pos.shown);
+        form.render(area, (0, 0), &mut buf, true);
+        assert_eq!((form.selected, form.scroll), before);
+    }
+
+    #[test]
+    fn bottom_scroll_request_preserves_host_draft() {
+        let mut form = Form::new(
+            "[terminal]\nhistory_exclude = ['a','b','c','d','e','f','g','h','i','j']\n\
+             [[remote.hosts]]\nid = 'demo'\ndestination = 'fixture'\nroot = '/tmp'\n",
+        );
+        let area = last_page_with_list(&form);
+        assert!(form.select("remote.hosts.root"));
+        form.handle_key(&KeyEvent::from(KeyCode::Enter));
+        form.paste("draft");
+        let draft = form.editing.as_ref().unwrap().string();
+        form.render(area, (0, 0), &mut Buffer::empty(area), true);
+        let pos = form.scroll_position(area.height as usize);
+        assert_eq!(pos.first, pos.last());
+        for requested in [pos.first + 3, pos.first] {
+            assert!(matches!(
+                form.set_first_row(requested, pos.shown),
+                Outcome::None
+            ));
+            assert_eq!(form.editing.as_ref().unwrap().string(), draft);
+        }
+    }
+
+    #[test]
+    fn scrollbar_step_above_a_multiline_list_survives_redraw() {
+        let mut form = Form::new("[terminal]\nhistory_exclude = ['one', 'two', 'three']\n");
+        let area = last_page_with_list(&form);
+        let shown = area.height as usize;
+        let mut buf = Buffer::empty(area);
+        form.handle_key(&KeyEvent::from(KeyCode::Char('[')));
+        form.render(area, (0, 0), &mut buf, true);
+        let requested = form.scroll_position(shown).first.checked_sub(1).unwrap();
+        form.set_first_row(requested, shown);
+        form.render(area, (0, 0), &mut buf, true);
+        assert_eq!(form.scroll_position(shown).first, requested);
+        assert!(form.targets.iter().any(|&(_, i)| i == form.selected));
     }
 
     #[test]
@@ -2365,7 +2671,7 @@ mod tests {
             .unwrap();
         let click = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: 0,
+            column: form.value_x.saturating_sub(1),
             row,
             modifiers: KeyModifiers::NONE,
         };

@@ -202,6 +202,33 @@ pub(crate) fn fake_plugins(home: &std::path::Path, name: &str, more_config: &str
 }
 
 #[test]
+fn builtin_plugin_menu_keeps_otp_separate_from_external_grants() {
+    let mut app = App::new_default();
+    for enabled in [false, true] {
+        crate::addons::set_runtime_enabled("otp", enabled).unwrap();
+        app.execute("plugins.builtin", Vec::new()).unwrap();
+        let crate::modes::Mode::Context(menu) = &app.mode else {
+            panic!("expected a built-in plugin picker");
+        };
+        let otp = menu
+            .items
+            .iter()
+            .find(|item| item.command.as_str() == "settings.show addons.otp.enabled")
+            .unwrap();
+        assert!(otp.label.contains("OTP"));
+        assert!(otp
+            .label
+            .contains(if enabled { "enabled" } else { "disabled" }));
+        assert!(menu
+            .items
+            .iter()
+            .all(|item| item.command.as_str().starts_with("settings.show addons.")));
+        assert_eq!(crate::addons::is_enabled("otp"), enabled);
+        assert!(app.plugins_running().is_empty());
+    }
+}
+
+#[test]
 fn a_plugin_is_enabled_once_the_user_agrees_and_its_commands_run() {
     let (mut app, home) = app_with_greet();
     assert!(

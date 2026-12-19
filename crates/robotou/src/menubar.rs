@@ -40,6 +40,8 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 ("Open folder…", "workspace.open_prompt", Always),
                 ("Connect to host…", "remote.open", Always),
                 ("Recent workspaces and sessions…", "workspace.pick", Always),
+                ("Running sessions", "session.running", Always),
+                ("Workspace activity", "session.activity", Always),
                 ("Save", "editor.save", Text),
                 ("Save session as…", "session.save_prompt", Always),
                 ("New session…", "session.new_prompt", Always),
@@ -48,6 +50,11 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 ("Prune missing workspaces", "workspace.prune", Always),
                 ("Terminal sessions…", "sessions.open", Always),
             ];
+            #[cfg(any(target_os = "linux", windows))]
+            if app.has_pending_drafts() {
+                list.push(("Recover editor drafts…", "session.recover", Always));
+                list.push(("Discard saved drafts…", "session.discard_drafts", Always));
+            }
             if app.remote.connection.is_some() {
                 list.push(("Ports: forward one here…", "remote.ports", Always));
             }
@@ -55,9 +62,16 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 list.push(("Terminal on the host", "remote.terminal", Always));
                 list.push(("Close remote workspace", "remote.close", Always));
             }
+            let detach = "Detach (terminals keep running)";
+            #[cfg(any(target_os = "linux", windows))]
+            let detach = if app.desk.display == crate::resident::Attachment::Connected {
+                "Detach display (keep all sessions)"
+            } else {
+                detach
+            };
             list.extend([
                 ("Settings", "app.settings", Always),
-                ("Detach (terminals keep running)", "app.detach", Always),
+                (detach, "app.detach", Always),
                 ("Quit", "app.quit", Always),
             ]);
             list
@@ -204,7 +218,7 @@ impl App {
             .bindings
             .iter()
             .filter(|binding| is_action(binding))
-            .find(|binding| {
+            .filter(|binding| {
                 let key = ratatui::crossterm::event::KeyEvent::new(
                     binding.chord.code,
                     binding.chord.mods,
@@ -218,6 +232,9 @@ impl App {
                                 && self.focused_sub_tab_count() <= 1)
                     })
             })
+            // Prefer a direct command over a variant such as project.find --focus-last.
+            // Commands requiring arguments can still show their first available binding.
+            .min_by_key(|binding| !binding.args.is_empty())
             .map(|binding| binding.chord.to_string())
             .unwrap_or_default()
     }

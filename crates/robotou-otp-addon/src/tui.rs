@@ -3,7 +3,7 @@
 //! The vault is an Ente Auth encrypted export (see `robotou_otp::ente`), so Ente can import it
 //! with the same passphrase, and robotou imports Ente's exports, plain or encrypted. The
 //! passphrase (shared with the mail tab) is asked once per run, or not at all once remembered
-//! in the system's credential store (see `crate::remember`); the vault locks again after
+//! in the system's credential store (see `robotou_vault`); the vault locks again after
 //! [`AUTO_LOCK`] without a key press here (and opens by itself when shown, if remembered), or
 //! with `L` (then it is asked until robotou restarts). Deriving the key takes about a second, so it runs on a thread.
 //!
@@ -11,6 +11,9 @@
 //! revealed note, t edit groups, Tab/Shift+Tab or [/] switch group filter, / filter (name & groups),
 //! a add (an otpauth:// URI), i import a file, d delete (asks), n next code of a counter (HOTP)
 //! entry, L lock.
+
+mod qr;
+use qr::Scan;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -37,7 +40,7 @@ use robotou_otp::{
 };
 use zeroize::Zeroizing;
 
-use super::list::{enter, render_rows, render_text, set_first, ListCursor, ListMouse};
+use robotou_core::list::{enter, render_rows, render_text, set_first, ListCursor, ListMouse};
 
 /// How long the vault stays open without a key press in this tab.
 pub const AUTO_LOCK: Duration = Duration::from_secs(10 * 60);
@@ -304,6 +307,7 @@ struct Layout {
 enum Prompt {
     Filter,
     Add(Input),
+    Scan(Scan),
     /// The local file to import and its shared suggestion list.
     ImportPath(Input, SuggestionList),
     ImportPassword(ImportFile, Input),
@@ -453,7 +457,11 @@ fn unix_now() -> u64 {
 
 impl OtpPane {
     pub fn new() -> Self {
-        let mut pane = Self::with(vault_path(), Cost::MODERATE, Clipboard::new());
+        Self::at(vault_path())
+    }
+
+    pub(crate) fn at(path: Option<PathBuf>) -> Self {
+        let mut pane = Self::with(path, Cost::MODERATE, Clipboard::new());
         pane.keyring = Keyring::shared();
         pane.discover_sibling = true;
         pane.state = pane.start();
@@ -461,7 +469,7 @@ impl OtpPane {
     }
 
     /// Shares the passphrase through `keyring` with the vault at `sibling`.
-    #[cfg(test)]
+    #[doc(hidden)]
     pub fn sharing(mut self, keyring: Arc<Keyring>, sibling: Option<PathBuf>) -> Self {
         self.keyring = keyring;
         self.sibling = sibling;
@@ -635,7 +643,7 @@ impl OtpPane {
     }
 
     /// Forgets the vault and its key, the mail tab's too.
-    #[cfg(test)]
+    #[doc(hidden)]
     pub fn lock(&mut self) {
         self.seen = self.keyring.lock();
         self.lock_here();
@@ -667,10 +675,23 @@ impl OtpPane {
 
     /// Follows the other tab: locks when it locked, opens when it unlocked.
     fn follow_keyring(&mut self) -> bool {
+        // OTP-only revocation deliberately leaves Mail's key generation intact.
+        // Do not cancel a new, explicitly typed authentication.
+        if matches!(self.state, State::Open(_) | State::Unlocking(_, None))
+            && self.keyring.otp_reauthentication_required()
+        {
+            self.lock_here();
+            return true;
+        }
         let (unlocked, generation) = self.keyring.get();
         if generation == self.seen {
             return false;
         }
+        let cancelled = self.open_mut().is_some_and(|open| {
+            open.prompt
+                .take_if(|p| matches!(p, Prompt::Scan(_)))
+                .is_some()
+        });
         self.seen = generation;
         match unlocked {
             None => self.lock_here(),
@@ -679,6 +700,7 @@ impl OtpPane {
             Some(u) if matches!(self.state, State::Locked(_) | State::Create { .. }) => {
                 self.open_by_key(u)
             }
+            Some(_) if cancelled => self.say(t!("cancelled")),
             Some(_) => return false,
         }
         true
@@ -1359,6 +1381,7 @@ impl OtpPane {
                     open.prompt = Some(Prompt::Filter);
                 }
             }
+            Prompt::Scan(scan) => self.scan_key(scan, key),
             Prompt::Add(mut input) => {
                 if enter {
                     let text = input.text.clone();
@@ -1583,14 +1606,19 @@ impl OtpPane {
             open.sync_revealed();
             return Handled::Yes;
         }
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        if robotou_core::keymap::control(key, 'c') {
+            self.copy_selected();
+            return Handled::Yes;
+        }
+        let filter = robotou_core::keymap::control(key, 'f');
+        if !filter
+            && key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
             return Handled::No;
         }
         match key.code {
-            KeyCode::Enter | KeyCode::Char('c') => self.copy_selected(),
             KeyCode::Char('v') => self.toggle_or_ask_note(),
             KeyCode::Char('e') => self.start_edit_note(),
             KeyCode::Char('y') if open.revealed.is_some() => self.copy_revealed_note(),
@@ -1598,13 +1626,14 @@ impl OtpPane {
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 Self::cycle_tag_filter(open, false);
             }
-            KeyCode::Tab | KeyCode::Char(']') => Self::cycle_tag_filter(open, true),
-            KeyCode::BackTab | KeyCode::Char('[') => Self::cycle_tag_filter(open, false),
-            KeyCode::Char('/') => {
+            KeyCode::Tab => Self::cycle_tag_filter(open, true),
+            KeyCode::BackTab => Self::cycle_tag_filter(open, false),
+            _ if filter => {
                 open.clear_revealed();
                 open.prompt = Some(Prompt::Filter);
             }
-            KeyCode::Char('a') => {
+            KeyCode::Char('s') => self.start_scan(),
+            KeyCode::Char('n') => {
                 open.clear_revealed();
                 open.prompt = Some(Prompt::Add(Input::default()));
             }
@@ -1615,13 +1644,13 @@ impl OtpPane {
                     SuggestionList::default(),
                 ));
             }
-            KeyCode::Char('d') => {
+            KeyCode::Delete => {
                 if let Some(i) = Self::selected(open) {
                     open.clear_revealed();
                     open.prompt = Some(Prompt::Delete(i));
                 }
             }
-            KeyCode::Char('n') => self.next_counter(),
+            KeyCode::Char('N') => self.next_counter(),
             KeyCode::Char('L') => self.lock_on_purpose(),
             KeyCode::Esc if open.revealed.is_some() => {
                 open.clear_revealed();
@@ -1848,6 +1877,31 @@ impl OtpPane {
                                 ),
                             ]));
                         }
+                        Some(Prompt::Scan(Scan::Selecting(_))) => {
+                            header.push(Line::styled(
+                                tr("Select one OTP QR code on this screen. Esc cancels."),
+                                bold,
+                            ));
+                        }
+                        Some(Prompt::Scan(Scan::Next(_))) => {
+                            header.push(Line::styled(
+                                tr("Press Enter to review the next QR entry, or Esc to stop."),
+                                bold,
+                            ));
+                        }
+                        Some(Prompt::Scan(Scan::Review(entries))) => {
+                            header.push(Line::styled(
+                                t!(
+                                    "QR: {n} remaining. y adds this code, n skips, Esc stops.",
+                                    n = entries.len()
+                                ),
+                                bold,
+                            ));
+                            if let Some(entry) = entries.front() {
+                                header
+                                    .push(Line::styled(sanitize_single_line(&entry.label()), bold));
+                            }
+                        }
                         Some(Prompt::Add(input)) => {
                             ask(&mut header, tr("Add (otpauth:// URI or setup key):"), input);
                         }
@@ -2005,9 +2059,9 @@ impl OtpPane {
                     let visible = Self::visible(open);
                     if open.vault.entries.is_empty() {
                         body.push(Line::styled(
-                        tr("No codes yet: i imports an Ente export or otpauth:// list, a adds one URI."),
-                        dim,
-                    ));
+                            tr("No codes yet: s scans a QR code, n adds a URI, i imports a file."),
+                            dim,
+                        ));
                     } else if visible.is_empty() {
                         body.push(Line::styled(tr("No code matches the filter."), dim));
                     }
@@ -2548,8 +2602,12 @@ impl Pane for OtpPane {
         focused: bool,
         scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
     ) {
+        // A redraw can precede the next tick after revocation.
+        if matches!(self.state, State::Open(_)) && self.keyring.otp_reauthentication_required() {
+            self.lock_here();
+        }
         // Shown locked: open with the remembered passphrase, if there is one.
-        if matches!(self.state, State::Locked(_)) {
+        if matches!(self.state, State::Locked(_)) && !self.keyring.otp_reauthentication_required() {
             self.keyring.recall(self.vaults());
         }
         self.drawn_second = (self.now)();
@@ -2644,7 +2702,7 @@ impl Pane for OtpPane {
     fn popup_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         if matches!(
             &self.state,
-            State::Open(open) if matches!(open.prompt, Some(Prompt::EditGroups(_)))
+            State::Open(open) if matches!(open.prompt, Some(Prompt::EditGroups(_) | Prompt::Scan(_)))
         ) {
             self.handle_key(key, ctx)
         } else {
@@ -2930,6 +2988,7 @@ impl Pane for OtpPane {
             }
         }
         dirty |= self.follow_keyring();
+        dirty |= self.poll_scan();
         if let Some(open) = self.open_mut() {
             if let Some(Prompt::ImportPath(input, suggestions)) = &mut open.prompt {
                 dirty |= suggestions.poll(&input.text);
@@ -3070,6 +3129,11 @@ impl Pane for OtpPane {
                     &[("Esc", "cancel")]
                 } else {
                     match open.prompt {
+                        Some(Prompt::Scan(Scan::Selecting(_))) => &[("Esc", "cancel")],
+                        Some(Prompt::Scan(Scan::Next(_))) => &[("Enter", "ok"), ("Esc", "cancel")],
+                        Some(Prompt::Scan(Scan::Review(_))) => {
+                            &[("y", "add"), ("n", "skip code"), ("Esc", "cancel")]
+                        }
                         Some(Prompt::Delete(_)) => &[("y", "delete"), ("other", "keep")],
                         Some(Prompt::ImportPath(_, ref suggestions)) if suggestions.is_open() => &[
                             ("↑↓", "choose"),
@@ -3094,22 +3158,23 @@ impl Pane for OtpPane {
                             ("y", "copy note"),
                             ("e", "edit note"),
                             ("Esc", "hide note"),
-                            ("Enter", "copy"),
+                            ("Ctrl+C", "copy"),
                             ("t", "edit groups"),
                             ("Tab", "group filter"),
                             ("L", "lock"),
                         ],
                         None => &[
-                            ("Enter", "copy"),
+                            ("Ctrl+C", "copy"),
                             ("v", "note"),
                             ("e", "edit note"),
                             ("t", "edit groups"),
                             ("Tab", "group filter"),
-                            ("/", "filter"),
-                            ("a", "add"),
+                            ("Ctrl+F", "filter"),
+                            ("n", "add"),
+                            ("s", "scan QR"),
                             ("i", "import"),
-                            ("d", "delete"),
-                            ("n", "next (HOTP)"),
+                            ("Delete", "delete"),
+                            ("N", "next (HOTP)"),
                             ("L", "lock"),
                         ],
                     }
@@ -3128,6 +3193,10 @@ impl Pane for OtpPane {
         let Some(open) = self.open_mut() else {
             return true;
         };
+        if matches!(open.prompt, Some(Prompt::Scan(_))) {
+            open.prompt = None;
+            return true;
+        }
         let Some(Prompt::EditGroups(editor)) = &mut open.prompt else {
             return true;
         };
@@ -3298,6 +3367,8 @@ mod tests {
         p
     }
 
+    mod scan;
+
     #[test]
     fn create_needs_a_long_passphrase_typed_twice() {
         let dir = tempfile::tempdir().unwrap();
@@ -3334,7 +3405,7 @@ mod tests {
         enter(&mut p);
         p.settle();
         // A URI to add, from the clipboard.
-        typed(&mut p, "a");
+        typed(&mut p, "n");
         p.clipboard
             .set("otpauth://totp/Pasted:me?secret=JBSWY3DPEHPK3PXP&issuer=Pasted");
         p.handle_key(ctrl_v, &mut Ctx::new());
@@ -3355,12 +3426,15 @@ mod tests {
             "{shown}"
         );
         assert!(shown.contains("254 676") && shown.contains("#5"), "{shown}");
-        enter(&mut p);
+        p.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut Ctx::new(),
+        );
         assert_eq!(p.clipboard.get().as_deref(), Some("324550"));
 
         // n moves a counter code on and saves it.
         p.handle_key(key(KeyCode::Down), &mut Ctx::new());
-        typed(&mut p, "n");
+        typed(&mut p, "N");
         assert!(text(&p).contains("#6"));
 
         // Locking forgets the codes; the passphrase brings them back, counter included.
@@ -3392,10 +3466,14 @@ mod tests {
         p.settle();
         assert!(text(&p).contains("imported 0 new of 2 codes (2 already here)"));
 
-        typed(&mut p, "/bank");
+        p.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            &mut Ctx::new(),
+        );
+        typed(&mut p, "bank");
         enter(&mut p);
         assert!(!text(&p).contains("Example") && text(&p).contains("Bank (dave)"));
-        typed(&mut p, "d");
+        p.handle_key(key(KeyCode::Delete), &mut Ctx::new());
         assert!(text(&p).contains("y deletes it"));
         typed(&mut p, "y");
         assert!(text(&p).contains("deleted Bank (dave)"));
@@ -3407,11 +3485,11 @@ mod tests {
     fn add_one_uri_and_refuse_nonsense() {
         let dir = tempfile::tempdir().unwrap();
         let mut p = unlocked(dir.path());
-        typed(&mut p, "a");
+        typed(&mut p, "n");
         typed(&mut p, "not a uri");
         enter(&mut p);
         assert!(text(&p).contains("not added: not an otpauth:// URI"));
-        typed(&mut p, "a");
+        typed(&mut p, "n");
         p.run_command(
             "otp.paste",
             &["otpauth://totp/Ex:me?secret=GEZDGNBVGY3TQOJQ\n".into()],
@@ -3518,6 +3596,24 @@ mod tests {
         }
         assert!(matches!(next.state, State::Locked(_)), "{}", text(&next));
         assert!(text(&next).contains("Passphrase:"), "{}", text(&next));
+    }
+
+    #[test]
+    fn otp_only_reauthentication_locks_an_open_pane_without_a_shared_generation_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked(dir.path());
+        let keyring = p.keyring.clone();
+        assert!(matches!(p.state, State::Open(_)));
+        let generation = keyring.generation();
+        keyring.require_otp_reauthentication();
+        p.tick();
+        assert!(matches!(p.state, State::Locked(_)));
+        assert!(keyring.is_generation_unlocked(generation));
+        typed(&mut p, "long passphrase");
+        enter(&mut p);
+        p.settle();
+        assert!(matches!(p.state, State::Open(_)));
+        assert!(!keyring.otp_reauthentication_required());
     }
 
     #[test]
@@ -4107,7 +4203,11 @@ mod tests {
         let mut p = unlocked_rich(dir.path());
 
         // Searching hidden note text returns zero matches.
-        typed(&mut p, "/ALICE_SECRET");
+        p.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            &mut Ctx::new(),
+        );
+        typed(&mut p, "ALICE_SECRET");
         enter(&mut p);
         let no_leak = text(&p);
         assert!(no_leak.contains("No code matches the filter."), "{no_leak}");
@@ -4115,7 +4215,11 @@ mod tests {
 
         // Clear filter, search by tag name (`cloud`) and `#tag` (`#cloud`).
         p.handle_key(key(KeyCode::Esc), &mut Ctx::new());
-        typed(&mut p, "/cloud");
+        p.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            &mut Ctx::new(),
+        );
+        typed(&mut p, "cloud");
         enter(&mut p);
         let by_tag = text(&p);
         assert!(by_tag.contains("Example (alice@example.com)"), "{by_tag}");
@@ -4123,7 +4227,11 @@ mod tests {
         assert!(!by_tag.contains("Bank (dave)"));
 
         p.handle_key(key(KeyCode::Esc), &mut Ctx::new());
-        typed(&mut p, "/#work");
+        p.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            &mut Ctx::new(),
+        );
+        typed(&mut p, "#work");
         enter(&mut p);
         let by_hash = text(&p);
         assert!(by_hash.contains("Example (alice@example.com)"));
@@ -4590,7 +4698,11 @@ mod tests {
         assert_eq!(entry_tags(&p, 0), vec!["work"]);
 
         // With no match, the action stays visible but explains why it is disabled.
-        typed(&mut p, "/does-not-exist");
+        p.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            &mut Ctx::new(),
+        );
+        typed(&mut p, "does-not-exist");
         enter(&mut p);
         let empty = text(&p);
         assert!(empty.contains("Edit groups") && empty.contains("Select an entry first"));
@@ -4744,7 +4856,7 @@ mod tests {
         p.settle();
 
         let uri = "otpauth://totp/Multi:me?secret=JBSWY3DPEHPK3PXP&issuer=Multi&codeDisplay=%7B%22note%22%3A%22first%20line%5Cnsecond%20line%5Cr%5Cnthird%20line%22%7D";
-        typed(&mut p, "a");
+        typed(&mut p, "n");
         p.run_command("otp.paste", &[uri.to_string()], &mut Ctx::new());
         enter(&mut p);
 

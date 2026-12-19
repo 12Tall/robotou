@@ -10,7 +10,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context as _;
 use robotou_core::i18n::tr;
-use robotou_core::session::{atomic_write, load_session, session_path, AtomicWrite, SessionFile};
+use robotou_core::session::{
+    atomic_write, load_session, session_path, AtomicWrite, SessionFile, SessionId,
+};
 use robotou_core::t;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -552,6 +554,10 @@ impl LastSessionMarker {
 #[derive(Debug)]
 pub(crate) struct SessionLock {
     key: String,
+    // The lock travels with its session, including when parked behind a host. The
+    // filename only arbitrates ownership; it is never the durable checkpoint key.
+    pub(crate) id: SessionId,
+    pub(crate) legacy_draft_name: Option<String>,
     _file: File,
 }
 
@@ -599,7 +605,12 @@ impl SessionLock {
             .truncate(false)
             .open(path)?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { key, _file: file }),
+            Ok(()) => Ok(Self {
+                key,
+                id: SessionId::generate(),
+                legacy_draft_name: None,
+                _file: file,
+            }),
             Err(TryLockError::WouldBlock) if remote_start => anyhow::bail!(
                 "{}\n{}",
                 t!("session {name} is open in a running robotou", name),
@@ -622,6 +633,94 @@ impl SessionLock {
 
     pub(crate) fn owns(&self, name: &str) -> bool {
         self.key == name.to_ascii_lowercase()
+    }
+
+    pub(crate) fn stamp(&self, file: &mut SessionFile) {
+        file.session_id = Some(self.id.clone());
+        file.legacy_draft_name.clone_from(&self.legacy_draft_name);
+    }
+
+    /// Adopt the saved owner's ID, or upgrade an existing legacy file while its
+    /// name is exclusively held. Do not capture the new layout here: even a fresh
+    /// start must preserve the previous target until its normal save point.
+    pub(crate) fn bind_saved(&mut self, name: &str, file: &SessionFile) -> anyhow::Result<()> {
+        anyhow::ensure!(self.owns(name), t!("invalid session name"));
+        if let Some(id) = &file.session_id {
+            self.id = id.clone();
+            self.legacy_draft_name.clone_from(&file.legacy_draft_name);
+            return Ok(());
+        }
+        let path = session_path(name).context(t!("invalid session name"))?;
+        #[cfg(any(target_os = "linux", windows))]
+        if let (Some(data), Some(root)) = (robotou_core::config::data_dir(), root_from_file(file)) {
+            if crate::drafts::has_legacy_checkpoint(&data, name, root)? {
+                self.legacy_draft_name = Some(name.to_owned());
+            }
+        }
+        // Retain all original values, including unknown future fields and opaque
+        // add-on records, instead of serializing a restored / normalized App.
+        let bytes = std::fs::read(&path)?;
+        let mut fields: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
+            serde_json::from_slice(&bytes)?;
+        let id = serde_json::value::to_raw_value(&self.id)?;
+        fields.insert("session_id".into(), &id);
+        let origin = serde_json::value::to_raw_value(&self.legacy_draft_name)?;
+        if self.legacy_draft_name.is_some() {
+            fields.insert("legacy_draft_name".into(), &origin);
+        } else {
+            fields.remove("legacy_draft_name");
+        }
+        atomic_write(
+            &path,
+            &serde_json::to_vec_pretty(&fields)?,
+            AtomicWrite::Replace,
+        )?;
+        Ok(())
+    }
+
+    /// Manually copied session JSON may have a duplicated ID. Refuse both
+    /// recovery and publication until the ambiguity is resolved. This scan runs
+    /// only when an opt-in draft store first attaches, not on editor ticks.
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn check_draft_owner(&self, name: &str) -> anyhow::Result<()> {
+        #[derive(Deserialize)]
+        struct Header {
+            session_id: Option<SessionId>,
+        }
+        let mut found = false;
+        let dir = sessions_dir()?;
+        for other in all_session_names()? {
+            let path = dir.join(format!("{other}.json"));
+            if !path.is_file() {
+                continue;
+            }
+            let bytes = match std::fs::read(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                result => result?,
+            };
+            let Ok(Header {
+                session_id: Some(id),
+            }) = serde_json::from_slice(&bytes)
+            else {
+                continue;
+            };
+            if self.id == id {
+                anyhow::ensure!(name == other, t!("Duplicate session ID. Draft recovery paused; use session save with a new name."));
+                found = true;
+            }
+        }
+        anyhow::ensure!(found, t!("Session ID not saved. Draft recovery paused."));
+        Ok(())
+    }
+
+    /// A host-folder transition swaps locks without constructing another App.
+    pub(crate) fn acquire_bound(name: &str) -> anyhow::Result<(String, Self)> {
+        let (resolved, mut lock) = Self::acquire_resolved(name)?;
+        let path = session_path(&resolved).context(t!("invalid session name"))?;
+        if path.try_exists()? {
+            lock.bind_saved(&resolved, &load_session(&path)?)?;
+        }
+        Ok((resolved, lock))
     }
 }
 
@@ -674,6 +773,8 @@ fn save_owned_session_at(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct SessionMetadata {
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
     pub saved_unix_secs: u64,
     pub pane_count: usize,
     pub file_count: usize,
@@ -732,6 +833,7 @@ fn metadata_for_path(name: String, path: &Path) -> anyhow::Result<SessionMetadat
         .sum();
     Ok(SessionMetadata {
         name,
+        session_id: file.session_id,
         saved_unix_secs,
         pane_count: file.panes.len(),
         file_count,
@@ -1015,7 +1117,7 @@ fn rename_session_locked(
     validate_named_session(old)?;
     validate_named_session(new)?;
     let same_identity = ownership_key(old)? == ownership_key(new)?;
-    let source_lock = match owned {
+    let mut source_lock = match owned {
         Some(lock) if lock.owns(old) => None,
         Some(_) => anyhow::bail!(t!(
             "session {name} is open in a running robotou",
@@ -1041,6 +1143,15 @@ fn rename_session_locked(
     }
     let old_path = session_path(&resolved).context(t!("invalid session name"))?;
     let new_path = session_path(new).context(t!("invalid session name"))?;
+    // Inactive legacy sessions can be renamed by the CLI before their first
+    // interactive upgrade. Remember any existing checkpoint under the old name.
+    if let Some(lock) = source_lock.as_mut() {
+        if let Ok(file) = load_session(&old_path) {
+            if file.session_id.is_none() {
+                lock.bind_saved(&resolved, &file)?;
+            }
+        }
+    }
     std::fs::rename(&old_path, &new_path)
         .with_context(|| t!("cannot rename session {old} to {new}", old, new))?;
     let marker_result = (|| -> anyhow::Result<()> {
@@ -1081,7 +1192,9 @@ pub(crate) fn rename_owned_session(
     new: &str,
     lock: &mut SessionLock,
 ) -> anyhow::Result<()> {
-    if let Some(new_lock) = rename_session_locked(old, new, Some(lock))? {
+    if let Some(mut new_lock) = rename_session_locked(old, new, Some(lock))? {
+        new_lock.id = lock.id.clone();
+        new_lock.legacy_draft_name = lock.legacy_draft_name.take();
         *lock = new_lock;
     }
     Ok(())
@@ -1344,6 +1457,10 @@ fn metadata_text(metadata: &SessionMetadata) -> String {
 /// One row of the workspace picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Choice {
+    Running {
+        id: u64,
+        label: String,
+    },
     SaveSessionAs,
     NewSession,
     OpenFolder,
@@ -1365,6 +1482,7 @@ pub enum Choice {
 impl Choice {
     pub fn label(&self) -> String {
         match self {
+            Choice::Running { label, .. } => format!("● {label}"),
             Choice::SaveSessionAs => format!("◆ {}", tr("Save session as…")),
             Choice::NewSession => format!("＋ {}", tr("New session…")),
             Choice::OpenFolder => format!("🗀 {}", tr("Open folder…")),
@@ -1446,6 +1564,8 @@ pub struct Switch {
     pub fresh: bool,
     /// Keep the current named identity and transfer its lock after the save succeeds.
     pub(crate) follow_named: bool,
+    /// A picker destination, including recent hosts with no automatic session file yet.
+    pub(crate) recent_remote: Option<(String, String)>,
     /// A folder to select in the new workspace's files panel.
     pub select: Option<PathBuf>,
 }
@@ -1477,6 +1597,7 @@ fn switch_for_session(name: &str, path: &Path) -> anyhow::Result<Switch> {
         folder,
         fresh: false,
         follow_named: false,
+        recent_remote: None,
         select: None,
     })
 }
@@ -1489,6 +1610,9 @@ impl App {
             let resolved = resolve_session_name(name)?
                 .ok_or_else(|| anyhow::anyhow!(t!("session {name} does not exist", name)))?;
             self.notify(t!("session {name} is open", name = resolved));
+            return Ok(());
+        }
+        if self.desk.focus_named(name) {
             return Ok(());
         }
         let (resolved, lock) = SessionLock::acquire_resolved(name)?;
@@ -1522,6 +1646,7 @@ impl App {
             folder,
             fresh: true,
             follow_named: false,
+            recent_remote: None,
             select: None,
         });
         Ok(())
@@ -1547,6 +1672,16 @@ impl App {
             Choice::OpenFolder,
             Choice::ConnectHost,
         ];
+        choices.extend(
+            self.desk
+                .tabs
+                .iter()
+                .filter(|tab| tab.id != self.desk.id)
+                .map(|tab| Choice::Running {
+                    id: tab.id,
+                    label: format!("{} · {}", tab.label, tab.place),
+                }),
+        );
         let mut places = recent();
         if !places.contains(&current) {
             places.insert(0, current.clone());
@@ -1559,6 +1694,13 @@ impl App {
         choices.extend(
             named_session_names()
                 .into_iter()
+                .filter(|name| {
+                    !self
+                        .desk
+                        .tabs
+                        .iter()
+                        .any(|tab| tab.id != self.desk.id && tab.name == *name)
+                })
                 .map(|name| Choice::Session {
                     open: name == self.session_name,
                     metadata: metadata_named(&name).ok(),
@@ -1576,6 +1718,7 @@ impl App {
     pub(crate) fn pick_workspace(&mut self, choice: Choice) {
         self.mode = Mode::Normal;
         match choice {
+            Choice::Running { id, .. } => self.request_slot(id, None),
             Choice::SaveSessionAs => {
                 self.run_command("cmdline.prefill", vec!["session save ".into()]);
             }
@@ -1588,12 +1731,34 @@ impl App {
             Choice::Recent {
                 place: Place::Local(folder),
                 ..
-            } => self.workspace_open(&folder),
+            } => self.open_local_folder(&folder, false),
             Choice::Recent {
                 place: Place::Remote { target, root },
                 ..
             } => {
-                self.remote_open_at(&target, Some(root));
+                // A recent row identifies a workspace, not a request to retarget the
+                // named session that happened to be restored on startup.
+                let requested = session_for_host_folder(&target, &root);
+                if self.desk.focus_named(&requested) {
+                    return;
+                }
+                if !self.desk.attached() && is_folder_session(&self.session_name) {
+                    self.remote_open_at(&target, Some(root));
+                    return;
+                }
+                let (session, lock) = match SessionLock::acquire_resolved(&requested) {
+                    Ok(owned) => owned,
+                    Err(error) => return self.notify(error.to_string()),
+                };
+                self.switch_workspace(Switch {
+                    session,
+                    lock: Some(lock),
+                    folder: None,
+                    fresh: false,
+                    follow_named: false,
+                    recent_remote: Some((target, root)),
+                    select: None,
+                });
             }
             Choice::Session { name, .. } => {
                 if name == self.session_name {
@@ -1636,7 +1801,8 @@ impl App {
                 self.run_command("session.delete", vec![name]);
                 return;
             }
-            Choice::SaveSessionAs
+            Choice::Running { .. }
+            | Choice::SaveSessionAs
             | Choice::NewSession
             | Choice::OpenFolder
             | Choice::ConnectHost => {}
@@ -1763,6 +1929,10 @@ impl App {
     /// `workspace open <folder>`: switches to the folder, with its own session (made fresh the
     /// first time).
     pub(crate) fn workspace_open(&mut self, folder: &Path) {
+        self.open_local_folder(folder, !is_folder_session(&self.session_name));
+    }
+
+    fn open_local_folder(&mut self, folder: &Path, follow_named: bool) {
         let folder = match std::fs::canonicalize(folder) {
             Ok(path) if path.is_dir() => path,
             Ok(path) => return self.notify(t!("{path} is not a folder", path = path.display())),
@@ -1782,10 +1952,9 @@ impl App {
         {
             return self.notify(t!("{folder} is open", folder = tilde(&folder)));
         }
-        let named = !is_folder_session(&self.session_name);
         // This window already owns the folder's own session: a remote open still on its way is
         // simply called off, without taking the lock this window holds.
-        if !named
+        if !follow_named
             && self.remote.workspace.is_none()
             && self.session_reopen.is_none()
             && same_folder(&self.files_root(), &folder)
@@ -1796,10 +1965,13 @@ impl App {
             self.remote.cancel_opening();
             return self.notify(t!("{folder} is open", folder = tilde(&folder)));
         }
-        let (session, lock) = if named {
+        let (session, lock) = if follow_named {
             (self.session_name.clone(), None)
         } else {
             let requested = session_for_folder(&folder);
+            if self.desk.focus_named(&requested) {
+                return;
+            }
             match SessionLock::acquire_resolved(&requested) {
                 Ok((session, lock)) => (session, Some(lock)),
                 Err(error) => return self.notify(error.to_string()),
@@ -1809,8 +1981,9 @@ impl App {
             session,
             lock,
             folder: Some(folder),
-            fresh: named,
-            follow_named: named,
+            fresh: follow_named,
+            follow_named,
+            recent_remote: None,
             select: None,
         });
     }
@@ -1819,6 +1992,18 @@ impl App {
     /// the session is saved), after which the main loop starts `to`.
     pub(crate) fn switch_workspace(&mut self, mut to: Switch) {
         self.quit_armed = false;
+        if self.desk.attached() && !to.follow_named {
+            // Parking is not quitting: unsaved buffers, jobs and connections stay owned.
+            if !self.allow_leave_focused() {
+                return;
+            }
+            if let Err(err) = self.save_now() {
+                self.alert(t!("cannot switch workspaces because the current session could not be saved: {err}", err));
+                return;
+            }
+            self.switch_to = Some(to);
+            return;
+        }
         if self.replace_is_applying() {
             self.notify(t!("replacements are still being applied"));
             return;

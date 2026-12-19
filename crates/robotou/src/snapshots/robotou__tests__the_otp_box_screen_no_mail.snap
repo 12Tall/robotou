@@ -29,6 +29,6 @@ expression: value
 "     └────────────────────────────────────────────────────────────────────────────────────────┘     "
 "                           │                                                                        "
 "                           │                                                                        "
-"  Enter ok  Ctrl+Shift+N search  Ctrl+Shift+A all actions                                           "
+"  Enter ok  Alt+N search  Alt+A all actions                                                         "
 " ⌂ local │ ⊘ 0  ⚠ 0  OTP › 2FA codes (locked) · locked                                              "
 " ⌂ local                                                                                            "

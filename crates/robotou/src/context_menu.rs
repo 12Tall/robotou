@@ -34,7 +34,7 @@ pub struct ContextMenu {
     pub question: Option<String>,
 }
 
-/// The palette entry every menu ends with.
+/// The global palette belongs to the menu bar, not to object-specific context menus.
 const ALL_ACTIONS: &str = "all actions…";
 
 impl ContextMenu {
@@ -51,8 +51,8 @@ impl ContextMenu {
                 )
             })
             .chain(
-                self.question
-                    .is_none()
+                self.bar
+                    .is_some()
                     .then(|| (String::new(), tr(ALL_ACTIONS).to_string(), String::new())),
             )
             .collect()
@@ -124,7 +124,7 @@ impl ContextMenu {
     }
 
     pub(crate) fn count(&self) -> usize {
-        self.items.len() + usize::from(self.question.is_none())
+        self.items.len() + usize::from(self.bar.is_some())
     }
 }
 
@@ -177,29 +177,16 @@ pub fn render(frame: &mut Frame, screen: Rect, menu: &ContextMenu) {
 
 impl App {
     /// Opens the focused pane's right-click menu with its corner at `at`: its entries, or for a
-    /// pane without any its toolbar's actions (those that do not apply now dimmed), then `all
-    /// actions…`.
+    /// pane without any its toolbar's actions (those that do not apply now dimmed).
     pub fn open_context_menu(&mut self, at: (u16, u16)) {
         let Some(pane) = self.panes.get(&self.focused_id()) else {
             return;
         };
-        let files = pane.kind() == robotou_core::PaneKind::Files;
         let mut items = pane.context_menu();
-        if files
-            && !items.iter().any(|item| {
-                matches!(
-                    item.command.0.as_str(),
-                    "file.preview_web" | "files.preview_web"
-                )
-            })
-        {
-            items.push(MenuItem {
-                key: "w".into(),
-                label: "Preview in web view".into(),
-                command: "files.preview_web".into(),
-            });
-        }
-        let mut dimmed = Vec::new();
+        let mut dimmed: Vec<_> = items
+            .iter()
+            .map(|item| item.command.as_str() == "files.paste" && !self.can_paste_files())
+            .collect();
         if items.is_empty() {
             for tool in pane.toolbar() {
                 let mut command = tool.command.clone();
@@ -213,6 +200,19 @@ impl App {
                     command: command.as_str().into(),
                 });
                 dimmed.push(!tool.enabled);
+            }
+        }
+        if items.is_empty() {
+            return;
+        }
+        // Show the effective binding only once. Keep local mnemonics for
+        // commands that have no shortcut in this pane.
+        for item in &mut items {
+            let shortcut = self.chord_of(item.command.as_str());
+            if !shortcut.is_empty()
+                && !matches!(item.command.as_str(), "term.new" | "agent.new_chat")
+            {
+                item.key = shortcut;
             }
         }
         self.mode = Mode::Context(ContextMenu {
@@ -267,7 +267,8 @@ impl App {
         }
         match menu.items.get(index) {
             Some(item) if item.command.0.is_empty() => {}
-            None if menu.question.is_some() => {}
+            None if menu.bar.is_none() => {}
+            Some(item) if item.command.as_str() == "files.path_menu" => self.path_menu(menu.at),
             Some(item) => {
                 // A menu's command may carry its arguments: `palette.open @`.
                 let mut words = item.command.0.split_whitespace().map(str::to_string);
@@ -283,7 +284,30 @@ impl App {
             return;
         };
         let mut menu = menu;
+        // Terminal function keys normally pass through to the shell. A
+        // visible rename action owns F2 while its menu is open.
+        if key.code == KeyCode::F(2) && key.modifiers.is_empty() {
+            if let Some(index) = menu
+                .items
+                .iter()
+                .position(|item| item.command.as_str() == "term.rename_prompt")
+            {
+                self.run_context_entry(&menu, index);
+                return;
+            }
+        }
         match key.code {
+            KeyCode::Left if menu.question.as_deref() == Some(tr("Copy path")) => {
+                self.open_context_menu(menu.at)
+            }
+            KeyCode::Right
+                if menu
+                    .items
+                    .get(menu.selected)
+                    .is_some_and(|item| item.command.as_str() == "files.path_menu") =>
+            {
+                self.path_menu(menu.at)
+            }
             KeyCode::Esc => {}
             KeyCode::Left | KeyCode::Right if menu.bar.is_some() => {
                 let count = crate::menubar::MENUS.len();
@@ -374,9 +398,8 @@ mod tests {
     #[test]
     fn the_box_opens_at_the_pointer_and_moves_in_to_fit() {
         let screen = Rect::new(0, 0, 80, 24);
-        // The widest row, "    all actions… ", is 17 cells, 19 with the border; 3 rows, 5.
-        assert_eq!(menu((10, 5)).area(screen), Rect::new(10, 5, 19, 5));
-        assert_eq!(menu((75, 22)).area(screen), Rect::new(61, 19, 19, 5));
+        assert_eq!(menu((10, 5)).area(screen), Rect::new(10, 5, 12, 4));
+        assert_eq!(menu((75, 22)).area(screen), Rect::new(68, 20, 12, 4));
     }
 
     #[test]
@@ -384,7 +407,11 @@ mod tests {
         let screen = Rect::new(0, 0, 80, 24);
         let m = menu((10, 5));
         assert_eq!(m.row_at(screen, 12, 6), Some(0));
-        assert_eq!(m.row_at(screen, 12, 8), Some(2), "the palette entry");
+        assert_eq!(
+            m.row_at(screen, 12, 8),
+            None,
+            "no global palette in object menus"
+        );
         assert_eq!(m.row_at(screen, 12, 5), None, "the border");
         assert_eq!(m.row_at(screen, 40, 6), None);
     }
@@ -425,9 +452,9 @@ mod tests {
     fn short_menu_scrolls_hit_testing_with_the_selection() {
         let screen = Rect::new(0, 0, 20, 3);
         let mut m = menu((0, 0));
-        m.selected = 2;
-        assert_eq!(m.first(screen), 2);
-        assert_eq!(m.row_at(screen, 1, 1), Some(2));
+        m.selected = 1;
+        assert_eq!(m.first(screen), 1);
+        assert_eq!(m.row_at(screen, 1, 1), Some(1));
     }
 
     #[test]

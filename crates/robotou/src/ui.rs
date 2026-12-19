@@ -51,6 +51,15 @@ pub fn regions(area: Rect, hint_row: bool) -> Regions {
     }
 }
 
+pub(crate) fn workspace_regions(screen: Rect, app: &App) -> Regions {
+    let mut r = regions(screen, app.hint_row());
+    if app.desk.has_bar(screen) {
+        r.body.y += 1;
+        r.body.height = r.body.height.saturating_sub(1);
+    }
+    r
+}
+
 /// Where an open box is drawn: its frame, and the pane's part inside it.
 pub struct ModalArea {
     pub outer: Rect,
@@ -186,7 +195,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
     app.settle_modal();
     robotou_core::scrollbar::set_enabled(app.scrollbars);
-    let r = regions(area, app.hint_row());
+    let r = workspace_regions(area, app);
+    app.desk.render(frame);
     // The focused pane of the main area is the one its stack shows.
     {
         let tab = app.ws.active_tab_mut();
@@ -203,6 +213,12 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     // Tabs and buttons in the panes' headers.
     let mut controls = Vec::new();
     for &(id, rect) in &rects {
+        if id == app.docks.terminal {
+            let opening = app.remote.workspace.is_none() && app.remote.opening_outstanding();
+            if let Some(terminal) = app.terminal_pane_mut() {
+                terminal.set_opening_host(opening);
+            }
+        }
         hits.push(rect, Hit::Pane(id));
         // The panes of the main area as tabs in the header.
         let stack = app.ws.active_tab().layout.stack_of(id);
@@ -553,6 +569,36 @@ fn launcher_style(open: bool, enabled: bool) -> Style {
     }
 }
 
+/// Prefer the main view to the panel, without summing mirrored views.
+fn launcher_count(
+    app: &App,
+    addon: &str,
+    launcher: &robotou_addon_api::LauncherDescriptor,
+) -> String {
+    let mut count = None;
+    for pane in app.panes.values() {
+        if let robotou_core::PaneKind::Addon { addon: id, view } =
+            crate::addons::canonical_kind(pane.kind())
+        {
+            if id.as_str() != addon {
+                continue;
+            }
+            if view == launcher.layout.main {
+                count = pane.launcher_badge();
+                break;
+            }
+            if view == launcher.layout.panel {
+                count = pane.launcher_badge();
+            }
+        }
+    }
+    match count {
+        Some(n @ 1..=99) => format!(" {n}"),
+        Some(100..) => " 99+".into(),
+        _ => String::new(),
+    }
+}
+
 /// Draws the tab bar and returns the rectangle of every tab label and dock toggle.
 fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> {
     let mut tabs = Vec::new();
@@ -574,20 +620,23 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
         ));
     }
     // Built-ins and registered add-ons share the same launcher row.
-    for launcher in [crate::app::Launcher::Otp, crate::app::Launcher::Db] {
-        let style = launcher_style(app.launcher_open(launcher), true);
-        tabs.push((
-            format!(" {} {} ", launcher.symbol(), tr(launcher.word())),
-            style,
-            Some(Hit::Launcher(launcher.label())),
-        ));
-    }
+    let first_launcher = tabs.len();
     for descriptor in crate::addons::descriptors() {
         for launcher in descriptor.launchers {
             let enabled = crate::addons::is_enabled(descriptor.id.as_str());
+            // Optional planners are discoverable through the menu, slash commands
+            // and Settings without using space on the title bar until opted in.
+            if !enabled && matches!(descriptor.id.as_str(), "todo" | "calendar") {
+                continue;
+            }
             let open = app.addon_launcher_open(descriptor.id.as_str(), launcher.id.as_str());
+            let count = if enabled {
+                launcher_count(app, descriptor.id.as_str(), &launcher)
+            } else {
+                String::new()
+            };
             tabs.push((
-                format!(" {} {} ", descriptor.icon, tr(launcher.title)),
+                format!(" {} {}{count} ", descriptor.icon, tr(launcher.title)),
                 launcher_style(open, enabled),
                 Some(Hit::AddonLauncher {
                     addon: descriptor.id.to_string(),
@@ -596,12 +645,25 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
             ));
         }
     }
-    let settings = crate::app::Launcher::Settings;
-    tabs.push((
-        format!(" {} {} ", settings.symbol(), tr(settings.word())),
-        launcher_style(app.launcher_open(settings), true),
-        Some(Hit::Launcher(settings.label())),
-    ));
+    use crate::app::Launcher;
+    for launcher in [Launcher::Db, Launcher::Settings] {
+        tabs.push((
+            format!(" {} {} ", launcher.symbol(), tr(launcher.word())),
+            launcher_style(app.launcher_open(launcher), true),
+            Some(Hit::Launcher(launcher.label())),
+        ));
+    }
+    tabs[first_launcher..].sort_by_key(|(_, _, hit)| {
+        let label = match hit {
+            Some(Hit::Launcher(name)) => *name,
+            Some(Hit::AddonLauncher { launcher, .. }) => launcher.as_str(),
+            _ => return usize::MAX,
+        };
+        Launcher::ALL
+            .iter()
+            .position(|entry| entry.label() == label)
+            .unwrap_or(usize::MAX)
+    });
     // The tab strip only when there is more than the code tab to choose from.
     let visible = app.ws.visible_indices();
     if visible.len() > 1 {
@@ -682,7 +744,11 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
                     })
                     .map(|descriptor| descriptor.icon)
                 {
-                    tabs[at].0 = format!(" {icon} ");
+                    let count = crate::addons::launcher(addon, launcher)
+                        .filter(|_| crate::addons::is_enabled(addon))
+                        .map(|l| launcher_count(app, addon, &l))
+                        .unwrap_or_default();
+                    tabs[at].0 = format!(" {icon}{count} ");
                 }
             }
             _ => {}

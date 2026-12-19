@@ -112,7 +112,29 @@ impl Session {
     }
 }
 
-/// The text of each screen row, trailing blanks removed.
+#[test]
+fn pending_remote_restore_does_not_offer_or_change_local_language_servers() {
+    let mut app = App::new_default();
+    app.session_reopen = Some(robotou_core::session::RemoteReopen {
+        target: "dev".into(),
+        root: "/home/dev/work".into(),
+        terminals: Vec::new(),
+    });
+    app.route_lsp(robotou_core::LspReply::InstallQuestion {
+        language: "python".into(),
+        server: "pyright-langserver".into(),
+    });
+    assert_eq!(app.lsp_install_questions.len(), 1);
+    assert!(matches!(app.mode, Mode::Normal));
+    for command in ["install", "uninstall", "scan", "recommend"] {
+        let err = app
+            .lsp_command(&[command.into(), "python".into()])
+            .unwrap_err();
+        assert!(err.to_string().contains("pending remote workspace"));
+    }
+    assert!(app.lsp.take_jobs().is_empty());
+}
+
 #[test]
 fn missing_server_questions_wait_in_order_until_each_is_answered() {
     let mut app = App::new_default();
@@ -130,22 +152,36 @@ fn missing_server_questions_wait_in_order_until_each_is_answered() {
     };
     assert_eq!(
         first.question.as_deref(),
-        Some("Install pyright-langserver?")
+        Some("this computer: install pyright-langserver for all your projects?")
     );
     assert_eq!(app.lsp_install_questions.len(), 1);
 
-    app.answer_lsp_install(&["install".into(), "python".into()])
-        .unwrap();
+    let answer = first.items[0]
+        .command
+        .0
+        .split_whitespace()
+        .skip(1)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    app.answer_lsp_install(&answer).unwrap();
     let Mode::Context(second) = &app.mode else {
         panic!("the second question was lost");
     };
     assert_eq!(
         second.question.as_deref(),
-        Some("Install vscode-json-language-server?")
+        Some("this computer: install vscode-json-language-server for all your projects?")
     );
     assert!(app.lsp_install_questions.is_empty());
+    app.route_lsp(robotou_core::LspReply::InstallQuestion {
+        language: "rust".into(),
+        server: "rust-analyzer".into(),
+    });
+    app.workspace_changed();
+    assert!(app.lsp_install_questions.is_empty());
+    assert!(app.answer_lsp_install(&answer).is_err());
 }
 
+/// The text of each screen row, trailing blanks removed.
 fn rows(screen: &Buffer) -> Vec<String> {
     let area = screen.area;
     (0..area.height)
@@ -269,7 +305,7 @@ fn gutter_dot_marks_the_line_with_a_problem() {
 }
 
 #[test]
-fn f2_moves_to_the_next_problem_and_the_status_shows_it() {
+fn f8_moves_to_the_next_problem_and_the_status_shows_it() {
     let opts = FakeOpts {
         diagnostic: Some((2, 0, 2, 1)),
         ..FakeOpts::default()
@@ -277,13 +313,13 @@ fn f2_moves_to_the_next_problem_and_the_status_shows_it() {
     let mut s = session("f2", opts, &[("src/main.rs", "a\nb\nc\n")]);
     s.open("src/main.rs");
     s.wait_until("the diagnostic", |app| !app.problems.is_empty());
-    s.press(KeyCode::F(2), KeyModifiers::NONE);
+    s.press(KeyCode::F(8), KeyModifiers::NONE);
     let text = s.screen_text();
     assert!(
         text.contains("Ln 3, Col 1 · error: mismatched types"),
         "{text}"
     );
-    s.press(KeyCode::F(2), KeyModifiers::NONE);
+    s.press(KeyCode::F(8), KeyModifiers::NONE);
     assert!(
         s.screen_text().contains("Ln 3, Col 1"),
         "a single problem wraps to itself"
@@ -373,13 +409,10 @@ fn ctrl_q_in_the_editor_shows_hover_and_ctrl_shift_q_quits() {
         !s.screen_text().contains("Adds two numbers."),
         "Esc closes it"
     );
-    s.press(
-        KeyCode::Char('q'),
-        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-    );
+    s.press(KeyCode::Char('q'), KeyModifiers::ALT);
     assert!(crate::confirm::asked(&s.app).contains("Quit robotou?"));
     s.press(KeyCode::Char('y'), KeyModifiers::NONE);
-    assert!(s.app.quit, "Ctrl+Shift+Q quits after confirmation");
+    assert!(s.app.quit, "Alt+Q quits after confirmation");
 }
 
 #[test]
@@ -697,7 +730,7 @@ fn shift_f6_renames_in_two_files_opening_the_second_and_one_undo_per_file() {
     for _ in 0..3 {
         s.press(KeyCode::Right, KeyModifiers::NONE);
     }
-    s.press(KeyCode::F(6), KeyModifiers::SHIFT);
+    s.press(KeyCode::F(2), KeyModifiers::NONE);
     assert!(s.screen_text().contains("Rename to: main"), "prefilled");
     for _ in 0..4 {
         s.press(KeyCode::Backspace, KeyModifiers::NONE);
@@ -828,7 +861,7 @@ fn at_in_the_palette_lists_the_file_s_symbols_and_enter_goes_there() {
     );
     s.open("src/main.rs");
     s.wait_for("textDocument/didOpen");
-    // Alt+Shift+N (the fallback of Ctrl+Alt+Shift+N) opens the palette on `@`.
+    // Alt+Shift+N opens the palette on `@`.
     s.press(KeyCode::Char('N'), KeyModifiers::ALT | KeyModifiers::SHIFT);
     s.wait_for("textDocument/documentSymbol");
     s.wait_until("the symbols", |app| match &app.mode {

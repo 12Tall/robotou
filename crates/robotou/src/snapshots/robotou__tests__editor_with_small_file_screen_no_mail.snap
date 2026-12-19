@@ -29,6 +29,6 @@ expression: value
 "                           │                                                                        "
 "                           │                                                                        "
 "                           │                                                                        "
-"  Ctrl+Z undo  Ctrl+D dup  Ctrl+/ comment  Ctrl+Shift+N search  Ctrl+Shift+A all actions            "
+"  Ctrl+Z undo  Ctrl+D dup  Ctrl+/ comment  Ctrl+F find  Alt+N search  Alt+A all actions             "
 " ⌂ local │ ⊘ 0  ⚠ 0  code › hello.rs                                          │ Ln 2, Col 20 │ Rust "
 " ⌂ local                                                                                            "

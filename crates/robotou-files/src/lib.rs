@@ -47,6 +47,9 @@ struct SavedState {
     /// Whether files `.gitignore` excludes are shown.
     #[serde(default)]
     show_hidden: bool,
+    /// Old sessions listed dotfiles by default, independently of gitignore.
+    #[serde(default)]
+    hide_dotfiles: bool,
 }
 
 /// What a finished copy says, and the row to select (an uploaded file).
@@ -374,6 +377,7 @@ impl FilesPane {
         };
         let mut pane = FilesPane::new(&root);
         pane.tree.set_show_ignored(saved.show_hidden);
+        pane.tree.set_dotfiles_hidden(saved.hide_dotfiles);
         for rel in &saved.expanded {
             pane.tree.set_expanded(&root.join(rel), true);
         }
@@ -619,31 +623,61 @@ impl FilesPane {
         mark_generation: Option<u64>,
         ctx: &mut Ctx,
     ) {
-        if self.pending_transfer.is_some()
-            || self.active_transfer.is_some()
-            || self.queue.is_some()
-            || self.transfer.is_some()
+        match self.prepare_transfer(operation, collision_policy, marked_paths, mark_generation) {
+            Ok(request) => ctx.start_transfer(request),
+            Err(error) => ctx.notify(error),
+        }
+    }
+
+    /// The app attaches a live source capability to this request after confirmation.
+    pub fn prepare_remote_copy(
+        &mut self,
+        sources: Vec<RelPath>,
+        destination: RelPath,
+    ) -> Result<TransferRequest, String> {
+        if !self.app_file_operations
+            || self.paste_folder() != Some(destination.to_local(self.root()).as_path())
         {
-            ctx.notify(t!("another transfer is still running"));
-            return;
+            return Err(t!("Select a destination folder."));
+        }
+        self.prepare_transfer(
+            TransferOperation::RemoteCopy {
+                sources,
+                destination,
+            },
+            TransferCollisionPolicy::Ask,
+            Vec::new(),
+            None,
+        )
+    }
+
+    fn prepare_transfer(
+        &mut self,
+        operation: TransferOperation,
+        collision_policy: TransferCollisionPolicy,
+        marked_paths: Vec<PathBuf>,
+        mark_generation: Option<u64>,
+    ) -> Result<TransferRequest, String> {
+        if self.operation_busy() {
+            return Err(t!("another transfer is still running"));
         }
         static NEXT_TRANSFER_REQUEST_ID: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(1);
         let request_id = TransferRequestId(
             NEXT_TRANSFER_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         );
-        ctx.start_transfer(TransferRequest {
-            id: request_id,
-            workspace_generation: self.workspace_generation,
-            mark_generation,
-            collision_policy,
-            operation,
-        });
         self.pending_transfer = Some(PendingTransfer {
             request: request_id,
             marked_paths,
             mark_generation,
         });
+        Ok(TransferRequest {
+            id: request_id,
+            workspace_generation: self.workspace_generation,
+            mark_generation,
+            collision_policy,
+            operation,
+        })
     }
 
     fn transfer_selection_is_current(
@@ -725,8 +759,12 @@ impl FilesPane {
                 }
             }
             MouseEventKind::Down(MouseButton::Right) => {
+                self.restore_selection = None;
+                self.dragging = None;
                 let Some(row) = rows.get(self.top + ev.row as usize).cloned() else {
-                    return Handled::No;
+                    self.marks.clear();
+                    self.selected = self.root().to_owned();
+                    return Handled::Yes;
                 };
                 if !self.marks.contains(&row.path) {
                     self.marks.clear();
@@ -932,11 +970,7 @@ impl FilesPane {
                     );
                 }
             }
-            KeyCode::Char('f') if key.modifiers.is_empty() => ctx.run("project.find", Vec::new()),
-            KeyCode::Char('R') if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
-                ctx.run("project.replace", Vec::new());
-            }
-            KeyCode::F(5) | KeyCode::Char('r') => self.refresh(),
+            KeyCode::F(5) => self.refresh(),
             KeyCode::Char('u') => self.upload_prompt(ctx),
             KeyCode::Char('d') => self.download_prompt(ctx),
             KeyCode::Char('h') => self.toggle_hidden(ctx),
@@ -1330,15 +1364,75 @@ impl FilesPane {
             Ok(rel) => rel.to_local(self.root()),
             Err(error) => return ctx.notify(error),
         };
-        let actions = pending
-            .paths
+        self.queue_moves(pending.id, pending.paths, into, ctx);
+    }
+
+    /// Cut takes a snapshot of the deduplicated roots. Release the marks so
+    /// keyboard navigation can immediately choose a destination folder.
+    pub fn clear_cut_marks(&mut self) -> Result<(), String> {
+        if self.operation_busy() {
+            return Err(t!("another file operation is still running"));
+        }
+        self.marks.clear();
+        self.pending_group = None;
+        self.delete_armed = None;
+        self.delete_group_armed = None;
+        Ok(())
+    }
+
+    pub fn paste_folder(&self) -> Option<&Path> {
+        (self.marks.is_empty()
+            && !self.parent_selected()
+            && (self.selected == self.root()
+                || self.row_for(&self.selected).is_some_and(|row| row.is_dir)))
+        .then_some(self.selected.as_path())
+    }
+
+    /// Typed paths, not a reconstructed command line. The app checks the slot,
+    /// generation and transfer reservations before handing us the exact plan.
+    pub fn paste_cut(
+        &mut self,
+        paths: Vec<PathBuf>,
+        into: PathBuf,
+        ctx: &mut Ctx,
+    ) -> Result<(), String> {
+        if self.operation_busy() {
+            return Err(t!("another file operation is still running"));
+        }
+        if self.paste_folder() != Some(&into)
+            || paths.is_empty()
+            || paths.iter().any(|path| {
+                path == self.root()
+                    || !path.starts_with(self.root())
+                    || into.starts_with(path)
+                    || path.parent() == Some(&into)
+                    || RelPath::from_local(self.root(), path).is_err()
+            })
+        {
+            return Err(t!("select a file or a folder"));
+        }
+        if paths.len() == 1 {
+            let source = paths.into_iter().next().unwrap();
+            let target = into.join(source.file_name().unwrap());
+            self.relocate_path(source, target, None, ctx);
+        } else {
+            // The existing queue removes marks only on success, leaving failed
+            // and not-yet-started roots available to inspect or cut again.
+            self.marks.set(paths.iter().cloned(), None);
+            self.queue_moves(self.marks.generation(), paths, into, ctx);
+        }
+        Ok(())
+    }
+
+    fn queue_moves(&mut self, id: u64, paths: Vec<PathBuf>, into: PathBuf, ctx: &mut Ctx) {
+        let actions = paths
             .into_iter()
             .map(|from| QueueAction::Move {
                 from,
                 into: into.clone(),
             })
             .collect();
-        self.start_queue(pending.id, actions, Vec::new(), ctx);
+        self.start_queue(id, actions, Vec::new(), ctx);
     }
 
     fn relocate_path(
@@ -1554,6 +1648,13 @@ impl FilesPane {
         );
     }
 
+    fn operation_busy(&self) -> bool {
+        self.queue.is_some()
+            || self.transfer.is_some()
+            || self.pending_transfer.is_some()
+            || self.active_transfer.is_some()
+    }
+
     fn start_queue(
         &mut self,
         id: u64,
@@ -1561,11 +1662,7 @@ impl FilesPane {
         failed: Vec<(PathBuf, String)>,
         ctx: &mut Ctx,
     ) {
-        if self.queue.is_some()
-            || self.transfer.is_some()
-            || self.pending_transfer.is_some()
-            || self.active_transfer.is_some()
-        {
+        if self.operation_busy() {
             ctx.notify(t!("another file operation is still running"));
             return;
         }
@@ -2203,39 +2300,87 @@ impl Pane for FilesPane {
         Some(vec![path, state])
     }
 
-    fn menu(&self) -> Vec<MenuItem> {
-        let entries: &[(&str, &str, &str)] = if self.parent_selected() {
-            &[("o", "open parent folder", "workspace.parent")]
+    fn file_selection(&self) -> Vec<PathBuf> {
+        if !self.marks.is_empty() {
+            self.work_paths()
+        } else if self.parent_selected() {
+            Vec::new()
         } else {
-            &[
-                ("n", "new file…", "files.new_file_prompt"),
-                ("N", "new folder…", "files.new_folder_prompt"),
-                ("e", "rename… (F2)", "files.rename_prompt"),
-                ("m", "move to…", "files.move_prompt"),
-                ("x", "delete… (Delete twice)", "files.delete"),
-                ("r", "refresh", "files.refresh"),
-                ("u", "upload a file or folder here", "files.upload_prompt"),
-                ("d", "download the file or folder", "files.download_prompt"),
-                ("p", "preview as text", "files.preview"),
-                ("P", "preview in web view", "files.preview_web"),
-                (
-                    "h",
-                    if self.tree.show_ignored() {
-                        "hide hidden files"
-                    } else {
-                        "show hidden files"
-                    },
-                    "files.toggle_hidden",
-                ),
-            ]
-        };
+            vec![self.selected.clone()]
+        }
+    }
+
+    fn menu(&self) -> Vec<MenuItem> {
+        let mut entries = Vec::new();
+        let marked = !self.marks.is_empty();
+        let root = !marked && self.selected == self.root();
+        let folder = root || self.row_for(&self.selected).is_some_and(|row| row.is_dir);
+        if self.parent_selected() && !marked {
+            entries.push(("o", "open parent folder", "workspace.parent"));
+        } else {
+            if !marked && folder {
+                entries.extend([
+                    ("n", "new file…", "files.new_file_prompt"),
+                    ("N", "new folder…", "files.new_folder_prompt"),
+                    ("u", "upload a file or folder here", "files.upload_prompt"),
+                ]);
+            } else if !marked {
+                entries.extend([
+                    ("o", "open", "files.open_selected"),
+                    ("p", "preview as text", "files.preview"),
+                    ("P", "preview in web view", "files.preview_web"),
+                ]);
+            }
+            if !root {
+                entries.push(("Ctrl+X", "cut", "files.cut"));
+                entries.push(("Ctrl+C", "copy", "files.copy"));
+            }
+            if folder && !marked {
+                entries.push(("Ctrl+V", "paste", "files.paste"));
+            }
+            entries.push(("c", "Copy path  ›", "files.path_menu"));
+            if !root {
+                if !marked {
+                    entries.push(("F2", "rename… (F2)", "files.rename_prompt"));
+                }
+                entries.push(("m", "move to…", "files.move_prompt"));
+                entries.push(("d", "download the file or folder", "files.download_prompt"));
+            }
+            if root {
+                entries.extend([
+                    ("Ctrl+Shift+F", "Find in files", "project.find"),
+                    ("Alt+Shift+R", "Replace in files", "project.replace"),
+                    ("F5", "refresh", "files.refresh"),
+                    ("-", "Collapse all folders", "files.collapse_all"),
+                    (
+                        ".",
+                        if self.tree.dotfiles_hidden() {
+                            "Show dotfiles"
+                        } else {
+                            "Hide dotfiles"
+                        },
+                        "files.toggle_dotfiles",
+                    ),
+                    (
+                        "h",
+                        if self.tree.show_ignored() {
+                            "Hide ignored files"
+                        } else {
+                            "Show ignored files"
+                        },
+                        "files.toggle_hidden",
+                    ),
+                ]);
+            }
+            if !marked {
+                entries.push(("Alt+Enter", "Properties", "files.properties"));
+            }
+            if !root {
+                entries.push(("Delete", "delete… (Delete twice)", "files.delete"));
+            }
+        }
         entries
-            .iter()
-            .copied()
-            .chain([
-                ("f", "Find in files", "project.find"),
-                ("R", "Replace in files", "project.replace"),
-            ])
+            .into_iter()
             .map(|(key, label, command)| MenuItem {
                 key: key.to_string(),
                 label: label.to_string(),
@@ -2276,7 +2421,10 @@ impl Pane for FilesPane {
             ]
         };
         here.iter()
-            .chain(&[("f", "Find in files"), ("R", "Replace in files")])
+            .chain(&[
+                ("Ctrl+Shift+F", "Find in files"),
+                ("Alt+Shift+R", "Replace in files"),
+            ])
             .map(|(key, label)| (key.to_string(), label.to_string()))
             .collect()
     }
@@ -2317,6 +2465,7 @@ impl Pane for FilesPane {
                 relative(&self.selected)
             },
             show_hidden: self.tree.show_ignored(),
+            hide_dotfiles: self.tree.dotfiles_hidden(),
         };
         let mut value = serde_json::to_value(saved).unwrap_or(Value::Null);
         if let Value::Object(state) = &mut value {
@@ -2337,6 +2486,23 @@ impl Pane for FilesPane {
     fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
         match id {
             "files.refresh" => self.refresh(),
+            "files.open_selected" => {
+                if let Some(path) = self.selected_file() {
+                    ctx.open_file(path);
+                }
+            }
+            "files.toggle_dotfiles" => self.tree.set_dotfiles_hidden(!self.tree.dotfiles_hidden()),
+            "files.collapse_all" => {
+                let root = self.root().to_owned();
+                for folder in self.tree.expanded_paths() {
+                    if folder != root {
+                        self.tree.set_expanded(&folder, false);
+                    }
+                }
+                self.restore_selection = None;
+                self.selected = root;
+                self.marks.clear();
+            }
             "files.connection_ready" => self.tree.connection_ready(),
             "files.workspace_generation" => {
                 let Some(generation) = args.first().and_then(|value| value.parse().ok()) else {
@@ -2636,13 +2802,9 @@ mod tests {
             );
         }
         assert_eq!(pane.menu()[0].command.as_str(), "workspace.parent");
-        for (key, command) in [('f', "project.find"), ('R', "project.replace")] {
-            assert!(pane
-                .menu()
-                .iter()
-                .any(|item| item.key == key.to_string() && item.command.as_str() == command));
-            assert!(matches!(press(&mut pane, KeyCode::Char(key)).as_slice(),
-                [Request::Run { command: id, args }] if id.as_str() == command && args.is_empty()));
+        assert_eq!(pane.menu().len(), 1);
+        for key in ['f', 'R'] {
+            assert!(press(&mut pane, KeyCode::Char(key)).is_empty());
         }
         assert_eq!(pane.save_state()["selected"], "");
 
@@ -3020,7 +3182,7 @@ mod tests {
         let project = Project::new("refresh");
         let mut pane = ready(FilesPane::new(&project.0));
         std::fs::write(project.0.join("NEW.txt"), "").unwrap();
-        press(&mut pane, KeyCode::Char('r'));
+        press(&mut pane, KeyCode::F(5));
         assert!(pane.tree.rows().iter().any(|r| r.name == "NEW.txt"));
         std::fs::write(project.0.join("LATER.txt"), "").unwrap();
         assert!(pane.run_command("files.refresh", &[], &mut Ctx::new()));
@@ -3368,6 +3530,35 @@ mod tests {
             .iter()
             .all(|path| moved.join(path.file_name().unwrap()).is_file()));
         assert!(unmarked.iter().all(|path| path.is_file()));
+    }
+
+    #[test]
+    fn batch_cut_moves_a_marked_folder_once_with_its_children_and_a_peer() {
+        let project = Project::new("cut-folder");
+        let into = project.0.join("dest");
+        std::fs::create_dir(&into).unwrap();
+        let mut pane = ready(FilesPane::new(&project.0));
+        let folder = project.0.join("src");
+        let file = project.0.join("README.md");
+        pane.tree.set_expanded(&folder, true);
+        settle(&mut pane);
+        pane.marks
+            .set([folder.join("main.rs"), file.clone(), folder.clone()], None);
+        let cut = pane.file_selection();
+        assert_eq!(cut, [folder, file]);
+        pane.clear_cut_marks().unwrap();
+        pane.selected = into.clone();
+        let mut ctx = Ctx::new();
+        pane.paste_cut(cut, into.clone(), &mut ctx).unwrap();
+        assert!(
+            pane.clear_cut_marks().is_err(),
+            "cannot recut a running batch"
+        );
+        drive_queue(&mut pane, &mut ctx);
+        assert!(into.join("src/main.rs").is_file());
+        assert!(into.join("README.md").is_file());
+        assert!(!into.join("main.rs").exists());
+        assert!(pane.marks.is_empty());
     }
 
     #[test]
@@ -4016,6 +4207,38 @@ mod tests {
             line.starts_with("files download ") && line.ends_with("README.md"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn context_targets_and_dotfiles_are_independent_of_ignored_entries() {
+        let project = Project::new("context-targets");
+        std::fs::write(project.0.join(".env"), "").unwrap();
+        std::fs::write(project.0.join(".gitignore"), "generated\n").unwrap();
+        std::fs::write(project.0.join("generated"), "").unwrap();
+        let mut pane = ready(FilesPane::new(&project.0));
+        let has =
+            |p: &FilesPane, command: &str| p.menu().iter().any(|i| i.command.as_str() == command);
+        let file = row_of(&pane, "README.md");
+        pane.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Right), file),
+            &mut Ctx::new(),
+        );
+        assert!(has(&pane, "files.preview_web") && has(&pane, "files.delete"));
+        assert!(!has(&pane, "files.new_file_prompt"));
+        pane.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Right), 99),
+            &mut Ctx::new(),
+        );
+        assert_eq!(pane.file_selection(), std::slice::from_ref(&project.0));
+        assert!(has(&pane, "files.new_file_prompt") && !has(&pane, "files.delete"));
+        assert!(!has(&pane, "files.preview_web"));
+        assert!(pane.run_command("files.toggle_dotfiles", &[], &mut Ctx::new()));
+        pane.toggle_hidden(&mut Ctx::new());
+        settle(&mut pane);
+        let mut restored = ready(FilesPane::from_state(&pane.save_state()));
+        settle(&mut restored);
+        assert!(!restored.rows().iter().any(|r| r.name == ".env"));
+        assert!(restored.rows().iter().any(|r| r.name == "generated"));
     }
 
     #[test]

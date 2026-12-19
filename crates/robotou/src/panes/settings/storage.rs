@@ -29,6 +29,7 @@ impl FileKind {
         }
         match self {
             Self::Config => {
+                crate::sync_hub::Settings::read(text)?;
                 robotou_lsp::LspConfig::from_toml(text)?;
                 robotou_agent::config::AgentSettings::from_toml(text)
                     .map_err(anyhow::Error::msg)?;

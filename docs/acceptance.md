@@ -91,6 +91,16 @@ ROBOTOU_LIVE_PROVIDERS=claude,openai,gemini,openrouter \
 sometimes answer without calling the tool; that is a model limit, not a robotou failure, so retry
 or pick a model that supports tool calls.
 
+## Shared language tools and cross-host copy in CI
+
+The Linux `sshd` job runs `ci/sshd/workspaces.sh` last against the disposable `alpha` and
+`beta` containers. Two projects on `alpha` request the same tool over independent SSH
+connections. A stand-in for `go install` counts invocations without downloading packages;
+the server, install lock, launcher lookup and SSH connections are real. `beta` must not
+see the installation. The test copies a folder from `alpha` to `beta` with the file pane
+and checks the source, files with spaces and dots, and an empty directory inside the containers.
+This test does not require credentials for an external host.
+
 ## Remote workspaces on a real host
 
 `crates/robotou/tests/pty_ssh.rs` drives the real binary in a terminal against a host you name,

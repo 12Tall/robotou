@@ -4,7 +4,7 @@
 
 # robotou
 
-English | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)
+English | [简体中文](README.zh-CN.md)
 
 A terminal workspace (TUI) for coding, AI agents and SQL, written in Rust.
 
@@ -21,6 +21,7 @@ A terminal workspace (TUI) for coding, AI agents and SQL, written in Rust.
 - SQLite workspace with read-only-by-default connections, SQL editing, schema browsing and capped results.
 - 2FA codes (TOTP, HOTP, Steam) in an encrypted vault that is also an Ente Auth export; imports Ente's plain and encrypted exports.
 - Mail over IMAP and SMTP: several accounts in an encrypted vault, password or Microsoft/Google sign-in; read, write, reply, forward.
+- [Local mail rules](docs/usage.md#automatic-rules-for-new-inbox-mail) support batch previews and per-session opt-in for new mail.
 - Validated configuration editor with save/discard prompts and external-change detection; restart to apply.
 
 See [usage and configuration](docs/usage.md) and the
@@ -37,7 +38,22 @@ cargo run -- ~/src/app  # open a folder, with its own session
 ```
 
 A plain run opens the last workspace; Alt+O (or the `≡` menu) opens another folder, a host or a
-recent workspace. Git features require `git` on PATH; language servers must be
+recent workspace. Switch live sessions with Alt+Shift+PageUp/PageDown; Alt+Q closes only the
+current one. Linux and Windows users can opt into single-instance routing with `ROBOTOU_SINGLE_INSTANCE=1`.
+On Linux and Windows, `robotou --resident` keeps the workspaces in memory after Ctrl+Alt+D detaches
+the display. Reconnect with `robotou --resume`; check with `robotou --resident-status`.
+
+In a local editor, Alt+T opens an untitled tab. The first Ctrl+S asks for a filename
+and confirmation before creating a file in the workspace root. For encrypted local
+editor checkpoints (including untitled tabs), set `ROBOTOU_DRAFT_KEY_FILE` to a private
+32-byte key file on Linux or a user-DPAPI-protected key file on Windows
+and use `session recover` after a crash to review and open copies. Renames retain the
+`session_id` shown by `robotou session list --json`; Save As and reusing a deleted
+name create independent sessions. Also set `ROBOTOU_REMOTE_DRAFTS=1` to include
+unsaved remote file edits. Recovered copies save locally only, never to the host.
+See [Workspaces](docs/usage.md#workspaces) for behavior and limits.
+
+Git features require `git` on PATH; language servers must be
 installed separately. Agent network providers require their configured credentials.
 SQLite is bundled; source builds require a C toolchain as well as Rust.
 

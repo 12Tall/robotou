@@ -89,7 +89,28 @@ pub(super) fn render(
     ) {
         scrollbars.push(region);
     }
-    if p.address.is_some() {
+    if p.active_tab().dropdown.is_open() && !content.is_empty() {
+        let tab = p.active_tab_mut();
+        if let Some((row, col)) = tab
+            .selected
+            .and_then(|item| item_position(tab.doc.as_ref()?, item))
+        {
+            let x = content.x
+                + col
+                    .saturating_sub(tab.hscroll)
+                    .min(usize::from(content.width - 1)) as u16;
+            let y = content.y
+                + row
+                    .saturating_sub(tab.scroll)
+                    .min(usize::from(content.height - 1)) as u16;
+            tab.dropdown.render(
+                area,
+                Rect::new(x, y, content.right() - x, 1),
+                (area.x, area.y),
+                buf,
+            );
+        }
+    } else if p.address.is_some() {
         p.address_suggestions
             .render(area, address_area, (area.x, area.y), buf);
     }
@@ -272,7 +293,7 @@ fn draw_message(tab: &PageTab, area: Rect, buf: &mut Buffer) {
             ),
             (message.clone(), Style::default()),
             (String::new(), Style::default()),
-            (t!("press r to retry"), dim),
+            (t!("press F5 to retry"), dim),
         ],
         Load::Idle => Vec::new(),
     };

@@ -140,6 +140,7 @@ pub struct Tree {
     pending_expand: HashSet<PathBuf>,
     /// Whether files the ignore rules exclude are listed too.
     show_ignored: bool,
+    hide_dotfiles: bool,
     /// One requested path included even when an ignore rule hides it; not part of saved state.
     included_path: Option<PathBuf>,
     backend: Arc<dyn FileSystemBackend>,
@@ -206,6 +207,18 @@ impl Watching {
 }
 
 impl Tree {
+    pub fn dotfiles_hidden(&self) -> bool {
+        self.hide_dotfiles
+    }
+
+    pub fn set_dotfiles_hidden(&mut self, hidden: bool) {
+        if hidden != self.hide_dotfiles {
+            self.hide_dotfiles = hidden;
+            self.included_path = None;
+            self.refresh();
+        }
+    }
+
     /// A tree of the directory `root`, read by this process, for tests. Its entries are requested
     /// at once and show up after [`Tree::poll`].
     #[cfg(test)]
@@ -223,6 +236,7 @@ impl Tree {
             loader: Loader::spawn(Arc::clone(&backend)),
             pending_expand: HashSet::new(),
             show_ignored: false,
+            hide_dotfiles: false,
             included_path: None,
             backend,
             watching: Watching::default(),
@@ -576,6 +590,14 @@ impl Tree {
         let mut fresh: Vec<Node> = result
             .unwrap_or_default()
             .into_iter()
+            .filter(|entry| {
+                !self.hide_dotfiles
+                    || !entry.name.starts_with('.')
+                    || self
+                        .included_path
+                        .as_ref()
+                        .is_some_and(|target| target.starts_with(path.join(&entry.name)))
+            })
             .map(|entry| Node::new(node.path.join(&entry.name), entry.name, entry.is_dir))
             .collect();
         sort_nodes(&mut fresh);

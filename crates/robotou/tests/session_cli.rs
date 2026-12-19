@@ -34,6 +34,7 @@ fn session_cli_lists_renames_deletes_and_prunes() {
     let root = home.path().join("project");
     std::fs::create_dir(&root).unwrap();
     save_session(&sessions.join("work.json"), &session(&root)).unwrap();
+    let legacy = std::fs::read(sessions.join("work.json")).unwrap();
 
     let reserved_start = robotou(home.path(), &["--session", "folder-reserved"]);
     assert!(!reserved_start.status.success());
@@ -52,12 +53,21 @@ fn session_cli_lists_renames_deletes_and_prunes() {
     assert_eq!(rows[0]["name"], "work");
     assert_eq!(rows[0]["pane_count"], 1);
     assert_eq!(rows[0]["missing_local_root"], false);
+    assert!(rows[0].get("session_id").is_none());
+    assert_eq!(std::fs::read(sessions.join("work.json")).unwrap(), legacy);
 
     std::fs::write(data.join("last-session"), "work").unwrap();
     let renamed = robotou(home.path(), &["session", "rename", "work", "desk"]);
     assert!(renamed.status.success());
     assert!(!sessions.join("work.json").exists());
     assert!(sessions.join("desk.json").exists());
+    let id = robotou_core::session::load_session(&sessions.join("desk.json"))
+        .unwrap()
+        .session_id
+        .unwrap();
+    let listed = robotou(home.path(), &["session", "list", "--json"]);
+    let rows: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(rows[0]["session_id"], id.as_str());
     assert_eq!(
         std::fs::read_to_string(data.join("last-session")).unwrap(),
         "desk"
@@ -66,6 +76,13 @@ fn session_cli_lists_renames_deletes_and_prunes() {
     let case_renamed = robotou(home.path(), &["session", "rename", "desk", "DESK"]);
     assert!(case_renamed.status.success());
     assert!(sessions.join("DESK.json").exists());
+    assert_eq!(
+        robotou_core::session::load_session(&sessions.join("DESK.json"))
+            .unwrap()
+            .session_id
+            .unwrap(),
+        id
+    );
     assert!(std::fs::read_dir(&sessions)
         .unwrap()
         .flatten()

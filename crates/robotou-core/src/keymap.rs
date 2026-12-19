@@ -9,6 +9,11 @@ use thiserror::Error;
 
 use crate::command::CommandId;
 
+/// An exact Ctrl+letter shortcut, excluding AltGr and Shift combinations.
+pub fn control(key: &KeyEvent, letter: char) -> bool {
+    key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char(letter)
+}
+
 /// Errors from parsing chords or keymap files.
 #[derive(Debug, Error)]
 pub enum KeymapError {
@@ -52,6 +57,8 @@ impl Chord {
     /// Normalises a press so letters are lowercase and Shift is carried in the modifiers.
     fn normalized(code: KeyCode, mut mods: KeyModifiers) -> Chord {
         let code = match code {
+            // Legacy terminals encode Ctrl+Space as NUL (Ctrl+@).
+            KeyCode::Char('@') if mods == KeyModifiers::CONTROL => KeyCode::Char(' '),
             KeyCode::Char(c) if c.is_uppercase() => {
                 mods |= KeyModifiers::SHIFT;
                 KeyCode::Char(c.to_lowercase().next().unwrap_or(c))
@@ -190,12 +197,8 @@ impl Keymap {
             km.push_parsed(key, cmd, None)
                 .expect("built-in key table must parse");
         };
-        for key in ["alt+pageup", "ctrl+pageup"] {
-            add(&mut km, key, "tab.prev");
-        }
-        for key in ["alt+pagedown", "ctrl+pagedown"] {
-            add(&mut km, key, "tab.next");
-        }
+        add(&mut km, "alt+pageup", "tab.prev");
+        add(&mut km, "alt+pagedown", "tab.next");
         // JetBrains' tool windows: again hides the one that is focused.
         add(&mut km, "alt+1", "panel.toggle_files");
         add(&mut km, "alt+2", "sessions.open");
@@ -223,15 +226,12 @@ impl Keymap {
             km.push_parsed(key, "pane.key", Some("terminal"))
                 .expect("built-in key table must parse");
         }
-        for key in ["ctrl+space", "ctrl+@"] {
-            km.push_parsed(key, "term.complete", Some("terminal"))
-                .expect("built-in key table must parse");
-        }
+        km.push_parsed("ctrl+space", "term.complete", Some("terminal"))
+            .expect("built-in key table must parse");
         // The git panel keeps the shortcuts it handled before the global additions.
         for (key, command) in [
             ("ctrl+k", "git.commit --prompt"),
             ("ctrl+shift+k", "git.push"),
-            ("alt+k", "git.push"),
         ] {
             km.push_parsed(key, command, Some("git"))
                 .expect("built-in key table must parse");
@@ -251,10 +251,6 @@ impl Keymap {
                 &format!("alt+shift+{key}"),
                 &format!("focus.{dir}"),
             );
-            // Ctrl+Alt+Left and Right are the jump list; focus moves with Alt+Shift only.
-            if dir == "up" || dir == "down" {
-                add(&mut km, &format!("ctrl+alt+{key}"), &format!("focus.{dir}"));
-            }
             add(
                 &mut km,
                 &format!("ctrl+alt+shift+{key}"),
@@ -265,18 +261,25 @@ impl Keymap {
         add(&mut km, "ctrl+alt+-", "pane.split_down");
         add(&mut km, "ctrl+f4", "pane.close");
         add(&mut km, "alt+z", "pane.zoom");
-        add(&mut km, "alt+f12", "panel.toggle_terminal");
         add(&mut km, "shift+f10", "context.open");
-        add(&mut km, "ctrl+shift+a", "palette.open");
         add(&mut km, "alt+a", "palette.open");
-        add(&mut km, "ctrl+shift+n", "goto.file");
         add(&mut km, "alt+n", "goto.file");
         add(&mut km, "ctrl+shift+f", "project.find");
-        add(&mut km, "ctrl+shift+r", "project.replace");
         add(&mut km, "alt+shift+r", "project.replace");
-        add(&mut km, "ctrl+alt+shift+n", "palette.open @");
         add(&mut km, "alt+shift+n", "palette.open @");
+        for (key, command) in [
+            ("ctrl+c", "files.copy"),
+            ("ctrl+x", "files.cut"),
+            ("ctrl+v", "files.paste"),
+            ("ctrl+shift+c", "files.copy_path"),
+            ("alt+enter", "files.properties"),
+        ] {
+            km.push_parsed(key, command, Some("files"))
+                .expect("file shortcuts must parse");
+        }
         add(&mut km, "alt+o", "workspace.pick");
+        add(&mut km, "alt+shift+pageup", "session.prev");
+        add(&mut km, "alt+shift+pagedown", "session.next");
         add(&mut km, "alt+d", "changes.show");
         add(&mut km, "alt+shift+t", "term.new");
         add(&mut km, "alt+shift+c", "ssh.connect");
@@ -286,9 +289,32 @@ impl Keymap {
         add(&mut km, "alt+m", "messages.show");
         add(&mut km, "alt+shift+m", "messages.dismiss");
         add(&mut km, "alt+k", "keys.show");
+        add(&mut km, "alt+s", "sync.now");
+        // A data view owns refresh. Keep debugger and diagnostic shortcuts
+        // available elsewhere, and let explicit user bindings take priority.
+        for scope in [
+            "calendar",
+            "todo",
+            "files",
+            "git",
+            "history",
+            "db",
+            "preview",
+            "browser",
+            "sessions",
+            "settings",
+            "mail",
+            "mailpanel",
+        ] {
+            km.push_parsed("f5", "pane.key", Some(scope))
+                .expect("refresh key");
+        }
+        for scope in ["files", "sessions"] {
+            km.push_parsed("f2", "pane.key", Some(scope))
+                .expect("rename key");
+        }
         add(&mut km, "ctrl+alt+s", "session.save");
         add(&mut km, "alt+q", "app.quit");
-        add(&mut km, "ctrl+shift+q", "app.quit");
         add(&mut km, "ctrl+alt+d", "app.detach");
         add(&mut km, "ctrl+alt+p", "remote.ports");
         add(&mut km, "ctrl+alt+left", "nav.back");
@@ -299,8 +325,13 @@ impl Keymap {
         add(&mut km, "f10", "debug.step_over");
         add(&mut km, "f11", "debug.step_in");
         add(&mut km, "shift+f11", "debug.step_out");
-        add(&mut km, "f2", "problems.next");
-        add(&mut km, "shift+f2", "problems.prev");
+        add(&mut km, "f8", "problems.next");
+        // Mail owns its existing confirmation shortcut when composing.
+        for scope in ["mail", "mailpanel"] {
+            km.push_parsed("f8", "pane.key", Some(scope))
+                .expect("mail key");
+        }
+        add(&mut km, "shift+f8", "problems.prev");
         for (key, cmd) in [
             ("alt+j", "editor.cursor_next_match"),
             ("alt+shift+j", "editor.cursor_remove_last"),
@@ -316,16 +347,11 @@ impl Keymap {
             ("ctrl+b", "lsp.goto_definition"),
             ("alt+f7", "lsp.references"),
             ("ctrl+space", "editor.complete"),
-            ("ctrl+@", "editor.complete"),
-            ("shift+f6", "lsp.rename"),
+            ("f2", "lsp.rename"),
             ("ctrl+alt+l", "lsp.format"),
             ("alt+enter", "lsp.code_action"),
             ("ctrl+f4", "editor.close_tab"),
-            ("ctrl+tab", "editor.next_tab"),
             ("ctrl+enter", "editor.open_url"),
-            ("ctrl+shift+tab", "editor.prev_tab"),
-            // Recent files; only in the editor, as the shell uses Ctrl+E.
-            ("ctrl+e", "goto.file"),
         ] {
             km.push_parsed(key, cmd, Some("editor"))
                 .expect("built-in key table must parse");
@@ -395,7 +421,7 @@ impl Keymap {
     fn apply_vscode(&mut self) {
         let km = self;
         let global: &[&str] = &[
-            "ctrl+shift+a",
+            "alt+q",
             "alt+a",
             "ctrl+shift+n",
             "alt+n",
@@ -427,7 +453,8 @@ impl Keymap {
             "ctrl+e",
             "ctrl+b",
             "alt+f7",
-            "shift+f6",
+            "ctrl+f4",
+            "alt+enter",
             "ctrl+alt+l",
             "ctrl+r",
             "ctrl+q",
@@ -435,6 +462,9 @@ impl Keymap {
             km.unbind(key, Some("editor"));
         }
         km.unbind("ctrl+q", Some("terminal"));
+        for scope in ["editor", "settings", "sql"] {
+            km.unbind("ctrl+alt+shift+j", Some(scope));
+        }
         for scope in ["sql", "settings"] {
             km.unbind("ctrl+r", Some(scope));
         }
@@ -445,21 +475,13 @@ impl Keymap {
         };
         for (key, cmd) in [
             ("ctrl+p", "goto.file"),
-            ("alt+p", "goto.file"),
             ("ctrl+shift+p", "palette.open"),
-            ("alt+shift+p", "palette.open"),
-            ("f1", "palette.open"),
             ("ctrl+shift+o", "palette.open @"),
             ("ctrl+`", "panel.toggle_terminal"),
-            // Alt+F12 stays the terminal's where Ctrl+` is not reported.
-            ("alt+f12", "panel.toggle_terminal"),
             ("ctrl+b", "panel.toggle_files"),
-            ("ctrl+shift+e", "panel.toggle_files"),
             ("ctrl+shift+g", "panel.toggle_git"),
             ("ctrl+shift+m", "problems.open"),
             ("ctrl+q", "app.quit"),
-            ("f8", "problems.next"),
-            ("shift+f8", "problems.prev"),
         ] {
             add(key, cmd, None);
         }
@@ -473,8 +495,6 @@ impl Keymap {
             ("ctrl+k", "editor.hover"),
             ("ctrl+h", "editor.replace"),
             ("ctrl+w", "editor.close_tab"),
-            ("alt+left", "nav.back"),
-            ("alt+right", "nav.forward"),
         ] {
             add(key, cmd, Some("editor"));
         }
@@ -824,7 +844,7 @@ mod tests {
             command("ctrl+shift+p", None).as_deref(),
             Some("palette.open")
         );
-        assert_eq!(command("f1", None).as_deref(), Some("palette.open"));
+        assert_eq!(command("f1", None), None);
         assert_eq!(
             command("ctrl+shift+o", e).as_deref(),
             Some("palette.open @")
@@ -842,7 +862,7 @@ mod tests {
         );
         assert_eq!(command("ctrl+w", e).as_deref(), Some("editor.close_tab"));
         assert_eq!(command("ctrl+h", e).as_deref(), Some("editor.replace"));
-        assert_eq!(command("alt+left", e).as_deref(), Some("nav.back"));
+        assert_eq!(command("alt+left", e).as_deref(), Some("subtab.prev"));
         // JetBrains' meanings are gone.
         assert_eq!(command("alt+f7", e), None);
         assert_eq!(command("ctrl+shift+a", None), None);
@@ -868,19 +888,65 @@ mod tests {
             .unwrap();
         assert_eq!(b.command.as_str(), "palette.open");
         assert_eq!(b.args, vec!["@".to_string()]);
-        // Ctrl+E is recent files in the editor only: the shell keeps it.
         let ctrl_e = ev(KeyCode::Char('e'), KeyModifiers::CONTROL);
-        assert_eq!(
-            km.lookup(&ctrl_e, Some("editor")).unwrap().command.as_str(),
-            "goto.file"
-        );
+        assert!(km.lookup(&ctrl_e, Some("editor")).is_none());
         assert!(km.lookup(&ctrl_e, Some("terminal")).is_none());
         assert_eq!(
-            km.lookup(&ev(KeyCode::F(2), KeyModifiers::NONE), None)
+            km.lookup(&ev(KeyCode::F(8), KeyModifiers::NONE), None)
                 .unwrap()
                 .command
                 .as_str(),
             "problems.next"
+        );
+    }
+
+    #[test]
+    fn shared_shortcuts_own_their_panes_and_allow_user_overrides() {
+        let mut km = Keymap::defaults();
+        let event = |key: &str| {
+            let chord = Chord::parse(key).unwrap();
+            ev(chord.code, chord.mods)
+        };
+        for scope in [
+            "calendar",
+            "todo",
+            "files",
+            "git",
+            "history",
+            "db",
+            "preview",
+            "browser",
+            "sessions",
+            "settings",
+            "mail",
+            "mailpanel",
+        ] {
+            for (key, command) in [
+                ("f5", "pane.key"),
+                ("alt+k", "keys.show"),
+                ("alt+s", "sync.now"),
+            ] {
+                assert_eq!(
+                    km.lookup(&event(key), Some(scope))
+                        .unwrap()
+                        .command
+                        .as_str(),
+                    command,
+                    "{scope} {key}"
+                );
+            }
+        }
+        for key in ["ctrl+shift+a", "ctrl+shift+n", "ctrl+shift+r", "alt+f12"] {
+            assert!(km.lookup(&event(key), None).is_none(), "{key}");
+        }
+        km.merge_toml("[[bind]]\nkey='f5'\nwhen='files'\ncommand='palette.open'")
+            .unwrap();
+        assert_eq!(
+            km.lookup(&ev(KeyCode::F(5), KeyModifiers::NONE), Some("files"))
+                .unwrap()
+                .command
+                .as_str(),
+            "palette.open"
         );
     }
 
@@ -910,9 +976,8 @@ mod tests {
                 KeyCode::Char('q'),
                 KeyModifiers::CONTROL | KeyModifiers::SHIFT,
                 Some("editor")
-            )
-            .as_deref(),
-            Some("app.quit")
+            ),
+            None
         );
         assert_eq!(
             cmd(KeyCode::Char('q'), KeyModifiers::ALT, Some("editor")).as_deref(),
@@ -943,7 +1008,7 @@ mod tests {
             Some("lsp.references")
         );
         assert_eq!(
-            cmd(KeyCode::F(2), KeyModifiers::SHIFT, None).as_deref(),
+            cmd(KeyCode::F(8), KeyModifiers::SHIFT, None).as_deref(),
             Some("problems.prev")
         );
     }
@@ -969,19 +1034,8 @@ mod tests {
             cmd(KeyCode::F(4), ctrl, None).as_deref(),
             Some("pane.close")
         );
-        assert_eq!(
-            cmd(KeyCode::Tab, ctrl, Some("editor")).as_deref(),
-            Some("editor.next_tab")
-        );
-        assert_eq!(
-            cmd(KeyCode::Tab, ctrl_shift, Some("editor")).as_deref(),
-            Some("editor.prev_tab")
-        );
-        assert_eq!(
-            cmd(KeyCode::BackTab, ctrl_shift, Some("editor")).as_deref(),
-            Some("editor.prev_tab"),
-            "a terminal reports Ctrl+Shift+Tab as BackTab"
-        );
+        assert_eq!(cmd(KeyCode::Tab, ctrl, Some("editor")), None);
+        assert_eq!(cmd(KeyCode::BackTab, ctrl_shift, Some("editor")), None);
         assert_eq!(cmd(KeyCode::Tab, ctrl, Some("terminal")), None);
     }
 
@@ -1003,7 +1057,7 @@ mod tests {
             "Ctrl+@ is NUL on some terminals"
         );
         assert_eq!(
-            cmd(KeyCode::F(6), KeyModifiers::SHIFT).as_deref(),
+            cmd(KeyCode::F(2), KeyModifiers::NONE).as_deref(),
             Some("lsp.rename")
         );
         assert_eq!(
@@ -1085,15 +1139,11 @@ mod tests {
             Some("tab.prev")
         );
         assert_eq!(
-            cmd(KeyCode::F(12), KeyModifiers::ALT).as_deref(),
+            cmd(KeyCode::Char('4'), KeyModifiers::ALT).as_deref(),
             Some("panel.toggle_terminal")
         );
         assert_eq!(
-            cmd(
-                KeyCode::Char('a'),
-                KeyModifiers::CONTROL | KeyModifiers::SHIFT
-            )
-            .as_deref(),
+            cmd(KeyCode::Char('a'), KeyModifiers::ALT).as_deref(),
             Some("palette.open")
         );
         assert_eq!(
@@ -1117,7 +1167,7 @@ mod tests {
             ("term.new", "Alt+Shift+T"),
             ("ssh.connect", "Alt+Shift+C"),
             ("agent.new_chat", "Alt+Shift+A"),
-            ("project.replace", "Ctrl+Shift+R"),
+            ("project.replace", "Alt+Shift+R"),
             ("git.commit", "Ctrl+K"),
             ("git.push", "Ctrl+Shift+K"),
             ("pane.zoom", "Alt+Z"),
@@ -1204,7 +1254,6 @@ mod tests {
             ("alt+shift+t", "term.new"),
             ("alt+shift+c", "ssh.connect"),
             ("alt+shift+a", "agent.new_chat"),
-            ("ctrl+shift+r", "project.replace"),
             ("alt+shift+r", "project.replace"),
             ("ctrl+k", "git.commit --prompt"),
             ("ctrl+shift+k", "git.push --confirm"),
@@ -1352,7 +1401,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(command(&km, "alt+k", "git").as_deref(), Some("git.push"));
+        assert_eq!(command(&km, "alt+k", "git").as_deref(), Some("keys.show"));
         assert_eq!(
             command(&km, "ctrl+shift+k", "git").as_deref(),
             Some("git.push")

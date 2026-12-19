@@ -58,6 +58,469 @@ fn inherited_server_directory_is_never_touched() {
     );
 }
 
+#[cfg(target_os = "linux")]
+fn wait_for_draft(home: &std::path::Path, app: &App, min_bytes: u64) -> std::path::PathBuf {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(file) = fs::read_dir(home.join("data/drafts"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|f| f.path())
+            .find(|p| {
+                p.extension().is_some_and(|ext| ext == "sealed")
+                    && p.metadata().is_ok_and(|m| m.len() >= min_bytes)
+            })
+        {
+            return file;
+        }
+        assert!(Instant::now() < deadline, "{}", app.contents());
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "saves an untitled tab then recovers two others after a forced exit"]
+fn untitled_tabs_save_and_recover_as_separate_new_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = scratch_dir("untitled-project");
+    let home = scratch_dir("untitled-home");
+    let key = home.join("draft.key");
+    fs::write(&key, [77; 32]).unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let start = || {
+        App::start_args(
+            &project,
+            &home,
+            &["--session", "Notes"],
+            &[("ROBOTOU_DRAFT_KEY_FILE", &key)],
+        )
+    };
+    fs::write(project.join("start.txt"), "start-here").unwrap();
+    let mut first = start();
+    first.wait_for("start.txt");
+    first.send(b"\x1bn");
+    first.wait_for("Search everywhere");
+    first.send(b"start");
+    first.wait_gone("loading");
+    first.send(b"\r");
+    first.wait_for("start-here");
+    first.send(b"\x1bt");
+    first.send(b"first-save\x13");
+    first.wait_for("save-new");
+    let initial = wait_for_draft(&home, &first, 1);
+    first.send(b"my notes.txt\r");
+    first.wait_for("Create this file in the workspace root?");
+    let saved = project.join("my notes.txt");
+    assert!(!saved.exists());
+    first.send(b"y");
+    // The transient status can be hidden on narrow screens. Check the durable result.
+    let deadline = Instant::now() + TIMEOUT;
+    while initial.exists() {
+        assert!(Instant::now() < deadline, "{}", first.contents());
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(fs::read_to_string(&saved).unwrap(), "first-save");
+    first.send(b"-again\x13");
+    let deadline = Instant::now() + TIMEOUT;
+    while fs::read_to_string(&saved).unwrap() != "first-save-again" {
+        assert!(Instant::now() < deadline, "{}", first.contents());
+        thread::sleep(Duration::from_millis(50));
+    }
+    first.send(b"\x1bt");
+    first.send(b"\x1b[200~private-one\x1b[201~");
+    first.wait_for("private-one");
+    let packet = wait_for_draft(&home, &first, 1);
+    let first_size = fs::metadata(&packet).unwrap().len();
+    first.send(b"\x1bt");
+    first.send(b"\x1b[200~private-two\x1b[201~");
+    first.wait_for("private-two");
+    wait_for_draft(&home, &first, first_size + 1);
+    first.kill_display();
+    assert!(!String::from_utf8_lossy(&fs::read(&packet).unwrap()).contains("private-"));
+    assert!(!fs::read_to_string(home.join("data/sessions/Notes.json"))
+        .unwrap()
+        .contains("private-"));
+    let taken = project.join("untitled-1.recovered");
+    fs::write(&taken, "existing").unwrap();
+    let mut second = start();
+    second.wait_for("Saved editor drafts");
+    second.send(b"\x1ba");
+    second.send(b"session recover\r");
+    second.wait_for("Untitled #1");
+    second.wait_for("Untitled #2");
+    second.send(b"y");
+    second.wait_for("private-two");
+    let one = project.join("untitled-1.recovered-2");
+    let two = project.join("untitled-2.recovered");
+    assert!(!one.exists() && !two.exists());
+    second.send(b"!\x13");
+    second.send(b"\x1ba");
+    second.send(b"subtab prev\r");
+    second.wait_for("private-one");
+    second.send(b"!\x13");
+    second.quit();
+    assert!(second.wait_exit());
+    assert_eq!(fs::read_to_string(one).unwrap(), "private-one!");
+    assert_eq!(fs::read_to_string(two).unwrap(), "private-two!");
+    assert_eq!(fs::read_to_string(taken).unwrap(), "existing");
+    assert!(!packet.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "kills a real editor and recovers its encrypted checkpoint in a new process"]
+fn draft_checkpoint_survives_process_loss_without_overwriting_the_original() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = scratch_dir("draft-project");
+    let home = scratch_dir("draft-home");
+    let path = project.join("notes.txt");
+    let key = home.join("draft.key");
+    fs::write(&key, [42; 32]).unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&path, "original-body\n").unwrap();
+    let start = || {
+        App::start_args(
+            &project,
+            &home,
+            &["--session", "Drafts"],
+            &[("ROBOTOU_DRAFT_KEY_FILE", &key)],
+        )
+    };
+    let mut first = start();
+    first.wait_for("notes.txt");
+    first.send(b"\x1bn");
+    first.wait_for("Search everywhere");
+    first.send(b"notes");
+    first.wait_gone("loading");
+    first.send(b"\r");
+    first.wait_for("original-body");
+    first.send(b"\x1b[200~kept-\x1b[201~");
+    first.wait_for("kept-original-body");
+    let checkpoint = wait_for_draft(&home, &first, 1);
+    first.kill_display();
+    let packet = fs::read(&checkpoint).unwrap();
+    assert!(!String::from_utf8_lossy(&packet).contains("kept-original-body"));
+    assert!(!fs::read_to_string(home.join("data/sessions/Drafts.json"))
+        .unwrap()
+        .contains("kept-original-body"));
+    fs::write(&path, "changed-elsewhere\n").unwrap();
+    // A different key must neither open the draft nor allow a clean exit to erase it.
+    fs::write(&key, [43; 32]).unwrap();
+    let mut wrong = start();
+    wrong.wait_for("Saved editor drafts");
+    wrong.send(b"\x1ba");
+    wrong.send(b"session recover\r");
+    wrong.wait_for("Cannot unlock drafts");
+    wrong.quit();
+    assert!(wrong.wait_exit());
+    assert_eq!(fs::read(&checkpoint).unwrap(), packet);
+    fs::write(&key, [42; 32]).unwrap();
+    let mut second = start();
+    second.wait_for("Saved editor drafts");
+    second.send(b"\x1ba");
+    second.send(b"session recover\r");
+    second.wait_for("Open as unsaved copies");
+    second.send(b"\x1b");
+    assert_eq!(fs::read(&checkpoint).unwrap(), packet);
+    // The first proposed path is taken while the review is open. A stale Yes
+    // cannot silently change the destination or accept a different snapshot.
+    second.send(b"\x1ba");
+    second.send(b"session recover\r");
+    second.wait_for("Open as unsaved copies");
+    let copy = project.join("notes.txt.recovered");
+    fs::write(&copy, "reserved").unwrap();
+    second.send(b"y");
+    second.wait_for("Drafts or destinations changed");
+    assert_eq!(fs::read(&checkpoint).unwrap(), packet);
+    second.send(b"\x1ba");
+    second.send(b"session recover\r");
+    second.wait_for("Open as unsaved copies");
+    second.send(b"y");
+    second.wait_for("kept-original-body");
+    let dest = project.join("notes.txt.recovered-2");
+    assert!(!dest.exists());
+    second.send(b"again-\x13");
+    let deadline = Instant::now() + TIMEOUT;
+    while !dest.exists() {
+        assert!(Instant::now() < deadline, "{}", second.contents());
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        fs::read_to_string(dest).unwrap(),
+        "kept-again-original-body\n"
+    );
+    assert_eq!(fs::read_to_string(copy).unwrap(), "reserved");
+    assert_eq!(fs::read_to_string(path).unwrap(), "changed-elsewhere\n");
+    second.quit();
+    assert!(second.wait_exit());
+    assert!(!checkpoint.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "exercises live and CLI renames, forks, and deletion with an encrypted draft"]
+fn session_identity_follows_renames_but_not_save_as_or_reused_names() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = scratch_dir("identity-project");
+    let home = scratch_dir("identity-home");
+    let key = home.join("draft.key");
+    fs::write(&key, [31; 32]).unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(project.join("sample.txt"), "sample-text").unwrap();
+    let start =
+        |args: &[&str]| App::start_args(&project, &home, args, &[("ROBOTOU_DRAFT_KEY_FILE", &key)]);
+    let cli = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_robotou"))
+            .env("ROBOTOU_HOME", &home)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    let file = |name: &str| home.join(format!("data/sessions/{name}.json"));
+    let id = |name: &str| {
+        robotou_core::session::load_session(&file(name))
+            .unwrap()
+            .session_id
+            .unwrap()
+    };
+    let mut first = start(&["--session", "From"]);
+    first.wait_for("sample.txt");
+    let original = id("From");
+    first.send(b"\x1bn");
+    first.wait_for("Search everywhere");
+    first.send(b"sample");
+    first.wait_gone("loading");
+    first.send(b"\r");
+    first.wait_for("sample-text");
+    first.send(b"\x1b[200~unsaved-\x1b[201~");
+    first.wait_for("unsaved-sample-text");
+    let checkpoint = wait_for_draft(&home, &first, 1);
+    first.send(b"\x1ba");
+    first.send(b"session rename From Work\r");
+    first.wait_for("◆ Work");
+    first.send(b"\x1ba");
+    first.send(b"session save\r");
+    first.wait_for("session saved: Work");
+    assert_eq!(id("Work"), original);
+    first.kill_display();
+    cli(&["session", "rename", "Work", "Renamed"]);
+    let mut reopened = start(&["--session", "renamed", "--fresh"]);
+    reopened.wait_for("Saved editor drafts");
+    reopened.send(b"\x1ba");
+    reopened.send(b"session recover\r");
+    reopened.wait_for("Open as unsaved copies");
+    reopened.send(b"\x1b");
+    reopened.send(b"\x1ba");
+    reopened.send(b"session save Fork\r");
+    reopened.wait_for("◆ Fork");
+    assert_ne!(id("Fork"), original);
+    reopened.send(b"\x1ba");
+    reopened.send(b"session recover\r");
+    reopened.wait_for("No pending editor drafts");
+    reopened.quit();
+    assert!(reopened.wait_exit());
+    assert_eq!(id("Renamed"), original);
+    fs::copy(file("Renamed"), file("Clone")).unwrap();
+    let mut clone = start(&["--session", "Clone"]);
+    clone.wait_for("◆ Clone");
+    assert_eq!(id("Clone"), original);
+    // The restored caret can hide the corner notification. Read the durable
+    // notice history and check that recovery itself refuses the duplicate.
+    clone.send(b"\x1ba");
+    clone.send(b"session recover\r");
+    clone.send(b"\x1ba");
+    clone.send(b"messages\r");
+    clone.wait_for("Duplicate session ID");
+    clone.quit();
+    assert!(clone.wait_exit());
+    cli(&["session", "delete", "Clone"]);
+    cli(&["session", "delete", "Renamed"]);
+    let mut new = start(&["--session", "Renamed"]);
+    new.wait_for("◆ Renamed");
+    assert_ne!(id("Renamed"), original);
+    new.send(b"\x1ba");
+    new.send(b"session recover\r");
+    new.wait_for("No pending editor drafts");
+    new.quit();
+    assert!(new.wait_exit());
+    assert!(
+        checkpoint.exists(),
+        "unreviewed checkpoint must not be silently erased"
+    );
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+#[ignore = "starts a resident owner and reconnects from separate pseudo terminals"]
+fn resident_display_resumes_unsaved_text_after_detach_and_client_loss() {
+    let project = scratch_dir("resident-project");
+    let home = scratch_dir("resident-home");
+    let path = project.join("notes.txt");
+    fs::write(&path, "base-text\n").unwrap();
+    let start = |args: &[&str]| App::start_args(&project, &home, args, &[]);
+    let status = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_robotou"))
+            .arg("--resident-status")
+            .env("ROBOTOU_HOME", &home)
+            .output()
+            .unwrap()
+    };
+    let mut first = start(&["--resident", "--session", "Resident", "--fresh"]);
+    first.wait_for("notes.txt");
+    assert!(String::from_utf8_lossy(&status().stdout).contains("attached"));
+    let mut duplicate_owner = start(&["--resident", "--session", "Other", "--fresh"]);
+    assert!(!duplicate_owner.wait_exit());
+    assert!(!home.join("data/sessions/Other.json").exists());
+    let mut duplicate = start(&["--resume"]);
+    assert!(
+        !duplicate.wait_exit(),
+        "an attached client cannot be displaced"
+    );
+    first.send(b"\x1bn");
+    first.wait_for("Search everywhere");
+    first.send(b"notes");
+    first.wait_gone("loading");
+    first.send(b"\r");
+    first.wait_for("base-text");
+    first.send(b"draft-");
+    first.wait_for("draft-base-text");
+    first.send(b"\x1b\x04"); // Ctrl+Alt+D
+    assert!(first.wait_exit(), "{}", first.contents());
+    assert!(String::from_utf8_lossy(&status().stdout).contains("detached"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "base-text\n");
+    let session = fs::read_to_string(home.join("data/sessions/Resident.json")).unwrap();
+    assert!(
+        !session.contains("draft-base-text"),
+        "the editor draft belongs in memory"
+    );
+    let mut second = start(&["--resume"]);
+    second.wait_for("draft-base-text");
+    second.send(b"again-");
+    second.wait_for("draft-again-base-text");
+    second.kill_display();
+    let deadline = Instant::now() + TIMEOUT;
+    while !String::from_utf8_lossy(&status().stdout).contains("detached") {
+        assert!(
+            Instant::now() < deadline,
+            "owner did not survive client loss"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let mut third = start(&["--resume"]);
+    third.wait_for("draft-again-base-text");
+    third.send(b"\x13");
+    let deadline = Instant::now() + TIMEOUT;
+    while fs::read_to_string(&path).unwrap() != "draft-again-base-text\n" {
+        assert!(Instant::now() < deadline, "{}", third.contents());
+        thread::sleep(Duration::from_millis(50));
+    }
+    third.quit();
+    assert!(third.wait_exit());
+    assert!(!status().status.success());
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+#[ignore = "reconnects a multi-workspace owner after a routed launch"]
+fn resident_keeps_the_active_slot_and_refuses_hidden_routing() {
+    let project = scratch_dir("resident-original");
+    let other = scratch_dir("resident-second");
+    let home = scratch_dir("resident-routing");
+    fs::write(project.join("first.txt"), "original").unwrap();
+    fs::write(other.join("second.txt"), "different").unwrap();
+    let mut first = App::start_args(
+        &project,
+        &home,
+        &["--resident", "--session", "First"],
+        &[("ROBOTOU_SINGLE_INSTANCE", std::path::Path::new("1"))],
+    );
+    let route = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_robotou"))
+            .current_dir(&other)
+            .env("ROBOTOU_HOME", &home)
+            .env("ROBOTOU_SINGLE_INSTANCE", "1")
+            .env("ROBOTOU_SERVER_DIR", home.join("run"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    first.wait_for("first.txt");
+    assert!(route(&["--session", "Second"]).status.success());
+    first.wait_for("second.txt");
+    first.send(b"\x1b\x04");
+    assert!(first.wait_exit());
+    assert!(!route(&["--session", "First"]).status.success());
+    let status = route(&["--resident-status"]);
+    assert!(String::from_utf8_lossy(&status.stdout).contains("detached · 2 session(s)"));
+    let mut second = App::start_args(&other, &home, &["--resume"], &[]);
+    second.wait_for("second.txt");
+    second.send(b"\x1bq");
+    second.wait_for("Close session Second?");
+    second.send(b"y");
+    second.wait_for("first.txt");
+    second.quit();
+    assert!(second.wait_exit());
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+#[ignore = "starts the instance owner and routes a second launch in a pseudo terminal"]
+fn instance_routes_a_new_folder_and_returns_to_the_unsaved_editor() {
+    let first = scratch_dir("owner-project");
+    let second = scratch_dir("other-project");
+    let home = scratch_dir("instance-home");
+    fs::write(first.join("here.txt"), "owner-content\n").unwrap();
+    fs::write(second.join("elsewhere.txt"), "other-content\n").unwrap();
+    let mut owner = App::start_with(
+        &first,
+        &home,
+        "Owner",
+        true,
+        &[("ROBOTOU_SINGLE_INSTANCE", std::path::Path::new("1"))],
+    );
+    owner.wait_for("here.txt");
+    owner.send(b"\x1bn");
+    owner.wait_for("Search everywhere");
+    owner.send(b"here");
+    owner.wait_gone("loading");
+    owner.send(b"\r");
+    owner.wait_for("owner-content");
+    owner.send(b"draft-");
+    owner.wait_for("draft-owner-content");
+    let route = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_robotou"))
+            .args(args)
+            .current_dir(&second)
+            .env("ROBOTOU_HOME", &home)
+            .env("ROBOTOU_SERVER_DIR", home.join("run"))
+            .env("ROBOTOU_SINGLE_INSTANCE", "1")
+            .output()
+            .unwrap()
+    };
+    let response = route(&["--session", "Other"]);
+    assert!(response.status.success(), "{response:?}");
+    owner.wait_for("elsewhere.txt");
+    owner.wait_gone("draft-owner-content");
+    assert!(!route(&["--session", "OWNER", "--fresh"]).status.success());
+    owner.send(b"\x1bq");
+    owner.wait_for("Close session Other?");
+    owner.send(b"y");
+    owner.wait_for("draft-owner-content");
+    owner.quit();
+    assert!(owner.wait_exit());
+    assert_eq!(
+        fs::read_to_string(first.join("here.txt")).unwrap(),
+        "owner-content\n"
+    );
+}
+
 #[test]
 #[ignore = "starts the binary in a pseudo terminal; run explicitly"]
 fn open_edit_save_and_quit() {
@@ -515,8 +978,8 @@ fn a_terminal_opens_where_no_server_can_run_apart() {
     let mut app = App::start_with(&project, &home, &session, true, &env);
     app.wait_for("end with robotou");
     app.wait_for("there.txt");
-    // Alt+F12: the terminal. What is typed before the shell reads is kept for it.
-    app.send(b"\x1b[24;3~");
+    // Alt+4: the terminal. What is typed before the shell reads is kept for it.
+    app.send(b"\x1b4");
     app.wait_for(" terminal ");
     app.send(b"echo made > made.txt\r");
     let made = project.join("made.txt");
@@ -569,7 +1032,7 @@ claude() { printf 'printed-result\n'; }
         ("HOME", &*home),
     ];
     let mut app = App::start_with(&project, &home, "agent", true, &env);
-    app.send(b"\x1b[24;3~");
+    app.send(b"\x1b4");
     app.wait_for("fixture$");
     app.send(b"claude -p hello\r");
     app.wait_for("printed-result");
@@ -647,8 +1110,8 @@ fn a_copy_from_a_program_in_the_terminal_reaches_the_clipboard() {
     let env = [("DISPLAY", none), ("WAYLAND_DISPLAY", none)];
     let mut app = App::start_with(&project, &home, &session, true, &env);
     app.wait_for("copy.txt");
-    // Alt+F12: the terminal.
-    app.send(b"\x1b[24;3~");
+    // Alt+4: the terminal.
+    app.send(b"\x1b4");
     app.wait_for(" terminal ");
     if cfg!(windows) {
         app.send(b"type copy.txt\r");

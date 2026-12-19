@@ -722,7 +722,7 @@ impl App {
                 state.selected = 1 - (state.selected % 2);
                 self.mode = Mode::Metrics(state);
             }
-            KeyCode::Char('r') => {
+            KeyCode::F(5) => {
                 self.refresh_host_metrics();
                 self.mode = Mode::Metrics(MetricsCardState {
                     selected: 0,

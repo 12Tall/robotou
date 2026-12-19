@@ -2533,7 +2533,7 @@ impl Pane for SqlPane {
                 ("Enter", "open in a console"),
                 ("→/←", "expand/collapse"),
                 ("n", "new connection"),
-                ("r", "refresh"),
+                ("F5", "refresh"),
                 ("Delete", "remove"),
             ]
             .into_iter()

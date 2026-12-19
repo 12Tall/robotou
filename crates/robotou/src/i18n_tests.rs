@@ -1,4 +1,4 @@
-//! Every piece of robotou's chrome has a Chinese and a Japanese translation: command titles,
+//! Every piece of robotou's chrome has a Simplified Chinese translation: command titles,
 //! hints, menus, mode names and keys, and every literal the code passes to `tr`/`trf`/`t!`.
 
 use std::collections::BTreeSet;
@@ -280,11 +280,11 @@ fn string_literal(text: &str) -> Option<String> {
 }
 
 #[test]
-fn every_piece_of_chrome_is_translated_into_chinese_and_japanese() {
+fn every_piece_of_chrome_is_translated_into_chinese() {
     let chrome = chrome();
     assert!(chrome.len() > 200, "the chrome was found: {}", chrome.len());
     let mut missing = Vec::new();
-    for lang in [Lang::ZhCn, Lang::Ja] {
+    for &lang in &Lang::ALL[1..] {
         for text in &chrome {
             if !catalog(lang).contains_key(text.as_str()) {
                 missing.push(format!("{}\t{text:?}", lang.code()));
@@ -325,7 +325,7 @@ fn every_web_mail_key_is_translated_with_the_same_placeholders() {
         keys.len(),
         "Web Mail keys must not be duplicated"
     );
-    for lang in [Lang::ZhCn, Lang::Ja] {
+    for &lang in &Lang::ALL[1..] {
         let catalog = catalog(lang);
         for key in keys {
             let translated = catalog
@@ -367,11 +367,9 @@ fn the_screen_is_shown_in_the_chosen_language() {
         let screen = crate::tests::screen(&mut app);
         assert!(screen.contains("欢迎使用 robotou"), "{screen}");
         assert!(screen.contains("工作"), "the mode badge: {screen}");
-    });
-    with_lang(Lang::Ja, || {
         app.execute("palette.open", Vec::new()).unwrap();
         let screen = crate::tests::screen(&mut app);
-        assert!(screen.contains("アクション"), "{screen}");
+        assert!(screen.contains("操作"), "{screen}");
     });
     // Typed command words stay English in every language.
     with_lang(Lang::ZhCn, || {
@@ -395,10 +393,8 @@ fn messages_and_pane_text_are_shown_in_the_chosen_language() {
         app.run_cmdline("frobnicate");
         let screen = crate::tests::screen(&mut app);
         assert!(screen.contains("未知的命令：frobnicate"), "{screen}");
-    });
-    with_lang(Lang::Ja, || {
         let problems = crate::panes::make_pane(&PaneKind::Problems, &Value::Null);
-        assert_eq!(problems.title(), "問題（エラー 0 件、警告 0 件）");
+        assert_eq!(problems.title(), "问题（0 个错误，0 个警告）");
     });
     // English stays as the code writes it.
     assert_eq!(
@@ -415,13 +411,7 @@ fn the_pane_crates_speak_the_chosen_language() {
     with_lang(Lang::ZhCn, || {
         assert_eq!(robotou_otp::UriError::NoSecret.to_string(), "没有密钥");
         assert_eq!(robotou_git::relative_time(0, 7_200), "2 小时前");
-    });
-    with_lang(Lang::Ja, || {
-        assert_eq!(
-            robotou_otp::UriError::NoSecret.to_string(),
-            "シークレットがありません"
-        );
-        assert_eq!(robotou_git::relative_time(0, 30), "たった今");
+        assert_eq!(robotou_git::relative_time(0, 30), "刚刚");
     });
     // A reason made in English stays English inside a translated message.
     with_lang(Lang::ZhCn, || {

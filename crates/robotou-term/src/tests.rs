@@ -3008,6 +3008,68 @@ fn closing_during_attachment_waits_until_the_killed_name_is_gone_before_reopenin
 
 #[cfg(unix)]
 #[test]
+fn closing_a_live_host_tab_then_reusing_its_name_starts_fresh() {
+    let run = tempfile::tempdir().unwrap();
+    let place = robotou_server::Place::at(run.path().join("run"));
+    let (ready, started) = std::sync::mpsc::channel();
+    let at = place.clone();
+    let server = std::thread::spawn(move || {
+        robotou_server::daemon::serve(&at, Duration::from_secs(60), move || {
+            ready.send(()).unwrap();
+        })
+    });
+    started.recv_timeout(Duration::from_secs(3)).unwrap();
+    let client = robotou_server::Client::connect(&place).unwrap();
+    let dial = client.clone();
+    let mut pane = TerminalPane::new(run.path().into());
+    pane.remote = true;
+    pane.set_host_dialer(std::sync::Arc::new(move || Ok(dial.clone())));
+    let open = |pane: &mut TerminalPane| {
+        pane.open_command(
+            "dev (remote) 2",
+            crate::session::HOST_PROGRAM,
+            &[
+                "host-test-2".into(),
+                run.path().to_string_lossy().into_owned(),
+            ],
+            true,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    };
+    open(&mut pane);
+    let mut ctx = Ctx::new();
+    for keyboard in [true, false] {
+        pane.sessions[0]
+            .write(b"RT_TAB_MARK=old; echo prev-$RT_TAB_MARK\r")
+            .unwrap();
+        wait_session(&pane.sessions[0], "old shell", |t| t.contains("prev-old"));
+        if keyboard {
+            pane.handle_event(&PaneEvent::CloseSubTab, &mut ctx);
+        } else {
+            pane.run_command("term.close", &[], &mut ctx);
+        }
+        assert!(pane.sessions.is_empty());
+        // Reopen immediately: do not give the asynchronous kill a head start.
+        open(&mut pane);
+        pane.sessions[0]
+            .write(b"echo next-${RT_TAB_MARK:-fresh}\r")
+            .unwrap();
+        wait_session(&pane.sessions[0], "new shell", |t| {
+            t.contains("next-old") || t.contains("next-fresh")
+        });
+        let screen = session_text(&pane.sessions[0]);
+        assert!(
+            screen.contains("next-fresh") && !screen.contains("prev-old"),
+            "{screen}"
+        );
+    }
+    client.stop().unwrap();
+    server.join().unwrap().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn reopening_after_end_gets_a_new_live_shell() {
     let run = tempfile::tempdir().unwrap();
     let place = robotou_server::Place::at(run.path().join("run"));
@@ -3139,7 +3201,7 @@ fn a_host_session_is_shown_through_the_server_and_kept_when_hidden() {
     }
     wait_session(&session, "the command's output", |t| t.contains(want));
 
-    // Hidden (the sub-tab closed, or the connection dropped): the host keeps it.
+    // Hidden (the workspace detached, or the connection dropped): the host keeps it.
     drop(session);
     let client = robotou_server::Client::connect(&place).unwrap();
     let since = Instant::now();

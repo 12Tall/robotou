@@ -2909,14 +2909,13 @@ fn kept_bash_hook_toggled_promptvars_keeps_literal_prompt_geometry() {
         return;
     }
     let server = TestServer::start();
-    let home = tempfile::tempdir().unwrap();
-    let robotou_home = tempfile::tempdir().unwrap();
+    let mut homes = ShellHomes::new();
     std::fs::write(
-        home.path().join(".bashrc"),
-        "PS0='KEPT-PS0'\nPS1='KEPT $(printf visible)> '\nPROMPT_COMMAND=('shopt -u promptvars' ':')\n",
+        homes.home().join(".bashrc"),
+        "PS0='KEPT-PS0'\nPS1='KEPT $(printf visible)> '\nPROMPT_COMMAND=('shopt -u promptvars' ':')\ntrap ': > \"$HOME/exit-complete\"' EXIT\n",
     )
     .unwrap();
-    let environment = isolated_bash_environment(home.path(), robotou_home.path());
+    let environment = isolated_bash_environment(homes.home(), homes.robotou_home());
     let attached = attach_with_test_deadline(
         &server,
         "promptvars-off",
@@ -2962,6 +2961,16 @@ fn kept_bash_hook_toggled_promptvars_keeps_literal_prompt_geometry() {
     );
     assert!(!String::from_utf8_lossy(&ordinary).contains("__robotou"));
     attached.input(b"exit\r").unwrap();
+    // Sending `exit` only queues input. Bash can still write history until it exits.
+    homes
+        .confirm_exit(Instant::now() + Duration::from_secs(10), |wait| {
+            attached.next_timeout(wait)
+        })
+        .expect("promptvars shell did not report exit before home teardown");
+    assert!(
+        homes.home().join("exit-complete").is_file(),
+        "Bash still needs its home at teardown"
+    );
 }
 
 #[cfg(unix)]

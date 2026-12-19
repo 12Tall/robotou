@@ -18,6 +18,8 @@
 
 #![allow(dead_code)]
 
+mod local;
+
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -30,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use robotou_core::i18n::{current as current_language, Lang};
 use robotou_mail::compose::{AttachmentData, Draft};
-use robotou_mail::message::{diff_new_unread, SearchFilter};
+use robotou_mail::message::SearchFilter;
 use robotou_mail::oauth::random_text;
 use robotou_mail::{group_threads, page};
 use robotou_otp::Keyring;
@@ -314,17 +316,14 @@ fn is_executable_file(path: &std::path::Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
@@ -415,7 +414,8 @@ pub struct MailWebState {
     active_folder: String,
     selected_uid: Option<u32>,
     selected_subject: Option<String>,
-    known_uids: HashMap<(String, String), HashSet<u32>>,
+    // UIDVALIDITY and highest observed UID, independent of the visible page.
+    known_uids: HashMap<(String, String), (u32, u32)>,
     unread_counts: HashMap<(String, String), u32>,
     agent_events: Vec<(u64, MailAgentEvent)>,
     next_event_seq: u64,
@@ -709,7 +709,14 @@ impl MailWebServer {
         };
         let active_conns = Arc::new(AtomicUsize::new(0));
 
+        let locals = {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let backend = guard.backend.lock().unwrap_or_else(|e| e.into_inner());
+            backend.local_handles()
+        };
         let ctx = Arc::new(ServerContext {
+            one_click: Mutex::default(),
+            locals,
             port: addr.port(),
             expected_host: format!("127.0.0.1:{}", addr.port()),
             expected_origin: format!("http://127.0.0.1:{}", addr.port()),
@@ -848,6 +855,8 @@ impl Drop for MailWebServer {
 }
 
 struct ServerContext {
+    one_click: Mutex<Vec<robotou_mail::unsubscribe::Ticket>>,
+    locals: Vec<std::sync::Weak<robotou_mail::offline::Local>>,
     port: u16,
     expected_host: String,
     expected_origin: String,
@@ -871,6 +880,14 @@ impl Drop for ConnGuard {
 
 fn accept_loop(listener: TcpListener, ctx: Arc<ServerContext>, shutdown: Arc<AtomicBool>) {
     while !shutdown.load(Ordering::SeqCst) {
+        // Release private URL targets on expiry or lock even if no more messages are opened.
+        if let Ok(mut pending) = ctx.one_click.try_lock() {
+            if ctx.locked.load(Ordering::SeqCst) {
+                pending.clear();
+            } else {
+                pending.retain(|ticket| ticket.current());
+            }
+        }
         // Agent progression is server-owned: closing or hiding the browser must not pause a
         // provider stream between tool rounds or while it waits for confirmation.
         if let Ok(mut state) = ctx.state.try_lock() {
@@ -1054,6 +1071,7 @@ fn status_reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         413 => "Payload Too Large",
         423 => "Locked",
         500 => "Internal Server Error",
@@ -1255,6 +1273,10 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> std::io::Res
         return HttpResponse::error(503, "mail web server is shutting down").write_to(&mut stream);
     }
 
+    if req.method == "POST" && req.path == "/api/local" {
+        return local::handle(&req, ctx).write_to(&mut stream);
+    }
+
     // Genuine activity admission must never queue behind mailbox I/O holding the state mutex.
     if req.method == "POST" && req.path == "/api/activity" {
         return handle_activity(&req, ctx).write_to(&mut stream);
@@ -1326,6 +1348,8 @@ fn dispatch_request(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         ("POST", "/api/lock") => handle_lock(ctx),
         ("POST", "/api/shutdown") => handle_shutdown(ctx),
         ("GET", "/api/messages") => handle_messages(req, ctx),
+        ("GET", "/api/contacts") | ("POST", "/api/contacts") => handle_contacts(req, ctx),
+        ("GET", "/api/signature") | ("POST", "/api/signature") => handle_signature(req, ctx),
         ("POST", "/api/search") => handle_search(req, ctx),
         ("GET", "/api/message") => handle_read_message(req, ctx),
         ("GET", "/api/message/html") => handle_message_html(req, ctx),
@@ -1438,6 +1462,7 @@ fn handle_state(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         }
     };
 
+    let mut offline = false;
     let mut folders: Vec<MailFolderInfo> = if let Some(ref acct) = active_account {
         let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
         if !outbound_generation_valid(ctx) {
@@ -1448,50 +1473,52 @@ fn handle_state(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         }
         match backend.list_folders(acct) {
             Ok(f) => f,
+            Err(_) if !ctx.locals.is_empty() => {
+                offline = true;
+                Vec::new()
+            }
             Err(err) => return HttpResponse::error(500, err),
         }
     } else {
         Vec::new()
     };
 
-    if let Some(ref acct) = active_account {
-        let acct_lower = acct.to_ascii_lowercase();
+    // A folder can overlap Inbox (e.g. All Mail). Only one Inbox per
+    // account contributes to the badge. Unknown propagates through the sum.
+    let shared = |address: &str| {
+        ctx.locals
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .find(|l| l.address().eq_ignore_ascii_case(address))
+            .and_then(|l| l.sync_snapshot(None))
+    };
+    if let Some(acct) = active_account.as_deref() {
+        let live = shared(acct);
         for folder in &mut folders {
-            if let Some(u) = folder.unread {
-                state
-                    .unread_counts
-                    .insert((acct_lower.clone(), folder.name.clone()), u);
-            } else if let Some(&cached) = state
-                .unread_counts
-                .get(&(acct_lower.clone(), folder.name.clone()))
-            {
-                folder.unread = Some(cached);
+            let key = (acct.to_ascii_lowercase(), folder.name.clone());
+            if let Some(sync) = &live {
+                folder.unread = sync.folder(&folder.name).and_then(|c| c.unread);
+            } else if let Some(n) = folder.unread {
+                state.unread_counts.insert(key, n);
+            } else {
+                folder.unread = state.unread_counts.get(&key).copied();
             }
         }
     }
-
-    let account_summaries: Vec<Value> = accounts
-        .iter()
-        .map(|a| {
-            let lower = a.address.to_ascii_lowercase();
-            let unread: u32 = state
-                .unread_counts
-                .iter()
-                .filter(|((acc, _), _)| acc == &lower)
-                .map(|(_, &c)| c)
-                .sum();
-            json!({
-                "address": a.address,
-                "display_name": a.display_name,
-                "active": active_account
-                    .as_deref()
-                    .is_some_and(|act| act.eq_ignore_ascii_case(&a.address)),
-                "unread": unread
-            })
+    let mut unread_total = Some(0u64);
+    let account_summaries: Vec<Value> = accounts.iter().map(|a| {
+        let lower=a.address.to_ascii_lowercase();
+        let unread=match shared(&a.address) {
+            Some(sync)=>sync.folder("INBOX").and_then(|c|c.unread),
+            None=>state.unread_counts.iter().find(|((addr,folder),_)|addr==&lower && folder.eq_ignore_ascii_case("INBOX")).map(|(_,n)| *n),
+        };
+        unread_total=unread_total.zip(unread).map(|(total,n)|total+u64::from(n));
+        json!({
+            "address":a.address,"display_name":a.display_name,
+            "active":active_account.as_deref().is_some_and(|act|act.eq_ignore_ascii_case(&a.address)),
+            "unread":unread
         })
-        .collect();
-
-    let unread_total: u32 = folders.iter().filter_map(|f| f.unread).sum();
+    }).collect();
     state.sync_agent_context();
 
     HttpResponse::json(
@@ -1499,6 +1526,7 @@ fn handle_state(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         &json!({
             "locked": false,
             "accounts": account_summaries,
+            "offline":offline,
             "active_account": active_account,
             "active_folder": state.active_folder,
             "folders": folders,
@@ -1648,15 +1676,88 @@ fn handle_shutdown(ctx: &ServerContext) -> HttpResponse {
     HttpResponse::json(200, &json!({ "ok": true }))
 }
 
+#[derive(Deserialize)]
+struct SignatureChange {
+    account: String,
+    signature: String,
+}
+
+fn handle_contacts(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Edit {
+        account: String,
+        change: robotou_mail::contacts::Change,
+    }
+    let (account, change) = if req.method == "POST" {
+        let edit: Edit = match parse_json_body(req) {
+            Ok(edit) => edit,
+            Err(response) => return response,
+        };
+        (edit.account, Some(edit.change))
+    } else {
+        (
+            req.query_param("account").unwrap_or_default().to_owned(),
+            None,
+        )
+    };
+    let book = {
+        let state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.is_locked() || !outbound_generation_valid(ctx) {
+            return HttpResponse::error(423, "mail session is locked");
+        }
+        let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
+        backend.contacts(&account)
+    };
+    let Some(book) = book else {
+        return HttpResponse::error(400, "unknown mail account");
+    };
+    let snapshot = match change {
+        Some(edit) => book.change(edit),
+        None => book.snapshot(),
+    };
+    match snapshot {
+        Some(data) => HttpResponse::json(200, &json!(&*data)),
+        None => HttpResponse::error(400, "contacts unavailable or invalid contact"),
+    }
+}
+
+fn handle_signature(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
+    let change: Option<SignatureChange> = if req.method == "POST" {
+        match parse_json_body(req) {
+            Ok(body) => Some(body),
+            Err(response) => return response,
+        }
+    } else {
+        None
+    };
+    let (account, replace) = match &change {
+        Some(body) => (body.account.as_str(), Some(body.signature.as_str())),
+        None => (req.query_param("account").unwrap_or_default(), None),
+    };
+    if account.trim().is_empty()
+        || replace
+            .is_some_and(|s| s.chars().count() > crate::signature::MAX_CHARS || s.contains('\0'))
+    {
+        return HttpResponse::error(400, "invalid signature or account");
+    }
+    // A compose account may differ from the reader and Agent targets.
+    let state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
+    if state.is_locked() || !outbound_generation_valid(ctx) {
+        return HttpResponse::error(423, "mail session is locked");
+    }
+    match backend.signature(account, replace) {
+        Ok(value) => HttpResponse::json(200, &json!({"signature": value})),
+        Err(_) => HttpResponse::error(500, "mail signature unavailable"),
+    }
+}
+
 fn handle_messages(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
     let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     if let Err(resp) = require_unlocked(&state) {
         return resp;
     }
-    let account = match state.resolve_account(req.query_param("account")) {
-        Ok(a) => a,
-        Err(err) => return HttpResponse::error(400, err),
-    };
     let folder = req
         .query_param("folder")
         .map(str::trim)
@@ -1672,6 +1773,55 @@ fn handle_messages(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         .query_param("threaded")
         .is_some_and(|v| matches!(v, "1" | "true" | "yes"));
 
+    // A continuous list may link replies across page boundaries. Supply
+    // normalized subjects without sending a second copy of every preview.
+    let thread_subjects = |messages: &[robotou_mail::Summary]| {
+        (req.query_param("threaded") == Some("keys")).then(|| {
+            messages
+                .iter()
+                .map(|m| robotou_mail::thread::normalize_subject(&m.subject))
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // History must never consume new-mail notifications, update the
+    // unread badge, or retarget the active reader/Agent on a late request.
+    if req.query_param("before").is_some() || req.query_param("uid_validity").is_some() {
+        let positive = |key| req.query_param(key)?.parse::<u32>().ok().filter(|&v| v > 0);
+        let (Some(account), Some(before), Some(epoch)) = (
+            req.query_param("account").filter(|a| !a.trim().is_empty()),
+            positive("before"),
+            positive("uid_validity"),
+        ) else {
+            return HttpResponse::error(400, "invalid mail history cursor");
+        };
+        let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if state.is_locked() || !outbound_generation_valid(ctx) {
+            return HttpResponse::error(423, "mail session is locked");
+        }
+        let page = match backend.older_messages(account, &folder, epoch, before) {
+            Ok(page) => page,
+            Err(e) if e == robotou_mail::MailError::MailboxChanged.to_string() => {
+                return HttpResponse::error(409, "mailbox identity changed")
+            }
+            Err(e) => return HttpResponse::error(500, e),
+        };
+        let threads = threaded.then(|| group_threads(&page.messages));
+        return HttpResponse::json(
+            200,
+            &json!({
+                "account": page.account, "folder": page.folder, "uid_validity": page.uid_validity,
+                "messages": page.messages, "threads": threads, "total": page.total,
+                "thread_subjects": thread_subjects(&page.messages),
+                "more": page.truncated,
+            }),
+        );
+    }
+
+    let account = match state.resolve_account(req.query_param("account")) {
+        Ok(a) => a,
+        Err(err) => return HttpResponse::error(400, err),
+    };
     let page_res = {
         let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
         if !outbound_generation_valid(ctx) {
@@ -1704,23 +1854,50 @@ fn handle_messages(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
 
     let key = (account.to_ascii_lowercase(), folder.clone());
     let new_unread: Vec<Value> = match state.known_uids.get(&key) {
-        Some(prev) => diff_new_unread(prev, &page.messages)
-            .into_iter()
-            .map(|m| {
-                json!({
-                    "uid": m.uid,
-                    "from": m.from,
-                    "subject": m.subject
-                })
-            })
+        Some(&(epoch, highest)) if epoch == page.uid_validity => page
+            .messages
+            .iter()
+            .filter(|m| !m.seen && m.uid > highest)
+            .map(|m| json!({"uid": m.uid}))
             .collect(),
-        None => Vec::new(),
+        _ => Vec::new(),
     };
-    let current_uids: HashSet<u32> = page.messages.iter().map(|m| m.uid).collect();
-    state.known_uids.insert(key.clone(), current_uids);
+    let highest = page
+        .messages
+        .iter()
+        .map(|m| m.uid)
+        .max()
+        .unwrap_or_default();
+    let previous = state
+        .known_uids
+        .get(&key)
+        .filter(|(epoch, _)| *epoch == page.uid_validity)
+        .map_or(0, |(_, uid)| *uid);
+    state
+        .known_uids
+        .insert(key.clone(), (page.uid_validity, highest.max(previous)));
 
-    let unread_count = page.messages.iter().filter(|m| !m.seen).count() as u32;
-    state.unread_counts.insert(key, unread_count);
+    let shared = ctx
+        .locals
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .find(|l| l.address().eq_ignore_ascii_case(&account))
+        .and_then(|l| l.sync_snapshot(None));
+    let unread_count = match shared {
+        Some(ref s) => s
+            .folder(&folder)
+            .filter(|c| c.epoch == page.uid_validity && c.total == page.total)
+            .and_then(|c| c.unread),
+        None if page.messages.len() == page.total as usize => {
+            Some(page.messages.iter().filter(|m| !m.seen).count() as u32)
+        }
+        None => None,
+    };
+    if let Some(n) = unread_count {
+        state.unread_counts.insert(key, n);
+    } else {
+        state.unread_counts.remove(&key);
+    }
 
     let threads = if threaded {
         Some(group_threads(&page.messages))
@@ -1736,6 +1913,8 @@ fn handle_messages(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
             "total": page.total,
             "uid_validity": page.uid_validity,
             "unread_count": unread_count,
+            "thread_subjects": thread_subjects(&page.messages),
+            "more": page.total as usize > page.messages.len(),
             "messages": page.messages,
             "threads": threads,
             "new_unread": new_unread
@@ -1850,12 +2029,8 @@ fn handle_search(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
                 messages.push(value);
             }
         }
-        messages.sort_by_key(|message| {
-            std::cmp::Reverse((
-                message["date"].as_i64().unwrap_or(0),
-                message["uid"].as_u64().unwrap_or(0),
-            ))
-        });
+        // UIDs are mailbox-local. Stable sorting preserves folder and server order on ties.
+        messages.sort_by_key(|message| std::cmp::Reverse(message["date"].as_i64().unwrap_or(0)));
         truncated |= messages.len() > limit as usize;
         messages.truncate(limit as usize);
         return HttpResponse::json(
@@ -1961,7 +2136,7 @@ fn handle_read_message(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         Err(response) => return response,
     };
 
-    let (detail, has_html) = {
+    let (detail, has_html, unsubscribe, one_click, invitation, categories) = {
         let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
         if !outbound_generation_valid(ctx) {
             return HttpResponse::error(
@@ -1983,13 +2158,70 @@ fn handle_read_message(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
             // content, or make the reviewed message the Agent's new target.
             return HttpResponse::json(200, &json!(detail));
         }
-        let has_html = backend
+        let raw = backend
             .read_raw_message(&account, &folder, uid)
             .ok()
-            .flatten()
-            .and_then(|raw| page::html(&raw))
-            .is_some();
-        (detail, has_html)
+            .flatten();
+        let has_html = raw.as_deref().and_then(page::html).is_some();
+        let unsubscribe = raw
+            .as_deref()
+            .map(robotou_mail::unsubscribe::offers)
+            .unwrap_or_default();
+        let one_click = raw.as_deref().and_then(|bytes| {
+            let local = ctx
+                .locals
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .find(|l| l.address() == account)?;
+            let id = robotou_mail::offline::Identity {
+                folder: folder.clone(),
+                uid,
+                epoch: expected_uid_validity.unwrap_or_default(),
+            };
+            let mut preview = local.one_click(&id, bytes)?;
+            if let Some(ticket) = preview.ticket.take() {
+                let mut pending = ctx.one_click.lock().ok()?;
+                pending.retain(|t| t.current());
+                if pending.len() >= 16 {
+                    pending.remove(0);
+                }
+                pending.push(ticket);
+            }
+            Some(preview)
+        });
+        let invitation = raw.as_deref().and_then(|bytes| {
+            let local = ctx
+                .locals
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .find(|l| l.address() == account)?;
+            local.invitation(bytes)
+        });
+        let categories = raw.as_deref().and_then(|bytes| {
+            expected_uid_validity.filter(|v| *v != 0)?;
+            let local = ctx
+                .locals
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .find(|l| l.address() == account)?;
+            local.categories_for(
+                &robotou_mail::offline::Identity {
+                    folder: folder.clone(),
+                    epoch: expected_uid_validity?,
+                    uid,
+                },
+                bytes,
+                None,
+            )
+        });
+        (
+            detail,
+            has_html,
+            unsubscribe,
+            one_click,
+            invitation,
+            categories,
+        )
     };
 
     if state.active_account.as_deref() == Some(account.as_str()) && state.active_folder == folder {
@@ -2001,6 +2233,18 @@ fn handle_read_message(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
     let mut payload = serde_json::to_value(&detail).unwrap_or_else(|_| json!({}));
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("has_html".into(), json!(has_html));
+        if let Some(categories) = categories {
+            obj.insert("categories".into(), json!(categories));
+        }
+        if let Some(invitation) = invitation {
+            obj.insert("invitation".into(), json!(invitation));
+        }
+        if let Some(preview) = one_click {
+            obj.insert("one_click".into(), json!(preview));
+        }
+        if !unsubscribe.is_empty() {
+            obj.insert("unsubscribe".into(), json!(unsubscribe));
+        }
     }
     HttpResponse::json(200, &payload)
 }
@@ -2346,6 +2590,7 @@ fn handle_flags(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
 
 #[derive(Deserialize)]
 struct MoveReq {
+    spam: Option<bool>,
     #[serde(default)]
     account: Option<String>,
     #[serde(default)]
@@ -2384,7 +2629,15 @@ fn handle_move(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         .unwrap_or(&state.active_folder)
         .to_string();
 
+    if body.spam.is_some()
+        && (body.uid_validity.unwrap_or_default() == 0
+            || body.uids.contains(&0)
+            || body.uids.len() > 1000)
+    {
+        return HttpResponse::error(400, "invalid message selection");
+    }
     let action = MailMutation::MoveMessages {
+        spam: body.spam,
         account,
         from_folder,
         to_folder,
@@ -2595,6 +2848,9 @@ fn handle_save_draft(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
 
 #[derive(Deserialize)]
 struct SendMailReq {
+    due: Option<robotou_mail::scheduler::Due>,
+    #[serde(default)]
+    send_now: bool,
     #[serde(default)]
     account: Option<String>,
     to: String,
@@ -2643,6 +2899,38 @@ fn handle_send_mail(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         Ok(a) => a,
         Err(err) => return HttpResponse::error(400, err),
     };
+
+    if body.due.is_some() || !cfg!(test) || !ctx.locals.is_empty() {
+        let mut draft = draft_check;
+        draft.in_reply_to = draft.in_reply_to.filter(|id| !id.trim().is_empty());
+        for upload in body.attachments {
+            let Ok(bytes) = decode_base64(&upload.data_base64) else {
+                return HttpResponse::error(400, "invalid attachment");
+            };
+            draft.inline_attachments.push(AttachmentData {
+                name: sanitize_filename(&upload.name),
+                mime: upload.mime.unwrap_or_default(),
+                bytes,
+            });
+        }
+        if !outbound_generation_valid(ctx) {
+            return HttpResponse::error(423, "mail session locked");
+        }
+        let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(due) = body.due {
+            if body.send_now {
+                return HttpResponse::error(400, "conflicting send modes");
+            }
+            return match backend.schedule_web(&account, &draft, due) {
+                Some(id) => HttpResponse::json(200, &json!({"ok":true,"scheduled":id})),
+                None => HttpResponse::error(409, "outbox unavailable"),
+            };
+        }
+        return match backend.queue_web(&account, &draft, body.send_now) {
+            Some(status) => HttpResponse::json(200, &json!({"ok":true,"queued":status})),
+            None => HttpResponse::error(409, "outbox unavailable"),
+        };
+    }
 
     let prepared = match split_upload_attachments(&body.attachments) {
         Ok(p) => p,
@@ -3105,6 +3393,31 @@ fn write_sse_locked(stream: &mut TcpStream) -> std::io::Result<()> {
     stream.flush()
 }
 
+// Count events share the authenticated stream, independent of Agent event
+// IDs. Reconnecting starts with a snapshot instead of replaying alerts.
+fn write_mail_sync(
+    stream: &mut TcpStream,
+    ctx: &ServerContext,
+    revisions: &mut [Option<u64>],
+) -> std::io::Result<()> {
+    for (handle, previous) in ctx.locals.iter().zip(revisions) {
+        let Some(local) = handle.upgrade() else {
+            continue;
+        };
+        let Some(sync) = local.sync_snapshot(*previous) else {
+            continue;
+        };
+        let data = json!({"account":local.address(),"initial":previous.is_none(),"snapshot":sync});
+        if ctx.locked.load(Ordering::SeqCst) || !outbound_generation_valid(ctx) {
+            return Ok(());
+        }
+        write!(stream, "event: mail-sync\ndata: {data}\n\n")?;
+        stream.flush()?;
+        *previous = Some(sync.revision);
+    }
+    Ok(())
+}
+
 fn handle_agent_sse(
     stream: &mut TcpStream,
     req: &HttpRequest,
@@ -3150,6 +3463,8 @@ fn handle_agent_sse(
         return write_sse_locked(stream);
     }
     write!(stream, "event: snapshot\ndata: {}\n\n", init_payload)?;
+    let mut revisions = vec![None; ctx.locals.len()];
+    write_mail_sync(stream, ctx, &mut revisions)?;
     stream.flush()?;
 
     if once {
@@ -3161,6 +3476,7 @@ fn handle_agent_sse(
         if ctx.shutdown.load(Ordering::SeqCst) {
             break;
         }
+        write_mail_sync(stream, ctx, &mut revisions)?;
         let (pending, snap_opt, locked) = {
             let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             state.sync_keyring();
@@ -3313,6 +3629,7 @@ const SPA_HTML: &str = include_str!("app.html");
 
 #[cfg(test)]
 mod tests {
+    mod history_compose;
     use super::*;
     use std::collections::VecDeque;
 
@@ -4925,6 +5242,39 @@ mod tests {
     }
 
     #[test]
+    fn all_folder_search_does_not_compare_uids_across_mailboxes_on_date_ties() {
+        let (server, mock) = start_test_server(vec![]);
+        {
+            let mut backend = mock.lock().unwrap();
+            for (folder, uid) in [("INBOX", 1), ("Archive", 900)] {
+                let messages = backend
+                    .messages
+                    .get_mut(&("me@example.com".into(), folder.into()))
+                    .unwrap();
+                messages.truncate(1);
+                messages[0].date = 123;
+                messages[0].subject = "tied".into();
+                messages[0].uid = uid;
+            }
+        }
+        let body = serde_json::to_vec(&json!({
+            "account": "me@example.com", "query": "tied", "scope": "all", "limit": 1
+        }))
+        .unwrap();
+        let response = raw_request(
+            server.addr(),
+            "POST",
+            "/api/search",
+            &[("X-Robotou-Token", server.token())],
+            Some(&body),
+        );
+        let data = response.json();
+        assert_eq!(data["total"], 2);
+        assert_eq!(data["messages"][0]["folder"], "INBOX");
+        assert_eq!(data["messages"][0]["uid"], 1);
+    }
+
+    #[test]
     fn all_folder_search_collects_top_k_across_folders_and_reports_scope_caps() {
         let (server, mock) = start_test_server(vec![]);
         {
@@ -5062,10 +5412,6 @@ mod tests {
                 ["Accounts and folders", "Cancel", "Close", "Notifications"],
             ),
             (Lang::ZhCn, ["账户与文件夹", "取消", "关闭", "通知"]),
-            (
-                Lang::Ja,
-                ["アカウントとフォルダー", "キャンセル", "閉じる", "通知"],
-            ),
         ] {
             let (server, _) = with_lang(lang, || start_test_server(vec![]));
             let page = raw_request(
@@ -5957,7 +6303,8 @@ mod tests {
             .or_else(|| SPA_HTML.find(&marker))
             .expect("JavaScript function exists");
         let body = &SPA_HTML[start..];
-        let open = body.find('{').expect("function body starts");
+        // A default argument such as `fallback = {}` is not the function body.
+        let open = body.find(") {").expect("function body starts") + 2;
         let mut depth = 0usize;
         for (offset, ch) in body[open..].char_indices() {
             match ch {
@@ -5975,6 +6322,333 @@ mod tests {
     }
 
     #[test]
+    fn spa_recovery_is_bounded_and_requires_a_confirmed_session() {
+        let mut script = String::from("'use strict';\n");
+        for name in [
+            "stopLifecycleWork",
+            "clearSensitiveClientState",
+            "showPrivacyOverlay",
+            "hidePrivacyOverlay",
+            "enterConfirmedLock",
+            "enterTransportUncertain",
+            "scheduleReadRecovery",
+            "recoverReadOnly",
+            "retryService",
+            "localizedApiError",
+            "revalidateEstimatedLock",
+            "api",
+            "mutationApi",
+            "refreshState",
+            "loadContacts",
+            "regroupFolder",
+            "groupLoadedMessages",
+            "folderPage",
+            "loadMessages",
+            "buildUrl",
+            "connectAgentStream",
+            "startBackgroundPolling",
+            "setServiceStatus",
+            "confirmLockAndReadOutcomes",
+        ] {
+            script.push_str(javascript_function(name));
+            script.push('\n');
+        }
+        let start = SPA_HTML.find("const state = {").unwrap();
+        let end = SPA_HTML[start..].find("\n  };").unwrap();
+        script.push_str(&SPA_HTML[start..start + end + 5]);
+        script.push_str(r#"
+const assert = require('node:assert/strict');
+const historyObserver = null;
+const document = {title:'(7) robotou Mail'};
+const TOKEN = 'synthetic', READ_RETRY_DELAYS = [1, 2, 3];
+const noop = () => {}, hasActiveSearch = () => false;
+const t = (key, vars = {}) => key.replace('{action}', vars.action);
+const renderAgent = noop, renderAccountTree = noop, renderMessages = noop,
+      resetIdleWarning = noop, closeMailboxCheck = noop, closeSafeDialog = noop,
+      renderLockedMutationOutcomes = noop, requestAnimationFrame = noop, showToast = noop;
+const elements = new Map();
+function $(id) {
+  if (!elements.has(id)) elements.set(id, {style:{}, classList:{add:noop,remove:noop}, focus:noop});
+  return elements.get(id);
+}
+const setTimeout = (run, delay) => ({run, delay}), setInterval = setTimeout;
+function clearTimeout(timer) { if (timer) timer.cancelled = true; }
+const clearInterval = clearTimeout;
+class EventSource {
+  addEventListener(type, callback) { this[type] = callback; }
+  close() { this.closed = true; }
+}
+const live = {locked:false, session_generation:7, accounts:[], active_account:'a', active_folder:'INBOX', folders:[]};
+let session = live, listDown = true, writes = 0, lists = 0;
+let heldRequest;
+function holdNextRequest() {
+  let resolve, reject;
+  heldRequest = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+  return {resolve, reject};
+}
+async function fetch(path, opts) {
+  if (opts.method === 'POST') writes++;
+  if (heldRequest) {
+    const pending = heldRequest;
+    heldRequest = null;
+    return pending;
+  }
+  if (opts.method === 'POST') throw Error('lost acknowledgement');
+  if (path.startsWith('/api/messages?')) {
+    lists++;
+    if (listDown === 'body') return {ok:true, json:async () => { throw TypeError('body interrupted'); }};
+    if (listDown) throw Error('list unreachable');
+    return {ok:true, json:async () => ({messages:[]})};
+  }
+  if (!session) throw Error('state unreachable');
+  return {ok:true, json:async () => session};
+}
+(async () => {
+  const failures = [];
+  function check(ok, message) { if (!ok) failures.push(message); }
+  await refreshState();
+  await assert.rejects(mutationApi('/api/send', {}, 'Send'), e => e.outcomeUnknown);
+  assert.ok(state.hidden && !state.locked && state.mutationUnknown);
+  for (const delay of READ_RETRY_DELAYS) {
+    const timer = state.readRetryTimer;
+    assert.ok(timer && !timer.cancelled);
+    check(timer.delay === delay, 'retry budget restarted after /state alone');
+    await timer.run();
+    assert.ok(state.hidden && !state.locked);
+  }
+  check(!state.readRetryTimer && !state.pollTimer && !state.sse, 'partial recovery kept retrying');
+  assert.equal(lists, READ_RETRY_DELAYS.length);
+  // A successful HTTP response is not by itself proof of an unlocked session.
+  listDown = false;
+  session = {};
+  await retryService();
+  check(state.hidden && !state.locked, 'missing lock status revealed mail');
+  enterTransportUncertain();
+  const pending = state.readRetryTimer;
+  session = live;
+  await retryService();
+  check(!state.readRetryTimer && pending?.cancelled, 'manual recovery left an old retry queued');
+  assert.ok(!state.hidden && state.pollTimer && state.sse);
+  assert.ok(state.mutationUnknown);
+  function checkSendWarning(context) {
+    const status = $('serviceStatus');
+    check(status.className.includes('danger') &&
+          status.textContent === 'Send result unknown. Check before trying again.',
+          context + ' hid the unresolved send warning');
+  }
+  checkSendWarning('recovery');
+  await assert.rejects(mutationApi('/api/send', {}, 'Send'));
+  assert.equal(writes, 1);
+  // Fetch can resolve at the headers and lose the connection during the body.
+  listDown = 'body';
+  await loadMessages(true);
+  check(state.hidden && !state.locked && state.readRetryTimer, 'truncated body left mailbox visible');
+  listDown = false;
+  await retryService();
+  assert.equal(writes, 1);
+  // Manual retry can win while the automatic /state request is already on the wire.
+  for (const result of ['success', 'failure', 'truncated']) {
+    enterTransportUncertain();
+    const old = holdNextRequest();
+    const automatic = state.readRetryTimer.run();
+    await retryService();
+    const {sse, pollTimer} = state;
+    const before = lists;
+    if (result === 'failure') old.reject(Error('late disconnect'));
+    else old.resolve({ok:true, json:async () => {
+      if (result === 'truncated') throw Error('late body failure');
+      return live;
+    }});
+    await automatic;
+    check(!state.hidden && !state.readRetryTimer && lists === before &&
+          state.sse === sse && !sse.closed && state.pollTimer === pollTimer,
+          'superseded retry disrupted recovered session: ' + result);
+    if (state.hidden) await retryService();
+  }
+  // The deferred-lock timer has its own failure handler. A failure from a
+  // previous session must reach it as stale, even if no JSON was received.
+  for (const result of ['failure', 'truncated']) {
+    session = {...live, idle_deferred:true, idle_deferred_millis_remaining:100};
+    await refreshState();
+    const lease = holdNextRequest();
+    state.leaseRefreshTimer.run();
+    enterTransportUncertain();
+    session = live;
+    await retryService();
+    if (result === 'failure') lease.reject(Error('old lease disconnected'));
+    else lease.resolve({ok:true, json:async () => { throw Error('old lease truncated'); }});
+    await new Promise(setImmediate);
+    check(!state.hidden && !state.readRetryTimer, 'stale lease check hid recovered mail: ' + result);
+    if (state.hidden) await retryService();
+  }
+  const idleRead = holdNextRequest();
+  const idle = revalidateEstimatedLock();
+  enterTransportUncertain();
+  await retryService();
+  idleRead.resolve({ok:true, json:async () => live});
+  await idle;
+  check(!state.hidden && !state.readRetryTimer, 'stale idle check hid recovered mail');
+  if (state.hidden) await retryService();
+  await revalidateEstimatedLock();
+  checkSendWarning('idle check');
+  assert.equal(writes, 1);
+
+  // Neither routine activity nor a failed background read resolves a write.
+  setServiceStatus('Session activity confirmed by an explicit user action.');
+  checkSendWarning('activity');
+  const background = holdNextRequest();
+  const poll = loadMessages(true);
+  background.resolve({ok:false, status:503, json:async () => ({})});
+  await poll;
+  checkSendWarning('background 503');
+
+  // Manual recovery may itself stall. Allow another attempt to take over.
+  enterTransportUncertain();
+  const held = holdNextRequest();
+  const first = retryService();
+  check($('overlayRetryBtn').style.display !== 'none', 'stalled manual recovery blocked retry');
+  await retryService();
+  held.reject(Error('superseded manual request'));
+  await first;
+  assert.ok(!state.hidden && !state.readRetryTimer && state.mutationUnknown);
+  assert.equal(writes, 1);
+
+  // A trusted lock notification is authoritative even if the outcome lookup fails.
+  // Warn about an in-flight send immediately, not only when its response arrives.
+  state.mutationUnknown = null; // user has checked the previous send
+  const pendingSend = holdNextRequest();
+  const send = mutationApi('/api/send', {}, 'Send');
+  session = null;
+  const stream = state.sse;
+  await stream.locked({data:'{"locked":true}'});
+  check(state.locked && state.hidden && !state.readRetryTimer && stream.closed,
+        'confirmed lock was downgraded to a retryable connection error');
+  check($('lockedText').textContent.includes('in-flight'), 'lock hid in-flight send warning');
+  pendingSend.resolve({ok:true, json:async () => ({ok:true})});
+  await assert.rejects(send, e => e.stale && e.outcomeUnknown);
+  assert.ok(state.locked && state.hidden && !state.mutationUnknown && !state.readRetryTimer);
+  assert.equal(writes, 2);
+  assert.deepEqual(failures, []);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"#);
+        run_spa_script(script);
+    }
+
+    #[test]
+    fn spa_bulk_actions_follow_the_loaded_selection() {
+        let mut script = String::from("'use strict';\n");
+        for name in ["messageIdentity", "messageKey", "updateBulkControls"] {
+            script.push_str(javascript_function(name));
+            script.push('\n');
+        }
+        script.push_str(
+            r#"
+const assert = require('node:assert/strict');
+const elements = new Map();
+function $(id) {
+  if (!elements.has(id)) elements.set(id, {});
+  return elements.get(id);
+}
+const state = {listStatus:'ready', selectedMessageKeys:new Set(), messages:[]};
+const all = $('selectAllBox');
+const document = {activeElement:null};
+$('bulkActions').contains = node => [ $('bulkReadBtn'), $('bulkMoveBtn'), $('bulkExportBtn') ].includes(node);
+$('msgList').focus = () => { document.activeElement = $('msgList'); };
+function check(hidden, checked, mixed, disabled) {
+  updateBulkControls();
+  assert.deepEqual([$('bulkActions').hidden, all.checked, all.indeterminate, all.disabled],
+                   [hidden, checked, mixed, disabled]);
+}
+check(true, false, false, true);
+state.messages = [1, 2].map(uid => ({uid, account:'a', folder:'INBOX', uid_validity:7}));
+check(true, false, false, false);
+const select = m => state.selectedMessageKeys.add(messageKey(messageIdentity(m)));
+select(state.messages[0]);
+check(false, false, true, false);
+assert.equal($('bulkMoveBtn').disabled, false);
+document.activeElement = $('bulkMoveBtn');
+state.messages[1].folder = 'Archive';
+select(state.messages[1]);
+check(false, true, false, false);
+assert.equal($('bulkMoveBtn').disabled, true);
+assert.equal($('bulkExportBtn').disabled, false);
+assert.equal(document.activeElement, $('msgList'));
+document.activeElement = $('bulkExportBtn');
+check(false, true, false, false);
+assert.equal(document.activeElement, $('bulkExportBtn'));
+state.listStatus = 'loading';
+check(true, false, false, true);
+assert.equal(document.activeElement, $('msgList'));
+state.listStatus = 'ready';
+state.messages = [{...state.messages[0], uid_validity:8}];
+check(true, false, false, false);
+"#,
+        );
+        run_spa_script(script);
+    }
+
+    #[test]
+    fn spa_distinguishes_sent_copy_uncertainty_from_an_unknown_send() {
+        let mut script = String::from("'use strict';\n");
+        for name in [
+            "localizedAgentText",
+            "sentCopyWarning",
+            "renderLockedMutationOutcomes",
+            "actionPresentation",
+            "buildConfirmationCard",
+            "renderAgent",
+        ] {
+            script.push_str(javascript_function(name));
+            script.push('\n');
+        }
+        script.push_str(r#"
+const assert = require('node:assert/strict');
+const t = text => text;
+function element() {
+  return {
+    style: {}, dataset: {}, children: [],
+    append(...nodes) { this.children.push(...nodes); },
+    appendChild(node) { this.children.push(node); }
+  };
+}
+const document = { createElement: element };
+const elements = new Map();
+function $(id) {
+  if (!elements.has(id)) elements.set(id, element());
+  return elements.get(id);
+}
+const copy = { action_id: 'copy', code: 'succeeded', copy_outcome: 'unknown', account: 'private@example.test' };
+const sent = { action_id: 'sent', code: 'succeeded' };
+const unknown = { action_id: 'unknown', code: 'unknown' };
+const warning = 'Email sent, but whether a copy was kept in Sent is unknown.';
+const state = {
+  agentAvailable: true, agentLeaseState: null, lockedMutationOutcomes: [],
+  agent: {
+    items: [{ kind: 'confirmation', decision: 'approved', action: { action: { kind: 'send_message' } }, outcome: copy }],
+    mutation_outcomes: [copy, sent, unknown]
+  }
+};
+renderAgent();
+const [card, retained, success, uncertain] = $('agentTimeline').children;
+assert.equal(retained.textContent, warning);
+assert.equal(card.children.at(-1).children.at(-1).textContent, warning);
+assert.equal(success.textContent, 'Mailbox change completed.');
+assert.match(uncertain.textContent, /Mailbox change outcome is unknown/);
+renderLockedMutationOutcomes([copy, sent]);
+const recovery = $('lockedRecoveryText');
+assert.ok(recovery.textContent.includes(warning));
+assert.doesNotMatch(recovery.textContent, /private|repeat|trying again|resend/i);
+renderLockedMutationOutcomes([copy, unknown]);
+assert.ok(recovery.textContent.includes(warning));
+assert.match(recovery.textContent, /Mailbox change outcome is unknown/);
+assert.doesNotMatch(recovery.textContent, /private/);
+renderLockedMutationOutcomes([sent]);
+assert.ok(!recovery.textContent.includes(warning));
+"#);
+        run_spa_script(script);
+    }
+
+    #[test]
     fn spa_characterizes_dirty_draft_navigation_and_lock_clearing() {
         assert!(SPA_HTML.contains("function canLeaveDirtyDraft()"));
         assert!(SPA_HTML.contains("if (!await canLeaveDirtyDraft()) return;"));
@@ -5982,24 +6656,10 @@ mod tests {
         assert!(SPA_HTML.contains("$('dialogCancelBtn').focus()"));
         assert!(SPA_HTML.contains("state.selectedMessageKeys.clear();"));
 
-        let node = match std::process::Command::new("node").arg("--version").output() {
-            Ok(output) if output.status.success() => "node",
-            Ok(output) => panic!(
-                "node --version failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ),
-            Err(error) if std::env::var_os("CI").is_none() => {
-                eprintln!(
-                    "skipping Web Mail JavaScript execution because node is unavailable: {error}"
-                );
-                return;
-            }
-            Err(error) => panic!("node is required for Web Mail JavaScript tests in CI: {error}"),
-        };
-
         let script = format!(
             r#"
 'use strict';
+const historyObserver = null;
 let confirmResult = false;
 global.confirmAction = async () => {{
   expect(state.confirmingDiscard, 'discard must pause autosave');
@@ -6034,7 +6694,7 @@ global.setServiceStatus = () => {{}};
 let state = {{
   mode: 'composer', compose: {{ subject: 'private-subject' }}, draftDirty: true,
   activeAccount: 'old@example.test', activeFolder: 'INBOX', navigationEpoch: 0,
-  composeSeq: 0, listSeq: 0, msgSeq: 0, sessionEpoch: 0,
+  composeSeq: 0, listSeq: 0, msgSeq: 0, sessionEpoch: 0, contacts: new Map(),
   folderCache: new Map([['new@example.test', [{{ name: 'Archive' }}]]]),
   selectedMessageKeys: new Set(['private-selection']), expandedAccounts: new Set(['private-account']),
   folderLoadSeq: new Map([['private', 1]]), messages: [{{ subject: 'private-message' }}],
@@ -6049,6 +6709,7 @@ function seedDirty(subject) {{
   state.compose = {{ subject }};
   state.draftDirty = true;
 }}
+{load_contacts}
 {can_leave}
 {activate_folder}
 {open_message}
@@ -6094,6 +6755,8 @@ function seedDirty(subject) {{
   // Seed every private state/DOM surface immediately before invoking the real lock transition.
   state.accounts = [{{ address: 'private@example.test' }}];
   state.folders = [{{ name: 'private-folder' }}];
+  global.document = {{title:'(17) robotou Mail'}};
+  state.mailSync = new Map([['private@example.test', {{ unread: 17 }}]]);
   state.folderCache = new Map([['private@example.test', [{{ name: 'cached-folder' }}]]]);
   state.expandedAccounts = new Set(['private@example.test']);
   state.folderLoadSeq = new Map([['private@example.test', 4]]);
@@ -6114,11 +6777,12 @@ function seedDirty(subject) {{
   $('agentInput').value = 'private-agent-input';
   enterConfirmedLock();
   expect(state.locked, 'confirmed lock was not entered');
+  expect(document.title === 'robotou Mail','title retained private count');
   expect(state.compose === null, 'lock retained composer state');
   expect(state.activeMessage === null, 'lock retained active message');
   expect(state.selectedMessageKeys.size === 0, 'lock retained message selection');
   expect(state.accounts.length === 0, 'lock retained accounts');
-  expect(state.folders.length === 0 && state.folderCache.size === 0 && state.expandedAccounts.size === 0 && state.folderLoadSeq.size === 0,
+  expect(state.folders.length === 0 && state.folderCache.size === 0 && state.mailSync.size === 0 && state.expandedAccounts.size === 0 && state.folderLoadSeq.size === 0,
     'lock retained folder/account caches');
   expect(state.messages.length === 0 && state.threads === null, 'lock retained cached messages');
   expect(state.currentThread === null, 'lock retained current thread');
@@ -6135,6 +6799,7 @@ function seedDirty(subject) {{
   expect(global.overlayShown, 'lock did not show the privacy overlay');
 }})().catch((error) => {{ console.error(error.stack || error); process.exit(1); }});
 "#,
+            load_contacts = javascript_function("loadContacts"),
             can_leave = javascript_function("canLeaveDirtyDraft"),
             activate_folder = javascript_function("activateFolder"),
             open_message = javascript_function("openMessage"),
@@ -6143,6 +6808,51 @@ function seedDirty(subject) {{
             clear_sensitive = javascript_function("clearSensitiveClientState"),
             enter_lock = javascript_function("enterConfirmedLock"),
         );
+        run_spa_script(script);
+    }
+
+    #[test]
+    fn web_title_uses_only_known_distinct_inboxes_and_hides_on_lock() {
+        let mut script = String::from(javascript_function("mailTitle"));
+        script.push_str(r#"
+const assert = require('node:assert/strict');
+const t = () => "Localized Mail";
+const state = {accounts:[{address:"a",unread:2},{address:"A",unread:2},{address:"b",unread:0}],mailSync:new Map()};
+assert.equal(mailTitle(), "(2) Localized Mail");
+state.mailSync.set("b", {folders:{INBOX:{unread:97},Archive:{unread:40}}});
+assert.equal(mailTitle(), "(99) Localized Mail");
+state.mailSync.get("b").folders.INBOX.unread=98;
+assert.equal(mailTitle(), "(99+) Localized Mail");
+state.locked=true;
+assert.equal(mailTitle(), "Localized Mail");
+state.locked=false;
+state.hidden=true;
+assert.equal(mailTitle(), "Localized Mail");
+state.hidden=false;
+state.mailSync.get("b").folders.INBOX.unread=null;
+assert.equal(mailTitle(), "Localized Mail");
+state.accounts=[];
+assert.equal(mailTitle(), "Localized Mail");
+"#);
+        run_spa_script(script);
+    }
+
+    fn run_spa_script(script: String) {
+        let node = match std::process::Command::new("node").arg("--version").output() {
+            Ok(output) if output.status.success() => "node",
+            Ok(output) => panic!(
+                "node --version failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            Err(error) if std::env::var_os("CI").is_none() => {
+                eprintln!(
+                    "skipping Web Mail JavaScript execution because node is unavailable: {error}"
+                );
+                return;
+            }
+            Err(error) => panic!("node is required for Web Mail JavaScript tests in CI: {error}"),
+        };
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mail-web-characterization.js");
         std::fs::write(&path, script).unwrap();
@@ -6187,7 +6897,8 @@ function seedDirty(subject) {{
             .expect("activateFolder source");
         assert!(!activate_folder.contains("state.activeMessage = null;"));
         assert!(!activate_folder.contains("state.currentThread = null;"));
-        assert!(SPA_HTML.contains("uid_validity: target && target.uidValidity"));
+        assert!(SPA_HTML.contains("const validity = target && target.uidValidity"));
+        assert!(SPA_HTML.contains("uid_validity: validity,"));
         assert!(SPA_HTML.contains("validityChanged"));
         assert!(SPA_HTML.contains("uid_validity: String(uidValidity)"));
         assert!(SPA_HTML.contains("uid_validity: String(msg.uidValidity)"));

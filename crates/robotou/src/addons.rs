@@ -14,10 +14,12 @@ pub fn registry() -> &'static Mutex<Registry> {
 }
 
 fn bundled_registry() -> Registry {
-    #[allow(unused_mut)]
     let mut registry = Registry::default();
+    crate::personal::register::<crate::todo::Tasks>(&mut registry);
+    robotou_otp_addon::register(&mut registry).expect("OTP is registered once");
     #[cfg(feature = "mail")]
     robotou_mail_addon::register(&mut registry).expect("Mail is registered once");
+    crate::personal::register::<crate::calendar::Calendar>(&mut registry);
     if let Some(base) = robotou_core::config::data_dir() {
         registry.set_data_root_base(base);
     }
@@ -70,7 +72,10 @@ pub fn enable_test_defaults() {
     for id in ids {
         let chosen = TEST_ENABLEMENT.with(|saved| saved.borrow().contains_key(&id));
         if !chosen {
-            set_runtime_enabled(&id, true).expect("test add-on default enables");
+            // Preserve legacy fixtures for OTP and Mail. New planners are opt-in,
+            // just as on a fresh profile; never poll a real calendar in app tests.
+            set_runtime_enabled(&id, !matches!(id.as_str(), "todo" | "calendar"))
+                .expect("test add-on defaults");
         }
     }
 }
@@ -235,11 +240,7 @@ pub fn compatibility_command_specs() -> Vec<robotou_core::CommandSpec> {
         ),
         robotou_core::CommandSpec::new("mail.compose", "Mail: write a new message: <account>"),
         robotou_core::CommandSpec::new("mail.add_account", "Mail: add an account"),
-        robotou_core::CommandSpec::new(
-            "mail.open",
-            "Mail: open Web Mail, falling back to the terminal Mail box",
-        )
-        .slash("mail"),
+        robotou_core::CommandSpec::new("mail.open", "Open Mail").slash("mail"),
         robotou_core::CommandSpec::new("mail.open_tui", "Mail: open the terminal Mail box"),
         robotou_core::CommandSpec::new("mail.lock", "Mail: lock the account vault"),
     ]
@@ -325,9 +326,14 @@ pub fn descriptors() -> Vec<robotou_addon_api::AddonDescriptor> {
         .unwrap_or_default()
 }
 
-/// Applies explicit `[addons.<id>] enabled` choices. Missing choices default registered add-ons
-/// off. Enabling is live; disabling is persisted but deliberately deferred until restart, when a
-/// disabled implementation is never constructed. Pass 03 will own reliable live revocation.
+/// OTP was always available before it became a bundled add-on. Preserve that default
+/// without probing a vault on disk, especially when the profile explicitly opts out.
+pub fn default_enabled(id: &str) -> bool {
+    id == "otp"
+}
+
+/// Apply enables. Live OTP revocation needs the owning App to drop its pane first.
+/// Mail remains restart-deferred to protect running services and unsaved drafts.
 pub fn configure(text: &str) -> Result<(), String> {
     let mut saved = enablement_from_toml(text)?;
     let ids: Vec<AddonId> = registry()
@@ -337,9 +343,9 @@ pub fn configure(text: &str) -> Result<(), String> {
         .map(|descriptor| descriptor.id.clone())
         .collect();
     for id in &ids {
-        saved
-            .entry(id.clone())
-            .or_insert(Enablement { enabled: false });
+        saved.entry(id.clone()).or_insert(Enablement {
+            enabled: default_enabled(id.as_str()),
+        });
     }
     #[cfg(test)]
     for id in ids {
@@ -389,7 +395,7 @@ pub fn enablement_from_toml(text: &str) -> Result<BTreeMap<AddonId, Enablement>,
     Ok(saved)
 }
 
-fn explicit_choice(text: &str, addon: &str) -> Result<Option<bool>, String> {
+pub(crate) fn explicit_choice(text: &str, addon: &str) -> Result<Option<bool>, String> {
     let table: toml::Table = text.parse().map_err(|error| format!("{error}"))?;
     let Some(addons) = table.get("addons") else {
         return Ok(None);
@@ -618,6 +624,10 @@ pub fn mail_kind(view: &str) -> robotou_core::PaneKind {
 
 pub fn canonical_kind(kind: robotou_core::PaneKind) -> robotou_core::PaneKind {
     match kind {
+        robotou_core::PaneKind::Otp => robotou_core::PaneKind::Addon {
+            addon: AddonId::new("otp").expect("static add-on ID"),
+            view: ViewId::new("panel").expect("static view ID"),
+        },
         robotou_core::PaneKind::Mail => mail_kind("main"),
         robotou_core::PaneKind::MailPanel => mail_kind("panel"),
         other => other,

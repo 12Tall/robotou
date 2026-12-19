@@ -552,6 +552,37 @@ pub use windows::{ScopedRoot, StagingFile};
 #[cfg(not(any(unix, windows)))]
 compile_error!("scoped filesystem support requires Unix or Windows");
 
+/// Pin both parent directories without following links. A late collision is
+/// final: never retry a failed no-replace operation with `fs::rename`.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    fn entry(path: &Path) -> Result<(ScopedRoot, &str), ScopedFsError> {
+        let parent = path.parent().ok_or(PathPolicyError::EmptyName)?;
+        let name = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or(PathPolicyError::NonUtf8Name)?;
+        validate_name(
+            name,
+            if cfg!(windows) {
+                EndpointPlatform::Windows
+            } else {
+                EndpointPlatform::Unix
+            },
+        )?;
+        Ok((ScopedRoot::open(parent)?, name))
+    }
+    let run = || {
+        let (source, name) = entry(from)?;
+        let (destination, new_name) = entry(to)?;
+        source.move_entry(name, &destination, new_name)
+    };
+    run().map_err(|error| match error {
+        ScopedFsError::Io { source, .. } => source,
+        error => io::Error::new(io::ErrorKind::PermissionDenied, error),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
