@@ -2951,6 +2951,10 @@ fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
             "the port picker is an app overlay",
         ),
         (
+            robotou_core::ScrollbarPart::QuarkPicker,
+            "the Quark picker is an app overlay tested in quark::tests",
+        ),
+        (
             robotou_core::ScrollbarPart::UsbPicker,
             "the USB picker is an app overlay tested in usb::tests",
         ),

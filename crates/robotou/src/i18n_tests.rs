@@ -130,6 +130,7 @@ fn chrome() -> BTreeSet<String> {
             ..HostPickerState::default()
         }),
         Mode::Ports(crate::ports::PortsState::default()),
+        Mode::Quark(Box::default()),
         Mode::Usb(crate::usb::Picker::default()),
         Mode::Ports(crate::ports::PortsState::choosing(
             robotou_remote::forward::ForwardRule::parse("8080").unwrap(),

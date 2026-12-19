@@ -410,6 +410,7 @@ pub struct App {
     pub(crate) jobs: Vec<robotou_core::jobs::JobWatch>,
     /// The app-owned recursive file transfer, if any.
     pub(crate) transfers: crate::transfer::app::TransferCoordinator,
+    pub(crate) quark_mount: Option<crate::quark::mount::Mount>,
     /// Synchronizes editor dirty transitions with every local publication.
     pub(crate) local_publication_gate: crate::publication_gate::PublicationGate,
     /// The spinner's frame last drawn.
@@ -613,6 +614,7 @@ impl App {
             quit_armed: false,
             jobs: Vec::new(),
             transfers: crate::transfer::app::TransferCoordinator::default(),
+            quark_mount: None,
             local_publication_gate,
             jobs_frame: 0,
             workspace_switch_armed: false,
@@ -1391,6 +1393,8 @@ impl App {
         dirty |= self.tell_on_a_thread(robotou_server::local::why_on_a_thread());
         dirty |= self.poll_palette();
         dirty |= self.poll_remote();
+        dirty |= self.poll_quark_mount();
+        dirty |= self.poll_quark();
         if let Mode::Usb(state) = &mut self.mode {
             if state.poll() | state.probe.poll(self.remote.connection.as_ref()) {
                 self.overlay_scrollbar_content.changed();
@@ -1473,6 +1477,7 @@ impl App {
             Mode::Palette(_) => self.handle_palette_key(key),
             Mode::HostPicker(_) => self.handle_host_picker_key(key),
             Mode::Ports(_) => self.handle_ports_key(key),
+            Mode::Quark(_) => self.handle_quark_key(key),
             Mode::Usb(_) => self.handle_usb_key(key),
             Mode::Workspaces(_) => self.handle_workspace_picker_key(key),
             Mode::Context(_) => self.handle_context_key(key),
@@ -1557,6 +1562,11 @@ impl App {
     pub fn handle_paste(&mut self, text: &str) {
         self.recommendations.interrupt_review();
         self.changed = true;
+        if let Mode::Quark(state) = &mut self.mode {
+            state.paste(text);
+            self.overlay_scrollbar_content.changed();
+            return;
+        }
         if let Mode::Usb(state) = &mut self.mode {
             state.paste(text);
             self.overlay_scrollbar_content.changed();
@@ -2747,6 +2757,7 @@ impl App {
                     | "remote.diff"
                     | "remote.forward"
                     | "remote.ports"
+                    | "drive.quark"
                     | "remote.usb"
                     | "remote.usb.list"
                     | "remote.unforward"
@@ -3213,6 +3224,15 @@ impl App {
             "remote.server_install" => self.remote_server_install(&args),
             "remote.server_remove" => self.remote_server_remove(args.first().map(String::as_str)),
             "remote.ports" => self.open_ports(),
+            "drive.quark" => {
+                if !args.is_empty() {
+                    bail!(t!("Usage: quark"));
+                }
+                self.overlay_scrollbar_content.changed();
+                self.mode = Mode::Quark(Box::new(crate::quark::Picker::open(
+                    self.quark_mount.as_ref(),
+                )));
+            }
             "remote.usb" | "remote.usb.list" => {
                 if !args.is_empty() {
                     bail!(t!("Usage: usb or remote usb list"));
@@ -4542,6 +4562,7 @@ fn build_registry() -> CommandRegistry {
             "Remote: ports on the host — forward one here, or stop a forward",
         )
         .slash("ports"),
+        CommandSpec::new("drive.quark", "Quark Drive").slash("quark"),
         CommandSpec::new("remote.usb", "USB mapping: inspect local devices").slash("usb"),
         CommandSpec::new("remote.usb.list", "List local USB devices").slash("remote usb list"),
         CommandSpec::new(

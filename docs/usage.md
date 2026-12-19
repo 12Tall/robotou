@@ -823,6 +823,85 @@ has unsent text of an earlier file with the new name, it keeps it as `<name>.rob
 computer.
 Resting the pointer on an entry shows its path from the top and its git state.
 
+### Quark Drive
+
+Install Node.js and the [official Quark Drive Skill](https://www.quark.cn/documents/help/quark-drive-skill)
+on the client. The adapter targets the 1.0.20 CLI with `browse --all` and `download`.
+For a custom installation, set `ROBOTOU_QUARK_CLI` to the absolute path of the trusted
+`scripts/quark-drive.cjs` file before starting robotou.
+
+Select a destination folder in Files, then choose **File → Quark Drive** or run `quark`.
+With a file selected, its parent is the destination. Press Ctrl+L to sign in through the
+browser if needed. Type to filter, Enter to enter a folder, Backspace to clear one character
+or go up, and F5 to refresh. Press Ctrl+S on a file or folder, check the destination and
+press Enter to copy. Esc cancels. File collisions use the usual transfer prompt.
+
+The client stages whole files in a temporary directory for a copy and cleans it up afterwards.
+An SSH workspace receives only the selected content. Quark manages sign-in and
+directory listings on the client. Edits to imported copies stay in the workspace.
+Each copy is limited to 256 MiB, 512 entries including the selection and 32 levels
+below it. Each listing can contain up to 20,000 entries and 16 MiB of metadata.
+
+**Linux mount.** Select a folder in the Quark browser and press F6. Read-only is selected
+by default. Press Down to select **Mount read-write**. Check the host and press Enter.
+Once mounted, open `~/Robotou-Quark` on that host from any program.
+Esc hides the status window. Reopen Quark Drive and press F6 to unmount or Enter to browse.
+The target user needs access to `/dev/fuse` and a FUSE mount helper. The mount point is
+created if missing. Existing directories must be empty, owned by the user and not writable
+by others. Windows can use the copy workflow or target a Linux SSH host.
+
+For SSH, install a matching `~/.robotou/bin/robotou` on the Linux host and use an SSH
+configuration that can log in noninteractively. A separate SSH channel exposes the selected
+subtree to that host. Share only with a trusted host. Sign-in and the Skill stay on the client.
+The folder limits above apply to the whole mount. Remount to see external changes.
+The client downloads each file on first read and caches it until the mount ends. Closing
+the workspace or losing the channel ends the mount.
+
+Write access lets programs running as the target user change cloud files. You can create,
+edit, truncate and remove files, create directories and remove empty directories. The
+client uploads on fsync, on closing a writer or before renaming a modified file. Close
+writers before unmounting. Move files and folders between directories on the same mount
+with your file manager or `mv`. You may rename items while moving them. Saved files
+move in the cloud without a download. Editors can replace files using temporary siblings.
+Case-only renames use a temporary sibling. A folder may replace an empty folder, which
+is moved into recovery. A nonempty destination folder, a file/folder mismatch or a move
+into a descendant is rejected. The client checks versions before replacement.
+Cloud operations take multiple steps, so other devices may
+briefly see the destination missing. Avoid editing the same file on multiple devices.
+
+To recover a deleted or overwritten item, unmount with **F6** and reopen Quark Drive.
+Enter the previously mounted cloud folder and press **Ctrl+R**. Robotou searches upward for
+the nearest `Robotou-Recovery` folder. It lists files and empty folders from `old-` archives
+newest first in local time, skipping empty archives. Type or paste part of a name or
+date (like `2026-12-19`) to filter loaded backups. Use **PgUp/PgDn** to change pages.
+A `+` after the page count means older records remain. Select **Search older backups**
+and press **Enter** to check the next batch. **Esc** cancels loading or clears the filter.
+**F5** refreshes from the newest record and keeps the filter.
+Press **Enter** to preview the destination. New archives record a fingerprint of the original
+folder chain. Robotou selects the original folder when it can verify the chain, even if a folder
+was renamed. Use **Down** to select the current folder instead. Press **Enter** to move the
+backup or **Esc** to cancel. For older archives or a missing or relocated folder, open the
+desired destination under the same mount root and press **Ctrl+R** there.
+A name conflict keeps the current item and gives the backup
+a name such as `notes (restored).md`. If the proposed name becomes occupied, refresh and retry.
+
+To restore several backups to the current folder, press **Space** to mark individual rows
+or **Ctrl+A** to select the current page (up to eight items). Changing pages or the filter
+clears marks. Paste a name containing spaces or use **Shift+Space** when typing.
+Press **Enter** to preview the destination names. Select a detail row to inspect its path,
+then return to the first row and press **Enter** to confirm. Multiple versions get distinct
+names in list order. Restore items individually to use their respective original folders.
+
+During a batch, **Esc** stops after the current item. An error stops the batch too.
+Completed moves stay in place. The remaining backups keep the active filter.
+
+After an interrupted replacement, also check `pending-<timestamp>`
+for the new version. For interrupted moves, check both directories for the original and
+new names. For case-only renames or name collisions, also look for a temporary name beginning with
+`robotou-move-`. Recovery copies are hidden from the mount and consume cloud storage.
+If a save fails, copy the local draft shown in the warning out of temporary storage promptly
+and check the cloud version before remounting.
+
 ### File preview and opening outside
 
 In the files panel press Ctrl+Shift+F for **Find in files** or Alt+Shift+R for **Replace in files**. Both are

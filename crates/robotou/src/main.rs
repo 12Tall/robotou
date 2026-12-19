@@ -82,6 +82,7 @@ mod lsp_tests;
 mod otp_tests;
 #[cfg(test)]
 mod plugin_tests;
+mod quark;
 #[cfg(test)]
 mod remote_tests;
 #[cfg(test)]
@@ -612,6 +613,13 @@ fn run_session_cli(command: SessionCommand) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|arg| matches!(arg.as_str(), "__quark_mount_v1" | "__quark_mount_rw_v2"))
+    {
+        anyhow::ensure!(args.len() == 1, "invalid Quark helper arguments");
+        return quark::mount::helper(args[0] == "__quark_mount_rw_v2").map_err(Into::into);
+    }
     // Reserved USB helpers are dispatched before askpass or any ordinary startup work. A
     // malformed reserved invocation is still consumed here and never becomes a workspace path.
     if let Some(result) = robotou_usb::helper::dispatch_internal(&args) {

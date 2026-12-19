@@ -1,0 +1,218 @@
+use super::*;
+use std::{fs, path::Path};
+
+fn entry(name: &str, id: &str, dir: bool) -> Entry {
+    Entry {
+        version: String::new(),
+        name: name.to_owned(),
+        id: id.to_owned(),
+        dir,
+        size: if dir { 0 } else { 3 },
+    }
+}
+struct Fake(Vec<Entry>);
+
+impl Drive for Fake {
+    fn browse(&self, _: &str, _: &AtomicBool, _: Instant) -> Result<Vec<Entry>> {
+        Ok(self.0.clone())
+    }
+    fn download(&self, item: &Entry, path: &Path, _: &AtomicBool, _: Instant) -> Result<()> {
+        fs::write(path.join(&item.name), b"abc").unwrap();
+        fs::write(path.join("unrelated"), b"private").unwrap();
+        Ok(())
+    }
+}
+
+fn staged() -> Staged {
+    drive::stage(
+        &Fake(vec![entry("云.txt", "file", false)]),
+        entry("docs", "folder", true),
+        &AtomicBool::new(false),
+    )
+    .unwrap()
+}
+
+#[test]
+fn staging_only_forwards_selected_content_and_rejects_conflicts_and_cycles() {
+    let copy = staged();
+    assert_eq!(fs::read(copy.source.join("云.txt")).unwrap(), b"abc");
+    assert_eq!(fs::read_dir(copy.source).unwrap().count(), 1);
+    for files in [
+        vec![entry("cycle", "folder", true)],
+        vec![entry("a", "1", false), entry("A", "2", false)],
+        vec![entry("../escape", "1", false)],
+        vec![Entry {
+            size: 4,
+            ..entry("stale", "1", false)
+        }],
+        vec![Entry {
+            size: u64::MAX,
+            ..entry("large", "1", false)
+        }],
+    ] {
+        assert!(drive::stage(
+            &Fake(files),
+            entry("docs", "folder", true),
+            &AtomicBool::new(false)
+        )
+        .is_err())
+    }
+}
+
+fn supply(app: &mut App, copy: Staged, target: Target) {
+    let (tx, rx) = mpsc::channel();
+    assert!(tx.send(Ok(Response::Ready(copy, target))).is_ok());
+    app.mode = Mode::Quark(Box::new(Picker {
+        worker: Some(Worker {
+            cancel: Arc::default(),
+            rx,
+            title: "test",
+            restore_count: 0,
+        }),
+        ..Picker::default()
+    }));
+    assert!(app.poll_quark());
+}
+
+#[test]
+fn staged_tree_copies_to_workspace_and_a_late_result_is_discarded() {
+    let project = tempfile::tempdir().unwrap();
+    let mut app = App::new_with_root(project.path());
+    let target = Target::current(&app).unwrap();
+    app.workspace_generation += 1;
+    supply(&mut app, staged(), target);
+    assert!(!app.transfer_running());
+    assert!(!project.path().join("docs").exists());
+    let mut app = App::new_with_root(project.path());
+    let target = Target::current(&app).unwrap();
+    let copy = staged();
+    let temp = copy.temp.path().to_owned();
+    supply(&mut app, copy, target);
+    let until = Instant::now() + Duration::from_secs(5);
+    while app.transfer_running() {
+        app.tick();
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        fs::read(project.path().join("docs/云.txt")).unwrap(),
+        b"abc"
+    );
+    assert!(!temp.exists());
+}
+
+#[test]
+fn picker_filters_and_confirms_without_starting_a_transfer_on_first_enter() {
+    let project = tempfile::tempdir().unwrap();
+    let mut app = App::new_with_root(project.path());
+    let mut picker = Picker {
+        entries: vec![entry("one.txt", "1", false), entry("two.txt", "2", false)],
+        ..Picker::default()
+    };
+    picker.paste("TWO");
+    assert_eq!(picker.rows().len(), 1);
+    assert!(picker.rows()[0].contains("two.txt"));
+    app.mode = Mode::Quark(Box::new(picker));
+    app.handle_quark_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let Mode::Quark(p) = &app.mode else { panic!() };
+    assert!(p.confirm.is_some() && p.worker.is_none());
+    for _ in 0..3 {
+        app.handle_quark_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    }
+    assert!(matches!(app.mode, Mode::Normal));
+    assert!(!app.transfer_running());
+    assert!(app.execute("drive.quark", vec!["delete".into()]).is_err());
+}
+
+#[test]
+fn cancelling_a_collision_keeps_the_original_and_cleans_up_staging() {
+    let project = tempfile::tempdir().unwrap();
+    let file = project.path().join("keep.txt");
+    fs::write(&file, "original").unwrap();
+    let mut app = App::new_with_root(project.path());
+    let target = Target::current(&app).unwrap();
+    let copy = drive::stage(
+        &Fake(vec![]),
+        entry("keep.txt", "file", false),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let temp = copy.temp.path().to_owned();
+    supply(&mut app, copy, target);
+    let until = Instant::now() + Duration::from_secs(5);
+    while !matches!(app.mode, Mode::TransferConfirm(_)) {
+        app.tick();
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(temp.exists());
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    while app.transfer_running() {
+        app.tick();
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(fs::read(file).unwrap(), b"original");
+    assert!(!temp.exists());
+}
+
+#[test]
+fn unconfirmed_destination_or_replaced_connection_drops_a_pending_copy() {
+    let project = tempfile::tempdir().unwrap();
+    let mut app = App::new_with_root(project.path());
+    let mut target = Target::current(&app).unwrap();
+    target.link_generation = Some(10);
+    let copy = staged();
+    let cache = copy.temp.path().to_owned();
+    supply(&mut app, copy, target);
+    assert!(!app.transfer_running());
+    assert!(!cache.exists());
+    assert!(!project.path().join("docs").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_cannot_be_imported_as_a_file() {
+    struct Link;
+    impl Drive for Link {
+        fn browse(&self, _: &str, _: &AtomicBool, _: Instant) -> Result<Vec<Entry>> {
+            unreachable!()
+        }
+        fn download(&self, item: &Entry, path: &Path, _: &AtomicBool, _: Instant) -> Result<()> {
+            fs::write(path.join("other"), "abc").unwrap();
+            std::os::unix::fs::symlink("other", path.join(&item.name)).unwrap();
+            Ok(())
+        }
+    }
+    assert!(matches!(
+        drive::stage(&Link, entry("test", "file", false), &AtomicBool::new(false)),
+        Err(Error::Changed)
+    ));
+}
+
+#[test]
+fn mount_confirms_a_folder_and_rechecks_the_workspace_before_starting() {
+    let project = tempfile::tempdir().unwrap();
+    let mut app = App::new_with_root(project.path());
+    let mut picker = Picker {
+        entries: vec![entry("shared", "1", true)],
+        ..Picker::default()
+    };
+    picker.filter();
+    app.mode = Mode::Quark(Box::new(picker));
+    app.handle_quark_key(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE));
+    let Mode::Quark(p) = &app.mode else { panic!() };
+    assert_eq!(p.cursor(), 0);
+    assert!(p.rows()[0].contains("~/Robotou-Quark"));
+    assert!(p.rows()[1].contains("~/Robotou-Quark"));
+    assert!(p.rows()[3].contains("Robotou-Recovery"));
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    let Mode::Quark(p) = &app.mode else { panic!() };
+    assert_eq!(p.cursor(), 1);
+    assert!(app.quark_mount.is_none());
+    app.workspace_generation += 1;
+    app.handle_quark_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.quark_mount.is_none());
+    let Mode::Quark(p) = &app.mode else { panic!() };
+    assert_eq!(p.error, Some(Error::Destination));
+}

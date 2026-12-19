@@ -150,6 +150,17 @@ impl App {
         if !matches!(self.mode, Mode::Normal) {
             match ev.kind {
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    if matches!(self.mode, Mode::Quark(_)) =>
+                {
+                    if let Mode::Quark(state) = &mut self.mode {
+                        state.choose(if ev.kind == MouseEventKind::ScrollUp {
+                            state.cursor().saturating_sub(1)
+                        } else {
+                            state.cursor().saturating_add(1)
+                        });
+                    }
+                }
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                     if matches!(self.mode, Mode::Usb(_)) =>
                 {
                     if let Mode::Usb(state) = &mut self.mode {
@@ -681,6 +692,7 @@ impl App {
             let part = match self.mode {
                 Mode::HostPicker(_) => robotou_core::ScrollbarPart::HostPicker,
                 Mode::Ports(_) => robotou_core::ScrollbarPart::PortPicker,
+                Mode::Quark(_) => robotou_core::ScrollbarPart::QuarkPicker,
                 Mode::Usb(_) => robotou_core::ScrollbarPart::UsbPicker,
                 _ => robotou_core::ScrollbarPart::WorkspacePicker,
             };
@@ -701,6 +713,7 @@ impl App {
         let part = match self.mode {
             Mode::HostPicker(_) => robotou_core::ScrollbarPart::HostPicker,
             Mode::Ports(_) => robotou_core::ScrollbarPart::PortPicker,
+            Mode::Quark(_) => robotou_core::ScrollbarPart::QuarkPicker,
             Mode::Usb(_) => robotou_core::ScrollbarPart::UsbPicker,
             _ => robotou_core::ScrollbarPart::WorkspacePicker,
         };
@@ -717,6 +730,7 @@ impl App {
         let wanted = first.saturating_add(shown.saturating_sub(1));
         let forwards = self.forward_rows();
         match &mut self.mode {
+            Mode::Quark(state) => state.choose(wanted),
             Mode::Usb(state) => state.choose(wanted),
             Mode::Workspaces(state) => {
                 state.selected = wanted.min(state.matches().len().saturating_sub(1));
@@ -741,6 +755,19 @@ impl App {
     fn click_in_overlay(&mut self, ev: MouseEvent) {
         let area = ui::popup_area(self.screen);
         match std::mem::take(&mut self.mode) {
+            Mode::Quark(state) if state.restoring() => self.mode = Mode::Quark(state),
+            Mode::Quark(mut state) if contains(area, ev.column, ev.row) => {
+                let index =
+                    ui::popup_row_at(area, state.cursor(), state.rows().len(), ev.column, ev.row);
+                if let Some(i) = index {
+                    state.choose(i);
+                }
+                self.mode = Mode::Quark(state);
+                if index.is_some() {
+                    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+                    self.handle_quark_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                }
+            }
             Mode::Usb(mut state) if contains(area, ev.column, ev.row) => {
                 if state.details {
                     state.details = false;

@@ -61,6 +61,8 @@ toml_edit = "0.25.21"
 rustix = { version = "1", features = ["termios"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+fuser = { version = "0.16", default-features = false }
+libc.workspace = true
 rustix = { version = "1", features = ["net", "process", "stdio", "fs"] }
 
 [target.'cfg(windows)'.dependencies]

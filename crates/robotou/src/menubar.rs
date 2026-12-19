@@ -67,6 +67,7 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
             if app.remote.connection.is_some() {
                 list.push(("Ports: forward one here…", "remote.ports", Always));
             }
+            list.push(("Quark Drive", "drive.quark", Always));
             list.push(("USB mapping: inspect local devices", "remote.usb", Always));
             if app.remote.workspace.is_some() {
                 list.push(("Terminal on the host", "remote.terminal", Always));
@@ -265,6 +266,8 @@ impl App {
             let letter = shown
                 .chars()
                 .map(|c| c.to_lowercase().next().unwrap_or(c))
+                // Keep File → Quit on Q when other entries such as Quark are added.
+                .filter(|c| index != 0 || *c != 'q' || command == "app.quit")
                 .find(|c| c.is_alphanumeric() && c.is_ascii() && !used.contains(*c))
                 .map(|c| c.to_string())
                 .unwrap_or_default();

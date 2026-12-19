@@ -986,8 +986,33 @@ impl FilesPane {
 }
 
 impl FilesPane {
+    /// Reserve a transfer for a staged cloud selection, using the same
+    /// destination and conflict policy as a local upload.
+    pub fn prepare_import(
+        &mut self,
+        source: PathBuf,
+        destination: RelPath,
+    ) -> Result<TransferRequest, String> {
+        if self
+            .upload_dir()
+            .and_then(|dir| RelPath::from_local(self.root(), &dir).ok())
+            != Some(destination.clone())
+        {
+            return Err(t!("the selected entries changed; open the prompt again"));
+        }
+        self.prepare_transfer(
+            TransferOperation::Upload {
+                sources: vec![source],
+                destination,
+            },
+            TransferCollisionPolicy::Ask,
+            Vec::new(),
+            None,
+        )
+    }
+
     /// The folder an upload goes to: the selected folder, or the selected file's.
-    fn upload_dir(&self) -> Option<PathBuf> {
+    pub fn upload_dir(&self) -> Option<PathBuf> {
         if self.parent_selected() {
             return None;
         }

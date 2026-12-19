@@ -14750,3 +14750,27 @@ fn remote_status_bar_shows_rtt_quality_degraded_place_menu_and_older_server_fall
         "{old_tip}"
     );
 }
+
+#[test]
+fn quark_staged_folder_goes_to_the_open_ssh_workspace_only() {
+    let (host, mut app) = test_workspace("quark-workspace");
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("quark-docs");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("remote.txt"), "cloud").unwrap();
+    let cache = app.files_root();
+    app.import_staged(temp, source, robotou_core::workspace_fs::RelPath::root());
+    wait_until(&mut app, "Quark transfer", |app| !app.transfer_running());
+    let status = app
+        .last_transfer_status()
+        .unwrap_or_else(|| panic!("{}", message(&app)));
+    assert!(status.counts.copied > 0, "{status:?}");
+    assert_eq!(host_text(&host, "quark-docs/remote.txt"), "cloud");
+    assert!(!cache.join("quark-docs/remote.txt").exists());
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn with_quark_ssh_fixture(test: impl FnOnce(robotou_remote::OpenSsh, &std::path::Path)) {
+    let host = OutageSshd::start();
+    test(host.ssh(), &host.home);
+}

@@ -1,0 +1,510 @@
+use super::*;
+use std::fs;
+use std::path::Path;
+use std::sync::Mutex;
+
+struct Record {
+    parent: String,
+    entry: Entry,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+pub(crate) struct Memory {
+    items: Mutex<Vec<Record>>,
+    fail_publish: AtomicBool,
+    lost_move_reply: AtomicBool,
+    fail_rename: AtomicBool,
+    fail_after_temp: AtomicBool,
+    populate_during_move: AtomicBool,
+}
+
+pub(crate) fn root() -> Entry {
+    Entry {
+        id: "root".into(),
+        version: "1".into(),
+        name: "documents".into(),
+        size: 0,
+        dir: true,
+    }
+}
+
+impl Memory {
+    pub(crate) fn seeded() -> Self {
+        let drive = Self::default();
+        drive.items.lock().unwrap().push(Record {
+            parent: "root".into(),
+            entry: Entry {
+                id: "first".into(),
+                version: "1".into(),
+                name: "data".into(),
+                size: 3,
+                dir: false,
+            },
+            bytes: b"abc".to_vec(),
+        });
+        drive
+    }
+    pub(crate) fn with_root() -> Self {
+        let drive = Memory::seeded();
+        drive.items.lock().unwrap().push(Record {
+            parent: "0".into(),
+            entry: root(),
+            bytes: vec![],
+        });
+        drive
+    }
+    pub(crate) fn bytes(&self, name: &str) -> Option<Vec<u8>> {
+        self.items
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.parent == "root" && r.entry.name == name)
+            .map(|r| r.bytes.clone())
+    }
+    pub(crate) fn archived(&self, bytes: &[u8]) -> bool {
+        let items = self.items.lock().unwrap();
+        items.iter().any(|r| {
+            !r.entry.dir
+                && r.bytes == bytes
+                && items.iter().any(|folder| {
+                    folder.entry.id == r.parent && folder.entry.name.starts_with("old-")
+                })
+        })
+    }
+}
+impl Drive for Memory {
+    fn browse(&self, parent: &str, _: &AtomicBool, _: Instant) -> Result<Vec<Entry>> {
+        Ok(self
+            .items
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.parent == parent)
+            .map(|r| r.entry.clone())
+            .collect())
+    }
+    fn download(&self, item: &Entry, path: &Path, _: &AtomicBool, _: Instant) -> Result<()> {
+        let items = self.items.lock().unwrap();
+        let file = items
+            .iter()
+            .find(|r| r.entry.id == item.id)
+            .ok_or(Error::Changed)?;
+        fs::write(path.join(&item.name), &file.bytes).unwrap();
+        Ok(())
+    }
+    fn change(&self, parent: &str, op: Change<'_>, _: &AtomicBool, _: Instant) -> Result<String> {
+        let mut items = self.items.lock().unwrap();
+        let (name, dir, bytes) = match op {
+            Change::Rename(entry, name) => {
+                if self.fail_rename.swap(false, Ordering::SeqCst)
+                    || (entry.name.starts_with("robotou-move-")
+                        && self.fail_after_temp.swap(false, Ordering::SeqCst))
+                {
+                    return Err(Error::Command);
+                }
+                let file = items
+                    .iter_mut()
+                    .find(|r| r.parent == parent && r.entry == *entry)
+                    .ok_or(Error::Changed)?;
+                file.entry.name = name.into();
+                return Ok(entry.id.clone());
+            }
+            Change::Move(id) => {
+                if parent == "root" && self.fail_publish.swap(false, Ordering::SeqCst) {
+                    return Err(Error::Command);
+                }
+                items.iter_mut().find(|r| r.entry.id == id).unwrap().parent = parent.into();
+                if self.populate_during_move.swap(false, Ordering::SeqCst) {
+                    items.push(Record {
+                        parent: id.into(),
+                        entry: Entry {
+                            id: "late".into(),
+                            name: "late file".into(),
+                            size: 1,
+                            dir: false,
+                            version: "1".into(),
+                        },
+                        bytes: vec![3],
+                    });
+                }
+                if self.lost_move_reply.swap(false, Ordering::SeqCst) {
+                    return Err(Error::Command);
+                }
+                return Ok(id.into());
+            }
+            Change::Folder(name) => (name.to_string(), true, Vec::new()),
+            Change::Upload(file) => (
+                file.file_name().unwrap().to_str().unwrap().to_owned(),
+                false,
+                fs::read(file).unwrap(),
+            ),
+        };
+        let id = format!("item{}", items.len());
+        items.push(Record {
+            parent: parent.into(),
+            entry: Entry {
+                id: id.clone(),
+                version: "1".into(),
+                name,
+                dir,
+                size: bytes.len() as u64,
+            },
+            bytes,
+        });
+        Ok(id)
+    }
+}
+
+fn apply(
+    src: &mut Source,
+    drive: &Memory,
+    op: u32,
+    ino: u32,
+    offset: u64,
+    data: &[u8],
+) -> Result<Vec<u8>> {
+    let mut req = [0; 16];
+    req[..4].copy_from_slice(&((op << 28) | ino).to_be_bytes());
+    req[4..12].copy_from_slice(&offset.to_be_bytes());
+    req[12..].copy_from_slice(&(data.len() as u32).to_be_bytes());
+    src.mutate(drive, &AtomicBool::new(false), req, data)
+}
+fn source(drive: &Memory) -> Source {
+    Source::inventory(drive, root(), &AtomicBool::new(false))
+        .unwrap()
+        .0
+}
+
+#[test]
+fn writes_preserve_unmodified_bytes_and_delete_archives_the_published_version() {
+    let drive = Memory::seeded();
+    let mut src = source(&drive);
+    apply(&mut src, &drive, WRITE, 2, 1, b"X").unwrap();
+    assert_eq!(drive.bytes("data").unwrap(), b"abc");
+    apply(&mut src, &drive, COMMIT, 2, 0, b"").unwrap();
+    assert_eq!(drive.bytes("data").unwrap(), b"aXc");
+    assert!(drive.archived(b"abc"));
+    apply(&mut src, &drive, UNLINK, 2, 0, b"").unwrap();
+    assert!(drive.archived(b"aXc"));
+    assert!(drive.bytes("data").is_none());
+    assert_eq!(source(&drive).files.len(), 1);
+    assert!(apply(&mut src, &drive, UNLINK, 2, 0, b"").is_err());
+}
+
+#[test]
+fn concurrent_update_blocks_overwrite_and_delete_and_preserves_the_local_draft() {
+    let drive = Memory::seeded();
+    let mut src = source(&drive);
+    let mut stale = source(&drive);
+    drive.items.lock().unwrap()[0].entry.version = "2".into();
+    assert!(apply(&mut stale, &drive, UNLINK, 2, 0, b"").is_err());
+    apply(&mut src, &drive, RESIZE, 2, 0, b"").unwrap();
+    apply(&mut src, &drive, WRITE, 2, 0, b"draft").unwrap();
+    assert!(apply(&mut src, &drive, COMMIT, 2, 0, b"").is_err());
+    assert_eq!(drive.bytes("data").unwrap(), b"abc");
+    let path = src.files[1].cache.as_ref().unwrap().source.clone();
+    drop(src);
+    assert_eq!(fs::read(&path).unwrap(), b"draft");
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn failed_publish_restores_old_cloud_file_without_repeating_upload() {
+    let drive = Memory::seeded();
+    let mut src = source(&drive);
+    drive.fail_publish.store(true, Ordering::SeqCst);
+    apply(&mut src, &drive, WRITE, 2, 1, b"y").unwrap();
+    assert!(apply(&mut src, &drive, COMMIT, 2, 0, b"").is_err());
+    let count = drive.items.lock().unwrap().len();
+    assert!(apply(&mut src, &drive, COMMIT, 2, 0, b"").is_err());
+    assert_eq!(drive.items.lock().unwrap().len(), count);
+    assert_eq!(drive.bytes("data").unwrap(), b"abc");
+    src.files[1].cache.take();
+}
+
+#[test]
+fn create_and_remove_are_scoped_to_known_parents_and_empty_folders() {
+    let drive = Memory::seeded();
+    let mut src = source(&drive);
+    for name in ["../secret", "Robotou-Recovery", ".git", "data", "a/b"] {
+        assert!(apply(&mut src, &drive, CREATE, 1, 0, name.as_bytes()).is_err());
+    }
+    assert!(apply(&mut src, &drive, RMDIR, 1, 0, b"").is_err());
+    assert!(apply(&mut src, &drive, CREATE, 100, 0, b"x").is_err());
+    apply(&mut src, &drive, MKDIR, 1, 0, b"sub").unwrap();
+    apply(&mut src, &drive, CREATE, 3, 0, b"new").unwrap();
+    apply(&mut src, &drive, WRITE, 4, 0, b"1234").unwrap();
+    apply(&mut src, &drive, COMMIT, 4, 0, b"").unwrap();
+    assert!(apply(&mut src, &drive, RMDIR, 3, 0, b"").is_err());
+    apply(&mut src, &drive, UNLINK, 4, 0, b"").unwrap();
+    apply(&mut src, &drive, RMDIR, 3, 0, b"").unwrap();
+    assert!(drive.archived(b"1234"));
+    assert!(apply(&mut src, &drive, CREATE, 3, 0, b"denied").is_err());
+}
+
+#[test]
+fn rename_rejects_an_unexpected_destination_and_rolls_back_on_failure() {
+    let drive = Memory::seeded();
+    let mut src = source(&drive);
+    apply(&mut src, &drive, CREATE, 1, 0, b"draft").unwrap();
+    apply(&mut src, &drive, WRITE, 3, 0, b"new text").unwrap();
+    for (expected, name) in [(0, "data"), (2, "other"), (0, "../bad"), (0, RECOVERY)] {
+        assert!(apply(&mut src, &drive, RENAME, 3, expected, name.as_bytes()).is_err());
+    }
+    drive.fail_rename.store(true, Ordering::SeqCst);
+    assert!(apply(&mut src, &drive, RENAME, 3, 2, b"data").is_err());
+    assert_eq!(drive.bytes("data").unwrap(), b"abc");
+    assert_eq!(drive.bytes("draft").unwrap(), b"new text");
+    assert_eq!(src.files[2].original.name, "draft");
+    assert!(!src.files[1].removed);
+}
+
+#[test]
+fn rename_checks_cloud_versions_and_preserves_changed_targets() {
+    let drive = Memory::seeded();
+    let mut src = source(&drive);
+    apply(&mut src, &drive, CREATE, 1, 0, b"staged").unwrap();
+    apply(&mut src, &drive, WRITE, 3, 0, b"test").unwrap();
+    apply(&mut src, &drive, COMMIT, 3, 0, b"").unwrap();
+    drive.items.lock().unwrap()[0].entry.version = "another save".into();
+    assert_eq!(
+        apply(&mut src, &drive, RENAME, 3, 2, b"data"),
+        Err(Error::Changed)
+    );
+    assert_eq!(drive.bytes("data").unwrap(), b"abc");
+    assert_eq!(drive.bytes("staged").unwrap(), b"test");
+    assert!(!drive.archived(b"abc"));
+}
+
+#[test]
+fn rename_before_close_keeps_the_writer_and_switches_the_cache_name() {
+    let drive = Memory::seeded();
+    let mut src = source(&drive);
+    apply(&mut src, &drive, CREATE, 1, 0, b"draft").unwrap();
+    apply(&mut src, &drive, WRITE, 3, 0, b"new").unwrap();
+    apply(&mut src, &drive, RENAME, 3, 2, b"data").unwrap();
+    assert!(drive.archived(b"abc"));
+    assert!(drive.bytes("draft").is_none());
+    assert_eq!(drive.bytes("data").unwrap(), b"new");
+    apply(&mut src, &drive, WRITE, 3, 3, b" draft").unwrap();
+    apply(&mut src, &drive, COMMIT, 3, 0, b"").unwrap();
+    assert_eq!(drive.bytes("data").unwrap(), b"new draft");
+}
+
+fn create_file(src: &mut Source, drive: &Memory, parent: u32, name: &str, data: &[u8]) -> u32 {
+    let id = apply(src, drive, CREATE, parent, 0, name.as_bytes()).unwrap();
+    let ino = u32::from_be_bytes(id.try_into().unwrap());
+    apply(src, drive, WRITE, ino, 0, data).unwrap();
+    apply(src, drive, COMMIT, ino, 0, b"").unwrap();
+    ino
+}
+
+#[test]
+fn move_checks_parent_cycles_depth_and_stale_ancestors_before_mutating() {
+    let drive = Memory::seeded();
+    let mut src = source(&drive);
+    apply(&mut src, &drive, MKDIR, 1, 0, b"A").unwrap();
+    apply(&mut src, &drive, MKDIR, 3, 0, b"B").unwrap();
+    for parent in [2u64, 3, 4, 90] {
+        assert!(apply(&mut src, &drive, RENAME, 3, parent << 32, b"other").is_err());
+    }
+    assert_eq!(src.files[2].parent, 1);
+    drive
+        .items
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find(|r| r.entry.name == "A")
+        .unwrap()
+        .parent = "outside".into();
+    assert!(apply(&mut src, &drive, RENAME, 2, 4 << 32, b"data").is_err());
+    assert_eq!(drive.bytes("data").unwrap(), b"abc");
+
+    let mut parent = 1;
+    for _ in 1..drive::MAX_DEPTH {
+        src.files.push(Slot::new(root(), parent));
+        parent = src.files.len() as u32;
+    }
+    assert_eq!(src.check_move(2, parent), Err(Error::Limit));
+}
+
+#[test]
+fn move_keeps_both_unrelated_names_when_source_and_target_names_collide() {
+    let drive = Memory::seeded();
+    let mut src = source(&drive);
+    apply(&mut src, &drive, MKDIR, 1, 0, b"folder").unwrap();
+    create_file(&mut src, &drive, 1, "target", b"preserve source sibling");
+    create_file(&mut src, &drive, 3, "data", b"preserve target sibling");
+    let to = create_file(&mut src, &drive, 3, "target", b"old");
+    let dest = (3u64 << 32) | u64::from(to);
+    assert!(apply(&mut src, &drive, RENAME, 2, 3 << 32, b"target").is_err());
+    apply(&mut src, &drive, RENAME, 2, dest, b"target").unwrap();
+    assert_eq!(drive.bytes("target").unwrap(), b"preserve source sibling");
+    assert!(drive.bytes("data").is_none());
+    assert!(drive.archived(b"old"));
+    let items = drive.items.lock().unwrap();
+    let parent = &src.files[2].original.id;
+    let child = |name: &str| {
+        items
+            .iter()
+            .find(|r| &r.parent == parent && r.entry.name == name)
+            .unwrap()
+            .bytes
+            .clone()
+    };
+    assert_eq!(child("data"), b"preserve target sibling");
+    assert_eq!(child("target"), b"abc");
+    assert!(items
+        .iter()
+        .all(|r| !r.entry.name.starts_with("robotou-move-")));
+}
+
+#[test]
+fn move_and_rename_restores_both_sides_if_final_rename_fails() {
+    let drive = Memory::seeded();
+    let mut src = source(&drive);
+    apply(&mut src, &drive, MKDIR, 1, 0, b"folder").unwrap();
+    let to = create_file(&mut src, &drive, 3, "target", b"old");
+    drive.fail_rename.store(true, Ordering::SeqCst);
+    let dest = (3u64 << 32) | u64::from(to);
+    assert!(apply(&mut src, &drive, RENAME, 2, dest, b"target").is_err());
+    assert_eq!(drive.bytes("data").unwrap(), b"abc");
+    assert_eq!(src.files[1].parent, 1);
+    assert!(!src.files[to as usize - 1].removed);
+    assert!(drive
+        .items
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.entry.name == "target"
+            && r.parent == src.files[2].original.id
+            && r.bytes == b"old"));
+}
+
+#[test]
+fn move_verifies_a_lost_cloud_reply_and_keeps_the_original_inode() {
+    let drive = Memory::seeded();
+    let mut src = source(&drive);
+    apply(&mut src, &drive, MKDIR, 1, 0, b"folder").unwrap();
+    drive.lost_move_reply.store(true, Ordering::SeqCst);
+    apply(&mut src, &drive, RENAME, 2, 3 << 32, b"data").unwrap();
+    assert_eq!(src.files[1].parent, 3);
+    assert_eq!(src.files[1].original.id, "first");
+    assert!(drive.bytes("data").is_none());
+    assert!(!drive.lost_move_reply.load(Ordering::SeqCst));
+    apply(&mut src, &drive, RENAME, 2, 1 << 32, b"data").unwrap();
+    assert_eq!(drive.bytes("data").unwrap(), b"abc");
+}
+
+#[test]
+fn case_only_rename_rolls_back_and_keeps_the_same_file_and_cache() {
+    let drive = Memory::seeded();
+    let mut src = source(&drive);
+    drive.fail_after_temp.store(true, Ordering::SeqCst);
+    assert!(apply(&mut src, &drive, RENAME, 2, 2, b"DATA").is_err());
+    assert_eq!(drive.bytes("data").unwrap(), b"abc");
+    assert_eq!(drive.items.lock().unwrap().len(), 1);
+    apply(&mut src, &drive, WRITE, 2, 1, b"Z").unwrap();
+    apply(&mut src, &drive, RENAME, 2, 2, b"DATA").unwrap();
+    assert_eq!(drive.bytes("DATA").unwrap(), b"aZc");
+    assert!(!src.files[1].removed);
+    assert_eq!(
+        src.files[1]
+            .cache
+            .as_ref()
+            .unwrap()
+            .source
+            .file_name()
+            .unwrap(),
+        "DATA"
+    );
+    apply(&mut src, &drive, WRITE, 2, 3, b"d").unwrap();
+    apply(&mut src, &drive, COMMIT, 2, 0, b"").unwrap();
+    assert_eq!(drive.bytes("DATA").unwrap(), b"aZcd");
+}
+
+#[test]
+fn case_only_move_across_folders_preserves_unrelated_siblings() {
+    let drive = Memory::seeded();
+    let mut src = source(&drive);
+    apply(&mut src, &drive, MKDIR, 1, 0, b"folder").unwrap();
+    apply(&mut src, &drive, RENAME, 2, 3 << 32, b"DATA").unwrap();
+    assert_eq!(src.files[1].parent, 3);
+    assert_eq!(src.files[1].original.name, "DATA");
+    assert_eq!(src.files[1].original.id, "first");
+    let sibling = create_file(&mut src, &drive, 1, "Data", b"keep");
+    let dest = (1 << 32) | u64::from(sibling);
+    assert_eq!(
+        apply(&mut src, &drive, RENAME, 2, dest, b"data"),
+        Err(Error::Changed)
+    );
+    assert_eq!(drive.bytes("Data").unwrap(), b"keep");
+}
+
+#[test]
+fn replacing_a_directory_requires_an_empty_target_on_both_sides() {
+    let drive = Memory::seeded();
+    let mut src = source(&drive);
+    apply(&mut src, &drive, MKDIR, 1, 0, b"from").unwrap();
+    apply(&mut src, &drive, MKDIR, 1, 0, b"to").unwrap();
+    let original = src.files[3].original.id.clone();
+    assert!(apply(&mut src, &drive, RENAME, 2, 4, b"to").is_err());
+    assert!(apply(&mut src, &drive, RENAME, 3, 2, b"data").is_err());
+    let child = create_file(&mut src, &drive, 4, "child", b"keep");
+    assert!(apply(&mut src, &drive, RENAME, 3, 4, b"to").is_err());
+    src.files[child as usize - 1].removed = true; // Simulate an out-of-date local directory view.
+    assert!(apply(&mut src, &drive, RENAME, 3, 4, b"to").is_err());
+    let items = drive.items.lock().unwrap();
+    assert!(items
+        .iter()
+        .any(|r| r.parent == original && r.bytes == b"keep"));
+    assert!(!items.iter().any(|r| r.entry.name == RECOVERY));
+}
+
+#[test]
+fn concurrent_insert_restores_the_moved_directory_and_its_new_child() {
+    let drive = Memory::seeded();
+    let mut src = source(&drive);
+    apply(&mut src, &drive, MKDIR, 1, 0, b"from").unwrap();
+    apply(&mut src, &drive, MKDIR, 1, 0, b"to").unwrap();
+    let original = src.files[3].original.id.clone();
+    drive.populate_during_move.store(true, Ordering::SeqCst);
+    assert_eq!(
+        apply(&mut src, &drive, RENAME, 3, 4, b"to"),
+        Err(Error::Changed)
+    );
+    let items = drive.items.lock().unwrap();
+    assert!(items
+        .iter()
+        .any(|r| r.parent == "root" && r.entry.name == "to" && r.entry.id == original));
+    assert!(items
+        .iter()
+        .any(|r| r.parent == original && r.entry.id == "late"));
+    assert!(items
+        .iter()
+        .any(|r| r.parent == "root" && r.entry.name == "from"));
+}
+
+#[test]
+fn replacement_archives_only_the_empty_directory_and_keeps_source_children() {
+    let drive = Memory::seeded();
+    let mut src = source(&drive);
+    apply(&mut src, &drive, MKDIR, 1, 0, b"from").unwrap();
+    apply(&mut src, &drive, MKDIR, 1, 0, b"to").unwrap();
+    let child = create_file(&mut src, &drive, 3, "child", b"keep");
+    apply(&mut src, &drive, RENAME, 3, 4, b"to").unwrap();
+    assert!(src.files[3].removed);
+    assert_eq!(src.files[2].original.name, "to");
+    assert_eq!(src.files[child as usize - 1].parent, 3);
+    let items = drive.items.lock().unwrap();
+    let archived = items
+        .iter()
+        .find(|r| r.entry.id == src.files[3].original.id)
+        .unwrap();
+    assert!(items
+        .iter()
+        .any(|r| r.entry.id == archived.parent && r.entry.name.starts_with("old-")));
+}
+
+mod recovery_tests;
