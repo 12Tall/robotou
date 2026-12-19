@@ -89,3 +89,27 @@ fn mail_waits_for_all_replies_and_disconnect_is_not_success() {
     drop(b);
     assert!(job.poll() == Some(Outcome::Failed));
 }
+
+#[test]
+fn keyboard_and_status_share_one_pending_sync_request() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = App::new_default();
+    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT));
+    assert!(std::mem::take(&mut app.sync_view.now));
+    app.run_status_item(crate::statusbar::StatusItem::Sync, (0, 0));
+    assert!(app.sync_view.now);
+}
+
+#[test]
+fn a_manual_run_reports_each_result_once_and_scheduled_runs_stay_quiet() {
+    let mut hub = Hub::with_settings(Settings::default(), Instant::now());
+    hub.record(0, Outcome::Synced);
+    assert!(hub.take_report().is_none());
+    hub.manual_results = Some([None; 3]);
+    hub.record(1, Outcome::Synced);
+    hub.record(2, Outcome::Failed);
+    let summary = hub.take_report().unwrap();
+    assert!(summary.contains(tr("Calendar")) && summary.contains(tr("Synced")));
+    assert!(summary.contains(tr("Microsoft To Do")) && summary.contains("Alt+S"));
+    assert!(hub.take_report().is_none());
+}

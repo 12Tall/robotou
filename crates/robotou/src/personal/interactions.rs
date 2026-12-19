@@ -143,7 +143,7 @@ fn task_form_navigates_empty_fields_and_preserves_pasted_text() -> Result<()> {
     p.popup_paste("#出差", &mut ctx);
     p.apply(KeyCode::Enter)?;
     assert_eq!(p.rows[0].draft, "采购 | 2027-01-02 | 1 | #出差");
-    p.apply(KeyCode::Char('e'))?;
+    p.apply(KeyCode::Enter)?;
     p.apply(KeyCode::Tab)?;
     p.apply(KeyCode::Char('单'))?;
     p.apply(KeyCode::Enter)?;
@@ -330,6 +330,19 @@ fn all_day_picker_sets_inclusive_range_and_colored_category() -> Result<()> {
 }
 
 #[test]
+fn accepting_calendar_pickers_keeps_the_named_zone_and_custom_rule() -> Result<()> {
+    let spec = "2027-03-08 09:00 America/New_York | 晨会 | weekly/2:Mon,Fri@Sun#5 | 15 | 10:00";
+    let mut draft = Draft::new(spec.to_owned());
+    for (field, index) in [(Field::Start, 0), (Field::Repeat, 2)] {
+        let mut picker = Picker::new(field, index, &draft, &[]).unwrap();
+        let value = picker.change(Pick::Key(KeyCode::Enter)).unwrap();
+        draft.replace_field(index, &value)?;
+    }
+    assert_eq!(format!("{}{}", draft.left, draft.right), spec);
+    Ok(())
+}
+
+#[test]
 fn applying_an_existing_custom_reminder_does_not_clear_it() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let mut p = Planner::<Calendar>::new(Some(tmp.path().to_owned()));
@@ -390,7 +403,7 @@ fn task_hits_follow_the_scrolled_list_and_not_the_frame_origin() -> Result<()> {
     p.handle_mouse(scroll, &mut ctx);
     assert_eq!(p.selected, 5);
     p.handle_mouse(click(1, 1), &mut ctx);
-    p.apply(KeyCode::Char('x'))?;
+    p.apply(KeyCode::Delete)?;
     paint(&mut p, 78, 7);
     p.handle_mouse(click(10, 5), &mut ctx);
     assert!(matches!(p.mode, Mode::Delete(_)));

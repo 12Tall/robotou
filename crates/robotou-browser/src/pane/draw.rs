@@ -293,7 +293,7 @@ fn draw_message(tab: &PageTab, area: Rect, buf: &mut Buffer) {
             ),
             (message.clone(), Style::default()),
             (String::new(), Style::default()),
-            (t!("press r to retry"), dim),
+            (t!("press F5 to retry"), dim),
         ],
         Load::Idle => Vec::new(),
     };

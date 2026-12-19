@@ -229,6 +229,12 @@ impl App {
                 lines.push(tr("Click opens language server menu").to_string());
                 lines
             }
+            StatusItem::Sync => vec![tr(if self.sync_view.running {
+                "Sync history"
+            } else {
+                "Sync selected modules now"
+            })
+            .to_owned()],
             StatusItem::Jobs => {
                 let views = self.job_views();
                 let mut lines = vec![t!("Running jobs: {count}", count = views.len())];

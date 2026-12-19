@@ -85,18 +85,19 @@ fn item_url(collection: &str, id: &str) -> Result<Url> {
     Ok(url)
 }
 
+fn is_calendar_delta(url: &Url) -> bool {
+    url.as_str()
+        .split_once('?')
+        .is_some_and(|(base, q)| base.eq_ignore_ascii_case(DELTA) && !q.is_empty())
+        && url.fragment().is_none()
+}
+
 fn continuation(raw: &str) -> Result<Url> {
     // The service owns the opaque query. Never follow a link to a different
     // authority, account or resource, including one loaded back from SQLite.
     ensure!(!raw.chars().any(char::is_control), "invalid Graph cursor");
     let url = Url::parse(raw)?;
-    ensure!(
-        url.as_str()
-            .split_once('?')
-            .is_some_and(|(base, q)| base.eq_ignore_ascii_case(DELTA) && !q.is_empty())
-            && url.fragment().is_none(),
-        "untrusted Graph calendar cursor"
-    );
+    ensure!(is_calendar_delta(&url), "untrusted Graph calendar cursor");
     Ok(url)
 }
 
@@ -186,7 +187,7 @@ impl<F: FnMut(Request) -> Result<Reply>> Graph<F> {
             return Ok(Some(Change::Unsupported(event_id.into(), "cancelled")));
         }
         // Envelope and version errors fail the page; features we cannot
-        // faithfully represent (e.g. a finite series) stay on Outlook.
+        // faithfully represent (e.g. a multi-weekday relative month) stay on Outlook.
         Ok(Some(match decode(event) {
             Ok(record) => Change::Put(record),
             Err(err) => Change::Unsupported(event_id.into(), Skip::code(&err)),
@@ -220,7 +221,11 @@ impl<F: FnMut(Request) -> Result<Reply>> Peer for Graph<F> {
         (&self.account, "primary")
     }
 
-    fn changes(&mut self, cursor: &str) -> Result<Page> {
+    fn window_start(&self) -> Option<NaiveDate> {
+        Some(self.start)
+    }
+
+    fn changes(&mut self, cursor: &str) -> Result<Option<Page>> {
         let url = if cursor.is_empty() {
             ensure!(self.start < self.end, "invalid calendar window");
             let mut url = Url::parse(DELTA)?;
@@ -232,6 +237,11 @@ impl<F: FnMut(Request) -> Result<Reply>> Peer for Graph<F> {
             continuation(cursor)?
         };
         let (status, data) = self.get(url)?;
+        // Only the calendarView continuation can expire. Never follow a
+        // server-supplied reset URL or interpret a failed item lookup this way.
+        if status == 410 && !cursor.is_empty() {
+            return Ok(None);
+        }
         ensure!(status == 200, "Graph calendar delta failed ({status})");
         let (next, more) = match (data.get("@odata.nextLink"), data.get("@odata.deltaLink")) {
             (Some(n), None) => (n, true),
@@ -250,11 +260,11 @@ impl<F: FnMut(Request) -> Result<Reply>> Peer for Graph<F> {
                 changes.push(change);
             }
         }
-        Ok(Page {
+        Ok(Some(Page {
             changes,
             cursor: cursor.to_owned(),
             more,
-        })
+        }))
     }
 
     fn retry_skipped(&mut self, id: &str) -> Result<Option<Change>> {

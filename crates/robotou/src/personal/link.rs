@@ -24,7 +24,7 @@ fn store(root: Option<&Path>, editing: bool) -> Result<Connection> {
         ensure!(
             path.join("local.sqlite3").is_file(),
             "{}",
-            tr("Todo unavailable; press r to retry")
+            tr("Todo unavailable; press F5 to retry")
         );
     }
     open(&path, Tasks::SCHEMA)
@@ -53,13 +53,13 @@ impl<B: Board> Planner<B> {
                 return Ok(false);
             };
             match code {
-                KeyCode::Char(' ') => {
+                KeyCode::Char('D') => {
                     let db = store(self.root.as_deref(), true)?;
                     Tasks::default().action(code, Some((&db, key)))?;
                     self.refresh();
                     return Ok(true);
                 }
-                KeyCode::Char('e') | KeyCode::Enter => {
+                KeyCode::Enter => {
                     enabled()?;
                     (Some(key), Draft::new(row.draft.clone()))
                 }

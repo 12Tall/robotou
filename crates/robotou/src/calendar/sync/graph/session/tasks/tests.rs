@@ -1,4 +1,6 @@
 use super::*;
+mod extended;
+mod feed;
 mod recovery;
 
 fn db() -> Result<Connection> {

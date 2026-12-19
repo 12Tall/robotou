@@ -2774,7 +2774,7 @@ impl MailPane {
                     self.show_tools(false);
                     Handled::Yes
                 }
-                KeyCode::Char('A') | KeyCode::Char('a') | KeyCode::Enter => {
+                KeyCode::Char('A') => {
                     open.view = View::AddAccount(Box::new(Self::account_form()));
                     Handled::Yes
                 }
@@ -2847,16 +2847,18 @@ impl MailPane {
             }
             return Handled::Yes;
         }
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        let find = robotou_core::keymap::control(key, 'f');
+        if !find
+            && key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
             return Handled::No;
         }
         if compose_dirty
             && matches!(
                 key.code,
-                KeyCode::Enter | KeyCode::Char('r' | 'R' | 'f' | 'c' | 'F' | 'A' | 'X' | 'm')
+                KeyCode::Enter | KeyCode::Char('r' | 'R' | 'f' | 'n' | 'F' | 'A' | 'X' | 'm')
             )
         {
             self.warn(t!(
@@ -2879,7 +2881,7 @@ impl MailPane {
             }
             KeyCode::Char('B') => self.show_tools(false),
             KeyCode::Char('N') => self.quiet_hours(),
-            KeyCode::Char('/') => {
+            _ if find => {
                 let query = open.boxes[current].search_filter.query.clone();
                 open.boxes[current].search_input = Some(query);
             }
@@ -2908,7 +2910,7 @@ impl MailPane {
             KeyCode::Char('r') => self.open_selected(Then::Reply),
             KeyCode::Char('R') => self.open_selected(Then::ReplyAll),
             KeyCode::Char('f') => self.open_selected(Then::Forward),
-            KeyCode::Char('c') => self.compose(current, Draft::default(), None),
+            KeyCode::Char('n') => self.compose(current, Draft::default(), None),
             KeyCode::Char(' ') => {
                 let b = &mut open.boxes[current];
                 if let Some(uid) = b.selected().map(|m| m.uid) {
@@ -2917,7 +2919,7 @@ impl MailPane {
                 b.cursor.selected = (b.cursor.selected + 1).min(count.saturating_sub(1));
                 b.follow_selection = true;
             }
-            KeyCode::Char('d') => {
+            KeyCode::Delete => {
                 let group = Self::message_group(open);
                 if let Some(group) = group.filter(|group| group.marked) {
                     open.confirm = Some(Confirm::DeleteMessages(group));
@@ -2969,7 +2971,7 @@ impl MailPane {
                 }
             }
             KeyCode::Char('s') => self.toggle_flag("\\Flagged"),
-            KeyCode::Char('g') => {
+            KeyCode::F(5) => {
                 let b = &mut open.boxes[current];
                 b.worker.send(Request::Folders);
                 if b.search_active {
@@ -3164,7 +3166,7 @@ impl MailPane {
                     return Handled::Yes;
                 }
             }
-            KeyCode::Char('d') => {
+            KeyCode::Delete => {
                 if let Some(open) = self.open_mut() {
                     let account = open
                         .vault
@@ -3439,7 +3441,7 @@ impl MailPane {
                             }
                         }
                     }
-                    KeyCode::Char('x') => {
+                    KeyCode::Delete => {
                         if let Some(folder) = b.folders.get(cursor.selected) {
                             if folder.role == Some(Role::Inbox)
                                 || (folder.special_use
@@ -3768,7 +3770,7 @@ impl MailPane {
                     self.tree.selected = at;
                 }
             }
-            (KeyCode::Char('c'), _) => match address {
+            (KeyCode::Char('n'), _) => match address {
                 Some(address) => self.ask("mail.compose", vec![address]),
                 None => self.warn(t!("choose an account first")),
             },
@@ -3777,7 +3779,7 @@ impl MailPane {
                     open.confirm = Some(Confirm::RemoveAccount(account.address.clone()));
                 }
             }
-            (KeyCode::Char('g'), _) => {
+            (KeyCode::F(5), _) => {
                 for b in &mut open.boxes {
                     b.worker.send(Request::Folders);
                 }
@@ -6055,11 +6057,11 @@ impl Pane for MailPane {
         let mut items = Vec::new();
         if self.part == Part::Panel {
             items.push(item(
-                "c",
+                "n",
                 "mail.write",
                 "Write a message from the selected account",
             ));
-            items.push(item("g", "mail.refresh", "Read the folders again"));
+            items.push(item("F5", "mail.refresh", "Read the folders again"));
         }
         if self.part == Part::Whole
             && matches!(&self.state, State::Open(o) if matches!(o.view, View::List))
@@ -6812,12 +6814,12 @@ impl Pane for MailPane {
         }
         // The panel's toolbar: the keys that write and read the folders again.
         let panel_key = match id {
-            "mail.write" => Some('c'),
-            "mail.refresh" => Some('g'),
+            "mail.write" => Some(KeyCode::Char('n')),
+            "mail.refresh" => Some(KeyCode::F(5)),
             _ => None,
         };
         if let Some(c) = panel_key.filter(|_| self.part == Part::Panel) {
-            self.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), ctx);
+            self.handle_key(KeyEvent::new(c, KeyModifiers::NONE), ctx);
             return true;
         }
         match id {
@@ -7453,10 +7455,10 @@ impl MailPane {
             State::Open(open) if self.part == Part::Panel && matches!(open.view, View::List) => &[
                 ("Enter", "open"),
                 ("→/←", "expand/collapse"),
-                ("c", "write"),
+                ("n", "write"),
                 ("A", "add account"),
                 ("X", "remove account"),
-                ("g", "refresh"),
+                ("F5", "refresh"),
                 ("L", "lock"),
             ],
             State::Open(open) => match &open.view {
@@ -7466,7 +7468,7 @@ impl MailPane {
                 View::List => &[
                     ("Space", "mark"),
                     ("Enter", "read"),
-                    ("/", "search"),
+                    ("Ctrl+F", "search"),
                     ("U", "Local drafts"),
                     ("K", "Contacts"),
                     ("O", "Offline mail"),
@@ -7474,17 +7476,17 @@ impl MailPane {
                     ("B", "Outbox"),
                     ("!/*/@", "filters"),
                     ("T", "threads"),
-                    ("c", "write"),
+                    ("n", "write"),
                     ("r", "reply"),
                     ("R", "reply all"),
                     ("f", "forward"),
-                    ("d", "delete"),
+                    ("Delete", "delete"),
                     ("m", "move"),
                     ("J", "Spam"),
                     ("H", "Not spam"),
                     ("u", "read/unread"),
                     ("s", "star"),
-                    ("g", "refresh"),
+                    ("F5", "refresh"),
                     ("F", "folders"),
                     ("Tab", "next account"),
                     ("A", "add account"),
@@ -7511,7 +7513,7 @@ impl MailPane {
                     ("r", "reply"),
                     ("R", "reply all"),
                     ("f", "forward"),
-                    ("d", "delete"),
+                    ("Delete", "delete"),
                     ("o", "browser with pictures"),
                     ("O", "browser without network pictures"),
                     ("P", "Keep offline"),
@@ -7529,7 +7531,7 @@ impl MailPane {
                     ("n/N", "new folder / inside selected"),
                     ("m", "rename folder"),
                     ("J", "Set Junk folder"),
-                    ("x", "delete folder"),
+                    ("Delete", "delete folder"),
                     ("E", "empty folder"),
                     ("Esc", "back"),
                 ],

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 mod tests;
 
+const MODULE_LABELS: [&str; 3] = ["Mail", "Calendar", "Microsoft To Do"];
 const MODULES: [&str; 3] = ["mail", "calendar", "todo"];
 #[derive(Default, Clone, PartialEq, Eq)]
 pub(crate) struct Settings {
@@ -114,7 +115,7 @@ impl Outcome {
             Self::Pending => "Downloaded · review pending changes",
             Self::Failed => "Sync failed · retry scheduled",
             Self::Locked => "Unlock Mail or 2FA first",
-            Self::Authorize => "Open Sync → A to authorize",
+            Self::Authorize => "Press Shift+S then A to authorize",
             Self::Busy => "Unavailable or busy",
         })
     }
@@ -166,12 +167,15 @@ pub(crate) struct Display {
     pub now: bool,
     pub reload: bool,
     pub running: bool,
+    pub configured: bool,
     pub history: String,
 }
 pub(crate) struct Hub {
     config: Settings,
     clocks: [Clock; 3],
     mail_started: bool,
+    // Only explicit requests report to the user. Timer runs stay quiet.
+    manual_results: Option<[Option<Outcome>; 3]>,
     jobs: [Option<Job>; 3],
     history: std::collections::VecDeque<String>,
     next_check: Instant,
@@ -207,6 +211,7 @@ impl Hub {
             config,
             clocks,
             mail_started: false,
+            manual_results: None,
             jobs: [None, None, None],
             history: Default::default(),
             next_check: now,
@@ -229,13 +234,31 @@ impl Hub {
         self.config.managed
     }
     fn record(&mut self, i: usize, outcome: Outcome) {
-        let module = tr(["Mail", "Calendar", "Microsoft To Do"][i]);
+        if let Some(results) = &mut self.manual_results {
+            results[i] = Some(outcome);
+        }
+        let module = tr(MODULE_LABELS[i]);
         self.history.push_front(format!(
             "{}  {module}  {}",
             chrono::Local::now().format("%m-%d %H:%M:%S"),
             outcome.label()
         ));
         self.history.truncate(50);
+    }
+    fn take_report(&mut self) -> Option<String> {
+        let results = self.manual_results.take()?;
+        let mut report = Vec::new();
+        for (i, result) in results.into_iter().enumerate() {
+            if let Some(outcome) = result {
+                let label = if outcome == Outcome::Failed && !self.config.enabled {
+                    tr("Sync failed. Press Alt+S to retry.")
+                } else {
+                    outcome.label()
+                };
+                report.push(format!("{} · {label}", tr(MODULE_LABELS[i])));
+            }
+        }
+        (!report.is_empty()).then(|| report.join("  |  "))
     }
     fn start(&self, app: &mut App, i: usize) -> Result<Job, Outcome> {
         if i == 0 {
@@ -286,7 +309,7 @@ impl Hub {
     }
     pub fn poll(&mut self, app: &mut App) -> bool {
         let now = Instant::now();
-        let manual = std::mem::take(&mut app.sync_view.now);
+        let manual = std::mem::take(&mut app.sync_view.now) && self.manual_results.is_none();
         let reload = std::mem::take(&mut app.sync_view.reload);
         if now < self.next_check && !manual && !reload {
             return false;
@@ -297,7 +320,12 @@ impl Hub {
         }
         let live = self.live_mail(now, manual) && crate::addons::is_enabled("mail");
         self.manage_mail(app, live);
-        let mut dirty = manual;
+        let configured = self.config.modules.contains(&true);
+        let mut dirty = manual || app.sync_view.configured != configured;
+        app.sync_view.configured = configured;
+        if manual && configured {
+            self.manual_results = Some([None; 3]);
+        }
         let mut refresh = false;
         for i in 0..3 {
             if let Some(job) = &mut self.jobs[i] {
@@ -334,12 +362,18 @@ impl Hub {
                 pane.run_command("planner.refresh", &[], &mut Ctx::new());
             }
         }
-        if manual && !self.config.modules.contains(&true) {
+        if manual && !configured {
+            app.run_command("sync.settings", Vec::new());
             app.notify(tr("Select modules in Settings → Automatic sync").to_owned());
         }
         let running = self.jobs.iter().any(Option::is_some);
         dirty |= app.sync_view.running != running;
         app.sync_view.running = running;
+        if !running {
+            if let Some(summary) = self.take_report() {
+                app.notify(summary);
+            }
+        }
         if dirty || app.sync_view.history.lines().next() != self.history.front().map(String::as_str)
         {
             app.sync_view.history = self.history.iter().cloned().collect::<Vec<_>>().join("\n");

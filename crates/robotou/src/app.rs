@@ -4020,7 +4020,21 @@ impl App {
     }
 
     fn show_keys(&mut self) {
-        let mut lines = Vec::new();
+        let mut lines = vec![
+            robotou_core::i18n::tr("Common list shortcuts where available").to_string(),
+            robotou_core::i18n::tr(
+                "n  New     Enter  Open     Esc  Cancel     F2  Rename     Delete  Delete",
+            )
+            .to_string(),
+            robotou_core::i18n::tr(
+                "Ctrl+F  Find     F3 / Shift+F3  Next / previous match     F5  Refresh or sync",
+            )
+            .to_string(),
+            robotou_core::i18n::tr(
+                "Space  Mark     Ctrl+A  Select all     Ctrl+C  Copy     Ctrl+S  Save",
+            )
+            .to_string(),
+        ];
         for (topic, bindings) in self.keymap.grouped_bindings() {
             if bindings.is_empty() {
                 continue;
@@ -4030,6 +4044,9 @@ impl App {
             }
             lines.push(robotou_core::i18n::tr(topic).to_string());
             for b in bindings {
+                if b.command.as_str() == "pane.key" {
+                    continue;
+                }
                 let mut command = b.command.0.clone();
                 for arg in &b.args {
                     command.push(' ');

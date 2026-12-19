@@ -1765,12 +1765,12 @@ impl Pane for TerminalPane {
 
     fn menu(&self) -> Vec<MenuItem> {
         [
-            ("c", "new session", "term.new"),
-            ("x", "close session", "term.close"),
-            ("r", "rename session", "term.rename_prompt"),
+            ("Alt+T", "new session", "term.new"),
+            ("Alt+W", "close session", "term.close"),
+            ("F2", "rename session", "term.rename_prompt"),
             ("u", "scroll to bottom", "term.scroll_bottom"),
-            ("y", "copy selection", "term.copy"),
-            ("p", "paste", "term.paste_clipboard"),
+            ("Ctrl+Shift+C", "copy selection", "term.copy"),
+            ("Ctrl+Shift+V", "paste", "term.paste_clipboard"),
             ("d", "clear", "term.clear"),
         ]
         .into_iter()
@@ -1807,7 +1807,9 @@ impl Pane for TerminalPane {
     fn context_menu(&self) -> Vec<MenuItem> {
         // Copy and paste first; then the shortcut menu's entries.
         let mut items = self.menu();
-        items.sort_by_key(|item| !matches!(item.key.as_str(), "y" | "p"));
+        items.sort_by_key(|item| {
+            !matches!(item.command.as_str(), "term.copy" | "term.paste_clipboard")
+        });
         items
     }
 

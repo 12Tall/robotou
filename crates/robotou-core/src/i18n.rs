@@ -350,7 +350,11 @@ mod tests {
             for (en, translated) in catalog {
                 assert!(!translated.trim().is_empty(), "{lang:?}: {en}");
                 // Every `{name}` of the English text is in the translation too.
-                for place in en.split('{').skip(1).filter_map(|s| s.split('}').next()) {
+                for place in en
+                    .split('{')
+                    .skip(1)
+                    .filter_map(|s| s.split_once('}').map(|(place, _)| place))
+                {
                     assert!(
                         translated.contains(&format!("{{{place}}}")),
                         "{lang:?}: {en} -> {translated} lacks {{{place}}}"

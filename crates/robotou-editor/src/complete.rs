@@ -843,7 +843,7 @@ impl EditorPane {
         }
     }
 
-    /// `lsp.rename` (Shift+F6): the prompt, prefilled with the identifier under the cursor.
+    /// `lsp.rename` (F2): the prompt, prefilled with the identifier under the cursor.
     pub(crate) fn open_rename(&mut self) {
         let Some(buf) = self.buffers.get(self.active) else {
             return;

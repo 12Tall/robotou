@@ -96,7 +96,7 @@ impl Mode {
                 return vec![
                     ("←→", "choose"),
                     ("Enter", "run"),
-                    ("r", "refresh"),
+                    ("F5", "refresh"),
                     ("s", "settings"),
                     ("Esc", "close"),
                 ]

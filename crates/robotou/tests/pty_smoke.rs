@@ -978,8 +978,8 @@ fn a_terminal_opens_where_no_server_can_run_apart() {
     let mut app = App::start_with(&project, &home, &session, true, &env);
     app.wait_for("end with robotou");
     app.wait_for("there.txt");
-    // Alt+F12: the terminal. What is typed before the shell reads is kept for it.
-    app.send(b"\x1b[24;3~");
+    // Alt+4: the terminal. What is typed before the shell reads is kept for it.
+    app.send(b"\x1b4");
     app.wait_for(" terminal ");
     app.send(b"echo made > made.txt\r");
     let made = project.join("made.txt");
@@ -1032,7 +1032,7 @@ claude() { printf 'printed-result\n'; }
         ("HOME", &*home),
     ];
     let mut app = App::start_with(&project, &home, "agent", true, &env);
-    app.send(b"\x1b[24;3~");
+    app.send(b"\x1b4");
     app.wait_for("fixture$");
     app.send(b"claude -p hello\r");
     app.wait_for("printed-result");
@@ -1110,8 +1110,8 @@ fn a_copy_from_a_program_in_the_terminal_reaches_the_clipboard() {
     let env = [("DISPLAY", none), ("WAYLAND_DISPLAY", none)];
     let mut app = App::start_with(&project, &home, &session, true, &env);
     app.wait_for("copy.txt");
-    // Alt+F12: the terminal.
-    app.send(b"\x1b[24;3~");
+    // Alt+4: the terminal.
+    app.send(b"\x1b4");
     app.wait_for(" terminal ");
     if cfg!(windows) {
         app.send(b"type copy.txt\r");

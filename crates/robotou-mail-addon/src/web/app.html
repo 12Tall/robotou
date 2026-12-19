@@ -4737,7 +4737,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     }
   }
 
-  async function deleteMessages(uids, permanent, target) {
+  async function deleteMessages(uids, permanent, target, fromKeyboard = false) {
     if (!uids || uids.length === 0) return;
     const account = (target && target.account) || state.activeAccount;
     const folder = (target && target.folder) || state.activeFolder;
@@ -4745,10 +4745,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     const navigation = state.navigationEpoch;
     const validity = target && target.uidValidity !== undefined ? target.uidValidity : state.listUidValidity;
     const isPermanent = !!permanent || isTrashFolder(folder);
-    if (isPermanent) {
+    if (isPermanent || fromKeyboard) {
       const confirmed = await confirmAction(
-        t('Permanently delete {count} message(s) from "{folder}"? This cannot be undone.', { count: uids.length, folder }),
-        t('Permanently delete {count} message(s)', { count: uids.length }),
+        isPermanent ? t('Permanently delete {count} message(s) from "{folder}"? This cannot be undone.', { count: uids.length, folder })
+          : t('Move {count} message(s) to Trash', { count: uids.length }),
+        isPermanent ? t('Permanently delete {count} message(s)', { count: uids.length }) : t('Delete'),
         t('Delete')
       );
       if (!confirmed || epoch !== state.sessionEpoch || navigation !== state.navigationEpoch || state.locked || state.hidden) return;
@@ -5466,7 +5467,32 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   wirePill('pillAttach', 'attach');
   wirePill('pillThreaded', 'threaded');
 
+  // Keep browser editing, composition, modal dialogs and the mail agent independent.
   $('msgList').addEventListener('keydown', (event) => {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+        state.locked || state.hidden || state.compose || state.localDialog?.open ||
+        $('dialogBackdrop').classList.contains('show') || event.altKey || event.shiftKey ||
+        event.target.isContentEditable || event.target.closest('textarea, select, input:not([type=checkbox])')) return;
+    const row = event.target.closest('.msg-row');
+    const shortcut = event.ctrlKey || event.metaKey ? 'Ctrl+' + event.key.toLowerCase() : event.key;
+    const action = {
+      'Ctrl+f': () => { $('searchInput').focus(); $('searchInput').select(); },
+      'Ctrl+a': () => $('selectAllBox').click(),
+      n: () => $('composeBtn').click(),
+      F5: () => $('refreshBtn').click(),
+      ' ': () => row?.querySelector('input[type=checkbox]')?.click(),
+      Delete: () => {
+        if (!row || state.listStatus !== 'ready') return;
+        if (!state.selectedMessageKeys.size) row.querySelector('input[type=checkbox]')?.click();
+        const selection = bulkSelection();
+        if (selection) deleteMessages(selection.uids, false, selection.target, true);
+      },
+    };
+    if (Object.hasOwn(action, shortcut) && (shortcut !== ' ' || event.target.matches('.msg-open'))) {
+      event.preventDefault();
+      if (!event.repeat) action[shortcut]();
+      return;
+    }
     if (event.key === 'PageDown') {
       if (nearHistoryEnd()) loadOlder();
       return;

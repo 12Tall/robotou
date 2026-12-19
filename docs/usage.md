@@ -8,33 +8,50 @@ The carrot engineer also appears on the empty welcome screen and on interactive
 `robotou --version` output. The terminal title is `🥕 robotou — <workspace>` while the app runs;
 local preview and edit pages use the same icon as their favicon.
 
+## Common shortcuts
+
+Press Alt+K for the shortcut list. The default preset uses Alt+A and Alt+N so
+terminals that cannot distinguish Ctrl+Shift from Ctrl can use them directly.
+Your own keymap takes precedence. Text fields and shells keep their editing keys.
+
+| Action where available | Key |
+| --- | --- |
+| New list item or message / open or edit / cancel | n / Enter / Esc |
+| Search or filter / next or previous match | Ctrl+F / F3 or Shift+F3 |
+| Mark / select all / copy / save | Space / Ctrl+A / Ctrl+C / Ctrl+S |
+| Rename / delete | F2 / Delete |
+| Refresh the current data panel or sync Calendar or Todo | F5 |
+| Sync all selected modules once | Alt+S or click **Sync now** in the status bar |
+| Complete or reopen tasks in Todo, complete linked tasks in Calendar | Shift+D |
+| Previous / next problem | Shift+F8 / F8 |
+
 ## Navigation
 
 A new workspace shows the files tree and the editor. Git, the terminal and the agent are
 hidden until you open them: click `git`, `term` or `agent` at the right of the top row, or use
-Alt+4 (or Alt+F12) for the terminal. Panes are separated by a line; the focused pane's title is highlighted.
+Alt+4 for the terminal. Panes are separated by a line; the focused pane's title is highlighted.
 
 | Action | Key / command |
 | --- | --- |
-| Search everywhere: files, recent places, actions | Ctrl+Shift+N (fallback Alt+N) |
-| Actions: every command, with its key | Ctrl+Shift+A (fallback Alt+A) |
-| Go to a symbol of the file | Ctrl+Alt+Shift+N (fallback Alt+Shift+N) |
+| Search everywhere: files, recent places, actions | Alt+N |
+| Actions: every command, with its key | Alt+A |
+| Go to a symbol of the file | Alt+Shift+N |
 | Right-click menu of a pane (cut, copy, paste, go to definition, …; copy and paste in the terminal) | Right click, or Shift+F10 |
 | Workspace tabs | Alt+PgUp / Alt+PgDn |
 | Pane sub-tabs | Alt+Left / Alt+Right |
-| Open file | Ctrl+Shift+N, or `open <path>` |
+| Open file | Alt+N, or `open <path>` |
 | Find / replace | Ctrl+F / Ctrl+R |
 | Find a text in the project's files, here or on a host; Enter on a line opens it | Ctrl+Shift+F; Alt+3 returns to the open results, or starts a search |
-| Preview and replace a text across project files, here or on a host | Ctrl+Shift+R (fallback Alt+Shift+R), Edit → Replace in files, or `project replace [--regex] <text> --with <new text>` |
+| Preview and replace a text across project files, here or on a host | Alt+Shift+R, Edit → Replace in files, or `project replace [--regex] <text> --with <new text>` |
 | Save file | Ctrl+S |
 | It changed on disk since you opened it, so it was not saved: save yours over it | `editor overwrite` |
 | The same: take the file on disk instead (undo brings yours back) | `editor revert` |
-| Toggle terminal | Alt+4 or Alt+F12 |
+| Toggle terminal | Alt+4 |
 | Files / Sessions / git / agent: show and focus; again hides it where it can | Alt+1 / Alt+2 / Alt+9 / Alt+0 |
 | Problems / Debug | Alt+6 / Alt+5 |
 | New terminal / connect to a host / new agent chat | Alt+Shift+T / Alt+Shift+C / Alt+Shift+A |
 | Hide every panel (editor only); again brings them back | Ctrl+Shift+F12 (`panels`) |
-| Recent files (in the editor) | Ctrl+E |
+| Recent files | Alt+N |
 | Open a folder, a host, a recent workspace or a session | Alt+O (`workspaces`), or the File menu |
 | Open a folder / its parent | `workspace open <folder>` / `workspace parent` (folders are offered as you type) |
 | What you changed: this file (unsaved edits, then since the last commit), or everything | Alt+D (`changes`); again on the diff for every file |
@@ -43,7 +60,7 @@ Alt+4 (or Alt+F12) for the terminal. Panes are separated by a line; the focused 
 | Save / load a session | `session save [session]` / `session load <session>` |
 | New / rename / delete a session | `session new <name>` / `session rename <old> <new>` / `session delete <name>` |
 | Remove missing recent folders and their orphaned folder sessions | `workspace prune` |
-| Quit and choose whether to keep terminals running | Alt+Q (also Ctrl+Shift+Q); Ctrl+Q shows documentation in the editor and goes to the pane elsewhere |
+| Quit and choose whether to keep terminals running | Alt+Q; Ctrl+Q shows documentation in the editor and goes to the pane elsewhere |
 | Quit, leaving its terminals running (`robotou` resumes) | `detach` (Ctrl+Alt+D) |
 | Show bindings | Alt+K (`keys`) |
 
@@ -71,18 +88,18 @@ preset = "vscode"   # default: "jetbrains"
 
 | Action | VS Code preset |
 | --- | --- |
-| Search files / all actions / symbols of the file | Ctrl+P (fallback Alt+P) / Ctrl+Shift+P or F1 (fallback Alt+Shift+P) / Ctrl+Shift+O |
-| Go to definition / usages / rename / quick fix / format | F12 / Shift+F12 / F2 / Ctrl+. (or Alt+Enter) / Shift+Alt+F |
+| Search files / all actions / symbols of the file | Ctrl+P / Ctrl+Shift+P / Ctrl+Shift+O |
+| Go to definition / usages / rename / quick fix / format | F12 / Shift+F12 / F2 / Ctrl+. / Shift+Alt+F |
 | Hover | Ctrl+K (VS Code's Ctrl+K Ctrl+I: robotou keys are single presses) |
-| Replace / close file / back, forward | Ctrl+H / Ctrl+W / Alt+Left, Alt+Right |
+| Replace / close file / back, forward | Ctrl+H / Ctrl+W / Ctrl+Alt+Left, Ctrl+Alt+Right |
 | Invalid regular expression in the find bar | F1 for the reason, Left/Right to scroll, Esc to return to the same field |
-| Terminal / files / git panel / Problems | Ctrl+` (or Alt+F12) / Ctrl+B or Ctrl+Shift+E / Ctrl+Shift+G / Ctrl+Shift+M |
+| Terminal / files / git panel / Problems | Ctrl+` / Ctrl+B / Ctrl+Shift+G / Ctrl+Shift+M |
 | Next / previous problem | F8 / Shift+F8 |
 | New terminal / connect to a host | Alt+Shift+T / Alt+Shift+C |
 | Replace in files | Alt+Shift+R (Ctrl+Shift+R is kept for VS Code's refactor key) |
 | Commit | Ctrl+K outside the editor and terminal; the editor keeps hover |
 | Last messages / all shortcuts | Alt+M / Alt+K |
-| Quit | Ctrl+Q or Alt+Q, including in the terminal |
+| Quit | Ctrl+Q, including in the terminal |
 | No built-in key outside the git panel because the VS Code key clashes | Push (Ctrl+Shift+K), new agent chat (Shift+Alt+A), zoom (Alt+Z) |
 
 Find (Ctrl+F), go to line (Ctrl+G), the debug keys and the remaining robotou keys are the same in both.
@@ -182,8 +199,8 @@ look for:
 | `:` | a line of the focused file: `:42` or `:42:7` |
 | `?` | these prefixes, as rows that fill them in |
 
-Matching is fuzzy (`mrs` finds `src/main.rs`). Ctrl+Shift+N opens it on everything,
-Ctrl+Shift+A on actions; deleting the `>` turns one into the other. **Enter runs** the highlighted
+Matching is fuzzy (`mrs` finds `src/main.rs`). Alt+N opens it on everything,
+Alt+A on actions; deleting the `>` turns one into the other. **Enter runs** the highlighted
 row at once: a file opens, an action runs. An action that needs an argument (`session load
 <session>`) is filled in and asks for it in the same box, with its arguments and title shown under
 the line and values offered as you type (project files for `open`, tab names for `tab`, folders
@@ -630,7 +647,7 @@ each one while locked and deletes only those still eligible.
 The first row is `..` when the workspace has a known parent; Enter or a double click opens that
 parent as the workspace, and selects the folder you came from. At `/`, a drive or a share there is
 no `..`. Backspace selects the folder holding an entry, and on the top folder selects `..`; it never
-opens anything. ↑↓ choose, ←/→ fold and unfold, Enter opens a file (or folds a folder), `r` or F5 reads the tree
+opens anything. ↑↓ choose, ←/→ fold and unfold, Enter opens a file (or folds a folder), F5 reads the tree
 again. Space marks or unmarks the chosen entry and moves down; Shift+↑/↓ extends the marks in
 either direction, Ctrl+A marks the shown entries in its folder, and Esc clears marks. Ctrl+click
 toggles a mark and Shift+click marks from the selected entry. A plain click clears marks; pressing
@@ -656,7 +673,7 @@ once a second. Open files follow too: one changed on disk (or on the host) is re
 the editor when it has no unsaved changes, cursor kept; with unsaved changes it is left alone and
 the status bar says so once (in a remote workspace, saving then finds the host's change and asks).
 The git panel and the tree's change marks refresh with what changed (git's own index excepted,
-which `git status` rewrites). `[files] watch = false` turns this off for a very large tree (`r` then reads it
+which `git status` rewrites). `[files] watch = false` turns this off for a very large tree (F5 then reads it
 again by hand). If the watch stops, the connection to a host dropping say, it is tried again
 after 10 seconds (then less and less often while it keeps failing, up to every 5 minutes) and the
 tree read again once it runs. `h` (`files hidden`, or View → Show hidden files) shows the hidden files too, what
@@ -748,13 +765,13 @@ Resting the pointer on an entry shows its path from the top and its git state.
 
 ### File preview and opening outside
 
-In the files panel press `f` for **Find in files** or `R` for **Replace in files**. Both are
+In the files panel press Ctrl+Shift+F for **Find in files** or Alt+Shift+R for **Replace in files**. Both are
 also on the right-click menu. They search the whole local or remote project, regardless of the
 selected row or marks. Replacement opens a preview before anything is written.
 
 `file preview [path]` opens a read-only text tab. In the files panel, use `p` or the right-click
-menu; without a path, the command previews the file shown by the editor. The tab scrolls, `/`
-finds, `n`/`N` move between matches, `y` copies, `r` converts again, and Esc stops a conversion.
+menu; without a path, the command previews the file shown by the editor. The tab scrolls, Ctrl+F
+finds, F3/Shift+F3 move between matches, Ctrl+C copies, F5 converts again, and Esc stops a conversion.
 Preview tabs are left out of saved sessions.
 
 `file preview_web [path]` (also **Preview in web view** in the menus, or `P` in the Files
@@ -824,7 +841,7 @@ counts them. `i` stages or unstages every marked file (or the selected file, fol
 with no marks), Enter (or a double click) shows the diff, F4 opens the file, and `v` switches
 between folders and a flat list. Space used to stage here; `i` is the equivalent action and is
 also in the right-click menu. In the JetBrains preset Ctrl+K commits and Ctrl+Shift+K pushes;
-while this panel is focused Alt+K pushes in either preset. Delete throws away every marked
+Alt+K always shows shortcuts. Delete throws away every marked
 unstaged change after one confirmation for the group; with no marks it acts on the selected
 change as before. The file goes back to what the index has, and a new file is deleted. Successful
 files lose their marks; failures stay marked and the result counts both. Marks follow paths and
@@ -858,7 +875,7 @@ returns to the main cursor, then clears its selection as usual.
 | --- | --- |
 | Add the next exact match of the selection; without one, select the word at the cursor first | Alt+J |
 | Remove the most recently added cursor | Alt+Shift+J |
-| Add every exact match in the file | Ctrl+Alt+Shift+J (VS Code preset: also Ctrl+Shift+L) |
+| Add every exact match in the file | Ctrl+Alt+Shift+J (Ctrl+Shift+L in the VS Code preset) |
 | Add a cursor on the line above / below, at the same display column | Ctrl+Shift+Up / Ctrl+Shift+Down |
 | Add or remove a cursor at a cell | Alt+click |
 
@@ -978,7 +995,7 @@ With the shells kept:
 sessions kept here and, in a remote workspace, kept by robotou's server on its host. Each row shows whether a
 terminal shows it (green `here`; yellow `elsewhere`, another robotou or terminal; grey
 `detached`), how long it has been idle, the program in front, its name and its folder. It lists
-them again every 3 seconds while open (`r` at once). Space marks or unmarks a session or job and
+them again every 3 seconds while open (F5 at once). Space marks or unmarks a session or job and
 moves down; Shift+↑/↓ extends, Ctrl+A marks all shown sessions and jobs, and Esc clears. Mouse
 marking is the same as in files. Marks have `✓`, are counted in the title, follow session and job
 IDs through refreshes, and disappear when a row does. Enter shows the session in the terminal
@@ -1008,12 +1025,12 @@ and Windows). On a job:
 - `x` asks `End this job?`; `y` asks it to end (SIGTERM, Ctrl+Break on Windows) and makes it end
   5 seconds later, with whatever it started;
 - `i` interrupts it (SIGINT / Ctrl+C), `a` runs the same command again in the same folder with the
-  same environment, `c` copies its command, `n` renames it (`sessions rename <job> <name>` is
+  same environment, Ctrl+C copies its command, F2 renames it (`sessions rename <job> <name>` is
   put on the command line; the command stays);
 - `f` forgets a finished job (its output goes); `F` forgets every finished job of the workspace.
 
 `s` sorts the jobs: newest first, by name, running first, by CPU, by memory, by output, longest
-first. `/` filters every group: the rows holding what is typed (any case) are shown; Enter keeps
+first. Ctrl+F filters every group: the rows holding what is typed (any case) are shown; Enter keeps
 the filter and gives the keys back, Esc clears it.
 
 `o` lists the jobs of the host's other workspaces too, marked `another workspace`, so nothing is
@@ -1308,7 +1325,7 @@ status line shows `forwards up/total`.
 While a remote workspace is open:
 
 - sessions keep the local project, so the next start opens it as before;
-- the terminal panel is on the host: showing it (Alt+F12) opens a terminal there, and Alt+T or
+- the terminal panel is on the host: showing it (Alt+4) opens a terminal there, and Alt+T or
   `term new [name]` opens another (`<profile> (remote) 2`, … each its own kept session). Local
   sessions restored from the last run stay until closed. While the workspace reconnects, an
   empty panel waits instead of starting a local shell. If you kept only the second remote
@@ -1361,7 +1378,7 @@ While a remote workspace is open:
   `remote server remove` (asked in the confirm box) stops that server, ending the terminals it keeps, and
   deletes what install put there;
 - a full-screen program in it takes Esc; robotou's shortcuts still work, and the hint line
-  says so: Alt+F12 leaves the terminal panel, Ctrl+Shift+A opens the actions;
+  says so: Alt+4 leaves the terminal panel, Alt+A opens the actions;
 - the git panel shows the repository on the host: log, changes, diffs, staging, commit and push
   all run there (started by robotou's server on the host; never prompting), and changed files are
   coloured and badged (M, A, U, D; ● on a folder holding changes) in the files tree. A repository whose top level is above the workspace root works
@@ -1502,7 +1519,7 @@ remote host is marked as such, not inferred from this computer. `lsp install <la
 `lsp cancel <language>` and `lsp restart` are available from the palette. Installation runs in the
 background and errors can be retried.
 Ctrl+Space completes, Ctrl+Q shows documentation, Ctrl+B jumps to a definition,
-Alt+F7 finds usages, Shift+F6 renames, and `editor format` formats.
+Alt+F7 finds usages, F2 renames, and `editor format` formats.
 With the mouse: a double click selects a word and a triple click its line; Ctrl+click opens a
 URL, or else jumps to the definition of the name under the pointer (as Ctrl+B); resting the
 pointer on a name for a moment shows its documentation there, until the pointer moves or a key
@@ -1632,7 +1649,7 @@ them in the box, with their drafts and connections.
 With the db panel focused, `sql connect <path>` adds a database to it. Enter on a table opens its
 rows as a console tab of the box (`shop.db: people`), or goes to that tab when it is already open;
 Enter on a database opens an empty console on it, and `+ new connection` (or `n`) opens the form in
-one. `r` lists the tables again; Delete removes a saved connection from `connections.toml` after
+one. F5 lists the tables again; Delete removes a saved connection from `connections.toml` after
 asking (press it again; the database file is untouched). Below, "the SQL pane" is a console.
 
 | Action | Command / key |
@@ -1743,7 +1760,7 @@ it. The agent's `sql_query` takes no parameters.
 
 When a statement from the draft fails, the place SQLite names is underlined in red (the name in
 `no such table: t` when SQLite gives no place), and the error shows in the status line while the
-cursor is on it; F2 jumps to it. Editing the draft or running again removes it. Errors show
+cursor is on it; F8 jumps to it. Editing the draft or running again removes it. Errors show
 SQLite's own message (`no such column: nope`).
 
 Statements end at `;` (not inside strings, quoted names, comments, or a trigger's `BEGIN … END`).
@@ -1870,7 +1887,7 @@ the selection. Marked batches keep their own controls instead.
 
 1–4 select open, today, overdue and completed. 5 shows tomorrow and 6 shows
 this Monday through Sunday, including overdue tasks in that week. Click the
-tabs or use their numbers. Press f to filter titles, tags, lists and notes,
+tabs or use their numbers. Press Ctrl+F to filter titles, tags, lists and notes,
 Enter to apply (an empty filter clears it), Esc to cancel. Press s to switch
 between due and priority order. Filters and sorting stay in the open pane.
 
@@ -1881,29 +1898,37 @@ between due and priority order. Filters and sorting stay in the open pane.
   parent's list, have their own due date, note and completion status, and
   remain searchable even if the parent isn't in the view. Remove subtasks
   before deleting a parent; there is no cascading delete.
-- m or a click on the row checkbox marks a task. a selects or clears all
-  tasks in the current filtered view, including rows off screen. Space
+- Space or a click on the row checkbox marks a task. Ctrl+A selects or clears all
+  tasks in the current filtered view, including rows off screen. Shift+D
   completes the selection (reopens it in Done). Esc clears marks without
   saving. If another session changed a selected task, the entire batch
-  rolls back; Esc then r reloads the list.
+  rolls back; Esc then F5 reloads the list.
 - t opens timing for an open task. Use Tab, F2 or clicks to set the date,
   local time, repeat rule and optional alert (0–1439 minutes before the
-  deadline). Date-only tasks become overdue the next day. Changing the
-  date resets a snooze; clearing the date also clears time and recurrence.
+  deadline). Date-only tasks become overdue the next day. Clearing the
+  date also clears the due time, recurrence and relative alert.
+- For a one-time reminder independent of the deadline, type
+  `@2027-05-10 09:00` in **Reminder**. A task can have a reminder without a
+  due date. The editor shows the saved time with its UTC offset. When a
+  local time repeats, include the offset, e.g. `@2027-11-07 01:30 -05:00`.
+  Changing the deadline leaves a fixed reminder and its snooze alone.
+  Use F2 and **No reminder** to remove it, or choose a number of minutes
+  to replace it with a relative alert. Press Esc to discard the edit.
 - Completing a repeating task creates one next occurrence based on its
   due date, not the completion date. Daily, weekly, monthly and yearly
   rules skip absent dates (Jan 31 → Mar 31). The new task inherits priority,
-  tags, list, note, parent, time and alert, not child tasks. Reopening and
+  tags, list, note, parent, time and relative alert. Fixed reminders and
+  child tasks stay with the original occurrence. Reopening and
   completing the old occurrence cannot create a second copy.
 - 7 shows delivered and snoozed reminders. Use z to choose a delay or
   dismiss this occurrence, then Enter to save. Snoozing does not change
-  the deadline. Use r to refresh an already open view. A reminder missed
+  the deadline. Use F5 to refresh an already open view. A reminder missed
   while offline is delivered once on the next poll with Todo enabled.
   The global notification contains a count, not private task titles.
   Calendar does not need to be enabled.
 
-Use ↑/↓ or the wheel to select a task, Space to toggle completion, e or a
-double click to edit, x then y to delete, Esc to cancel, r to reload.
+Use ↑/↓ or the wheel to select a task, Shift+D to toggle completion, Enter or a
+double click to edit, Delete then y to delete, Esc to cancel, F5 to reload.
 In the form, Tab moves between fields. Click Due date or Priority, or press
 F2 in that field, to pick a value. The Tags picker reuses up to 64 tag sets
 from the current list; Tab to the field to type new tags. Apply/Enter returns
@@ -1948,16 +1973,16 @@ imports it with the same passphrase (import, choosing an Ente Auth encrypted exp
 | Key | Action |
 | --- | --- |
 | ↑↓, PgUp/PgDn | Choose |
-| Enter or `c` | Copy the code |
+| Ctrl+C | Copy the code |
 | `t` | Edit the selected entry's groups |
-| Tab / Shift+Tab or `]` / `[` | Move among group filters |
+| Tab / Shift+Tab | Move among group filters |
 | `v` / `e` | View / edit the selected entry's password-gated note |
-| `/` | Filter by name or group (Esc clears) |
-| `a` | Add one `otpauth://` URI (paste it) |
+| Ctrl+F | Filter by name or group (Esc clears) |
+| n | Add one `otpauth://` URI (paste it) |
 | `s` | Select one OTP QR code on the local screen |
 | `i` | Import a file |
-| `d` | Delete, after `y` |
-| `n` | Next code of a counter (HOTP) entry |
+| Delete | Delete, after `y` |
+| Shift+N | Next code of a counter (HOTP) entry |
 | `L` | Lock |
 
 **Scan a QR code.** Unlock OTP and press `s`, then drag around one visible QR code,
@@ -2019,9 +2044,9 @@ and a remote workspace, and it connects from the machine robotou runs on.
 | --- | --- |
 | ↑↓, Enter | Choose; open the folder (Enter on an account folds it) |
 | →, ← | Unfold, fold (← on a folder goes to its account) |
-| `c` | Write a new message from this account |
+| n | Write a new message from this account |
 | `A`, `X` | Add an account (in the mail pane), remove this one (after `y`) |
-| `g` | Refresh the folders |
+| F5 | Refresh the folders |
 | `L` | Lock |
 
 Accounts and their passwords or tokens are kept in one encrypted file,
@@ -2165,10 +2190,14 @@ as needed.
 TLS uses the same certificate roots as robotou's web requests and always checks the server's
 certificate. An unencrypted connection is only allowed to this machine (a local bridge).
 
-The panel's title row has two buttons: `✎` writes a message from the selected account (as `c`)
-and `⟳` reads the folders again (as `g`); they are dimmed while the vault is locked.
+The panel's title row has two buttons: `✎` writes a message from the selected account (as `n`)
+and `⟳` reads the folders again (as F5); they are dimmed while the vault is locked.
 
 ### Reading and writing
+
+When the Web Mail message list has focus, use n to compose, Ctrl+F to search,
+F5 to refresh, Space to mark a row and Ctrl+A to toggle all loaded messages.
+Delete asks for confirmation before acting on the marked messages or focused row.
 
 In the mail pane:
 
@@ -2179,19 +2208,19 @@ In the mail pane:
 | Space; Shift+↑/↓; Ctrl+A; Esc | Mark/unmark and move down; extend; mark all shown; clear |
 | Ctrl+click; Shift+click; click | Toggle; mark a range; clear marks |
 | Enter | Read (marks it read) |
-| `c` | Write a new message |
+| n | Write a new message |
 | `r`, `R` | Reply, reply to all (without your own address) |
 | `f` | Forward |
-| `d` | Delete, after `y`: to the trash, or for good when already there |
+| Delete | Delete, after `y`: to the trash, or for good when already there |
 | `m` | Move to another folder, after `y` |
 | `J`, `H` | Preview Spam or Not spam from the list or reader. Press `y` to confirm |
 | `F`, then `J` | Select an existing folder and confirm its use as Junk for this account |
 | `U` in the reader | Preview a mailto unsubscribe draft |
 | `u` | Read / unread |
 | `s` | Star |
-| `g` | Refresh |
+| F5 | Refresh |
 | `M` | Load or retry up to 50 older messages in the current folder |
-| `/` | Search the live folder on the server |
+| Ctrl+F | Search the live folder on the server |
 | `O` | From the list, open read-only offline mail for this account |
 | `P` | While reading, keep this message including attachments offline |
 | `U` | From the list, open local recovery drafts for this account |
@@ -2297,13 +2326,13 @@ Offline reading leaves server flags unchanged and never queues actions.
   message is missing from the cache. Complete messages can be up to 12 MiB
   each, including MIME encoding. Cached attachment downloads create ordinary
   files outside the encrypted cache. In the terminal, choose `1`–`9` and a new path.
-- Search cached mail in Web Mail or press `/` in the terminal. Use `Tab` to
+- Search cached mail in Web Mail or press Ctrl+F in the terminal. Use `Tab` to
   cycle between this account, its current folder and all cached accounts.
   Web Mail also lets you choose a specific cached folder. Use `!`, `*` and
   `@` to filter unread, starred and attachment-bearing messages.
 - Results show 50 matches per page, newest first. Use `[` and `]` or the
   previous and next buttons. If a refresh changes the cache between pages,
-  press `g` or choose **Reload** to restart with the same filters.
+  press F5 or choose **Reload** to restart with the same filters.
 - Searches cover cached subjects, senders, previews and downloaded text,
   including recipients saved with that text. The counts show cached headers,
   last known totals for those folders and available text bodies. A preview
@@ -2321,7 +2350,7 @@ Offline reading leaves server flags unchanged and never queues actions.
   catalog and `.offline.parts` files sit beside the vault.
 
 **Templates.** In the composer, choose **Templates** or press `F3`.
-Save the subject and body under a new name. Templates are encrypted per
+Use Ctrl+S in the terminal template list to save the subject and body under a new name. Templates are encrypted per
 account. They contain no address fields or attachments. Review any quoted
 text before saving. Web Mail omits an unchanged signature it inserted.
 
@@ -2346,7 +2375,7 @@ in each category to improve the suggestions.
 | Create a category and label the message | `n`, enter a name, Enter | **New category** → **Label this message** |
 | Confirm a suggestion or correct a label | ↑ or ↓, Enter | Choose the correct category button |
 | Remove the current training example | `u` | **Forget this label** |
-| Clear all examples for this account | `x`, then `y` | **Clear training** and confirm |
+| Clear all examples for this account | Delete, then `y` | **Clear training** and confirm |
 
 Only your explicit labels train the local model. Each message has one
 label. Changing it replaces the old example. Byte-identical copies in this
@@ -2367,14 +2396,14 @@ could change the result, the preview shows **Insufficient data**.
 | --- | --- | --- |
 | Add or remove a condition | F3 or F4 in the editor | **Add condition** or **Remove condition** |
 | Switch between all and any | F5 | Choose the matching mode |
-| Save a tested rule locally | `s` | **Save preview only** |
+| Save a tested rule locally | Ctrl+S | **Save preview only** |
 | Edit a saved rule | `p`, select a rule, Enter | **Edit rule** |
 | Pause or resume a preview | Space on the selected rule | **Pause preview** or **Resume preview** |
-| Reorder or remove a rule | `m` or `d` | **Move earlier** or **Remove preview** |
+| Reorder or remove a rule | `m` or Delete | **Move earlier** or **Remove preview** |
 
 Rules run in display order. **Stop on match** skips later previews.
 Paused rules have no effect. Editing a rule keeps its position and pause
-state. Test the new version, then press `s` or click **Replace preview**
+state. Test the new version, then press Ctrl+S or click **Replace preview**
 to save it. A preview never changes flags, moves messages, creates folders
 or sends mail. Folder names in move previews are hypothetical.
 
@@ -2642,8 +2671,8 @@ keep it themselves. Bcc addresses are not written into the message.
 `web <query>` searches; `web go <url>` opens a URL. The browser has no tab of its own: the first
 page opens it as a tab of the code tab's main area, next to the open files, and pages the agent
 reads go to it in the background. Ctrl+L focuses the address bar.
-`t` creates a page tab, `x` closes it, `[` / `]` switches tabs, `b` goes back, `B` forward,
-and `/` searches within the page. Follow numbered links with their number and Enter.
+Alt+T creates a page tab, Alt+W closes it, Alt+← / Alt+→ switches tabs, `b` goes back, `B` forward,
+and Ctrl+F searches within the page. F3 and Shift+F3 step through matches. F5 reloads. Follow numbered links with their number and Enter.
 With the mouse, a click follows a link, Ctrl+click or a middle click opens it in a new page tab
 in the background, and resting the pointer on a link shows where it goes.
 
@@ -2661,8 +2690,8 @@ GET, without saved form data.
 Use `/calendar` (or `calendar.open`) to enable the optional local add-on. 1–4 show
 month, Monday-based week, day and the next 30 days. Click a date to select
 it; double-click for day view. Use ←/→ for adjacent periods, t for today,
-↑/↓ or the wheel to select, n to add on the selected date, e or double-click
-to edit and x then y to delete. Edit/delete apply to the entire recurring
+↑/↓ or the wheel to select, n to add on the selected date, Enter or double-click
+to edit and Delete then y to delete. Edit/delete apply to the entire recurring
 series. Esc cancels. If another session changes or deletes the event during
 an edit, Enter will not overwrite it. F4 prepares a separate copy of the
 event or its whole repeating series. Only Enter in that new draft saves it.
@@ -2718,24 +2747,52 @@ health. Click Category or use F2. Each category has both a name and a color.
 Spanning events appear on every covered day in month and week views but
 only once per occurrence in the agenda.
 
-Daily, weekly, monthly and yearly series allow durations up to 1, 7, 28 and
-365 days. Timed events retain their **fixed UTC offset**; repeats do not track
-DST rules. Use once, daily, weekly, monthly or yearly (missing days such
-as Feb 29 in a non-leap year are skipped). The optional
-reminder is 0–1439 minutes before start; notifications run while enabled and
-robotou is running. Events stay local until you explicitly link an Outlook calendar.
-With Todo enabled, press + to add a task for the selected date, e or
-double-click a □ task to edit it, or Space to complete it. To delete or
+Use once, daily, weekly, monthly or yearly. Missing dates such as Feb 29 in
+a non-leap year are skipped. Daily, weekly, monthly and yearly durations are
+limited to 1, 7, 28 and 365 days (one day for multi-weekday patterns and
+364 days for a yearly weekday pattern). Reminders are 0–1439 minutes before
+start and run while enabled and robotou is running.
+
+A numeric offset stays fixed. To follow daylight saving, enter an IANA
+zone instead, e.g. `2027-03-08 09:00 America/New_York | Standup | weekly | 15`.
+The draft keeps the original wall clock and zone; views show local time.
+Named zones use bundled rules for 1970–2099. An ambiguous or nonexistent
+boundary is rejected on entry. If a later occurrence has such a boundary,
+it is omitted, including its reminder, rather than guessing a time.
+
+Advanced Repeat values can be entered directly. Reopening the picker keeps
+the existing custom option. Examples:
+
+- `daily/3#10`: every third day, ten occurrences including the first.
+- `weekly/2:Mon,Fri@Sun#5`: Mondays and Fridays every other week, five
+  occurrences. Weeks start Monday unless specified with `@`.
+- `monthly:last~2028-12-31`: the last matching weekday of each month,
+  through December 31 inclusive. Use first, second, third, fourth or last.
+  `yearly:second` uses the second matching weekday of the original month.
+
+The start date must match the pattern. Use either a count or an inclusive
+end date. Numbered monthly dates after the 28th and numbered Feb 29
+anniversaries are not supported. Events stay local until explicitly linked.
+With Todo enabled, press + to add a task for the selected date, Enter or
+double-click a □ task to edit it, or Shift+D to complete it. To delete or
 reopen a task use Todo. Calendar never deletes tasks. Task edits retain
 lists, notes and subtasks and check for changes from other sessions.
-Legacy records without revision data remain read-only. Press r to refresh
+Legacy records without revision data remain read-only. Press F5 to refresh
 after changes in another pane.
 The profile's `calendar/local.sqlite3` is local, not encrypted; turning the add-on
 off does not delete it.
 
 ### Automatic sync (experimental)
 
-Open **Settings → Automatic sync** or run `sync.settings` from All Actions.
+Press **Alt+S** or click **Sync now** in the status bar to run the selected
+modules once, even with the timer off. Results appear when the run finishes. If no module is selected, Alt+S opens
+**Settings → Automatic sync**. You can also open it with `sync.settings`.
+
+For just Calendar or Todo, press **F5** or click **F5 Sync** in that pane.
+It reloads local data and uses that module's existing authorization and upload
+preference. Without authorization you get sign-in options. **Shift+S** opens
+the manual review and authorization controls. A locked vault needs unlocking.
+Conflicts and changes requiring approval still wait for review.
 Choose modules, check **enabled**, and set each interval in minutes (1–1440).
 The controls apply immediately. New scheduling is opt-in. Without a `[sync]`
 section the existing one-minute refresh of open, unlocked mail continues.
@@ -2749,6 +2806,7 @@ startup = true
 retry = true
 mail = false
 mail_minutes = 1
+mail_desktop = false # optional on Linux, Windows and macOS
 calendar = false
 calendar_minutes = 5
 todo = false
@@ -2770,10 +2828,8 @@ todo_minutes = 5
   the Inbox. The timer waits during composition, confirmations, account changes
   and searches. IDLE can still report Inbox changes while writing or searching.
   Locking stops live updates. No scheduled sending or deleting.
-mail_desktop = false # optional on Linux, Windows and macOS
 - **Calendar / To Do**: enable the relevant add-on. Create or unlock the
-  shared Mail or 2FA vault. In Calendar press **s**, or in Todo press **u**
-  (**s** still sorts). Select **A Auto** to configure the current module.
+  shared Mail or 2FA vault. In either Calendar or Todo press **S** (Shift+S). Select **A Auto** to configure the current module.
   Use an authorized public Microsoft app with device-code support. Choose
   **N** or Enter for download only or explicitly choose **Y** for automatic
   uploads of new and edited items, **including pending changes**. Review
@@ -2798,14 +2854,40 @@ mail_desktop = false # optional on Linux, Windows and macOS
 
 #### Microsoft To Do (experimental)
 
-Only the account's **default list** is linked to this profile. The first
-binding does not upload existing private tasks. New ungrouped tasks, plain
-single-line notes, priority, completion and UTC midnight due dates can sync.
-Tags stay local. Named lists, parent/child relationships, active reminders,
-specific times, repeats and unsupported remote formats are not synchronized.
-Local tasks, sync baselines and pending changes are in **unencrypted** SQLite.
-A full paged list is read on each run, not an incremental feed. Missing items
-are verified by ID. After a verified remote removal,
+The private **default list** identifies the account. During manual sync
+or authorization, choose whether to manage other lists you own. Confirm each
+one separately. Declining the first question keeps existing bindings. For
+an already linked list, answering No to “Keep syncing” pauses that list
+without deleting data. Shared lists are excluded. A missing or newly shared
+list stays pending. A rename does not change its local label or redirect sync.
+
+A local name collision gets a numbered label, e.g. Work (2). Select that
+label in task details, even when the bound list is empty. Existing private
+tasks aren't adopted by name. New ungrouped tasks can sync to the default
+list; a new task in a named list needs manual upload approval. Changing the
+list of a linked task does **not** move it remotely; it pauses reconciliation
+for that task. Restore its original label to resume.
+
+- Titles, plain single-line notes, priority, completion and due dates sync.
+  UTC midnight represents a date only. Timed deadlines and reminders use
+  minute precision. A reminder without a deadline still fires in Todo.
+  Local times ambiguous at a clock change or indistinguishable from a UTC
+  midnight date are not uploaded. Review timed changes manually.
+  Snoozes, tags, recurring tasks and unsupported formats stay local.
+- Microsoft checklist items appear as one level of subtasks. Only their
+  title and completion sync. Creating, changing or deleting a cloud step
+  needs manual approval. Updates and deletes also require a matching ETag.
+  Without a version, a local edit stays pending. A lost creation receipt
+  is **not** retried automatically. Review a unique matching item before
+  linking it. A removed cloud step never silently erases a local step.
+- Each list has its own Graph delta cursor. All pages must succeed before
+  the cursor and changed IDs are saved together. Interrupted item lookups
+  resume by ID. A 410 response allows one fresh scan; an unsupported delta
+  endpoint or an uncertain task creation uses a full paged list instead.
+  Local tasks, cursors, sync baselines and pending changes are stored in
+  **unencrypted** SQLite.
+
+Missing items are verified by ID. After a verified remote removal,
 manual review can keep a private copy or remove an unchanged local task
 while retaining a recovery snapshot. Offline edits are never silently erased. Conflicts block uploads;
 manual sync can keep both versions. Updates and reviewed deletions use ETags.
@@ -2824,7 +2906,7 @@ Duplicate references are isolated rather than merged or deleted.
 
 ### Outlook calendar (experimental, manual sync)
 
-Open `calendar.open` and click **s Sync** (or press **s**; on a narrow
+Open `calendar.open` and click **Shift+S Sync options** (or press **Shift+S**; on a narrow
 screen see **o More**). The panel asks before connecting. Check the
 calendar and each proposed change; scroll with ↑/↓ or PgDn. **Y** approves,
 **N** or Enter declines. **Esc** stops further steps and returns to the
@@ -2854,9 +2936,15 @@ client secret, password or token.
    account settings.
 2. Verify the primary calendar owner before confirming the import. The first
    run binds one calendar to this profile. The initial UTC window covers the
-   previous 90 days and next 366 days. Subsequent pulls use the same window
-   via Graph delta links; this version does not roll the window forward.
-   The panel refreshes on close. After a CLI sync press **r** in Calendar.
+   previous 90 days and next 366 days. Manual and scheduled sync use Graph
+   delta links between refreshes. After 30 days, the next sync finishes the
+   old window's changes, then starts a new window relative to that day's UTC
+   date. Profiles from older versions do this once on their first sync.
+   If Graph rejects a continuation as expired (HTTP 410), robotou starts
+   a fresh scan at most once per sync. An interrupted scan resumes from
+   the last saved page. Events absent from a new window stay local; absence
+   alone never proves deletion. Uploads wait until the scan finishes.
+   The panel refreshes on close. F5 refreshes Calendar and starts a new sync if authorized.
 3. Existing private rows are not uploaded. New local events after binding,
    edits and deletions are proposed one at a time. Only **y** approves a
    remote write. Declined changes remain pending. A deletion can affect an
@@ -2867,13 +2955,15 @@ client secret, password or token.
    data, synchronization state and recovery copies are **not encrypted**.
    If automatic sync is enabled, turn it off separately in Settings.
 
-Supports single events, all-day dates and a subset of unbounded daily,
-weekly, monthly and yearly repeats. One-off timed events are sent in UTC.
-A series uses its own civil weekday and date, even if Graph returned a UTC
-start on the previous day. Supported fixed zones include modern China,
-Taiwan, Tokyo, Singapore and India (Windows or IANA names), plus explicit
-numeric offsets. Unknown or seasonally changing recurrence zones stay
-blocked rather than silently drifting during daylight saving time.
+Supports single events, all-day dates and the repeat rules above, including
+intervals, multiple weekdays, counts and inclusive end dates. Relative
+monthly/yearly rules must specify one weekday. One-off timed events are
+sent in UTC. A series uses its own civil weekday and date even if Graph
+returns a UTC start on the previous day. Supported zones include fixed
+offsets, IANA regions and common Windows names such as Eastern Standard
+Time, Pacific Standard Time, GMT Standard Time and AUS Eastern Standard
+Time. Unknown zones and unsupported rules stay blocked. Renaming a series
+does not replace its recurrence or time zone.
 On the next sync, older records skipped without a reason or because of the
 previous UTC-only restriction are checked again, even with an empty delta.
 A missing item during this check is **not** treated as a deletion.

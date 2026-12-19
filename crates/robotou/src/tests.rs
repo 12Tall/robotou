@@ -252,7 +252,7 @@ fn palette_labels(app: &App) -> Vec<String> {
     palette(app).rows.iter().map(|r| r.label.clone()).collect()
 }
 
-/// Opens the palette on actions (`>`), as Ctrl+Shift+A does.
+/// Opens the palette on actions (`>`), as Alt+A does.
 fn open_actions(app: &mut App) {
     app.execute("palette.open", Vec::new()).unwrap();
 }
@@ -1109,11 +1109,7 @@ fn esc_goes_to_the_pane_and_opens_nothing() {
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(matches!(app.mode, Mode::Normal));
     // The palette is a key away; Esc closes it.
-    press(
-        &mut app,
-        KeyCode::Char('a'),
-        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-    );
+    press(&mut app, KeyCode::Char('a'), KeyModifiers::ALT);
     assert_eq!(palette(&app).text(), ">");
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(matches!(app.mode, Mode::Normal));
@@ -1275,15 +1271,15 @@ fn closing_the_last_center_pane_is_refused() {
 #[test]
 fn alt_f12_focuses_then_hides_then_shows_terminal() {
     let mut app = App::new_default();
-    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Char('4'), KeyModifiers::ALT);
     assert_eq!(app.focus, Focus::Dock(DockKind::Terminal));
     assert!(app.ws.active_tab().docks.terminal);
 
-    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Char('4'), KeyModifiers::ALT);
     assert!(!app.ws.active_tab().docks.terminal);
     assert_eq!(app.focus, Focus::Center);
 
-    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Char('4'), KeyModifiers::ALT);
     assert!(app.ws.active_tab().docks.terminal);
     assert_eq!(app.focus, Focus::Dock(DockKind::Terminal));
 }
@@ -1597,8 +1593,8 @@ fn run_in_terminal_shows_the_dock_and_types_the_command() {
 #[test]
 fn terminal_commands_reach_the_dock_while_it_is_hidden() {
     let mut app = App::new_default();
-    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
-    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Char('4'), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Char('4'), KeyModifiers::ALT);
     assert!(!app.ws.active_tab().docks.terminal, "the dock is hidden");
     open_actions(&mut app);
     type_text(&mut app, "term new build");
@@ -1619,7 +1615,7 @@ fn terminal_commands_reach_the_dock_while_it_is_hidden() {
 #[test]
 fn paste_goes_to_the_focused_terminal() {
     let mut app = App::new_default();
-    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Char('4'), KeyModifiers::ALT);
     app.handle_paste("pasted text");
     assert!(screen(&mut app).contains("pasted text"));
 }
@@ -1627,14 +1623,14 @@ fn paste_goes_to_the_focused_terminal() {
 #[test]
 fn esc_goes_straight_to_the_terminal() {
     let mut app = App::new_default();
-    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Char('4'), KeyModifiers::ALT);
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(matches!(app.mode, Mode::Normal), "nothing opened");
     assert!(status_text(&app).is_none());
 }
 
 #[test]
-fn menu_keys_are_single_letters() {
+fn menu_keys_are_mnemonics_or_valid_shortcuts() {
     use robotou_core::Pane;
     let editor = robotou_editor::EditorPane::new();
     let terminal = robotou_term::TerminalPane::new_detached();
@@ -1649,7 +1645,11 @@ fn menu_keys_are_single_letters() {
         .chain(crate::panes::sql::SqlPane::from_state(&serde_json::Value::Null).menu())
     {
         assert!(
-            item.key.len() == 1 && "bcdimnopruxy".contains(&item.key),
+            if item.key.len() == 1 {
+                "bcdimnopruvxy".contains(&item.key)
+            } else {
+                robotou_core::keymap::Chord::parse(&item.key).is_ok()
+            },
             "key {}",
             item.key
         );
@@ -1674,12 +1674,12 @@ fn the_palette_runs_the_focused_editor_s_save() {
 }
 
 #[test]
-fn terminal_menu_r_prefills_the_rename_command_line() {
+fn terminal_menu_f2_prefills_the_rename_command_line() {
     let mut app = App::new_default();
     app.execute("term.new", vec!["first".into()]).unwrap();
     draw(&mut app);
     press(&mut app, KeyCode::F(10), KeyModifiers::SHIFT);
-    press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     assert_eq!(palette(&app).text(), ">rename ");
     type_text(&mut app, "logs");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
@@ -1780,11 +1780,7 @@ fn an_open_editor_find_bar_dispatches_bindings_before_editing() {
         .unwrap();
     press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
 
-    press(
-        &mut app,
-        KeyCode::Char('a'),
-        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-    );
+    press(&mut app, KeyCode::Char('a'), KeyModifiers::ALT);
     assert!(matches!(app.mode, Mode::Palette(_)));
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
 
@@ -3639,7 +3635,7 @@ fn right_click(app: &mut App, column: u16, row: u16) {
 }
 
 #[test]
-fn right_click_opens_the_pane_menu_at_the_pointer_and_its_letters_run_entries() {
+fn right_click_opens_the_pane_menu_at_the_pointer_and_its_shortcuts_run_entries() {
     let mut app = App::new_default();
     app.execute("subtab.new", Vec::new()).unwrap();
     type_text(&mut app, "hello world");
@@ -3656,8 +3652,8 @@ fn right_click_opens_the_pane_menu_at_the_pointer_and_its_letters_run_entries() 
     let shown = screen(&mut app);
     assert!(shown.contains("select all") && !shown.contains("all actions…"));
 
-    // `a` selects all; typing then replaces it.
-    press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+    // Ctrl+A selects all; typing then replaces it.
+    press(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
     assert!(matches!(app.mode, Mode::Normal));
     type_text(&mut app, "replaced");
     let shown = screen(&mut app);
@@ -6895,8 +6891,7 @@ fn mail_modal_dispatches_f6_to_its_measured_regions_without_claiming_shift_f6() 
     assert!(wide.contains("reader body remains visible"), "{wide}");
     assert!(wide.contains("Mail Agent"), "{wide}");
 
-    // Actual App keymap dispatch leaves plain F6 to the Mail pane. Shift+F6 remains the existing
-    // global/editor rename binding and is deliberately not advertised by Mail.
+    // Actual App keymap dispatch leaves F6 to the Mail pane.
     press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
     type_text(&mut app, "agent-focus-proof");
     let focused_agent = screen_sized(&mut app, 180, 50);
@@ -7135,7 +7130,7 @@ fn mail_app_compact_selector_and_hidden_hints_keep_questions_visible() {
     screen_sized(&mut app, 80, 24);
     press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
     press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
-    press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Delete, KeyModifiers::NONE);
     let asked = screen_sized(&mut app, 80, 24);
     assert!(
         asked.contains("Delete this message from fixture@example.com?"),
@@ -7547,13 +7542,13 @@ fn files_keys_and_context_menu_open_project_search_and_replace() {
             if menu {
                 app.open_context_menu_by_key();
                 assert!(
-                    matches!(&app.mode, Mode::Context(m) if m.items.iter().any(|item| item.key == key.to_string()))
+                    matches!(&app.mode, Mode::Context(m) if m.items.iter().any(|item| item.key == if key == 'R' {"Alt+Shift+R"} else {"Ctrl+Shift+F"}))
                 );
             }
             let mods = if key == 'R' {
-                KeyModifiers::SHIFT
+                KeyModifiers::ALT | KeyModifiers::SHIFT
             } else {
-                KeyModifiers::NONE
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
             };
             press(&mut app, KeyCode::Char(key), mods);
             assert_eq!(palette(&app).query(), prefix);
@@ -7986,11 +7981,7 @@ fn hints_show_the_bound_key_and_known_ones_give_their_place() {
     // Search leaves after KNOWN_GLOBAL uses of its key.
     for _ in 0..KNOWN_GLOBAL {
         assert!(find(&app, "search").is_some());
-        press(
-            &mut app,
-            KeyCode::Char('N'),
-            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-        );
+        press(&mut app, KeyCode::Char('n'), KeyModifiers::ALT);
         app.mode = Mode::Normal;
     }
     assert!(find(&app, "search").is_none());

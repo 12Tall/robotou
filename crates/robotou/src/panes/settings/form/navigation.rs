@@ -27,7 +27,7 @@ impl Form {
             let index = (search.current + 1).min(total);
             format!(" / {index}/{total}  {}▏", search.query)
         } else {
-            t!("/ Search settings · [ ] Sections")
+            t!("Ctrl+F Search settings · [ ] Sections")
         }
     }
 

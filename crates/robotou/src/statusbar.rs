@@ -44,6 +44,7 @@ pub enum StatusItem {
     Cursor,
     Language,
     Jobs,
+    Sync,
     Metrics,
 }
 
@@ -271,6 +272,14 @@ impl App {
                 let dimmed = vec![false, !can_restart];
                 self.open_status_menu(tr("Language server").to_string(), items, dimmed, at);
             }
+            StatusItem::Sync => self.run_command(
+                if self.sync_view.running {
+                    "sync.history"
+                } else {
+                    "sync.now"
+                },
+                Vec::new(),
+            ),
             StatusItem::Jobs => self.open_jobs(),
             StatusItem::Metrics => self.open_metrics_card(at),
         }
@@ -431,11 +440,18 @@ fn render_row1(
             item: None,
         });
     }
-    if app.sync_view.running {
+    if app.sync_view.running || app.sync_view.configured {
         left.push(Piece {
-            text: format!(" ↻ {} ", tr("Syncing")),
+            text: format!(
+                " ↻ {} ",
+                tr(if app.sync_view.running {
+                    "Syncing"
+                } else {
+                    "Sync now"
+                })
+            ),
             style: strong,
-            item: None,
+            item: Some(StatusItem::Sync),
         });
     }
     let remote = app.remote.status(now);

@@ -207,7 +207,7 @@ fn agent_commands_are_registered_with_their_names() {
 }
 
 #[test]
-fn the_agent_menu_keys_are_its_own_letters() {
+fn the_agent_menu_uses_shared_tab_shortcuts() {
     let fixture = Fixture::new();
     let fake = Fake::new();
     let app = agent_app(&fixture, &fake);
@@ -219,8 +219,8 @@ fn the_agent_menu_keys_are_its_own_letters() {
     assert!(!keys.is_empty());
     for key in keys {
         assert!(
-            "bcdeimruxy".contains(&key),
-            "agent menu key {key} must come from b c d e i m r u x y"
+            matches!(key.as_str(), "Alt+T" | "Alt+W" | "b" | "y"),
+            "unexpected agent menu key {key}"
         );
     }
 }

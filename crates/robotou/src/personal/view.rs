@@ -96,8 +96,8 @@ impl<B: Board> Planner<B> {
         ];
         let batch = [
             self.toggle_command(),
-            (KeyCode::Char('m'), "m Mark"),
-            (KeyCode::Char('a'), "a All"),
+            (KeyCode::Char(' '), "Space Mark"),
+            (KeyCode::Char('a'), "Ctrl+A All"),
             (KeyCode::Esc, "Cancel"),
         ];
         let toolbar;
@@ -120,6 +120,8 @@ impl<B: Board> Planner<B> {
         for &(key, label) in controls {
             let title = if compact {
                 match key {
+                    KeyCode::Char('D') if area.width >= 30 => tr(label).to_owned(),
+                    KeyCode::Char('a') => "Ctrl+A".to_owned(),
                     KeyCode::Char(' ') => "␣".to_owned(),
                     KeyCode::Char(c) => c.to_string(),
                     _ => "Esc".to_owned(),
@@ -354,7 +356,9 @@ impl<B: Board> Planner<B> {
                 let hint = match text.form {
                     super::Form::Details(_) => "Task list | Note · Enter / Esc",
                     super::Form::ChildNote => "List inherited from parent",
-                    super::Form::Timing => "Date | HH:MM | Repeat | Alert (min)",
+                    super::Form::Timing => {
+                        "Date | HH:MM | Repeat | Minutes before due or @YYYY-MM-DD HH:MM"
+                    }
                     super::Form::Snooze => "Minutes from now · deadline unchanged",
                     super::Form::LinkedTask(_) => crate::todo::Tasks::FORMAT,
                     _ => B::FORMAT,

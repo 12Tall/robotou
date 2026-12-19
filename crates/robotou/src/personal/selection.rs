@@ -6,7 +6,7 @@ impl<B: Board> Planner<B> {
     pub(super) fn selection_key(&mut self, code: KeyCode) -> Result<()> {
         let Some(db) = &self.db else { return Ok(()) };
         match code {
-            KeyCode::Char('m') => {
+            KeyCode::Char(' ') => {
                 if let Some(key) = self.rows.get(self.selected).and_then(|row| row.key) {
                     if self.marked.remove(&key.0).is_none() {
                         self.marked.insert(key.0, key);
@@ -27,7 +27,7 @@ impl<B: Board> Planner<B> {
             }
             KeyCode::Up => self.select(self.selected.saturating_sub(1)),
             KeyCode::Down => self.select(self.selected + 1),
-            KeyCode::Char(' ') => {
+            KeyCode::Char('D') => {
                 let tx = db.unchecked_transaction()?;
                 for &key in self.marked.values() {
                     self.board.action(code, Some((&tx, key)))?;

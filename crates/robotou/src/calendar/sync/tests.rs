@@ -34,18 +34,18 @@ impl Peer for Mock {
     fn scope(&self) -> (&str, &str) {
         (if self.other { "other" } else { "account" }, "calendar")
     }
-    fn changes(&mut self, cursor: &str) -> Result<Page> {
+    fn changes(&mut self, cursor: &str) -> Result<Option<Page>> {
         let start = if cursor.is_empty() {
             0
         } else {
             cursor.parse::<usize>()?
         };
         let end = (start + 2).min(self.log.len());
-        Ok(Page {
+        Ok(Some(Page {
             changes: self.log[start..end].to_vec(),
             cursor: end.to_string(),
             more: end < self.log.len(),
-        })
+        }))
     }
     fn send(&mut self, write: &Write) -> Result<Change> {
         self.writes += 1;

@@ -901,11 +901,11 @@ impl Pane for BrowserPane {
 
     fn menu(&self) -> Vec<MenuItem> {
         [
-            ("c", "new page tab", "browser.new_tab"),
-            ("x", "close page tab", "subtab.close"),
+            ("Alt+T", "new page tab", "browser.new_tab"),
+            ("Alt+W", "close page tab", "subtab.close"),
             ("b", "back", "browser.back"),
-            ("r", "reload", "browser.reload"),
-            ("y", "copy URL", "browser.copy_url"),
+            ("F5", "reload", "browser.reload"),
+            ("Ctrl+C", "copy URL", "browser.copy_url"),
             ("u", "home", "browser.home"),
             ("i", "send page to agent", "browser.send_page"),
         ]
@@ -925,8 +925,8 @@ impl Pane for BrowserPane {
             ("Tab", "select"),
             ("Enter", "follow"),
             ("b", "back"),
-            ("/", "find"),
-            ("t", "new tab"),
+            ("Ctrl+F", "find"),
+            ("Alt+T", "new tab"),
         ]
         .into_iter()
         .map(|(key, label)| (key.to_string(), label.to_string()))

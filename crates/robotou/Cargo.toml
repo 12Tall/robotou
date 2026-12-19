@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 similar = "2"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+chrono-tz = "0.10.4"
 rusqlite.workspace = true
 serde.workspace = true
 robotou-addon-api = { path = "../robotou-addon-api" }

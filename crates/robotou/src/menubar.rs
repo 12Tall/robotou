@@ -218,7 +218,7 @@ impl App {
             .bindings
             .iter()
             .filter(|binding| is_action(binding))
-            .find(|binding| {
+            .filter(|binding| {
                 let key = ratatui::crossterm::event::KeyEvent::new(
                     binding.chord.code,
                     binding.chord.mods,
@@ -232,6 +232,9 @@ impl App {
                                 && self.focused_sub_tab_count() <= 1)
                     })
             })
+            // Prefer a direct command over a variant such as project.find --focus-last.
+            // Commands requiring arguments can still show their first available binding.
+            .min_by_key(|binding| !binding.args.is_empty())
             .map(|binding| binding.chord.to_string())
             .unwrap_or_default()
     }

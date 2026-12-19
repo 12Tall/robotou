@@ -205,13 +205,18 @@ impl App {
         if items.is_empty() {
             return;
         }
-        let keys = items
-            .iter()
-            .map(|item| self.chord_of(item.command.as_str()))
-            .collect();
+        // Show the effective binding only once. Keep local mnemonics for
+        // commands that have no shortcut in this pane.
+        for item in &mut items {
+            let shortcut = self.chord_of(item.command.as_str());
+            if !shortcut.is_empty()
+                && !matches!(item.command.as_str(), "term.new" | "agent.new_chat")
+            {
+                item.key = shortcut;
+            }
+        }
         self.mode = Mode::Context(ContextMenu {
             items,
-            keys,
             at,
             selected: 0,
             dimmed,
@@ -279,6 +284,18 @@ impl App {
             return;
         };
         let mut menu = menu;
+        // Terminal function keys normally pass through to the shell. A
+        // visible rename action owns F2 while its menu is open.
+        if key.code == KeyCode::F(2) && key.modifiers.is_empty() {
+            if let Some(index) = menu
+                .items
+                .iter()
+                .position(|item| item.command.as_str() == "term.rename_prompt")
+            {
+                self.run_context_entry(&menu, index);
+                return;
+            }
+        }
         match key.code {
             KeyCode::Left if menu.question.as_deref() == Some(tr("Copy path")) => {
                 self.open_context_menu(menu.at)

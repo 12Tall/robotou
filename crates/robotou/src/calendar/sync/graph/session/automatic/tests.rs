@@ -54,6 +54,132 @@ fn scope_and_transport_never_grant_background_deletion() {
 }
 
 #[test]
+fn scheduled_todo_tracks_only_the_explicitly_linked_lists_and_never_writes_in_read_mode(
+) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let db = open_bound(root, "todo", "primary", true)?;
+    db.execute(
+        "INSERT INTO todo_lists(id,name,cutoff) VALUES('second','Work',0)",
+        [],
+    )?;
+    let key = SealKey::new("fixture password", robotou_vault::Cost::MIN)?;
+    let mut grant = Grant::new(
+        root,
+        "todo",
+        "11111111-2222-4333-8444-555555555555",
+        "primary",
+        false,
+        "old".into(),
+    )?;
+    grant.save(root, &key)?;
+    let mut seen = Vec::new();
+    for n in 1..=2 {
+        let outcome = cycle(
+            root,
+            &key,
+            &mut grant,
+            || true,
+            |_, _| {
+                Ok((
+                    200,
+                    json!({
+                        "token_type":"Bearer","scope":"Tasks.Read","access_token":"test","refresh_token":"rotated"
+                    }),
+                ))
+            },
+            |_, r| {
+                assert_eq!(r.method, "GET");
+                let lists = "https://graph.microsoft.com/v1.0/me/todo/lists";
+                if r.url.as_str() == lists {
+                    return Ok((
+                        200,
+                        json!({"value":[
+                            {"id":"primary","displayName":"Main","wellknownListName":"defaultList","isOwner":true,"isShared":false},
+                            {"id":"second","displayName":"Renamed","wellknownListName":"none","isOwner":true,"isShared":false},
+                            {"id":"third","displayName":"Work","wellknownListName":"none","isOwner":true,"isShared":false}
+                        ]}),
+                    ));
+                }
+                if n == 2 {
+                    assert_eq!(r.url.query(), Some("$deltatoken=1"));
+                }
+                seen.push(r.url.path().to_owned());
+                Ok((
+                    200,
+                    json!({"value":[],"@odata.deltaLink":format!("https://graph.microsoft.com{}?$deltatoken={n}",r.url.path())}),
+                ))
+            },
+        )?;
+        assert!(outcome == Outcome::Synced);
+    }
+    assert_eq!(seen.len(), 4);
+    for pair in seen.as_chunks::<2>().0 {
+        assert!(
+            pair[0].ends_with("/primary/tasks/delta") && pair[1].ends_with("/second/tasks/delta")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn scheduled_sync_drains_a_legacy_cursor_and_rebases_only_once() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let db = open_bound(root, "calendar", "fixture", true)?;
+    let old = format!("{DELTA}?$skiptoken=legacy");
+    db.execute("UPDATE sync_scope SET cursor=?", [&old])?;
+    let key = SealKey::new("fixture password", robotou_vault::Cost::MIN)?;
+    let mut grant = Grant::new(
+        root,
+        "calendar",
+        "11111111-2222-4333-8444-555555555555",
+        "fixture",
+        false,
+        "old".into(),
+    )?;
+    grant.save(root, &key)?;
+    let mut urls = Vec::new();
+    for _ in 0..2 {
+        let outcome = cycle(
+            root,
+            &key,
+            &mut grant,
+            || true,
+            |_, _| {
+                Ok((
+                    200,
+                    json!({
+                        "token_type":"Bearer","scope":"Calendars.Read",
+                        "access_token":"a","refresh_token":"rotated"
+                    }),
+                ))
+            },
+            |_, r| {
+                assert_eq!(r.method, "GET");
+                if r.url.as_str() == IDENTITY {
+                    return Ok((
+                        200,
+                        json!({"id":"fixture","owner":{"address":"local@example.invalid"}}),
+                    ));
+                }
+                urls.push(r.url);
+                Ok((
+                    200,
+                    json!({"@odata.deltaLink":format!("{DELTA}?$deltatoken={}",urls.len()),"value":[]}),
+                ))
+            },
+        )?;
+        assert!(outcome == Outcome::Synced);
+    }
+    assert_eq!(urls.len(), 3);
+    assert_eq!(urls[0].as_str(), old);
+    assert!(urls[1].as_str().contains("startDateTime="));
+    assert_eq!(urls[2].query(), Some("$deltatoken=2"));
+    Ok(())
+}
+
+#[test]
 fn offline_calendar_rechecks_binding_before_rotation_and_never_sends_deletes() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

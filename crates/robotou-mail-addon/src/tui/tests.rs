@@ -540,7 +540,7 @@ fn message_list_uses_the_files_marking_keys_and_mouse() {
 fn marked_mail_actions_use_one_uid_set_and_one_question() {
     let (mut pane, log) = marked_mail_pane();
     ctrl(&mut pane, 'a');
-    press(&mut pane, KeyCode::Char('d'));
+    press(&mut pane, KeyCode::Delete);
     assert!(text(&pane).contains("Delete 3 marked messages?"));
     press(&mut pane, KeyCode::Char('y'));
     wait(&mut pane, "the marked delete", |pane| {
@@ -793,7 +793,7 @@ fn unknown_bulk_reply_last_keeps_three_count_summary() {
 fn a_changed_uidvalidity_refuses_the_whole_action() {
     let (mut pane, log) = marked_mail_pane_server(false, 10);
     press(&mut pane, KeyCode::Char(' '));
-    press(&mut pane, KeyCode::Char('d'));
+    press(&mut pane, KeyCode::Delete);
     press(&mut pane, KeyCode::Char('y'));
     wait(&mut pane, "the stale mailbox refusal", |pane| {
         text(pane).contains("the mailbox changed")
@@ -866,7 +866,7 @@ fn retained_reader_delete_uses_its_original_account_identity() {
     press(&mut pane, KeyCode::Tab);
     assert_eq!(pane.open_mut().unwrap().current, 1);
     pane.region = MailRegion::Content;
-    press(&mut pane, KeyCode::Char('d'));
+    press(&mut pane, KeyCode::Delete);
     assert!(
         text(&pane).contains("Delete this message from me@example.com?"),
         "{}",
@@ -903,7 +903,7 @@ fn retained_reader_delete_fails_safely_when_account_disappears() {
         save: None,
     }));
     pane.region = MailRegion::Content;
-    press(&mut pane, KeyCode::Char('d'));
+    press(&mut pane, KeyCode::Delete);
     {
         let open = pane.open_mut().unwrap();
         open.vault.accounts.clear();
@@ -921,7 +921,7 @@ fn retained_reader_delete_fails_safely_when_account_disappears() {
 #[test]
 fn a_delete_question_keeps_the_uidvalidity_it_was_asked_under() {
     let (mut pane, log) = marked_mail_pane_server(false, 10);
-    press(&mut pane, KeyCode::Char('d'));
+    press(&mut pane, KeyCode::Delete);
     // A refresh reports the reset folder while the question is open.
     pane.open_mut().unwrap().boxes[0].uid_validity = 10;
     press(&mut pane, KeyCode::Char('y'));
@@ -953,7 +953,7 @@ fn opening_a_message_of_a_reset_mailbox_is_refused() {
 fn changed_mail_marks_make_an_old_question_do_nothing() {
     let (mut pane, log) = marked_mail_pane();
     ctrl(&mut pane, 'a');
-    press(&mut pane, KeyCode::Char('d'));
+    press(&mut pane, KeyCode::Delete);
     let b = &mut pane.open_mut().unwrap().boxes[0];
     b.marks.toggle(b.key(3));
     press(&mut pane, KeyCode::Char('y'));
@@ -1182,7 +1182,7 @@ fn mouse_selection_does_not_read_but_double_click_does() {
 #[test]
 fn compact_list_renders_confirmation_status_cancel_and_outcome() {
     let (mut pane, _) = marked_mail_pane();
-    press(&mut pane, KeyCode::Char('d'));
+    press(&mut pane, KeyCode::Delete);
     let (asked, _) = draw_reading(&mut pane, Rect::new(7, 4, 60, 16));
     assert!(
         asked.contains("Delete this message from me@example.com?"),
@@ -1547,7 +1547,7 @@ fn an_open_message_shows_the_delete_question_and_the_last_message_above_it() {
         "{screen}"
     );
 
-    pane.handle_key(key(KeyCode::Char('d')), &mut Ctx::new());
+    pane.handle_key(key(KeyCode::Delete), &mut Ctx::new());
     let (screen, _) = draw_reading(&mut pane, area);
     assert!(pane.open_mut().unwrap().confirm.is_some());
     assert!(
@@ -1694,11 +1694,11 @@ fn an_account_is_added_then_mail_is_read_answered_and_deleted() {
     });
 
     // d asks first; y moves it to the trash.
-    press(&mut p, KeyCode::Char('d'));
+    press(&mut p, KeyCode::Delete);
     assert!(text(&p).contains("Delete this message from me@example.com?"));
     press(&mut p, KeyCode::Char('n'));
     assert!(text(&p).contains("kept"));
-    press(&mut p, KeyCode::Char('d'));
+    press(&mut p, KeyCode::Delete);
     press(&mut p, KeyCode::Char('y'));
     wait(&mut p, "the move", |p| {
         text(p).contains("moved to the trash")
@@ -2031,7 +2031,7 @@ fn a_message_that_fails_to_send_is_kept_to_try_again() {
     ctrl(&mut p, 's');
     wait(&mut p, "the inbox", |p| text(p).contains("Lunch"));
 
-    press(&mut p, KeyCode::Char('c'));
+    press(&mut p, KeyCode::Char('n'));
     typed(&mut p, "ann@example.com");
     for _ in 0..4 {
         press(&mut p, KeyCode::Tab);
@@ -2182,7 +2182,7 @@ fn the_panel_says_what_the_one_mail_tab_shows() {
         ask("mail.open_folder", &["me@example.com", "INBOX"])
     );
     assert_eq!(
-        asked(&mut panel, KeyCode::Char('c')),
+        asked(&mut panel, KeyCode::Char('n')),
         ask("mail.compose", &["me@example.com"])
     );
     // The panel's toolbar writes from the selected account; the tab has none in a list.
@@ -2374,7 +2374,7 @@ fn a_message_being_written_keeps_its_account() {
     }
     let first = p.open_mut().unwrap().vault.accounts[0].clone();
     let second = p.open_mut().unwrap().vault.accounts[1].clone();
-    press(&mut p, KeyCode::Char('c'));
+    press(&mut p, KeyCode::Char('n'));
     assert!(text(&p).contains("New message from second@example.com"));
 
     let mut panel = sibling(&p, None);
@@ -2587,7 +2587,7 @@ fn tui_search_threading_drafts_and_folder_management() {
     assert!(text(&pane).contains("conversation (2)"));
     press(&mut pane, KeyCode::Char('T'));
 
-    press(&mut pane, KeyCode::Char('/'));
+    ctrl(&mut pane, 'f');
     typed(&mut pane, "conversation");
     press(&mut pane, KeyCode::Enter);
     assert!(pane.open_mut().unwrap().boxes[0].search_active);
@@ -2598,7 +2598,7 @@ fn tui_search_threading_drafts_and_folder_management() {
             .any(|line| line.contains("SEARCH"))
     });
 
-    press(&mut pane, KeyCode::Char('c'));
+    press(&mut pane, KeyCode::Char('n'));
     match &mut pane.open_mut().unwrap().view {
         View::Compose(compose) => {
             compose.form.set(TO, "a@example.com");
@@ -3967,7 +3967,7 @@ fn offline_cache_is_opt_in_and_searchable_after_restart_without_imap() {
     typed(&mut p, "O");
     until(&mut p, "Lunch");
     for query in ["离线needle", "RECIPIENT1230", "missing-word"] {
-        typed(&mut p, "/");
+        ctrl(&mut p, 'f');
         typed(&mut p, query);
         press(&mut p, KeyCode::Enter);
         until(
@@ -4015,7 +4015,7 @@ fn web_mail_shortcut_is_explicit_and_never_consumes_text_input() {
     pane.launch_web = web_app_window;
     wait(&mut pane, "the inbox", |p| text(p).contains("Lunch"));
     assert!(pane.web_server.is_none());
-    press(&mut pane, KeyCode::Char('/'));
+    ctrl(&mut pane, 'f');
     assert!(!pane.web_action_available());
     assert!(asked(&mut pane, KeyCode::Char('W')).is_empty());
     assert_eq!(
@@ -4030,7 +4030,7 @@ fn web_mail_shortcut_is_explicit_and_never_consumes_text_input() {
     assert!(ctx.take_requests().is_empty());
     assert!(pane.run_command("mail.web", &[], &mut ctx));
     assert!(pane.web_server.as_ref().is_some_and(|s| s.is_running()));
-    press(&mut pane, KeyCode::Char('c'));
+    press(&mut pane, KeyCode::Char('n'));
     assert!(matches!(&pane.state, State::Open(o) if matches!(o.view, View::Compose(_))));
     assert!(!pane.web_action_available());
     assert!(asked(&mut pane, KeyCode::Char('W')).is_empty());
@@ -4408,7 +4408,7 @@ fn compact_reader_escape_restores_list_and_keeps_delete_confirmation_visible() {
     draw_reading(&mut pane, Rect::new(0, 0, 60, 16));
     press(&mut pane, KeyCode::Esc);
     assert_eq!(pane.region, MailRegion::List);
-    press(&mut pane, KeyCode::Char('d'));
+    press(&mut pane, KeyCode::Delete);
     let (screen, _) = draw_reading(&mut pane, Rect::new(0, 0, 60, 16));
     assert!(screen.contains("Delete this message"), "{screen}");
 }
@@ -5122,12 +5122,13 @@ fn terminal_contacts_can_manage_learning_and_confirm_forget() {
     assert!(p.contact_view.is_some());
     typed(&mut p, "l");
     assert!(!book.snapshot().unwrap().learning);
-    typed(&mut p, "a");
+    typed(&mut p, "n");
     p.paste("manual@example.test");
     press(&mut p, KeyCode::Enter);
     typed(&mut p, "春天");
     press(&mut p, KeyCode::Enter);
-    typed(&mut p, "/春");
+    ctrl(&mut p, 'f');
+    typed(&mut p, "春");
     press(&mut p, KeyCode::Enter);
     typed(&mut p, "p");
     assert!(
@@ -5149,10 +5150,11 @@ fn terminal_contacts_can_manage_learning_and_confirm_forget() {
         .contains("manual@example.test"));
     typed(&mut p, "b");
     assert_eq!(book.snapshot().unwrap().matches("春").count(), 0);
-    typed(&mut p, "d");
+    press(&mut p, KeyCode::Delete);
     press(&mut p, KeyCode::Esc);
     assert_eq!(book.snapshot().unwrap().contacts.len(), 1);
-    typed(&mut p, "dy");
+    press(&mut p, KeyCode::Delete);
+    typed(&mut p, "y");
     assert!(book.snapshot().unwrap().contacts.is_empty());
     typed(&mut p, "L");
     assert!(p.contact_view.is_none() && book.snapshot().is_none());
@@ -5398,7 +5400,7 @@ fn offline_terminal_cycles_scope_and_restarts_stale_search_pages() {
     fill(6);
     typed(&mut p, "]");
     assert!(screen(&mut p).contains("Cached mail changed"));
-    typed(&mut p, "g");
+    press(&mut p, KeyCode::F(5));
     assert!(screen(&mut p).contains("Row-55"));
     press(&mut p, KeyCode::Tab);
     assert!(screen(&mut p).contains("INBOX"));
@@ -6018,7 +6020,7 @@ fn terminal_categories_label_change_preview_and_forget_without_sending() {
             && trial.contains("Save preview only"),
         "{trial}"
     );
-    key(&mut p, 's');
+    ctrl(&mut p, 's');
     assert!(screen(&mut p).contains("1 · Category"));
     key(&mut p, ' ');
     assert!(screen(&mut p).contains("Preview paused"));
@@ -6040,7 +6042,7 @@ fn terminal_categories_label_change_preview_and_forget_without_sending() {
             && edited.contains("Matches"),
         "{edited}"
     );
-    key(&mut p, 's');
+    ctrl(&mut p, 's');
     let saved = screen(&mut p);
     assert!(
         saved.contains("1 · Match all conditions") && !saved.contains("2 · Category"),

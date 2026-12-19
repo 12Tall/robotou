@@ -53,7 +53,11 @@ enum Write {
 
 trait Peer {
     fn scope(&self) -> (&str, &str);
-    fn changes(&mut self, cursor: &str) -> Result<Page>;
+    fn window_start(&self) -> Option<NaiveDate> {
+        None
+    }
+    // None means an expired continuation, not an empty or incomplete page.
+    fn changes(&mut self, cursor: &str) -> Result<Option<Page>>;
     // A delta never repeats an unchanged event just because the importer
     // learned to represent it. Recovery must never infer a deletion.
     fn retry_skipped(&mut self, _id: &str) -> Result<Option<Change>> {
@@ -155,7 +159,7 @@ fn forget(db: &Connection, local: i64) -> Result<()> {
 }
 
 // A UTC delta can echo a locally stored +08:00 event. DateTime equality
-// compares instants; month/year recurrence also needs the original civil day.
+// compares instants; calendar-based recurrence can also depend on the civil day.
 fn align_offset(incoming: String, base: &str, current: Option<&str>) -> Result<String> {
     let event = Event::parse(&incoming)?;
     for spec in std::iter::once(base).chain(current) {
@@ -164,7 +168,7 @@ fn align_offset(incoming: String, base: &str, current: Option<&str>) -> Result<S
         }
         let saved = Event::parse(spec)?;
         if event == saved
-            && (!matches!(event.repeat.as_str(), "monthly" | "yearly")
+            && (event.repeat.can_shift_date()
                 || event.start.date_naive() == saved.start.date_naive())
         {
             return Ok(spec.to_owned());
@@ -206,7 +210,7 @@ fn receive(db: &Connection, change: &Change) -> Result<()> {
         if matches!(
             reason.as_deref(),
             Some("exception" | "cancelled_occurrence")
-        ) || (reason.as_deref() == Some("cancelled") && event.repeat != "once")
+        ) || (reason.as_deref() == Some("cancelled") && !event.repeat.once())
         {
             return Ok(());
         }
@@ -448,6 +452,31 @@ fn run(db: &Connection, peer: &mut impl Peer) -> Result<()> {
     })
 }
 
+// A delta link fixes the date range of its first request. Drain it before
+// changing ranges so removals from the old window are still verified.
+fn roll_due(db: &Connection, start: NaiveDate) -> Result<bool> {
+    // Scheduled sync opens an already bound database without calling bind().
+    let tracked: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sync_scope') WHERE name='window_start')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !tracked {
+        db.execute_batch("ALTER TABLE sync_scope ADD COLUMN window_start TEXT")?;
+    }
+    let saved: Option<String> = db.query_row(
+        "SELECT window_start FROM sync_scope WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?;
+    // Older profiles have no reliable window date. Rebase once after
+    // completing their saved nextLink/deltaLink, never by guessing its age.
+    let Some(saved) = saved else {
+        return Ok(true);
+    };
+    Ok((start - saved.parse::<NaiveDate>()?).num_days() >= 30)
+}
+
 fn reviewed_run(
     db: &Connection,
     peer: &mut impl Peer,
@@ -457,11 +486,24 @@ fn reviewed_run(
     let scope = (account.to_owned(), folder.to_owned());
     let bound = (scope.0.as_str(), scope.1.as_str());
     let (mut cursor, mut generation) = state(db, bound)?;
+    let window = peer.window_start();
+    let mut roll = match window {
+        Some(start) => roll_due(db, start)?,
+        None => false,
+    };
     let mut seen = std::collections::HashSet::new();
     loop {
         ensure!(seen.insert(cursor.clone()), "repeated calendar page");
         ensure!(peer.scope() == bound, "calendar identity changed");
-        let page = peer.changes(&cursor)?;
+        let Some(page) = peer.changes(&cursor)? else {
+            // At most one fresh scan per run, even if its nextLink expires too.
+            ensure!(
+                window.is_some() && !seen.contains(""),
+                "calendar cursor expired"
+            );
+            cursor.clear();
+            continue;
+        };
         ensure!(
             peer.scope() == bound
                 && !page.cursor.is_empty()
@@ -470,6 +512,17 @@ fn reviewed_run(
         );
         let tx = db.unchecked_transaction()?;
         advance(&tx, generation, Some(&page.cursor))?;
+        if cursor.is_empty() {
+            // Commit the date with the first *successful* page. A failed
+            // refresh keeps the old cursor; a later failure resumes this scan.
+            if let Some(start) = window {
+                tx.execute(
+                    "UPDATE sync_scope SET window_start=? WHERE singleton=1",
+                    [start.to_string()],
+                )?;
+            }
+            roll = false;
+        }
         for change in &page.changes {
             receive(&tx, change)?;
         }
@@ -477,7 +530,10 @@ fn reviewed_run(
         generation += 1;
         cursor = page.cursor;
         if !page.more {
-            break;
+            if !roll {
+                break;
+            }
+            cursor.clear();
         }
     }
     // Revisit only markers from before reason tracking or the old UTC-only

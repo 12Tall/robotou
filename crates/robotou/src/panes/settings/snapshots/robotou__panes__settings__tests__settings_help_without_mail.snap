@@ -3,7 +3,7 @@ source: crates/robotou/src/panes/settings/tests.rs
 expression: screen(&mut p)
 ---
 Settings   changes apply after restarting robotou
-/ Search settings · [ ] Sections
+Ctrl+F Search settings · [ ] Sections
 › Appearance and language │  Appearance and language                                                                                       █
   Keys                    │  language               ▾ auto (default)              Language of robotou's text: auto, en, zh-CN              █
   Agent                   │  hints                  ▾ smart (default)             Key hints row: smart (learns), always or off             █

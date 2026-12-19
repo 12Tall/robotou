@@ -127,8 +127,10 @@ impl MailPane {
                 v.filter();
             }
             KeyCode::Esc => self.contact_view = None,
-            KeyCode::Char('/') => v.input = Some((Input::Search, Field::line(&v.query))),
-            KeyCode::Char('a') => v.input = Some((Input::Address, Field::line(""))),
+            _ if robotou_core::keymap::control(&key, 'f') => {
+                v.input = Some((Input::Search, Field::line(&v.query)))
+            }
+            KeyCode::Char('n') => v.input = Some((Input::Address, Field::line(""))),
             KeyCode::Char('l') => {
                 v.apply(Change::Learning {
                     enabled: !v.data.learning,
@@ -160,7 +162,7 @@ impl MailPane {
                             blocked: !c.blocked,
                         });
                     }
-                    KeyCode::Char('d') => {
+                    KeyCode::Delete => {
                         v.confirm = Some((
                             t!("Forget {address}?", address = &address),
                             Change::Forget { address },
@@ -249,10 +251,10 @@ impl Directory {
             rows.push(Line::raw(t!("Enter Accept · Esc Cancel")));
         } else {
             rows.push(Line::raw(t!(
-                "/ Search · a Add · Enter Edit name · p Pin/unpin · b Block/unblock"
+                "Ctrl+F Search · n Add · Enter Edit name · p Pin/unpin · b Block/unblock"
             )));
             rows.push(Line::raw(t!(
-                "d Forget · D Clear learned · Esc Back · L Lock"
+                "Delete Forget · D Clear learned · Esc Back · L Lock"
             )));
             let learning = if self.data.learning {
                 tr("Pause learning")

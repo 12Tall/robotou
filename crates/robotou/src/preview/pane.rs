@@ -480,7 +480,7 @@ impl Pane for PreviewPane {
             buf.set_stringn(
                 content.x,
                 area.y + row,
-                t!("The file changed since this preview was made; press r to convert again."),
+                t!("The file changed since this preview was made; press F5 to convert again."),
                 usize::from(content.width),
                 Style::default().fg(Color::Yellow),
             );
@@ -578,21 +578,21 @@ impl Pane for PreviewPane {
                     job.stop();
                 }
             }
-            KeyCode::Up | KeyCode::Char('k') => self.scroll_by(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.scroll_by(1),
+            KeyCode::Up => self.scroll_by(-1),
+            KeyCode::Down => self.scroll_by(1),
             KeyCode::PageUp => self.scroll_by(-page),
-            KeyCode::PageDown | KeyCode::Char(' ') => self.scroll_by(page),
-            KeyCode::Home | KeyCode::Char('g') => self.scroll = 0,
-            KeyCode::End | KeyCode::Char('G') => self.scroll = self.max_scroll(),
-            KeyCode::Char('/') => {
+            KeyCode::PageDown => self.scroll_by(page),
+            KeyCode::Home => self.scroll = 0,
+            KeyCode::End => self.scroll = self.max_scroll(),
+            _ if robotou_core::keymap::control(&key, 'f') => {
                 self.find = Some(String::new());
                 self.editing_find = true;
                 self.refresh_matches();
             }
-            KeyCode::Char('n') => self.step_match(1),
-            KeyCode::Char('N') => self.step_match(-1),
-            KeyCode::Char('y') => self.copy(ctx),
-            KeyCode::Char('r') => self.restart(),
+            KeyCode::F(3) if key.modifiers.is_empty() => self.step_match(1),
+            KeyCode::F(3) if key.modifiers == KeyModifiers::SHIFT => self.step_match(-1),
+            _ if robotou_core::keymap::control(&key, 'c') => self.copy(ctx),
+            KeyCode::F(5) => self.restart(),
             _ => return Handled::No,
         }
         Handled::Yes
@@ -717,7 +717,9 @@ impl Pane for PreviewPane {
                 total = self.matches.len()
             ));
         }
-        Some(t!("read only · / find · y copy · r convert again"))
+        Some(t!(
+            "read only · Ctrl+F find · Ctrl+C copy · F5 convert again"
+        ))
     }
 
     fn menu(&self) -> Vec<MenuItem> {
@@ -736,10 +738,14 @@ impl Pane for PreviewPane {
     }
 
     fn hints(&self) -> Vec<(String, String)> {
-        [("/", t!("find")), ("y", t!("copy")), ("r", t!("again"))]
-            .into_iter()
-            .map(|(key, label)| (key.into(), label))
-            .collect()
+        [
+            ("Ctrl+F", t!("find")),
+            ("Ctrl+C", t!("copy")),
+            ("F5", t!("again")),
+        ]
+        .into_iter()
+        .map(|(key, label)| (key.into(), label))
+        .collect()
     }
 
     fn run_command(&mut self, id: &str, _args: &[String], ctx: &mut Ctx) -> bool {

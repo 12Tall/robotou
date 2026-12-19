@@ -1,4 +1,7 @@
-//! Fixed-offset local calendar. Each stored row is a series, not one row per occurrence.
+//! Each stored row is a series, not one row per occurrence.
+mod recurrence;
+use chrono_tz::Tz;
+use recurrence::{Limit, Pattern, Rule};
 mod sync;
 use crate::personal::{changed, Action, Board, Field, Key, Row, Schedule};
 use anyhow::{ensure, Context, Result};
@@ -51,7 +54,8 @@ struct Event {
     all_day: bool,
     category: Option<&'static (&'static str, &'static str, Color)>,
     title: String,
-    repeat: String,
+    repeat: Rule,
+    zone: Option<Tz>,
     alert: Option<i64>,
 }
 impl Event {
@@ -61,6 +65,7 @@ impl Event {
         // Date-only starts use midnight as a civil coordinate. Never convert
         // this placeholder across time zones; only alarms need a real instant.
         let day = raw.parse::<NaiveDate>().ok();
+        let mut zone = None;
         let start = if let Some(day) = day {
             day.and_time(chrono::NaiveTime::MIN)
                 .and_utc()
@@ -71,6 +76,11 @@ impl Event {
                 .single()
                 .context("Ambiguous or invalid local time")?
                 .fixed_offset()
+        } else if let Some((wall, name)) = raw.rsplit_once(' ').filter(|(_, s)| s.contains('/')) {
+            let tz: Tz = name.parse().context(tr(FORMAT))?;
+            let wall = NaiveDateTime::parse_from_str(wall, "%Y-%m-%d %H:%M")?;
+            zone = Some(tz);
+            named_time(tz, wall).context(tr(FORMAT))?
         } else {
             DateTime::parse_from_str(raw, "%Y-%m-%d %H:%M %:z")?
         };
@@ -116,20 +126,17 @@ impl Event {
             })
             .transpose()?;
         // Disallow overlapping instances.
-        let max_duration = match repeat {
-            "daily" => TimeDelta::days(1),
-            "weekly" => TimeDelta::days(7),
-            "monthly" => TimeDelta::days(28),
-            "yearly" => TimeDelta::days(365),
-            _ => TimeDelta::MAX,
-        };
+        let repeat = Rule::parse(repeat, start.date_naive()).context(tr(FORMAT))?;
+        if let Some(zone) = zone {
+            let end = named_time(zone, start.naive_local() + duration).context(tr(FORMAT))?;
+            ensure!(end > start, "{}", tr(FORMAT));
+        }
         ensure!(
             duration > TimeDelta::zero()
-                && duration <= max_duration
+                && duration <= repeat.max_duration()
                 && !title.is_empty()
                 && !text.chars().any(char::is_control)
                 && fields.next().is_none()
-                && matches!(repeat, "once" | "daily" | "weekly" | "monthly" | "yearly")
                 && alert.is_none_or(|n| (0..1440).contains(&n)),
             "{}",
             tr(FORMAT)
@@ -140,7 +147,8 @@ impl Event {
             all_day: day.is_some(),
             category,
             title: title.to_owned(),
-            repeat: repeat.into(),
+            repeat,
+            zone,
             alert,
         })
     }
@@ -152,11 +160,13 @@ impl Event {
     fn format(&self, editing: bool) -> String {
         let mut draft = format!(
             "{} | {} | {} | {}",
-            self.start.format(if self.all_day {
-                "%Y-%m-%d"
+            if self.all_day {
+                self.start.format("%Y-%m-%d").to_string()
+            } else if let Some(zone) = self.zone {
+                format!("{} {zone}", self.start.format("%Y-%m-%d %H:%M"))
             } else {
-                "%Y-%m-%d %H:%M %:z"
-            }),
+                self.start.format("%Y-%m-%d %H:%M %:z").to_string()
+            },
             self.title,
             self.repeat,
             self.alert.map(|n| n.to_string()).unwrap_or_default()
@@ -180,24 +190,40 @@ impl Event {
         draft
     }
     fn occurs(&self, date: NaiveDate) -> Option<DateTime<FixedOffset>> {
-        let first = self.start.date_naive();
-        if date < first {
+        if !self.repeat.includes(self.start.date_naive(), date) {
             return None;
         }
-        match self.repeat.as_str() {
-            "once" if date == first => {}
-            "daily" => {}
-            "weekly" if date.weekday() == first.weekday() => {}
-            "monthly" if date.day() == first.day() => {}
-            "yearly" if date.month() == first.month() && date.day() == first.day() => {}
-            _ => return None,
+        let wall = date.and_time(self.start.time());
+        if let Some(zone) = self.zone {
+            let start = named_time(zone, wall)?;
+            self.finish(start)?;
+            Some(start)
+        } else {
+            self.start.offset().from_local_datetime(&wall).single()
         }
-        self.start
-            .offset()
-            .from_local_datetime(&date.and_time(self.start.time()))
-            .single()
+    }
+
+    // Repeats retain both wall-clock boundaries, not the elapsed seconds of
+    // their first occurrence. Never guess a side of a fold or normalize a gap.
+    fn finish(&self, start: DateTime<FixedOffset>) -> Option<DateTime<FixedOffset>> {
+        match self.zone {
+            Some(zone) => {
+                named_time(zone, start.naive_local() + self.duration).filter(|end| *end > start)
+            }
+            None => Some(start + self.duration),
+        }
     }
 }
+
+fn named_time(zone: Tz, wall: NaiveDateTime) -> Option<DateTime<FixedOffset>> {
+    // The bundled transition table does not project seasonal rules forever.
+    if !(1970..=2099).contains(&wall.year()) {
+        return None;
+    }
+    let time = zone.from_local_datetime(&wall).single()?.fixed_offset();
+    (time.offset().local_minus_utc() % 60 == 0).then_some(time)
+}
+
 fn events(db: &Connection) -> Result<Vec<(Key, Event)>> {
     let mut q = db.prepare("SELECT id,revision,spec FROM events ORDER BY id")?;
     let mut rows = q.query([])?;
@@ -302,7 +328,7 @@ impl Calendar {
         for (key, event) in events(db)? {
             // Include ongoing events and both sides of the date line. A
             // one-off event requires only one probe regardless of its length.
-            let (begin, until) = if event.repeat == "once" {
+            let (begin, until) = if event.repeat.once() {
                 let day = (event.start.date_naive() - from).num_days();
                 (day, day + 1)
             } else {
@@ -312,7 +338,9 @@ impl Calendar {
                 let Some(time) = event.occurs(from + TimeDelta::days(n)) else {
                     continue;
                 };
-                let finish = time + event.duration;
+                let Some(finish) = event.finish(time) else {
+                    continue;
+                };
                 let wall = |t: DateTime<FixedOffset>| {
                     if event.all_day {
                         t.naive_local()
@@ -344,7 +372,7 @@ impl Calendar {
                 let category = event
                     .category
                     .map_or_else(String::new, |(_, name, _)| format!("[{}] ", tr(name)));
-                let repeat = if event.repeat == "once" { "" } else { " ↻" };
+                let repeat = if event.repeat.once() { "" } else { " ↻" };
                 let alarm = if event.alert.is_some() { " •" } else { "" };
                 // Grid views need a real, editable row on every covered date.
                 // The agenda still lists a single row per occurrence.
@@ -369,7 +397,7 @@ impl Calendar {
                                 start,
                                 last,
                                 all_day: event.all_day,
-                                recurring: event.repeat != "once",
+                                recurring: !event.repeat.once(),
                                 color: event.category.map(|c| c.2),
                             }),
                             label: format!("{range}  {category}{}{repeat}{alarm}", event.title),
@@ -389,7 +417,7 @@ impl Calendar {
                         key: None,
                         date: None,
                         schedule: None,
-                        label: tr("Todo unavailable; press r to retry").to_string(),
+                        label: tr("Todo unavailable; press F5 to retry").to_string(),
                         draft: String::new(),
                     },
                 )),
@@ -426,7 +454,6 @@ impl Board for Calendar {
     const COMMAND: &'static str = "calendar.open";
     const TABS: &'static [&'static str] = &["1 Month", "2 Week", "3 Day", "4 Agenda"];
     const CONTROLS: &'static [(KeyCode, &'static str)] = &[
-        (KeyCode::Char('s'), "s Sync"),
         (KeyCode::Char('g'), "g Go to date"),
         (KeyCode::Left, "←"),
         (KeyCode::Char('t'), "t Today"),
@@ -533,10 +560,13 @@ fn due(db: &Connection, now: DateTime<Utc>) -> Result<usize> {
         let Some(minutes) = event.alert else { continue };
         let date = if event.all_day {
             now.with_timezone(&Local).date_naive()
+        } else if let Some(zone) = event.zone {
+            now.with_timezone(&zone).date_naive()
         } else {
             now.with_timezone(event.start.offset()).date_naive()
         };
-        for day in [date, date + Days::new(1)] {
+        // A 1439-minute lead can cross two midnights on a short DST day.
+        for day in [date, date + Days::new(1), date + Days::new(2)] {
             let Some(start) = event.occurs(day) else {
                 continue;
             };
@@ -624,7 +654,7 @@ impl Reminders {
 mod tests {
     #[test]
     fn planner_keeps_its_keys_when_storage_is_unavailable() {
-        crate::personal::tests::unavailable::<Calendar>(KeyCode::Left, KeyCode::Char(' '));
+        crate::personal::tests::unavailable::<Calendar>(KeyCode::Left, KeyCode::Char('D'));
     }
     #[test]
     fn planner_unhandled_keys_pass_through_without_reload() {
@@ -855,13 +885,13 @@ mod tests {
         assert!(rows[0].key.is_none() && rows[0].label.contains("Deadline"));
         assert!(rows[1].key.is_some() && rows[1].label.contains("Appointment"));
         let key = board.rows(&tasks, &todo)?[0].key;
-        board.action(KeyCode::Char(' '), key.map(|k| (&tasks, k)))?;
+        board.action(KeyCode::Char('D'), key.map(|k| (&tasks, k)))?;
         drop(tasks);
         assert_eq!(view.rows(&db, &root)?.len(), 1);
         let tasks = crate::personal::open(&todo, Tasks::SCHEMA)?;
         board.action(KeyCode::Char('4'), None)?;
         let key = board.rows(&tasks, &todo)?[0].key;
-        board.action(KeyCode::Char(' '), key.map(|k| (&tasks, k)))?;
+        board.action(KeyCode::Char('D'), key.map(|k| (&tasks, k)))?;
         assert_eq!(view.rows(&db, &root)?.len(), 2);
         toggle(false)?;
         assert_eq!(view.rows(&db, &root)?.len(), 1);

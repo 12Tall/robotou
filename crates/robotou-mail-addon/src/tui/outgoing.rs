@@ -370,7 +370,7 @@ impl Tools {
             }
             Page::Library(items) => {
                 lines.push(Line::raw(t!(
-                    "Templates · s Save subject and body · Enter Preview · d Delete"
+                    "Templates · Ctrl+S Save subject and body · Enter Preview · Delete"
                 )));
                 lines.push(Line::raw(t!(
                     "Use {{name}} for the first recipient and {{date}} for today."
@@ -386,7 +386,7 @@ impl Tools {
             }
             Page::Queue(entries, seconds) => {
                 lines.push(Line::raw(
-                    tr("Outbox · {n}s · t Delay · z Undo · Enter Edit · d Delete")
+                    tr("Outbox · {n}s · t Delay · z Undo · Enter Edit · Delete")
                         .replace("{n}", &seconds.to_string()),
                 ));
                 lines.push(Line::raw(tr(
@@ -757,8 +757,10 @@ impl Tools {
             Page::Library(items) => match code {
                 KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
                 KeyCode::Down if self.cursor + 1 < items.len() => self.cursor += 1,
-                KeyCode::Char('s') => self.page = Page::Name(Field::line("")),
-                KeyCode::Char('d') => {
+                _ if robotou_core::keymap::control(&k, 's') => {
+                    self.page = Page::Name(Field::line(""))
+                }
+                KeyCode::Delete => {
                     self.page = Page::DeleteTemplate(items.get(self.cursor)?.revision.clone())
                 }
                 KeyCode::Enter => {
@@ -826,7 +828,7 @@ impl Tools {
                     }
                     self.queue()?;
                 }
-                KeyCode::Char('d') => {
+                KeyCode::Delete => {
                     self.page = Page::Confirm(entries.get(self.cursor)?.status.id.clone())
                 }
                 KeyCode::Enter => {

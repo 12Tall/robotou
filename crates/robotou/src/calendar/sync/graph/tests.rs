@@ -2,6 +2,8 @@ use super::diagnostics::stored_reasons;
 use super::*;
 use std::collections::VecDeque;
 
+mod recurrence;
+mod window;
 mod zones;
 
 fn graph<F: FnMut(Request) -> Result<Reply>>(transport: F) -> Graph<F> {
@@ -68,7 +70,7 @@ fn unsupported_or_partial_graph_data_is_not_silently_rewritten() {
         ("id", json!("")),
         (
             "start",
-            json!({"dateTime":"2027-01-01T12:00:00","timeZone":"Pacific Standard Time"}),
+            json!({"dateTime":"2027-01-01T12:00:00","timeZone":"Unknown Standard Time"}),
         ),
         ("isAllDay", json!(true)),
         ("reminderMinutesBeforeStart", json!(1440)),
@@ -229,7 +231,7 @@ fn primary_calendar_follows_validated_paging_and_loads_one_series_master() -> Re
     assert_eq!(paths[2], next);
     let rows = events(&db)?;
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].1.repeat, "weekly");
+    assert_eq!(rows[0].1.repeat.to_string(), "weekly");
     Ok(())
 }
 

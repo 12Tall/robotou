@@ -683,7 +683,7 @@ impl Form {
             self.armed = false;
         }
         match key.code {
-            KeyCode::Char('/') => {
+            _ if robotou_core::keymap::control(key, 'f') => {
                 self.start_search();
                 Outcome::None
             }
@@ -1551,9 +1551,9 @@ pub fn help_of(section: &str, key: &str) -> &'static str {
         ("sync", "mail") => "Refresh unlocked mail folders",
         ("sync", "mail_minutes") => "Mail interval (minutes)",
         ("sync","mail_desktop")=>"Desktop mail notifications",
-        ("sync", "calendar") => "Outlook calendar · authorize with s → A",
+        ("sync", "calendar") => "Outlook calendar · authorize with Shift+S → A",
         ("sync", "calendar_minutes") => "Calendar interval (minutes)",
-        ("sync", "todo") => "Microsoft To Do · authorize with u → A",
+        ("sync", "todo") => "Microsoft To Do · authorize with Shift+S → A",
         ("sync", "todo_minutes") => "To Do interval (minutes)",
         ("vault", "remember") => "Remember the 2FA and mail passphrase",
         _ => "",

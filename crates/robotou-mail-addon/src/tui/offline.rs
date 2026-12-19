@@ -242,7 +242,7 @@ impl MailPane {
                 let rev = items[v.cursor.selected].revision.clone();
                 self.offline.view = None;
                 self.recover(rev);
-            } else if code == KeyCode::Char('d') && !items.is_empty() {
+            } else if code == KeyCode::Delete && !items.is_empty() {
                 v.clearing = true;
             } else {
                 v.cursor.handle_key(&key, items.len());
@@ -325,11 +325,11 @@ impl MailPane {
             return;
         }
         // Allow a new query while the previous filter is being cleared.
-        if v.results.enabled && code == KeyCode::Char('/') {
+        if v.results.enabled && robotou_core::keymap::control(&key, 'f') {
             v.input = Some(String::new());
             return;
         }
-        if v.pending.is_none() && code == KeyCode::Char('g') {
+        if v.pending.is_none() && code == KeyCode::F(5) {
             v.search(&client);
             return;
         }
@@ -511,7 +511,7 @@ impl Viewer {
             } else if !self.notice.is_empty() {
                 self.notice.clone()
             } else {
-                t!("Enter Recover as new · d Delete · Esc Back · L Lock")
+                t!("Enter Recover as new · Delete · Esc Back · L Lock")
             };
             let mut rows = vec![
                 Line::raw(format!("{} · {}", tr("Local drafts"), self.account)),
@@ -616,7 +616,7 @@ impl Viewer {
             if self.filter.has_attachment { "@" } else { "" }
         );
         let help = t!(
-            "/ Search · Tab Scope · [ ] Pages · !/*/@ Filters · Enter Read · g Reload · Esc Back"
+            "Ctrl+F Search · Tab Scope · [ ] Pages · !/*/@ Filters · Enter Read · F5 Reload · Esc Back"
         );
         let scope = match &self.scope {
             Scope::Account => self.account.clone(),

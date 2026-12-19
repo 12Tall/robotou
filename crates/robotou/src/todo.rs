@@ -44,10 +44,11 @@ impl Tasks {
             "WITH visible AS (
                 SELECT t.*, COALESCE(pi.list_name,i.list_name,'') AS list_name,
                     COALESCE(i.note,'') AS note, i.parent_id, p.title AS parent_title,
-                    s.clock,s.rule,s.lead,s.snooze,s.notified,
+                    s.clock,s.rule,s.lead,s.snooze,s.notified,a.at_utc,
                     (t.due<?2 OR (t.due=?2 AND s.clock<?8)) AS late
                 FROM tasks t LEFT JOIN task_info i ON i.task_id=t.id
                 LEFT JOIN task_timing s ON s.task_id=t.id
+                LEFT JOIN task_alarm a ON a.task_id=t.id
                 LEFT JOIN tasks p ON p.id=i.parent_id LEFT JOIN task_info pi ON pi.task_id=p.id
                 WHERE t.done=(?1=3) AND CASE ?1
                     WHEN 1 THEN t.due=?2 WHEN 2 THEN late WHEN 4 THEN t.due=?3
@@ -56,7 +57,7 @@ impl Tasks {
             )
             SELECT id,revision,title,due,priority,tags,done,list_name,note,parent_title,
                 (SELECT COUNT(*) FROM task_info WHERE parent_id=visible.id),
-                clock, rule, lead, snooze, COALESCE(late,0),COALESCE(notified,0)
+                clock, rule, lead, snooze, COALESCE(late,0),COALESCE(notified,0),at_utc
             FROM visible
             ORDER BY CASE WHEN ?7 THEN list_name END COLLATE NOCASE,
                 CASE WHEN ?7 THEN COALESCE(parent_id,id) END,
@@ -124,6 +125,14 @@ impl Tasks {
                 ));
             } else if r.get::<_, i64>(16)? == 1 {
                 label.push_str(" ⏰");
+            } else if let Some(at) = r
+                .get::<_, Option<i64>>(17)?
+                .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+            {
+                label.push_str(&format!(
+                    " ⏰ {}",
+                    at.with_timezone(&Local).format("%Y-%m-%d %H:%M")
+                ));
             } else if r.get::<_, i64>(16)? == 0 && r.get::<_, Option<i64>>(13)?.is_some() {
                 label.push_str(" •");
             }
@@ -171,16 +180,15 @@ impl Board for Tasks {
         "7 Reminders",
     ];
     const CONTROLS: &'static [(KeyCode, &'static str)] = &[
-        (KeyCode::Char('f'), "f Filter"),
-        (KeyCode::Char('u'), "u Sync"),
+        (KeyCode::Char('f'), "Ctrl+F Filter"),
         (KeyCode::Char('s'), "s Sort"),
         (KeyCode::Char('g'), "g Group"),
         (KeyCode::Char('d'), "d Details"),
         (KeyCode::Char('t'), "t Timing"),
         (KeyCode::Char('z'), "z Snooze"),
         (KeyCode::Char('+'), "+ Subtask"),
-        (KeyCode::Char('m'), "m Mark"),
-        (KeyCode::Char('a'), "a All"),
+        (KeyCode::Char(' '), "Space Mark"),
+        (KeyCode::Char('a'), "Ctrl+A All"),
     ];
     const FIELDS: &'static [Field] = &[Field::Title, Field::Due, Field::Priority, Field::Tags];
     fn view(&self) -> usize {
@@ -207,10 +215,19 @@ impl Board for Tasks {
             task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
             clock TEXT,rule TEXT NOT NULL DEFAULT 'once',lead INTEGER CHECK(lead BETWEEN 0 AND 1439),
             snooze INTEGER,notified INTEGER NOT NULL DEFAULT 0 CHECK(notified BETWEEN 0 AND 2));
-        CREATE TRIGGER IF NOT EXISTS task_reschedule AFTER UPDATE OF due ON tasks
+        CREATE TABLE IF NOT EXISTS task_alarm(
+            task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,at_utc INTEGER NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS task_alarm_clear AFTER DELETE ON task_timing BEGIN
+            DELETE FROM task_alarm WHERE task_id=OLD.task_id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS task_reschedule_v2 AFTER UPDATE OF due ON tasks
         WHEN NEW.due IS NOT OLD.due BEGIN
-            UPDATE task_timing SET snooze=NULL,notified=0 WHERE task_id=NEW.id;
-            DELETE FROM task_timing WHERE task_id=NEW.id AND NEW.due IS NULL;
+            UPDATE task_timing SET snooze=NULL,notified=0 WHERE task_id=NEW.id
+                AND NOT EXISTS(SELECT 1 FROM task_alarm WHERE task_id=NEW.id);
+            DELETE FROM task_timing WHERE task_id=NEW.id AND NEW.due IS NULL
+                AND NOT EXISTS(SELECT 1 FROM task_alarm WHERE task_id=NEW.id);
+            UPDATE task_timing SET clock=NULL,rule='once',lead=NULL
+                WHERE task_id=NEW.id AND NEW.due IS NULL;
         END";
     fn header(&self) -> String {
         let sort = if self.grouped {
@@ -313,7 +330,7 @@ impl Board for Tasks {
                     reset_selection: false,
                 });
             }
-            KeyCode::Char(' ') => {
+            KeyCode::Char('D') => {
                 if let Some((db, key)) = selected {
                     timing::toggle(db, key)?;
                 }
@@ -333,7 +350,7 @@ impl Board for Tasks {
 mod tests {
     #[test]
     fn planner_keeps_its_keys_when_storage_is_unavailable() {
-        crate::personal::tests::unavailable::<Tasks>(KeyCode::Char(' '), KeyCode::Left);
+        crate::personal::tests::unavailable::<Tasks>(KeyCode::Char('D'), KeyCode::Left);
     }
     #[test]
     fn planner_unhandled_keys_pass_through_without_reload() {
@@ -416,7 +433,7 @@ mod tests {
         let row = tasks.list(&db, now)?.remove(0);
         assert!(row.label.contains("#dev") && row.label.contains("P1"));
         let key = row.key.unwrap();
-        tasks.action(KeyCode::Char(' '), Some((&db, key)))?;
+        tasks.action(KeyCode::Char('D'), Some((&db, key)))?;
         assert!(tasks.save(&db, Some(key), "stale").is_err());
         assert!(tasks.delete(&db, key).is_err());
         assert!(tasks.list(&db, now)?.is_empty());

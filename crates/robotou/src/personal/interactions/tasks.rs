@@ -8,6 +8,61 @@ fn keys(p: &mut Planner<Tasks>, codes: &[KeyCode]) -> Result<()> {
 }
 
 #[test]
+fn independent_alarm_picker_shows_current_value_and_can_cancel_it() -> Result<()> {
+    use robotou_core::i18n::{with_lang, Lang};
+    for lang in Lang::ALL {
+        with_lang(lang, || -> Result<()> {
+            let tmp = tempfile::tempdir()?;
+            let mut p = Planner::<Tasks>::new(Some(tmp.path().to_owned()));
+            let db = open(tmp.path(), Tasks::SCHEMA)?;
+            p.board.save(&db, None, "Call")?;
+            db.execute("INSERT INTO task_timing(task_id) VALUES(1)", [])?;
+            db.execute("INSERT INTO task_alarm VALUES(1,1800000000)", [])?;
+            p.refresh();
+            let open_alert = [
+                KeyCode::Char('t'),
+                KeyCode::Tab,
+                KeyCode::Tab,
+                KeyCode::Tab,
+                KeyCode::F(2),
+            ];
+            keys(&mut p, &open_alert)?;
+            let buf = paint(&mut p, 35, 12);
+            let text: String = buf.content.iter().map(|c| c.symbol()).collect();
+            assert!(text.contains("› @2027-"), "{text}");
+            // The second cell of a full-width character is blank.
+            let label = if lang == Lang::En {
+                "Reminder"
+            } else {
+                "提醒"
+            };
+            assert!(text.replace(' ', "").contains(label), "{text}");
+            keys(&mut p, &[KeyCode::Down, KeyCode::Enter, KeyCode::Esc])?;
+            assert!(p.rows[0].label.contains("⏰"));
+            keys(&mut p, &open_alert)?;
+            p.apply(KeyCode::Down)?;
+            paint(&mut p, 35, 12);
+            let (rect, _) = p
+                .hits
+                .iter()
+                .find(|(_, hit)| matches!(hit, view::Hit::Pick(Pick::Option(0))))
+                .unwrap();
+            p.handle_mouse(click(rect.x, rect.y), &mut Ctx::new());
+            p.apply(KeyCode::Enter)?;
+            assert!(!p.rows[0].label.contains("⏰"));
+            keys(&mut p, &open_alert[..4])?;
+            for c in "@2027-05-10 09:00".chars() {
+                p.apply(KeyCode::Char(c))?;
+            }
+            p.apply(KeyCode::Enter)?;
+            assert!(p.rows[0].label.contains("2027-05-10 09:00"));
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn timing_pickers_and_completion_preserve_legacy_quick_entry() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let mut p = Planner::<Tasks>::new(Some(tmp.path().to_owned()));
@@ -43,15 +98,15 @@ fn timing_pickers_and_completion_preserve_legacy_quick_entry() -> Result<()> {
     assert_eq!(p.rows[0].draft, "晨练 | 2028-02-29 | 1 | #跑步");
     keys(&mut p, &[KeyCode::Char('z'), KeyCode::Esc, KeyCode::Esc])?;
     assert!(!p.wants_esc());
-    p.apply(KeyCode::Char(' '))?;
+    p.apply(KeyCode::Char('D'))?;
     assert_eq!(p.rows.len(), 1);
     assert!(p.rows[0].label.contains("2032-02-29 10:15"));
     keys(
         &mut p,
-        &[KeyCode::Char('4'), KeyCode::Char(' '), KeyCode::Char('1')],
+        &[KeyCode::Char('4'), KeyCode::Char('D'), KeyCode::Char('1')],
     )?;
     assert_eq!(p.rows.len(), 2);
-    p.apply(KeyCode::Char(' '))?;
+    p.apply(KeyCode::Char('D'))?;
     assert_eq!(p.rows.len(), 1);
     Ok(())
 }
@@ -89,7 +144,7 @@ fn calendar_uses_task_store_and_rechecks_consent_and_revision_before_writing() -
         );
     };
     select(&mut p);
-    p.apply(KeyCode::Char('e'))?;
+    p.apply(KeyCode::Enter)?;
     p.apply(KeyCode::Tab)?;
     p.popup_paste("录", &mut ctx);
     toggle(false)?;
@@ -99,14 +154,14 @@ fn calendar_uses_task_store_and_rechecks_consent_and_revision_before_writing() -
     p.apply(KeyCode::Enter)?;
     assert!(board.rows(&task, &todo)?[0].label.contains("备忘录"));
     select(&mut p);
-    p.apply(KeyCode::Char('x'))?;
+    p.apply(KeyCode::Delete)?;
     assert!(!p.wants_esc());
     let key = board.rows(&task, &todo)?[0].key;
     board.save(&task, key, "备忘录改 | 2027-01-14")?;
-    assert!(p.apply(KeyCode::Char(' ')).is_err());
+    assert!(p.apply(KeyCode::Char('D')).is_err());
     p.refresh();
     select(&mut p);
-    p.apply(KeyCode::Char(' '))?;
+    p.apply(KeyCode::Char('D'))?;
     assert!(board.rows(&task, &todo)?.is_empty());
     assert!(p
         .rows
@@ -144,7 +199,7 @@ fn details_on_legacy_tasks_survive_edits_reopen_and_picker_reuse() -> Result<()>
         &mut p,
         &[
             KeyCode::Up,
-            KeyCode::Char('e'),
+            KeyCode::Enter,
             KeyCode::Tab,
             KeyCode::Char('！'),
             KeyCode::Enter,
@@ -256,7 +311,7 @@ fn children_follow_parent_group_and_prevent_silent_cascade() -> Result<()> {
     p.select(i + 1);
     assert!(p.apply(KeyCode::Char('+')).is_err());
     p.select(i);
-    p.apply(KeyCode::Char('x'))?;
+    p.apply(KeyCode::Delete)?;
     assert!(p.apply(KeyCode::Char('y')).is_err());
     p.apply(KeyCode::Esc)?;
     p.refresh();
@@ -275,7 +330,7 @@ fn marking_is_cancelable_and_batch_is_atomic_even_if_last_revision_is_stale() ->
     p.refresh();
     keys(
         &mut p,
-        &[KeyCode::Char('m'), KeyCode::Down, KeyCode::Char('m')],
+        &[KeyCode::Char(' '), KeyCode::Down, KeyCode::Char(' ')],
     )?;
     assert!(p.wants_esc());
     p.apply(KeyCode::Esc)?;
@@ -286,17 +341,18 @@ fn marking_is_cancelable_and_batch_is_atomic_even_if_last_revision_is_stale() ->
         "UPDATE tasks SET revision=revision+1 WHERE title='three'",
         [],
     )?;
-    assert!(p.apply(KeyCode::Char(' ')).is_err());
+    assert!(p.apply(KeyCode::Char('D')).is_err());
     assert_eq!(p.board.rows(&other, tmp.path())?.len(), 3);
     keys(
         &mut p,
         &[
             KeyCode::Esc,
-            KeyCode::Char('r'),
-            KeyCode::Char('m'),
-            KeyCode::Down,
-            KeyCode::Char('m'),
+            KeyCode::F(5),
+            KeyCode::Esc,
             KeyCode::Char(' '),
+            KeyCode::Down,
+            KeyCode::Char(' '),
+            KeyCode::Char('D'),
         ],
     )?;
     assert_eq!(p.rows.len(), 1);
@@ -304,8 +360,33 @@ fn marking_is_cancelable_and_batch_is_atomic_even_if_last_revision_is_stale() ->
     assert_eq!(p.rows.len(), 2);
     keys(
         &mut p,
-        &[KeyCode::Char('a'), KeyCode::Char(' '), KeyCode::Char('1')],
+        &[KeyCode::Char('a'), KeyCode::Char('D'), KeyCode::Char('1')],
     )?;
     assert_eq!(p.rows.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn list_shortcuts_do_not_run_the_former_single_letter_actions() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut p = Planner::<Tasks>::new(Some(tmp.path().to_owned()));
+    let db = open(tmp.path(), Tasks::SCHEMA)?;
+    p.board.save(&db, None, "Keep")?;
+    p.refresh();
+    for key in ['a', 'm', 'x', 'f', 'u', 'e', 'r'] {
+        p.input(KeyCode::Char(key).into());
+        assert!(
+            p.marked.is_empty() && p.sync_panel.is_none() && matches!(p.mode, Mode::Browse),
+            "{key}"
+        );
+    }
+    p.input(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    assert_eq!(p.marked.len(), 1);
+    p.input(KeyCode::Esc.into());
+    p.input(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    assert!(matches!(p.mode, Mode::Filter(_)));
+    p.input(KeyCode::Esc.into());
+    p.input(KeyCode::F(5).into());
+    assert!(p.sync_panel.is_some());
     Ok(())
 }

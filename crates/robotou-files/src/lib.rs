@@ -970,11 +970,7 @@ impl FilesPane {
                     );
                 }
             }
-            KeyCode::Char('f') if key.modifiers.is_empty() => ctx.run("project.find", Vec::new()),
-            KeyCode::Char('R') if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
-                ctx.run("project.replace", Vec::new());
-            }
-            KeyCode::F(5) | KeyCode::Char('r') => self.refresh(),
+            KeyCode::F(5) => self.refresh(),
             KeyCode::Char('u') => self.upload_prompt(ctx),
             KeyCode::Char('d') => self.download_prompt(ctx),
             KeyCode::Char('h') => self.toggle_hidden(ctx),
@@ -2336,25 +2332,25 @@ impl Pane for FilesPane {
                 ]);
             }
             if !root {
-                entries.push(("t", "cut", "files.cut"));
-                entries.push(("y", "copy", "files.copy"));
+                entries.push(("Ctrl+X", "cut", "files.cut"));
+                entries.push(("Ctrl+C", "copy", "files.copy"));
             }
             if folder && !marked {
-                entries.push(("v", "paste", "files.paste"));
+                entries.push(("Ctrl+V", "paste", "files.paste"));
             }
             entries.push(("c", "Copy path  ›", "files.path_menu"));
             if !root {
                 if !marked {
-                    entries.push(("e", "rename… (F2)", "files.rename_prompt"));
+                    entries.push(("F2", "rename… (F2)", "files.rename_prompt"));
                 }
                 entries.push(("m", "move to…", "files.move_prompt"));
                 entries.push(("d", "download the file or folder", "files.download_prompt"));
             }
             if root {
                 entries.extend([
-                    ("f", "Find in files", "project.find"),
-                    ("R", "Replace in files", "project.replace"),
-                    ("r", "refresh", "files.refresh"),
+                    ("Ctrl+Shift+F", "Find in files", "project.find"),
+                    ("Alt+Shift+R", "Replace in files", "project.replace"),
+                    ("F5", "refresh", "files.refresh"),
                     ("-", "Collapse all folders", "files.collapse_all"),
                     (
                         ".",
@@ -2377,10 +2373,10 @@ impl Pane for FilesPane {
                 ]);
             }
             if !marked {
-                entries.push(("i", "Properties", "files.properties"));
+                entries.push(("Alt+Enter", "Properties", "files.properties"));
             }
             if !root {
-                entries.push(("x", "delete… (Delete twice)", "files.delete"));
+                entries.push(("Delete", "delete… (Delete twice)", "files.delete"));
             }
         }
         entries
@@ -2425,7 +2421,10 @@ impl Pane for FilesPane {
             ]
         };
         here.iter()
-            .chain(&[("f", "Find in files"), ("R", "Replace in files")])
+            .chain(&[
+                ("Ctrl+Shift+F", "Find in files"),
+                ("Alt+Shift+R", "Replace in files"),
+            ])
             .map(|(key, label)| (key.to_string(), label.to_string()))
             .collect()
     }
@@ -2804,9 +2803,8 @@ mod tests {
         }
         assert_eq!(pane.menu()[0].command.as_str(), "workspace.parent");
         assert_eq!(pane.menu().len(), 1);
-        for (key, command) in [('f', "project.find"), ('R', "project.replace")] {
-            assert!(matches!(press(&mut pane, KeyCode::Char(key)).as_slice(),
-                [Request::Run { command: id, args }] if id.as_str() == command && args.is_empty()));
+        for key in ['f', 'R'] {
+            assert!(press(&mut pane, KeyCode::Char(key)).is_empty());
         }
         assert_eq!(pane.save_state()["selected"], "");
 
@@ -3184,7 +3182,7 @@ mod tests {
         let project = Project::new("refresh");
         let mut pane = ready(FilesPane::new(&project.0));
         std::fs::write(project.0.join("NEW.txt"), "").unwrap();
-        press(&mut pane, KeyCode::Char('r'));
+        press(&mut pane, KeyCode::F(5));
         assert!(pane.tree.rows().iter().any(|r| r.name == "NEW.txt"));
         std::fs::write(project.0.join("LATER.txt"), "").unwrap();
         assert!(pane.run_command("files.refresh", &[], &mut Ctx::new()));

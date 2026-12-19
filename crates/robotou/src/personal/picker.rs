@@ -38,7 +38,7 @@ impl Field {
             Self::Priority => "Priority",
             Self::Due => "Due date",
             Self::Clock => "Due time",
-            Self::TaskAlert => "Alert (min)",
+            Self::TaskAlert => "Reminder",
             Self::Snooze => "Snooze",
             Self::Start => "Start",
             Self::End => "End",

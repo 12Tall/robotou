@@ -89,11 +89,19 @@ fn month_and_year_boundaries_do_not_shift_to_previous_utc_date() -> Result<()> {
 }
 
 #[test]
-fn dst_or_unrecognized_series_never_silently_take_the_machine_offset() {
+fn british_summer_time_shifts_the_master_to_the_next_civil_date() -> Result<()> {
+    let spec = decode(&series("GMT Standard Time"))?.spec;
+    assert!(spec.starts_with("2027-06-11 00:00 Europe/London"));
+    let winter = Event::parse(&spec)?.occurs("2027-12-03".parse()?).unwrap();
+    assert_eq!(winter.to_utc().to_rfc3339(), "2027-12-03T00:00:00+00:00");
+    Ok(())
+}
+
+#[test]
+fn mismatched_weekday_or_unrecognized_series_never_take_the_machine_offset() {
     for zone in [
         "Pacific Standard Time",
         "America/New_York",
-        "GMT Standard Time",
         "UTC+24:00",
         "UTC+08:60",
         "Other/Zone",
@@ -117,6 +125,7 @@ fn unchanged_legacy_skip_is_recovered_once_even_when_delta_is_empty() -> Result<
             [reason],
         )?;
         let mut calls = 0;
+        let mut lookups = 0;
         let mut peer = graph(|req| {
             assert_eq!(req.method, "GET");
             calls += 1;
@@ -124,15 +133,18 @@ fn unchanged_legacy_skip_is_recovered_once_even_when_delta_is_empty() -> Result<
                 return Ok((200, delta(calls, vec![])));
             }
             assert!(req.url.path().ends_with("/events/series"));
+            lookups += 1;
             Ok((200, series("China Standard Time")))
         });
         run(&db, &mut peer)?;
         run(&db, &mut peer)?;
-        assert_eq!(calls, 3);
+        // Legacy cursor, one fresh window, one skipped-event lookup, then a delta.
+        assert_eq!(calls, 4);
+        assert_eq!(lookups, 1);
         assert!(stored_reasons(&db)?.is_empty());
         let rows = events(&db)?;
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].1.repeat, "weekly");
+        assert_eq!(rows[0].1.repeat.to_string(), "weekly");
         assert_eq!(rows[0].1.start.offset().local_minus_utc(), 28800);
     }
     Ok(())

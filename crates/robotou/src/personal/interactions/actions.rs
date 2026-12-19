@@ -6,7 +6,7 @@ fn uniform_sync_button_and_form_keys() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut p = Planner::<Calendar>::new(Some(temp.path().join("calendar")));
     paint(&mut p, 35, 12);
-    tap(&mut p, KeyCode::Char('s'));
+    tap(&mut p, KeyCode::F(5));
     assert!(p.wants_esc());
     assert_eq!(
         p.popup_key(KeyCode::Esc.into(), &mut Ctx::new()),
@@ -21,7 +21,7 @@ fn uniform_sync_button_and_form_keys() -> Result<()> {
     assert!(matches!(p.mode, Mode::Edit(..)));
     let mut todo = Planner::<Tasks>::new(Some(temp.path().join("todo")));
     assert!(todo.toolbar(100).iter().any(|(_, s)| s.contains("Sync")));
-    todo.apply(KeyCode::Char('u'))?;
+    todo.apply(KeyCode::F(5))?;
     assert!(todo.sync_panel.is_some());
     todo.close_sync();
     todo.apply(KeyCode::Char('n'))?;
@@ -139,14 +139,14 @@ fn actions_respect_delete_confirmation_batch_lock_and_literal_form_keys() -> Res
     let mut p = Planner::<Tasks>::new(Some(home.path().to_owned()));
     p.board.save(p.db.as_ref().unwrap(), None, "Stay")?;
     p.refresh();
-    for key in [KeyCode::Char('o'), KeyCode::Char('x')] {
+    for key in [KeyCode::Char('o'), KeyCode::Delete] {
         p.apply(key)?;
     }
     assert!(matches!(p.mode, Mode::Delete(_)));
     p.apply(KeyCode::Esc)?;
-    p.apply(KeyCode::Char('m'))?;
+    p.apply(KeyCode::Char(' '))?;
     p.apply(KeyCode::Char('o'))?;
-    p.apply(KeyCode::Char('x'))?;
+    p.apply(KeyCode::Delete)?;
     assert!(matches!(p.mode, Mode::Browse));
     assert_eq!(p.marked.len(), 1);
     p.apply(KeyCode::Esc)?;
@@ -169,11 +169,11 @@ fn completed_tasks_say_reopen_including_batch_and_menu() -> Result<()> {
     let mut p = Planner::<Tasks>::new(Some(home.path().to_owned()));
     p.board.save(p.db.as_ref().unwrap(), None, "Finished")?;
     p.refresh();
-    p.apply(KeyCode::Char(' '))?;
+    p.apply(KeyCode::Char('D'))?;
     p.apply(KeyCode::Char('4'))?;
     for (lang, title) in [(Lang::En, "Reopen"), (Lang::ZhCn, "重开")] {
         with_lang(lang, || -> Result<()> {
-            for code in ['o', 'm'] {
+            for code in ['o', ' '] {
                 p.apply(KeyCode::Char(code))?;
                 let buf = paint(&mut p, 35, 10);
                 let text: String = buf
@@ -218,9 +218,9 @@ fn calendar_menu_never_deletes_linked_tasks_or_bypasses_revoked_consent() -> Res
     assert!(!p
         .hits
         .iter()
-        .any(|(_, h)| matches!(h, view::Hit::Dialog(KeyCode::Char('x')))));
+        .any(|(_, h)| matches!(h, view::Hit::Dialog(KeyCode::Delete))));
     toggle(false)?;
-    tap(&mut p, KeyCode::Char(' '));
+    tap(&mut p, KeyCode::Char('D'));
     assert!(!p.message.is_empty());
     assert_eq!(
         db.query_row("SELECT count(*) FROM tasks WHERE NOT done", [], |r| r

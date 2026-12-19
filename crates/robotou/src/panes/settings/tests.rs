@@ -353,7 +353,7 @@ fn failed_save_keeps_draft_and_conflict_requires_explicit_reload() {
     assert!(p.error.as_ref().unwrap().contains("externally"));
     assert_eq!(p.text(), "# my draft");
     key(&mut p, KeyCode::Esc);
-    p.request(Pending::Reload).unwrap();
+    key(&mut p, KeyCode::F(5));
     assert!(p.pending.is_some());
     key(&mut p, KeyCode::Char('d'));
     assert_eq!(p.text(), "# external");
@@ -460,10 +460,7 @@ fn an_open_settings_field_dispatches_bindings_before_form_keys() {
         .merge_toml("[[bind]]\nkey='ctrl+y'\ncommand='palette.open'")
         .unwrap();
 
-    app.handle_key(KeyEvent::new(
-        KeyCode::Char('a'),
-        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-    ));
+    app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT));
     assert!(matches!(app.mode, crate::modes::Mode::Palette(_)));
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
@@ -696,7 +693,8 @@ fn settings_search_handles_real_app_shortcuts_and_escape_before_modal_close() {
         id,
         Box::new(SettingsPane::with_dir(Some(dir.path().into()))),
     );
-    for c in "/files.icons".chars() {
+    app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    for c in "files.icons".chars() {
         app.handle_key(KeyEvent::from(KeyCode::Char(c)));
     }
     let shown = app_screen(&mut app);
@@ -715,7 +713,11 @@ fn active_search_survives_a_live_refresh_without_writing_the_selected_value() {
     fs::write(&path, config).unwrap();
     let mut pane = SettingsPane::with_dir(Some(dir.path().into()));
     assert!(pane.form.select("addons.otp.enabled"));
-    for c in "/files.icons".chars() {
+    pane.handle_key(
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+        &mut Ctx::new(),
+    );
+    for c in "files.icons".chars() {
         key(&mut pane, KeyCode::Char(c));
     }
     assert_eq!(pane.form.selected_field().unwrap().label, "icons");
@@ -749,7 +751,10 @@ fn search_navigates_without_editing_and_escape_restores_the_field() {
     let dir = TempDir::new().unwrap();
     let mut pane = SettingsPane::with_dir(Some(dir.path().into()));
     let start = pane.form.selected;
-    key(&mut pane, KeyCode::Char('/'));
+    pane.handle_key(
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+        &mut Ctx::new(),
+    );
     assert!(pane.wants_esc());
     assert_eq!(
         pane.popup_paste("addons.otp.enabled", &mut Ctx::new()),
@@ -760,7 +765,10 @@ fn search_navigates_without_editing_and_escape_restores_the_field() {
     key(&mut pane, KeyCode::Esc);
     assert_eq!(pane.form.selected, start);
     robotou_core::i18n::with_lang(robotou_core::i18n::Lang::ZhCn, || {
-        key(&mut pane, KeyCode::Char('/'));
+        pane.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            &mut Ctx::new(),
+        );
         for c in "语言服务器".chars() {
             key(&mut pane, KeyCode::Char(c));
         }

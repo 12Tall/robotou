@@ -20,6 +20,7 @@ enum Screen {
     Waiting(String),
     Question(String, mpsc::Sender<bool>),
     Done(String),
+    Quick(crate::sync_hub::Outcome),
 }
 
 struct Worker {
@@ -90,6 +91,41 @@ impl SyncPanel {
             reviewed: false,
         }
     }
+    /// Only an existing grant may take the one-step path. A missing grant
+    /// opens the sign-in choices without initiating a device login.
+    pub(crate) fn quick(&mut self) -> Result<()> {
+        if self.rx.is_some() || !self.root.join(automatic::FILE).is_file() {
+            return Ok(());
+        }
+        let (tx, rx) = mpsc::channel();
+        let root = self.root.clone();
+        let module = self.module;
+        let cancel = self.cancelled.clone();
+        std::thread::Builder::new()
+            .name(format!("{module}-quick"))
+            .spawn(move || {
+                let outcome = automatic::background_at(root, module, &cancel)
+                    .unwrap_or(crate::sync_hub::Outcome::Failed);
+                let _ = tx.send(Screen::Quick(outcome));
+            })?;
+        self.rx = Some(rx);
+        self.wait();
+        Ok(())
+    }
+
+    pub(crate) fn quick_result(&self) -> Option<&'static str> {
+        use crate::sync_hub::Outcome;
+        if let Screen::Quick(result) = self.screen {
+            Some(match result {
+                Outcome::Failed => tr("Sync failed. Press F5 to retry."),
+                Outcome::Pending => tr("Synced with pending changes. Press Shift+S to review."),
+                _ => result.label(),
+            })
+        } else {
+            None
+        }
+    }
+
     fn replace(&mut self, screen: Screen) {
         self.screen = screen;
         self.buttons.clear();
@@ -163,10 +199,14 @@ impl SyncPanel {
         };
         match rx.try_recv() {
             Ok(next) => {
-                if matches!(next, Screen::Done(_)) {
+                if matches!(next, Screen::Done(_) | Screen::Quick(_)) {
                     self.rx = None;
                 }
-                self.replace(next);
+                if matches!(next, Screen::Quick(crate::sync_hub::Outcome::Authorize)) {
+                    self.replace(Screen::Start);
+                } else {
+                    self.replace(next);
+                }
                 true
             }
             Err(mpsc::TryRecvError::Empty) => false,
@@ -273,6 +313,7 @@ impl SyncPanel {
         }
         use robotou_core::cells::{rows, width};
         let text = match &self.screen {
+            Screen::Quick(_) => self.quick_result().unwrap_or_default().into(),
             Screen::Start => format!("{}\n{}",tr("Sign in to Microsoft for this sync only?"),tr("A: Set up automatic sync · X: Forget saved authorization")) ,
             Screen::Client(id) => format!(
                 "{}\n{}\n{id}▏",
@@ -355,6 +396,32 @@ impl SyncPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quick_sync_never_starts_login_and_returns_only_finished_results() {
+        use crate::sync_hub::Outcome;
+        let dir = tempfile::tempdir().unwrap();
+        let mut panel = SyncPanel::new(dir.path().to_owned());
+        panel.quick().unwrap();
+        assert!(panel.rx.is_none() && matches!(panel.screen, Screen::Start));
+        for result in [Outcome::Authorize, Outcome::Synced] {
+            let (tx, rx) = mpsc::channel();
+            panel.rx = Some(rx);
+            panel.wait();
+            panel.quick().unwrap();
+            assert!(!panel.tick());
+            tx.send(Screen::Quick(result)).unwrap();
+            assert!(panel.tick());
+            assert!(panel.rx.is_none());
+            assert!(!panel.tick());
+            if matches!(result, Outcome::Authorize) {
+                assert!(matches!(panel.screen, Screen::Start));
+                assert!(panel.quick_result().is_none());
+            } else {
+                assert_eq!(panel.quick_result(), Some(tr("Synced")));
+            }
+        }
+    }
+
     fn render(p: &mut SyncPanel, width: u16, height: u16) {
         let area = Rect::new(7, 4, width, height);
         p.draw(area, &mut Buffer::empty(area));

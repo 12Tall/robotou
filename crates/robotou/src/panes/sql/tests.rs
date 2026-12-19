@@ -92,10 +92,7 @@ fn an_open_sql_form_dispatches_bindings_before_draft_keys() {
     app.keymap
         .merge_toml("[[bind]]\nkey='ctrl+y'\ncommand='palette.open'")
         .unwrap();
-    app.handle_key(KeyEvent::new(
-        KeyCode::Char('a'),
-        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-    ));
+    app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT));
     assert!(matches!(app.mode, crate::modes::Mode::Palette(_)));
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
@@ -1558,7 +1555,7 @@ fn a_failing_statement_is_underlined_where_sqlite_found_the_error() {
         "{}",
         p.message
     );
-    // F2 (next problem) goes to it from elsewhere in the draft, Shift+F2 too.
+    // F8 (next problem) goes to it from elsewhere in the draft, Shift+F8 too.
     let cursor = |p: &SqlPane| p.editor.active_buffer().unwrap().cursor;
     p.editor
         .run_command("editor.goto_line", &["1".into()], &mut Ctx::new());

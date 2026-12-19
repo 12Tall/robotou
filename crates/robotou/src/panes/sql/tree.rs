@@ -332,7 +332,7 @@ impl SqlPane {
             KeyCode::Char('n') if self.panel => {
                 ctx.run("sql.open_console", vec!["--new".to_string()]);
             }
-            KeyCode::Char('r') if self.panel => {
+            KeyCode::F(5) if self.panel => {
                 let c = match node {
                     Some(Node::Conn(c) | Node::Table(c, _) | Node::Column(c, _, _)) => Some(c),
                     _ => None,

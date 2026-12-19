@@ -1252,7 +1252,7 @@ impl Pane for AgentPane {
         let mut items = Vec::new();
         if self.selected_text().is_some() {
             items.push(MenuItem {
-                key: "v".to_string(),
+                key: "Ctrl+C".to_string(),
                 label: "copy selection".to_string(),
                 command: "agent.copy".into(),
             });
@@ -1281,8 +1281,8 @@ impl Pane for AgentPane {
 
     fn menu(&self) -> Vec<MenuItem> {
         [
-            ("c", "new chat", "agent.new_chat"),
-            ("x", "close chat", "subtab.close"),
+            ("Alt+T", "new chat", "agent.new_chat"),
+            ("Alt+W", "close chat", "subtab.close"),
             ("b", "stop reply", "agent.cancel"),
             ("y", "next provider", "agent.cycle_provider"),
         ]

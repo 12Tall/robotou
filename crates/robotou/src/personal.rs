@@ -219,6 +219,17 @@ pub fn open(root: &Path, schema: &str) -> Result<Connection> {
     )?;
     db.busy_timeout(std::time::Duration::from_millis(100))?;
     db.execute_batch("PRAGMA trusted_schema=OFF;")?;
+    // Replace the old deadline trigger atomically, only on the first open
+    // of a pre-upgrade task store. Polling for reminders must stay read-only.
+    if schema == crate::todo::Tasks::SCHEMA && db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='task_reschedule')",
+        [], |r| r.get::<_, bool>(0))? {
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch("DROP TRIGGER IF EXISTS task_reschedule;")?;
+        tx.execute_batch(schema)?;
+        tx.commit()?;
+        return Ok(db);
+    }
     db.execute_batch(schema)?;
     Ok(db)
 }
@@ -271,7 +282,7 @@ pub fn exercise<B: Board>(suffix: &str) -> Result<()> {
         .position(|r| r.label.contains("Example"))
         .unwrap();
     pane.selected = key;
-    pane.apply(KeyCode::Char('x'))?;
+    pane.apply(KeyCode::Delete)?;
     pane.apply(KeyCode::Esc)?;
     assert!(pane.save_state().is_null());
     assert_eq!(pane.handle_key(KeyCode::Esc.into(), &mut ctx), Handled::No);
@@ -555,7 +566,7 @@ impl<B: Board> Planner<B> {
         }
         if B::BATCH
             && matches!(self.mode, Mode::Browse)
-            && (!self.marked.is_empty() || matches!(code, KeyCode::Char('m' | 'a')))
+            && (!self.marked.is_empty() || matches!(code, KeyCode::Char(' ' | 'a')))
         {
             self.selection_key(code)?;
             return Ok(Handled::Yes);
@@ -571,7 +582,11 @@ impl<B: Board> Planner<B> {
                                     && !(self.typing_value
                                         && matches!(
                                             f,
-                                            Field::List | Field::Tags | Field::Start | Field::End
+                                            Field::List
+                                                | Field::Tags
+                                                | Field::Start
+                                                | Field::End
+                                                | Field::TaskAlert
                                         ))
                             }) =>
                     {
@@ -598,23 +613,19 @@ impl<B: Board> Planner<B> {
                 return Ok(Handled::Yes);
             }
         }
-        if matches!(self.mode, Mode::Browse)
-            && matches!(
-                (B::ID, code),
-                ("calendar", KeyCode::Char('s')) | ("todo", KeyCode::Char('u'))
-            )
-        {
+        if matches!(self.mode, Mode::Browse) && matches!(code, KeyCode::F(5) | KeyCode::Char('S')) {
+            self.refresh();
             if self.db.is_some() {
-                self.sync_panel = Some(crate::calendar::SyncPanel::for_module(
+                let mut panel = crate::calendar::SyncPanel::for_module(
                     self.root.clone().context("No local profile")?,
                     B::ID,
-                ));
+                );
+                if code == KeyCode::F(5) {
+                    panel.quick()?;
+                }
+                self.sync_panel = Some(panel);
                 self.hits.clear();
             }
-            return Ok(Handled::Yes);
-        }
-        if matches!(self.mode, Mode::Browse) && code == KeyCode::Char('r') {
-            self.refresh();
             return Ok(Handled::Yes);
         }
         if matches!(self.mode, Mode::Browse) && self.db.is_some() && self.linked_action(code)? {
@@ -697,12 +708,12 @@ impl<B: Board> Planner<B> {
                             )),
                         )
                     }
-                    KeyCode::Char('e') | KeyCode::Enter => {
+                    KeyCode::Enter => {
                         if let Some(r) = row.filter(|r| r.key.is_some()) {
                             self.mode = Mode::Edit(r.key, Draft::new(r.draft.clone()))
                         }
                     }
-                    KeyCode::Char('x') => {
+                    KeyCode::Delete => {
                         if let Some(k) = key {
                             self.mode = Mode::Delete(k)
                         }
@@ -810,6 +821,18 @@ impl<B: Board> Planner<B> {
             }
             return Handled::Yes;
         }
+        // Keep Ctrl shortcuts out of text fields. Toolbar actions carry
+        // the same command codes as the overflow menu.
+        if B::BATCH
+            && self.picker.is_none()
+            && matches!(self.mode, Mode::Browse | Mode::Actions(_))
+            && matches!(key.code, KeyCode::Char('a' | 'f'))
+        {
+            if key.modifiers == KeyModifiers::CONTROL {
+                return self.dispatch_action(key.code);
+            }
+            return Handled::No;
+        }
         // Some terminals encode the AltGr field separator as Ctrl+Alt+|.
         // Do not capture other application shortcuts.
         let chord = KeyModifiers::CONTROL | KeyModifiers::ALT;
@@ -820,16 +843,16 @@ impl<B: Board> Planner<B> {
         if key.modifiers.intersects(chord) && !separator && !save {
             return Handled::No;
         }
-        let result = if save {
-            if self.picker.is_some() {
-                self.pick(Pick::Key(KeyCode::Enter))
-                    .and_then(|_| self.apply(KeyCode::Enter))
-            } else {
-                self.apply(KeyCode::Enter)
+        if save && self.picker.is_some() {
+            if let Err(err) = self.pick(Pick::Key(KeyCode::Enter)) {
+                self.message = err.to_string();
+                return Handled::Yes;
             }
-        } else {
-            self.apply(key.code)
-        };
+        }
+        self.dispatch_action(if save { KeyCode::Enter } else { key.code })
+    }
+    fn dispatch_action(&mut self, code: KeyCode) -> Handled {
+        let result = self.apply(code);
         match result {
             Ok(handled) => handled,
             Err(e) => {
@@ -923,8 +946,14 @@ impl<B: Board> Pane for Planner<B> {
         if let (MouseEventKind::Down(MouseButton::Left), Some(view::Hit::Dialog(key))) =
             (ev.kind, hit)
         {
+            if matches!(self.mode, Mode::Actions(_)) && key != KeyCode::Esc {
+                // A click identifies its row directly. Enter would activate the keyboard cursor.
+                self.mode = Mode::Browse;
+                self.hits.clear();
+                return self.dispatch_action(key);
+            }
             if self.wants_esc() {
-                return self.input(key.into());
+                return self.dispatch_action(key);
             }
         }
         if matches!(self.mode, Mode::Actions(_)) {
@@ -957,11 +986,11 @@ impl<B: Board> Pane for Planner<B> {
             MouseEventKind::ScrollUp => self.input(KeyCode::Up.into()),
             MouseEventKind::ScrollDown => self.input(KeyCode::Down.into()),
             MouseEventKind::Down(MouseButton::Left) => match hit {
-                Some(view::Hit::Key(code)) => self.input(code.into()),
+                Some(view::Hit::Key(code)) => self.dispatch_action(code),
                 Some(view::Hit::Row(index)) => {
                     self.select(index);
                     if B::BATCH && ev.column < 2 {
-                        return self.input(KeyCode::Char('m').into());
+                        return self.input(KeyCode::Char(' ').into());
                     }
                     if ctx.double_click() {
                         return self.input(KeyCode::Enter.into());
@@ -997,9 +1026,19 @@ impl<B: Board> Pane for Planner<B> {
         }
     }
     fn tick(&mut self) -> bool {
-        self.sync_panel
-            .as_mut()
-            .is_some_and(crate::calendar::SyncPanel::tick)
+        let Some(panel) = &mut self.sync_panel else {
+            return false;
+        };
+        if !panel.tick() {
+            return false;
+        }
+        if let Some(result) = panel.quick_result() {
+            self.close_sync();
+            if self.message.is_empty() {
+                self.message = result.to_owned();
+            }
+        }
+        true
     }
 }
 
@@ -1021,8 +1060,7 @@ pub(super) mod tests {
             KeyCode::Enter,
             KeyCode::Char('1'),
             KeyCode::Char('n'),
-            KeyCode::Char('e'),
-            KeyCode::Char('x'),
+            KeyCode::Delete,
             specific,
         ] {
             assert_eq!(p.input(key.into()), Handled::Yes, "{key:?}");

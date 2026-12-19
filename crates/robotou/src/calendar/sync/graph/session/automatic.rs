@@ -8,7 +8,7 @@ use zeroize::Zeroize;
 #[cfg(test)]
 mod tests;
 
-const FILE: &str = "microsoft.grant";
+pub(super) const FILE: &str = "microsoft.grant";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
     Once,
@@ -124,11 +124,12 @@ impl Grant {
 fn identify(
     module: &str,
     transport: &mut impl FnMut(Request) -> Result<Reply>,
-) -> Result<(String, String)> {
+) -> Result<(String, String, tasks::Directory)> {
     if module == "todo" {
-        tasks::default_list(transport)
+        tasks::discover(transport)
     } else {
-        primary_calendar(transport)
+        let (id, label) = primary_calendar(transport)?;
+        Ok((id, label, tasks::Directory::new()))
     }
 }
 
@@ -198,7 +199,7 @@ pub(super) fn interactive(
         ensure!(active(), "cancelled");
         Ok(reply)
     };
-    let (id, label) = identify(module, &mut transport)?;
+    let (id, label, lists) = identify(module, &mut transport)?;
     let description = if module == "todo" {
         tr("Link this default task list? Existing private tasks stay local. New ungrouped tasks can sync.")
     } else {
@@ -216,6 +217,10 @@ pub(super) fn interactive(
     }
     ensure!(active(), "cancelled");
     let db = open_bound(root, module, &id, true)?;
+    if module == "todo" {
+        tasks::choose(&db, &lists, ui)?;
+        ensure!(active(), "cancelled");
+    }
     if offline {
         let mut refresh = login.refresh.take().context("missing offline grant")?;
         let grant = Grant::new(
@@ -233,7 +238,7 @@ pub(super) fn interactive(
             tr("Authorization saved. Select this module in Settings → Automatic sync.").into(),
         );
     }
-    let pending = tasks::run(&db, &id, &mut transport, true, Some(ui))?;
+    let pending = tasks::sync_bound(&db, &id, &lists, &mut transport, true, Some(ui))?;
     ui.finish(
         if pending {
             Outcome::Pending
@@ -258,6 +263,10 @@ fn background(module: &str, stop: &AtomicBool) -> Result<Outcome> {
         .find(|r| r.addon.as_str() == module)
         .context("missing module")?
         .path;
+    background_at(root, module, stop)
+}
+
+pub(super) fn background_at(root: PathBuf, module: &str, stop: &AtomicBool) -> Result<Outcome> {
     if !root.join(FILE).is_file() {
         return Ok(Outcome::Authorize);
     }
@@ -329,11 +338,11 @@ fn cycle(
         ensure!(active(), "cancelled");
         Ok(result)
     };
-    let (account, _) = identify(module, &mut transport)?;
+    let (account, _, lists) = identify(module, &mut transport)?;
     ensure!(grant.account == account, "account changed");
     grant.rotate(root, key, login.refresh)?;
     let pending = if module == "todo" {
-        tasks::run(&db, &account, &mut transport, grant.upload, None)?
+        tasks::sync_bound(&db, &account, &lists, &mut transport, grant.upload, None)?
     } else {
         let today = Utc::now().date_naive();
         let mut peer = Graph {

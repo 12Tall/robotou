@@ -1614,8 +1614,8 @@ impl Pane for EditorPane {
             ("n", "next matching cursor", "editor.cursor_next_match"),
             ("o", "remove last cursor", "editor.cursor_remove_last"),
             ("p", "all matching cursors", "editor.cursor_all_matches"),
-            ("u", "undo", "editor.undo"),
-            ("r", "redo", "editor.redo"),
+            ("Ctrl+Z", "undo", "editor.undo"),
+            ("Ctrl+Shift+Z", "redo", "editor.redo"),
             ("i", "find", "editor.find"),
             ("x", "replace", "editor.replace"),
             ("m", "go to line", "editor.goto_line"),
@@ -1635,18 +1635,18 @@ impl Pane for EditorPane {
             return Vec::new();
         }
         [
-            ("t", "cut", "editor.cut"),
-            ("c", "copy", "editor.copy"),
-            ("p", "paste", "editor.paste"),
-            ("a", "select all", "editor.select_all"),
+            ("Ctrl+X", "cut", "editor.cut"),
+            ("Ctrl+C", "copy", "editor.copy"),
+            ("Ctrl+V", "paste", "editor.paste"),
+            ("Ctrl+A", "select all", "editor.select_all"),
             ("d", "go to definition", "lsp.goto_definition"),
             ("y", "usages", "lsp.references"),
-            ("n", "rename symbol", "lsp.rename"),
+            ("F2", "rename symbol", "lsp.rename"),
             ("q", "quick fix", "lsp.code_action"),
             ("f", "format", "lsp.format"),
             ("m", "toggle comment", "editor.toggle_comment"),
-            ("u", "undo", "editor.undo"),
-            ("r", "redo", "editor.redo"),
+            ("Ctrl+Z", "undo", "editor.undo"),
+            ("Ctrl+Shift+Z", "redo", "editor.redo"),
         ]
         .into_iter()
         .map(|(key, label, command)| MenuItem {

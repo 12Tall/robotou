@@ -30,7 +30,7 @@ fn label(code: &str) -> &'static str {
         "range" => tr("Unsupported recurrence range, start date or interval"),
         "recurrence" => tr("Unsupported recurrence pattern or event type"),
         "timezone" => tr("Non-UTC event or recurrence time zone"),
-        "zone_rules" => tr("Unknown time zone or variable offset (including daylight saving)"),
+        "zone_rules" => tr("Unknown time zone, ambiguous or invalid local time"),
         "all_day" => tr("All-day boundaries are not matching local midnights"),
         "precision" => tr("Event time includes seconds or fractions"),
         "duration" => tr("Invalid or unsupported event dates or duration"),

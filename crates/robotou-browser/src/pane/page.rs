@@ -80,7 +80,7 @@ pub fn layout_raw(raw: &Raw, width: u16) -> Doc {
         Body::Text(text) => layout_text(text, width),
         Body::Binary(bytes) => layout_text(
             &t!(
-                "binary content ({mime}, {kb} KB) — press s to save",
+                "binary content ({mime}, {kb} KB) — press Ctrl+S to save",
                 mime = raw.mime,
                 kb = (bytes.len() + 512) / 1024
             ),

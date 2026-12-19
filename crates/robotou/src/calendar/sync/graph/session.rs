@@ -136,7 +136,17 @@ fn microsoft(agent: &ureq::Agent, token: &str, r: Request) -> Result<Reply> {
         let wire = graph_request(token, r).context(tasks::NotSent)?;
         return post_task(agent, wire);
     }
-    response(agent.run(graph_request(token, r)?), 8 * 1024 * 1024)
+    let delta = r.method == "GET"
+        && (is_calendar_delta(&r.url)
+            || (r.url.path().starts_with("/v1.0/me/todo/lists/")
+                && r.url.path().ends_with("/tasks/delta")));
+    let reply = agent.run(graph_request(token, r)?);
+    // Graph can signal an expired delta with just 410 and a Location header.
+    // Never follow that URL. The bound resource decides whether to rescan.
+    if delta && reply.as_ref().is_ok_and(|res| res.status() == 410) {
+        return Ok((410, Value::Null));
+    }
+    response(reply, 8 * 1024 * 1024)
 }
 
 // A reader lets us distinguish failure before the client even requested

@@ -8,21 +8,29 @@ use rusqlite::OptionalExtension;
 #[cfg(test)]
 mod tests;
 
+// The offset disambiguates the repeated hour at the end of daylight saving.
+const FIXED: &str = "@%Y-%m-%d %H:%M %:z";
+
 pub(super) fn edit(db: &Connection, Key(id, rev): Key, snoozing: bool) -> Result<Action> {
-    let text = db
+    let (mut text, alarm) = db
         .query_row(
             "SELECT COALESCE(t.due,'') || ' | ' || COALESCE(s.clock,'') || ' | ' ||
-                COALESCE(s.rule,'once') || ' | ' || COALESCE(s.lead,'')
+                COALESCE(s.rule,'once') || ' | ' || COALESCE(s.lead,''),a.at_utc
          FROM tasks t LEFT JOIN task_timing s ON s.task_id=t.id
+         LEFT JOIN task_alarm a ON a.task_id=t.id
          WHERE t.id=? AND t.revision=? AND NOT t.done",
             [id, rev],
-            |r| r.get(0),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
         )
         .optional()?
         .context(tr("Select an open task and reload if changed"))?;
     if snoozing {
         Ok(Action::Edit(Form::Snooze, "10".into()))
     } else {
+        if let Some(alarm) = alarm {
+            let at = DateTime::from_timestamp(alarm, 0).context("Invalid task reminder")?;
+            text.push_str(&at.with_timezone(&Local).format(FIXED).to_string());
+        }
         Ok(Action::Edit(Form::Timing, text))
     }
 }
@@ -40,11 +48,27 @@ pub(super) fn save(db: &Connection, Key(id, rev): Key, text: &str) -> Result<()>
         .map(|s| NaiveTime::parse_from_str(s, "%H:%M"))
         .transpose()?;
     let rule = fields.next().filter(|s| !s.is_empty()).unwrap_or("once");
-    let lead = fields
-        .next()
-        .filter(|s| !s.is_empty())
-        .map(str::parse::<i64>)
-        .transpose()?;
+    let alert = fields.next().unwrap_or_default();
+    let (lead, alarm) = if alert.starts_with('@') {
+        let invalid = || tr("Use @YYYY-MM-DD HH:MM for a fixed reminder");
+        let at = DateTime::parse_from_str(alert, FIXED)
+            .map(|t| t.to_utc())
+            .ok()
+            .or_else(|| {
+                let wall = chrono::NaiveDateTime::parse_from_str(alert, "@%Y-%m-%d %H:%M").ok()?;
+                Some(Local.from_local_datetime(&wall).single()?.to_utc())
+            })
+            .filter(|t| (1..=9999).contains(&t.year()))
+            .with_context(invalid)?;
+        (None, Some(at.timestamp()))
+    } else {
+        (
+            (!alert.is_empty())
+                .then(|| alert.parse::<i64>())
+                .transpose()?,
+            None,
+        )
+    };
     ensure!(
         fields.next().is_none()
             && date.is_none_or(|d| (1..=9999).contains(&d.year()))
@@ -69,13 +93,53 @@ pub(super) fn save(db: &Connection, Key(id, rev): Key, text: &str) -> Result<()>
         "UPDATE tasks SET due=?,revision=revision+1 WHERE id=? AND revision=? AND NOT done",
         params![date.map(|d| d.to_string()), id, rev],
     )?)?;
-    // Saving unrelated changes must not reissue a delivered reminder.
-    tx.execute("INSERT INTO task_timing(task_id,clock,rule,lead) VALUES(?,?,?,?)
-        ON CONFLICT(task_id) DO UPDATE SET clock=excluded.clock,rule=excluded.rule,lead=excluded.lead,
-        notified=CASE WHEN clock IS excluded.clock AND lead IS excluded.lead THEN notified ELSE 0 END,
-        snooze=CASE WHEN clock IS excluded.clock AND lead IS excluded.lead THEN snooze END",
-        params![id,clock,rule,lead])?;
+    store_schedule(&tx, id, clock.as_deref(), Some(rule), lead, alarm)?;
     tx.commit()?;
+    Ok(())
+}
+
+// The caller owns the task revision and transaction. A sync can supply both
+// an instant and its equivalent lead. Keep an existing fixed alarm fixed
+// even when a changed deadline would now make it look like a relative one.
+pub(crate) fn store_schedule(
+    db: &Connection,
+    id: i64,
+    clock: Option<&str>,
+    rule: Option<&str>,
+    lead: Option<i64>,
+    instant: Option<i64>,
+) -> Result<()> {
+    let old = db
+        .query_row("SELECT at_utc FROM task_alarm WHERE task_id=?", [id], |r| {
+            r.get::<_, i64>(0)
+        })
+        .optional()?;
+    let same_fixed = old.is_some() && old == instant;
+    let lead = lead.filter(|_| !same_fixed);
+    let alarm = instant.filter(|_| lead.is_none());
+    if old != alarm {
+        db.execute("DELETE FROM task_alarm WHERE task_id=?", [id])?;
+        if let Some(at) = alarm {
+            db.execute(
+                "INSERT INTO task_alarm(task_id,at_utc) VALUES(?,?)",
+                params![id, at],
+            )?;
+        }
+    }
+    // Editing unrelated fields must not reissue a delivered reminder.
+    db.execute(
+        "INSERT INTO task_timing(task_id,clock,rule,lead) VALUES(?1,?2,COALESCE(?3,'once'),?4)
+         ON CONFLICT(task_id) DO UPDATE SET clock=excluded.clock,
+           rule=COALESCE(?3,rule),lead=excluded.lead,
+           notified=CASE WHEN ?5 OR (?6 AND clock IS excluded.clock AND lead IS excluded.lead) THEN notified ELSE 0 END,
+           snooze=CASE WHEN ?5 OR (?6 AND clock IS excluded.clock AND lead IS excluded.lead) THEN snooze END",
+        params![id,clock,rule,lead,same_fixed,old==alarm])?;
+    if rule.is_none() && clock.is_none() && instant.is_none() {
+        db.execute(
+            "DELETE FROM task_timing WHERE task_id=? AND rule='once' AND snooze IS NULL",
+            [id],
+        )?;
+    }
     Ok(())
 }
 
@@ -183,12 +247,14 @@ pub(crate) fn due(db: &Connection, now: DateTime<Utc>) -> Result<usize> {
     let tx = db.unchecked_transaction()?;
     let mut ready = Vec::new();
     {
-        let mut query=tx.prepare("SELECT task_id,snooze,due,clock,lead FROM task_timing JOIN tasks ON task_id=id
-            WHERE NOT done AND NOT notified AND (snooze<=?1 OR (snooze IS NULL AND lead IS NOT NULL AND due<=?2))")?;
+        let mut query=tx.prepare("SELECT s.task_id,snooze,due,clock,lead,a.at_utc FROM task_timing s JOIN tasks ON s.task_id=id
+            LEFT JOIN task_alarm a ON a.task_id=id
+            WHERE NOT done AND NOT notified AND (snooze<=?1 OR (snooze IS NULL AND
+            (a.at_utc<=?1 OR (lead IS NOT NULL AND due<=?2))))")?;
         let tomorrow = now.with_timezone(&Local).date_naive() + Days::new(1);
         let mut rows = query.query(params![now.timestamp(), tomorrow.to_string()])?;
         while let Some(row) = rows.next()? {
-            if row.get::<_, Option<i64>>(1)?.is_none() {
+            if row.get::<_, Option<i64>>(1)?.is_none() && row.get::<_, Option<i64>>(5)?.is_none() {
                 let day: NaiveDate = row.get::<_, String>(2)?.parse()?;
                 let clock = NaiveTime::parse_from_str(&row.get::<_, String>(3)?, "%H:%M")?;
                 let wall = day.and_time(clock);

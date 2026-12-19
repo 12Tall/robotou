@@ -435,7 +435,7 @@ impl Categories {
                     "↑ ↓ Choose · Enter Label · n New category · u Forget label",
                 )));
                 lines.push(Line::raw(tr(
-                    "r Test rule · p Preview rules · x Clear training · Esc Back",
+                    "r Test rule · p Preview rules · Delete Clear training · Esc Back",
                 )));
                 lines.push(Line::raw(format!(
                     "{} · {}/{}",
@@ -492,7 +492,7 @@ impl Categories {
             Mode::Rules => {
                 lines.push(Line::raw(tr("Rule preview for this message")));
                 lines.push(Line::raw(tr(
-                    "↑ ↓ Choose · r Test rule · m Move earlier · d Remove preview · Esc Back",
+                    "↑ ↓ Choose · r Test rule · m Move earlier · Delete Remove preview · Esc Back",
                 )));
                 lines.push(Line::raw(tr(
                     "Enter Edit rule · Space Pause or resume preview",
@@ -531,7 +531,7 @@ impl Categories {
                     lines.push(Line::raw(describe(jp, r)))
                 }
                 lines.push(Line::raw(format!(
-                    "s {} · Enter {} · Esc {}",
+                    "Ctrl+S {} · Enter {} · Esc {}",
                     tr(if p.trial_index.is_some() {
                         "Replace preview"
                     } else {
@@ -656,7 +656,7 @@ impl Categories {
                 name: self.panel.categories.get(self.at)?.name.clone(),
             },
             (Mode::Labels, KeyCode::Char('u')) if self.panel.label.is_some() => Edit::Forget,
-            (Mode::Labels, KeyCode::Char('x')) if !self.panel.categories.is_empty() => {
+            (Mode::Labels, KeyCode::Delete) if !self.panel.categories.is_empty() => {
                 self.mode = Mode::Clear;
                 return Some(false);
             }
@@ -697,7 +697,7 @@ impl Categories {
                     Edit::Preview { rule }
                 }
             }
-            (Mode::Trial, KeyCode::Char('s')) => {
+            (Mode::Trial, _) if robotou_core::keymap::control(&k, 's') => {
                 let rule = self.panel.trial.as_ref()?.rule.clone();
                 if let Some(index) = self.panel.trial_index {
                     Edit::Replace { index, rule }
@@ -705,7 +705,7 @@ impl Categories {
                     Edit::Save { rule }
                 }
             }
-            (Mode::Rules, KeyCode::Char('d')) => Edit::Remove { index: self.at },
+            (Mode::Rules, KeyCode::Delete) => Edit::Remove { index: self.at },
             (Mode::Rules, KeyCode::Char('m')) if self.at > 0 => Edit::Earlier { index: self.at },
             (Mode::Rules | Mode::Labels, KeyCode::Down | KeyCode::Up) => {
                 let n = if matches!(self.mode, Mode::Rules) {
