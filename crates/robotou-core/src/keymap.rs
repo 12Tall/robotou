@@ -127,6 +127,8 @@ impl fmt::Display for Chord {
             f.write_str("Shift+")?;
         }
         match self.code {
+            KeyCode::Char(' ') => f.write_str("Space"),
+            KeyCode::Char('+') => f.write_str("Plus"),
             KeyCode::Char(c) => write!(f, "{}", c.to_uppercase()),
             KeyCode::F(n) => write!(f, "F{n}"),
             KeyCode::PageUp => f.write_str("PgUp"),
@@ -153,6 +155,33 @@ pub struct Binding {
     /// Pane-kind condition; `None` applies everywhere.
     pub when: Option<When>,
     user: bool,
+}
+
+impl Binding {
+    /// A user command takes precedence over normal pane input.
+    pub fn overrides_pane_key(&self) -> bool {
+        self.user && self.command.as_str() != "pane.key"
+    }
+
+    /// Match an action including its arguments. The Git shortcuts open the
+    /// same prompt or confirmation as the corresponding menu items.
+    pub fn matches_action(&self, id: &str, args: &[&str]) -> bool {
+        let command = self.command.as_str();
+        if command == id && self.args == args {
+            return true;
+        }
+        match (id, command) {
+            ("git.commit" | "git.commit_prompt", "git.commit" | "git.commit_prompt") => {
+                (args.is_empty() || args == ["--prompt"])
+                    && (self.args.is_empty() || self.args == ["--prompt"])
+            }
+            ("git.push", "git.push") => {
+                (args.is_empty() || args == ["--confirm"])
+                    && (self.args.is_empty() || self.args == ["--confirm"])
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The full set of bindings. Later bindings override earlier ones for the same chord.
@@ -585,7 +614,10 @@ impl Keymap {
     /// `PaneKind::context`, or `None`). User pane bindings beat user global bindings, which beat
     /// built-in pane and global bindings; among equal candidates the last defined wins.
     pub fn lookup(&self, key: &KeyEvent, context: Option<&str>) -> Option<&Binding> {
-        let chord = Chord::from_event(key);
+        self.resolve(Chord::from_event(key), context)
+    }
+
+    fn resolve(&self, chord: Chord, context: Option<&str>) -> Option<&Binding> {
         self.bindings
             .iter()
             .enumerate()
@@ -604,6 +636,34 @@ impl Keymap {
             .map(|(_, binding)| binding)
     }
 
+    fn active(&self, binding: &Binding, context: Option<&str>) -> bool {
+        self.resolve(
+            binding.chord,
+            context.or_else(|| binding.when.as_ref().map(|w| w.0.as_str())),
+        )
+        .is_some_and(|winner| std::ptr::eq(winner, binding))
+    }
+
+    /// Pick a working shortcut for an action. With no focused context, check each
+    /// binding in its own scope, as in the full shortcut reference.
+    pub fn preferred_binding(
+        &self,
+        context: Option<&str>,
+        matches: impl Fn(&Binding) -> bool,
+    ) -> Option<&Binding> {
+        self.bindings
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| matches(b) && self.active(b, context))
+            .min_by_key(|(index, b)| {
+                // Preserve the preset's primary key, but prefer the user's most
+                // recent binding, especially one specific to this pane.
+                let order = if b.user { usize::MAX - *index } else { *index };
+                (!b.user, b.when.is_some() != context.is_some(), order)
+            })
+            .map(|(_, b)| b)
+    }
+
     /// Active bindings grouped for `keys.show`. An overridden binding is left out, and every
     /// user binding follows the topic of its command.
     pub fn grouped_bindings(&self) -> Vec<(&'static str, Vec<&Binding>)> {
@@ -618,15 +678,11 @@ impl Keymap {
             "Panes and tabs",
             "Robotou",
         ];
-        let mut active = Vec::new();
-        for (at, binding) in self.bindings.iter().enumerate() {
-            let overridden = self.bindings[at + 1..]
-                .iter()
-                .any(|later| later.chord == binding.chord && later.when == binding.when);
-            if !overridden {
-                active.push(binding);
-            }
-        }
+        let active: Vec<_> = self
+            .bindings
+            .iter()
+            .filter(|b| self.active(b, None))
+            .collect();
         TOPICS
             .into_iter()
             .map(|topic| {
@@ -640,16 +696,10 @@ impl Keymap {
             .collect()
     }
 
-    /// The chord shown for a command in hints and menus (first binding that has no `when`,
-    /// else the first binding at all).
+    /// Primary shortcut for a command family, including variants such as
+    /// project.find --focus-last. Use an exact action for a particular menu item.
     pub fn chord_for(&self, command: &str) -> Option<String> {
-        let mine = self
-            .bindings
-            .iter()
-            .filter(|b| b.command.as_str() == command);
-        mine.clone()
-            .find(|b| b.when.is_none())
-            .or_else(|| mine.clone().next())
+        self.preferred_binding(None, |b| b.command.as_str() == command)
             .map(|b| b.chord.to_string())
     }
 }
@@ -789,6 +839,10 @@ mod tests {
 
     #[test]
     fn chord_display_is_readable() {
+        for name in ["ctrl+space", "ctrl+plus"] {
+            let chord = Chord::parse(name).unwrap();
+            assert_eq!(Chord::parse(&chord.to_string()).unwrap(), chord);
+        }
         assert_eq!(
             Chord::parse("ctrl+shift+a").unwrap().to_string(),
             "Ctrl+Shift+A"
@@ -1513,6 +1567,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shortcut_reference_respects_user_priority_across_scopes() {
+        let mut km = Keymap::defaults();
+        km.merge_toml(
+            r#"
+            [[bind]]
+            key = "f5"
+            command = "keys.show"
+            [[bind]]
+            key = "f5"
+            command = "sync.now"
+            when = "todo"
+            "#,
+        )
+        .unwrap();
+        let rows: Vec<_> = km
+            .grouped_bindings()
+            .into_iter()
+            .flat_map(|(_, rows)| rows)
+            .filter(|b| b.chord.code == KeyCode::F(5) && b.chord.mods.is_empty())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert!(matches!(row.command.as_str(), "keys.show" | "sync.now"));
+        }
+        assert_eq!(km.chord_for("keys.show").as_deref(), Some("F5"));
+        assert!(km
+            .preferred_binding(Some("todo"), |b| b.matches_action("keys.show", &[]))
+            .is_some_and(|b| b.chord.to_string() == "Alt+K"));
     }
 
     #[test]

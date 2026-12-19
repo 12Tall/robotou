@@ -45,6 +45,9 @@ pub enum StatusItem {
     Language,
     Jobs,
     Sync,
+    SyncRetry,
+    SyncSetup,
+    Keys,
     Metrics,
 }
 
@@ -281,6 +284,9 @@ impl App {
                 Vec::new(),
             ),
             StatusItem::Jobs => self.open_jobs(),
+            StatusItem::SyncRetry => self.run_command("sync.retry", Vec::new()),
+            StatusItem::SyncSetup => self.run_command("sync.settings", Vec::new()),
+            StatusItem::Keys => self.run_command("keys.show", Vec::new()),
             StatusItem::Metrics => self.open_metrics_card(at),
         }
     }
@@ -440,18 +446,33 @@ fn render_row1(
             item: None,
         });
     }
-    if app.sync_view.running || app.sync_view.configured {
+    let sync = &app.sync_view;
+    if sync.running || sync.configured {
+        let label = if let Some((done, total)) = sync.progress {
+            format!("{} {done}/{total}", tr("Syncing"))
+        } else if sync.running {
+            tr("Syncing").to_owned()
+        } else {
+            tr("Sync now").to_owned()
+        };
         left.push(Piece {
-            text: format!(
-                " ↻ {} ",
-                tr(if app.sync_view.running {
-                    "Syncing"
-                } else {
-                    "Sync now"
-                })
-            ),
+            text: format!(" ↻ {label} "),
             style: strong,
             item: Some(StatusItem::Sync),
+        });
+        let count = sync.failed_modules().count();
+        if sync.progress.is_none() && count > 0 {
+            left.push(Piece {
+                text: format!(" {} ({count}) ", tr("Retry failed")),
+                style: strong.bg(Color::Yellow),
+                item: Some(StatusItem::SyncRetry),
+            });
+        }
+    } else if crate::sync_hub::setup_field(&app.focused_kind()).is_some() {
+        left.push(Piece {
+            text: format!(" ↻ {} ", tr("Set up sync")),
+            style: strong,
+            item: Some(StatusItem::SyncSetup),
         });
     }
     let remote = app.remote.status(now);
@@ -696,7 +717,12 @@ fn render_row2(
         .snapshot
         .as_ref()
         .filter(|s| s.remote == is_remote);
-    let mut left_text = if let Some(ws) = &app.remote.workspace {
+    let duplicate_local = !is_remote
+        && snap.and_then(|s| s.metrics.hostname.as_deref()).is_none()
+        && targets.iter().any(|(_, item)| *item == StatusItem::Place);
+    let mut left_text = if duplicate_local {
+        String::new()
+    } else if let Some(ws) = &app.remote.workspace {
         match snap.and_then(|s| s.metrics.hostname.as_deref()) {
             Some(host) if host != ws.destination => format!(" ⇄ {} ({host}) ", ws.destination),
             _ => format!(" ⇄ {} ", ws.destination),
@@ -727,7 +753,7 @@ fn render_row2(
     let metrics_w = segments_width(&segments, compact);
 
     // If left_text was cleared but segments shrank enough to fit a minimal left label, restore it.
-    if left_text.is_empty() && metrics_w + 8 <= total {
+    if !duplicate_local && left_text.is_empty() && metrics_w + 8 <= total {
         let short = if let Some(ws) = &app.remote.workspace {
             format!(" ⇄ {} ", ws.destination)
         } else {
@@ -736,11 +762,27 @@ fn render_row2(
         left_text = cut_to(&short, total.saturating_sub(metrics_w + 1));
     }
 
+    // Never give up telemetry or a distinct host name to show a second local badge.
+    if duplicate_local && metrics_w + 8 <= total {
+        let key = app.chord_of("keys.show");
+        let label = format!(" {key} {} ", tr("Shortcuts"));
+        if !key.is_empty() && label.width() + metrics_w < total {
+            left_text = label;
+        }
+    }
     let left_w = left_text.width();
     let pad = total.saturating_sub(left_w + metrics_w);
 
     let mut spans = Vec::new();
-    if !left_text.is_empty() {
+    if duplicate_local && left_w > 0 {
+        let rect = Rect::new(area.x, area.y, left_w as u16, 1);
+        targets.push((rect, StatusItem::Keys));
+        let hovered = hovered_at.is_some_and(|(x, y)| contains(rect, x, y));
+        spans.push(Span::styled(
+            left_text,
+            if hovered { HOVER_STYLE } else { bar2 },
+        ));
+    } else if !left_text.is_empty() {
         spans.push(Span::styled(left_text, bar2.fg(Color::DarkGray)));
     }
     if pad > 0 {

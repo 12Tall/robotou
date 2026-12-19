@@ -157,6 +157,12 @@ pub(crate) fn clamped_scroll(requested: u16, content_rows: u16, viewport_rows: u
 pub enum Then {
     /// Run the command with [`CONFIRMED`] added.
     Run,
+    /// Continue the requested form after enabling its add-on.
+    NewItem {
+        addon: String,
+        launcher: String,
+        command: &'static str,
+    },
     /// Quit with an extra option to leave resumable terminals running.
     Quit,
     /// Open another workspace.
@@ -513,6 +519,15 @@ impl App {
                 let mut args = state.confirm.args;
                 args.push(CONFIRMED.to_string());
                 self.run_command(state.confirm.command.as_str(), args);
+            }
+            Then::NewItem {
+                addon,
+                launcher,
+                command,
+            } => {
+                if let Err(error) = self.launch_addon(&addon, &launcher, true, Some(command)) {
+                    self.alert(error.to_string());
+                }
             }
             Then::Switch(to) => {
                 self.workspace_switch_armed = true;

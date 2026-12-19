@@ -161,6 +161,15 @@ impl Clone for SuggestionList {
     }
 }
 
+/// Terminals can report Shift+Tab either as BackTab or as a modified Tab.
+/// Normalize before a field or its open suggestions can consume the key.
+pub fn form_key(mut key: KeyEvent) -> KeyEvent {
+    if key.code == KeyCode::Tab && key.modifiers == KeyModifiers::SHIFT {
+        key.code = KeyCode::BackTab;
+    }
+    key
+}
+
 /// The save chord belongs to an active form, never to an unrelated editor.
 /// AltGr, modified shortcuts and key repeats must not trigger a submit.
 pub fn save_key(key: &KeyEvent) -> bool {
@@ -191,8 +200,8 @@ impl SuggestionList {
         {
             return self.accept_selected();
         }
-        match key.code {
-            KeyCode::Left => self.key(&KeyCode::Up.into()),
+        match form_key(*key).code {
+            KeyCode::Left | KeyCode::BackTab => self.key(&KeyCode::Up.into()),
             KeyCode::Right => self.key(&KeyCode::Down.into()),
             _ => self.key(key),
         }
@@ -393,6 +402,10 @@ impl SuggestionList {
     }
 
     fn install(&mut self, candidates: Vec<Candidate>, highlight: bool, typed: &str, whole: bool) {
+        // A click on the old overlay must never select a newly filtered row.
+        self.targets.clear();
+        self.bar = None;
+        self.drag = None;
         self.whole = whole || candidates.iter().any(|c| c.value == typed);
         self.candidates = candidates;
         self.open = !self.candidates.is_empty() || self.marked_len() > 0;
@@ -461,7 +474,7 @@ impl SuggestionList {
                 }
                 Action::Consumed
             }
-            KeyCode::Tab => self.accept_selected(),
+            KeyCode::Tab if key.modifiers.is_empty() => self.accept_selected(),
             KeyCode::Enter if self.moved => self.accept_selected(),
             _ => Action::Ignored,
         }
@@ -668,11 +681,16 @@ impl SuggestionList {
         let below = screen.bottom().saturating_sub(field.bottom());
         let above = field.y.saturating_sub(screen.y);
         let available = below.max(above);
-        if available < 2 {
+        if available == 0 {
             return;
         }
-        let height = (wanted_rows + 2).min(available).max(2);
-        let rows = height.saturating_sub(2) as usize;
+        // A two-row border alone would make the highlighted value invisible.
+        let compact = available <= 2 || screen.width < 4;
+        let height = if compact {
+            wanted_rows.max(1).min(available)
+        } else {
+            (wanted_rows + 2).min(available)
+        };
         let widest = self
             .candidates
             .iter()
@@ -698,9 +716,15 @@ impl SuggestionList {
                 tr("{n} marked").replace("{n}", &self.marked_len().to_string())
             ));
         }
-        let inner = block.inner(area);
         Clear.render(area, buf);
-        block.render(area, buf);
+        let inner = if compact {
+            area
+        } else {
+            let inner = block.inner(area);
+            block.render(area, buf);
+            inner
+        };
+        let rows = usize::from(inner.height);
         if self.candidates.is_empty() {
             return;
         }
@@ -971,6 +995,49 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn reverse_tab_never_accepts_an_editable_completion() {
+        let mut list = SuggestionList::default();
+        let item = Candidate {
+            value: "alpha".into(),
+            label: "alpha".into(),
+            folder: false,
+        };
+        list.values("a", [item.clone()]);
+        for code in [KeyCode::Tab, KeyCode::BackTab] {
+            let key = KeyEvent::new(code, KeyModifiers::SHIFT);
+            assert_eq!(form_key(key).code, KeyCode::BackTab);
+            assert_eq!(list.key(&key), Action::Ignored);
+        }
+        assert_eq!(list.key(&KeyCode::Tab.into()), Action::Accept(item));
+    }
+
+    #[test]
+    fn short_overlay_shows_the_highlight_and_rejects_stale_mouse_targets() {
+        let mut list = SuggestionList::default();
+        let items = ["alpha", "beta"].map(|s| Candidate {
+            value: s.into(),
+            label: s.into(),
+            folder: false,
+        });
+        list.values("a", items.clone());
+        let area = Rect::new(7, 9, 20, 2);
+        let mut buf = Buffer::empty(area);
+        list.render(area, Rect::new(7, 10, 15, 1), (7, 9), &mut buf);
+        let text: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("alpha"), "{text}");
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        list.values("be", items);
+        assert_eq!(list.mouse(&mouse), Action::Ignored);
+        list.render(area, Rect::new(7, 10, 15, 1), (7, 9), &mut buf);
+        assert!(matches!(list.mouse(&mouse),Action::Accept(c) if c.value=="beta"));
     }
 
     #[test]

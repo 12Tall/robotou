@@ -117,7 +117,7 @@ impl SqlPane {
             );
             return;
         }
-        if let Some(form) = &self.params {
+        if let Some(form) = &mut self.params {
             form.draw(
                 Rect::new(
                     area.x,

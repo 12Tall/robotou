@@ -6,6 +6,7 @@ mod form;
 mod link;
 mod lunar_years;
 mod month;
+mod paste;
 mod picker;
 mod selection;
 mod solar_terms;
@@ -80,7 +81,16 @@ pub fn register<B: Board>(registry: &mut Registry) {
                         activate_command: Some("planner.refresh"),
                     },
                 }],
-                commands: vec![],
+                commands: vec![robotou_addon_api::CommandDescriptor {
+                    id: B::NEW,
+                    title: B::NEW_TITLE,
+                    args: None,
+                    slash: Some(B::NEW_SLASH),
+                    target: robotou_addon_api::CommandTarget::NewItem {
+                        launcher: LauncherId::new(B::ID).unwrap(),
+                    },
+                    validator: None,
+                }],
                 keys: vec![],
                 settings: vec![],
                 data_roots: vec![DataRootDescriptor {
@@ -149,6 +159,9 @@ pub trait Board: Default + 'static {
     const ICON: &'static str;
     const OPEN: &'static str;
     const COMMAND: &'static str;
+    const NEW: &'static str;
+    const NEW_TITLE: &'static str;
+    const NEW_SLASH: &'static str;
     const SCHEMA: &'static str;
     const TABS: &'static [&'static str];
     const CONTROLS: &'static [(KeyCode, &'static str)];
@@ -161,6 +174,9 @@ pub trait Board: Default + 'static {
     fn filter(&mut self) -> Option<&mut String> {
         None
     }
+    fn filtered(&self) -> bool {
+        false
+    }
     fn task_anchor(&self) -> Option<NaiveDate> {
         None
     }
@@ -168,9 +184,9 @@ pub trait Board: Default + 'static {
         None
     }
     fn focus_date(&mut self, _date: NaiveDate) {}
-    const FORMAT: &'static str;
     fn header(&self) -> String;
     fn rows(&self, db: &Connection, root: &Path) -> Result<Vec<Row>>;
+    fn validate_new(text: &str) -> Result<()>;
     fn save(&self, db: &Connection, key: Option<Key>, text: &str) -> Result<()>;
     fn save_form(&self, db: &Connection, key: Option<Key>, text: &str, _: &Form) -> Result<()> {
         self.save(db, key, text)
@@ -182,9 +198,7 @@ pub trait Board: Default + 'static {
     fn all_day(&self, _date: Option<NaiveDate>) -> Option<String> {
         None
     }
-    fn initial(&self, _date: Option<chrono::NaiveDate>, _hour: Option<u32>) -> String {
-        String::new()
-    }
+    fn initial(&self, date: Option<NaiveDate>, hour: Option<u32>) -> Draft;
 }
 #[derive(Debug)]
 struct Stale;
@@ -327,27 +341,47 @@ pub fn exercise<B: Board>(suffix: &str) -> Result<()> {
 
 // Both halves end at a UTF-8 boundary. Neither editing nor scrolling uses
 // byte offsets as screen columns.
-struct Draft {
+pub struct Draft {
     form: Form,
     left: String,
     right: String,
+    suggested_due: Option<NaiveDate>,
 }
 
 impl Draft {
-    fn new(left: String) -> Self {
+    pub fn new(left: String) -> Self {
         Self {
             form: Form::Main,
             left,
             right: String::new(),
+            suggested_due: None,
+        }
+    }
+    pub fn task(date: NaiveDate) -> Self {
+        Self {
+            right: format!(" | {date}"),
+            suggested_due: Some(date),
+            ..Self::new(String::new())
         }
     }
     fn insert(&mut self, s: &str) -> Result<()> {
+        // An explicit pipe-separated entry supersedes only an untouched default.
+        let override_due = s.contains('|')
+            && self
+                .suggested_due
+                .is_some_and(|date| !self.left.contains('|') && self.right == format!(" | {date}"));
+        let retained = if override_due { 0 } else { self.right.len() };
         ensure!(
-            s.len() + self.left.len() + self.right.len() <= 2048
-                && !s.chars().any(char::is_control),
+            s.len() + self.left.len() + retained <= 2048 && !s.chars().any(char::is_control),
             "{}",
             tr("Use one short line")
         );
+        if override_due {
+            self.right.clear();
+        }
+        if s.contains('|') || self.left.contains('|') {
+            self.suggested_due = None;
+        }
         self.left.push_str(s);
         Ok(())
     }
@@ -389,6 +423,7 @@ impl Draft {
 
 enum Mode {
     Browse,
+    Paste(paste::Preview),
     Actions(actions::Menu),
     Edit(Option<Key>, Draft),
     // No original key: a retry must never overwrite or resurrect the source.
@@ -406,6 +441,7 @@ struct Planner<B> {
     mode: Mode,
     sync_panel: Option<crate::calendar::SyncPanel>,
     typing_value: bool,
+    suggestions: robotou_core::suggest::SuggestionList,
     picker: Option<Picker>,
     message: String,
     grid: Vec<view::Day>,
@@ -424,6 +460,7 @@ impl<B: Board> Planner<B> {
             mode: Mode::Browse,
             sync_panel: None,
             typing_value: false,
+            suggestions: Default::default(),
             picker: None,
             message: String::new(),
             grid: vec![],
@@ -444,6 +481,7 @@ impl<B: Board> Planner<B> {
         }
     }
     fn refresh(&mut self) {
+        self.suggestions.close();
         self.slot = None;
         self.marked.clear();
         self.hits.clear();
@@ -515,6 +553,16 @@ impl<B: Board> Planner<B> {
         Ok(Handled::Yes)
     }
     fn apply(&mut self, code: KeyCode) -> Result<Handled> {
+        if self.suggestions.is_open() {
+            let action = self.suggestions.key(&code.into());
+            if self.complete_action(action) {
+                return Ok(Handled::Yes);
+            }
+            self.suggestions.close();
+        }
+        if matches!(self.mode, Mode::Paste(_)) {
+            return self.preview_key(code);
+        }
         if self.picker.is_some() {
             return self.pick(Pick::Key(if code == KeyCode::Char(' ') {
                 KeyCode::Enter
@@ -579,14 +627,11 @@ impl<B: Board> Planner<B> {
                         if code == KeyCode::F(2)
                             || fields.get(text.field()).is_some_and(|f| {
                                 f.selectable()
+                                    && !matches!(f, Field::List | Field::Tags)
                                     && !(self.typing_value
                                         && matches!(
                                             f,
-                                            Field::List
-                                                | Field::Tags
-                                                | Field::Start
-                                                | Field::End
-                                                | Field::TaskAlert
+                                            Field::Start | Field::End | Field::TaskAlert
                                         ))
                             }) =>
                     {
@@ -601,12 +646,18 @@ impl<B: Board> Planner<B> {
                         } else {
                             -1
                         };
-                        text.move_field(by, fields.len())?;
+                        text.move_field(by, fields)?;
                         self.typing_value = false;
                     }
                     _ => {
                         text.edit(code)?;
                         self.typing_value = !matches!(code, KeyCode::Char('|'));
+                        if matches!(
+                            code,
+                            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+                        ) {
+                            self.complete_field(false);
+                        }
                     }
                 }
                 self.message.clear();
@@ -647,6 +698,7 @@ impl<B: Board> Planner<B> {
                 }
             }
             (Mode::Edit(id, text), Some(db)) => {
+                text.check_fields(text.form.fields::<B>())?;
                 let line = format!("{}{}", text.left, text.right);
                 match text.form {
                     Form::LinkedTask(key) => link::save(self.root.as_deref(), key, line.trim())?,
@@ -666,7 +718,7 @@ impl<B: Board> Planner<B> {
             (Mode::Delete(id), Some(db)) if code == KeyCode::Char('y') => {
                 self.board.delete(db, *id)?
             }
-            (Mode::Delete(_) | Mode::Conflict(_) | Mode::Actions(_), _)
+            (Mode::Delete(_) | Mode::Conflict(_) | Mode::Actions(_) | Mode::Paste(_), _)
             | (Mode::Edit(..), None) => return Ok(Handled::Yes),
             (Mode::Browse, db) => {
                 let code = match code {
@@ -702,15 +754,14 @@ impl<B: Board> Planner<B> {
                         }
                         self.mode = Mode::Edit(
                             None,
-                            Draft::new(self.board.initial(
-                                row.and_then(|r| r.date),
-                                self.slot.map(|slot| slot.hour),
-                            )),
+                            self.board
+                                .initial(row.and_then(|r| r.date), self.slot.map(|slot| slot.hour)),
                         )
                     }
                     KeyCode::Enter => {
                         if let Some(r) = row.filter(|r| r.key.is_some()) {
-                            self.mode = Mode::Edit(r.key, Draft::new(r.draft.clone()))
+                            self.mode =
+                                Mode::Edit(r.key, Draft::editing(r.draft.clone(), B::FIELDS)?)
                         }
                     }
                     KeyCode::Delete => {
@@ -737,7 +788,7 @@ impl<B: Board> Planner<B> {
                                     form,
                                     ..Draft::new(value)
                                 };
-                                if matches!(draft.form, Form::Timing) {
+                                if matches!(draft.form, Form::Timing | Form::Details(_)) {
                                     draft.goto_field(0)?;
                                 }
                                 if matches!(draft.form, Form::Snooze) {
@@ -796,6 +847,7 @@ impl<B: Board> Planner<B> {
         self.refresh();
     }
     fn input(&mut self, key: KeyEvent) -> Handled {
+        let key = robotou_core::suggest::form_key(key);
         if key.code == KeyCode::Esc && !self.wants_esc() {
             return Handled::No;
         }
@@ -839,7 +891,38 @@ impl<B: Board> Planner<B> {
         let separator = matches!(self.mode, Mode::Edit(..))
             && key.code == KeyCode::Char('|')
             && key.modifiers.contains(chord);
-        let save = robotou_core::suggest::save_key(&key) && matches!(self.mode, Mode::Edit(..));
+        let save = robotou_core::suggest::save_key(&key)
+            && matches!(self.mode, Mode::Edit(..) | Mode::Paste(_));
+        if self.picker.is_none()
+            && key.code == KeyCode::Char(' ')
+            && key.modifiers == KeyModifiers::CONTROL
+        {
+            if let Mode::Edit(_, draft) = &self.mode {
+                match draft.form.fields::<B>().get(draft.field()) {
+                    Some(Field::Tags | Field::List) => self.complete_field(true),
+                    Some(field) if field.selectable() => {
+                        return self.dispatch_action(KeyCode::F(2))
+                    }
+                    _ => return Handled::No,
+                }
+                return Handled::Yes;
+            }
+        }
+        if key.code == KeyCode::Enter
+            && key.modifiers == KeyModifiers::SHIFT
+            && matches!(self.mode, Mode::Edit(..))
+        {
+            // Never let a disabled Save and add fall through to a normal save.
+            return self.save_and_continue();
+        }
+        if save {
+            self.suggestions.close();
+        }
+        // Bulk creation requires the explicit Save action, even after a paste
+        // that ended with a newline.
+        if matches!(self.mode, Mode::Paste(_)) && key.code == KeyCode::Enter {
+            return Handled::Yes;
+        }
         if key.modifiers.intersects(chord) && !separator && !save {
             return Handled::No;
         }
@@ -874,6 +957,55 @@ impl<B: Board> Pane for Planner<B> {
     fn title(&self) -> String {
         tr(B::TITLE).to_string()
     }
+    fn hints(&self) -> Vec<(String, String)> {
+        use crate::hintbar::{choice_hints, completion_hints, pairs};
+        if self.sync_panel.is_some() {
+            return vec![];
+        }
+        if self.suggestions.is_open() {
+            return completion_hints();
+        }
+        if self.picker.is_some() {
+            return choice_hints();
+        }
+        match &self.mode {
+            Mode::Edit(_, draft) => {
+                let mut hints = pairs(&[("Ctrl+S", "save"), ("Tab", "next field")]);
+                match draft.form.fields::<B>().get(draft.field()) {
+                    Some(Field::List | Field::Tags) => {
+                        hints.push(("Ctrl+Space".into(), "suggestions".into()))
+                    }
+                    Some(field) if field.selectable() => hints.push(("F2".into(), "choose".into())),
+                    _ => {}
+                }
+                if self.can_add_another() {
+                    hints.push(("Shift+Enter".into(), "save and add".into()));
+                }
+                hints
+            }
+            Mode::Paste(_) => pairs(&[("Ctrl+S", "save all"), ("↑↓", "scroll")]),
+            Mode::Filter(_) => pairs(&[("Enter", "apply")]),
+            Mode::Actions(_) => choice_hints(),
+            Mode::Conflict(_) => pairs(&[("F4", "copy")]),
+            Mode::Delete(_) => vec![],
+            Mode::Browse if !self.marked.is_empty() => {
+                pairs(&[("Space", "mark"), ("Ctrl+A", "select all")])
+            }
+            Mode::Browse if self.slot.is_some() => pairs(&[("Enter", "open")]),
+            Mode::Browse if B::BATCH => pairs(&[
+                ("n", "new"),
+                ("Ctrl+F", "filter"),
+                ("F5", "sync"),
+                ("o", "more actions"),
+            ]),
+            Mode::Browse => pairs(&[
+                ("n", "new"),
+                ("g", "Jump to date"),
+                ("F5", "sync"),
+                ("o", "more actions"),
+            ]),
+        }
+    }
     fn wants_esc(&self) -> bool {
         self.sync_panel.is_some()
             || self.slot.is_some()
@@ -899,6 +1031,15 @@ impl<B: Board> Pane for Planner<B> {
         if self.picker.is_some() || matches!(self.mode, Mode::Conflict(_) | Mode::Actions(_)) {
             return Handled::Yes;
         }
+        self.suggestions.close();
+        if self.try_preview(s) {
+            return Handled::Yes;
+        }
+        let s = if matches!(self.mode, Mode::Edit(..)) {
+            s.trim_end_matches(['\r', '\n'])
+        } else {
+            s
+        };
         if let Mode::Edit(_, text) | Mode::Filter(text) = &mut self.mode {
             self.typing_value = true;
             self.message = text
@@ -906,11 +1047,24 @@ impl<B: Board> Pane for Planner<B> {
                 .err()
                 .map(|e| e.to_string())
                 .unwrap_or_default();
+            if self.message.is_empty() {
+                self.complete_field(false);
+            }
             return Handled::Yes;
         }
         Handled::No
     }
     fn run_command(&mut self, id: &str, _: &[String], _: &mut Ctx) -> bool {
+        if id == B::NEW {
+            if matches!(self.mode, Mode::Browse)
+                && self.sync_panel.is_none()
+                && self.picker.is_none()
+                && self.marked.is_empty()
+            {
+                self.dispatch_action(KeyCode::Char('n'));
+            }
+            return true;
+        }
         if id != "planner.refresh" {
             return false;
         }
@@ -925,6 +1079,15 @@ impl<B: Board> Pane for Planner<B> {
                 self.close_sync();
             }
             return Handled::Yes;
+        }
+        if self.suggestions.is_open() {
+            let action = self.suggestions.mouse(&ev);
+            if self.complete_action(action) {
+                return Handled::Yes;
+            }
+            if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
+                self.suggestions.close();
+            }
         }
         let hit = self
             .hits
@@ -956,20 +1119,48 @@ impl<B: Board> Pane for Planner<B> {
                 return self.dispatch_action(key);
             }
         }
-        if matches!(self.mode, Mode::Actions(_)) {
+        if matches!(self.mode, Mode::Actions(_) | Mode::Paste(_)) {
             return match ev.kind {
                 MouseEventKind::ScrollUp => self.input(KeyCode::Up.into()),
                 MouseEventKind::ScrollDown => self.input(KeyCode::Down.into()),
                 _ => Handled::Yes,
             };
         }
+        if matches!(
+            (ev.kind, hit),
+            (
+                MouseEventKind::Down(MouseButton::Left),
+                Some(view::Hit::SaveAnother)
+            )
+        ) {
+            return self.save_and_continue();
+        }
         if let Mode::Edit(_, text) = &mut self.mode {
+            if let (MouseEventKind::Down(MouseButton::Left), Some(view::Hit::QuickDate(date))) =
+                (ev.kind, hit)
+            {
+                self.message = text
+                    .set_date(text.form.fields::<B>(), date)
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default();
+                self.hits.clear();
+                return Handled::Yes;
+            }
             if let (MouseEventKind::Down(MouseButton::Left), Some(view::Hit::Field(index))) =
                 (ev.kind, hit)
             {
                 let Some(&field) = text.form.fields::<B>().get(index) else {
                     return Handled::Yes;
                 };
+                if matches!(field, Field::List | Field::Tags) {
+                    if let Err(error) = text.goto_field(index) {
+                        self.message = error.to_string();
+                    } else {
+                        self.complete_field(true);
+                    }
+                    return Handled::Yes;
+                }
                 self.picker = Picker::new(field, index, text, &self.rows);
                 if self.picker.is_none() {
                     if let Err(error) = text.goto_field(index) {
@@ -987,6 +1178,14 @@ impl<B: Board> Pane for Planner<B> {
             MouseEventKind::ScrollDown => self.input(KeyCode::Down.into()),
             MouseEventKind::Down(MouseButton::Left) => match hit {
                 Some(view::Hit::Key(code)) => self.dispatch_action(code),
+                Some(view::Hit::ClearFilter) => {
+                    if let Some(query) = self.board.filter() {
+                        query.clear();
+                        self.selected = 0;
+                        self.refresh();
+                    }
+                    Handled::Yes
+                }
                 Some(view::Hit::Row(index)) => {
                     self.select(index);
                     if B::BATCH && ev.column < 2 {
@@ -1011,9 +1210,14 @@ impl<B: Board> Pane for Planner<B> {
                     }
                     Handled::Yes
                 }
-                Some(view::Hit::Field(_) | view::Hit::Pick(_) | view::Hit::Dialog(_)) | None => {
-                    Handled::No
-                }
+                Some(
+                    view::Hit::Field(_)
+                    | view::Hit::SaveAnother
+                    | view::Hit::QuickDate(_)
+                    | view::Hit::Pick(_)
+                    | view::Hit::Dialog(_),
+                )
+                | None => Handled::No,
             },
             _ => Handled::No,
         }

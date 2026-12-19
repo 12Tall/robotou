@@ -410,6 +410,21 @@ impl Wizard {
         }
     }
 
+    pub(super) fn hints(&self) -> Vec<(String, String)> {
+        use crate::hintbar::{choice_hints, completion_hints, pairs};
+        if self.suggestions.is_open() {
+            return completion_hints();
+        }
+        match self.step {
+            Step::Provider | Step::Source => choice_hints(),
+            Step::Review => pairs(&[("Ctrl+S", "save")]),
+            Step::Name | Step::Url | Step::Model | Step::Env => {
+                pairs(&[("Enter", "next step"), ("Ctrl+Space", "suggestions")])
+            }
+            _ => pairs(&[("Enter", "next step")]),
+        }
+    }
+
     fn suggestion_values(&self) -> Vec<String> {
         match self.step {
             Step::Name => robotou_agent::presets()

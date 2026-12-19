@@ -97,6 +97,7 @@ impl Editor {
         }
     }
     pub(super) fn key(&mut self, k: KeyEvent, category: Option<&str>) -> Option<Rule> {
+        let k = robotou_core::suggest::form_key(k);
         let end = self.rows.len() * 2;
         let forward = k.code == KeyCode::Right;
         match k.code {
@@ -111,8 +112,12 @@ impl Editor {
                 self.focus = i.min(self.rows.len() - 1) * 2;
             }
             KeyCode::F(5) => self.any = !self.any,
-            KeyCode::Tab | KeyCode::BackTab => loop {
-                self.focus = step(self.focus, end + 3, k.code == KeyCode::Tab);
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => loop {
+                self.focus = step(
+                    self.focus,
+                    end + 3,
+                    matches!(k.code, KeyCode::Tab | KeyCode::Down),
+                );
                 if self.visible(self.focus) {
                     break;
                 }

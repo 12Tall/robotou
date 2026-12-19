@@ -16,6 +16,21 @@ use robotou_core::i18n::{pad, tr};
 use robotou_sql::Param;
 use unicode_width::UnicodeWidthStr;
 
+#[test]
+fn reverse_tab_reveals_the_last_parameter_and_clicks_use_the_scrolled_order() {
+    let names = (0..10).map(|i| format!("p{i}")).collect();
+    let mut form = ParamsForm::new("query".into(), None, names, &HashMap::new());
+    form.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
+    let area = Rect::new(10, 5, 32, 3);
+    let mut buf = Buffer::empty(area);
+    form.draw(area, &mut buf);
+    assert_eq!(buf[(10, 7)].symbol(), "▸");
+    assert_eq!(form.field, 9);
+    form.click(1);
+    form.paste("x");
+    assert_eq!(form.values[7], "x");
+}
+
 /// What a key in the form asks for.
 pub(super) enum Action {
     None,
@@ -33,6 +48,7 @@ pub(super) struct ParamsForm {
     pub(super) names: Vec<String>,
     pub(super) values: Vec<String>,
     field: usize,
+    layout: super::FormLayout,
 }
 
 impl ParamsForm {
@@ -53,6 +69,7 @@ impl ParamsForm {
             names,
             values,
             field: 0,
+            layout: Default::default(),
         }
     }
 
@@ -62,6 +79,7 @@ impl ParamsForm {
     }
 
     pub(super) fn key(&mut self, key: KeyEvent) -> Action {
+        let key = robotou_core::suggest::form_key(key);
         let count = self.names.len().max(1);
         match key.code {
             KeyCode::Esc => return Action::Cancel,
@@ -98,7 +116,13 @@ impl ParamsForm {
         }
     }
 
-    pub(super) fn draw(&self, area: Rect, buf: &mut Buffer) {
+    pub(super) fn click(&mut self, row: u16) {
+        if let Some(i) = self.layout.field_at(row).filter(|&i| i < self.names.len()) {
+            self.field = i;
+        }
+    }
+
+    pub(super) fn draw(&mut self, area: Rect, buf: &mut Buffer) {
         let width = self.names.iter().map(|n| n.width()).max().unwrap_or(0);
         let mut lines = vec![
             Line::styled(
@@ -111,6 +135,7 @@ impl ParamsForm {
             ),
             Line::raw(""),
         ];
+        self.layout = super::FormLayout::new(lines.len(), self.field, area.height);
         for (i, (name, value)) in self.names.iter().zip(&self.values).enumerate() {
             let focused = i == self.field;
             let mut spans = vec![
@@ -132,6 +157,8 @@ impl ParamsForm {
             tr("Tab/↑↓ field · Enter runs · Esc leaves it unrun"),
             Style::default().fg(Color::DarkGray),
         ));
-        Paragraph::new(lines).render(area, buf);
+        Paragraph::new(lines)
+            .scroll((self.layout.skip as u16, 0))
+            .render(area, buf);
     }
 }

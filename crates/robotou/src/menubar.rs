@@ -40,6 +40,15 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 ("Open folder…", "workspace.open_prompt", Always),
                 ("Connect to host…", "remote.open", Always),
                 ("Recent workspaces and sessions…", "workspace.pick", Always),
+            ];
+            for addon in crate::addons::descriptors() {
+                for launcher in &addon.launchers {
+                    if let Some(command) = addon.new_item(launcher.id.as_str()) {
+                        list.push((command.title, command.id, Always));
+                    }
+                }
+            }
+            list.extend([
                 ("Running sessions", "session.running", Always),
                 ("Workspace activity", "session.activity", Always),
                 ("Save", "editor.save", Text),
@@ -49,7 +58,7 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 ("Delete session…", "session.delete_prompt", Always),
                 ("Prune missing workspaces", "workspace.prune", Always),
                 ("Terminal sessions…", "sessions.open", Always),
-            ];
+            ]);
             #[cfg(any(target_os = "linux", windows))]
             if app.has_pending_drafts() {
                 list.push(("Recover editor drafts…", "session.recover", Always));
@@ -197,44 +206,36 @@ pub fn chrome(app: &App) -> Vec<&'static str> {
 }
 
 impl App {
-    /// The first key that really runs `command` in the focused pane. A shortcut that opens the
+    pub(crate) fn pane_key_overridden(&self, key: &str) -> bool {
+        use ratatui::crossterm::event::KeyEvent;
+        use robotou_core::keymap::Chord;
+        let Ok(chord) = Chord::parse(&key.to_ascii_lowercase()) else {
+            return false;
+        };
+        self.keymap
+            .lookup(
+                &KeyEvent::new(chord.code, chord.mods),
+                Some(self.focused_kind().context()),
+            )
+            .is_some_and(|binding| binding.overrides_pane_key())
+    }
+
+    /// The preferred key that runs `command` in the focused pane. A shortcut that opens the
     /// command's prompt or confirmation counts as the same action.
     pub(crate) fn chord_of(&self, command: &str) -> String {
         let mut words = command.split_whitespace();
         let id = words.next().unwrap_or_default();
         let args: Vec<&str> = words.collect();
-        let context = self.focused_kind().context().to_string();
-        let is_action = |binding: &robotou_core::keymap::Binding| {
-            let bound_args: Vec<&str> = binding.args.iter().map(String::as_str).collect();
-            (binding.command.as_str() == id && (args.is_empty() || bound_args == args))
-                || (matches!(id, "git.commit" | "git.commit_prompt")
-                    && matches!(binding.command.as_str(), "git.commit" | "git.commit_prompt")
-                    && (bound_args.is_empty() || bound_args == ["--prompt"]))
-                || (id == "git.push"
-                    && binding.command.as_str() == "git.push"
-                    && (bound_args.is_empty() || bound_args == ["--confirm"]))
-        };
+        let focused = self.focused_kind();
         self.keymap
-            .bindings
-            .iter()
-            .filter(|binding| is_action(binding))
-            .filter(|binding| {
-                let key = ratatui::crossterm::event::KeyEvent::new(
-                    binding.chord.code,
-                    binding.chord.mods,
-                );
-                self.keymap
-                    .lookup(&key, Some(&context))
-                    .is_some_and(|effective| {
-                        is_action(effective)
-                            || (id == "pane.close"
-                                && effective.command.as_str() == "editor.close_tab"
-                                && self.focused_sub_tab_count() <= 1)
-                    })
+            .preferred_binding(Some(focused.context()), |binding| {
+                if binding.command.as_str() == "editor.close_tab"
+                    && self.focused_sub_tab_count() <= 1
+                {
+                    return id == "pane.close" && args.is_empty();
+                }
+                binding.matches_action(id, &args)
             })
-            // Prefer a direct command over a variant such as project.find --focus-last.
-            // Commands requiring arguments can still show their first available binding.
-            .min_by_key(|binding| !binding.args.is_empty())
             .map(|binding| binding.chord.to_string())
             .unwrap_or_default()
     }

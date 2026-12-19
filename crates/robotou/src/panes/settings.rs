@@ -466,7 +466,13 @@ impl Pane for SettingsPane {
         commands()
     }
     fn hints(&self) -> Vec<(String, String)> {
-        if self.showing_form() && self.wizard.is_none() {
+        if let Some(wizard) = &self.wizard {
+            return wizard.hints();
+        }
+        if self.showing_form() {
+            if let Some(hints) = self.form.focus_hints() {
+                return hints;
+            }
             return [
                 ("Space", "change"),
                 ("Ctrl+S", "validate/save"),
@@ -481,7 +487,7 @@ impl Pane for SettingsPane {
         [
             ("Ctrl+S", "validate/save"),
             ("F1", "help"),
-            ("Alt+←/→", "config/keymap"),
+            (">subtab.prev|subtab.next", "config/keymap"),
         ]
         .into_iter()
         .map(|(a, b)| (a.into(), b.into()))
@@ -709,7 +715,7 @@ impl Pane for SettingsPane {
         // The app's: what Settings' buttons open elsewhere.
         if matches!(
             id,
-            "plugins.list" | "plugins.test_mcp" | "sync.now" | "sync.history"
+            "plugins.list" | "plugins.test_mcp" | "sync.now" | "sync.retry" | "sync.history"
         ) {
             ctx.run(id, args.to_vec());
             return true;

@@ -10,7 +10,6 @@ fn concurrent_edit_keeps_both_versions_only_after_explicit_save() -> Result<()> 
     p.refresh();
     let key = p.rows[0].key;
     p.input(KeyCode::Enter.into());
-    p.input(KeyCode::Tab.into());
     p.popup_paste(" local", &mut Ctx::new());
     p.board.save(&other, key, "Plan remote")?;
     for _ in 0..2 {

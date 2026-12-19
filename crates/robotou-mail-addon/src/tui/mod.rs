@@ -283,6 +283,8 @@ enum Part {
 /// Where the mail tab is sent, by the panel or a command.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Go {
+    /// Resolve the sender when the vault opens.
+    New,
     Folder {
         account: String,
         folder: String,
@@ -315,6 +317,7 @@ impl Go {
             })
         };
         match (id, args) {
+            ("mail.new", []) => return Ok(Go::New),
             ("mail.open_folder", [account, folder]) => {
                 return Ok(Go::Folder {
                     account: account.clone(),
@@ -1258,6 +1261,35 @@ impl MailPane {
 
     /// Shows what was asked for, now or once the vault is open. A message being written stays.
     fn go(&mut self, go: Go) {
+        let go = if go == Go::New {
+            // Reopening a draft must not replace even an empty reply, dismiss a
+            // confirmation, or interrupt another form.
+            if let State::Open(open) = &self.state {
+                if open.confirm.is_some()
+                    || open.agent.focused
+                    || open.agent.session.pending_action().is_some()
+                {
+                    return;
+                }
+                if matches!(open.view, View::Compose(_)) {
+                    self.region = MailRegion::Content;
+                    return;
+                }
+                if !matches!(open.view, View::List | View::Read(_))
+                    || self.takes_text()
+                    || open.boxes.iter().any(|b| b.search_input.is_some())
+                {
+                    return;
+                }
+            }
+            match self.place() {
+                Some((account, _)) => Go::Compose { account },
+                None if matches!(self.state, State::Open(_)) => Go::AddAccount,
+                None => Go::New,
+            }
+        } else {
+            go
+        };
         if self.busy() {
             self.warn(t!(
                 "finish this first, or leave it with Esc: the mail tab shows one thing at a time"
@@ -1323,7 +1355,7 @@ impl MailPane {
                 self.say(t!("opening…"));
             }
             Go::Compose { .. } => self.compose(index, Draft::default(), None),
-            Go::AddAccount => {}
+            Go::AddAccount | Go::New => {}
         }
     }
 
@@ -6851,6 +6883,9 @@ impl Pane for MailPane {
             }
             _ if self.part == Part::Whole => match Go::parse(id, args) {
                 Ok(go) => {
+                    if go == Go::New {
+                        self.follow_keyring();
+                    }
                     self.last_key = Instant::now();
                     self.keyring.touch();
                     self.go(go);

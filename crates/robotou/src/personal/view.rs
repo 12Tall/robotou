@@ -18,6 +18,9 @@ pub(super) enum Hit {
     Dialog(KeyCode),
     Pick(super::picker::Pick),
     Field(usize),
+    QuickDate(NaiveDate),
+    SaveAnother,
+    ClearFilter,
     Day(usize),
     Band(super::week::Band),
     Row(usize),
@@ -82,6 +85,7 @@ impl<B: Board> Planner<B> {
             match self.mode {
                 Mode::Delete(_) => (KeyCode::Char('y'), "y Delete"),
                 Mode::Filter(_) => (KeyCode::Enter, "Apply"),
+                Mode::Paste(_) => (KeyCode::Enter, "Ctrl+S Save all"),
                 Mode::Conflict(_) => (KeyCode::F(4), "F4 Draft copy"),
                 _ => (KeyCode::Enter, "Save"),
             },
@@ -292,33 +296,74 @@ impl<B: Board> Planner<B> {
             Paragraph::new(lines).render(area, buf);
             return;
         }
-        let header = if !self.marked.is_empty() {
+        if matches!(self.mode, Mode::Paste(_)) {
+            let buttons = if area.height >= 3 {
+                self.controls(area, area.height - 1)
+            } else {
+                Line::default()
+            };
+            if let Mode::Paste(preview) = &mut self.mode {
+                preview.draw(area, buf, buttons, &self.message);
+            }
+            return;
+        }
+        // Put the scope before the action so a narrow pane cannot hide it.
+        let series = matches!(self.mode, Mode::Edit(Some(_), _) | Mode::Delete(_))
+            && matches!(
+                self.rows.get(self.selected).and_then(|r| r.schedule),
+                Some(Schedule::Event {
+                    recurring: true,
+                    ..
+                })
+            );
+        let header = if series {
+            let full = if matches!(self.mode, Mode::Delete(_)) {
+                tr("Delete entire series")
+            } else {
+                tr("Edit entire series")
+            };
+            if full.width() <= area.width as usize {
+                full
+            } else {
+                tr("All dates")
+            }
+            .to_owned()
+        } else if !self.marked.is_empty() {
             format!(
                 "{} {} · Esc · {}",
                 tr("Marked:"),
                 self.marked.len(),
                 self.board.header()
             )
-        } else if let Mode::Edit(_, draft) = &self.mode {
+        } else if let Mode::Edit(key, draft) = &self.mode {
             match draft.form {
-                super::Form::Main => self.board.header(),
+                super::Form::Main if key.is_none() => tr(B::NEW_TITLE).to_owned(),
+                super::Form::Main if B::BATCH => tr("Edit task").to_owned(),
+                super::Form::Main => tr("Edit event").to_owned(),
                 super::Form::Child => tr("New subtask").to_owned(),
                 super::Form::Timing => tr("Task timing").to_owned(),
                 super::Form::Snooze => tr("Snooze").to_owned(),
-                super::Form::LinkedTask(_) => tr("Todo").to_owned(),
+                super::Form::LinkedTask(None) => tr("New task").to_owned(),
+                super::Form::LinkedTask(Some(_)) => tr("Edit task").to_owned(),
                 _ => tr("Task details").to_owned(),
             }
         } else {
             self.board.header()
         };
-        let mut lines = vec![Line::styled(header, accent())];
-        if !self.message.is_empty() {
+        let header_style = if series {
+            accent().fg(Color::Yellow)
+        } else {
+            accent()
+        };
+        let mut lines = vec![Line::styled(header, header_style)];
+        if !self.message.is_empty() && !matches!(self.mode, Mode::Edit(..)) {
             lines.push(Line::styled(
                 self.message.clone(),
                 Style::default().fg(Color::Yellow),
             ));
         }
         match &mut self.mode {
+            Mode::Paste(_) => unreachable!(),
             Mode::Actions(menu) => {
                 menu.draw(area, buf, &mut self.hits);
                 return;
@@ -351,20 +396,55 @@ impl<B: Board> Planner<B> {
                     "Title, tag, list or note · Enter applies · empty clears · Esc cancels",
                 )));
             }
-            Mode::Edit(_, text) => {
-                text.draw_fields(text.form.fields::<B>(), area, &mut lines, &mut self.hits);
-                let hint = match text.form {
-                    super::Form::Details(_) => "Task list | Note · Enter / Esc",
-                    super::Form::ChildNote => "List inherited from parent",
-                    super::Form::Timing => {
-                        "Date | HH:MM | Repeat | Minutes before due or @YYYY-MM-DD HH:MM"
+            Mode::Edit(key, text) => {
+                let fields = text.form.fields::<B>();
+                let mut body = area;
+                // A fixed feedback row prevents failed saves from moving the controls.
+                if area.height >= 4 {
+                    body.height -= 1;
+                }
+                text.draw_fields(fields, body, &mut lines, &mut self.hits);
+                // Keep a row for Save / Cancel and avoid moving an existing event series.
+                if lines.len() + 1 < body.height as usize
+                    && matches!(self.hits.last(), Some((_, Hit::Field(_))))
+                    && (fields.contains(&super::Field::Due)
+                        || (key.is_none() && fields.first() == Some(&super::Field::Start)))
+                {
+                    let today = Local::now().date_naive();
+                    let mut row = Line::default();
+                    for (days, label) in [(0, "Today"), (1, "Tomorrow"), (7, "In a week")] {
+                        let button = format!(" {} ", tr(label));
+                        let x = row.width() as u16;
+                        let width = button.width() as u16;
+                        if x + width > area.width {
+                            break;
+                        }
+                        self.hits.push((
+                            Rect::new(x, lines.len() as u16, width, 1),
+                            Hit::QuickDate(today + chrono::Days::new(days)),
+                        ));
+                        row.push_span(Span::styled(button, accent()));
                     }
-                    super::Form::Snooze => "Minutes from now · deadline unchanged",
-                    super::Form::LinkedTask(_) => crate::todo::Tasks::FORMAT,
-                    _ => B::FORMAT,
-                };
-                if lines.len() + 1 < area.height as usize {
-                    lines.push(Line::from(tr(hint)));
+                    lines.push(row);
+                }
+                if area.height >= 4 {
+                    lines.resize(area.height as usize - 2, Line::default());
+                    let hint = if !self.message.is_empty() {
+                        Line::styled(self.message.clone(), Style::default().fg(Color::Yellow))
+                    } else {
+                        let text = match fields.get(text.field()) {
+                            Some(super::Field::List | super::Field::Tags) => {
+                                tr("Ctrl+Space suggest · Tab complete · Esc close")
+                            }
+                            Some(field) if field.selectable() => tr("F2 choose · Tab next"),
+                            _ => tr("Tab next · Shift+Tab back"),
+                        };
+                        Line::styled(text, Style::default().fg(Color::DarkGray))
+                    };
+                    lines.push(hint);
+                } else if !self.message.is_empty() && !series {
+                    lines[0] =
+                        Line::styled(self.message.clone(), Style::default().fg(Color::Yellow));
                 }
             }
             Mode::Conflict(draft) => {
@@ -386,24 +466,48 @@ impl<B: Board> Planner<B> {
             Mode::Delete(_) => lines.push(Line::from(tr("Delete selection? y / Esc"))),
         }
         if !matches!(self.mode, Mode::Browse) {
-            let mut controls = self.controls(area, lines.len() as u16);
-            if matches!(
-                self.rows.get(self.selected).and_then(|row| row.schedule),
-                Some(Schedule::Event {
-                    recurring: true,
-                    ..
-                })
-            ) && matches!(self.mode, Mode::Edit(Some(_), _) | Mode::Delete(_))
-            {
-                controls.push_span(Span::styled(
-                    tr("Changes affect the series"),
-                    Style::default().fg(Color::Yellow),
-                ));
+            let y = if matches!(self.mode, Mode::Edit(..)) {
+                area.height - 1
+            } else {
+                lines.len() as u16
+            };
+            lines.truncate(y as usize);
+            let mut controls = self.controls(area, y);
+            if self.can_add_another() {
+                let label = format!(" {} ", tr("Shift+Enter Save and add"));
+                let x = controls.width() as u16;
+                let width = label.width() as u16;
+                if x + width <= area.width {
+                    self.hits
+                        .push((Rect::new(x, y, width, 1), Hit::SaveAnother));
+                    controls.push_span(Span::styled(label, accent()));
+                }
             }
             lines.push(controls);
         }
-        if matches!(self.mode, Mode::Browse) && self.rows.is_empty() && self.message.is_empty() {
-            lines.push(Line::from(tr("Nothing here.")));
+        if matches!(self.mode, Mode::Browse)
+            && self.rows.is_empty()
+            && self.message.is_empty()
+            && lines.len() < area.height as usize
+        {
+            let (label, hit) = if self.board.filtered() {
+                (tr("Clear filter"), Hit::ClearFilter)
+            } else {
+                (tr("n New"), Hit::Key(KeyCode::Char('n')))
+            };
+            let button = format!(" {label} ");
+            let width = button.width() as u16;
+            if width <= area.width {
+                self.hits
+                    .push((Rect::new(0, lines.len() as u16, width, 1), hit));
+            }
+            let mut line = Line::styled(button, accent());
+            line.push_span(if self.board.filtered() {
+                tr("No matches")
+            } else {
+                tr("or paste a list")
+            });
+            lines.push(line);
         }
         let height = (area.height as usize).saturating_sub(lines.len());
         let first = self
@@ -437,5 +541,19 @@ impl<B: Board> Planner<B> {
             lines.push(Line::styled(text, style));
         }
         Paragraph::new(lines).render(area, buf);
+        if let Mode::Edit(_, draft) = &self.mode {
+            if self.suggestions.is_open() {
+                let index = draft.field();
+                let y = self
+                    .hits
+                    .iter()
+                    .find_map(|(rect, hit)| {
+                        matches!(hit, Hit::Field(i) if *i == index).then_some(rect.y)
+                    })
+                    .unwrap_or(1);
+                let anchor = Rect::new(area.x, area.y + y.min(area.height - 1), area.width, 1);
+                self.suggestions.render(area, anchor, (area.x, area.y), buf);
+            }
+        }
     }
 }

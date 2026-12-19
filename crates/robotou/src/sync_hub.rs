@@ -12,6 +12,16 @@ mod tests;
 
 const MODULE_LABELS: [&str; 3] = ["Mail", "Calendar", "Microsoft To Do"];
 const MODULES: [&str; 3] = ["mail", "calendar", "todo"];
+
+pub(crate) fn setup_field(kind: &PaneKind) -> Option<&'static str> {
+    match kind.context() {
+        "mail" | "mailpanel" => Some("sync.mail"),
+        "calendar" => Some("sync.calendar"),
+        "todo" => Some("sync.todo"),
+        _ => None,
+    }
+}
+
 #[derive(Default, Clone, PartialEq, Eq)]
 pub(crate) struct Settings {
     managed: bool,
@@ -112,8 +122,8 @@ impl Outcome {
     pub(crate) fn label(self) -> &'static str {
         tr(match self {
             Self::Synced => "Synced",
-            Self::Pending => "Downloaded · review pending changes",
-            Self::Failed => "Sync failed · retry scheduled",
+            Self::Pending => "Synced with pending changes. Press Shift+S to review.",
+            Self::Failed => "Sync failed",
             Self::Locked => "Unlock Mail or 2FA first",
             Self::Authorize => "Press Shift+S then A to authorize",
             Self::Busy => "Unavailable or busy",
@@ -162,20 +172,56 @@ impl Drop for Job {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Request {
+    All,
+    Retry,
+}
+
+struct ManualRun {
+    targets: [bool; 3],
+    results: [Option<Outcome>; 3],
+}
+impl ManualRun {
+    fn progress(&self) -> (usize, usize) {
+        let done = self.results.iter().flatten().count();
+        let total = self.targets.iter().filter(|&&selected| selected).count();
+        (done, total)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Display {
-    pub now: bool,
+    request: Option<Request>,
     pub reload: bool,
     pub running: bool,
     pub configured: bool,
     pub history: String,
+    pub progress: Option<(usize, usize)>,
+    failed: [bool; 3],
+}
+impl Display {
+    pub fn request(&mut self, request: Request) {
+        if self.progress.is_none() {
+            self.request.get_or_insert(request);
+        }
+    }
+
+    pub fn failed_modules(&self) -> impl Iterator<Item = &'static str> + '_ {
+        MODULE_LABELS
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| self.failed[*i])
+            .map(|(_, label)| tr(label))
+    }
 }
 pub(crate) struct Hub {
     config: Settings,
     clocks: [Clock; 3],
     mail_started: bool,
     // Only explicit requests report to the user. Timer runs stay quiet.
-    manual_results: Option<[Option<Outcome>; 3]>,
+    manual: Option<ManualRun>,
+    failed: [bool; 3],
     jobs: [Option<Job>; 3],
     history: std::collections::VecDeque<String>,
     next_check: Instant,
@@ -187,6 +233,9 @@ impl Hub {
 
     fn configure(&mut self, config: Settings, now: Instant) {
         for (i, job) in self.jobs.iter().enumerate() {
+            if !config.modules[i] {
+                self.failed[i] = false;
+            }
             if self.config.enabled == config.enabled
                 && self.config.modules[i] == config.modules[i]
                 && self.config.seconds[i] == config.seconds[i]
@@ -211,7 +260,8 @@ impl Hub {
             config,
             clocks,
             mail_started: false,
-            manual_results: None,
+            manual: None,
+            failed: [false; 3],
             jobs: [None, None, None],
             history: Default::default(),
             next_check: now,
@@ -233,9 +283,15 @@ impl Hub {
     pub fn managed(&self) -> bool {
         self.config.managed
     }
+    fn retry_targets(&self) -> [bool; 3] {
+        std::array::from_fn(|i| self.failed[i] && self.jobs[i].is_none())
+    }
     fn record(&mut self, i: usize, outcome: Outcome) {
-        if let Some(results) = &mut self.manual_results {
-            results[i] = Some(outcome);
+        self.failed[i] = self.config.modules[i] && outcome == Outcome::Failed;
+        if let Some(run) = &mut self.manual {
+            if run.targets[i] {
+                run.results[i].get_or_insert(outcome);
+            }
         }
         let module = tr(MODULE_LABELS[i]);
         self.history.push_front(format!(
@@ -246,12 +302,16 @@ impl Hub {
         self.history.truncate(50);
     }
     fn take_report(&mut self) -> Option<String> {
-        let results = self.manual_results.take()?;
+        let (done, total) = self.manual.as_ref()?.progress();
+        if done < total {
+            return None;
+        }
+        let results = self.manual.take()?.results;
         let mut report = Vec::new();
         for (i, result) in results.into_iter().enumerate() {
             if let Some(outcome) = result {
-                let label = if outcome == Outcome::Failed && !self.config.enabled {
-                    tr("Sync failed. Press Alt+S to retry.")
+                let label = if outcome == Outcome::Failed && self.failed[i] {
+                    tr("Sync failed · click Retry failed")
                 } else {
                     outcome.label()
                 };
@@ -287,7 +347,12 @@ impl Hub {
                 .map(|pane| pane.scheduled_refresh(self.managed(), true))
                 .unwrap_or_default();
             return if replies.is_empty() {
-                Err(Outcome::Busy)
+                let ring = robotou_vault::Keyring::shared();
+                Err(if ring.is_generation_unlocked(ring.generation()) {
+                    Outcome::Busy
+                } else {
+                    Outcome::Locked
+                })
             } else {
                 Ok(Job::Mail(replies, true))
             };
@@ -309,25 +374,51 @@ impl Hub {
     }
     pub fn poll(&mut self, app: &mut App) -> bool {
         let now = Instant::now();
-        let manual = std::mem::take(&mut app.sync_view.now) && self.manual_results.is_none();
+        let request = app
+            .sync_view
+            .request
+            .take()
+            .filter(|_| self.manual.is_none());
         let reload = std::mem::take(&mut app.sync_view.reload);
-        if now < self.next_check && !manual && !reload {
+        if now < self.next_check && request.is_none() && !reload {
             return false;
         }
         self.next_check = now + Duration::from_millis(500);
-        if reload || manual {
+        if reload || request.is_some() {
             self.configure(Self::settings(), now);
         }
-        let live = self.live_mail(now, manual) && crate::addons::is_enabled("mail");
+        self.tick(app, now, request, Self::start)
+    }
+    fn tick(
+        &mut self,
+        app: &mut App,
+        now: Instant,
+        request: Option<Request>,
+        mut start: impl FnMut(&Self, &mut App, usize) -> Result<Job, Outcome>,
+    ) -> bool {
+        let targets = match request {
+            Some(Request::All) => self.config.modules,
+            Some(Request::Retry) => self.retry_targets(),
+            None => [false; 3],
+        };
+        let live = self.live_mail(now, targets[0]) && crate::addons::is_enabled("mail");
         self.manage_mail(app, live);
         let configured = self.config.modules.contains(&true);
-        let mut dirty = manual || app.sync_view.configured != configured;
+        let mut dirty = request.is_some() || app.sync_view.configured != configured;
         app.sync_view.configured = configured;
-        if manual && configured {
-            self.manual_results = Some([None; 3]);
+        if targets.contains(&true) {
+            self.manual = Some(ManualRun {
+                targets,
+                results: [None; 3],
+            });
+        } else if request == Some(Request::Retry) {
+            app.notify(tr("No failed modules to retry").to_owned());
+        } else if request == Some(Request::All) {
+            app.run_command("sync.settings", Vec::new());
+            app.notify(tr("Select modules in Settings → Automatic sync").to_owned());
         }
         let mut refresh = false;
-        for i in 0..3 {
+        for (i, requested) in targets.into_iter().enumerate() {
             if let Some(job) = &mut self.jobs[i] {
                 if let Some(outcome) = job.poll() {
                     self.jobs[i] = None;
@@ -342,13 +433,15 @@ impl Hub {
                 }
                 continue;
             }
-            if !self.config.modules[i]
-                || !(manual || self.config.enabled)
-                || !self.clocks[i].due(now, manual)
-            {
+            // An explicit retry never starts another module, even if its timer is due.
+            let automatic = request.is_none()
+                && self.config.enabled
+                && self.config.modules[i]
+                && !self.manual.as_ref().is_some_and(|run| run.targets[i]);
+            if !(requested || automatic) || !self.clocks[i].due(now, requested) {
                 continue;
             }
-            match self.start(app, i) {
+            match start(self, app, i) {
                 Ok(job) => self.jobs[i] = Some(job),
                 Err(outcome) => {
                     self.record(i, outcome);
@@ -362,18 +455,18 @@ impl Hub {
                 pane.run_command("planner.refresh", &[], &mut Ctx::new());
             }
         }
-        if manual && !configured {
-            app.run_command("sync.settings", Vec::new());
-            app.notify(tr("Select modules in Settings → Automatic sync").to_owned());
+        if let Some(summary) = self.take_report() {
+            app.notify(summary);
         }
         let running = self.jobs.iter().any(Option::is_some);
-        dirty |= app.sync_view.running != running;
+        let progress = self.manual.as_ref().map(ManualRun::progress);
+        let failed = self.retry_targets();
+        dirty |= app.sync_view.running != running
+            || app.sync_view.progress != progress
+            || app.sync_view.failed != failed;
         app.sync_view.running = running;
-        if !running {
-            if let Some(summary) = self.take_report() {
-                app.notify(summary);
-            }
-        }
+        app.sync_view.progress = progress;
+        app.sync_view.failed = failed;
         if dirty || app.sync_view.history.lines().next() != self.history.front().map(String::as_str)
         {
             app.sync_view.history = self.history.iter().cloned().collect::<Vec<_>>().join("\n");

@@ -5,7 +5,10 @@ use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
 mod actions;
 mod conflict;
+mod consistency;
+mod dates;
 mod navigation;
+mod paste_list;
 mod slots;
 mod tasks;
 
@@ -23,6 +26,64 @@ fn paint(p: &mut dyn Pane, width: u16, height: u16) -> Buffer {
     let mut buf = Buffer::empty(area);
     p.render(area, &mut buf, true, &mut vec![]);
     buf
+}
+
+#[test]
+fn quick_new_calendar_keeps_the_selected_hour_and_unsaved_text() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut p = Planner::<Calendar>::new(Some(tmp.path().to_owned()));
+    let mut ctx = Ctx::new();
+    let day = p.rows[p.selected].date.unwrap();
+    p.slot = Some(week::Slot {
+        hour: 14,
+        occupied: false,
+    });
+    assert!(p.run_command("calendar.new", &[], &mut ctx));
+    p.popup_paste("Team meeting", &mut ctx);
+    assert!(p.run_command("calendar.new", &[], &mut ctx));
+    assert!(matches!(&p.mode, Mode::Edit(None, draft)
+        if draft.left == format!("{day} 14:00 | Team meeting")));
+    p.apply(KeyCode::Esc)?;
+    assert!(p.rows.iter().all(|row| row.key.is_none()));
+    Ok(())
+}
+
+#[test]
+fn quick_new_todo_opens_the_same_form_after_opt_in_and_preserves_a_draft() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut app = crate::app::App::new_default();
+    crate::addons::set_runtime_enabled("todo", false).unwrap();
+    app.execute("todo.new", vec![])?;
+    assert!(
+        matches!(&app.mode, crate::modes::Mode::Confirm(state) if state.confirm.command.as_str() == "todo.new")
+    );
+    app.handle_key(KeyCode::Esc.into());
+    assert!(!crate::addons::is_enabled("todo"));
+    assert!(app.modal.is_none());
+    assert!(app.execute("todo.new", vec!["--confirmed".into()]).is_err());
+    assert!(!crate::addons::is_enabled("todo"));
+    app.execute("todo.new", vec![])?;
+    // Provide a temporary enabled pane so answering never writes the user's config.
+    crate::addons::set_runtime_enabled("todo", true).unwrap();
+    let id = app.ws.alloc_pane_id();
+    app.panes.insert(
+        id,
+        Box::new(Planner::<Tasks>::new(Some(tmp.path().to_owned()))),
+    );
+    app.answer_confirm(true);
+    assert_eq!(app.focused_id(), id);
+    assert!(app.panes[&id].wants_esc());
+    app.panes
+        .get_mut(&id)
+        .unwrap()
+        .popup_paste("Follow up", &mut Ctx::new());
+    app.close_modal();
+    app.execute("todo.new", vec![])?;
+    assert_eq!(app.focused_id(), id);
+    assert!(crate::tests::screen(&mut app).contains("Follow up"));
+    app.handle_key(KeyCode::Esc.into());
+    assert!(!app.panes[&id].wants_esc());
+    Ok(())
 }
 
 #[test]
@@ -49,7 +110,7 @@ fn calendar_grid_picks_the_new_event_date_and_keeps_it_across_views() -> Result<
     assert_eq!(p.rows[p.selected].date, Some(day));
     p.apply(KeyCode::Char('n'))?;
     paint(&mut p, 60, 20);
-    p.handle_mouse(click(1, 1), &mut ctx);
+    p.handle_mouse(click(1, 2), &mut ctx);
     assert!(p.picker.is_some());
     p.apply(KeyCode::Right)?;
     p.apply(KeyCode::Esc)?;
@@ -74,7 +135,7 @@ fn choose_event_time_repeat_and_alert_without_typing_values() -> Result<()> {
     p.apply(KeyCode::Char('n'))?;
     p.popup_paste("晨会", &mut ctx);
     for code in [
-        KeyCode::BackTab,
+        KeyCode::Tab,
         KeyCode::F(2),
         KeyCode::Tab,
         KeyCode::Up,
@@ -86,11 +147,11 @@ fn choose_event_time_repeat_and_alert_without_typing_values() -> Result<()> {
     }
     assert!(p.wants_esc());
     paint(&mut p, 60, 20);
-    p.handle_mouse(click(4, 3), &mut ctx);
+    p.handle_mouse(click(4, 4), &mut ctx);
     paint(&mut p, 60, 20);
     p.handle_mouse(click(3, 3), &mut ctx);
     paint(&mut p, 60, 20);
-    p.handle_mouse(click(4, 4), &mut ctx);
+    p.handle_mouse(click(4, 5), &mut ctx);
     paint(&mut p, 60, 20);
     p.handle_mouse(click(2, 5), &mut ctx);
     assert!(p.rows.iter().all(|r| r.key.is_none()));
@@ -144,7 +205,6 @@ fn task_form_navigates_empty_fields_and_preserves_pasted_text() -> Result<()> {
     p.apply(KeyCode::Enter)?;
     assert_eq!(p.rows[0].draft, "采购 | 2027-01-02 | 1 | #出差");
     p.apply(KeyCode::Enter)?;
-    p.apply(KeyCode::Tab)?;
     p.apply(KeyCode::Char('单'))?;
     p.apply(KeyCode::Enter)?;
     assert_eq!(p.rows[0].draft, "采购单 | 2027-01-02 | 1 | #出差");
@@ -271,7 +331,7 @@ fn china_schedule_and_terms_stay_aligned_when_selecting_dates() -> Result<()> {
         let narrow = text(&paint(&mut p, 28, 12));
         assert!(narrow.contains("休清明"), "{narrow}");
         p.apply(KeyCode::Char('n'))?;
-        p.apply(KeyCode::BackTab)?;
+        p.apply(KeyCode::Tab)?;
         p.apply(KeyCode::F(2))?;
         let buf = paint(&mut p, 35, 12);
         assert!(text(&buf).contains("5休"));
@@ -294,10 +354,11 @@ fn all_day_picker_sets_inclusive_range_and_colored_category() -> Result<()> {
     for code in [
         KeyCode::Tab,
         KeyCode::Tab,
-        KeyCode::Tab,
         KeyCode::F(2),
         KeyCode::Right,
         KeyCode::Enter,
+        KeyCode::Tab,
+        KeyCode::Tab,
         KeyCode::Tab,
         KeyCode::F(2),
         KeyCode::Down,

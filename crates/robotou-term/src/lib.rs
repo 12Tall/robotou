@@ -1817,9 +1817,9 @@ impl Pane for TerminalPane {
         [
             ("drag", "select and copy"),
             ("Ctrl+Shift+V", "paste"),
-            ("Alt+T", "new"),
-            ("Alt+W", "close"),
-            ("Alt+←/→", "switch"),
+            (">subtab.new", "new"),
+            (">subtab.close", "close"),
+            (">subtab.prev|subtab.next", "switch"),
             ("Shift+PgUp", "scroll"),
         ]
         .into_iter()

@@ -3,7 +3,7 @@ mod recurrence;
 use chrono_tz::Tz;
 use recurrence::{Limit, Pattern, Rule};
 mod sync;
-use crate::personal::{changed, Action, Board, Field, Key, Row, Schedule};
+use crate::personal::{changed, Action, Board, Draft, Field, Key, Row, Schedule};
 use anyhow::{ensure, Context, Result};
 use chrono::{
     DateTime, Datelike, Days, FixedOffset, Local, Months, NaiveDate, NaiveDateTime, TimeDelta,
@@ -452,6 +452,9 @@ impl Board for Calendar {
     const ICON: &'static str = "▦";
     const OPEN: &'static str = "Calendar: local events";
     const COMMAND: &'static str = "calendar.open";
+    const NEW: &'static str = "calendar.new";
+    const NEW_TITLE: &'static str = "New calendar event";
+    const NEW_SLASH: &'static str = "calendar new";
     const TABS: &'static [&'static str] = &["1 Month", "2 Week", "3 Day", "4 Agenda"];
     const CONTROLS: &'static [(KeyCode, &'static str)] = &[
         (KeyCode::Char('g'), "g Go to date"),
@@ -468,7 +471,6 @@ impl Board for Calendar {
         Field::End,
         Field::Category,
     ];
-    const FORMAT: &'static str = FORMAT;
     const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS events(
         id INTEGER PRIMARY KEY AUTOINCREMENT,revision INTEGER NOT NULL DEFAULT 1,
         spec TEXT NOT NULL,last_alert INTEGER)";
@@ -496,12 +498,12 @@ impl Board for Calendar {
     fn all_day(&self, date: Option<NaiveDate>) -> Option<String> {
         Some(format!("{} | ", date.unwrap_or(self.date)))
     }
-    fn initial(&self, date: Option<NaiveDate>, hour: Option<u32>) -> String {
-        format!(
+    fn initial(&self, date: Option<NaiveDate>, hour: Option<u32>) -> Draft {
+        Draft::new(format!(
             "{} {:02}:00 | ",
             date.unwrap_or(self.date),
             hour.unwrap_or(9)
-        )
+        ))
     }
     fn rows(&self, db: &Connection, root: &Path) -> Result<Vec<Row>> {
         let tasks = if crate::addons::is_enabled("todo") {
@@ -510,6 +512,9 @@ impl Board for Calendar {
             None
         };
         self.agenda(db, tasks.as_deref())
+    }
+    fn validate_new(text: &str) -> Result<()> {
+        Event::parse(text).map(drop)
     }
     fn save(&self, db: &Connection, key: Option<Key>, text: &str) -> Result<()> {
         let draft = Event::parse(text)?.draft();

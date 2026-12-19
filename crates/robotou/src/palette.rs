@@ -4,6 +4,8 @@
 //! highlighted row; a command that needs arguments asks for them in the same box; `>` followed
 //! by a whole command line (`>session save work`) runs that line. Esc closes it.
 
+pub(crate) mod search;
+
 use std::path::{Path, PathBuf};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -325,8 +327,10 @@ pub enum Action {
     GotoLine(String),
     /// Goes to a place in a file (a symbol).
     Jump(PathBuf, LspPos),
-    /// Opens `config.toml` in the Settings tab at a setting: `(section, key)`.
-    Setting(&'static str, &'static str),
+    /// Selects a form row without changing its value.
+    Setting(String),
+    /// Dispatch through the same path as the active key binding, including its arguments.
+    Shortcut(KeyEvent),
 }
 
 /// One row of the palette.
@@ -412,6 +416,9 @@ impl App {
             Scope::Symbols => self.symbol_rows(st, &query),
             Scope::Everything => self.everything_rows(st, &query),
         }
+        if matches!(st.scope(), Scope::Everything | Scope::Commands) && st.signature.is_none() {
+            self.prefer_shortcut(&mut st.rows, query.trim());
+        }
         let mark_kind = if st.scope() == Scope::Everything {
             Some(MarkKind::PaletteFiles)
         } else if st
@@ -438,14 +445,9 @@ impl App {
             (Some(name), None) => name.clone(),
             (None, _) => String::new(),
         };
-        let title = if spec.id.as_str() == "project.replace" {
-            "Replace in files"
-        } else {
-            &spec.title
-        };
         Row {
             group,
-            label: tr(title).to_string(),
+            label: tr(&spec.title).to_string(),
             detail,
             key: self.chord_of(&spec.id.0),
             path_folder: false,
@@ -509,6 +511,7 @@ impl App {
         let q = query.trim().to_lowercase();
         let recent: Vec<Recent> = self.recent().to_vec();
         let mut recent_files = Vec::new();
+        let mut recent_commands = Vec::new();
         for item in &recent {
             let Some(row) = self.recent_row(item) else {
                 continue;
@@ -517,6 +520,8 @@ impl App {
             if q.is_empty() || fuzzy_contains(&hay, &q) {
                 if let Recent::File(path) = item {
                     recent_files.push(path.clone());
+                } else if let Action::Command { id, .. } = &row.action {
+                    recent_commands.push(id.clone());
                 }
                 st.rows.push(row);
             }
@@ -542,23 +547,15 @@ impl App {
         }
         if !q.is_empty() {
             let specs = self.palette_items(query);
-            for spec in specs.iter().take(MAX_COMMANDS_AMONG_ALL) {
+            for spec in specs
+                .iter()
+                .filter(|spec| !recent_commands.contains(&spec.id.0))
+                .take(MAX_COMMANDS_AMONG_ALL)
+            {
                 st.rows.push(self.command_row(spec, Group::Commands));
             }
-            for &(section, key, what) in SETTINGS {
-                let name = setting_name(section, key);
-                let hay = format!("{name} {}", tr(what)).to_lowercase();
-                if fuzzy_contains(&hay, &q) {
-                    st.rows.push(Row {
-                        group: Group::Settings,
-                        label: name,
-                        detail: tr(what).to_string(),
-                        key: String::new(),
-                        path_folder: false,
-                        action: Action::Setting(section, key),
-                    });
-                }
-            }
+            search::append_settings(&mut st.rows, &q);
+            search::prefer_exact(&mut st.rows, &q);
         }
     }
 
@@ -1146,9 +1143,13 @@ impl App {
                 ];
                 self.run_command("lsp.jump", args);
             }
-            Action::Setting(section, key) => {
+            Action::Setting(name) => {
                 self.mode = Mode::Normal;
-                self.open_setting(section, key);
+                self.run_command("settings.show", vec![name]);
+            }
+            Action::Shortcut(key) => {
+                self.mode = Mode::Normal;
+                self.handle_normal_key(key);
             }
         }
     }
@@ -1369,9 +1370,19 @@ impl App {
             if let Mode::Palette(mut st) = std::mem::take(&mut self.mode) {
                 let (selected, arrowed, path_unhighlighted) =
                     (st.selected, st.arrowed, st.path_unhighlighted);
+                let choice = st
+                    .rows
+                    .get(selected)
+                    .filter(|_| arrowed)
+                    .map(|row| row.action.clone());
                 self.refresh_palette(&mut st);
-                if arrowed && selected < st.rows.len() {
-                    st.selected = selected;
+                if let Some(action) = choice {
+                    // A file listing can arrive after the user chose a command or a setting.
+                    st.selected = st
+                        .rows
+                        .iter()
+                        .position(|row| row.action == action)
+                        .unwrap_or_else(|| selected.min(st.rows.len().saturating_sub(1)));
                     st.arrowed = true;
                 }
                 st.path_unhighlighted |= path_unhighlighted;
@@ -1382,113 +1393,6 @@ impl App {
     }
 }
 
-/// The settings the palette finds: `(section, key, what it does)`. Each opens the settings
-/// form at its row.
-pub const SETTINGS: &[(&str, &str, &str)] = &[
-    (
-        "ui",
-        "language",
-        "Language of robotou's text: auto, en, zh-CN",
-    ),
-    (
-        "ui",
-        "hints",
-        "Key hints row: smart (learns), always or off",
-    ),
-    (
-        "ui",
-        "tooltips",
-        "Tooltips when the pointer rests on a button, tab or status item",
-    ),
-    (
-        "ui",
-        "status_metrics",
-        "Show live host telemetry on the second row of the status bar",
-    ),
-    (
-        "ui",
-        "status_metrics_interval",
-        "Host telemetry refresh interval in seconds (1 to 60)",
-    ),
-    (
-        "ui",
-        "status_metrics_cpu",
-        "Show target host CPU usage in the status bar",
-    ),
-    (
-        "ui",
-        "status_metrics_mem",
-        "Show target host memory usage in the status bar",
-    ),
-    (
-        "ui",
-        "status_metrics_io",
-        "Show target host disk read/write rate in the status bar",
-    ),
-    (
-        "ui",
-        "status_metrics_net",
-        "Show target host network RX/TX rate in the status bar",
-    ),
-    (
-        "ui",
-        "status_metrics_battery",
-        "Show battery level when a battery is present",
-    ),
-    (
-        "ui",
-        "status_metrics_rtt",
-        "Show remote connection latency and quality on remote workspaces",
-    ),
-    (
-        "keys",
-        "preset",
-        "Key preset: jetbrains (default) or vscode",
-    ),
-    (
-        "agent",
-        "provider",
-        "The agent's provider: claude, ollama, …",
-    ),
-    ("agent", "effort", "How hard the agent thinks: low to max"),
-    (
-        "agent",
-        "max_tool_rounds",
-        "Most tool rounds the agent takes for one reply",
-    ),
-    ("agent", "show_pages", "Show web pages the agent reads"),
-    ("browser", "search_url", "Address the browser searches with"),
-    ("update", "check", "Look for a newer build once a day"),
-    ("update", "auto", "Install a newer build by itself"),
-    ("files", "icons", "Icons before names in the files tree"),
-    (
-        "files",
-        "watch",
-        "The files tree follows changes on disk and on the host",
-    ),
-    (
-        "terminal",
-        "keep_running",
-        "Keep shells running after robotou quits",
-    ),
-    ("vault", "remember", "Remember the 2FA and mail passphrase"),
-    (
-        "lsp",
-        "",
-        "Language servers: their commands, or enabled = false",
-    ),
-    ("remote", "hosts", "Remote hosts: id, destination, root"),
-];
-
-/// How a setting is written: `section.key`, or `[section]` for a whole section.
-fn setting_name(section: &str, key: &str) -> String {
-    if key.is_empty() {
-        format!("[{section}]")
-    } else {
-        format!("{section}.{key}")
-    }
-}
-
 /// Indexes of `names` matching `query` fuzzily, best first; all of them in order for none.
 fn fuzzy_order(names: &[String], query: &str) -> Vec<usize> {
     if query.is_empty() {
@@ -1496,18 +1400,6 @@ fn fuzzy_order(names: &[String], query: &str) -> Vec<usize> {
     }
     let paths: Vec<PathBuf> = names.iter().map(PathBuf::from).collect();
     goto_matches(&paths, query)
-}
-
-impl App {
-    /// Opens the settings form in the Settings tab at the setting.
-    fn open_setting(&mut self, section: &str, key: &str) {
-        let name = if key.is_empty() {
-            section.to_string()
-        } else {
-            format!("{section}.{key}")
-        };
-        self.run_command("settings.show", vec![name]);
-    }
 }
 
 /// The `?` rows: what each prefix looks for.

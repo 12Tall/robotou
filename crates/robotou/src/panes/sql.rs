@@ -38,6 +38,34 @@ use robotou_sql::history::{self, History};
 use robotou_sql::{split, Cell, Event, OpenMode, QueryResult, Worker};
 use serde_json::{json, Value};
 
+/// Both SQL forms start below the pane's one-line toolbar. Keep keyboard
+/// focus, completion anchors and pane-relative clicks on the same row.
+#[derive(Debug, Default, Clone, Copy)]
+struct FormLayout {
+    header: usize,
+    skip: usize,
+    height: usize,
+}
+
+impl FormLayout {
+    fn new(header: usize, focus: usize, height: u16) -> Self {
+        let height = usize::from(height);
+        Self {
+            header,
+            skip: (header + focus + 1).saturating_sub(height),
+            height,
+        }
+    }
+
+    fn field_at(self, row: u16) -> Option<usize> {
+        let y = usize::from(row).checked_sub(1)?;
+        if y >= self.height {
+            return None;
+        }
+        (y + self.skip).checked_sub(self.header)
+    }
+}
+
 /// Rows `sql_query` returns when the call does not say, and at most.
 const AGENT_ROWS: usize = 50;
 const AGENT_MAX_ROWS: usize = 500;
@@ -2528,6 +2556,12 @@ impl Pane for SqlPane {
         commands()
     }
     fn hints(&self) -> Vec<(String, String)> {
+        if let Some(form) = &self.wizard {
+            return form.hints();
+        }
+        if self.params.is_some() {
+            return crate::hintbar::pairs(&[("Tab", "next field"), ("Enter", "run")]);
+        }
         if self.panel {
             return [
                 ("Enter", "open in a console"),
@@ -3146,7 +3180,13 @@ impl Pane for SqlPane {
             }
             return Handled::Yes;
         }
-        if self.params.is_some() || self.cell_edit.is_some() {
+        if let Some(form) = &mut self.params {
+            if ev.kind == MouseEventKind::Down(MouseButton::Left) {
+                form.click(ev.row);
+            }
+            return Handled::Yes;
+        }
+        if self.cell_edit.is_some() {
             return Handled::Yes;
         }
         if let Some((column, from, width)) = self.resizing {

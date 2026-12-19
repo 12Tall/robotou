@@ -1399,7 +1399,9 @@ impl OtpPane {
                     match suggestions.key(key) {
                         SuggestAction::Accept(candidate) => {
                             input.text = Zeroizing::new(candidate.value);
-                            refresh_import_path(&input, &mut suggestions, candidate.folder);
+                            if candidate.folder {
+                                refresh_import_path(&input, &mut suggestions, true);
+                            }
                             open.prompt = Some(Prompt::ImportPath(input, suggestions));
                         }
                         SuggestAction::Consumed => {
@@ -2809,7 +2811,9 @@ impl Pane for OtpPane {
                 match suggestions.mouse(&ev) {
                     SuggestAction::Accept(candidate) => {
                         input.text = Zeroizing::new(candidate.value);
-                        refresh_import_path(input, suggestions, candidate.folder);
+                        if candidate.folder {
+                            refresh_import_path(input, suggestions, true);
+                        }
                         return Handled::Yes;
                     }
                     SuggestAction::Consumed => return Handled::Yes,

@@ -145,7 +145,6 @@ fn calendar_uses_task_store_and_rechecks_consent_and_revision_before_writing() -
     };
     select(&mut p);
     p.apply(KeyCode::Enter)?;
-    p.apply(KeyCode::Tab)?;
     p.popup_paste("录", &mut ctx);
     toggle(false)?;
     assert!(p.apply(KeyCode::Enter).is_err());
@@ -200,7 +199,6 @@ fn details_on_legacy_tasks_survive_edits_reopen_and_picker_reuse() -> Result<()>
         &[
             KeyCode::Up,
             KeyCode::Enter,
-            KeyCode::Tab,
             KeyCode::Char('！'),
             KeyCode::Enter,
         ],

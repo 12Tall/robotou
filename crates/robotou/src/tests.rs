@@ -4581,6 +4581,67 @@ fn workspace_parent_reports_a_top_or_an_unknown_root() {
 }
 
 #[test]
+fn quick_new_commands_match_the_file_menu_and_current_build() {
+    let mut app = App::new_default();
+    app.open_menu(0);
+    let Mode::Context(menu) = &app.mode else {
+        panic!("File menu missing")
+    };
+    for name in ["mail", "calendar", "todo"] {
+        let id = format!("{name}.new");
+        let included = name != "mail" || cfg!(feature = "mail");
+        assert_eq!(
+            menu.items.iter().any(|item| item.command.as_str() == id),
+            included
+        );
+        assert_eq!(app.registry.get(&id).is_some(), included);
+        if included {
+            assert_eq!(
+                app.registry
+                    .find_slash(&format!("{name} new"))
+                    .unwrap()
+                    .id
+                    .as_str(),
+                id
+            );
+        }
+    }
+}
+
+#[cfg(feature = "mail")]
+#[test]
+fn quick_new_right_click_opens_the_mail_composer_in_one_step() {
+    let mut app = App::new_default();
+    app.execute(
+        "mail.open_folder",
+        vec!["me@example.com".into(), "INBOX".into()],
+    )
+    .unwrap();
+    let reader = app.focused_id();
+    app.panes.insert(
+        reader,
+        Box::new(robotou_mail_addon::tui::MailPane::reading_for_test(
+            "example".into(),
+        )),
+    );
+    app.close_modal();
+    draw(&mut app);
+    let rect = rect_of(
+        &app,
+        &Hit::AddonLauncher {
+            addon: "mail".into(),
+            launcher: "mail".into(),
+        },
+    );
+    let at = (rect.x + 1, rect.y);
+    assert!(app.tooltip_at(at).unwrap().join(" ").contains("New email"));
+    right_click(&mut app, at.0, at.1);
+    assert_eq!(app.focused_id(), reader);
+    assert!(screen(&mut app).contains("New message from"));
+    assert_eq!(app.boxes[&Launcher::Mail].pane_ids().len(), 2);
+}
+
+#[test]
 fn the_file_menu_of_the_top_row_has_the_workspace_entries() {
     let mut app = App::new_default();
     screen(&mut app);
@@ -7952,6 +8013,127 @@ fn the_git_item_names_the_branch() {
     }
     let (rows, _) = screen_rows(&mut app);
     assert!(rows[28].contains(" topic"), "{}", rows[28]);
+}
+
+#[test]
+fn resize_action_lists_only_possible_moves_and_honors_custom_shortcuts() {
+    let mut app = App::new_default();
+    app.focus_pane(app.docks.files);
+    app.keymap
+        .merge_toml("[[bind]]\nkey='alt+7'\ncommand='pane.resize right'")
+        .unwrap();
+    let initial = app.ws.docks;
+    app.execute("pane.resize", vec![]).unwrap();
+    let Mode::Context(menu) = &app.mode else {
+        panic!()
+    };
+    assert_eq!(menu.items.len(), 2);
+    assert_eq!(menu.keys, ["Ctrl+Alt+Shift+Left", "Alt+7"]);
+    assert_eq!(app.ws.docks, initial);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(app.ws.docks, initial);
+    app.execute("pane.resize", vec![]).unwrap();
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let resized = app.ws.docks;
+    assert!(resized.left_width > initial.left_width);
+    app.ws.docks = initial;
+    press(&mut app, KeyCode::Char('7'), KeyModifiers::ALT);
+    assert_eq!(app.ws.docks, resized);
+    app.ws.docks.left_width = 120;
+    app.execute("pane.resize", vec![]).unwrap();
+    assert!(
+        matches!(&app.mode,Mode::Context(menu) if menu.items.len()==1 && menu.items[0].command.as_str()=="pane.resize left")
+    );
+}
+
+#[test]
+fn unbound_shortcuts_never_borrow_a_different_palette_mode() {
+    for (preset, search, actions, symbol) in [
+        ("jetbrains", "alt+n", "alt+a", "Alt+Shift+N"),
+        ("vscode", "ctrl+p", "ctrl+shift+p", "Ctrl+Shift+O"),
+    ] {
+        let mut app = App::new_default();
+        app.keymap = Keymap::preset(preset).unwrap();
+        app.keymap.unbind(search, None);
+        app.keymap.unbind(actions, None);
+        assert_eq!(app.chord_of("palette.open"), "");
+        assert_eq!(app.chord_of("palette.open @"), symbol);
+        assert_eq!(app.chord_of("project.find"), "Ctrl+Shift+F");
+        let (hints, keep) = crate::hintbar::english(&app);
+        assert_eq!(keep, 0);
+        assert!(hints
+            .iter()
+            .all(|h| !matches!(h.label.as_str(), "search" | "all actions")));
+        app.open_menu(3);
+        let Mode::Context(menu) = &app.mode else {
+            panic!()
+        };
+        assert_eq!(&menu.keys[..3], &["", "", symbol]);
+    }
+}
+
+#[test]
+fn preferred_shortcuts_agree_in_the_menu_hints_and_dispatch() {
+    let mut app = App::new_default();
+    app.execute("subtab.new", vec![]).unwrap();
+    app.keymap
+        .merge_toml(
+            r#"
+        [[bind]]
+        key = "alt+9"
+        command = "goto.file"
+        [[bind]]
+        key = "alt+8"
+        command = "goto.file"
+        when = "editor"
+        [[bind]]
+        key = "ctrl+z"
+        command = "keys.show"
+        [[bind]]
+        key = "alt+right"
+        command = "sync.now"
+        [[bind]]
+        key = "alt+7"
+        command = "subtab.next"
+    "#,
+        )
+        .unwrap();
+    let (hints, _) = crate::hintbar::english(&app);
+    assert!(hints
+        .iter()
+        .any(|h| h.key == "Alt+8" && h.label == "search"));
+    assert!(hints.iter().any(|h| h.key == "Alt+Left/Alt+7"));
+    assert!(hints.iter().all(|h| h.label != "undo"));
+    app.open_menu(3);
+    let Mode::Context(menu) = &app.mode else {
+        panic!()
+    };
+    assert_eq!(menu.keys[0], "Alt+8");
+    press(&mut app, KeyCode::Char('8'), KeyModifiers::ALT);
+    assert_eq!(palette(&app).text(), "");
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    app.focus_pane(app.docks.files);
+    assert_eq!(app.chord_of("goto.file"), "Alt+9");
+}
+
+#[test]
+fn shortcuts_reveal_hidden_pane_actions_without_saving_the_live_filter() {
+    let mut app = App::new_default();
+    app.execute("subtab.new", vec![]).unwrap();
+    app.hint_learning.mode = crate::hintbar::HintsMode::Off;
+    let show = |app: &mut App| press(app, KeyCode::Char('k'), KeyModifiers::ALT);
+    show(&mut app);
+    assert!(screen(&mut app).contains("Shortcuts for this pane"));
+    press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+    app.handle_paste("undo");
+    show(&mut app);
+    let pane = &app.panes[&app.focused_id()];
+    assert!(pane.wants_esc());
+    let saved = pane.save_state();
+    assert!(saved.get("current").is_none() && saved.get("query").is_none());
+    assert!(!saved.to_string().contains("Shortcuts for this pane"));
+    assert!(screen(&mut app).contains("Ctrl+Z"));
 }
 
 #[test]

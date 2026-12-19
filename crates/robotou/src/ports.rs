@@ -466,6 +466,7 @@ impl App {
     /// Keys of the ports popup: type to filter (or a rule), arrows to move, Enter forwards or
     /// stops and the popup stays, Esc closes.
     pub fn handle_ports_key(&mut self, key: ratatui::crossterm::event::KeyEvent) {
+        let key = robotou_core::suggest::form_key(key);
         use ratatui::crossterm::event::{KeyCode, KeyModifiers};
         let mut st = match std::mem::take(&mut self.mode) {
             Mode::Ports(state) => state,

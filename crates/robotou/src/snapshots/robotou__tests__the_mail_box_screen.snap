@@ -30,5 +30,5 @@ expression: screen(&mut app)
 "                           │                                                                        "
 "                           │                                                                        "
 "  Alt+N search  Alt+A all actions                                                                   "
-" ⌂ local │ ⊘ 0  ⚠ 0  Mail › Mail (locked) · locked                                                  "
-" ⌂ local                                                                                            "
+" ↻ Set up sync  ⌂ local │ ⊘ 0  ⚠ 0  Mail › Mail (locked) · locked                                   "
+" Alt+K Shortcuts                                                                                    "

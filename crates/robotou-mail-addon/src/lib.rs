@@ -84,6 +84,16 @@ pub fn register(registry: &mut Registry) -> Result<(), robotou_addon_api::Regist
             }],
             commands: vec![
                 CommandDescriptor {
+                    id: "mail.new",
+                    title: "New email",
+                    args: None,
+                    slash: Some("mail new"),
+                    target: CommandTarget::NewItem {
+                        launcher: mail.clone(),
+                    },
+                    validator: None,
+                },
+                CommandDescriptor {
                     id: "panel.toggle_mail",
                     title: "Open or close the Mail box: accounts, folders and messages",
                     args: None,

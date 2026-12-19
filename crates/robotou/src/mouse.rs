@@ -389,6 +389,17 @@ impl App {
     /// there), then opens the pane's right-click menu at the pointer.
     fn mouse_right(&mut self, ev: MouseEvent) {
         let (id, tab) = match self.hitmap.hit(ev.column, ev.row) {
+            Some(Hit::AddonLauncher { addon, launcher }) => {
+                let command = crate::addons::descriptors()
+                    .iter()
+                    .find(|item| item.id.as_str() == addon)
+                    .and_then(|item| item.new_item(launcher))
+                    .map(|item| item.id);
+                if let Some(command) = command {
+                    self.run_command(command, Vec::new());
+                }
+                return;
+            }
             Some(Hit::Pane(id)) => (*id, false),
             Some(Hit::StackTab(id) | Hit::StackClose(id)) => (*id, true),
             _ => return,

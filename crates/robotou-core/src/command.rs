@@ -227,7 +227,7 @@ impl CommandRegistry {
         &self.specs
     }
 
-    /// Commands matching `query` (fuzzy, over title and id), best match first. An empty query
+    /// Commands matching the title in either language, slash name or id. An empty query
     /// returns every command in registration order.
     pub fn fuzzy(&self, query: &str) -> Vec<&CommandSpec> {
         let query = query.trim();
@@ -236,18 +236,24 @@ impl CommandRegistry {
         }
         let mut matcher = Matcher::new(Config::DEFAULT);
         let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+        let translations =
+            (!query.is_ascii()).then(|| crate::i18n::catalog(crate::i18n::Lang::ZhCn));
         let mut buf = Vec::new();
         let mut scored: Vec<(u32, usize)> = self
             .specs
             .iter()
             .enumerate()
             .filter_map(|(i, spec)| {
-                let text = format!(
+                let mut text = format!(
                     "{} {} {}",
                     spec.title,
                     spec.slash.as_deref().unwrap_or(""),
                     spec.id
                 );
+                if let Some(title) = translations.and_then(|map| map.get(spec.title.as_str())) {
+                    text.push(' ');
+                    text.push_str(title);
+                }
                 let hay = nucleo_matcher::Utf32Str::new(&text, &mut buf);
                 pattern.score(hay, &mut matcher).map(|s| (s, i))
             })

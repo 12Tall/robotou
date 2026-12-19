@@ -467,8 +467,11 @@ impl Form {
                         Seg::Index(_) => None,
                     })
                     .collect();
-                keys.join(".") == name || keys.first() == Some(&name)
+                keys.join(".") == name
+                    || keys.first() == Some(&name)
+                    || (name == "remote.hosts" && keys.starts_with(&["remote", "hosts"]))
             }
+            Row::Button(_, _, Button::AddHost) => name == "remote.hosts",
             _ => false,
         })?;
         self.navigation.search = None;
@@ -552,6 +555,25 @@ impl Form {
         }
     }
 
+    pub(super) fn focus_hints(&self) -> Option<Vec<(String, String)>> {
+        use crate::hintbar::{choice_hints, completion_hints, pairs};
+        if self.searching() || self.choosing() {
+            return Some(choice_hints());
+        }
+        if self.suggestions.is_open() {
+            return Some(completion_hints());
+        }
+        self.editing.as_ref()?;
+        let mut hints = pairs(&[("Ctrl+S", "validate/save")]);
+        if self.selected_offers_suggestions() {
+            hints.push(("Ctrl+Space".into(), "suggestions".into()));
+        }
+        if self.selected_field().is_some() {
+            hints.push(("Tab".into(), "next field".into()));
+        }
+        Some(hints)
+    }
+
     pub(super) fn choosing(&self) -> bool {
         self.editing.is_none() && self.selected_is_choice() && self.suggestions.is_open()
     }
@@ -583,6 +605,7 @@ impl Form {
     }
 
     pub fn handle_key(&mut self, key: &KeyEvent) -> Outcome {
+        let key = &robotou_core::suggest::form_key(*key);
         if self.searching() {
             return self.search_key(key);
         }
@@ -616,8 +639,10 @@ impl Form {
         let list_control = self
             .selected_field()
             .is_some_and(|field| field.control == Control::List);
+        // Field navigation leaves an edit through the same validation as a click.
+        // Command buttons (e.g. Add host) still require explicit submission.
         if self.editing.is_some()
-            && list_control
+            && self.selected_field().is_some()
             && matches!(
                 key.code,
                 KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down
@@ -687,10 +712,10 @@ impl Form {
                 self.start_search();
                 Outcome::None
             }
-            KeyCode::Char('[') | KeyCode::BackTab => self.section_step(false),
+            KeyCode::Char('[') => self.section_step(false),
             KeyCode::Char(']') => self.section_step(true),
-            KeyCode::Up => self.step(-1),
-            KeyCode::Down => self.step(1),
+            KeyCode::Up | KeyCode::BackTab => self.step(-1),
+            KeyCode::Down | KeyCode::Tab => self.step(1),
             KeyCode::PageUp => self.step(-10),
             KeyCode::PageDown => self.step(10),
             KeyCode::Home => {
@@ -701,7 +726,6 @@ impl Form {
             }
             KeyCode::End => self.step(isize::MAX),
             KeyCode::Enter | KeyCode::Char(' ') => self.activate(1),
-            KeyCode::Tab => self.section_step(true),
             KeyCode::Right => self.cycle(1),
             KeyCode::Left => self.cycle(-1),
             KeyCode::Delete | KeyCode::Backspace => self.reset(),
@@ -731,7 +755,9 @@ impl Form {
             }
         }
         self.editing = Some(Input::new(&candidate.value));
-        self.refresh_suggestions(candidate.folder);
+        if candidate.folder {
+            self.refresh_suggestions(true);
+        }
         Outcome::None
     }
 
@@ -1407,7 +1433,6 @@ fn shown(value: &toml::Value) -> String {
     }
 }
 
-/// The settings the form shows: `(section, key, what it does, control, default)`.
 /// A fixed setting: `(section, key, control, default)`.
 type Fixed = (&'static str, &'static str, Control, &'static str);
 
@@ -1512,6 +1537,15 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
             ],
         ),
     ]
+}
+
+/// Names and descriptions for global search. Never read profile values here.
+pub(crate) fn fixed_fields() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    fixed().into_iter().flat_map(|(heading, fields)| {
+        fields
+            .into_iter()
+            .map(move |(section, key, _, _)| (heading, section, key))
+    })
 }
 
 /// What each fixed setting does.
@@ -1629,6 +1663,7 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
         if heading == "Automatic sync" {
             for (label, command) in [
                 ("Sync selected modules now", "sync.now"),
+                ("Retry failed sync modules", "sync.retry"),
                 ("Sync history", "sync.history"),
             ] {
                 out.push(Row::Button(label, String::new(), Button::Command(command)));
@@ -2239,8 +2274,11 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert!(form.suggestions.is_open());
+        assert_eq!(form.focus_hints(), Some(crate::hintbar::completion_hints()));
         form.handle_key(&KeyEvent::from(KeyCode::Tab));
         let expected = key_file.display().to_string();
+        assert!(!form.suggestions.is_open());
+        assert_eq!(form.focus_hints().unwrap()[0].0, "Ctrl+S");
         assert_eq!(
             form.editing.as_ref().map(Input::string).as_deref(),
             Some(expected.as_str())
@@ -2403,6 +2441,25 @@ mod tests {
         assert!(FileKind::Config
             .validate("[lsp]\ninstall_root = '../workspace'")
             .is_err());
+    }
+
+    #[test]
+    fn tab_and_arrows_follow_fields_instead_of_skipping_a_section() {
+        let mut form = Form::new("");
+        assert!(form.select("ui.language"));
+        let start = form.selected;
+        form.handle_key(&KeyCode::Down.into());
+        let next = form.selected;
+        assert_ne!(start, next);
+        for reverse in [
+            KeyEvent::from(KeyCode::BackTab),
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT),
+        ] {
+            form.handle_key(&reverse);
+            assert_eq!(form.selected, start);
+            form.handle_key(&KeyCode::Tab.into());
+            assert_eq!(form.selected, next);
+        }
     }
 
     #[test]

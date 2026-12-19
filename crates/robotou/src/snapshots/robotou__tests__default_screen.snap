@@ -31,4 +31,4 @@ expression: value
 "                           │                                                                        "
 "  Ctrl+Z undo  Ctrl+D dup  Ctrl+/ comment  Ctrl+F find  Alt+N search  Alt+A all actions             "
 " ⌂ local │ ⊘ 0  ⚠ 0  code › editor                                                                  "
-" ⌂ local                                                                                            "
+" Alt+K Shortcuts                                                                                    "

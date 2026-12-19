@@ -76,6 +76,7 @@ pub(super) struct Wizard {
     local_paths: bool,
     known_names: Vec<String>,
     suggestions: SuggestionList,
+    layout: super::FormLayout,
 }
 
 /// What a key in the form asks for.
@@ -87,6 +88,27 @@ pub(super) enum Action {
 }
 
 impl Wizard {
+    pub(super) fn hints(&self) -> Vec<(String, String)> {
+        use crate::hintbar::{choice_hints, completion_hints, pairs};
+        if self.suggestions.is_open() {
+            return if self.field == Field::Color {
+                choice_hints()
+            } else {
+                completion_hints()
+            };
+        }
+        let mut hints = pairs(&[("Ctrl+S", "save and open"), ("Tab", "next field")]);
+        match self.field {
+            Field::Name | Field::Path if self.field == Field::Name || self.local_paths => {
+                hints.push(("Ctrl+Space".into(), "suggestions".into()))
+            }
+            Field::Color => hints.push(("Space".into(), "choose".into())),
+            Field::ReadOnly | Field::Create => hints.push(("Space".into(), "toggle".into())),
+            _ => {}
+        }
+        hints
+    }
+
     pub(super) fn new(local_paths: bool) -> Self {
         Self {
             name: String::new(),
@@ -100,6 +122,7 @@ impl Wizard {
             local_paths,
             known_names: Vec::new(),
             suggestions: SuggestionList::default(),
+            layout: Default::default(),
         }
     }
 
@@ -136,7 +159,19 @@ impl Wizard {
         self.field = FIELDS[next];
     }
 
+    fn accept_completion(&mut self, candidate: robotou_core::suggest::Candidate) {
+        match self.field {
+            Field::Name => self.name = candidate.value,
+            Field::Path => self.path = candidate.value,
+            _ => {}
+        }
+        if candidate.folder {
+            self.refresh_path(true);
+        }
+    }
+
     pub(super) fn key(&mut self, key: KeyEvent) -> Action {
+        let key = robotou_core::suggest::form_key(key);
         let save = robotou_core::suggest::save_key(&key);
         if self.field == Field::Color && self.suggestions.is_open() {
             if let SuggestAction::Accept(c) = self.suggestions.choice_key(&key) {
@@ -150,6 +185,12 @@ impl Wizard {
         if save {
             return Action::Submit;
         }
+        if self.field == Field::Color
+            && key.code == KeyCode::Char(' ')
+            && key.modifiers == KeyModifiers::CONTROL
+        {
+            return self.key(KeyCode::Char(' ').into());
+        }
         let offers = self.field == Field::Name || self.field == Field::Path && self.local_paths;
         if offers {
             if key.code == KeyCode::Char(' ') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -158,12 +199,7 @@ impl Wizard {
             }
             match self.suggestions.key(&key) {
                 SuggestAction::Accept(candidate) => {
-                    match self.field {
-                        Field::Name => self.name = candidate.value,
-                        Field::Path => self.path = candidate.value,
-                        _ => {}
-                    }
-                    self.refresh_suggestions(candidate.folder);
+                    self.accept_completion(candidate);
                     return Action::None;
                 }
                 SuggestAction::Consumed => return Action::None,
@@ -313,20 +349,14 @@ impl Wizard {
                 true
             }
             SuggestAction::Accept(candidate) => {
-                match self.field {
-                    Field::Name => self.name = candidate.value,
-                    Field::Path => self.path = candidate.value,
-                    _ => {}
-                }
-                self.refresh_suggestions(candidate.folder);
+                self.accept_completion(candidate);
                 true
             }
             SuggestAction::Consumed => true,
             SuggestAction::Ignored if ev.kind == MouseEventKind::Down(MouseButton::Left) => {
                 self.suggestions.close();
                 if !choosing {
-                    if let Some(&field) = ev.row.checked_sub(3).and_then(|i| FIELDS.get(i as usize))
-                    {
+                    if let Some(&field) = self.layout.field_at(ev.row).and_then(|i| FIELDS.get(i)) {
                         self.field = field;
                         if !matches!(field, Field::Name | Field::Path) {
                             self.key(KeyCode::Char(' ').into());
@@ -342,16 +372,16 @@ impl Wizard {
     pub(super) fn draw(&mut self, area: Rect, buf: &mut Buffer) {
         let check = |on: bool| if on { "[x]" } else { "[ ]" };
         let color = COLORS[self.color];
-        let rows = [
-            (Field::Name, tr("Name"), self.name.clone()),
-            (Field::Path, tr("File"), self.path.clone()),
-            (
-                Field::Create,
+        let rows = FIELDS.map(|field| match field {
+            Field::Name => (field, tr("Name"), self.name.clone()),
+            Field::Path => (field, tr("File"), self.path.clone()),
+            Field::Create => (
+                field,
                 tr("Create"),
                 format!("{} {}", check(self.create), tr("make a new, empty file")),
             ),
-            (
-                Field::ReadOnly,
+            Field::ReadOnly => (
+                field,
                 tr("Read only"),
                 format!(
                     "{} {}",
@@ -359,8 +389,8 @@ impl Wizard {
                     tr("never offer writable mode")
                 ),
             ),
-            (
-                Field::Color,
+            Field::Color => (
+                field,
                 tr("Colour"),
                 if color.is_empty() {
                     tr("none").into()
@@ -368,7 +398,7 @@ impl Wizard {
                     color.into()
                 },
             ),
-        ];
+        });
         // Labels line up however wide their translation is.
         let width = rows
             .iter()
@@ -386,6 +416,11 @@ impl Wizard {
             ),
             Line::raw(""),
         ];
+        let focus = FIELDS.iter().position(|f| *f == self.field).unwrap_or(0);
+        self.layout = super::FormLayout::new(lines.len(), focus, area.height);
+        let y = area
+            .y
+            .saturating_add((lines.len() + focus - self.layout.skip) as u16);
         for (field, label, value) in rows {
             let focused = field == self.field;
             let mut value_style = Style::default();
@@ -418,27 +453,16 @@ impl Wizard {
         if let Some(error) = &self.error {
             lines.push(Line::styled(error.clone(), Style::default().fg(Color::Red)));
         }
-        Paragraph::new(lines).render(area, buf);
+        Paragraph::new(lines)
+            .scroll((self.layout.skip as u16, 0))
+            .render(area, buf);
         if self.field == Field::Color && self.suggestions.is_open() {
-            let field = Rect::new(
-                area.x,
-                area.y
-                    .saturating_add(6)
-                    .min(area.bottom().saturating_sub(1)),
-                area.width,
-                1,
-            );
+            let field = Rect::new(area.x, y, area.width, 1);
             self.suggestions
                 .render(area, field, (area.x, area.y.saturating_sub(1)), buf);
         } else if self.field == Field::Name || self.field == Field::Path && self.local_paths {
-            let value_x = area.x + 4 + width as u16;
-            let row = if self.field == Field::Name { 2 } else { 3 };
-            let field = Rect::new(
-                value_x,
-                area.y.saturating_add(row),
-                area.width.saturating_sub(value_x - area.x),
-                1,
-            );
+            let value_x = area.x + (4 + width as u16).min(area.width);
+            let field = Rect::new(value_x, y, area.width.saturating_sub(value_x - area.x), 1);
             self.suggestions
                 .render(area, field, (area.x, area.y.saturating_sub(1)), buf);
         }
@@ -493,8 +517,48 @@ mod tests {
         }
         wait(&mut form);
         assert!(form.suggestions.is_open());
+        assert_eq!(form.hints(), crate::hintbar::completion_hints());
         key(&mut form, KeyCode::Tab);
         assert_eq!(PathBuf::from(&form.path), database);
+        assert!(!form.suggestions.is_open());
+        assert_eq!(form.hints()[0].0, "Ctrl+S");
+        key(&mut form, KeyCode::Tab);
+        assert_eq!(form.field, Field::Create);
+    }
+
+    #[test]
+    fn name_completion_closes_and_shift_tab_follows_visible_rows() {
+        let mut form = Wizard::new(true).with_names(vec!["sample".into()]);
+        form.paste("sa");
+        form.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
+        assert_eq!(form.field, Field::Color);
+        assert_eq!(form.name, "sa");
+        key(&mut form, KeyCode::Down);
+        form.key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+        key(&mut form, KeyCode::Tab);
+        assert_eq!(form.name, "sample");
+        assert!(!form.suggestions.is_open());
+        key(&mut form, KeyCode::Down);
+        assert_eq!(form.field, Field::Path);
+    }
+
+    #[test]
+    fn scrolled_connection_fields_and_clicks_agree() {
+        use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let mut form = Wizard::new(true);
+        key(&mut form, KeyCode::BackTab);
+        let area = Rect::new(8, 7, 52, 3);
+        let mut buf = Buffer::empty(area);
+        form.draw(area, &mut buf);
+        assert_eq!(buf[(8, 9)].symbol(), "▸");
+        form.mouse(&MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 1,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(form.field, Field::ReadOnly);
+        assert!(form.read_only);
     }
 
     #[test]

@@ -926,7 +926,7 @@ impl Pane for BrowserPane {
             ("Enter", "follow"),
             ("b", "back"),
             ("Ctrl+F", "find"),
-            ("Alt+T", "new tab"),
+            (">subtab.new", "new tab"),
         ]
         .into_iter()
         .map(|(key, label)| (key.to_string(), label.to_string()))

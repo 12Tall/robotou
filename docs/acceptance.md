@@ -5,6 +5,27 @@ real terminal. This page is the checklist for that, and for checking the Agent a
 providers. Neither needs to be repeated for every change: run it before a release, or after changes
 to rendering, input handling or a provider.
 
+## Interaction conventions for the app and add-ons
+
+Use the [common shortcuts](usage.md#common-shortcuts) for existing actions.
+Keep one default per action in the same context and respect the user's keymap.
+Update the shortcut list, menu, hints and translations together.
+
+| Context | Checks for a new or changed interaction |
+| --- | --- |
+| Global commands | Check Alt+N, Alt+A, Alt+K and Alt+S. Rebind one command and verify the displayed key and action agree. |
+| Key overrides | Test both presets. Unbind a command, then override it in one pane. Check menus, hints, tooltips and Alt+K. |
+| Command arguments | Check that the key runs the exact action. For example, the symbol picker and the action list use different keys. |
+| Lists | Use the same shortcuts for new, open, filter, mark, rename, delete and refresh. Keep letters available in text fields and shells. |
+| Forms | Put essential fields first. Tab and Shift+Tab follow the on-screen order. Keep Save and Cancel in place on validation errors. |
+| Suggestions | Ctrl+Space opens matches. Arrows move, Tab accepts and Esc closes only the top layer. Update hints with focus. |
+| Data changes | Preserve invalid drafts and focus the error. Show the scope before confirmation. Test repeat keys and double clicks. |
+| Layout | Check English and Chinese, narrow panes and wide panes. Test planner forms at 24×7. Give empty lists a usable next action. |
+
+Check both mouse and keyboard paths. Cover the changed behavior with a regression test.
+For mapped actions, return `>command` or `>previous|next` from `Pane::hints`.
+Reserve literal keys for input handled directly by the pane.
+
 ## Terminal acceptance (Linux and Windows)
 
 Use a release build (`cargo run --release`) and a throwaway home so your real settings are not

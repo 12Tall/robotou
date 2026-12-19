@@ -10,18 +10,27 @@ local preview and edit pages use the same icon as their favicon.
 
 ## Common shortcuts
 
-Press Alt+K for the shortcut list. The default preset uses Alt+A and Alt+N so
+Press Alt+K to open or revisit the shortcut list in the current tab.
+The first section shows hints from the pane you came from, including learned
+actions that have disappeared from the bottom row. Pressing Alt+K again while
+the list has focus keeps your filter and scroll position.
+Use Ctrl+F to filter by key, action or command, then Esc to clear the filter.
+Scroll with the arrow keys, Page Up, Page Down or the mouse wheel.
+The default preset uses Alt+A and Alt+N so
 terminals that cannot distinguish Ctrl+Shift from Ctrl can use them directly.
 Your own keymap takes precedence. Text fields and shells keep their editing keys.
 
 | Action where available | Key |
 | --- | --- |
 | New list item or message / open or edit / cancel | n / Enter / Esc |
+| Start an email, event or task from another pane | Right-click **Mail**, **Calendar** or **Todo** in the top row |
 | Search or filter / next or previous match | Ctrl+F / F3 or Shift+F3 |
 | Mark / select all / copy / save | Space / Ctrl+A / Ctrl+C / Ctrl+S |
+| Save a new task or event and start another with the same date or start time | Shift+Enter or click **Save and add** when space permits |
 | Rename / delete | F2 / Delete |
 | Refresh the current data panel or sync Calendar or Todo | F5 |
 | Sync all selected modules once | Alt+S or click **Sync now** in the status bar |
+| Retry only failed modules | Click **Retry failed** in the status bar or run `sync.retry` |
 | Complete or reopen tasks in Todo, complete linked tasks in Calendar | Shift+D |
 | Previous / next problem | Shift+F8 / F8 |
 
@@ -57,6 +66,7 @@ Alt+4 for the terminal. Panes are separated by a line; the focused pane's title 
 | What you changed: this file (unsaved edits, then since the last commit), or everything | Alt+D (`changes`); again on the diff for every file |
 | Commit / push (the palette asks or waits for Enter before doing it) | Ctrl+K / Ctrl+Shift+K; both stay in the shell in a terminal. If Shift is not reported, open the palette, type `git push`, then press Enter |
 | Zoom the focused pane / show the last messages | Alt+Z / Alt+M |
+| Resize the focused pane | Ctrl+Alt+Shift with an arrow, or choose **Resize pane** in Actions for the available directions |
 | Save / load a session | `session save [session]` / `session load <session>` |
 | New / rename / delete a session | `session new <name>` / `session rename <old> <new>` / `session delete <name>` |
 | Remove missing recent folders and their orphaned folder sessions | `workspace prune` |
@@ -106,6 +116,10 @@ Find (Ctrl+F), go to line (Ctrl+G), the debug keys and the remaining robotou key
 The VS Code preset leaves every Alt+number key unbound. In the terminal, Ctrl+B, Ctrl+P,
 Ctrl+W and the git keys stay in the shell. `keymap.toml` applies over either preset.
 
+Menus and hints prefer your active bindings for the focused pane. When you add a
+second shortcut, the existing shortcut remains usable until you unbind it.
+Use an empty `command` for the same key and scope to remove a binding.
+
 The top row starts with the menus **File, Edit, View, Go, Run, Help**: click a word, or press
 Alt+F, Alt+E, Alt+V, Alt+G, Alt+U (Run) or Alt+H (in the terminal Alt+F stays the shell's). In a
 menu, ↑↓ and Enter, an entry's letter or a click run an entry; ←/→ go to the next menu; Esc
@@ -119,6 +133,34 @@ again closes it, and what it showed is kept for the next time (`launcher toggle 
 `modal close` do the same from the palette). While a settings draft is unsaved the box asks
 first. DB and Mail open their boxes the same way (see [SQL](#sql-sqlite) and [Mail](#mail)). When the row is narrow, the launchers keep only
 their symbols, from the right; then the panel words at the right shrink to their first letter.
+
+Right-click **Mail**, **Calendar** or **Todo** to start a new item.
+The **File** menu and **Alt+A** offer the same actions, including when
+the launcher is hidden. If the add-on is disabled, confirm that you want to
+enable it to continue directly to the form.
+
+| Action | Command | Starting point |
+| --- | --- | --- |
+| New email | `mail new` | The reader's current account. Unlock first if prompted. An empty vault opens account setup. |
+| New calendar event | `calendar new` | The selected date and time slot, or 09:00 when no slot is selected. |
+| New task | `todo new` | The same task form as **n** in Todo. Today and Tomorrow fill in the due date. |
+
+If the destination already has an open draft or a pending question, finish
+or cancel it first. Opening a form never sends a message or commits a new
+calendar event or task. Builds without Mail omit **New email**.
+
+**Moving through forms**
+
+| What has focus | Forward | Back | Confirm or dismiss |
+| --- | --- | --- | --- |
+| Single-line fields in a multi-field form | Tab or ↓ | Shift+Tab or ↑ | Ctrl+S saves where supported |
+| Editable suggestions | ↓ | ↑ | Tab or click completes, Esc closes only the list |
+| Fixed choices | ↓ or → | ↑ or ← | Enter or Space accepts, Esc cancels |
+
+Use Ctrl+Space in a field with completions to show matches. Choosing a value or
+file closes the list. Choosing a folder opens its contents without selecting a file.
+Inside multiline text, arrows move the caret. Inside date and time pickers,
+arrows change values and Tab moves between parts.
 
 In the Settings overview, click a section on the left or press `[` / `]` to jump
 between sections. The sidebar collapses on narrow screens. Press `/` and type a
@@ -187,9 +229,17 @@ settings form) picks `"smart"` (the default, learning), `"always"` (every hint s
 
 ### The palette
 
-One search box near the top of the screen finds commands, files and places, as Search
-Everywhere does in JetBrains IDEs and Quick Open in VS Code. What you type first says what to
-look for:
+Press **Alt+N** to search files, actions and settings together, or **Alt+A** for actions.
+Both accept English and Chinese action titles, command IDs and shortcuts such as
+`Alt+S`. Shortcut results follow your keymap and the focused pane. Press **Enter**
+to use the shortcut with its configured arguments. Keys handled directly by a pane
+may have no named action to list.
+
+Try `日历同步`, `sync.calendar` or `addons.todo.enabled` in **Alt+N**.
+Choosing a setting takes you to its control and leaves its value unchanged.
+Search uses names and descriptions. An exact setting path or action title takes
+priority over fuzzy file matches. A file with the same name keeps precedence.
+The first character selects the search scope.
 
 | Typed | Finds |
 | --- | --- |
@@ -199,8 +249,8 @@ look for:
 | `:` | a line of the focused file: `:42` or `:42:7` |
 | `?` | these prefixes, as rows that fill them in |
 
-Matching is fuzzy (`mrs` finds `src/main.rs`). Alt+N opens it on everything,
-Alt+A on actions; deleting the `>` turns one into the other. **Enter runs** the highlighted
+Matching is fuzzy (`mrs` finds `src/main.rs`). Delete the `>` to search everything.
+**Enter runs** the highlighted
 row at once: a file opens, an action runs. An action that needs an argument (`session load
 <session>`) is filled in and asks for it in the same box, with its arguments and title shown under
 the line and values offered as you type (project files for `open`, tab names for `tab`, folders
@@ -1072,7 +1122,7 @@ restarted.
 
 | In the form | Key / mouse |
 | --- | --- |
-| Choose a setting | ↑↓, PgUp/PgDn, wheel; click a row |
+| Choose a setting | Tab / Shift+Tab or ↓ / ↑, PgUp/PgDn, wheel or click a row |
 | Switch on/off | Space or click the checkbox |
 | Open a ▾ list | Space or click the value; arrows preview, Space/Enter or Ctrl+S accepts, Esc cancels |
 | Type a number, text or command | Enter, type, Ctrl+S saves; Esc backs out one layer |
@@ -1080,6 +1130,8 @@ restarted.
 | Add a remote host | `Add a host…`, then `id destination root` |
 | Edit the file as text / `keymap.toml` / set up a provider | `c` / `k` / `p`, or the buttons at the end |
 
+Moving away from an edited setting with Tab or an arrow validates and applies it
+just like clicking another row. Press Esc to cancel the edit first.
 Space stays literal in text fields. In a radio group use ←/→ to move the
 selection, or click an option. Space selects without unchecking the active
 option. In a browser form, accepting a dropdown does not submit the page.
@@ -1891,6 +1943,26 @@ tabs or use their numbers. Press Ctrl+F to filter titles, tags, lists and notes,
 Enter to apply (an empty filter clears it), Esc to cancel. Press s to switch
 between due and priority order. Filters and sorting stay in the open pane.
 
+In **Today** and **Tomorrow**, press **n**, type a title and press **Enter**.
+The new task is due on the selected day. A typed or pasted pipe-separated
+task uses its own date, including an empty date. Other tabs start without a due date.
+
+When space permits, click **Today**, **Tomorrow** or **In a week** in the
+task form to set the due date without leaving the title. These dates are
+relative to today on your computer. **Ctrl+S** saves and **Esc** cancels.
+
+**Paste a list** directly in Todo or Calendar, or paste several lines in
+a new form with only the date or start filled in. Use one item per line.
+Blank lines are skipped. In Today and Tomorrow, plain task titles inherit
+the tab's due date. In Calendar, use **+** first to paste tasks due on the
+selected day. A full pipe-separated task uses the date in that line.
+
+Review the items with the wheel, ↑/↓ or PgUp/PgDn. Paste again to replace
+the preview. **Ctrl+S** or **Save all** saves the whole list together.
+**Esc** returns to the original list or draft. Enter alone leaves the preview
+open. If any row fails, nothing is added. A batch can contain up to 100 items,
+48 KiB after dates are filled in, and 2048 bytes per item.
+
 - d opens task details. Enter a list name or choose an existing one with F2,
   then Tab to add a one-line note. Clear the name to leave the list. Use g
   to group by list and show subtasks immediately after their parent.
@@ -1929,9 +2001,11 @@ between due and priority order. Filters and sorting stay in the open pane.
 
 Use ↑/↓ or the wheel to select a task, Shift+D to toggle completion, Enter or a
 double click to edit, Delete then y to delete, Esc to cancel, F5 to reload.
-In the form, Tab moves between fields. Click Due date or Priority, or press
-F2 in that field, to pick a value. The Tags picker reuses up to 64 tag sets
-from the current list; Tab to the field to type new tags. Apply/Enter returns
+New and existing tasks open on the title. Click Due date or Priority, or press
+F2 in that field, to pick a value. Task list names and tags suggest matches
+as you type. Ctrl+Space shows matches on demand. Tab takes the highlighted
+value. The Tags picker reuses up to 64 tag sets from the current list.
+Use F2 for the full picker, including Clear. Apply/Enter returns
 to the draft; save with Enter. You can still paste a complete pipe-separated task.
 If another session edits or deletes the task, saving a stale edit does not
 overwrite it. F4 prepares a new draft with just the four task fields above,
@@ -2732,12 +2806,33 @@ times, Tab switches between the date, hours and minutes; use arrows or +/−.
 Space or Enter applies a pick, Esc returns without changing the draft. Ctrl+S
 applies the current pick and saves the form. Enter in the form still saves. The single-line syntax below also works for quick entry.
 
+For both new and existing events, the form starts on Title, followed by Start,
+End, Repeat, Alert and Category. All-day events show All day and Through in
+the same positions. The pipe-separated format keeps its original order.
+
 Enter `2027-01-04 09:30 +09:00 | Planning | weekly | 15 | 10:15`. The start
 and title are required. Omit the offset to use the local offset at that instant.
 The optional fifth field is the exclusive end, in the same offset. Use HH:MM
 for a later time that day or specify the date too, e.g.
 `2027-01-04 23:30 +09:00 | Review | once | | 2027-01-05 01:00`.
 Old entries and omitted ends default to 60 minutes. Editing shows the end.
+On new events, **Today**, **Tomorrow** and **In a week** change the start
+date directly in the form. The time and time zone stay as entered.
+An explicit end date moves by the same number of days. Save with **Ctrl+S**.
+
+To add several events, select a day in Calendar and paste lines like these.
+
+```text
+09:30 Team meeting
+14:00 Design review
+2028-04-12 10:00 | Planning | once | 15 | 11:30
+```
+
+The first two use the selected date. A full event uses its own date.
+Plain titles share the selected time or the default 09:00. In a blank
+all-day form, plain titles create all-day events. Check the dates and times
+in the preview, then press **Ctrl+S** to save all or **Esc** to cancel.
+
 Press a on a date for an all-day event. Date-only starts use civil dates,
 not instants. The optional Through date is **inclusive**: for example,
 `2027-05-01 | Trip | once | | 2027-05-03 | travel` covers three dates.
@@ -2785,8 +2880,19 @@ off does not delete it.
 ### Automatic sync (experimental)
 
 Press **Alt+S** or click **Sync now** in the status bar to run the selected
-modules once, even with the timer off. Results appear when the run finishes. If no module is selected, Alt+S opens
-**Settings → Automatic sync**. You can also open it with `sync.settings`.
+modules once, even with the timer off. The status bar counts completed modules.
+Click **Syncing** to see the history. Results appear when the run finishes.
+If no module is selected, Alt+S opens **Settings → Automatic sync**.
+In Mail, Calendar and Todo, **Set up sync** takes you straight to that
+module's checkbox. Select the modules you want, then press **Alt+S**.
+
+After a failure, hover over **Retry failed** to see which modules need another
+attempt. Click it to retry those modules once. You can also run `sync.retry`
+or choose **Retry failed sync modules** in sync settings. The list tracks the
+latest result per selected module in this session, including scheduled runs.
+A successful sync or deselecting the module clears its failure. A Mail retry
+refreshes the module as a whole. Locked vaults, missing authorization, busy
+modules and changes awaiting review stay out of the retry list.
 
 For just Calendar or Todo, press **F5** or click **F5 Sync** in that pane.
 It reloads local data and uses that module's existing authorization and upload

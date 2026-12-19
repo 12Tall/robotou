@@ -31,4 +31,4 @@ expression: value
 "                           │                                                                                                                                                                            "
 "  Ctrl+Enter run  Ctrl+Shift+Enter run all  Alt+L log  F6 tree/query/results  Alt+B tree  Esc cancel/menu  Ctrl+S save session  Alt+N search  Alt+A all actions                                         "
 " ⌂ local │ ⊘ 0  ⚠ 0  DB › console · Use sql connect <path> or sql create <new-path>.                                                                                                                    "
-" ⌂ local                                                                                                                                                                                                "
+" Alt+K Shortcuts                                                                                                                                                                                        "

@@ -287,7 +287,9 @@ impl Field {
                 SuggestAction::Accept(candidate) => {
                     self.set(&candidate.value);
                     self.accepted_folder = candidate.folder;
-                    self.refresh_path(candidate.folder);
+                    if candidate.folder {
+                        self.refresh_path(true);
+                    }
                     return true;
                 }
                 SuggestAction::Consumed => return true,
@@ -583,6 +585,7 @@ impl Form {
 
     /// Edits for a key; false for keys the form does not take (Enter on a one-line field, Esc).
     pub fn key(&mut self, key: &KeyEvent) -> bool {
+        let key = &robotou_core::suggest::form_key(*key);
         let Some(field) = self.fields.get_mut(self.focus) else {
             return false;
         };
@@ -810,6 +813,7 @@ mod tests {
         assert!(field.suggestions.is_open());
         press(&mut field, KeyCode::Tab);
         assert_eq!(field.text.as_str(), file.display().to_string());
+        assert!(!field.suggestions.is_open());
     }
 
     #[test]
@@ -883,6 +887,11 @@ mod tests {
         assert_eq!(form.get("Sign in with"), "password");
         form.key(&KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
         form.paste("me@example.com");
+        assert_eq!(form.get("Address"), "me@example.com");
+        form.set_values("Address", ["me@example.com.au".into()], true);
+        assert!(form.focused_suggestions_open());
+        form.key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
+        assert_eq!(form.focused_label(), "Sign in with");
         assert_eq!(form.get("Address"), "me@example.com");
     }
 

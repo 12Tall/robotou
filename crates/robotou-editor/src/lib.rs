@@ -1712,7 +1712,7 @@ impl Pane for EditorPane {
             ("Ctrl+D", "dup"),
             ("Ctrl+/", "comment"),
             ("Ctrl+F", "find"),
-            ("Alt+←/→", "files"),
+            (">subtab.prev|subtab.next", "files"),
         ] {
             add(&mut out, key, label);
         }

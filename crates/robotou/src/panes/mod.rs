@@ -2,6 +2,7 @@
 //! workspace and restored sessions share one path.
 
 pub(crate) mod debug;
+pub(crate) mod keys;
 mod list;
 pub mod placeholder;
 mod problems;
@@ -64,7 +65,10 @@ pub fn make_pane(kind: &PaneKind, state: &Value) -> Box<dyn robotou_core::Pane> 
         PaneKind::Usages => return Box::new(UsagesPane::from_state(state)),
         PaneKind::Replace => return Box::new(ReplacePane::expired()),
         PaneKind::Preview => ("preview".into(), vec![t!("This preview was not restored.")]),
-        PaneKind::Placeholder(name) if name == "keys" => ("keys".into(), saved_lines(state)),
+        PaneKind::Placeholder(name) if name == "keys" => {
+            let current = serde_json::from_value(state["current"].clone()).unwrap_or_default();
+            return Box::new(keys::Shortcuts::new(saved_lines(state), current));
+        }
         PaneKind::Placeholder(name) if name == "empty" => {
             ("empty".into(), vec![t!("Nothing here yet.")])
         }

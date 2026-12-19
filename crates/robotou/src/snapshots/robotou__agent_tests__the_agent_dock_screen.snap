@@ -31,4 +31,4 @@ expression: screen(&mut app)
 "                           │                               │ › Message the agent…                   "
 "  Enter send  Shift+Enter newline  Alt+T new chat  Alt+W close chat  Alt+N search  Alt+A all actions"
 " ⌂ local │ ⊘ 0  ⚠ 0  code › agent                                                                   "
-" ⌂ local                                                                                            "
+" Alt+K Shortcuts                                                                                    "

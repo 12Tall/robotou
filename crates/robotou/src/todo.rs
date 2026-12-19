@@ -1,7 +1,7 @@
 //! Personal tasks, not the source-comment TODO scanner.
 mod details;
 pub(crate) mod timing;
-use crate::personal::{changed, Action, Board, Field, Form, Key, Row};
+use crate::personal::{changed, Action, Board, Draft, Field, Form, Key, Row};
 use anyhow::{ensure, Context, Result};
 use chrono::{Datelike, Local, NaiveDate};
 use ratatui::crossterm::event::KeyCode;
@@ -27,6 +27,52 @@ const VIEWS: [&str; 7] = [
     "Task reminders",
 ];
 const FORMAT: &str = "Title | YYYY-MM-DD | 1-3 | tags · Enter / Esc";
+
+struct TaskFields<'a> {
+    title: &'a str,
+    due: Option<String>,
+    p: i64,
+    tags: &'a str,
+}
+
+impl<'a> TaskFields<'a> {
+    fn parse(text: &'a str) -> Result<Self> {
+        let mut parts = text.split('|').map(str::trim);
+        let title = parts.next().unwrap_or_default();
+        let due = parts
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(str::parse::<NaiveDate>)
+            .transpose()?;
+        // SQLite compares ISO dates as text; keep the year fixed-width.
+        ensure!(
+            due.is_none_or(|d| (1..=9999).contains(&d.year())),
+            "{}",
+            tr(FORMAT)
+        );
+        let due = due.map(|d| d.to_string());
+        let p = parts
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("2")
+            .parse::<i64>()?;
+        let tags = parts.next().unwrap_or_default();
+        ensure!(
+            !title.is_empty()
+                && parts.next().is_none()
+                && (1..=3).contains(&p)
+                && !text.chars().any(char::is_control),
+            "{}",
+            tr(FORMAT)
+        );
+        Ok(Self {
+            title,
+            due,
+            p,
+            tags,
+        })
+    }
+}
 
 impl Tasks {
     fn list(&self, db: &Connection, today: NaiveDate) -> Result<Vec<Row>> {
@@ -170,6 +216,9 @@ impl Board for Tasks {
     const ICON: &'static str = "☑";
     const OPEN: &'static str = "Todo: personal tasks";
     const COMMAND: &'static str = "todo.open";
+    const NEW: &'static str = "todo.new";
+    const NEW_TITLE: &'static str = "New task";
+    const NEW_SLASH: &'static str = "todo new";
     const TABS: &'static [&'static str] = &[
         "1 Open",
         "2 Today",
@@ -194,14 +243,24 @@ impl Board for Tasks {
     fn view(&self) -> usize {
         self.view
     }
+    fn initial(&self, _: Option<NaiveDate>, _: Option<u32>) -> Draft {
+        let today = Local::now().date_naive();
+        match self.view {
+            1 => Draft::task(today),
+            4 => Draft::task(today + chrono::Days::new(1)),
+            _ => Draft::new(String::new()),
+        }
+    }
     fn filter(&mut self) -> Option<&mut String> {
         Some(&mut self.filter)
+    }
+    fn filtered(&self) -> bool {
+        !self.filter.is_empty()
     }
     const BATCH: bool = true;
     fn completed_view(&self) -> bool {
         self.view == 3
     }
-    const FORMAT: &'static str = FORMAT;
     const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS tasks(
         id INTEGER PRIMARY KEY AUTOINCREMENT,revision INTEGER NOT NULL DEFAULT 1,
         title TEXT NOT NULL,due TEXT,priority INTEGER NOT NULL CHECK(priority BETWEEN 1 AND 3),
@@ -251,35 +310,16 @@ impl Board for Tasks {
     fn rows(&self, db: &Connection, _: &Path) -> Result<Vec<Row>> {
         self.list(db, Local::now().date_naive())
     }
+    fn validate_new(text: &str) -> Result<()> {
+        TaskFields::parse(text).map(drop)
+    }
     fn save(&self, db: &Connection, key: Option<Key>, text: &str) -> Result<()> {
-        let mut parts = text.split('|').map(str::trim);
-        let title = parts.next().unwrap_or_default();
-        let due = parts
-            .next()
-            .filter(|s| !s.is_empty())
-            .map(str::parse::<NaiveDate>)
-            .transpose()?;
-        // SQLite compares ISO dates as text; keep the year fixed-width.
-        ensure!(
-            due.is_none_or(|d| (1..=9999).contains(&d.year())),
-            "{}",
-            tr(FORMAT)
-        );
-        let due = due.map(|d| d.to_string());
-        let p = parts
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("2")
-            .parse::<i64>()?;
-        let tags = parts.next().unwrap_or_default();
-        ensure!(
-            !title.is_empty()
-                && parts.next().is_none()
-                && (1..=3).contains(&p)
-                && !text.chars().any(char::is_control),
-            "{}",
-            tr(FORMAT)
-        );
+        let TaskFields {
+            title,
+            due,
+            p,
+            tags,
+        } = TaskFields::parse(text)?;
         let affected = match key {
             None => db.execute(
                 "INSERT INTO tasks(title,due,priority,tags) VALUES(?,?,?,?)",

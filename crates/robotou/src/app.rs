@@ -993,6 +993,16 @@ impl App {
         launcher: &str,
         confirmed: bool,
     ) -> anyhow::Result<()> {
+        self.launch_addon(addon, launcher, confirmed, None)
+    }
+
+    pub(crate) fn launch_addon(
+        &mut self,
+        addon: &str,
+        launcher: &str,
+        confirmed: bool,
+        new_item: Option<&'static str>,
+    ) -> anyhow::Result<()> {
         let addon_id =
             crate::addons::id(addon).with_context(|| t!("no add-on named {addon}", addon))?;
         let (title, registered, known) = crate::addons::registry()
@@ -1028,14 +1038,30 @@ impl App {
         let title = robotou_core::i18n::tr(title);
         if !crate::addons::is_enabled(addon) {
             if !confirmed {
-                self.ask(robotou_core::Confirm {
+                let question = robotou_core::Confirm {
                     title: t!("Enable add-on {name}?", name = title),
                     message: t!("This add-on is disabled for this profile."),
                     items: vec![title.to_string()],
                     yes: t!("Enable"),
-                    command: "addon.launch".into(),
-                    args: vec![addon.to_string(), launcher.to_string()],
-                });
+                    command: new_item.unwrap_or("addon.launch").into(),
+                    args: if new_item.is_some() {
+                        Vec::new()
+                    } else {
+                        vec![addon.to_string(), launcher.to_string()]
+                    },
+                };
+                if let Some(command) = new_item {
+                    self.ask_then(
+                        question,
+                        crate::confirm::Then::NewItem {
+                            addon: addon.to_string(),
+                            launcher: launcher.to_string(),
+                            command,
+                        },
+                    );
+                } else {
+                    self.ask(question);
+                }
                 return Ok(());
             }
             crate::addons::persist_enablement(addon, true).map_err(anyhow::Error::msg)?;
@@ -1047,6 +1073,11 @@ impl App {
         let host = Self::host_addon_launcher(addon, launcher)
             .context(t!("Add-on unavailable: {addon}", addon))?;
         self.open_modal(host);
+        // Use the open form or selected calendar slot as-is. A normal launcher
+        // refresh would reset that selection before the form could use it.
+        if let Some(command) = new_item {
+            return self.open_addon_main(&addon_id, &descriptor.id, command, &[]);
+        }
         if let Some(command) = descriptor.layout.activate_command {
             self.run_addon_panel_command(addon, &descriptor.layout.panel, command, &[]);
         }
@@ -2406,6 +2437,17 @@ impl App {
             validate(&args).map_err(anyhow::Error::msg)?;
         }
         match descriptor.target {
+            CommandTarget::NewItem { launcher } => {
+                if !args.is_empty() {
+                    bail!(t!("Not available now"));
+                }
+                self.launch_addon(
+                    addon.as_str(),
+                    launcher.as_str(),
+                    false,
+                    Some(descriptor.id),
+                )?;
+            }
             CommandTarget::Launcher {
                 launcher,
                 web_first,
@@ -2778,6 +2820,7 @@ impl App {
                 let confirmed = robotou_core::take_confirmed(&mut args);
                 self.close_focused(confirmed)?
             }
+            "pane.resize" if args.is_empty() => self.open_resize_menu()?,
             "pane.resize" => {
                 let dir = parse_direction(args.first().map(String::as_str))?;
                 self.resize_focused(dir)?;
@@ -3453,8 +3496,12 @@ impl App {
             "app.update" => self.update_command(args),
             "lsp.install_answer" => self.answer_lsp_install(&args)?,
             "problems.open" => self.open_problems(true),
-            "sync.settings" => self.run_settings_command("settings.show", vec!["sync".into()])?,
-            "sync.now" => self.sync_view.now = true,
+            "sync.settings" => {
+                let field = crate::sync_hub::setup_field(&self.focused_kind()).unwrap_or("sync");
+                self.run_settings_command("settings.show", vec![field.into()])?;
+            }
+            "sync.now" => self.sync_view.request(crate::sync_hub::Request::All),
+            "sync.retry" => self.sync_view.request(crate::sync_hub::Request::Retry),
             "sync.history" => {
                 let history = if self.sync_view.history.is_empty() {
                     t!("No sync attempts yet.")
@@ -3952,30 +3999,80 @@ impl App {
                 }
             }
             Focus::Dock(kind) => {
-                let sizes = &mut self.ws.docks;
-                match (kind, dir) {
-                    (DockKind::Files | DockKind::Git, Direction::Right) => {
-                        sizes.left_width = grow(sizes.left_width, DOCK_STEP, 10, 120)
-                    }
-                    (DockKind::Files | DockKind::Git, Direction::Left) => {
-                        sizes.left_width = grow(sizes.left_width, -DOCK_STEP, 10, 120)
-                    }
-                    (DockKind::Agent, Direction::Left) => {
-                        sizes.right_width = grow(sizes.right_width, DOCK_STEP, 10, 120)
-                    }
-                    (DockKind::Agent, Direction::Right) => {
-                        sizes.right_width = grow(sizes.right_width, -DOCK_STEP, 10, 120)
-                    }
-                    (DockKind::Terminal, Direction::Up) => {
-                        sizes.bottom_height = grow(sizes.bottom_height, DOCK_STEP, 3, 60)
-                    }
-                    (DockKind::Terminal, Direction::Down) => {
-                        sizes.bottom_height = grow(sizes.bottom_height, -DOCK_STEP, 3, 60)
-                    }
-                    _ => bail!(t!("nothing to resize in that direction")),
-                }
+                self.ws.docks = Self::resized_dock(self.ws.docks, kind, dir)?;
             }
         }
+        Ok(())
+    }
+
+    fn resized_dock(
+        mut sizes: robotou_core::DockSizes,
+        kind: DockKind,
+        dir: Direction,
+    ) -> anyhow::Result<robotou_core::DockSizes> {
+        match (kind, dir) {
+            (DockKind::Files | DockKind::Git, Direction::Right) => {
+                sizes.left_width = grow(sizes.left_width, DOCK_STEP, 10, 120)
+            }
+            (DockKind::Files | DockKind::Git, Direction::Left) => {
+                sizes.left_width = grow(sizes.left_width, -DOCK_STEP, 10, 120)
+            }
+            (DockKind::Agent, Direction::Left) => {
+                sizes.right_width = grow(sizes.right_width, DOCK_STEP, 10, 120)
+            }
+            (DockKind::Agent, Direction::Right) => {
+                sizes.right_width = grow(sizes.right_width, -DOCK_STEP, 10, 120)
+            }
+            (DockKind::Terminal, Direction::Up) => {
+                sizes.bottom_height = grow(sizes.bottom_height, DOCK_STEP, 3, 60)
+            }
+            (DockKind::Terminal, Direction::Down) => {
+                sizes.bottom_height = grow(sizes.bottom_height, -DOCK_STEP, 3, 60)
+            }
+            _ => bail!(t!("nothing to resize in that direction")),
+        }
+        Ok(sizes)
+    }
+
+    fn open_resize_menu(&mut self) -> anyhow::Result<()> {
+        use crate::context_menu::ContextMenu;
+        let mut menu = ContextMenu {
+            question: Some(t!("Resize pane")),
+            at: self
+                .pane_inner(self.focused_id())
+                .map_or((1, 1), |r| (r.x, r.y)),
+            ..Default::default()
+        };
+        for (dir, name, label) in [
+            (Direction::Left, "left", "← Left"),
+            (Direction::Right, "right", "→ Right"),
+            (Direction::Up, "up", "↑ Up"),
+            (Direction::Down, "down", "↓ Down"),
+        ] {
+            let available = match self.focus {
+                Focus::Modal => bail!(t!("a box keeps its size")),
+                Focus::Dock(kind) => Self::resized_dock(self.ws.docks, kind, dir)
+                    .is_ok_and(|sizes| sizes != self.ws.docks),
+                Focus::Center => {
+                    let tab = self.ws.active_tab();
+                    let mut layout = tab.layout.clone();
+                    layout.resize(tab.focus, dir, RESIZE_STEP) && layout != tab.layout
+                }
+            };
+            if available {
+                let command = format!("pane.resize {name}");
+                menu.keys.push(self.chord_of(&command));
+                menu.items.push(robotou_core::MenuItem {
+                    key: String::new(),
+                    label: label.into(),
+                    command: command.as_str().into(),
+                });
+            }
+        }
+        if menu.items.is_empty() {
+            bail!(t!("no split to resize that way"));
+        }
+        self.mode = Mode::Context(menu);
         Ok(())
     }
 
@@ -4020,23 +4117,28 @@ impl App {
     }
 
     fn show_keys(&mut self) {
-        let mut lines = vec![
-            robotou_core::i18n::tr("Common list shortcuts where available").to_string(),
-            robotou_core::i18n::tr(
-                "n  New     Enter  Open     Esc  Cancel     F2  Rename     Delete  Delete",
-            )
-            .to_string(),
-            robotou_core::i18n::tr(
-                "Ctrl+F  Find     F3 / Shift+F3  Next / previous match     F5  Refresh or sync",
-            )
-            .to_string(),
-            robotou_core::i18n::tr(
-                "Space  Mark     Ctrl+A  Select all     Ctrl+C  Copy     Ctrl+S  Save",
-            )
-            .to_string(),
-        ];
+        let kind = PaneKind::Placeholder("keys".into());
+        if self.focused_kind() == kind {
+            // Preserve the live filter and scroll position on a repeated shortcut.
+            return;
+        }
+        let context = crate::panes::keys::context_lines(self);
+        let mut lines = vec![t!("Global shortcuts")];
+        for (command, label) in [
+            ("goto.file", t!("Search everywhere")),
+            ("palette.open", t!("Actions")),
+            ("keys.show", t!("Shortcuts")),
+            ("sync.now", t!("Sync now")),
+        ] {
+            let chord = self.chord_of(command);
+            if !chord.is_empty() {
+                lines.push(format!("{chord:<16} {label}"));
+            }
+        }
+        lines.push(String::new());
+        lines.extend(crate::panes::keys::common_lines());
         for (topic, bindings) in self.keymap.grouped_bindings() {
-            if bindings.is_empty() {
+            if bindings.iter().all(|b| b.command.as_str() == "pane.key") {
                 continue;
             }
             if !lines.is_empty() {
@@ -4064,18 +4166,30 @@ impl App {
         lines.push(t!(
             "Mouse: click, wheel and drag work. Shift+drag selects text in most terminals."
         ));
-        let new = self.ws.alloc_pane_id();
-        let kind = PaneKind::Placeholder("keys".into());
-        self.panes.insert(
-            new,
-            make_pane(&kind, &serde_json::json!({ "lines": lines })),
-        );
-        let tab = self.ws.active_tab_mut();
-        let target = tab.focus;
-        if tab.layout.split(target, SplitDir::Right, new) {
-            tab.focus = new;
+        let existing = self
+            .ws
+            .active_tab()
+            .layout
+            .pane_ids()
+            .into_iter()
+            .find(|id| self.panes.get(id).is_some_and(|pane| pane.kind() == kind));
+        let id = existing.unwrap_or_else(|| self.ws.alloc_pane_id());
+        if existing.is_none() {
+            let tab = self.ws.active_tab_mut();
+            if !tab.layout.split(tab.focus, SplitDir::Right, id) {
+                return;
+            }
         }
-        self.focus = Focus::Center;
+        self.panes.insert(
+            id,
+            make_pane(
+                &kind,
+                &serde_json::json!({
+                    "lines": lines, "current": context
+                }),
+            ),
+        );
+        self.focus_pane(id);
     }
 }
 
@@ -4218,7 +4332,7 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("project.find", "Find a text in the project's files")
             .slash("project find")
             .args("[--regex] <text>"),
-        CommandSpec::new("project.replace", "Replace a text in the project's files")
+        CommandSpec::new("project.replace", "Replace in files")
             .slash("project replace")
             .args("[--regex] <text> --with <new text>"),
         CommandSpec::new("editor.save", "Save file").slash("editor save"),
@@ -4443,6 +4557,7 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("problems.open", "Show problems").slash("problems"),
         CommandSpec::new("sync.settings", "Automatic sync settings"),
         CommandSpec::new("sync.now", "Sync selected modules now"),
+        CommandSpec::new("sync.retry", "Retry failed sync modules"),
         CommandSpec::new("sync.history", "Sync history"),
         CommandSpec::new("messages.show", "Show the last messages").slash("messages"),
         CommandSpec::new("messages.dismiss", "Dismiss the first notification"),

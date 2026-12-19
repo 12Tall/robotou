@@ -1227,16 +1227,16 @@ impl Pane for GitPane {
     fn hints(&self) -> Vec<(String, String)> {
         let log = [
             ("Enter", "history"),
-            ("Ctrl+K", "commit"),
-            ("Alt+←/→", "log/changes"),
+            (">git.commit --prompt", "commit"),
+            (">subtab.prev|subtab.next", "log/changes"),
         ];
         let changes = [
             ("Space", "mark"),
             ("i", "stage / unstage"),
             ("Enter", "diff"),
-            ("Ctrl+K", "commit"),
+            (">git.commit --prompt", "commit"),
             ("v", "tree"),
-            ("Alt+←/→", "log/changes"),
+            (">subtab.prev|subtab.next", "log/changes"),
         ];
         let shown: &[(&str, &str)] = match self.sub {
             SubTab::Log => &log,

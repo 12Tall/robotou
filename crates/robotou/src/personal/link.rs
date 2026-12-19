@@ -15,7 +15,7 @@ fn enabled() -> Result<()> {
     Ok(())
 }
 
-fn store(root: Option<&Path>, editing: bool) -> Result<Connection> {
+pub(super) fn store(root: Option<&Path>, editing: bool) -> Result<Connection> {
     // Recheck on commit: Todo might have been disabled while editing.
     enabled()?;
     let profile = root.and_then(Path::parent).context("No local profile")?;
@@ -44,9 +44,7 @@ impl<B: Board> Planner<B> {
         let (key, mut draft) = if code == KeyCode::Char('+') {
             enabled()?;
             let date = row.and_then(|r| r.date).unwrap_or(anchor);
-            let mut text = Draft::new(String::new());
-            text.right = format!(" | {date}");
-            (None, text)
+            (None, Draft::task(date))
         } else {
             let Some(row) = row else { return Ok(false) };
             let Some(Schedule::Due(Some(key))) = row.schedule else {
@@ -61,7 +59,7 @@ impl<B: Board> Planner<B> {
                 }
                 KeyCode::Enter => {
                     enabled()?;
-                    (Some(key), Draft::new(row.draft.clone()))
+                    (Some(key), Draft::editing(row.draft.clone(), Tasks::FIELDS)?)
                 }
                 _ => return Ok(false),
             }

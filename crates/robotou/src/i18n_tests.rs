@@ -91,7 +91,7 @@ fn chrome() -> BTreeSet<String> {
     ] {
         add(scope.title());
     }
-    for (_, _, what) in crate::palette::SETTINGS {
+    for (_, _, what) in crate::palette::search::EXTRA_SETTINGS {
         add(what);
     }
     // Add-on descriptors are localization source keys even when a contribution is not currently

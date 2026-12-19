@@ -2150,6 +2150,49 @@ fn ask(command: &str, args: &[&str]) -> Vec<(String, Vec<String>)> {
 }
 
 #[test]
+fn quick_new_mail_uses_the_reader_and_keeps_drafts_and_questions() {
+    let mut pane = MailPane::reading_for_test("original".into());
+    let mut ctx = Ctx::new();
+    let open = pane.open_mut().unwrap();
+    open.confirm = Some(Confirm::Discard);
+    assert!(pane.run_command("mail.new", &[], &mut ctx));
+    assert!(pane.open_mut().unwrap().confirm.take().is_some());
+    assert!(matches!(pane.open_mut().unwrap().view, View::Read(_)));
+    assert!(pane.run_command("mail.new", &[], &mut ctx));
+    let View::Compose(c) = &mut pane.open_mut().unwrap().view else {
+        panic!("composer missing")
+    };
+    assert_eq!(c.account, 0);
+    assert!(!c.sending);
+    let first = c.id;
+    c.form.set(SUBJECT, "keep this draft");
+    pane.region = MailRegion::List;
+    assert!(pane.run_command("mail.new", &[], &mut ctx));
+    assert!(matches!(pane.region, MailRegion::Content));
+    let View::Compose(c) = &pane.open_mut().unwrap().view else {
+        panic!("lost draft")
+    };
+    assert_eq!(c.id, first);
+    assert_eq!(c.form.get(SUBJECT), "keep this draft");
+    assert!(ctx.take_requests().is_empty());
+}
+
+#[test]
+fn quick_new_mail_waits_for_unlock_and_handles_an_empty_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pane = opened(dir.path());
+    pane.lock_on_purpose();
+    assert!(pane.run_command("mail.new", &[], &mut Ctx::new()));
+    assert!(matches!(pane.state, State::Locked(_)));
+    assert_eq!(pane.go, Some(Go::New));
+    typed(&mut pane, "long passphrase");
+    press(&mut pane, KeyCode::Enter);
+    pane.settle();
+    assert!(matches!(pane.open_mut().unwrap().view, View::AddAccount(_)));
+    assert!(pane.go.is_none());
+}
+
+#[test]
 fn the_panel_says_what_the_one_mail_tab_shows() {
     let dir = tempfile::tempdir().unwrap();
     let (imap, _) = fake_imap(imap_answers);

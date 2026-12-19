@@ -14,6 +14,16 @@ A terminal workspace (TUI) for coding, AI agents and SQL, written in Rust.
 ## Available now
 
 - Workspace tabs, split panes, dock panels, mouse support and saved sessions.
+- [Search files, actions and settings](docs/usage.md#the-palette) with **Alt+N**, or actions with **Alt+A**.
+  Find actions by English or Chinese title, command ID or shortcut.
+- Right-click Mail, Calendar or Todo in the top row to start an email, event or task.
+  The same actions are available in the File menu and **Alt+A**.
+- Use **Tab / Shift+Tab** to follow the on-screen field order. In fields with suggestions,
+  **Ctrl+Space** shows matches, **↑↓** selects, **Tab** completes and **Esc** closes the list.
+- New tasks in Today and Tomorrow inherit the due date. Pick Today, Tomorrow or In a week
+  directly on tasks and new calendar events.
+- Paste a list into Todo or Calendar, one item per line. Try `09:30 Team meeting`
+  on a selected day. Review the preview and press **Ctrl+S** to save all or **Esc** to cancel.
 - Multi-file editor with syntax highlighting, find/replace, system clipboard and LSP integration.
 - Shell terminal tabs and a Git panel with log, diffs, stage/unstage, commit and push.
 - Multi-provider AI chats, context mentions and approval-gated editing, command and network tools.
@@ -22,6 +32,8 @@ A terminal workspace (TUI) for coding, AI agents and SQL, written in Rust.
 - 2FA codes (TOTP, HOTP, Steam) in an encrypted vault that is also an Ente Auth export; imports Ente's plain and encrypted exports.
 - Mail over IMAP and SMTP: several accounts in an encrypted vault, password or Microsoft/Google sign-in; read, write, reply, forward.
 - [Local mail rules](docs/usage.md#automatic-rules-for-new-inbox-mail) support batch previews and per-session opt-in for new mail.
+- Press **Alt+S** to [sync selected modules](docs/usage.md#automatic-sync-experimental) in Mail, Calendar and Todo.
+  Click **Retry failed** in the status bar to retry just the modules that failed.
 - Validated configuration editor with save/discard prompts and external-change detection; restart to apply.
 
 See [usage and configuration](docs/usage.md) and the

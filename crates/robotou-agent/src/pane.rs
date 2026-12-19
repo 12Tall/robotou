@@ -1299,9 +1299,9 @@ impl Pane for AgentPane {
         [
             ("Enter", "send"),
             ("Shift+Enter", "newline"),
-            ("Alt+T", "new chat"),
-            ("Alt+W", "close chat"),
-            ("Alt+←/→", "switch"),
+            (">subtab.new", "new chat"),
+            (">subtab.close", "close chat"),
+            (">subtab.prev|subtab.next", "switch"),
             ("PgUp", "scroll"),
         ]
         .into_iter()

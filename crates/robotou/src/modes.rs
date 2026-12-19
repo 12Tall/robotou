@@ -325,22 +325,23 @@ impl App {
             .collect()
     }
 
-    /// Commands matching `query`, best first; the active tab's (or open box's) before the others, each group
-    /// in match order.
+    /// Exact names win over fuzzy matches, then prefer actions in the active tab or box.
     pub fn palette_items(&self, query: &str) -> Vec<CommandSpec> {
         let tab = self.tab_commands();
-        let (mut ours, others): (Vec<CommandSpec>, Vec<CommandSpec>) = self
-            .registry
-            .fuzzy(query)
-            .into_iter()
-            .cloned()
-            .partition(|spec| tab.contains(&spec.id.0));
-        ours.extend(others);
-        ours
+        let mut matches = self.registry.fuzzy(query);
+        let q = query.trim();
+        matches.sort_by_cached_key(|spec| {
+            let exact = spec.id.as_str().eq_ignore_ascii_case(q)
+                || spec.title.eq_ignore_ascii_case(q)
+                || tr(&spec.title).eq_ignore_ascii_case(q);
+            (!exact, !tab.contains(&spec.id.0))
+        });
+        matches.into_iter().cloned().collect()
     }
 
     /// Keys of the host picker: type to filter, arrows to move, Enter connects, Esc closes.
     pub fn handle_host_picker_key(&mut self, key: KeyEvent) {
+        let key = robotou_core::suggest::form_key(key);
         let mut st = match std::mem::take(&mut self.mode) {
             Mode::HostPicker(state) => state,
             other => {

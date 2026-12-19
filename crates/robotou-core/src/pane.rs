@@ -867,7 +867,9 @@ pub trait Pane: std::any::Any {
     fn menu(&self) -> Vec<MenuItem> {
         Vec::new()
     }
-    /// `(key, label)` pairs for the hint line.
+    /// `(key, label)` pairs for the hint line and shortcut reference.
+    /// Use `>command` for mapped actions and `>previous|next` for a pair.
+    /// Literal keys are for interactions handled directly by the pane.
     fn hints(&self) -> Vec<(String, String)> {
         Vec::new()
     }

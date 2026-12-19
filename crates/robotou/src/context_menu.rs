@@ -208,11 +208,20 @@ impl App {
         // Show the effective binding only once. Keep local mnemonics for
         // commands that have no shortcut in this pane.
         for item in &mut items {
-            let shortcut = self.chord_of(item.command.as_str());
+            let command = item.command.as_str();
+            let tab_action = match command {
+                "term.new" | "agent.new_chat" | "browser.new_tab" => Some("subtab.new"),
+                "term.close" | "subtab.close" => Some("subtab.close"),
+                _ => None,
+            };
+            let shortcut = self.chord_of(tab_action.unwrap_or(command));
             if !shortcut.is_empty()
-                && !matches!(item.command.as_str(), "term.new" | "agent.new_chat")
+                || tab_action.is_some()
+                || matches!(command, "project.find" | "project.replace")
             {
                 item.key = shortcut;
+            } else if item.key.chars().count() > 1 && self.pane_key_overridden(&item.key) {
+                item.key.clear();
             }
         }
         self.mode = Mode::Context(ContextMenu {

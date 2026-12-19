@@ -236,6 +236,10 @@ pub enum CommandTarget {
     PanelAction {
         launcher: LauncherId,
     },
+    /// Open the launcher's main view and start an unsaved item there.
+    NewItem {
+        launcher: LauncherId,
+    },
     MainView {
         launcher: LauncherId,
         command: &'static str,
@@ -313,6 +317,14 @@ pub struct AddonDescriptor {
     pub keys: Vec<KeyContribution>,
     pub settings: Vec<SettingsContribution>,
     pub data_roots: Vec<DataRootDescriptor>,
+}
+
+impl AddonDescriptor {
+    pub fn new_item(&self, launcher: &str) -> Option<&CommandDescriptor> {
+        self.commands.iter().find(|cmd| {
+            matches!(&cmd.target, CommandTarget::NewItem { launcher: owner } if owner.as_str() == launcher)
+        })
+    }
 }
 
 /// A generic count or short status supplied by an add-on. The host does not derive its meaning.

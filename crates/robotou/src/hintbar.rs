@@ -219,10 +219,58 @@ pub fn hints(app: &App) -> (Vec<Hint>, usize) {
     (hints, keep)
 }
 
+/// Labels stay in English until the hint bar localizes them. A hint also
+/// dispatches its key on click, so only advertise actions the current layer owns.
+pub(crate) fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+    rows.iter()
+        .map(|&(key, label)| (key.into(), label.into()))
+        .collect()
+}
+
+pub(crate) fn completion_hints() -> Vec<(String, String)> {
+    pairs(&[("Tab", "complete"), ("↑↓", "choose")])
+}
+
+pub(crate) fn choice_hints() -> Vec<(String, String)> {
+    pairs(&[("Enter", "apply"), ("↑↓", "choose")])
+}
+
 /// Whether a hint's key is a word for a kind of key ("type", "drag", "top right"), translated
 /// like a label, rather than keys ("Ctrl+S", "Alt+←/→"), which stay as they are.
 pub fn is_key_word(key: &str) -> bool {
     key.len() > 2 && key.chars().all(|c| c.is_ascii_lowercase() || c == ' ')
+}
+
+/// Pane actions before learning and width limits hide less relevant hints.
+pub(crate) fn pane_hints(app: &App) -> Vec<Hint> {
+    let Some(pane) = app.panes.get(&app.focused_id()) else {
+        return Vec::new();
+    };
+    pane.hints()
+        .into_iter()
+        .filter_map(|(key, label)| {
+            let Some(command) = key.strip_prefix('>') else {
+                // Active forms get first refusal on their own editing keys.
+                if !pane.wants_esc() && app.pane_key_overridden(&key) {
+                    return None;
+                }
+                return Some(Hint::keys(key, label));
+            };
+            if let Some((prev, next)) = command.split_once('|') {
+                let left = app.chord_of(prev);
+                let right = app.chord_of(next);
+                return match (left.as_str(), right.as_str()) {
+                    ("", "") => None,
+                    ("", _) => Some(Hint::command(right, label, next)),
+                    (_, "") => Some(Hint::command(left, label, prev)),
+                    ("Alt+Left", "Alt+Right") => Some(Hint::keys("Alt+←/→", label)),
+                    _ => Some(Hint::keys(format!("{left}/{right}"), label)),
+                };
+            }
+            let chord = app.chord_of(command);
+            (!chord.is_empty()).then(|| Hint::command(chord, label, command))
+        })
+        .collect()
 }
 
 /// [`hints`] as the code writes them, in English.
@@ -233,70 +281,39 @@ pub fn english(app: &App) -> (Vec<Hint>, usize) {
         // Leaving the mode is the one hint that must not be cut.
         return (hints, 1);
     }
-    let mut hints: Vec<Hint> = app
-        .panes
-        .get(&app.focused_id())
-        .map(|pane| {
-            pane.hints()
-                .into_iter()
-                .filter_map(|(key, label)| match key.strip_prefix('>') {
-                    // The key the command is bound to, in the preset and keymap.toml.
-                    Some(command) => {
-                        let chord = app.chord_of(command);
-                        (!chord.is_empty()).then(|| Hint::command(chord, label, command))
-                    }
-                    None => Some(Hint::keys(key, label)),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut hints = pane_hints(app);
     let learning = &app.hint_learning;
     let smart = learning.mode == HintsMode::Smart;
     let known = |hint: &Hint, uses: u32| {
         smart && hint.action != HintAction::None && learning.count(&hint.id) >= uses
     };
     hints.retain(|hint| !known(hint, KNOWN));
-    let palette = match app.chord_of("palette.open") {
-        key if !key.is_empty() => key,
-        _ => "Alt+A".to_string(),
+    // A removed shortcut must disappear too. A hard-coded fallback might
+    // now trigger an entirely different command.
+    let mut global = Vec::new();
+    let bound_hint = |command: &str, label: &str| {
+        let key = app.chord_of(command);
+        (!key.is_empty()).then(|| Hint::command(key, label, command))
     };
     let esc_hint = app
         .panes
         .get(&app.focused_id())
         .filter(|p| p.wants_esc())
         .map(|p| p.esc_hint());
-    let global = if let Some(label) = esc_hint {
-        // The pane takes Esc (a full-screen program, something to
-        // cancel); robotou's shortcuts still work.
-        let mut global = vec![Hint {
+    if let Some(label) = esc_hint {
+        global.push(Hint {
             key: "Esc".into(),
             id: label.clone(),
             label,
             action: HintAction::None,
-        }];
+        });
         if app.focused_kind() == PaneKind::Terminal {
-            let leave = match app.chord_of("panel.toggle_terminal") {
-                key if !key.is_empty() => key,
-                _ => "Alt+4".to_string(),
-            };
-            global.push(Hint::command(
-                leave,
-                "terminal panel",
-                "panel.toggle_terminal",
-            ));
+            global.extend(bound_hint("panel.toggle_terminal", "terminal panel"));
         }
-        global.push(Hint::command(palette, "all actions", "palette.open"));
-        global
     } else {
-        let search = match app.chord_of("goto.file") {
-            key if !key.is_empty() => key,
-            _ => "Alt+N".to_string(),
-        };
-        vec![
-            Hint::command(search, "search", "goto.file"),
-            Hint::command(palette, "all actions", "palette.open"),
-        ]
-    };
+        global.extend(bound_hint("goto.file", "search"));
+    }
+    global.extend(bound_hint("palette.open", "all actions"));
     let global: Vec<Hint> = global
         .into_iter()
         .filter(|hint| !known(hint, KNOWN_GLOBAL))

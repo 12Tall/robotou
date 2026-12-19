@@ -16,6 +16,7 @@ const HINT_KEYS: &[u8] = b"asdfghjkl";
 const MAX_DIGITS: usize = 7;
 
 pub(super) fn popup_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+    let key = robotou_core::suggest::form_key(key);
     if p.active_tab().dropdown.is_open() {
         let action = p.active_tab_mut().dropdown.choice_key(&key);
         p.accept_choice(action);
@@ -65,7 +66,7 @@ pub(super) fn popup_paste(p: &mut BrowserPane, text: &str) -> Handled {
 }
 
 pub(super) fn handle_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
-    page_key(p, key, ctx)
+    page_key(p, robotou_core::suggest::form_key(key), ctx)
 }
 
 fn insert_text(edit: &mut LineEdit, text: &str) {
