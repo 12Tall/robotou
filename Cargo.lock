@@ -469,6 +469,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "chrono-tz"
+version = "0.10.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6139a8597ed92cf816dfb33f5dd6cf0bb93a6adc938f11039f371bc5bcd26c3"
+dependencies = [
+ "chrono",
+ "phf 0.12.1",
+]
+
+[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2462,6 +2472,15 @@ dependencies = [
 
 [[package]]
 name = "phf"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "913273894cec178f401a31ec4b656318d95473527be05c0752cc41cdc32be8b7"
+dependencies = [
+ "phf_shared 0.12.1",
+]
+
+[[package]]
+name = "phf"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "010378780309880b08997fae13be7834dba947d36393bd372f2b1556deb2a2f6"
@@ -2542,6 +2561,15 @@ name = "phf_shared"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "67eabc2ef2a60eb7faa00097bd1ffdb5bd28e62bf39990626a582201b7a754e5"
+dependencies = [
+ "siphasher",
+]
+
+[[package]]
+name = "phf_shared"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06005508882fb681fd97892ecff4b7fd0fee13ef1aa569f8695dae7ab9099981"
 dependencies = [
  "siphasher",
 ]
@@ -2954,7 +2982,7 @@ dependencies = [
 
 [[package]]
 name = "robotou"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3011,7 +3039,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-addon-api"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3021,7 +3049,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-agent"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "insta",
@@ -3039,7 +3067,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-browser"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "directories",
@@ -3057,7 +3085,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-capture"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "png",
  "windows-sys 0.61.2",
@@ -3066,7 +3094,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -3090,7 +3118,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-dap"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "robotou-core",
  "robotou-dap",
@@ -3101,7 +3129,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-editor"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "insta",
  "nucleo-matcher",
@@ -3139,7 +3167,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-files"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "ignore",
  "ratatui",
@@ -3151,7 +3179,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-git"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "insta",
@@ -3163,7 +3191,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-lsp"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3183,14 +3211,19 @@ dependencies = [
 
 [[package]]
 name = "robotou-mail"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "chrono-tz",
+ "httparse",
+ "iana-time-zone",
+ "icu_normalizer",
  "imap",
  "imap-proto",
  "mail-builder",
  "mail-parser",
+ "ring",
  "robotou-core",
  "robotou-otp",
  "rustls",
@@ -3208,9 +3241,10 @@ dependencies = [
 
 [[package]]
 name = "robotou-mail-addon"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "ratatui",
  "robotou-addon-api",
  "robotou-agent",
@@ -3223,12 +3257,13 @@ dependencies = [
  "tempfile",
  "unicode-width",
  "url",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
 [[package]]
 name = "robotou-otp"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "data-encoding",
@@ -3248,7 +3283,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-otp-addon"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "qrcode",
  "ratatui",
@@ -3265,7 +3300,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-plugin"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -3277,7 +3312,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-remote"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "directories",
  "flate2",
@@ -3300,7 +3335,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-server"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "getrandom 0.2.17",
  "interprocess",
@@ -3318,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-sql"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "robotou-core",
@@ -3330,7 +3365,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-term"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3350,7 +3385,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-usb"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "getrandom 0.2.17",
  "libc",
@@ -3363,7 +3398,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-vault"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",

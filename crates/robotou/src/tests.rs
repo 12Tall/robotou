@@ -4860,6 +4860,10 @@ struct RecordingMailPanel {
 
 #[cfg(feature = "mail")]
 impl Pane for RecordingMailPanel {
+    fn launcher_badge(&self) -> Option<u64> {
+        Some(134)
+    }
+
     fn kind(&self) -> PaneKind {
         PaneKind::MailPanel
     }
@@ -4913,6 +4917,21 @@ fn app_with_recording_mail_panel(web_opens: bool) -> (App, Arc<Mutex<Vec<String>
         }),
     );
     (app, commands)
+}
+
+#[cfg(feature = "mail")]
+#[test]
+fn launcher_badge_caps_the_full_and_compact_mail_labels() {
+    let (mut app, commands) = app_with_recording_mail_panel(false);
+    for width in [200, 80] {
+        let screen = screen_at(&mut app, width);
+        let row = screen.lines().next().unwrap();
+        assert!(row.contains("99+") && !row.contains("134"), "{row}");
+        if width == 200 {
+            assert!(row.contains("Mail 99+"), "{row}");
+        }
+    }
+    assert!(commands.lock().unwrap().is_empty());
 }
 
 #[cfg(feature = "mail")]

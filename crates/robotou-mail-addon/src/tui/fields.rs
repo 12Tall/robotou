@@ -5,6 +5,8 @@
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use robotou_mail::contacts::Snapshot;
+use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 use zeroize::Zeroizing;
 
@@ -23,6 +25,7 @@ pub struct Field {
     accepted_folder: bool,
     address: bool,
     values: Vec<Candidate>,
+    contacts: Option<Arc<Snapshot>>,
     pub suggestions: Box<SuggestionList>,
 }
 
@@ -53,6 +56,31 @@ impl Field {
         field.many_paths = true;
         field.suggestions.allow_file_marks();
         field
+    }
+
+    fn has_values(&self) -> bool {
+        self.contacts.is_some() || !self.values.is_empty()
+    }
+
+    pub fn set_contacts(&mut self, contacts: Option<Arc<Snapshot>>) {
+        if self.secret
+            || self
+                .contacts
+                .as_ref()
+                .zip(contacts.as_ref())
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            return;
+        }
+        self.address = true;
+        self.values.clear();
+        let first = self.contacts.is_none();
+        self.contacts = contacts;
+        if self.contacts.is_none() {
+            self.suggestions.close();
+        } else if self.suggestions.is_open() || (first && !self.typed_value().is_empty()) {
+            self.update_values(!first);
+        }
     }
 
     pub fn set_values(&mut self, values: impl IntoIterator<Item = String>, address: bool) {
@@ -89,7 +117,7 @@ impl Field {
     pub fn set(&mut self, text: &str) {
         self.text = Zeroizing::new(text.to_string());
         self.cursor = text.chars().count();
-        if !self.values.is_empty() {
+        if self.has_values() {
             self.refresh_values();
         }
     }
@@ -152,7 +180,7 @@ impl Field {
         }
         if self.path {
             self.refresh_path(false);
-        } else if !self.values.is_empty() {
+        } else if self.has_values() {
             self.refresh_values();
         }
     }
@@ -162,14 +190,19 @@ impl Field {
             return (0, self.len());
         }
         let chars: Vec<char> = self.text.chars().collect();
-        let start = chars[..self.cursor]
-            .iter()
-            .rposition(|c| matches!(c, ',' | ';'))
-            .map_or(0, |at| at + 1);
-        let end = chars[self.cursor..]
-            .iter()
-            .position(|c| matches!(c, ',' | ';'))
-            .map_or(chars.len(), |at| self.cursor + at);
+        let (mut start, mut end) = (0, chars.len());
+        let mut quoted = false;
+        for (i, c) in chars.iter().enumerate() {
+            match c {
+                '"' => quoted = !quoted,
+                ',' | ';' if !quoted && i < self.cursor => start = i + 1,
+                ',' | ';' if !quoted => {
+                    end = i;
+                    break;
+                }
+                _ => {}
+            }
+        }
         let start = start
             + chars[start..end]
                 .iter()
@@ -197,20 +230,38 @@ impl Field {
     }
 
     fn refresh_values(&mut self) {
-        if self.secret || self.values.is_empty() {
+        self.update_values(false);
+    }
+
+    fn update_values(&mut self, refreshing: bool) {
+        if self.secret || !self.has_values() {
             self.suggestions.close();
             return;
         }
-        self.suggestions
-            .values(&self.typed_value(), self.values.clone());
+        let typed = self.typed_value();
+        if let Some(book) = &self.contacts {
+            let candidates = book
+                .matches(&typed)
+                .take(6)
+                .map(|c| Candidate {
+                    label: super::contacts::label(c),
+                    value: c.address.clone(),
+                    folder: false,
+                })
+                .collect();
+            self.suggestions
+                .ranked_values(&typed, candidates, refreshing);
+        } else {
+            self.suggestions.values(&typed, self.values.clone());
+        }
     }
 
     /// Edits for a key; false for keys it does not take (Enter in a one-line field, Tab, …).
     pub fn key(&mut self, key: &KeyEvent) -> bool {
         self.accepted_folder = false;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let old_value = (!self.values.is_empty()).then(|| self.typed_value());
-        if !self.secret && !self.values.is_empty() {
+        let old_value = self.has_values().then(|| self.typed_value());
+        if !self.secret && self.has_values() {
             if key.code == KeyCode::Char(' ') && ctrl {
                 self.refresh_values();
                 return true;
@@ -308,7 +359,7 @@ impl Field {
         let value_changed = old_value.is_some_and(|value| value != self.typed_value());
         if edited && self.path {
             self.refresh_path(false);
-        } else if !self.values.is_empty() && (edited || value_changed) {
+        } else if self.has_values() && (edited || value_changed) {
             self.refresh_values();
         }
         true

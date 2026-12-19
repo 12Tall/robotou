@@ -1490,6 +1490,8 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
                 ("sync", "retry", Control::Toggle, "true"),
                 ("sync", "mail", Control::Toggle, "false"),
                 ("sync", "mail_minutes", Control::Number(1, 1440), "1"),
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+                ("sync", "mail_desktop", Control::Toggle, "false"),
                 ("sync", "calendar", Control::Toggle, "false"),
                 ("sync", "calendar_minutes", Control::Number(1, 1440), "5"),
                 ("sync", "todo", Control::Toggle, "false"),
@@ -1548,6 +1550,7 @@ pub fn help_of(section: &str, key: &str) -> &'static str {
         ("sync", "retry") => "Retry early after a connection failure",
         ("sync", "mail") => "Refresh unlocked mail folders",
         ("sync", "mail_minutes") => "Mail interval (minutes)",
+        ("sync","mail_desktop")=>"Desktop mail notifications",
         ("sync", "calendar") => "Outlook calendar · authorize with s → A",
         ("sync", "calendar_minutes") => "Calendar interval (minutes)",
         ("sync", "todo") => "Microsoft To Do · authorize with u → A",

@@ -59,6 +59,27 @@ fn independent_module_changes_do_not_replay_startup_or_cancel_others() {
 }
 
 #[test]
+fn live_mail_respects_startup_interval_and_both_switches() {
+    let now = Instant::now();
+    let config = Settings::read("[sync]\nenabled=true\nmail=true\nstartup=false").unwrap();
+    let mut hub = Hub::with_settings(config.clone(), now);
+    assert!(!hub.live_mail(now, false));
+    assert!(hub.live_mail(now + Duration::from_secs(60), false));
+    hub.clocks[0].finish(now, true, true);
+    assert!(hub.live_mail(now, false));
+    for master in [false, true] {
+        let mut off = config.clone();
+        off.enabled = master;
+        off.modules[0] = !master;
+        hub.configure(off, now);
+        assert!(!hub.live_mail(now, true));
+        hub.configure(config.clone(), now);
+        assert!(!hub.live_mail(now, false));
+        assert!(hub.live_mail(now, true));
+    }
+}
+
+#[test]
 fn mail_waits_for_all_replies_and_disconnect_is_not_success() {
     let (a, x) = mpsc::channel();
     let (b, y) = mpsc::channel();

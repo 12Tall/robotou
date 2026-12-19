@@ -21,6 +21,7 @@
 - SQLite 工作区：连接默认只读，支持 SQL 编辑、结构浏览和有上限的结果。
 - 两步验证码（TOTP、HOTP、Steam），保存在加密保险库中，该保险库同时也是 Ente Auth 导出文件；可导入 Ente 的明文和加密导出。
 - 通过 IMAP 和 SMTP 收发邮件：多个账户保存在加密保险库中，支持密码或 Microsoft/Google 登录；阅读、撰写、回复、转发。
+- [本地邮件分类与规则](docs/usage.md#automatic-rules-for-new-inbox-mail)支持批量试跑。每条自动规则都需单独确认，仅在本次解锁期间生效。
 - 带校验的配置编辑器：保存/放弃提示，检测外部修改；重启后生效。
 
 参见[用法与配置](docs/usage.md)和

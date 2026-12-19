@@ -569,6 +569,36 @@ fn launcher_style(open: bool, enabled: bool) -> Style {
     }
 }
 
+/// Prefer the main view to the panel, without summing mirrored views.
+fn launcher_count(
+    app: &App,
+    addon: &str,
+    launcher: &robotou_addon_api::LauncherDescriptor,
+) -> String {
+    let mut count = None;
+    for pane in app.panes.values() {
+        if let robotou_core::PaneKind::Addon { addon: id, view } =
+            crate::addons::canonical_kind(pane.kind())
+        {
+            if id.as_str() != addon {
+                continue;
+            }
+            if view == launcher.layout.main {
+                count = pane.launcher_badge();
+                break;
+            }
+            if view == launcher.layout.panel {
+                count = pane.launcher_badge();
+            }
+        }
+    }
+    match count {
+        Some(n @ 1..=99) => format!(" {n}"),
+        Some(100..) => " 99+".into(),
+        _ => String::new(),
+    }
+}
+
 /// Draws the tab bar and returns the rectangle of every tab label and dock toggle.
 fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> {
     let mut tabs = Vec::new();
@@ -600,8 +630,13 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
                 continue;
             }
             let open = app.addon_launcher_open(descriptor.id.as_str(), launcher.id.as_str());
+            let count = if enabled {
+                launcher_count(app, descriptor.id.as_str(), &launcher)
+            } else {
+                String::new()
+            };
             tabs.push((
-                format!(" {} {} ", descriptor.icon, tr(launcher.title)),
+                format!(" {} {}{count} ", descriptor.icon, tr(launcher.title)),
                 launcher_style(open, enabled),
                 Some(Hit::AddonLauncher {
                     addon: descriptor.id.to_string(),
@@ -709,7 +744,11 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
                     })
                     .map(|descriptor| descriptor.icon)
                 {
-                    tabs[at].0 = format!(" {icon} ");
+                    let count = crate::addons::launcher(addon, launcher)
+                        .filter(|_| crate::addons::is_enabled(addon))
+                        .map(|l| launcher_count(app, addon, &l))
+                        .unwrap_or_default();
+                    tabs[at].0 = format!(" {icon}{count} ");
                 }
             }
             _ => {}

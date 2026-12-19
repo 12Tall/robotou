@@ -884,6 +884,15 @@ pub trait Pane: std::any::Any {
     ) -> Vec<std::sync::mpsc::Receiver<bool>> {
         Vec::new()
     }
+    /// Exact count for this pane's launcher. Unknown or private state has no badge.
+    /// Multiple views of the same data report the same total.
+    fn launcher_badge(&self) -> Option<u64> {
+        None
+    }
+    /// Permit live updates only for the active workspace's chosen refresh owner.
+    fn set_live_refresh(&mut self, _enabled: bool) {}
+    /// Enable generic desktop alerts only for the active live-update owner.
+    fn set_desktop_notifications(&mut self, _enabled: bool) {}
     /// Periodic update; returns true when the pane needs a redraw.
     fn tick(&mut self) -> bool {
         false

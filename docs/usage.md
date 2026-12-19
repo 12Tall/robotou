@@ -2062,19 +2062,50 @@ open a message. Summary rows show sender, localized date, subject, flags, thread
 stays sandboxed and loads remote images by default; **Hide remote images** disables them for the
 current message.
 
+Scroll toward the end of a folder, or use Page Down or End in the message list, to load
+50 older messages at a time. **Load older** also works without scrolling. If a request fails,
+choose **Retry loading older mail**. Conversations can span pages. Loading more keeps your
+place, checked messages and draft. New rows are unchecked, even in a previously checked thread.
+
+A batch holds up to 500 messages. **Next batch** replaces the list and clears its checkboxes.
+**Newer** goes back one page from the start of that batch. **Refresh folder** returns to the
+newest mail. If a burst of arrivals would leave a gap or exceed the batch limit, Web Mail asks
+you to refresh. Search and filters keep their own result limits. Export up to 200 messages at once.
+
+The terminal and Web Mail share an encrypted address book for each account in a
+`.contacts` file beside the mail vault. Type part of a name or address in **To**, **Cc**
+or **Bcc**. Use Up/Down and Enter or click a match. Escape closes the suggestions.
+Only the current recipient is replaced. Check the full address, especially for matches
+marked **From headers**. A sender can choose any display name.
+
+Learning is on by default. It uses From, Reply-To, To and Cc from synchronized or
+opened messages outside junk, trash and draft folders, plus To and Cc after SMTP
+acceptance. It skips Bcc and message bodies. Locking clears the suggestions.
+Press **K** in the terminal message list or choose **Compose → Contacts** in Web Mail to pause learning,
+save a name, pin, block or forget an address. Blocking hides suggestions without
+filtering incoming mail. Clearing learned addresses keeps saved, pinned and blocked
+entries. Forgotten addresses stay suppressed until saved manually. Each account holds
+up to 10,000 learned contacts and 10,000 protected entries.
+
+Choose **Signature** beside the sending account, then **Save and insert** to add plain
+text at the body cursor. Each account's signature is encrypted locally in a separate
+`.signatures` file beside the mail vault. Save a blank signature to clear the preference.
+Inserted text remains part of the draft if you change accounts. Review it before sending.
+Opening a draft, replying or sending never silently appends a signature.
+
 Below desktop width the account tree becomes a drawer. At phone-like widths, or when height is too
 small, the **Accounts / Messages / Message / Mail Agent** navigation shows one usable region at a
 time and preserves the composer and Agent input while resizing. The reader/Agent divider supports
 dragging and the **Layout** menu (Reader larger, Equal split, Agent larger); when focused,
 its arrow keys also adjust the split. Skip links and native buttons expose every region to keyboard
-navigation. Up/Down/Home/End move through message rows. In the composer, Ctrl/Cmd+Enter sends,
+navigation. Up/Down/Home/End move through message rows. In the composer, Ctrl/Cmd+Enter queues a message,
 Ctrl/Cmd+S saves, and Escape focuses **Discard**; IME composition does not trigger submission.
 
 A dirty Web composer must be explicitly discarded before a folder, message or Agent draft replaces
-it, and refreshing or closing the page asks the browser to protect unsaved input. Draft autosave and
-**Save Draft** write to the mailbox Drafts folder; robotou does not claim a separate local encrypted
-Web-draft recovery store. After a lock, only a mailbox draft whose save was confirmed can be
-reopened, and the latest unconfirmed edits may be lost. A sent/moved/deleted/approved request whose
+it. The browser also warns before a reload or close. **Save Draft** and the regular online
+autosave write to mailbox Drafts. **Save locally** makes an encrypted recovery copy.
+After a lock or interruption, check **Offline mail → Local drafts** and mailbox Drafts.
+Changes made after the last successful save can be lost. A sent/moved/deleted/approved request whose
 response is lost or receives an unproven server failure is shown as **result unknown** and is never
 automatically replayed; check the mailbox before acknowledging that it may be submitted again.
 Background refresh, Agent output and programmatic scrolling do not extend the shared idle timer.
@@ -2153,10 +2184,24 @@ In the mail pane:
 | `f` | Forward |
 | `d` | Delete, after `y`: to the trash, or for good when already there |
 | `m` | Move to another folder, after `y` |
+| `J`, `H` | Preview Spam or Not spam from the list or reader. Press `y` to confirm |
+| `F`, then `J` | Select an existing folder and confirm its use as Junk for this account |
+| `U` in the reader | Preview a mailto unsubscribe draft |
 | `u` | Read / unread |
 | `s` | Star |
 | `g` | Refresh |
-| `M` | Show 50 more |
+| `M` | Load or retry up to 50 older messages in the current folder |
+| `/` | Search the live folder on the server |
+| `O` | From the list, open read-only offline mail for this account |
+| `P` | While reading, keep this message including attachments offline |
+| `U` | From the list, open local recovery drafts for this account |
+| `F3` | While composing, open templates for the sending account |
+| `F4` | While composing, save a local recovery copy |
+| `F7` | While composing, preview and confirm a scheduled time |
+| `F8` | While composing, confirm immediate sending with `y` |
+| `z` | Cancel a queued message in the composer or Outbox |
+| `B` | From the list, open Outbox for this account |
+| `N` | From the list, edit desktop quiet hours |
 | `F` | Show another folder |
 | Tab, Shift+Tab | Next, previous account |
 
@@ -2169,6 +2214,399 @@ original account, folder, UIDVALIDITY and UID even if the list switches accounts
 the account and does nothing if that account has disappeared. Successful messages lose their marks,
 failures keep them, and the result says how many were and were not done. With no marks every existing
 action still targets the selected message.
+
+**History (terminal).** Use Down, Page Down, End, the wheel or the scrollbar
+near the bottom to request the next page. Each request starts below the last
+UID, not at the newest message. Gaps in UIDs and a removed boundary message
+are supported. Reading a page does not mark messages read. The server must
+supply UIDVALIDITY; a reset discards the old cursor. A failed page waits for
+`M` to retry. This does not expand search results, Web lists or the offline cache.
+
+**Shared account connection.** In one robotou process, the panel, reader,
+Web and Mail Agent share one worker for the same vault path, unlock generation
+and account settings. Each client receives its own replies. Closing a client
+or locking the vault cancels its queued work before dispatch, not operations
+already sent. Separate robotou processes are not coordinated by this worker.
+
+**Background refresh.** After the first page, the account worker can check
+just the current page's UIDs, sizes and flags. It fetches headers and previews
+for new or changed rows, not unchanged messages. A different folder, reset
+UIDVALIDITY or unreliable response forces a fresh list. Manual `g` always
+requests a fresh list.
+
+**Live Inbox.** In Settings → Automatic sync enable both automatic sync and
+Mail. The active workspace uses one signed-in IMAP connection per account.
+Terminal and Web Mail share the same Inbox counts. The Web account tree
+receives updates through its authenticated event stream, including while you
+compose a message. Background events do not extend the vault idle timer.
+
+- **IDLE** checks the newest 50 Inbox messages after a server change.
+  A command interrupts the wait. **Reconnecting to Inbox…** indicates a
+  broken connection. The worker retries after about four seconds, then
+  increases the delay to about a minute. Authentication failures wait for
+  scheduled checks or user actions. Locking the vault, leaving the active
+  workspace or disabling automatic sync stops the watch and its retries.
+- **Scheduled checks** indicates a server without usable IDLE. Scheduled
+  Inbox checks continue during searches and editing. At most once per
+  minute, a scheduled check can also check one other folder in rotation
+  among the first 128 listed mail folders outside Inbox. Counts reflect
+  the last successful check. Without a `[sync]` section, the legacy timer
+  remains available.
+- The Mail tab and Web account badges count each Inbox once. Other folders
+  show their own counts. A partial page uses `STATUS UNSEEN` only if the
+  mailbox generation and size match. A complete page can use the returned
+  flags. An unknown count hides the aggregate badge until it is known.
+- With offline caching enabled, updated pages, their highest observed UID
+  and last checked count are saved in the encrypted catalog even when the
+  terminal is not drawing. A new unlock starts with a silent baseline.
+- A terminal notification reports only the number of newly observed unread
+  messages. Each account starts silently on unlock and after a UIDVALIDITY
+  reset. Loading older pages or marking old mail unread doesn't notify.
+  A large burst may exceed the checked page; notifications are not a delivery
+  log. A push won't replace search results. When the refreshed page overlaps
+  the loaded list, older pages and the selected UID are retained. If the
+  pages no longer overlap, loading restarts at the newest page to avoid gaps.
+- The Mail launcher and Web tab show the total unread count across inboxes.
+  They show `99+` above 99 and hide the count on lock or when a count is
+  unknown. The terminal Mail title and individual inboxes show exact counts.
+- **Desktop mail notifications** are off by default. Under **Settings →
+  Automatic sync**, enable automatic sync, Mail and desktop mail notifications.
+  Alerts say “New mail received” and omit message and account details.
+  Windows sharing an unlocked vault in one process send at most one desktop
+  alert per ten seconds. The first sync after unlocking is silent.
+- Press `N` in the terminal Mail list to set quiet hours in local time.
+  Enter a range such as `22:00-07:00` and press Enter. Save an empty field to
+  turn quiet hours off. The range is encrypted beside the mail vault.
+  Terminal alerts and unread counts remain available during quiet hours.
+- Linux uses `/usr/bin/notify-send`, Windows uses a temporary notification
+  area icon, and macOS uses `/usr/bin/osascript`. Where supported on Linux
+  and Windows, clicking opens terminal Mail without reading a message.
+  Over SSH or if delivery fails, robotou keeps terminal alerts. Locking
+  cancels pending actions and requests dismissal where supported. The OS
+  may retain a notification or silently suppress it.
+
+**Offline mail.** Open **Offline mail** in Web Mail or press `O` in the terminal
+message list and confirm with `y` to enable caching for this account. Both views
+share the same local cache. After unlocking, a recent snapshot can appear while
+the live list refreshes. Cached rows show the last sync time and can be stale.
+Offline reading leaves server flags unchanged and never queues actions.
+
+- With caching enabled, synchronized pages and text from opened messages are
+  saved automatically. For a complete message, choose **Keep offline** in the
+  live reader or press `P` in the terminal. Refresh the folder first if the
+  message is missing from the cache. Complete messages can be up to 12 MiB
+  each, including MIME encoding. Cached attachment downloads create ordinary
+  files outside the encrypted cache. In the terminal, choose `1`–`9` and a new path.
+- Search cached mail in Web Mail or press `/` in the terminal. Use `Tab` to
+  cycle between this account, its current folder and all cached accounts.
+  Web Mail also lets you choose a specific cached folder. Use `!`, `*` and
+  `@` to filter unread, starred and attachment-bearing messages.
+- Results show 50 matches per page, newest first. Use `[` and `]` or the
+  previous and next buttons. If a refresh changes the cache between pages,
+  press `g` or choose **Reload** to restart with the same filters.
+- Searches cover cached subjects, senders, previews and downloaded text,
+  including recipients saved with that text. The counts show cached headers,
+  last known totals for those folders and available text bodies. A preview
+  can match even if the full body is missing. Attachment contents and
+  server-only mail are outside this search.
+- The index shares the encrypted catalog. Old caches are searchable before
+  their next update. If space runs short, the app drops index data before
+  evicting messages and checks the remaining text directly.
+- The cache holds up to 200 rows per folder across 12 recent folders.
+  The text limit is 256 KiB per body. The encrypted catalog uses a 4 MiB
+  serialized budget. The profile reserves 6 MiB for the sealed catalog
+  within a 512 MiB total cache budget. Old copies can be evicted.
+- **Clear cache** or `D` then `y` clears this account's snapshots and disables
+  caching. Contacts and local drafts are separate. The disposable `.offline`
+  catalog and `.offline.parts` files sit beside the vault.
+
+**Templates.** In the composer, choose **Templates** or press `F3`.
+Save the subject and body under a new name. Templates are encrypted per
+account. They contain no address fields or attachments. Review any quoted
+text before saving. Web Mail omits an unchanged signature it inserted.
+
+Select a template to preview it. **Append** (`a`) keeps an existing subject
+and adds the text at the end. **Replace** (`r`) replaces the subject and body.
+Both leave recipients and attachments alone. The only substitutions are
+`{{name}}` for the first To recipient’s display name and `{{date}}` for the
+local date in YYYY-MM-DD format. A missing name stays visible as `{{name}}`.
+
+**Local categories.** Open a message and press `C` in the terminal. In Web
+Mail expand **Local categories** below the message headers. Once Mail has
+a suggestion or a label, that line shows the category instead.
+
+Try labeling an invoice **Finance** and a booking confirmation **Travel**.
+After examples in at least two categories, open a different message. Mail
+suggests at most one category and shows the words or sender that helped.
+It leaves uncertain messages for you to classify. Add representative examples
+in each category to improve the suggestions.
+
+| Task | Terminal | Web Mail |
+| --- | --- | --- |
+| Create a category and label the message | `n`, enter a name, Enter | **New category** → **Label this message** |
+| Confirm a suggestion or correct a label | ↑ or ↓, Enter | Choose the correct category button |
+| Remove the current training example | `u` | **Forget this label** |
+| Clear all examples for this account | `x`, then `y` | **Clear training** and confirm |
+
+Only your explicit labels train the local model. Each message has one
+label. Changing it replaces the old example. Byte-identical copies in this
+account count once. Categories disappear when their last example is removed.
+Clearing training keeps saved preview rules. Spam actions do not train this model.
+
+**Preview rules.** In local categories, press `r` or use **Rule preview for
+this message**. For example, choose **Category**, enter **Finance** and
+select **Would star**. In the terminal use Tab to switch fields and the
+arrow keys to change options. Press Enter or click **Test rule**.
+
+Each rule can have up to eight conditions. For example, combine **Category**
+equal to **Finance** with **Has an attachment**. **Match all conditions**
+requires both. **Match any condition** accepts either. If missing data
+could change the result, the preview shows **Insufficient data**.
+
+| Task | Terminal | Web Mail |
+| --- | --- | --- |
+| Add or remove a condition | F3 or F4 in the editor | **Add condition** or **Remove condition** |
+| Switch between all and any | F5 | Choose the matching mode |
+| Save a tested rule locally | `s` | **Save preview only** |
+| Edit a saved rule | `p`, select a rule, Enter | **Edit rule** |
+| Pause or resume a preview | Space on the selected rule | **Pause preview** or **Resume preview** |
+| Reorder or remove a rule | `m` or `d` | **Move earlier** or **Remove preview** |
+
+Rules run in display order. **Stop on match** skips later previews.
+Paused rules have no effect. Editing a rule keeps its position and pause
+state. Test the new version, then press `s` or click **Replace preview**
+to save it. A preview never changes flags, moves messages, creates folders
+or sends mail. Folder names in move previews are hypothetical.
+
+Your label takes precedence over any suggestion. Category and folder use
+exact matches. Addresses, subject, list ID and body use literal substring
+matches. Comparisons ignore case. Attachment checks use the reader’s MIME
+attachment list. Size compares the full message in bytes, including headers
+and encoded attachments. An exact size meets neither strict inequality.
+
+Read, starred and replied conditions use the last flags observed for that
+message in the current account and folder. Missing flags stay unknown. A
+batch captures the flags at selection time. To refresh them, reload the
+message list, remove the message from the batch and add it again.
+
+**Evaluate suggestions.** Press `e` in local categories or click **Evaluate
+and preview batch**. You can do this with an empty test batch. Mail hides
+one label at a time and predicts it from the remaining examples. It skips
+categories with only one example and needs at least two categories.
+
+- **Suggestion accuracy** is the share of suggestions that matched your labels.
+- **Suggestion coverage** is the share of eligible examples that got a suggestion.
+- A dash means the denominator is zero. Check the counts for each category.
+  A few examples can give a misleading estimate of performance on new mail.
+
+**Try several messages.** Open each message and press `C`, then `b`, or
+choose **Add to test batch** in Web Mail. Select up to 20 messages per
+account. Press `e` or click **Evaluate and preview batch** to see the
+category, each rule’s decision and the match totals. Use ↑ and ↓ to scroll
+in the terminal. The preview uses the latest saved rules and your current
+labels. Adding messages to the batch does not train the model.
+
+To compare an unsaved change, select messages first, then test a new or
+edited rule. Press `e` or click **Compare on test batch**. The arrow shows
+the saved result followed by the proposed result, including changes to
+later rules. A dash on the left indicates a new rule. In the terminal,
+Esc returns to the tested rule so you can save, adjust or discard it.
+
+Press `b` again to remove a message or `B` to clear the batch. Web Mail has
+**Remove from test batch** and **Clear test batch**. Selected fields stay
+encrypted in memory for this unlocked session. Identical copies in the
+same folder count once. Copies in different folders can test folder rules
+separately while sharing a label. The report never fetches or changes mail.
+
+The per-account multinomial naive Bayes model uses sender address and
+domain, subject and the first eligible text body. It uses words and individual
+or paired CJK characters. The body must fit within 16 KiB. Mail stores
+hashed features, message fingerprints, labels and preview rules encrypted
+alongside the vault. Each account supports 24 categories, 1,024 examples
+and 24 saved previews. There is no background mailbox scan.
+
+### Automatic rules for new Inbox mail
+
+All rules start off. Test a rule and save its preview first. Enabling it
+can change real mail, including messages classified by a suggestion.
+Check the account, conditions and destination before you confirm.
+
+| Task | Terminal | Web Mail |
+| --- | --- | --- |
+| Enable one rule | Open a message, press `C`, `p`, select it, press `a`, then `y` | **Local categories → Enable for new mail**, then confirm |
+| Turn off one rule | Select the enabled rule and press `a` | **Turn off rule** |
+| Stop all rules for the account | `A` in the category or rule list | **Stop all automatic rules** |
+| Check recent results | `h` in the rule list | **Recent rule activity → Refresh activity** |
+
+Enabling or disabling a rule resets the starting point. The next Inbox
+sync establishes a baseline and leaves the existing mail alone. Later
+syncs consider up to the ten newest arrivals on the page, at most 1 MiB
+each. Unseen arrivals outside that window and larger messages are skipped.
+Mail uses a read-only fetch for the complete message and checks its UID
+and folder generation. History, searches and other folders never run rules.
+
+Only enabled rules run, in display order. The preview includes all saved
+rules, so a preview-only rule with **Stop on match** cannot block an enabled
+rule during a live sync. Matching uses the original message and flags.
+A rule can add a star, mark read or unread, or move to an existing folder.
+A move ends processing. Enter the exact displayed folder name. Mail requires
+a unique destination and native IMAP MOVE support. It refuses Inbox and
+folders identified as Junk, Trash, Drafts or Sent. It remembers the last
+256 move attempts by message content to prevent repeated moves of copies.
+
+The account worker shares one set of permissions across its clients.
+Locking, ending the account session, changing the Inbox UID validity,
+editing rules or changing training turns automatic processing off. Stopping
+does not undo a command already sent. No permissions are restored at restart.
+
+The encrypted profile keeps the last 32 action results with time, mailbox
+generation, UID, rule version, position and action. Mail records an unknown
+result before sending a command. A failure, uncertain result or unavailable
+move destination stops automatic processing. Check the mailbox before
+enabling again. Mail never retries an uncertain action automatically.
+
+| Capability | Availability |
+| --- | --- |
+| Local classification, training and preview | Available with the account unlocked and a readable message |
+| Automatic actions | Explicit per-rule consent in this session only |
+| Move without native server support | Skipped, with no copy or delete fallback |
+| Uncertain delivery or rule outcome | Check the server before taking further action |
+| Automatic forwarding and server-side Sieve | Unavailable |
+| OpenPGP and S/MIME message signing or encryption | Unavailable |
+
+### Other mail actions
+
+**Spam and Not spam.** Select messages in one account and folder, or open a
+message. Check the destination before confirming. Spam moves mail to Junk.
+Not spam returns mail from Junk to Inbox. Mail prefers a unique server
+Junk designation. If it is missing or ambiguous, choose the folder yourself.
+In Web Mail open that folder, then choose **Folder actions → Set Junk folder**.
+The mapping is encrypted separately for each account. No folder is created.
+
+Mail updates `$Junk` and `$NotJunk` where supported. A server can refuse
+keywords and still move messages. This does not guarantee classifier training.
+Mail requires MOVE or UIDPLUS to avoid expunging unrelated messages. If a
+reply is lost, check both folders before acting again. Mail Agent can propose
+a move with spam handling and waits for approval.
+
+**Unsubscribe by email.** Open a message and press `U` in the reader, or
+choose **Unsubscribe by email** in Web Mail. Check the mailto recipient.
+Use the arrows in the terminal to review alternatives. Confirm to open an
+editable draft. Review and send it separately through the normal outbox.
+Sending reveals your email address to the recipient. Spam actions never
+request an unsubscribe. Opening the message never activates a list link.
+
+Mail accepts one recipient per alternative and only subject and body fields.
+Unsupported links and unsafe fields are skipped. Mail remembers up to 256
+recent draft requests in encrypted storage and warns on repeat requests.
+A draft request does not prove delivery or removal from the list.
+
+**One-click unsubscribe.** Without [trusted provider evidence](mail-unsubscribe.md),
+use the email draft when available or manage subscriptions on the official site.
+Mail does not verify DKIM itself. A message claiming `dkim=pass` cannot enable HTTPS.
+
+Press `U` in the reader. If Mail also offers a draft, press `h` to review HTTPS.
+Use Page Up and Page Down to read long details on a small terminal.
+In Web Mail choose **One-click unsubscribe**. Check the account and host.
+Press `y` or choose **Send HTTPS request** to send once. Use Esc to cancel.
+The request can identify your subscription to that host.
+
+An accepted request does not guarantee removal. If the result is unknown,
+check with the list. Mail never retries automatically or follows redirects.
+
+**Calendar invitations.** Open the message and press `I` in the terminal.
+Web Mail shows the invitation above the message. Opening it never answers,
+adds an event, starts an alarm or follows a calendar link. All-day end dates
+are exclusive. An event ending on Friday includes Thursday as its last day.
+
+Check the organizer and whether your answer covers the entire series or
+only the occurrence shown. Choose the sending account and your attendee
+address. Only confirm an alias if that address belongs to you. The organizer
+will see both the selected account and the attendee address.
+
+| Terminal | Web Mail |
+| --- | --- |
+| `Tab` and `]` | Choose **Reply from** and **Attendee** |
+| `b` if the addresses differ | **Use this attendee as my alias** |
+| `a`, `t` or `d` | **Accept invitation**, **Tentative** or **Decline invitation** |
+| `y` after reviewing, Esc to cancel | **Queue response** or **Cancel** |
+
+The reply goes only to the organizer via the selected account's outbox.
+Use the normal undo window to cancel. Check the outbox for delivery and
+Sent-copy status. If delivery is uncertain, check Sent and the organizer
+before taking further action. Mail never automatically resends the response.
+
+Reopen the invitation to see the last response or explicitly choose a new one.
+For [unsupported invitations](mail-invitations.md), export the original
+message with `v` or **Export** and open it in a trusted calendar client.
+
+**Undo send.** **Send** or Ctrl+Enter starts a 10-second undo window by
+default. In the terminal press `z`. In Web Mail choose **Undo send** or
+press Ctrl/Cmd+Z during the countdown. Cancellation returns you to an
+editable draft. **Send now** (`F8`) asks before skipping the delay.
+Once sending starts, cancellation is unavailable.
+
+Open **Offline mail → Outbox** or press `B` in the terminal list. Set the
+delay for this account to 0–30 seconds (`t` in the terminal). A zero delay
+permits immediate dispatch. Mail Agent shows the delay before approval.
+Use Outbox to cancel an approved message while it waits.
+
+Before the timer starts, robotou encrypts the exact message, envelope and
+attachment contents. Changes to source files cannot change a queued message.
+The outbox holds up to 128 entries and 80 MiB of encrypted data per profile.
+Each submission allows up to 2 MiB of body text and 12 MiB of attachments.
+If the record cannot be saved, sending stops. Delete old canceled or
+rejected entries to free space.
+
+Closing the Web window leaves the timer running while robotou stays open
+and unlocked. A lock or restart interrupts waiting jobs. Review them in
+Outbox and use **Recover as new** (Enter in the terminal) to edit.
+If dispatch started and the result is unknown, check Sent before sending
+again. Robotou never automatically retries. A failed or unconfirmed Sent
+copy is reported separately from accepted delivery.
+
+**Scheduled mail.** Choose **Schedule** in Web Mail or press `F7` in the
+terminal. Enter a local date and time and an IANA zone. In the terminal,
+type `YYYY-MM-DD HH:MM Asia/Tokyo` and press Enter. The zone is optional.
+Check the displayed date and UTC offset before confirming with `y`.
+If the clock repeats a minute, choose occurrence `1` or `2` to confirm.
+A skipped minute cannot be scheduled. Changing time zones later leaves the
+confirmed instant unchanged.
+
+Mail sends automatically only while robotou is running, Mail is enabled
+and the vault is unlocked. It installs no background service and never
+wakes the computer. If you miss the time, the message stays encrypted.
+On unlock, open **Outbox** to review. A clock jump, sleep, busy worker
+or connection failure can also require review. Check **Sent** first if
+delivery is unknown. Mail never retries an uncertain send automatically.
+
+| Outbox key | Action |
+| --- | --- |
+| `s` | Confirm sending now without an undo period |
+| `r` | Choose and confirm another time |
+| `z` | Cancel the schedule |
+| Enter | Cancel the schedule and edit a new draft that requires fresh approval |
+| `e` | Export mail with a missing or changed sender to a new plaintext `.eml` file |
+| `F2` | Switch the schedule and Outbox labels between Japanese and the host language |
+
+Web Mail offers the same actions and a **日本語** button. If every account
+has been removed, use `B` in the unlocked terminal to export or cancel.
+The export omits Bcc addresses. Export before canceling.
+
+**Local draft recovery.** Both editors periodically save changes on this
+device. Choose **Save locally** or press `F4` before locking. Check the local
+save status. Each recovery copy includes To, Cc, Bcc, the message and attachment
+contents. The encrypted `.recovery` archive accepts up to 64 drafts per profile,
+48 MiB sealed in total, 2 MiB of body text and 12 MiB of attachments per draft.
+A failed write leaves the last completed revision available.
+
+Open **Offline mail → Local drafts** or press `U` in the terminal message list.
+Recovering creates a new unsent message. Check mailbox Drafts and Sent before
+sending or saving again. In Web Mail a recovered draft stays local until you
+choose **Save Draft** or **Send**. Acknowledged submission or explicit discard
+removes the matching recovery copy. A stale editor cannot overwrite a newer
+local revision. Keep a separate backup before moving the profile or changing
+vault keys. File sizes and write times remain visible.
 
 Each list row includes sender, date, subject and a real preview extracted from a bounded read-only
 prefix of the message body. Preview fetching uses IMAP `BODY.PEEK`, does not mark the message read,
@@ -2195,7 +2633,7 @@ only marked files, not an unmarked highlighted row. A file is added only once an
 be marked. Paste follows the active region: with Mail Agent focused it changes Agent input, not a
 composer or reader behind it. Agent mutation previews are prepared outside the shared vault lock;
 each mutation still waits for a fresh explicit approval and is never replayed automatically.
-`Ctrl+S` saves the current draft to the account's Drafts mailbox; `Ctrl+Enter` sends it.
+`Ctrl+S` saves the current draft to the account's Drafts mailbox. `Ctrl+Enter` queues it for sending.
 Esc asks before discarding. A sent message is kept in the Sent folder, except with Gmail and Outlook, whose servers
 keep it themselves. Bcc addresses are not written into the message.
 
@@ -2328,9 +2766,11 @@ todo_minutes = 5
   retries the first retry waits the full interval. No system service is
   installed. A detached resident robotou is still running; quit it to stop.
 - **Mail** uses the existing IMAP workers and their low-priority queue. It
-  refreshes the first page of each current folder (inbox for panel-only mail),
-  not an archive mirror. Locked accounts and busy views (compose, confirmation,
-  account changes or searches) wait. No scheduled sending or deleting.
+  checks the first page of each current folder and, with live updates on,
+  the Inbox. The timer waits during composition, confirmations, account changes
+  and searches. IDLE can still report Inbox changes while writing or searching.
+  Locking stops live updates. No scheduled sending or deleting.
+mail_desktop = false # optional on Linux, Windows and macOS
 - **Calendar / To Do**: enable the relevant add-on. Create or unlock the
   shared Mail or 2FA vault. In Calendar press **s**, or in Todo press **u**
   (**s** still sorts). Select **A Auto** to configure the current module.

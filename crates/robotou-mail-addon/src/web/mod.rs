@@ -18,6 +18,8 @@
 
 #![allow(dead_code)]
 
+mod local;
+
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -30,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use robotou_core::i18n::{current as current_language, Lang};
 use robotou_mail::compose::{AttachmentData, Draft};
-use robotou_mail::message::{diff_new_unread, SearchFilter};
+use robotou_mail::message::SearchFilter;
 use robotou_mail::oauth::random_text;
 use robotou_mail::{group_threads, page};
 use robotou_otp::Keyring;
@@ -412,7 +414,8 @@ pub struct MailWebState {
     active_folder: String,
     selected_uid: Option<u32>,
     selected_subject: Option<String>,
-    known_uids: HashMap<(String, String), HashSet<u32>>,
+    // UIDVALIDITY and highest observed UID, independent of the visible page.
+    known_uids: HashMap<(String, String), (u32, u32)>,
     unread_counts: HashMap<(String, String), u32>,
     agent_events: Vec<(u64, MailAgentEvent)>,
     next_event_seq: u64,
@@ -706,7 +709,14 @@ impl MailWebServer {
         };
         let active_conns = Arc::new(AtomicUsize::new(0));
 
+        let locals = {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let backend = guard.backend.lock().unwrap_or_else(|e| e.into_inner());
+            backend.local_handles()
+        };
         let ctx = Arc::new(ServerContext {
+            one_click: Mutex::default(),
+            locals,
             port: addr.port(),
             expected_host: format!("127.0.0.1:{}", addr.port()),
             expected_origin: format!("http://127.0.0.1:{}", addr.port()),
@@ -845,6 +855,8 @@ impl Drop for MailWebServer {
 }
 
 struct ServerContext {
+    one_click: Mutex<Vec<robotou_mail::unsubscribe::Ticket>>,
+    locals: Vec<std::sync::Weak<robotou_mail::offline::Local>>,
     port: u16,
     expected_host: String,
     expected_origin: String,
@@ -868,6 +880,14 @@ impl Drop for ConnGuard {
 
 fn accept_loop(listener: TcpListener, ctx: Arc<ServerContext>, shutdown: Arc<AtomicBool>) {
     while !shutdown.load(Ordering::SeqCst) {
+        // Release private URL targets on expiry or lock even if no more messages are opened.
+        if let Ok(mut pending) = ctx.one_click.try_lock() {
+            if ctx.locked.load(Ordering::SeqCst) {
+                pending.clear();
+            } else {
+                pending.retain(|ticket| ticket.current());
+            }
+        }
         // Agent progression is server-owned: closing or hiding the browser must not pause a
         // provider stream between tool rounds or while it waits for confirmation.
         if let Ok(mut state) = ctx.state.try_lock() {
@@ -1051,6 +1071,7 @@ fn status_reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         413 => "Payload Too Large",
         423 => "Locked",
         500 => "Internal Server Error",
@@ -1252,6 +1273,10 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> std::io::Res
         return HttpResponse::error(503, "mail web server is shutting down").write_to(&mut stream);
     }
 
+    if req.method == "POST" && req.path == "/api/local" {
+        return local::handle(&req, ctx).write_to(&mut stream);
+    }
+
     // Genuine activity admission must never queue behind mailbox I/O holding the state mutex.
     if req.method == "POST" && req.path == "/api/activity" {
         return handle_activity(&req, ctx).write_to(&mut stream);
@@ -1323,6 +1348,8 @@ fn dispatch_request(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         ("POST", "/api/lock") => handle_lock(ctx),
         ("POST", "/api/shutdown") => handle_shutdown(ctx),
         ("GET", "/api/messages") => handle_messages(req, ctx),
+        ("GET", "/api/contacts") | ("POST", "/api/contacts") => handle_contacts(req, ctx),
+        ("GET", "/api/signature") | ("POST", "/api/signature") => handle_signature(req, ctx),
         ("POST", "/api/search") => handle_search(req, ctx),
         ("GET", "/api/message") => handle_read_message(req, ctx),
         ("GET", "/api/message/html") => handle_message_html(req, ctx),
@@ -1435,6 +1462,7 @@ fn handle_state(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         }
     };
 
+    let mut offline = false;
     let mut folders: Vec<MailFolderInfo> = if let Some(ref acct) = active_account {
         let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
         if !outbound_generation_valid(ctx) {
@@ -1445,50 +1473,52 @@ fn handle_state(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         }
         match backend.list_folders(acct) {
             Ok(f) => f,
+            Err(_) if !ctx.locals.is_empty() => {
+                offline = true;
+                Vec::new()
+            }
             Err(err) => return HttpResponse::error(500, err),
         }
     } else {
         Vec::new()
     };
 
-    if let Some(ref acct) = active_account {
-        let acct_lower = acct.to_ascii_lowercase();
+    // A folder can overlap Inbox (e.g. All Mail). Only one Inbox per
+    // account contributes to the badge. Unknown propagates through the sum.
+    let shared = |address: &str| {
+        ctx.locals
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .find(|l| l.address().eq_ignore_ascii_case(address))
+            .and_then(|l| l.sync_snapshot(None))
+    };
+    if let Some(acct) = active_account.as_deref() {
+        let live = shared(acct);
         for folder in &mut folders {
-            if let Some(u) = folder.unread {
-                state
-                    .unread_counts
-                    .insert((acct_lower.clone(), folder.name.clone()), u);
-            } else if let Some(&cached) = state
-                .unread_counts
-                .get(&(acct_lower.clone(), folder.name.clone()))
-            {
-                folder.unread = Some(cached);
+            let key = (acct.to_ascii_lowercase(), folder.name.clone());
+            if let Some(sync) = &live {
+                folder.unread = sync.folder(&folder.name).and_then(|c| c.unread);
+            } else if let Some(n) = folder.unread {
+                state.unread_counts.insert(key, n);
+            } else {
+                folder.unread = state.unread_counts.get(&key).copied();
             }
         }
     }
-
-    let account_summaries: Vec<Value> = accounts
-        .iter()
-        .map(|a| {
-            let lower = a.address.to_ascii_lowercase();
-            let unread: u32 = state
-                .unread_counts
-                .iter()
-                .filter(|((acc, _), _)| acc == &lower)
-                .map(|(_, &c)| c)
-                .sum();
-            json!({
-                "address": a.address,
-                "display_name": a.display_name,
-                "active": active_account
-                    .as_deref()
-                    .is_some_and(|act| act.eq_ignore_ascii_case(&a.address)),
-                "unread": unread
-            })
+    let mut unread_total = Some(0u64);
+    let account_summaries: Vec<Value> = accounts.iter().map(|a| {
+        let lower=a.address.to_ascii_lowercase();
+        let unread=match shared(&a.address) {
+            Some(sync)=>sync.folder("INBOX").and_then(|c|c.unread),
+            None=>state.unread_counts.iter().find(|((addr,folder),_)|addr==&lower && folder.eq_ignore_ascii_case("INBOX")).map(|(_,n)| *n),
+        };
+        unread_total=unread_total.zip(unread).map(|(total,n)|total+u64::from(n));
+        json!({
+            "address":a.address,"display_name":a.display_name,
+            "active":active_account.as_deref().is_some_and(|act|act.eq_ignore_ascii_case(&a.address)),
+            "unread":unread
         })
-        .collect();
-
-    let unread_total: u32 = folders.iter().filter_map(|f| f.unread).sum();
+    }).collect();
     state.sync_agent_context();
 
     HttpResponse::json(
@@ -1496,6 +1526,7 @@ fn handle_state(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         &json!({
             "locked": false,
             "accounts": account_summaries,
+            "offline":offline,
             "active_account": active_account,
             "active_folder": state.active_folder,
             "folders": folders,
@@ -1645,15 +1676,88 @@ fn handle_shutdown(ctx: &ServerContext) -> HttpResponse {
     HttpResponse::json(200, &json!({ "ok": true }))
 }
 
+#[derive(Deserialize)]
+struct SignatureChange {
+    account: String,
+    signature: String,
+}
+
+fn handle_contacts(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Edit {
+        account: String,
+        change: robotou_mail::contacts::Change,
+    }
+    let (account, change) = if req.method == "POST" {
+        let edit: Edit = match parse_json_body(req) {
+            Ok(edit) => edit,
+            Err(response) => return response,
+        };
+        (edit.account, Some(edit.change))
+    } else {
+        (
+            req.query_param("account").unwrap_or_default().to_owned(),
+            None,
+        )
+    };
+    let book = {
+        let state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.is_locked() || !outbound_generation_valid(ctx) {
+            return HttpResponse::error(423, "mail session is locked");
+        }
+        let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
+        backend.contacts(&account)
+    };
+    let Some(book) = book else {
+        return HttpResponse::error(400, "unknown mail account");
+    };
+    let snapshot = match change {
+        Some(edit) => book.change(edit),
+        None => book.snapshot(),
+    };
+    match snapshot {
+        Some(data) => HttpResponse::json(200, &json!(&*data)),
+        None => HttpResponse::error(400, "contacts unavailable or invalid contact"),
+    }
+}
+
+fn handle_signature(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
+    let change: Option<SignatureChange> = if req.method == "POST" {
+        match parse_json_body(req) {
+            Ok(body) => Some(body),
+            Err(response) => return response,
+        }
+    } else {
+        None
+    };
+    let (account, replace) = match &change {
+        Some(body) => (body.account.as_str(), Some(body.signature.as_str())),
+        None => (req.query_param("account").unwrap_or_default(), None),
+    };
+    if account.trim().is_empty()
+        || replace
+            .is_some_and(|s| s.chars().count() > crate::signature::MAX_CHARS || s.contains('\0'))
+    {
+        return HttpResponse::error(400, "invalid signature or account");
+    }
+    // A compose account may differ from the reader and Agent targets.
+    let state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
+    if state.is_locked() || !outbound_generation_valid(ctx) {
+        return HttpResponse::error(423, "mail session is locked");
+    }
+    match backend.signature(account, replace) {
+        Ok(value) => HttpResponse::json(200, &json!({"signature": value})),
+        Err(_) => HttpResponse::error(500, "mail signature unavailable"),
+    }
+}
+
 fn handle_messages(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
     let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     if let Err(resp) = require_unlocked(&state) {
         return resp;
     }
-    let account = match state.resolve_account(req.query_param("account")) {
-        Ok(a) => a,
-        Err(err) => return HttpResponse::error(400, err),
-    };
     let folder = req
         .query_param("folder")
         .map(str::trim)
@@ -1669,6 +1773,55 @@ fn handle_messages(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         .query_param("threaded")
         .is_some_and(|v| matches!(v, "1" | "true" | "yes"));
 
+    // A continuous list may link replies across page boundaries. Supply
+    // normalized subjects without sending a second copy of every preview.
+    let thread_subjects = |messages: &[robotou_mail::Summary]| {
+        (req.query_param("threaded") == Some("keys")).then(|| {
+            messages
+                .iter()
+                .map(|m| robotou_mail::thread::normalize_subject(&m.subject))
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // History must never consume new-mail notifications, update the
+    // unread badge, or retarget the active reader/Agent on a late request.
+    if req.query_param("before").is_some() || req.query_param("uid_validity").is_some() {
+        let positive = |key| req.query_param(key)?.parse::<u32>().ok().filter(|&v| v > 0);
+        let (Some(account), Some(before), Some(epoch)) = (
+            req.query_param("account").filter(|a| !a.trim().is_empty()),
+            positive("before"),
+            positive("uid_validity"),
+        ) else {
+            return HttpResponse::error(400, "invalid mail history cursor");
+        };
+        let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if state.is_locked() || !outbound_generation_valid(ctx) {
+            return HttpResponse::error(423, "mail session is locked");
+        }
+        let page = match backend.older_messages(account, &folder, epoch, before) {
+            Ok(page) => page,
+            Err(e) if e == robotou_mail::MailError::MailboxChanged.to_string() => {
+                return HttpResponse::error(409, "mailbox identity changed")
+            }
+            Err(e) => return HttpResponse::error(500, e),
+        };
+        let threads = threaded.then(|| group_threads(&page.messages));
+        return HttpResponse::json(
+            200,
+            &json!({
+                "account": page.account, "folder": page.folder, "uid_validity": page.uid_validity,
+                "messages": page.messages, "threads": threads, "total": page.total,
+                "thread_subjects": thread_subjects(&page.messages),
+                "more": page.truncated,
+            }),
+        );
+    }
+
+    let account = match state.resolve_account(req.query_param("account")) {
+        Ok(a) => a,
+        Err(err) => return HttpResponse::error(400, err),
+    };
     let page_res = {
         let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
         if !outbound_generation_valid(ctx) {
@@ -1701,23 +1854,50 @@ fn handle_messages(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
 
     let key = (account.to_ascii_lowercase(), folder.clone());
     let new_unread: Vec<Value> = match state.known_uids.get(&key) {
-        Some(prev) => diff_new_unread(prev, &page.messages)
-            .into_iter()
-            .map(|m| {
-                json!({
-                    "uid": m.uid,
-                    "from": m.from,
-                    "subject": m.subject
-                })
-            })
+        Some(&(epoch, highest)) if epoch == page.uid_validity => page
+            .messages
+            .iter()
+            .filter(|m| !m.seen && m.uid > highest)
+            .map(|m| json!({"uid": m.uid}))
             .collect(),
-        None => Vec::new(),
+        _ => Vec::new(),
     };
-    let current_uids: HashSet<u32> = page.messages.iter().map(|m| m.uid).collect();
-    state.known_uids.insert(key.clone(), current_uids);
+    let highest = page
+        .messages
+        .iter()
+        .map(|m| m.uid)
+        .max()
+        .unwrap_or_default();
+    let previous = state
+        .known_uids
+        .get(&key)
+        .filter(|(epoch, _)| *epoch == page.uid_validity)
+        .map_or(0, |(_, uid)| *uid);
+    state
+        .known_uids
+        .insert(key.clone(), (page.uid_validity, highest.max(previous)));
 
-    let unread_count = page.messages.iter().filter(|m| !m.seen).count() as u32;
-    state.unread_counts.insert(key, unread_count);
+    let shared = ctx
+        .locals
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .find(|l| l.address().eq_ignore_ascii_case(&account))
+        .and_then(|l| l.sync_snapshot(None));
+    let unread_count = match shared {
+        Some(ref s) => s
+            .folder(&folder)
+            .filter(|c| c.epoch == page.uid_validity && c.total == page.total)
+            .and_then(|c| c.unread),
+        None if page.messages.len() == page.total as usize => {
+            Some(page.messages.iter().filter(|m| !m.seen).count() as u32)
+        }
+        None => None,
+    };
+    if let Some(n) = unread_count {
+        state.unread_counts.insert(key, n);
+    } else {
+        state.unread_counts.remove(&key);
+    }
 
     let threads = if threaded {
         Some(group_threads(&page.messages))
@@ -1733,6 +1913,8 @@ fn handle_messages(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
             "total": page.total,
             "uid_validity": page.uid_validity,
             "unread_count": unread_count,
+            "thread_subjects": thread_subjects(&page.messages),
+            "more": page.total as usize > page.messages.len(),
             "messages": page.messages,
             "threads": threads,
             "new_unread": new_unread
@@ -1954,7 +2136,7 @@ fn handle_read_message(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         Err(response) => return response,
     };
 
-    let (detail, has_html) = {
+    let (detail, has_html, unsubscribe, one_click, invitation, categories) = {
         let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
         if !outbound_generation_valid(ctx) {
             return HttpResponse::error(
@@ -1976,13 +2158,70 @@ fn handle_read_message(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
             // content, or make the reviewed message the Agent's new target.
             return HttpResponse::json(200, &json!(detail));
         }
-        let has_html = backend
+        let raw = backend
             .read_raw_message(&account, &folder, uid)
             .ok()
-            .flatten()
-            .and_then(|raw| page::html(&raw))
-            .is_some();
-        (detail, has_html)
+            .flatten();
+        let has_html = raw.as_deref().and_then(page::html).is_some();
+        let unsubscribe = raw
+            .as_deref()
+            .map(robotou_mail::unsubscribe::offers)
+            .unwrap_or_default();
+        let one_click = raw.as_deref().and_then(|bytes| {
+            let local = ctx
+                .locals
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .find(|l| l.address() == account)?;
+            let id = robotou_mail::offline::Identity {
+                folder: folder.clone(),
+                uid,
+                epoch: expected_uid_validity.unwrap_or_default(),
+            };
+            let mut preview = local.one_click(&id, bytes)?;
+            if let Some(ticket) = preview.ticket.take() {
+                let mut pending = ctx.one_click.lock().ok()?;
+                pending.retain(|t| t.current());
+                if pending.len() >= 16 {
+                    pending.remove(0);
+                }
+                pending.push(ticket);
+            }
+            Some(preview)
+        });
+        let invitation = raw.as_deref().and_then(|bytes| {
+            let local = ctx
+                .locals
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .find(|l| l.address() == account)?;
+            local.invitation(bytes)
+        });
+        let categories = raw.as_deref().and_then(|bytes| {
+            expected_uid_validity.filter(|v| *v != 0)?;
+            let local = ctx
+                .locals
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .find(|l| l.address() == account)?;
+            local.categories_for(
+                &robotou_mail::offline::Identity {
+                    folder: folder.clone(),
+                    epoch: expected_uid_validity?,
+                    uid,
+                },
+                bytes,
+                None,
+            )
+        });
+        (
+            detail,
+            has_html,
+            unsubscribe,
+            one_click,
+            invitation,
+            categories,
+        )
     };
 
     if state.active_account.as_deref() == Some(account.as_str()) && state.active_folder == folder {
@@ -1994,6 +2233,18 @@ fn handle_read_message(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
     let mut payload = serde_json::to_value(&detail).unwrap_or_else(|_| json!({}));
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("has_html".into(), json!(has_html));
+        if let Some(categories) = categories {
+            obj.insert("categories".into(), json!(categories));
+        }
+        if let Some(invitation) = invitation {
+            obj.insert("invitation".into(), json!(invitation));
+        }
+        if let Some(preview) = one_click {
+            obj.insert("one_click".into(), json!(preview));
+        }
+        if !unsubscribe.is_empty() {
+            obj.insert("unsubscribe".into(), json!(unsubscribe));
+        }
     }
     HttpResponse::json(200, &payload)
 }
@@ -2339,6 +2590,7 @@ fn handle_flags(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
 
 #[derive(Deserialize)]
 struct MoveReq {
+    spam: Option<bool>,
     #[serde(default)]
     account: Option<String>,
     #[serde(default)]
@@ -2377,7 +2629,15 @@ fn handle_move(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         .unwrap_or(&state.active_folder)
         .to_string();
 
+    if body.spam.is_some()
+        && (body.uid_validity.unwrap_or_default() == 0
+            || body.uids.contains(&0)
+            || body.uids.len() > 1000)
+    {
+        return HttpResponse::error(400, "invalid message selection");
+    }
     let action = MailMutation::MoveMessages {
+        spam: body.spam,
         account,
         from_folder,
         to_folder,
@@ -2588,6 +2848,9 @@ fn handle_save_draft(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
 
 #[derive(Deserialize)]
 struct SendMailReq {
+    due: Option<robotou_mail::scheduler::Due>,
+    #[serde(default)]
+    send_now: bool,
     #[serde(default)]
     account: Option<String>,
     to: String,
@@ -2636,6 +2899,38 @@ fn handle_send_mail(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         Ok(a) => a,
         Err(err) => return HttpResponse::error(400, err),
     };
+
+    if body.due.is_some() || !cfg!(test) || !ctx.locals.is_empty() {
+        let mut draft = draft_check;
+        draft.in_reply_to = draft.in_reply_to.filter(|id| !id.trim().is_empty());
+        for upload in body.attachments {
+            let Ok(bytes) = decode_base64(&upload.data_base64) else {
+                return HttpResponse::error(400, "invalid attachment");
+            };
+            draft.inline_attachments.push(AttachmentData {
+                name: sanitize_filename(&upload.name),
+                mime: upload.mime.unwrap_or_default(),
+                bytes,
+            });
+        }
+        if !outbound_generation_valid(ctx) {
+            return HttpResponse::error(423, "mail session locked");
+        }
+        let mut backend = state.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(due) = body.due {
+            if body.send_now {
+                return HttpResponse::error(400, "conflicting send modes");
+            }
+            return match backend.schedule_web(&account, &draft, due) {
+                Some(id) => HttpResponse::json(200, &json!({"ok":true,"scheduled":id})),
+                None => HttpResponse::error(409, "outbox unavailable"),
+            };
+        }
+        return match backend.queue_web(&account, &draft, body.send_now) {
+            Some(status) => HttpResponse::json(200, &json!({"ok":true,"queued":status})),
+            None => HttpResponse::error(409, "outbox unavailable"),
+        };
+    }
 
     let prepared = match split_upload_attachments(&body.attachments) {
         Ok(p) => p,
@@ -3098,6 +3393,31 @@ fn write_sse_locked(stream: &mut TcpStream) -> std::io::Result<()> {
     stream.flush()
 }
 
+// Count events share the authenticated stream, independent of Agent event
+// IDs. Reconnecting starts with a snapshot instead of replaying alerts.
+fn write_mail_sync(
+    stream: &mut TcpStream,
+    ctx: &ServerContext,
+    revisions: &mut [Option<u64>],
+) -> std::io::Result<()> {
+    for (handle, previous) in ctx.locals.iter().zip(revisions) {
+        let Some(local) = handle.upgrade() else {
+            continue;
+        };
+        let Some(sync) = local.sync_snapshot(*previous) else {
+            continue;
+        };
+        let data = json!({"account":local.address(),"initial":previous.is_none(),"snapshot":sync});
+        if ctx.locked.load(Ordering::SeqCst) || !outbound_generation_valid(ctx) {
+            return Ok(());
+        }
+        write!(stream, "event: mail-sync\ndata: {data}\n\n")?;
+        stream.flush()?;
+        *previous = Some(sync.revision);
+    }
+    Ok(())
+}
+
 fn handle_agent_sse(
     stream: &mut TcpStream,
     req: &HttpRequest,
@@ -3143,6 +3463,8 @@ fn handle_agent_sse(
         return write_sse_locked(stream);
     }
     write!(stream, "event: snapshot\ndata: {}\n\n", init_payload)?;
+    let mut revisions = vec![None; ctx.locals.len()];
+    write_mail_sync(stream, ctx, &mut revisions)?;
     stream.flush()?;
 
     if once {
@@ -3154,6 +3476,7 @@ fn handle_agent_sse(
         if ctx.shutdown.load(Ordering::SeqCst) {
             break;
         }
+        write_mail_sync(stream, ctx, &mut revisions)?;
         let (pending, snap_opt, locked) = {
             let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             state.sync_keyring();
@@ -3306,6 +3629,7 @@ const SPA_HTML: &str = include_str!("app.html");
 
 #[cfg(test)]
 mod tests {
+    mod history_compose;
     use super::*;
     use std::collections::VecDeque;
 
@@ -6015,6 +6339,10 @@ mod tests {
             "api",
             "mutationApi",
             "refreshState",
+            "loadContacts",
+            "regroupFolder",
+            "groupLoadedMessages",
+            "folderPage",
             "loadMessages",
             "buildUrl",
             "connectAgentStream",
@@ -6030,6 +6358,8 @@ mod tests {
         script.push_str(&SPA_HTML[start..start + end + 5]);
         script.push_str(r#"
 const assert = require('node:assert/strict');
+const historyObserver = null;
+const document = {title:'(7) robotou Mail'};
 const TOKEN = 'synthetic', READ_RETRY_DELAYS = [1, 2, 3];
 const noop = () => {}, hasActiveSearch = () => false;
 const t = (key, vars = {}) => key.replace('{action}', vars.action);
@@ -6329,6 +6659,7 @@ assert.ok(!recovery.textContent.includes(warning));
         let script = format!(
             r#"
 'use strict';
+const historyObserver = null;
 let confirmResult = false;
 global.confirmAction = async () => {{
   expect(state.confirmingDiscard, 'discard must pause autosave');
@@ -6363,7 +6694,7 @@ global.setServiceStatus = () => {{}};
 let state = {{
   mode: 'composer', compose: {{ subject: 'private-subject' }}, draftDirty: true,
   activeAccount: 'old@example.test', activeFolder: 'INBOX', navigationEpoch: 0,
-  composeSeq: 0, listSeq: 0, msgSeq: 0, sessionEpoch: 0,
+  composeSeq: 0, listSeq: 0, msgSeq: 0, sessionEpoch: 0, contacts: new Map(),
   folderCache: new Map([['new@example.test', [{{ name: 'Archive' }}]]]),
   selectedMessageKeys: new Set(['private-selection']), expandedAccounts: new Set(['private-account']),
   folderLoadSeq: new Map([['private', 1]]), messages: [{{ subject: 'private-message' }}],
@@ -6378,6 +6709,7 @@ function seedDirty(subject) {{
   state.compose = {{ subject }};
   state.draftDirty = true;
 }}
+{load_contacts}
 {can_leave}
 {activate_folder}
 {open_message}
@@ -6423,6 +6755,8 @@ function seedDirty(subject) {{
   // Seed every private state/DOM surface immediately before invoking the real lock transition.
   state.accounts = [{{ address: 'private@example.test' }}];
   state.folders = [{{ name: 'private-folder' }}];
+  global.document = {{title:'(17) robotou Mail'}};
+  state.mailSync = new Map([['private@example.test', {{ unread: 17 }}]]);
   state.folderCache = new Map([['private@example.test', [{{ name: 'cached-folder' }}]]]);
   state.expandedAccounts = new Set(['private@example.test']);
   state.folderLoadSeq = new Map([['private@example.test', 4]]);
@@ -6443,11 +6777,12 @@ function seedDirty(subject) {{
   $('agentInput').value = 'private-agent-input';
   enterConfirmedLock();
   expect(state.locked, 'confirmed lock was not entered');
+  expect(document.title === 'robotou Mail','title retained private count');
   expect(state.compose === null, 'lock retained composer state');
   expect(state.activeMessage === null, 'lock retained active message');
   expect(state.selectedMessageKeys.size === 0, 'lock retained message selection');
   expect(state.accounts.length === 0, 'lock retained accounts');
-  expect(state.folders.length === 0 && state.folderCache.size === 0 && state.expandedAccounts.size === 0 && state.folderLoadSeq.size === 0,
+  expect(state.folders.length === 0 && state.folderCache.size === 0 && state.mailSync.size === 0 && state.expandedAccounts.size === 0 && state.folderLoadSeq.size === 0,
     'lock retained folder/account caches');
   expect(state.messages.length === 0 && state.threads === null, 'lock retained cached messages');
   expect(state.currentThread === null, 'lock retained current thread');
@@ -6464,6 +6799,7 @@ function seedDirty(subject) {{
   expect(global.overlayShown, 'lock did not show the privacy overlay');
 }})().catch((error) => {{ console.error(error.stack || error); process.exit(1); }});
 "#,
+            load_contacts = javascript_function("loadContacts"),
             can_leave = javascript_function("canLeaveDirtyDraft"),
             activate_folder = javascript_function("activateFolder"),
             open_message = javascript_function("openMessage"),
@@ -6472,6 +6808,32 @@ function seedDirty(subject) {{
             clear_sensitive = javascript_function("clearSensitiveClientState"),
             enter_lock = javascript_function("enterConfirmedLock"),
         );
+        run_spa_script(script);
+    }
+
+    #[test]
+    fn web_title_uses_only_known_distinct_inboxes_and_hides_on_lock() {
+        let mut script = String::from(javascript_function("mailTitle"));
+        script.push_str(r#"
+const assert = require('node:assert/strict');
+const t = () => "Localized Mail";
+const state = {accounts:[{address:"a",unread:2},{address:"A",unread:2},{address:"b",unread:0}],mailSync:new Map()};
+assert.equal(mailTitle(), "(2) Localized Mail");
+state.mailSync.set("b", {folders:{INBOX:{unread:97},Archive:{unread:40}}});
+assert.equal(mailTitle(), "(99) Localized Mail");
+state.mailSync.get("b").folders.INBOX.unread=98;
+assert.equal(mailTitle(), "(99+) Localized Mail");
+state.locked=true;
+assert.equal(mailTitle(), "Localized Mail");
+state.locked=false;
+state.hidden=true;
+assert.equal(mailTitle(), "Localized Mail");
+state.hidden=false;
+state.mailSync.get("b").folders.INBOX.unread=null;
+assert.equal(mailTitle(), "Localized Mail");
+state.accounts=[];
+assert.equal(mailTitle(), "Localized Mail");
+"#);
         run_spa_script(script);
     }
 
@@ -6535,7 +6897,8 @@ function seedDirty(subject) {{
             .expect("activateFolder source");
         assert!(!activate_folder.contains("state.activeMessage = null;"));
         assert!(!activate_folder.contains("state.currentThread = null;"));
-        assert!(SPA_HTML.contains("uid_validity: target && target.uidValidity"));
+        assert!(SPA_HTML.contains("const validity = target && target.uidValidity"));
+        assert!(SPA_HTML.contains("uid_validity: validity,"));
         assert!(SPA_HTML.contains("validityChanged"));
         assert!(SPA_HTML.contains("uid_validity: String(uidValidity)"));
         assert!(SPA_HTML.contains("uid_validity: String(msg.uidValidity)"));

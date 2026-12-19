@@ -346,6 +346,9 @@ impl Desk {
     fn activate(&mut self, app: &mut App, mut next: App, close: bool) {
         next.desk.parked = false;
         app.desk.parked = true;
+        if let Some(hub) = &self.sync {
+            hub.manage_mail(app, false);
+        }
         #[cfg(any(target_os = "linux", windows))]
         {
             next.desk.display = app.desk.display;
@@ -463,7 +466,7 @@ impl Desk {
         self.next_tick = Some(now + Duration::from_millis(200));
         for other in &mut self.parked {
             if let Some(hub) = &self.sync {
-                crate::sync_hub::Hub::manage_mail(other, hub.managed());
+                hub.manage_mail(other, false);
             }
             other.tick_slot();
         }

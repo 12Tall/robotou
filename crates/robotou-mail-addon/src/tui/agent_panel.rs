@@ -54,6 +54,7 @@ impl MailAgentPanel {
 
     pub(super) fn new_bound(
         accounts: Vec<robotou_mail::account::Account>,
+        path: &std::path::Path,
         on_account_renewed: Option<AccountRenewedCallback>,
         keyring: Arc<Keyring>,
         generation: u64,
@@ -61,8 +62,8 @@ impl MailAgentPanel {
     ) -> Self {
         let config = MailAgentConfig::from_user_config()
             .expect("mail agent configuration was validated at startup");
-        let mut worker_backend = WorkerMailBackend::new(accounts, None)
-            .with_generation(Arc::clone(&keyring), generation);
+        let mut worker_backend =
+            WorkerMailBackend::bound(accounts, None, path, &keyring, generation);
         if let Some(cb) = on_account_renewed {
             worker_backend = worker_backend.with_on_account_renewed(cb);
         }
@@ -147,13 +148,13 @@ impl MailAgentPanel {
     pub(super) fn resume_pending_after_unlock(
         &mut self,
         accounts: Vec<robotou_mail::account::Account>,
+        path: &std::path::Path,
         on_account_renewed: Option<AccountRenewedCallback>,
         keyring: Arc<Keyring>,
         generation: u64,
         outcomes: MutationOutcomeTracker,
     ) {
-        let mut backend = WorkerMailBackend::new(accounts, None)
-            .with_generation(Arc::clone(&keyring), generation);
+        let mut backend = WorkerMailBackend::bound(accounts, None, path, &keyring, generation);
         if let Some(callback) = on_account_renewed {
             backend = backend.with_on_account_renewed(callback);
         }

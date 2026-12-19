@@ -1030,6 +1030,14 @@ fn sync_settings_save_live_and_reject_out_of_range_values() {
     let mut p = SettingsPane::with_dir(Some(temp.path().into()));
     assert!(p.form.select("sync.enabled"));
     key(&mut p, KeyCode::Char(' '));
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    {
+        assert!(p.form.select("sync.mail_desktop"));
+        key(&mut p, KeyCode::Char(' '));
+        assert!(fs::read_to_string(temp.path().join("config.toml"))
+            .unwrap()
+            .contains("mail_desktop = true"));
+    }
     assert!(!p.restart_required);
     let path = temp.path().join("config.toml");
     let original = fs::read_to_string(&path).unwrap();

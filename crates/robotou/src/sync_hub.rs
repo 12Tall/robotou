@@ -14,6 +14,7 @@ const MODULES: [&str; 3] = ["mail", "calendar", "todo"];
 #[derive(Default, Clone, PartialEq, Eq)]
 pub(crate) struct Settings {
     managed: bool,
+    mail_desktop: bool,
     enabled: bool,
     startup: bool,
     retry: bool,
@@ -47,6 +48,8 @@ impl Settings {
         s.enabled = flag("enabled", false)?;
         s.startup = flag("startup", true)?;
         s.retry = flag("retry", true)?;
+        s.mail_desktop = cfg!(any(target_os = "linux", windows, target_os = "macos"))
+            && flag("mail_desktop", false)?;
         for (i, key) in MODULES.iter().enumerate() {
             s.modules[i] = flag(key, false)?;
             if let Some(v) = section.get(&format!("{key}_minutes")) {
@@ -168,6 +171,7 @@ pub(crate) struct Display {
 pub(crate) struct Hub {
     config: Settings,
     clocks: [Clock; 3],
+    mail_started: bool,
     jobs: [Option<Job>; 3],
     history: std::collections::VecDeque<String>,
     next_check: Instant,
@@ -188,6 +192,9 @@ impl Hub {
             if let Some(job) = job {
                 job.cancel();
             }
+            if i == 0 {
+                self.mail_started = false;
+            }
             self.clocks[i] = Clock::new(now, config.seconds[i], config.startup);
         }
         self.config = config;
@@ -199,6 +206,7 @@ impl Hub {
         Self {
             config,
             clocks,
+            mail_started: false,
             jobs: [None, None, None],
             history: Default::default(),
             next_check: now,
@@ -209,6 +217,13 @@ impl Hub {
             managed: true,
             ..Settings::default()
         })
+    }
+    fn live_mail(&mut self, now: Instant, manual: bool) -> bool {
+        if !self.config.enabled || !self.config.modules[0] {
+            return false;
+        }
+        self.mail_started |= self.clocks[0].due(now, manual);
+        self.mail_started
     }
     pub fn managed(&self) -> bool {
         self.config.managed
@@ -280,7 +295,8 @@ impl Hub {
         if reload || manual {
             self.configure(Self::settings(), now);
         }
-        Self::manage_mail(app, self.managed());
+        let live = self.live_mail(now, manual) && crate::addons::is_enabled("mail");
+        self.manage_mail(app, live);
         let mut dirty = manual;
         let mut refresh = false;
         for i in 0..3 {
@@ -330,11 +346,26 @@ impl Hub {
         }
         dirty
     }
-    pub fn manage_mail(app: &mut App, managed: bool) {
+    pub fn manage_mail(&self, app: &mut App, live: bool) {
+        let main = crate::addons::mail_kind("main");
+        let owner = if app
+            .panes
+            .values()
+            .any(|p| crate::addons::canonical_kind(p.kind()) == main)
+        {
+            main
+        } else {
+            crate::addons::mail_kind("panel")
+        };
+        let mut available = live;
         for pane in app.panes.values_mut().filter(|p| {
             matches!(crate::addons::canonical_kind(p.kind()), PaneKind::Addon { addon,.. } if addon.as_str()=="mail")
         }) {
-            pane.scheduled_refresh(managed, false);
+            pane.scheduled_refresh(self.managed(), false);
+            let selected=available && crate::addons::canonical_kind(pane.kind())==owner;
+            pane.set_live_refresh(selected);
+            pane.set_desktop_notifications(selected && self.config.mail_desktop);
+            available &= !selected;
         }
     }
 }

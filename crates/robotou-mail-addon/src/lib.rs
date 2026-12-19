@@ -11,6 +11,7 @@ use robotou_addon_api::{
 use robotou_core::Pane;
 
 pub mod agent;
+mod signature;
 pub mod tui;
 pub mod web;
 

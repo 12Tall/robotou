@@ -532,6 +532,8 @@ pub struct MockMessage {
 /// One mailbox inside [`MockImapState`].
 #[derive(Debug, Clone)]
 pub struct MockFolder {
+    pub permanent_flags: Option<String>,
+    pub reject_keywords: bool,
     pub name: String,
     pub attributes: Vec<String>,
     pub uid_validity: u32,
@@ -543,6 +545,8 @@ impl MockFolder {
     pub fn new(name: impl Into<String>, attributes: &[&str], uid_validity: u32) -> Self {
         Self {
             name: name.into(),
+            permanent_flags: None,
+            reject_keywords: false,
             attributes: attributes.iter().map(|s| (*s).to_string()).collect(),
             uid_validity,
             next_uid: 1,
@@ -900,6 +904,28 @@ fn dispatch_stateful(
             false,
         );
     }
+    if upper.starts_with("STATUS ") {
+        let (name, _) = parse_imap_atom_or_quoted(command[7..].trim());
+        let Some(folder) = state.folder(&name) else {
+            return (vec![], "NO no such mailbox".into(), false);
+        };
+        let unread = folder
+            .messages
+            .iter()
+            .filter(|m| !m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen")))
+            .count();
+        return (
+            vec![format!(
+                "* STATUS \"{}\" (MESSAGES {} UIDVALIDITY {} UNSEEN {unread})",
+                escape_imap(&folder.name),
+                folder.messages.len(),
+                folder.uid_validity
+            )
+            .into_bytes()],
+            "OK STATUS completed".into(),
+            false,
+        );
+    }
     if upper.starts_with("LIST ") {
         let lines = state
             .folders
@@ -922,10 +948,13 @@ fn dispatch_stateful(
             return (vec![], format!("NO no such mailbox {name}"), false);
         };
         *selected = Some(folder.name.clone());
-        let lines = vec![
+        let mut lines = vec![
             format!("* {} EXISTS", folder.messages.len()).into_bytes(),
             format!("* OK [UIDVALIDITY {}] ok", folder.uid_validity).into_bytes(),
         ];
+        if let Some(flags) = &folder.permanent_flags {
+            lines.push(format!("* OK [PERMANENTFLAGS ({flags})] ok").into_bytes());
+        }
         return (lines, "OK [READ-WRITE] SELECT completed".into(), false);
     }
     if upper.starts_with("CREATE ") {
@@ -1190,6 +1219,9 @@ fn dispatch_stateful(
         } else {
             folder.messages.len() as u32
         };
+        if folder.reject_keywords && action.contains('$') {
+            return (vec![], "NO keywords disabled".into(), false);
+        }
         let action_trim = action.trim();
         let mode = if action_trim.starts_with('+') {
             '+'

@@ -1,6 +1,9 @@
 //! Reading mail over IMAP: folders, the newest messages of a folder, a whole message, flags,
 //! deleting (to the trash) and keeping sent mail.
 
+mod automatic;
+mod idle;
+use idle::{Gate, Wire};
 use std::cell::Cell;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -67,7 +70,10 @@ impl imap::Authenticator for XOAuth2 {
 
 /// An IMAP session, signed in.
 pub struct Imap {
-    session: imap::Session<Stream>,
+    pub(crate) contacts: std::sync::Weak<crate::contacts::Book>,
+    session: imap::Session<Wire>,
+    gate: Gate,
+    idle_capable: Option<bool>,
     selected: Option<(String, u32)>,
 }
 
@@ -118,14 +124,16 @@ impl Imap {
     pub fn connect(server: &Server, credentials: &Credentials) -> Result<Self, MailError> {
         let io = |e: std::io::Error| MailError::Io(format!("{server}: {e}"));
         let mut tcp = net::tcp(server).map_err(io)?;
+        let gate = Gate::default();
         let client = match server.security {
             Security::Tls => {
-                let mut c = imap::Client::new(net::tls(tcp, &server.host).map_err(io)?);
+                let mut c =
+                    imap::Client::new(Wire::new(net::tls(tcp, &server.host).map_err(io)?, &gate));
                 c.read_greeting().map_err(imap_err("greeting"))?;
                 c
             }
             Security::Plain => {
-                let mut c = imap::Client::new(Stream::Plain(tcp));
+                let mut c = imap::Client::new(Wire::new(Stream::Plain(tcp), &gate));
                 c.read_greeting().map_err(imap_err("greeting"))?;
                 c
             }
@@ -141,7 +149,7 @@ impl Imap {
                         break;
                     }
                 }
-                imap::Client::new(net::tls(tcp, &server.host).map_err(io)?)
+                imap::Client::new(Wire::new(net::tls(tcp, &server.host).map_err(io)?, &gate))
             }
         };
         let session = match credentials {
@@ -161,6 +169,9 @@ impl Imap {
         .map_err(|(e, _)| MailError::SignIn(format!("IMAP {}: {e}", server.host)))?;
         Ok(Self {
             session,
+            gate,
+            idle_capable: None,
+            contacts: std::sync::Weak::new(),
             selected: None,
         })
     }
@@ -175,11 +186,15 @@ impl Imap {
         assert_eq!(server.host, "127.0.0.1");
         let socket = net::tcp(server).unwrap();
         socket.set_read_timeout(Some(timeout)).unwrap();
-        let mut client = imap::Client::new(Stream::Plain(socket));
+        let gate = Gate::default();
+        let mut client = imap::Client::new(Wire::new(Stream::Plain(socket), &gate));
         client.read_greeting().unwrap();
         let session = client.login("me@example.com", "pw").unwrap();
         Self {
             session,
+            gate,
+            idle_capable: None,
+            contacts: std::sync::Weak::new(),
             selected: None,
         }
     }
@@ -241,6 +256,9 @@ impl Imap {
                         .is_some_and(|rest| rest.starts_with(delimiter))
             })
         });
+        if let Some(book) = self.contacts.upgrade() {
+            book.set_folders(contact_folders(&out));
+        }
         // One folder per role: a marked one over one named like it.
         let mut seen = Vec::new();
         for f in &mut out {
@@ -302,6 +320,45 @@ impl Imap {
         count: u32,
     ) -> Result<(Vec<Summary>, u32, u32), MailError> {
         let (exists, uid_validity) = self.select(folder)?;
+        self.selected_page(count, exists, uid_validity)
+    }
+
+    fn learn_headers(&self, rows: &imap::types::Fetches) {
+        let Some(book) = self.contacts.upgrade() else {
+            return;
+        };
+        let Some((folder, _)) = &self.selected else {
+            return;
+        };
+        if !book.allowed(folder) {
+            return;
+        }
+        let now = chrono::Utc::now().timestamp();
+        book.learn(
+            rows.iter()
+                .filter(|f| {
+                    f.uid.is_some()
+                        && !f
+                            .flags()
+                            .iter()
+                            .any(|flag| matches!(flag, Flag::Deleted | Flag::Draft))
+                })
+                .flat_map(|f| {
+                    let time = f.internal_date().map_or(0, |d| d.timestamp().min(now));
+                    crate::message::contact_headers(f.header().unwrap_or_default())
+                        .into_iter()
+                        .map(move |m| (m, time))
+                }),
+            false,
+        );
+    }
+
+    fn selected_page(
+        &mut self,
+        count: u32,
+        exists: u32,
+        uid_validity: u32,
+    ) -> Result<(Vec<Summary>, u32, u32), MailError> {
         if exists == 0 || count == 0 {
             return Ok((Vec::new(), exists, uid_validity));
         }
@@ -314,8 +371,173 @@ impl Imap {
             )
             .map_err(imap_err("FETCH"))?;
         let mut out = summaries_from_fetches(&fetches);
+        self.learn_headers(&fetches);
         self.populate_previews(&mut out);
         Ok((out, exists, uid_validity))
+    }
+
+    /// Page strictly below a UID. Sequence numbers are short-lived hints, not
+    /// cursors: resolve the anchor again after SELECT. If it was expunged,
+    /// a binary search costs at most 32 single-UID probes even for sparse mail.
+    pub(crate) fn older(
+        &mut self,
+        folder: &str,
+        epoch: u32,
+        before: u32,
+    ) -> Result<(Vec<Summary>, u32, bool), MailError> {
+        let (total, validity) = self.select(folder)?;
+        if epoch == 0 || epoch != validity || before == 0 {
+            return Err(MailError::MailboxChanged);
+        }
+        if total == 0 || before == 1 {
+            return Ok((vec![], total, false));
+        }
+        let unstable = || MailError::Imap("Mailbox changed during pagination; retry".into());
+        let anchor = self
+            .session
+            .uid_fetch(before.to_string(), "(UID)")
+            .map_err(imap_err("UID FETCH"))?;
+        let end = if let Some(row) = anchor.iter().find(|r| r.uid == Some(before)) {
+            row.message.checked_sub(1).ok_or_else(unstable)?
+        } else {
+            let (mut lo, mut hi) = (0, total);
+            while lo < hi {
+                let mid = hi - (hi - lo) / 2;
+                let probe = self
+                    .session
+                    .fetch(mid.to_string(), "(UID)")
+                    .map_err(imap_err("FETCH"))?;
+                let uid = probe
+                    .iter()
+                    .find(|f| f.message == mid)
+                    .and_then(|r| r.uid)
+                    .filter(|&u| u > 0)
+                    .ok_or_else(unstable)?;
+                if uid < before {
+                    lo = mid
+                } else {
+                    hi = mid - 1
+                }
+            }
+            lo
+        };
+        if end == 0 {
+            return Ok((vec![], total, false));
+        }
+        let first = end.saturating_sub(49).max(1);
+        let ids = self
+            .session
+            .fetch(format!("{first}:{end}"), "(UID)")
+            .map_err(imap_err("FETCH"))?;
+        let mut keys = ids
+            .iter()
+            .filter(|f| (first..=end).contains(&f.message))
+            .map(|f| (f.message, f.uid.unwrap_or(0)))
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        if keys.len() != (end - first + 1) as usize
+            || keys.iter().any(|(_, u)| *u == 0 || *u >= before)
+            || keys
+                .windows(2)
+                .any(|w| w[0].0 == w[1].0 || w[0].1 >= w[1].1)
+        {
+            return Err(unstable());
+        }
+        let uids: Vec<_> = keys.into_iter().map(|(_, uid)| uid).collect();
+        let rows = self
+            .session
+            .uid_fetch(
+                uid_set(&uids),
+                "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])",
+            )
+            .map_err(imap_err("UID FETCH"))?;
+        let mut out = summaries_from_fetches(&rows);
+        if rows.iter().any(|r| r.header().is_none())
+            || !out.iter().map(|m| m.uid).eq(uids.into_iter().rev())
+        {
+            return Err(unstable());
+        }
+        self.learn_headers(&rows);
+        self.populate_previews(&mut out);
+        Ok((out, total, first > 1))
+    }
+
+    /// Background-only reconciliation. Sequence numbers select the live page;
+    /// immutable data is reused strictly by nonzero (UIDVALIDITY, UID).
+    pub(crate) fn refresh_page(
+        &mut self,
+        folder: &str,
+        count: u32,
+        epoch: u32,
+        previous: &[Summary],
+    ) -> Result<(Vec<Summary>, u32, u32), MailError> {
+        let (total, validity) = self.select(folder)?;
+        if total == 0 || count == 0 {
+            return Ok((Vec::new(), total, validity));
+        }
+        if validity == 0 || validity != epoch {
+            return self.selected_page(count, total, validity);
+        }
+        let first = total.saturating_sub(count - 1).max(1);
+        let flags = self
+            .session
+            .fetch(format!("{first}:{total}"), "(UID FLAGS RFC822.SIZE)")
+            .map_err(imap_err("FETCH"))?;
+        // Incomplete pages or duplicate rows do not establish removals.
+        let mut page = Vec::new();
+        let mut missing = Vec::new();
+        let mut ids = std::collections::HashSet::new();
+        let mut sequences = std::collections::HashSet::new();
+        for f in flags.iter() {
+            let (Some(uid), Some(size)) = (f.uid, f.size) else {
+                return self.list(folder, count);
+            };
+            if uid == 0
+                || !(first..=total).contains(&f.message)
+                || !ids.insert(uid)
+                || !sequences.insert(f.message)
+            {
+                return self.list(folder, count);
+            }
+            if let Some(old) = previous.iter().find(|m| {
+                m.uid == uid
+                    && m.size == size
+                    && m.preview.state != crate::message::PreviewState::Error
+            }) {
+                let mut item = old.clone();
+                item.seen = f.flags().contains(&Flag::Seen);
+                item.flagged = f.flags().contains(&Flag::Flagged);
+                item.answered = f.flags().contains(&Flag::Answered);
+                page.push(item);
+            } else {
+                missing.push(uid);
+            }
+        }
+        if ids.len() != total.min(count) as usize {
+            return self.list(folder, count);
+        }
+        if !missing.is_empty() {
+            let fetched = self
+                .session
+                .uid_fetch(
+                    uid_set(&missing),
+                    "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])",
+                )
+                .map_err(imap_err("FETCH"))?;
+            let mut new = summaries_from_fetches(&fetched);
+            let mut needed: std::collections::HashSet<_> = missing.into_iter().collect();
+            if fetched.iter().any(|f| f.header().is_none())
+                || !new.iter().all(|m| needed.remove(&m.uid))
+                || !needed.is_empty()
+            {
+                return self.list(folder, count);
+            }
+            self.learn_headers(&fetched);
+            self.populate_previews(&mut new);
+            page.extend(new);
+        }
+        page.sort_by_key(|m| std::cmp::Reverse(m.uid));
+        Ok((page, total, validity))
     }
 
     /// Searches `folder` with `filter`, returning up to `limit` newest matching summaries,
@@ -585,6 +807,14 @@ impl Imap {
         if mark_seen {
             self.set_flag(folder, uid, "\\Seen", true)?;
         }
+        if let Some(book) = self.contacts.upgrade().filter(|b| b.allowed(folder)) {
+            book.learn(
+                crate::message::contact_headers(&raw)
+                    .into_iter()
+                    .map(|m| (m, 0)),
+                false,
+            );
+        }
         Ok(raw)
     }
 
@@ -683,6 +913,88 @@ impl Imap {
         self.delete_many(folder, &[uid], trash)
     }
 
+    /// Re-list and re-select before the first STORE. A refused keyword
+    /// permits a move-only fallback. A lost response must stop the sequence.
+    pub(crate) fn classify(
+        &mut self,
+        folder: &str,
+        epoch: u32,
+        uids: &[u32],
+        to: &str,
+        spam: bool,
+        mapping: impl FnOnce() -> Option<Option<String>>,
+    ) -> Result<bool, MailError> {
+        if epoch == 0
+            || uids.is_empty()
+            || uids.len() > 1000
+            || uids.contains(&0)
+            || uids.iter().collect::<std::collections::HashSet<_>>().len() != uids.len()
+            || folder == to
+        {
+            return Err(MailError::MailboxChanged);
+        }
+        let folders = self.folders()?;
+        let junk = if spam { to } else { folder };
+        if (!spam && !to.eq_ignore_ascii_case("INBOX"))
+            || !folders
+                .iter()
+                .any(|f| f.name == to || (!spam && f.name.eq_ignore_ascii_case("INBOX")))
+        {
+            return Err(MailError::MailboxChanged);
+        }
+        let caps = self
+            .session
+            .capabilities()
+            .map_err(imap_err("CAPABILITY"))?;
+        if !caps.has_str("MOVE") && !caps.has_str("UIDPLUS") {
+            return Err(MailError::Imap("safe move requires MOVE or UIDPLUS".into()));
+        }
+        let mailbox = self.session.select(folder).map_err(imap_err("SELECT"))?;
+        self.selected = Some((folder.to_owned(), mailbox.uid_validity.unwrap_or(0)));
+        if mailbox.uid_validity != Some(epoch) {
+            return Err(MailError::MailboxChanged);
+        }
+        let mapping = mapping().ok_or(MailError::MailboxChanged)?;
+        if crate::junk::destination(&folders, mapping.as_deref()).as_deref() != Some(junk) {
+            return Err(MailError::MailboxChanged);
+        }
+        let supports = |keyword: &str| {
+            mailbox.permanent_flags.iter().any(|f| {
+                matches!(f, Flag::MayCreate)
+                    || matches!(f,Flag::Custom(name) if name.eq_ignore_ascii_case(keyword))
+            })
+        };
+        let mut changed = false;
+        let mut applied = false;
+        let (clear, set) = if spam {
+            ("$NotJunk", "$Junk")
+        } else {
+            ("$Junk", "$NotJunk")
+        };
+        for (flag, on) in [(clear, false), (set, true)] {
+            if !supports(flag) {
+                continue;
+            }
+            match self.set_flags(folder, uids, flag, on) {
+                Ok(()) => {
+                    changed = true;
+                    applied |= flag == "$Junk";
+                }
+                Err(MailError::Imap(_)) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        self.move_with_caps(uids, to, caps.has_str("MOVE"), caps.has_str("UIDPLUS"))
+            .map_err(|e| {
+                if changed {
+                    partial_mutation_err("keyword changed before move failed", e)
+                } else {
+                    e
+                }
+            })?;
+        Ok(applied)
+    }
+
     /// Moves a UID set to another folder.
     pub fn move_many(&mut self, folder: &str, uids: &[u32], to: &str) -> Result<(), MailError> {
         if uids.is_empty() {
@@ -698,8 +1010,17 @@ impl Imap {
             .session
             .capabilities()
             .map_err(imap_err("CAPABILITY"))?;
+        self.move_with_caps(uids, to, caps.has_str("MOVE"), caps.has_str("UIDPLUS"))
+    }
+    fn move_with_caps(
+        &mut self,
+        uids: &[u32],
+        to: &str,
+        can_move: bool,
+        uidplus: bool,
+    ) -> Result<(), MailError> {
         let uid_set = uid_set(uids);
-        if caps.has_str("MOVE") {
+        if can_move {
             return self
                 .session
                 .uid_mv(&uid_set, to)
@@ -712,7 +1033,7 @@ impl Imap {
             .uid_store(&uid_set, "+FLAGS.SILENT (\\Deleted)")
             .map_err(imap_mutation_err("STORE"))
             .map_err(|error| partial_mutation_err("COPY completed before STORE failed", error))?;
-        if caps.has_str("UIDPLUS") {
+        if uidplus {
             self.session
                 .uid_expunge(&uid_set)
                 .map_err(imap_mutation_err("EXPUNGE"))
@@ -1045,6 +1366,27 @@ fn bodystructure_has_attachments(bs: &BodyStructure<'_>) -> bool {
                 || bodies.iter().any(bodystructure_has_attachments)
         }
     }
+}
+
+fn contact_folders(folders: &[Folder]) -> std::collections::HashSet<String> {
+    let excluded = |role| matches!(role, Some(Role::Junk | Role::Trash | Role::Drafts));
+    let roots: Vec<_> = folders
+        .iter()
+        .filter(|f| excluded(f.role))
+        .map(|f| format!("{}/", f.shown))
+        .collect();
+    folders
+        .iter()
+        .filter(|f| {
+            !excluded(f.role)
+                && !f
+                    .shown
+                    .split('/')
+                    .any(|part| excluded(role_by_name(part, part)))
+                && !roots.iter().any(|root| f.shown.starts_with(root))
+        })
+        .map(|f| f.name.clone())
+        .collect()
 }
 
 fn role_by_name(raw: &str, shown: &str) -> Option<Role> {

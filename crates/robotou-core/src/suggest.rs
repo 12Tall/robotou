@@ -263,6 +263,23 @@ impl SuggestionList {
         self.install(candidates, true, typed, false);
     }
 
+    /// Installs matches already filtered and ranked by their source.
+    /// On a background refresh, keep the same value highlighted or clear
+    /// the highlight if that choice disappeared. Never silently retarget Tab.
+    pub fn ranked_values(&mut self, typed: &str, mut candidates: Vec<Candidate>, refreshing: bool) {
+        candidates.truncate(CANDIDATE_LIMIT);
+        let moved = self.moved;
+        let selection = self
+            .selected
+            .and_then(|i| self.candidates.get(i))
+            .and_then(|c| candidates.iter().position(|item| item.value == c.value));
+        self.install(candidates, true, typed, false);
+        if refreshing {
+            self.selected = selection;
+            self.moved = moved && selection.is_some();
+        }
+    }
+
     /// Lists a local path on a worker. Relative paths use `cwd`; `~` uses HOME/USERPROFILE.
     pub fn path(&mut self, typed: &str, cwd: &Path, folders_only: bool) {
         self.path_with_highlight(typed, cwd, folders_only, true);
