@@ -207,6 +207,7 @@ struct View {
     opening: Option<Document>,
     resume_original: bool,
     offline: bool,
+    confirming: bool,
     retry_now: bool,
     // Ctrl+S is permission for exactly the text visible at that moment.
     save: Option<String>,
@@ -273,7 +274,25 @@ impl View {
     }
 
     fn exchange_failed(&mut self, error: &io::Error) {
-        if self.host.is_some() && (self.saving || self.outstanding_edit) {
+        let recovery = error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<hosted::Recovery>());
+        if let (Some(_), Some(recovery)) = (&self.host, recovery) {
+            match recovery {
+                hosted::Recovery::AwaitingReceipt => {
+                    self.retry_now = !self.confirming;
+                    self.confirming = true;
+                }
+                hosted::Recovery::NotSent => {
+                    // Poll before merging local edits. Saving needs fresh consent.
+                    self.outstanding_edit = false;
+                    self.review_save |= std::mem::take(&mut self.saving);
+                }
+            }
+            self.read_failed(error);
+        } else if self.host.is_some() && (self.confirming || self.saving || self.outstanding_edit) {
+            self.confirming = false;
+            self.retry_now = false;
             self.stop(t!(
                 "Result unknown. Check the host before retrying. Alt+Q to copy."
             ));
@@ -400,6 +419,7 @@ impl View {
     }
 
     fn delivered(&mut self, reply: Reply, sent: Option<String>, host: Option<Status>) {
+        self.confirming = false;
         self.saving = false;
         self.outstanding_edit = false;
         self.offline = false;
@@ -670,7 +690,7 @@ impl View {
                     && k.code == KeyCode::Char('r')
                     && k.modifiers == KeyModifiers::CONTROL =>
             {
-                self.retry_now = k.kind == KeyEventKind::Press;
+                self.retry_now = self.stopped.is_none() && k.kind == KeyEventKind::Press;
             }
             Event::Key(k)
                 if self.host.is_some()
@@ -791,6 +811,8 @@ impl View {
             }
         } else if let Some(error) = &self.stopped {
             format!("{error}  Alt+Q")
+        } else if self.confirming {
+            t!("Checking last write · Ctrl+R retry · Alt+Q copy or leave")
         } else if self.offline {
             t!("Offline · Ctrl+R retry · Alt+Q copy or leave")
         } else if let Some(host) = &self.host {
@@ -1110,7 +1132,11 @@ pub(super) fn run(
             let was_switching = view.switching;
             let req = view.request(name);
             dirty |= view.switching != was_switching;
-            sent = req.edit.clone();
+            // A lookup carries no text. Keep the exact text sent before
+            // disconnect so edits made while offline remain a separate delta.
+            if !view.confirming {
+                sent = req.edit.clone();
+            }
             dirty |= view.save.is_some();
             let save = view.take_save();
             if view.stopped.is_some() {

@@ -192,7 +192,9 @@ impl SettingsPane {
         }
         if updated != text {
             document.save(&updated)?;
-            self.restart_required |= (!change.sync() && change.addon().is_none())
+            self.restart_required |= (!matches!(change, form::Change::Usb(..))
+                && !change.sync()
+                && change.addon().is_none())
                 || (!matches!(change.addon(), Some("otp" | "todo" | "calendar"))
                     && change.addon_enabled() == Some(false));
         }
@@ -214,6 +216,7 @@ impl SettingsPane {
             name.to_string()
         };
         self.message = match &change {
+            form::Change::Usb(..) => t!("Saved {name}.", name),
             _ if change.sync() => t!("Saved {name}.", name=tr(name)),
             _ if change.addon() == Some("otp") && change.addon_enabled() == Some(false) => t!("OTP disabled. The vault is unchanged."),
             _ if matches!(change.addon(),Some("todo"|"calendar")) => t!("Saved {name}.", name = display_name),

@@ -149,6 +149,17 @@ impl App {
         }
         if !matches!(self.mode, Mode::Normal) {
             match ev.kind {
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    if matches!(self.mode, Mode::Usb(_)) =>
+                {
+                    if let Mode::Usb(state) = &mut self.mode {
+                        state.choose(if ev.kind == MouseEventKind::ScrollUp {
+                            state.cursor().saturating_sub(1)
+                        } else {
+                            state.cursor().saturating_add(1)
+                        });
+                    }
+                }
                 MouseEventKind::Down(MouseButton::Left) if self.overlay_bar_down(ev) => {}
                 MouseEventKind::Down(MouseButton::Left) => self.click_in_overlay(ev),
                 MouseEventKind::Drag(MouseButton::Left) => self.overlay_bar_drag(ev.row),
@@ -670,6 +681,7 @@ impl App {
             let part = match self.mode {
                 Mode::HostPicker(_) => robotou_core::ScrollbarPart::HostPicker,
                 Mode::Ports(_) => robotou_core::ScrollbarPart::PortPicker,
+                Mode::Usb(_) => robotou_core::ScrollbarPart::UsbPicker,
                 _ => robotou_core::ScrollbarPart::WorkspacePicker,
             };
             let region =
@@ -689,6 +701,7 @@ impl App {
         let part = match self.mode {
             Mode::HostPicker(_) => robotou_core::ScrollbarPart::HostPicker,
             Mode::Ports(_) => robotou_core::ScrollbarPart::PortPicker,
+            Mode::Usb(_) => robotou_core::ScrollbarPart::UsbPicker,
             _ => robotou_core::ScrollbarPart::WorkspacePicker,
         };
         let region =
@@ -704,6 +717,7 @@ impl App {
         let wanted = first.saturating_add(shown.saturating_sub(1));
         let forwards = self.forward_rows();
         match &mut self.mode {
+            Mode::Usb(state) => state.choose(wanted),
             Mode::Workspaces(state) => {
                 state.selected = wanted.min(state.matches().len().saturating_sub(1));
             }
@@ -727,6 +741,18 @@ impl App {
     fn click_in_overlay(&mut self, ev: MouseEvent) {
         let area = ui::popup_area(self.screen);
         match std::mem::take(&mut self.mode) {
+            Mode::Usb(mut state) if contains(area, ev.column, ev.row) => {
+                if state.details {
+                    state.details = false;
+                } else if let Some(index) =
+                    ui::popup_row_at(area, state.selected, state.rows().len(), ev.column, ev.row)
+                {
+                    state.choose(index);
+                    state.inspect();
+                }
+                self.overlay_scrollbar_content.changed();
+                self.mode = Mode::Usb(state);
+            }
             Mode::Workspaces(state) => {
                 let matches = state.matches();
                 let row = ui::popup_row_at(area, state.selected, matches.len(), ev.column, ev.row);

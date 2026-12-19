@@ -2950,6 +2950,10 @@ fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
             robotou_core::ScrollbarPart::PortPicker,
             "the port picker is an app overlay",
         ),
+        (
+            robotou_core::ScrollbarPart::UsbPicker,
+            "the USB picker is an app overlay tested in usb::tests",
+        ),
     ];
     assert!(excluded.iter().all(|(_, reason)| !reason.is_empty()));
     #[cfg_attr(feature = "mail", allow(unused_mut))]

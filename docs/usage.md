@@ -639,16 +639,26 @@ restarting the host. Ordinary `server stop` refuses unsaved or busy drafts. The 
 unsaved collaboration drafts on that server; it is not needed to leave an editor.
 
 During a polling outage, keep typing in the current view. Offline edits stay in this process's
-memory. Robotou retries reads automatically; **Ctrl+R** requests an earlier retry. It verifies
+memory. Robotou retries reads automatically. **Ctrl+R** requests an earlier retry. It verifies
 the same host draft generation before synchronizing your local changes. Save explicitly after
-reconnecting; an offline Ctrl+S does not authorize a later write. Disjoint changes, including
+reconnecting. Offline Ctrl+S does not authorize a later write. Disjoint changes, including
 interleaved edits on separate unchanged-position lines, can merge. The multi-line fallback rejects
-repeated base lines to avoid editing the wrong occurrence. Ambiguous overlaps, lost write
-acknowledgements and disk conflicts
-stop synchronization rather than overwriting data. Use **Alt+Q → Copy draft**, verify your copy
-outside robotou, then rejoin to check the host. After a disk conflict, preserve both versions
-before reconciling: if the on-disk file exactly matches the shared draft, rejoining recognizes it
-as saved. Otherwise the host keeps the conflicted draft and refuses to overwrite the file.
+repeated base lines to avoid editing the wrong occurrence.
+
+If the connection fails before an edit or save can be sent, Robotou reads the host draft on
+reconnect and merges compatible edits. Review the result before pressing **Ctrl+S** again.
+If the reply was lost, **Checking last write** means you can keep typing while Robotou
+reconnects and checks the outcome. It never resends the uncertain write. A host with
+`collab-receipts-v1` keeps receipts for the last 128 successful tracked writes per document
+in memory. These contain no file contents. Once the host confirms the write, Robotou resumes
+synchronization and checks for changes made by other devices.
+
+If the receipt is unavailable, the host is too old to confirm the write, edits overlap
+ambiguously, or the file conflicts with disk, synchronization stops. Use **Alt+Q → Copy draft**,
+verify your copy outside Robotou, then rejoin to check the host. After a disk conflict, preserve
+both versions before reconciling. If the on-disk file exactly matches the shared draft, rejoining
+recognizes it as saved. Otherwise the host keeps the conflicted draft and refuses to overwrite
+the file.
 
 `--session NAME host:path` is also accepted: the named session starts normally, then opens that
 remote folder and follows the window as usual. A direct remote operand without `--session` first
@@ -1256,7 +1266,26 @@ destination = "deb@dev"      # an SSH config alias or user@host
 root = "/home/deb/project"   # absolute path on the host
 name = "Debian dev box"      # optional
 forwards = ["8080"]          # optional: ports forwarded while it is open
+# usb = ["0483:374b"]        # optional approval for a future USB mapping attempt
 ```
+
+On Linux, choose **File → USB mapping** or run `usb` (also `remote usb list`).
+Type to filter devices, press **Enter** for drivers and matching saved hosts, and
+use **F5** to refresh after plugging in a device or changing a profile. **Esc**
+returns to the list, clears a filter, then closes the window.
+
+If a Linux SSH workspace is connected, opening the list or pressing **F5**
+checks the remote server for `usbip`, `sudo` and `modprobe`. See the result in
+device details. This uses the current login and runs an unprivileged check.
+After a disconnect, press **F5** on the new connection. If the server is
+too old for the check, update it with `remote server install`.
+
+Under **Settings → Remote hosts**, select the host’s **usb** field. Press
+**Ctrl+Space** to list local models, **Tab** to insert a suggestion and **Enter**
+to save. You can also type space-separated `VID:PID` pairs. Clear the field to
+remove the selectors. A selector covers all devices of that model, including
+identical units. The current build only previews matches. It cannot attach or
+detach hardware, and neither inspection nor saving changes local drivers.
 
 The host picker also offers the `Host` names of `~/.ssh/config` and of the files it includes, without
 patterns like `*`. As for `ssh`, an `Include` below a `Host` line counts only for that line's hosts: put

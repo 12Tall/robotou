@@ -9298,7 +9298,9 @@ impl OutageSshd {
         std::fs::write(
             &fixture.config,
             format!(
-                "Host outage-host\n\
+                "Host outage-direct\n\
+                   Port {sshd_port}\n\
+                 Host outage-host outage-direct\n\
                    HostName 127.0.0.1\n\
                    Port {}\n\
                    User {user}\n\
@@ -9390,6 +9392,44 @@ impl OutageSshd {
         }
         let _ = child.wait();
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn with_hosted_lost_reply(
+    saved: &str,
+    run: impl FnOnce(
+        std::sync::Arc<robotou_remote::HostLink>,
+        std::sync::Arc<robotou_remote::HostLink>,
+        &std::path::Path,
+    ),
+) {
+    let fixture = OutageSshd::start();
+    let open = |host| {
+        robotou_remote::connection::link_once(&fixture.ssh(), host)
+            .unwrap()
+            .0
+    };
+    // Only one client crosses the relay. Hold its reply once the explicit
+    // save reaches disk, then retire that connection before any bytes resume.
+    let desk = open("outage-host");
+    let peer = open("outage-direct");
+    let relay = &fixture.relay;
+    relay.hold_server_bytes_after(fixture.project.join("notes.txt"), saved.into());
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let until = Instant::now() + Duration::from_secs(15);
+            while !relay.control.state().hold_server_bytes && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let held = relay.control.state().hold_server_bytes;
+            relay.mend();
+            assert!(
+                held,
+                "did not observe a committed write before cutting the reply"
+            );
+        });
+        run(desk, peer, &fixture.project);
+    });
 }
 
 #[cfg(target_os = "linux")]

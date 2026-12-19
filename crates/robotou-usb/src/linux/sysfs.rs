@@ -1045,3 +1045,105 @@ fn root_hub_name(name: &str) -> bool {
 pub(crate) fn test_root_hub_name(name: &str) -> bool {
     root_hub_name(name)
 }
+
+impl LinuxSysfs {
+    /// Capture additional wire fields from the pinned sysfs directory. The
+    /// caller must have compared this pin with the lease's incarnation.
+    pub(super) fn export_attributes(
+        &self,
+        pin: &PinnedDevice,
+    ) -> Result<super::export::Attributes, UsbError> {
+        let invalid = || {
+            UsbError::new(
+                UsbErrorKind::Unavailable,
+                "incomplete USB configuration for export",
+            )
+        };
+        let path = self.sys_root.join(&pin.relative);
+        let read = |name: &str| {
+            let bytes = read_attribute(self, &pin.directory, &path, name).map_err(|_| invalid())?;
+            if bytes.len() > 16 || !bytes.is_ascii() {
+                return Err(invalid());
+            }
+            Ok(bytes)
+        };
+        let decimal = |name: &str| -> Result<u8, UsbError> {
+            let bytes = read(name)?;
+            let text = parse_text(&bytes).ok_or_else(invalid)?;
+            if !text.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            text.parse().map_err(|_| invalid())
+        };
+        let hex = |name: &str| parse_hex_u8(read(name)?).ok_or_else(invalid);
+        // The inventory tolerates missing optional attributes for display.
+        // They must be present and equal on the wire, even when zero.
+        let desc = &pin.incarnation.descriptors;
+        if parse_hex_u16(read("bcdDevice")?) != Some(desc.bcd_device)
+            || hex("bDeviceClass")? != desc.device_class
+            || decimal("bNumConfigurations")? != desc.configuration_count
+            || desc.configuration_count == 0
+        {
+            return Err(invalid());
+        }
+        let speed = match parse_text(&read("speed")?) {
+            Some("1.5") => 1,
+            Some("12") => 2,
+            Some("480") => 3,
+            Some("5000") => 5,
+            Some("10000" | "20000") => 6,
+            _ => {
+                return Err(UsbError::new(
+                    UsbErrorKind::Unsupported,
+                    "unsupported USB speed",
+                ))
+            }
+        };
+        let attributes = super::export::Attributes {
+            speed,
+            subclass: hex("bDeviceSubClass")?,
+            protocol: hex("bDeviceProtocol")?,
+            configuration: decimal("bConfigurationValue")?,
+            interfaces: decimal("bNumInterfaces")?,
+        };
+        if attributes.configuration == 0
+            || attributes.interfaces == 0
+            || usize::from(attributes.interfaces) > crate::MAX_INTERFACES_PER_DEVICE
+        {
+            return Err(invalid());
+        }
+        self.revalidate_incarnation(pin)?;
+        Ok(attributes)
+    }
+
+    pub(super) fn check_export_source(
+        &self,
+        pin: &PinnedDevice,
+        attributes: &super::export::Attributes,
+    ) -> Result<(), UsbError> {
+        let inspection = self.inspect_pinned_device(pin)?;
+        if !inspection.device.attachable()
+            || inspection.incomplete_reason.is_some()
+            || inspection.device.interfaces.len() != usize::from(attributes.interfaces)
+        {
+            return Err(UsbError::new(
+                UsbErrorKind::Unavailable,
+                "USB source is unavailable or has incomplete interfaces",
+            ));
+        }
+        let prefix = format!("{}:{}.", pin.incarnation.busid, attributes.configuration);
+        if inspection.device.interfaces.iter().any(|i| {
+            i.class.is_none()
+                || i.interface
+                    .strip_prefix(&prefix)
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .is_none()
+        }) {
+            return Err(UsbError::new(
+                UsbErrorKind::Unavailable,
+                "USB interface configuration changed",
+            ));
+        }
+        Ok(())
+    }
+}

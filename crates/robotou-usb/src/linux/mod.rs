@@ -1,6 +1,7 @@
 //! Linux USB inventory and fixed privileged process backends.
 
 mod command;
+pub mod export;
 pub mod journal;
 mod launcher;
 pub mod locks;

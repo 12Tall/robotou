@@ -67,6 +67,7 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
             if app.remote.connection.is_some() {
                 list.push(("Ports: forward one here…", "remote.ports", Always));
             }
+            list.push(("USB mapping: inspect local devices", "remote.usb", Always));
             if app.remote.workspace.is_some() {
                 list.push(("Terminal on the host", "remote.terminal", Always));
                 list.push(("Close remote workspace", "remote.close", Always));

@@ -22,6 +22,27 @@ USB forwarding is designed for a Linux device owner and a Linux SSH host. It mov
 
 The accepted crash guarantee is bounded restoration after crashes of the normal UI, SSH process, server relay, or helper worker, plus same-boot journal recovery. It cannot promise immediate restoration after power loss, a wedged kernel, or simultaneous loss of every privileged restorer.
 
+## Current transport and activation boundary
+
+The USB picker runs a read-only `__usb-probe` on Linux servers advertising
+`usb-probe-v1`. It uses an ordinary process on the connected workspace link.
+The client and generation are captured together. Changing connections discards
+the result. Tool presence says nothing about elevation or driver readiness.
+
+The internal Linux exporter pins a sysfs object, checks its configuration and
+prepares a connected IPv4 loopback pair. The temporary listener closes before
+negotiation. The [Linux USB/IP import exchange](https://docs.kernel.org/usb/usbip_protocol.html)
+is limited to one bus ID. The data channel checks its lease and the original
+connection before delivery. It returns credit after consuming each server chunk.
+
+The transport tests use a real server process channel on a local test server,
+fixture sysfs and a TCP pair. The remote importer and kernel endpoints are
+simulated. No driver changes or user-facing attach operation are enabled.
+Activation still requires journaled handoff, both guardians, restoration,
+independent review and two-host hardware validation. The channel checks its
+deadline between chunks and during credit waits. It cannot interrupt an
+in-progress shared writer call, so guardian expiry must remain independent.
+
 ## Pass 1 boundary
 
 Pass 1 supplies only the model and read-only seams:

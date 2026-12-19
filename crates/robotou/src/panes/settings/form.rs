@@ -47,6 +47,8 @@ pub enum Control {
     Text,
     /// A list of words (a command and its arguments), typed with spaces between.
     Words,
+    /// Hold the profile so a reordered host list cannot redirect approval.
+    Usb(Box<toml::Value>),
     /// A list with one complete value per line; spaces inside a value are preserved.
     List,
 }
@@ -110,6 +112,7 @@ pub enum Change {
     Set(Path, Value),
     /// Back to the default: the key is removed.
     Remove(Path),
+    Usb(Path, Box<toml::Value>, String),
     AddHost {
         id: String,
         destination: String,
@@ -232,6 +235,7 @@ pub struct Form {
     pub problem: Option<String>,
     suggestions: SuggestionList,
     host_values: fn() -> Vec<String>,
+    usb_values: fn(&str) -> Vec<robotou_core::suggest::Candidate>,
 }
 
 const LABEL_WIDTH: usize = 24;
@@ -353,6 +357,7 @@ impl Form {
             problem: None,
             suggestions: SuggestionList::default(),
             host_values: robotou_remote::hosts::user_ssh_config_hosts,
+            usb_values: crate::usb::suggestions,
         };
         form.reload(text);
         form
@@ -389,13 +394,15 @@ impl Form {
             return;
         }
         let editing = self.editing.take();
-        let selected = self.selected_field().map(|field| field.path.clone());
+        let selected = self
+            .selected_field()
+            .map(|field| (field.path.clone(), field.control.clone()));
         self.reload(text);
-        if let (Some(editing), Some(path)) = (editing, selected) {
+        if let (Some(editing), Some((path, control))) = (editing, selected) {
             if let Some(index) = self
                 .rows
                 .iter()
-                .position(|row| matches!(row, Row::Field(field) if field.path == path))
+                .position(|row| matches!(row, Row::Field(field) if field.path == path && (!matches!(control, Control::Usb(_)) || control == field.control)))
             {
                 self.selected = index;
                 self.editing = Some(editing);
@@ -626,7 +633,20 @@ impl Form {
         let offers = self.selected_offers_suggestions();
         if offers && key.code == KeyCode::Char(' ') && key.modifiers.contains(KeyModifiers::CONTROL)
         {
-            self.refresh_suggestions(false);
+            if self
+                .selected_field()
+                .is_some_and(|f| matches!(f.control, Control::Usb(_)))
+            {
+                if self.editing.is_none() {
+                    self.activate(1);
+                }
+                let typed = self.editing.as_ref().map(Input::string).unwrap_or_default();
+                let usb_values = self.usb_values;
+                self.suggestions
+                    .request_values("", move || usb_values(&typed));
+            } else {
+                self.refresh_suggestions(false);
+            }
             return Outcome::None;
         }
         if offers {
@@ -788,7 +808,7 @@ impl Form {
         self.selected_takes_path()
             || matches!(
                 field.control,
-                Control::Choice(_) | Control::Number(..) | Control::Words
+                Control::Choice(_) | Control::Number(..) | Control::Words | Control::Usb(_)
             )
             || matches!(field.path.as_slice(), [.., Seg::Key(key)] if key == "api_key_env" || key == "destination")
     }
@@ -830,6 +850,11 @@ impl Form {
         };
         let values: Vec<String> = match field.control {
             Control::Choice(options) => options,
+            // Only enumerate hardware on explicit Ctrl+Space.
+            Control::Usb(_) => {
+                self.suggestions.close();
+                return;
+            }
             Control::Words if !typed.contains(char::is_whitespace) => {
                 let current = typed.clone();
                 self.suggestions
@@ -920,7 +945,11 @@ impl Form {
                     field.label.clone(),
                 ),
                 Control::Choice(_) => self.cycle(by),
-                Control::Number(..) | Control::Text | Control::Words | Control::List => {
+                Control::Number(..)
+                | Control::Text
+                | Control::Words
+                | Control::List
+                | Control::Usb(_) => {
                     let now = field.value.clone().unwrap_or_default();
                     self.editing = Some(Input::new(&now));
                     Outcome::None
@@ -975,7 +1004,13 @@ impl Form {
     fn reset(&mut self) -> Outcome {
         match self.selected_field() {
             Some(field) if field.value.is_some() => {
-                Outcome::Change(Change::Remove(field.path.clone()), field.label.clone())
+                let change = match &field.control {
+                    Control::Usb(host) => {
+                        Change::Usb(field.path.clone(), host.clone(), String::new())
+                    }
+                    _ => Change::Remove(field.path.clone()),
+                };
+                Outcome::Change(change, field.label.clone())
             }
             _ => Outcome::None,
         }
@@ -1025,6 +1060,15 @@ impl Form {
         let Some(field) = self.selected_field().cloned() else {
             return Outcome::None;
         };
+        if let Control::Usb(host) = field.control {
+            if typed == field.value.as_deref().unwrap_or_default() {
+                return Outcome::None;
+            }
+            if usb_ids(&typed).is_err() {
+                self.editing = Some(input);
+            }
+            return Outcome::Change(Change::Usb(field.path, host, typed), field.label);
+        }
         if field.control == Control::List {
             let strings = typed
                 .split('\n')
@@ -1880,6 +1924,7 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
                 "What ssh connects to: user@host or a Host of ~/.ssh/config",
             ),
             ("root", "The project folder on the host"),
+            ("usb", "Ctrl+Space selects USB models. Saving allows future mapping attempts for each VID:PID. Forwarding is inactive."),
         ] {
             let at = vec![
                 Seg::Key("remote".into()),
@@ -1892,7 +1937,7 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
                 path: at,
                 label: format!("{id} · {key}"),
                 help,
-                control: Control::Text,
+                control: if key == "usb" { Control::Usb(Box::new(host.clone())) } else { Control::Text },
                 default: String::new(),
                 on: false,
             }));
@@ -1973,6 +2018,21 @@ pub fn chrome() -> Vec<&'static str> {
     out
 }
 
+fn usb_ids(typed: &str) -> Result<Array> {
+    let mut seen = std::collections::HashSet::new();
+    let mut ids = Array::new();
+    for word in typed.split_whitespace() {
+        let id = robotou_usb::UsbId::parse(word).map_err(|_| {
+            anyhow::anyhow!(t!("Enter USB models as VID:PID, for example 0483:374b"))
+        })?;
+        if !seen.insert(id) {
+            bail!(t!("This USB model is already listed"));
+        }
+        ids.push(id.to_string());
+    }
+    Ok(ids)
+}
+
 /// `text` with `change` made, comments and everything else kept.
 pub fn apply(text: &str, change: &Change) -> Result<String> {
     let mut doc: DocumentMut = text.parse().map_err(|_| {
@@ -1981,6 +2041,22 @@ pub fn apply(text: &str, change: &Change) -> Result<String> {
         ))
     })?;
     match change {
+        Change::Usb(at, expected, typed) => {
+            let parent = &at[..at.len() - 1];
+            let parsed: toml::Table = text.parse()?;
+            if lookup(&parsed, parent) != Some(expected.as_ref()) {
+                bail!(t!(
+                    "Host settings changed. Reload before editing USB models."
+                ));
+            }
+            let ids = usb_ids(typed)?;
+            let table = table_at(doc.as_table_mut(), parent)?;
+            if ids.is_empty() {
+                table.remove("usb");
+            } else {
+                table.insert("usb", Item::Value(Value::Array(ids)));
+            }
+        }
         Change::Set(at, value) => {
             let (Some(Seg::Key(key)), parent) = (at.last(), &at[..at.len() - 1]) else {
                 bail!(t!(
@@ -2077,6 +2153,62 @@ pub fn apply(text: &str, change: &Change) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const HOST: &str =
+        "[[remote.hosts]]\nid='dev'\ndestination='lab'\nroot='/work' # keep\nusb=['1234:abcd']\n";
+
+    #[test]
+    fn usb_model_completion_preserves_existing_entries_and_rechecks_host_before_save() {
+        let mut form = Form::new(HOST);
+        assert!(form.select("remote.hosts.usb"));
+        form.usb_values = |typed| {
+            vec![robotou_core::suggest::Candidate {
+                value: format!("{typed} 0483:374B"),
+                label: "Probe".into(),
+                folder: false,
+            }]
+        };
+        form.handle_key(&KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !form.poll() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        assert!(matches!(form.handle_key(&tab), Outcome::None));
+        let Outcome::Change(change, _) = form.handle_key(&enter) else {
+            panic!()
+        };
+        assert!(apply(&HOST.replace("lab", "other"), &change).is_err());
+        let updated = apply(HOST, &change).unwrap();
+        assert!(updated.contains("# keep"));
+        let profiles = robotou_remote::hosts::profiles_from_toml(&updated).unwrap();
+        assert_eq!(profiles[0].usb, ["1234:abcd", "0483:374b"]);
+        form.reload(&updated);
+        let Outcome::Change(remove, _) = form.reset() else {
+            panic!()
+        };
+        assert!(apply(&updated.replace("dev", "other"), &remove).is_err());
+        assert!(!apply(&updated, &remove).unwrap().contains("usb"));
+    }
+
+    #[test]
+    fn usb_invalid_or_duplicate_model_keeps_draft_only_on_original_host() {
+        for word in [" bad", " 1234:ABCD"] {
+            let mut form = Form::new(HOST);
+            assert!(form.select("remote.hosts.usb"));
+            form.activate(1);
+            form.paste(word);
+            let Outcome::Change(change, _) = form.commit_pending() else {
+                panic!()
+            };
+            assert!(apply(HOST, &change).is_err());
+            assert!(form.editing.is_some());
+            form.reload_preserving_edit(&HOST.replace("dev", "other"));
+            assert!(form.editing.is_none());
+        }
+    }
 
     fn field<'a>(form: &'a Form, name: &str) -> &'a Field {
         form.rows

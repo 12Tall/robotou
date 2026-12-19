@@ -1391,6 +1391,12 @@ impl App {
         dirty |= self.tell_on_a_thread(robotou_server::local::why_on_a_thread());
         dirty |= self.poll_palette();
         dirty |= self.poll_remote();
+        if let Mode::Usb(state) = &mut self.mode {
+            if state.poll() | state.probe.poll(self.remote.connection.as_ref()) {
+                self.overlay_scrollbar_content.changed();
+                dirty = true;
+            }
+        }
         dirty |= self.poll_transfers();
         dirty |= self.poll_changes();
         dirty |= self.poll_finding();
@@ -1467,6 +1473,7 @@ impl App {
             Mode::Palette(_) => self.handle_palette_key(key),
             Mode::HostPicker(_) => self.handle_host_picker_key(key),
             Mode::Ports(_) => self.handle_ports_key(key),
+            Mode::Usb(_) => self.handle_usb_key(key),
             Mode::Workspaces(_) => self.handle_workspace_picker_key(key),
             Mode::Context(_) => self.handle_context_key(key),
             Mode::Password(_) => self.handle_password_key(key),
@@ -1550,6 +1557,11 @@ impl App {
     pub fn handle_paste(&mut self, text: &str) {
         self.recommendations.interrupt_review();
         self.changed = true;
+        if let Mode::Usb(state) = &mut self.mode {
+            state.paste(text);
+            self.overlay_scrollbar_content.changed();
+            return;
+        }
         if matches!(self.mode, Mode::Palette(_)) {
             self.paste_in_palette(text);
             return;
@@ -2735,6 +2747,8 @@ impl App {
                     | "remote.diff"
                     | "remote.forward"
                     | "remote.ports"
+                    | "remote.usb"
+                    | "remote.usb.list"
                     | "remote.unforward"
                     | "remote.forwards"
                     | "ssh.connect"
@@ -3199,6 +3213,13 @@ impl App {
             "remote.server_install" => self.remote_server_install(&args),
             "remote.server_remove" => self.remote_server_remove(args.first().map(String::as_str)),
             "remote.ports" => self.open_ports(),
+            "remote.usb" | "remote.usb.list" => {
+                if !args.is_empty() {
+                    bail!(t!("Usage: usb or remote usb list"));
+                }
+                self.overlay_scrollbar_content.changed();
+                self.mode = Mode::Usb(crate::usb::Picker::open(self.remote.connection.as_ref()));
+            }
             "ssh.connect" => match args.first() {
                 Some(destination) => {
                     self.ssh_connect(destination);
@@ -4521,6 +4542,8 @@ fn build_registry() -> CommandRegistry {
             "Remote: ports on the host — forward one here, or stop a forward",
         )
         .slash("ports"),
+        CommandSpec::new("remote.usb", "USB mapping: inspect local devices").slash("usb"),
+        CommandSpec::new("remote.usb.list", "List local USB devices").slash("remote usb list"),
         CommandSpec::new(
             "sessions.open",
             "Sessions: the workspace's terminal sessions and kept jobs, here and on the host",

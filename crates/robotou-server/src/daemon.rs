@@ -1827,7 +1827,9 @@ fn welcome(server: &Server, conn: &Conn) -> bool {
                 .filter(|capability| {
                     !matches!(
                         **capability,
-                        crate::proto::CAN_SCOPED_FILES | crate::proto::CAN_COLLAB
+                        crate::proto::CAN_SCOPED_FILES
+                            | crate::proto::CAN_COLLAB
+                            | crate::proto::CAN_COLLAB_RECEIPTS
                     ) || crate::scoped_files::supported()
                 })
                 .copied()
@@ -1835,6 +1837,7 @@ fn welcome(server: &Server, conn: &Conn) -> bool {
                     crate::proto::CAN_SHELL_INTEGRATION,
                     crate::proto::CAN_PROBE_ADMISSION,
                 ])
+                .chain(cfg!(target_os = "linux").then_some(crate::proto::CAN_USB_PROBE))
                 .map(str::to_string)
                 .collect(),
         },
@@ -1848,7 +1851,12 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
         Op::Info => conn.reply(&Reply::ok(rid, crate::host::info())),
         Op::Collaborate { request } => {
             let drafts = server.drafts.clone();
-            in_background(conn, rid, move || drafts.handle(request));
+            in_background(conn, rid, move || drafts.handle(request, None));
+            Ok(())
+        }
+        Op::CollaborateTracked { request, tracking } => {
+            let drafts = server.drafts.clone();
+            in_background(conn, rid, move || drafts.handle(request, Some(tracking)));
             Ok(())
         }
         Op::Metrics => {

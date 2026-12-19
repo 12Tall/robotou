@@ -18,6 +18,7 @@ pub mod server_files;
 pub mod server_process;
 pub mod sftp;
 pub mod ssh;
+pub mod usb;
 pub mod windows;
 
 pub use askpass::{Askpass, CodeAsked, NewKey, Wanted};

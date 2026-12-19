@@ -293,6 +293,7 @@ struct SharedLink {
 
 /// The connection to a host's server, made when first needed and made again when it ended.
 pub struct HostLink {
+    pub(crate) usb_probe_busy: Arc<AtomicBool>,
     shared: Arc<SharedLink>,
 }
 
@@ -310,6 +311,7 @@ impl HostLink {
 
     fn from_parts(open: Opener, status: ConnectionStatus, generation: u64) -> HostLink {
         HostLink {
+            usb_probe_busy: Arc::default(),
             shared: Arc::new(SharedLink {
                 open,
                 state: Mutex::new(LinkState {
@@ -556,12 +558,26 @@ impl HostLink {
 
     /// The client of the connection while there is one; never makes one, so no login starts.
     pub fn connected(&self) -> Option<Client> {
-        match &self.state().status {
+        self.pin_connected().map(|(client, _)| client)
+    }
+
+    /// Snapshot both pieces under one lock, without opening or retrying a link.
+    pub(crate) fn pin_connected(&self) -> Option<(Client, u64)> {
+        let state = self.state();
+        match &state.status {
             ConnectionStatus::Connected(link) if !link.client.is_closed() => {
-                Some(link.client.clone())
+                Some((link.client.clone(), state.generation))
             }
             _ => None,
         }
+    }
+
+    pub(crate) fn pin_current(&self, client: &Client, generation: u64) -> bool {
+        let state = self.state();
+        state.generation == generation
+            && matches!(&state.status,
+            ConnectionStatus::Connected(link)
+                if !link.client.is_closed() && link.client.connection_id() == client.connection_id())
     }
 
     /// The connected client now. When it is down, starts the one opener and answers
@@ -1216,7 +1232,7 @@ impl RemoteFiles for ServerFiles {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct OneWrite(bool);
@@ -1715,12 +1731,12 @@ mod tests {
     use std::time::Duration;
 
     /// A server on a place of its own; stopped when dropped.
-    struct Server {
+    pub(crate) struct Server {
         place: Place,
     }
 
     impl Server {
-        fn start(place: &Place) -> Server {
+        pub(crate) fn start(place: &Place) -> Server {
             let (ready, started) = std::sync::mpsc::channel();
             let at = place.clone();
             std::thread::spawn(move || {

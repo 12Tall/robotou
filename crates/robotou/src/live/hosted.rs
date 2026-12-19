@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use robotou_core::t;
 use robotou_remote::{server_files::Link, HostLink, OpenSsh};
-use robotou_server::collab::{self, Version};
+use robotou_server::collab::{self, Tracking, Version};
+use robotou_server::proto::CAN_COLLAB_RECEIPTS;
 
 use super::{browser::Browser, peer, Document, Reply, Request};
 use crate::{workspace_operand_with, WorkspaceOperand};
@@ -101,6 +102,59 @@ pub(super) fn transient(error: &io::Error) -> bool {
     )
 }
 
+// Only the transport knows whether it reached the point of sending a write.
+#[derive(Debug)]
+pub(super) enum Recovery {
+    NotSent,
+    AwaitingReceipt,
+}
+
+impl Recovery {
+    fn on_transient(self, error: io::Error) -> io::Error {
+        if transient(&error) {
+            io::Error::new(error.kind(), self)
+        } else {
+            error
+        }
+    }
+}
+
+impl std::fmt::Display for Recovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotSent => "collaboration write not sent",
+            Self::AwaitingReceipt => "awaiting collaboration acknowledgement",
+        })
+    }
+}
+impl std::error::Error for Recovery {}
+
+struct Pending {
+    id: [u8; 16],
+    version: Version,
+    edited: bool,
+}
+
+fn confirm(
+    pending: &Pending,
+    request: &collab::Request,
+    lookup: impl FnOnce(Tracking) -> io::Result<collab::Snapshot>,
+) -> io::Result<collab::Snapshot> {
+    if request.known != Some(pending.version) || request.edit.is_some() || request.save {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let reply = lookup(Tracking::Lookup(pending.id))
+        .map_err(|error| Recovery::AwaitingReceipt.on_transient(error))?;
+    // This is a delayed acknowledgement, never an arbitrary newer snapshot.
+    if reply.text.is_some()
+        || reply.version.generation != pending.version.generation
+        || pending.version.epoch.checked_add(u64::from(pending.edited)) != Some(reply.version.epoch)
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    validate_snapshot(reply)
+}
+
 // Retry only version-bound polls. Even a save without an edit is a write.
 fn exchange(
     request: &collab::Request,
@@ -130,8 +184,14 @@ fn exchange(
             v.epoch.checked_add(u64::from(request.edit.is_some())) == Some(snapshot.version.epoch)
         }
     };
-    if !valid
-        || snapshot.labels.len() > 64
+    if !valid {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    validate_snapshot(snapshot)
+}
+
+fn validate_snapshot(snapshot: collab::Snapshot) -> io::Result<collab::Snapshot> {
+    if snapshot.labels.len() > 64
         || snapshot.labels.iter().any(|label| {
             label.len() > 64
                 || label.is_empty()
@@ -174,6 +234,7 @@ pub(super) fn transport(
 ) -> impl FnMut(Request, bool) -> io::Result<(Reply, Option<Status>)> {
     let mut active = (1, path);
     let mut generation = None;
+    let mut pending: Option<Pending> = None;
     move |req: Request, save| {
         let id = req.document.unwrap_or(active.0);
         let path = req.open.as_ref().unwrap_or(&active.1);
@@ -197,11 +258,53 @@ pub(super) fn transport(
             edit: req.edit,
             save,
         };
-        let snapshot = exchange(
-            &request,
-            || link.with_once(|client| client.collaborate(request.clone())),
-            std::thread::sleep,
-        )?;
+        let snapshot = if let Some(previous) = &pending {
+            let ack = confirm(previous, &request, |tracking| {
+                let (client, _) = link.client()?;
+                client.collaborate_tracked(request.clone(), tracking)
+            })?;
+            pending = None;
+            ack
+        } else {
+            let result = exchange(
+                &request,
+                || {
+                    // Acquire once. The write must not move to a second
+                    // connection when its acknowledgement is lost.
+                    let writing = request.edit.is_some() || save;
+                    let (client, _) = link.client().map_err(|error| {
+                        if writing {
+                            Recovery::NotSent.on_transient(error)
+                        } else {
+                            error
+                        }
+                    })?;
+                    if let Some(version) =
+                        known.filter(|_| writing && client.can(CAN_COLLAB_RECEIPTS))
+                    {
+                        let mut id = [0; 16];
+                        rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut id)
+                            .map_err(|_| io::Error::other("cannot allocate write ID"))?;
+                        pending = Some(Pending {
+                            id,
+                            version,
+                            edited: request.edit.is_some(),
+                        });
+                        client.collaborate_tracked(request.clone(), Tracking::Apply(id))
+                    } else {
+                        client.collaborate(request.clone())
+                    }
+                },
+                std::thread::sleep,
+            );
+            if let Err(error) = &result {
+                if pending.is_some() && transient(error) {
+                    return Err(io::Error::new(error.kind(), Recovery::AwaitingReceipt));
+                }
+            }
+            pending = None;
+            result?
+        };
         // Commit the new identity only after a complete, validated join.
         generation = Some(snapshot.version.generation);
         if let Some(open) = req.open {
@@ -232,6 +335,59 @@ pub(super) fn transport(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmation_only_accepts_the_original_write_result() {
+        let version = Version {
+            generation: [1; 16],
+            epoch: 7,
+        };
+        let mut pending = Pending {
+            id: [3; 16],
+            version,
+            edited: false,
+        };
+        let mut req = collab::Request {
+            root: "/work".into(),
+            session: "work".into(),
+            path: "notes".into(),
+            device: "desk".into(),
+            known: Some(version),
+            edit: None,
+            save: false,
+        };
+        let mut ack = collab::Snapshot {
+            version,
+            text: None,
+            dirty: false,
+            conflict: false,
+            devices: 1,
+            labels: vec![],
+        };
+        // Saving alone leaves the epoch unchanged.
+        confirm(&pending, &req, |tracking| {
+            assert_eq!(tracking, Tracking::Lookup(pending.id));
+            Ok(ack.clone())
+        })
+        .unwrap();
+        pending.edited = true;
+        assert!(confirm(&pending, &req, |_| Ok(ack.clone())).is_err());
+        ack.version.epoch += 1;
+        confirm(&pending, &req, |_| Ok(ack.clone())).unwrap();
+        ack.text = Some("unrelated".into());
+        assert!(confirm(&pending, &req, |_| Ok(ack.clone())).is_err());
+        ack.text = None;
+        ack.version.generation = [2; 16];
+        assert!(confirm(&pending, &req, |_| Ok(ack.clone())).is_err());
+        req.save = true;
+        assert!(confirm(&pending, &req, |_| unreachable!()).is_err());
+        req.save = false;
+        req.edit = Some("new".into());
+        assert!(confirm(&pending, &req, |_| unreachable!()).is_err());
+        req.edit = None;
+        req.known = None;
+        assert!(confirm(&pending, &req, |_| unreachable!()).is_err());
+    }
 
     #[test]
     fn retries_polls_but_never_unacknowledged_edits_or_saves() {

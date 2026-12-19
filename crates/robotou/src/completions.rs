@@ -212,7 +212,7 @@ fn safe(text: &str) -> bool {
         && (!text.starts_with('-') || text.starts_with("--") || matches!(text, "-h" | "-V"))
 }
 
-fn bounded_text(path: &Path, limit: u64) -> Option<String> {
+pub(crate) fn bounded_text(path: &Path, limit: u64) -> Option<String> {
     use std::io::Read as _;
 
     let metadata = std::fs::metadata(path).ok()?;

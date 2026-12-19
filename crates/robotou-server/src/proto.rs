@@ -42,12 +42,18 @@ pub const CAN_METRICS: &str = "metrics";
 pub const CAN_SCOPED_FILES: &str = "scoped-files";
 /// A versioned draft can outlive any of its editing clients.
 pub const CAN_COLLAB: &str = "collab-v1";
+/// The host can confirm an earlier edit/save without resending it.
+pub const CAN_COLLAB_RECEIPTS: &str = "collab-receipts-v1";
 
 /// Optional: Attach can negotiate shell integration and a local launch environment.
 pub const CAN_SHELL_INTEGRATION: &str = "shell-integration-v1";
 
 /// Optional: integrated probes are admitted atomically only for an exclusive attachment.
 pub const CAN_PROBE_ADMISSION: &str = "probe-admission";
+
+/// The Linux executable understands the read-only USB capability probe.
+/// This does not advertise permission or support for attaching a device.
+pub const CAN_USB_PROBE: &str = "usb-probe-v1";
 
 /// What is between the paths of [`Op::FsWalk`]'s joined answer. No path holds it: they are relative
 /// and have no empty part.
@@ -64,6 +70,7 @@ pub const CAN: &[&str] = &[
     CAN_METRICS,
     CAN_SCOPED_FILES,
     CAN_COLLAB,
+    CAN_COLLAB_RECEIPTS,
 ];
 
 /// A whole environment, for a program to run as if the client had started it. It can hold keys:
@@ -403,6 +410,10 @@ pub enum Op {
     Metrics,
     /// Exchange one versioned draft with the host; never implies a disk write unless requested.
     Collaborate { request: crate::collab::Request },
+    CollaborateTracked {
+        request: crate::collab::Request,
+        tracking: crate::collab::Tracking,
+    },
     /// Where each of `names` is on the server's `PATH`: an object of the ones found.
     Which { names: Vec<String> },
     /// The sessions running.

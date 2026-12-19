@@ -551,3 +551,141 @@ fn unknown_and_previous_daemon_generations_cannot_edit() {
     assert_eq!(after_rejection.version, current.version);
     assert_eq!(after_rejection.text.as_deref(), Some("generation zero"));
 }
+
+#[test]
+fn receipts_acknowledge_only_the_original_write_even_after_another_device_edits() {
+    use crate::collab::Tracking::{Apply, Lookup};
+    let server = TestServer::start();
+    let files = tempfile::tempdir().unwrap();
+    let root = root(&files);
+    let path = files.path().join("notes");
+    std::fs::write(&path, "base").unwrap();
+    std::fs::write(files.path().join("other"), "base").unwrap();
+    let desk = server.client();
+    let base = join(&desk, &root, "session", "notes", "desk").version;
+    let query = request(&root, "session", "notes", "desk", Some(base));
+    let mut edit = query.clone();
+    edit.edit = Some("文稿".into());
+    edit.save = true;
+    let written = desk
+        .collaborate_tracked(edit.clone(), Apply([1; 16]))
+        .unwrap();
+    assert!(!written.dirty && written.text.is_none());
+    drop(desk);
+    let laptop = server.client();
+    let mut later = request(&root, "session", "notes", "laptop", Some(written.version));
+    later.edit = Some("文稿 + 另一端".into());
+    let newer = laptop.collaborate(later).unwrap();
+    let desk = server.client();
+    let ack = desk
+        .collaborate_tracked(query.clone(), Lookup([1; 16]))
+        .unwrap();
+    assert_eq!(ack.version, written.version);
+    assert!(!ack.dirty && ack.text.is_none());
+    assert!(desk
+        .collaborate_tracked(edit.clone(), Lookup([1; 16]))
+        .is_err());
+    assert!(desk.collaborate_tracked(edit, Apply([1; 16])).is_err());
+    assert!(desk
+        .collaborate_tracked(query.clone(), Apply([2; 16]))
+        .is_err());
+    for wrong in [
+        Request {
+            known: None,
+            ..query.clone()
+        },
+        Request {
+            device: "laptop".into(),
+            ..query.clone()
+        },
+        Request {
+            path: "other".into(),
+            ..query.clone()
+        },
+        Request {
+            session: "other".into(),
+            ..query.clone()
+        },
+        Request {
+            known: Some(written.version),
+            ..query.clone()
+        },
+        Request {
+            known: Some(Version {
+                generation: [0; 16],
+                ..base
+            }),
+            ..query.clone()
+        },
+        Request {
+            save: true,
+            ..query.clone()
+        },
+    ] {
+        assert!(desk.collaborate_tracked(wrong, Lookup([1; 16])).is_err());
+    }
+    assert!(desk
+        .collaborate_tracked(query.clone(), Lookup([7; 16]))
+        .is_err());
+    let current = desk.collaborate(query).unwrap();
+    assert_eq!(current.version, newer.version);
+    assert_eq!(current.text.as_deref(), Some("文稿 + 另一端"));
+    assert!(current.dirty);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "文稿");
+}
+
+#[test]
+fn receipts_never_confirm_failed_saves_stale_edits_or_evicted_ids() {
+    use crate::collab::Tracking::{Apply, Lookup};
+    let server = TestServer::start();
+    let files = tempfile::tempdir().unwrap();
+    let root = root(&files);
+    let path = files.path().join("notes");
+    std::fs::write(&path, "start").unwrap();
+    let client = server.client();
+    let mut version = join(&client, &root, "session", "notes", "desk").version;
+    let initial = request(&root, "session", "notes", "desk", Some(version));
+    for i in 0u8..=128 {
+        let mut edit = initial.clone();
+        edit.known = Some(version);
+        edit.edit = Some(format!("change {i}"));
+        version = client
+            .collaborate_tracked(edit, Apply([i; 16]))
+            .unwrap()
+            .version;
+    }
+    assert!(client
+        .collaborate_tracked(initial.clone(), Lookup([0; 16]))
+        .is_err());
+    let stale = Request {
+        edit: Some("stale".to_owned()),
+        ..initial.clone()
+    };
+    assert!(client
+        .collaborate_tracked(stale, Apply([201; 16]))
+        .unwrap()
+        .text
+        .is_some());
+    assert!(client
+        .collaborate_tracked(initial.clone(), Lookup([201; 16]))
+        .is_err());
+    let latest = Request {
+        known: Some(version),
+        ..initial
+    };
+    std::fs::write(&path, "external").unwrap();
+    let save = Request {
+        save: true,
+        ..latest.clone()
+    };
+    assert!(
+        client
+            .collaborate_tracked(save, Apply([202; 16]))
+            .unwrap()
+            .conflict
+    );
+    assert!(client
+        .collaborate_tracked(latest, Lookup([202; 16]))
+        .is_err());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "external");
+}

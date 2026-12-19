@@ -25,6 +25,7 @@ pub enum Mode {
     HostPicker(HostPickerState),
     /// The ports popup: the host's listening ports and the forwards.
     Ports(crate::ports::PortsState),
+    Usb(crate::usb::Picker),
     /// The right-click menu is open.
     Context(crate::context_menu::ContextMenu),
     /// The workspace picker is open.
@@ -52,6 +53,7 @@ impl Mode {
             Mode::Palette(_) => "PALETTE",
             Mode::HostPicker(_) => "PICK HOST",
             Mode::Ports(_) => "PORTS",
+            Mode::Usb(_) => "USB",
             Mode::Context(_) => "MENU",
             Mode::Workspaces(_) => "WORKSPACES",
             Mode::Password(_) => "PASSWORD",
@@ -138,6 +140,22 @@ impl Mode {
                 ]
             }
             Mode::Ports(_) => vec![("Enter", "forward / stop"), ("type", "8080:3000")],
+            Mode::Usb(state) if state.details => {
+                return vec![("F5", "refresh"), ("Esc", "back to the list")]
+            }
+            Mode::Usb(state) => {
+                let mut hints = vec![("Enter", "Details"), ("F5", "refresh")];
+                hints.extend(list);
+                hints.push((
+                    "Esc",
+                    if state.query.is_empty() {
+                        "close"
+                    } else {
+                        "clear"
+                    },
+                ));
+                return hints;
+            }
             Mode::Workspaces(_) => {
                 vec![("Enter", "open"), ("F2", "rename"), ("Del", "remove")]
             }

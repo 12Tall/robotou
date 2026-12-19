@@ -90,6 +90,7 @@ mod sql_tests;
 mod test_temp;
 #[cfg(test)]
 mod tests;
+mod usb;
 #[cfg(test)]
 mod usb_messages;
 #[cfg(test)]

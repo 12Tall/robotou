@@ -316,6 +316,18 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     app.overlay_scrollbar = match &app.mode {
         Mode::HostPicker(state) => render_host_picker(frame, area, state),
         Mode::Ports(state) => render_ports(frame, area, app, state),
+        Mode::Usb(state) => render_popup(
+            frame,
+            area,
+            if state.details {
+                "USB details · read only"
+            } else {
+                "Local USB devices · read only"
+            },
+            &state.query,
+            &state.rows(),
+            state.cursor(),
+        ),
         Mode::Workspaces(state) => render_workspace_picker(frame, area, state),
         Mode::Context(menu) => {
             crate::context_menu::render(frame, area, menu);

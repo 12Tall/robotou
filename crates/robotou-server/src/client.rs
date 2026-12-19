@@ -869,6 +869,18 @@ impl Client {
         self.typed(Op::Collaborate { request })
     }
 
+    /// A receipt lookup is never downgraded to an ordinary document poll.
+    pub fn collaborate_tracked(
+        &self,
+        request: crate::collab::Request,
+        tracking: crate::collab::Tracking,
+    ) -> io::Result<crate::collab::Snapshot> {
+        if !self.can(crate::proto::CAN_COLLAB_RECEIPTS) || !self.can(crate::proto::CAN_COLLAB) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        self.typed(Op::CollaborateTracked { request, tracking })
+    }
+
     /// Whether the server supports live host telemetry ([`Op::Metrics`]).
     pub fn supports_metrics(&self) -> bool {
         self.can(CAN_METRICS)
@@ -1769,7 +1781,10 @@ impl Channel {
         }
     }
 
-    fn send_interruptibly(
+    /// Check cancellation while waiting for channel credit and between
+    /// chunks. A false return can mean a partial write. The caller must then
+    /// abandon the stream, never replay the bytes on another connection.
+    pub fn send_interruptibly(
         &self,
         bytes: &[u8],
         mut keep_waiting: impl FnMut() -> bool,

@@ -415,3 +415,174 @@ fn recovery_never_retries_unacknowledged_writes_or_saves() {
         assert!(view.offer_copy());
     }
 }
+
+#[test]
+fn a_connection_failure_before_sending_polls_and_merges_without_saving() {
+    let mut view = View::default();
+    deliver(&mut view, view_reply(1, 3, Some("base")), None);
+    view.handle(Event::Paste("甲".into()));
+    view.handle(ctrl('s'));
+    assert!(view.take_save());
+    view.outstanding_edit = true;
+    view.exchange_failed(&io::Error::new(
+        io::ErrorKind::ConnectionRefused,
+        hosted::Recovery::NotSent,
+    ));
+    assert!(view.offline && !view.confirming && view.stopped.is_none());
+    assert!(!view.saving && !view.outstanding_edit && view.review_save);
+    view.handle(Event::Paste("乙".into()));
+    assert!(view.request("qa").edit.is_none());
+    deliver(&mut view, view_reply(1, 4, Some("base-丙")), None);
+    assert!(view.stopped.is_none());
+    assert_eq!(view.request("qa").edit.as_deref(), Some("甲乙base-丙"));
+    assert!(!view.take_save());
+}
+
+#[test]
+fn reconnect_keeps_both_versions_separate_when_the_insertion_point_is_ambiguous() {
+    let mut view = View::default();
+    deliver(&mut view, view_reply(1, 3, Some("base")), None);
+    view.handle(Event::Paste("甲乙".into()));
+    view.outstanding_edit = true;
+    view.exchange_failed(&io::Error::new(
+        io::ErrorKind::ConnectionRefused,
+        hosted::Recovery::NotSent,
+    ));
+    // The final 'e' might belong to the original word or to the insertion.
+    deliver(&mut view, view_reply(1, 4, Some("base-remote")), None);
+    assert!(view.stopped.is_some() && view.offer_copy());
+    assert_eq!(text(&view), "甲乙base");
+}
+
+#[test]
+fn an_expired_receipt_stops_sync_and_keeps_the_offline_draft_available() {
+    let mut view = View::default();
+    deliver(&mut view, view_reply(1, 3, Some("first")), None);
+    view.saving = true;
+    view.exchange_failed(&io::Error::new(
+        io::ErrorKind::TimedOut,
+        hosted::Recovery::AwaitingReceipt,
+    ));
+    view.handle(key(KeyCode::End));
+    view.handle(Event::Paste("-offline".into()));
+    view.retry_now = false;
+    view.exchange_failed(&io::ErrorKind::InvalidInput.into());
+    view.handle(ctrl('r'));
+    assert!(view.stopped.is_some() && view.offer_copy() && !view.retry_now);
+    assert_eq!(
+        view.draft.as_ref().unwrap().local_edit().as_deref(),
+        Some("first-offline")
+    );
+}
+
+#[test]
+fn confirming_a_write_keeps_later_input_and_does_not_queue_an_offline_save() {
+    let mut view = View::default();
+    deliver(&mut view, view_reply(1, 3, Some("first")), None);
+    view.handle(key(KeyCode::End));
+    view.handle(Event::Paste("-one".into()));
+    let sent = view.request("qa").edit;
+    view.outstanding_edit = true;
+    view.handle(ctrl('s'));
+    for first in [true, false] {
+        view.retry_now = false;
+        view.exchange_failed(&io::Error::new(
+            io::ErrorKind::TimedOut,
+            hosted::Recovery::AwaitingReceipt,
+        ));
+        assert_eq!(view.retry_now, first);
+        assert!(view.offline && view.confirming && view.stopped.is_none());
+        assert!(view.request("qa").edit.is_none());
+        assert!(!view.take_save());
+    }
+    view.handle(Event::Paste("-two".into()));
+    view.handle(ctrl('s'));
+    assert!(!view.take_save());
+    deliver(&mut view, view_reply(1, 4, None), sent);
+    assert!(!view.confirming && !view.offline);
+    assert_eq!(view.draft.as_ref().unwrap().base, "first-one");
+    assert_eq!(view.request("qa").edit.as_deref(), Some("first-one-two"));
+    assert!(view.review_save && view.save.is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a built robotou and isolated loopback OpenSSH server"]
+fn hosted_lost_save_reply_rejoins_without_replaying_a_write_over_ssh() {
+    crate::remote_tests::with_hosted_lost_reply("甲start", |desk_link, laptop_link, project| {
+        let root = project.to_str().unwrap().to_owned();
+        let mut desk = hosted::transport(
+            desk_link.clone(),
+            root.clone(),
+            "notes.txt".into(),
+            "desk".into(),
+        );
+        let mut laptop = hosted::transport(
+            laptop_link.clone(),
+            root,
+            "notes.txt".into(),
+            "laptop".into(),
+        );
+        let mut a = View::default();
+        let mut b = View::default();
+        let (reply, host) = desk(a.request("qa"), false).unwrap();
+        a.delivered(reply, None, host);
+        let (reply, host) = laptop(b.request("qa"), false).unwrap();
+        b.delivered(reply, None, host);
+        let first = desk_link.connected().unwrap();
+        let other = laptop_link.connected().unwrap();
+        assert_ne!(first.connection_id(), other.connection_id());
+        a.handle(Event::Paste("甲".into()));
+        a.handle(ctrl('s'));
+        let write = a.request("qa");
+        let sent = write.edit.clone();
+        a.outstanding_edit = true;
+        assert!(a.take_save());
+        let Err(error) = desk(write, true) else {
+            panic!("reply was not lost")
+        };
+        a.exchange_failed(&error);
+        assert!(a.offline && a.confirming && a.stopped.is_none());
+        a.handle(Event::Paste("乙".into()));
+        a.handle(ctrl('s'));
+        assert!(!a.take_save());
+        let (reply, host) = laptop(b.request("qa"), false).unwrap();
+        b.delivered(reply, None, host);
+        assert_eq!(text(&b), "甲start\n");
+        b.handle(key(KeyCode::End));
+        b.handle(Event::Paste("-remote".into()));
+        let write = b.request("qa");
+        let edit = write.edit.clone();
+        let (reply, host) = laptop(write, false).unwrap();
+        b.delivered(reply, edit, host);
+
+        let (ack, host) = desk(a.request("qa"), false).unwrap();
+        a.delivered(ack, sent, host);
+        assert_eq!(text(&a), "甲乙start\n");
+        assert_ne!(
+            first.connection_id(),
+            desk_link.connected().unwrap().connection_id()
+        );
+        assert_eq!(
+            other.connection_id(),
+            laptop_link.connected().unwrap().connection_id()
+        );
+        // First send encounters the newer epoch. The next send submits the merge.
+        for _ in 0..2 {
+            let write = a.request("qa");
+            let edit = write.edit.clone();
+            let (reply, host) = desk(write, false).unwrap();
+            a.delivered(reply, edit, host);
+            assert!(a.stopped.is_none());
+        }
+        let (reply, host) = laptop(b.request("qa"), false).unwrap();
+        b.delivered(reply, None, host);
+        assert_eq!(text(&a), "甲乙start-remote\n");
+        assert_eq!(text(&a), text(&b));
+        assert_eq!(
+            std::fs::read_to_string(project.join("notes.txt")).unwrap(),
+            "甲start\n"
+        );
+        assert_eq!(b.draft.as_ref().unwrap().epoch, 3);
+    });
+}
