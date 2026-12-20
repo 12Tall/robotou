@@ -915,6 +915,28 @@ impl Client {
         Ok(Some((metrics, started.elapsed())))
     }
 
+    /// Change only the label of an existing session. An empty value restores its default.
+    pub fn set_session_label(&self, name: &str, label: &str) -> io::Result<()> {
+        if !self.can(crate::proto::CAN_SESSION_LABELS) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        self.request(Op::SetSessionLabel {
+            name: name.into(),
+            label: label.into(),
+        })
+        .map(drop)
+    }
+
+    /// A dedicated control channel. Each data frame is a JSON string, including the initial
+    /// snapshot. Intermediate updates can coalesce. Close the channel to unsubscribe.
+    pub fn watch_session_label(&self, name: &str) -> io::Result<Channel> {
+        if !self.can(crate::proto::CAN_SESSION_LABELS) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        self.open(Op::WatchSessionLabel { name: name.into() })
+            .map(|(channel, _)| channel)
+    }
+
     /// The sessions running.
     pub fn list(&self) -> io::Result<Vec<SessionInfo>> {
         serde_json::from_value(self.request(Op::List)?).map_err(io::Error::other)

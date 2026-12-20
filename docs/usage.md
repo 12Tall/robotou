@@ -1116,6 +1116,19 @@ so, and `robotou server stop` ends them (`status` counts them). Shells that a mu
 kept in tmux are left running there but not shown any more; while there are some, robotou says so at
 start. See them with `tmux -L robotou attach`, or end them all with `tmux -L robotou kill-server`.
 
+**Shared terminal labels.** Copy a running terminal's name from the fourth column of
+`robotou server list`. For example, to label terminal `dev`, run
+`printf '%s\n' 'Build output' | robotou server label dev`. Send an empty line to reset it.
+The Sessions tab displays and filters the label alongside the original name. The original
+name still selects the terminal for attach, interrupt and kill. Labels belong to the live
+terminal and disappear when it ends. Everyone using the same server can read and change them.
+
+`robotou server labels` prints `robotou:labels-v1` followed by tab-separated name and label
+pairs for labeled terminals. `robotou server watch-label dev` prints the initial value and
+subsequent changes as lines beginning with `display` and a tab. Ignore empty heartbeat lines.
+Legacy five-column output stays unchanged. Protocol clients check `session-labels-v1` in
+the welcome capabilities before using the new control requests.
+
 With the shells kept:
 
 - `detach` (Ctrl+Alt+D) quits and leaves the shells running, here and on a host; what runs in

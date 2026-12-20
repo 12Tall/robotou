@@ -183,6 +183,7 @@ pub fn list() -> Vec<KeptSession> {
         .into_iter()
         .map(|s| KeptSession {
             name: s.name,
+            display_name: s.display_name,
             clients: s.clients,
             activity: s.activity,
             command: s.command,

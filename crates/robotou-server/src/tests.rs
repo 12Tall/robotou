@@ -3318,3 +3318,68 @@ fn shell_home_owners_are_kept_when_attachment_closes_without_exit() {
         |_| Ok(None),
     );
 }
+
+#[test]
+fn terminal_labels_notify_two_clients_without_retargeting_or_polluting_the_pty() {
+    use crate::ChannelEvent;
+    let server = TestServer::start();
+    let terminal = attach(&server, "stable");
+    let a = server.client();
+    let b = server.client();
+    assert!(a.can(crate::proto::CAN_SESSION_LABELS));
+    let first = a.watch_session_label("stable").unwrap();
+    let second = b.watch_session_label("stable").unwrap();
+    let expect = |ch: &crate::Channel, want: &str| {
+        let frame = ch.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            frame,
+            Some(ChannelEvent::Data(serde_json::to_vec(want).unwrap()))
+        );
+    };
+    expect(&first, "");
+    expect(&second, "");
+    a.set_session_label("stable", " 编译 1 ").unwrap();
+    expect(&first, "编译 1");
+    expect(&second, "编译 1");
+    let rows = b.list().unwrap();
+    assert_eq!(rows[0].name, "stable");
+    assert_eq!(rows[0].display_name, "编译 1");
+    assert_eq!(rows[0].clients, 1);
+    assert!(a.set_session_label("missing", "no").is_err());
+    assert!(a.set_session_label("stable", "bad\nlabel").is_err());
+    assert!(a.set_session_label("stable", &"🐱".repeat(33)).is_err());
+    let fresh = server.client().watch_session_label("stable").unwrap();
+    expect(&fresh, "编译 1");
+    fresh.close().unwrap();
+    b.set_session_label("stable", "").unwrap();
+    expect(&first, "");
+    expect(&second, "");
+    terminal.input(shell_and_sum().1).unwrap();
+    assert!(!read_until(&terminal, "42").unwrap().contains("编译"));
+    a.set_session_label("stable", "old").unwrap();
+    expect(&first, "old");
+    a.kill("stable").unwrap();
+    assert!(matches!(
+        first.recv_timeout(Duration::from_secs(8)),
+        Ok(Some(ChannelEvent::Closed(_)))
+    ));
+    let _replacement = attach(&server, "stable");
+    assert_eq!(a.list().unwrap()[0].display_name, "");
+}
+
+#[test]
+fn label_protocol_keeps_older_lists_and_public_cli_arities() {
+    let old: crate::SessionInfo =
+        serde_json::from_str(r#"{"name":"t","clients":0,"activity":0,"command":"sh","dir":"."}"#)
+            .unwrap();
+    assert!(old.display_name.is_empty());
+    assert!(serde_json::to_value(old)
+        .unwrap()
+        .get("display_name")
+        .is_none());
+    assert!(crate::cli::validate_args(&["labels".into()]).is_ok());
+    for cmd in ["label", "watch-label"] {
+        assert!(crate::cli::validate_args(&[cmd.into(), "t".into()]).is_ok());
+        assert!(crate::cli::validate_args(&[cmd.into()]).is_err());
+    }
+}

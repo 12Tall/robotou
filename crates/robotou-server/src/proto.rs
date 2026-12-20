@@ -35,6 +35,9 @@ pub const CAN_KEEP_PROCESS: &str = "keep-process";
 /// [`Welcome::can`]: the host can install a pinned language server in its data folder.
 pub const CAN_LSP_INSTALL: &str = "lsp-install";
 
+/// Kept terminals have a separate, mutable display name and a control stream.
+pub const CAN_SESSION_LABELS: &str = "session-labels-v1";
+
 /// [`Welcome::can`]: there is [`Op::Metrics`].
 pub const CAN_METRICS: &str = "metrics";
 
@@ -68,6 +71,7 @@ pub const CAN: &[&str] = &[
     CAN_KEEP_PROCESS,
     CAN_LSP_INSTALL,
     CAN_METRICS,
+    CAN_SESSION_LABELS,
     CAN_SCOPED_FILES,
     CAN_COLLAB,
     CAN_COLLAB_RECEIPTS,
@@ -418,6 +422,10 @@ pub enum Op {
     Which { names: Vec<String> },
     /// The sessions running.
     List,
+    /// Set a live terminal's display name. Empty clears it. Never changes the attach key.
+    SetSessionLabel { name: String, label: String },
+    /// Each Data frame is a JSON string: initial display name, then changes (empty on reset).
+    WatchSessionLabel { name: String },
     /// Show the session `name` on a new channel, making it (running `shell` in `cwd`) when it is
     /// not there. The reply is [`Opened`]; the channel's first data is the current screen. Data
     /// sent on the channel is typed into the session; closing it stops showing it.
@@ -909,6 +917,9 @@ impl Reply {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub name: String,
+    /// For display only. Control operations continue to use `name`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
     /// Connections showing it now.
     pub clients: u32,
     /// When it last printed something, in seconds since the epoch.
