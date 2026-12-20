@@ -532,6 +532,7 @@ pub struct App {
     pub(crate) pending_web_previews: HashMap<PathBuf, u64>,
     pub(crate) pending_properties: Option<crate::file_actions::Properties>,
     /// A desktop open that is fetching or starting outside the UI thread.
+    pub(crate) preview_window: Option<crate::preview::Window>,
     pub(crate) outside_job: Option<crate::preview::OutsideJob>,
     /// Read-only copies opened by desktop programs, kept until this workspace closes.
     pub(crate) outside_copies: Vec<tempfile::TempDir>,
@@ -673,6 +674,7 @@ impl App {
             file_web: crate::file_web::wiring::FileWebCoordinator::default(),
             pending_web_previews: HashMap::new(),
             pending_properties: None,
+            preview_window: None,
             outside_job: None,
             outside_copies: Vec::new(),
             show_pages: true,
@@ -1433,6 +1435,7 @@ impl App {
             dirty |= file_web.poll(&mut bridge, &mut ctx);
             self.process_requests(ctx.take_requests());
         }
+        dirty |= self.poll_preview_window();
         dirty |= self.poll_outside_open();
         dirty |= self.poll_jobs();
         dirty |= self.notices.expire(Instant::now());
@@ -2905,6 +2908,10 @@ impl App {
             "file.preview" => self
                 .preview_file_command(&args)
                 .map_err(anyhow::Error::msg)?,
+            "file.preview_follow" => self.toggle_preview_follow().map_err(anyhow::Error::msg)?,
+            "file.preview_window" => self
+                .preview_window_command(&args)
+                .map_err(anyhow::Error::msg)?,
             "file.preview_web" => self
                 .preview_web_command(&args)
                 .map_err(anyhow::Error::msg)?,
@@ -4359,6 +4366,14 @@ fn build_registry() -> CommandRegistry {
             .args("<path>"),
         CommandSpec::new("file.preview", "Preview file as text")
             .slash("file preview")
+            .args("[path]"),
+        CommandSpec::new(
+            "file.preview_follow",
+            "Toggle preview following file selection",
+        )
+        .slash("file preview_follow"),
+        CommandSpec::new("file.preview_window", "Preview in separate window")
+            .slash("file preview_window")
             .args("[path]"),
         CommandSpec::new("file.preview_web", "Preview in web view")
             .slash("file preview_web")

@@ -5,6 +5,8 @@ mod kinds;
 mod outside;
 mod pane;
 mod tools;
+mod window;
+pub(crate) use window::Window;
 
 use std::collections::HashMap;
 use std::path::Path;

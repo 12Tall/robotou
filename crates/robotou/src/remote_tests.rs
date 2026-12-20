@@ -7208,6 +7208,22 @@ fn a_database_in_a_remote_palette_batch_keeps_text_order_and_final_activation() 
 }
 
 #[test]
+fn preview_window_reads_only_the_host_file_and_revokes_on_disconnect() {
+    let (host, mut app) = test_workspace("window-pdf");
+    std::fs::write(host.root.join("paper.pdf"), b"%PDF-sample").unwrap();
+    let pdf = app.files_root().join("paper.pdf");
+    let read = app.preview_window_reader(&pdf).unwrap();
+    assert!(read(2).is_err());
+    assert_eq!(read(64).unwrap(), b"%PDF-sample");
+    assert!(!pdf.exists());
+    assert!(app
+        .preview_window_reader(&host.root.join("paper.pdf"))
+        .is_err());
+    app.ssh_disconnect();
+    assert!(read(64).is_err());
+}
+
+#[test]
 fn an_uncached_marked_pdf_uses_the_preview_after_its_remote_fetch() {
     let (host, mut app) = test_workspace("palette-batch-pdf");
     std::fs::write(

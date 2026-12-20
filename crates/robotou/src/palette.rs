@@ -1494,7 +1494,11 @@ fn path_argument(id: &str, rest: &str) -> Option<PathArgument> {
         source,
     };
     match id {
-        "editor.open" | "file.preview" | "file.preview_web" | "file.open_outside" => {
+        "editor.open"
+        | "file.preview"
+        | "file.preview_window"
+        | "file.preview_web"
+        | "file.open_outside" => {
             let typed = decoded(rest);
             let path_like = Path::new(&typed).is_absolute()
                 || typed.starts_with('~')
@@ -1803,7 +1807,12 @@ mod path_tests {
     #[test]
     fn preview_paths_complete_like_open_paths() {
         let open = path_argument("editor.open", "./docs/report.pdf");
-        for id in ["file.preview", "file.preview_web", "file.open_outside"] {
+        for id in [
+            "file.preview",
+            "file.preview_window",
+            "file.preview_web",
+            "file.open_outside",
+        ] {
             assert_eq!(path_argument(id, "./docs/report.pdf"), open, "{id}");
         }
         assert!(path_argument("file.preview", "report.pdf").is_none());
