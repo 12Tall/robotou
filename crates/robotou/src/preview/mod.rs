@@ -6,6 +6,8 @@ mod outside;
 mod pane;
 mod tools;
 mod window;
+#[cfg(windows)]
+pub(crate) use window::run_windows;
 pub(crate) use window::Window;
 
 use std::collections::HashMap;

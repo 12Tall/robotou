@@ -10,6 +10,34 @@ use std::time::{Duration, Instant};
 use super::{hosts::ReadFile, FILE_LIMIT};
 use robotou_core::{i18n, t};
 
+#[cfg(any(windows, test))]
+mod document;
+#[cfg(windows)]
+mod win32;
+#[cfg(windows)]
+pub(crate) use win32::run as run_windows;
+
+// WebView2 also forwards keys typed in its PDF page number field.
+// Leave ordinary typing and AltGr alone, including the keypad variants.
+#[cfg(any(windows, test))]
+fn zoom_shortcut(key: u32, ctrl: bool, alt: bool) -> Option<isize> {
+    if !ctrl || alt {
+        return None;
+    }
+    match key {
+        0x6b | 0xbb => Some(1),  // VK_ADD, VK_OEM_PLUS
+        0x6d | 0xbd => Some(-1), // VK_SUBTRACT, VK_OEM_MINUS
+        0x30 | 0x60 => Some(0),  // VK_0, VK_NUMPAD0
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn unavailable() -> String {
+    t!("Window preview needs a Windows desktop and Microsoft Edge WebView2 Runtime. Try Preview file as text.")
+}
+
+#[cfg(not(windows))]
 fn unavailable() -> String {
     t!("Window preview needs a Linux desktop, Python 3, GTK 3, Pillow and WebKitGTK 4.1. Try Preview file as text.")
 }
@@ -122,23 +150,42 @@ impl Drop for Window {
     }
 }
 
+#[cfg(windows)]
+fn companion() -> Result<Command, String> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    let exe = std::env::current_exe().map_err(|_| unavailable())?;
+    let mut command = Command::new(&exe);
+    command
+        .args(["__preview_window_v1", i18n::current().code()])
+        .current_dir(exe.parent().ok_or_else(unavailable)?)
+        .creation_flags(CREATE_NO_WINDOW);
+    Ok(command)
+}
+
+#[cfg(not(windows))]
+fn companion() -> Result<Command, String> {
+    if !cfg!(target_os = "linux")
+        || (std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none())
+    {
+        return Err(unavailable());
+    }
+    let mut command = Command::new("/usr/bin/python3");
+    command
+        .args([
+            "-I",
+            "-u",
+            "-c",
+            include_str!("window.py"),
+            i18n::current().code(),
+        ])
+        .current_dir("/");
+    Ok(command)
+}
+
 impl Window {
     fn start() -> Result<Self, String> {
-        if !cfg!(target_os = "linux")
-            || (std::env::var_os("DISPLAY").is_none()
-                && std::env::var_os("WAYLAND_DISPLAY").is_none())
-        {
-            return Err(unavailable());
-        }
-        let mut child = Command::new("/usr/bin/python3")
-            .args([
-                "-I",
-                "-u",
-                "-c",
-                include_str!("window.py"),
-                i18n::current().code(),
-            ])
-            .current_dir("/")
+        let mut child = companion()?
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -332,6 +379,18 @@ impl crate::app::App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_zoom_leaves_pdf_page_input_and_altgr_alone() {
+        for (keys, delta) in [([0x30, 0x60], 0), ([0x6b, 0xbb], 1), ([0x6d, 0xbd], -1)] {
+            for key in keys {
+                assert_eq!(zoom_shortcut(key, true, false), Some(delta));
+                assert_eq!(zoom_shortcut(key, false, false), None);
+                assert_eq!(zoom_shortcut(key, true, true), None);
+            }
+        }
+        assert_eq!(zoom_shortcut(0x31, true, false), None);
+    }
 
     #[test]
     fn follow_debounces_and_coalesces_while_busy() {

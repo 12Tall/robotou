@@ -913,7 +913,7 @@ menu; without a path, the command previews the file shown by the editor. The tab
 finds, F3/Shift+F3 move between matches, Ctrl+C copies, F5 converts again, and Esc stops a conversion.
 Preview tabs are left out of saved sessions.
 
-**Preview in separate window** opens one reusable, read-only Linux desktop window.
+**Preview in separate window** opens one reusable, read-only window on Linux or Windows.
 Select one file in Files and use its context menu, the View menu, or the action palette.
 `file preview_window [path]` works on a selection, a focused editor or an explicit path.
 Open the window from Files to follow the selected file. Pause on an item for 150 ms to load it.
@@ -924,19 +924,26 @@ resume. Closing the window stops automatic reads. Bind `file.preview_window` or
 `file.preview_follow` in your keymap if desired.
 The shortcut list reflects your binding. Existing `p` and `P` actions are unchanged.
 
-| Window control | Keyboard |
+| Linux window control | Keyboard |
 | --- | --- |
 | Zoom | + / − or Ctrl + wheel |
 | Reset zoom | 0 |
 | Previous / next PDF page | PgUp / PgDn |
 | Close | Esc |
 
-The TUI host needs a Linux desktop and system Python 3. On Debian install
+On Windows the window uses Microsoft Edge WebView2 Runtime in private mode.
+Use Ctrl+plus, Ctrl+minus and Ctrl+0 for zoom, Ctrl+wheel for fine adjustments,
+and the built-in PDF controls to navigate. Typing 0 in the page number field
+does not reset zoom. Close with Esc or the window close button.
+The GNU Windows build needs the matching `WebView2Loader.dll` beside `robotou.exe`.
+The MSVC build links the loader statically. If WebView2 is unavailable, use text preview.
+
+On Linux the TUI host needs a graphical desktop and system Python 3. On Debian install
 `python3-gi python3-gi-cairo python3-pil gir1.2-gtk-3.0 gir1.2-webkit2-4.1 poppler-utils`.
 A local TUI can read files in its SSH workspace. A headless TUI can still use text preview.
 The window never launches an external browser automatically.
 
-Supports UTF-8 HTML (including unsaved editor text), PNG, JPEG, GIF (first frame), WebP, BMP
+Supports UTF-8 HTML (including unsaved editor text), PNG, JPEG, GIF (first frame on Linux), WebP, BMP
 and PDF up to 16 MiB. Images are limited to 32 million pixels. HTML uses inline styles and
 embedded data images. Scripts, linked resources and navigation are disabled. Use web preview
 for interactive pages. Switching workspaces or disconnecting SSH closes the window.
