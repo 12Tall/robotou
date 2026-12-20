@@ -26,7 +26,13 @@ public class DeviceLoopTest {
         return new String(Files.readAllBytes(file),java.nio.charset.StandardCharsets.UTF_8);
     }
 
+    @Test public void deviceKeyLogin() throws Exception { exercise(false,false,true); }
+
     private void exercise(boolean automatic,boolean sustained) throws Exception {
+        exercise(automatic,sustained,false);
+    }
+
+    private void exercise(boolean automatic,boolean sustained,boolean keyLogin) throws Exception {
         String serial=System.getenv("ROBOTOU_TEST_AVD");
         Assume.assumeTrue(serial!=null && serial.matches("emulator-[0-9]+"));
         Path dir=tmp.getRoot().toPath();
@@ -59,14 +65,29 @@ public class DeviceLoopTest {
         server.setPort(0);
         server.setKeyPairProvider(new SimpleGeneratorHostKeyProvider());
         String pass=UUID.randomUUID().toString().replace("-","");
-        server.setPasswordAuthenticator((u,p,s)->u.equals("android") && p.equals(pass));
-        server.setPublickeyAuthenticator((u,k,s)->false);
-        AtomicInteger attaches=new AtomicInteger();
+        Path authorized=dir.resolve(".ssh/authorized_keys");
+        AtomicInteger installed=new AtomicInteger(),passwordLogins=new AtomicInteger();
+        server.setPasswordAuthenticator((u,p,s)->{
+            passwordLogins.incrementAndGet();
+            return u.equals("android") && p.equals(pass);
+        });
+        server.setPublickeyAuthenticator((u,k,s)->{
+            // Reject the initial verification. Retry must use the previously saved key.
+            if(!keyLogin || installed.get()<2 || !u.equals("android"))return false;
+            try{
+                String entry=org.apache.sshd.common.config.keys.PublicKeyEntry.toString(k);
+                return Files.readAllLines(authorized).contains(entry+" robotou-android");
+            }catch(IOException missing){return false;}
+        });
+        AtomicInteger attaches=new AtomicInteger(),deployments=new AtomicInteger();
         server.setCommandFactory((channel,command)->{
             var match=java.util.regex.Pattern.compile("server attach '(robotou-phone-[a-f0-9]{32})'").matcher(command);
             boolean pty=match.find() && (command.equals(RobotouServer.attach(match.group(1),false)) ||
                 command.equals(RobotouServer.attach(match.group(1),true)));
-            if(!pty && !command.equals(RobotouServer.PROBE) && !command.equals(RobotouServer.LIST)
+            boolean install=keyLogin && command.equals(DeviceIdentity.INSTALL);
+            if(install)installed.incrementAndGet();
+            if(command.equals(RobotouServer.install("x86_64")))deployments.incrementAndGet();
+            if(!pty && !install && !command.equals(RobotouServer.PROBE) && !command.equals(RobotouServer.LIST)
                     && !command.equals(RobotouServer.install("x86_64")))throw new IOException("Unexpected command");
             List<String> args=new ArrayList<>(List.of("/usr/bin/env","-i","HOME="+home,
                 "ROBOTOU_SERVER_DIR="+home+"/run","TERM=xterm-256color","SHELL=/bin/sh","PATH=/usr/bin:/bin"));
@@ -83,6 +104,8 @@ public class DeviceLoopTest {
             Path status=dir.resolve("status");
             probe=new ProcessBuilder("adb","-s",serial,"shell","am","instrument","-w","-r",
                 "-e","port",Integer.toString(server.getPort()),"-e","testValue",pass,
+                "-e","keyLogin",keyLogin?"yes":"no",
+                "-e","capture","yes".equals(System.getenv("ROBOTOU_CAPTURE_FIXTURE"))?"yes":"no",
                 "-e","auto",automatic?"yes":"no","-e","stream",sustained?"yes":"no",
                 "io.github.robotou.ssh.nativeui.test/io.github.robotou.ssh.NativeSmoke")
                 .redirectErrorStream(true).redirectOutput(status.toFile()).start();
@@ -106,6 +129,13 @@ public class DeviceLoopTest {
             assertEquals(pid,readText(dir.resolve("started")));
             assertEquals(pid,readText(dir.resolve("finished")));
             assertEquals(pid,readText(dir.resolve("verified")));
+            if(keyLogin){
+                assertEquals(3,installed.get());
+                assertEquals(1,passwordLogins.get());
+                assertEquals(1,Files.readAllLines(authorized).size());
+                assertEquals("rw-------",java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(authorized)));
+            }
+            assertEquals(1,deployments.get());
             assertEquals(automatic?3:2,attaches.get());
             assertEquals(automatic?2:0,cuts);
         } finally {

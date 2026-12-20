@@ -20,7 +20,7 @@ public final class TerminalPane extends View {
         void resize(int cols, int rows);
         void copy();
         void paste();
-        void ctrlConsumed();
+        void modifiersConsumed();
     }
 
     public static final class Buffer extends TerminalOutput {
@@ -56,7 +56,7 @@ public final class TerminalPane extends View {
     private final ScaleGestureDetector zoom;
     private TerminalRenderer renderer;
     private float font,dy;
-    private boolean ctrl;
+    private boolean ctrl,shift;
 
     public TerminalPane(Context c,Buffer buffer) {
         super(c);
@@ -93,7 +93,15 @@ public final class TerminalPane extends View {
     }
     private int px(){return Math.round(font*getResources().getDisplayMetrics().density);}
     private TerminalRenderer makeRenderer(){return new TerminalRenderer(px(),Typeface.MONOSPACE);}
-    public void ctrl(boolean armed){ctrl=armed;}
+    public boolean ctrl(){return ctrl;}
+    public boolean shift(){return shift;}
+    public void toggleCtrl(){ctrl=!ctrl;}
+    public void toggleShift(){shift=!shift;}
+    public void clearModifiers(){
+        if(!ctrl&&!shift)return;
+        ctrl=shift=false;
+        buffer.listener.modifiersConsumed();
+    }
     @Override public boolean performClick(){
         super.performClick();
         requestFocus();
@@ -121,29 +129,44 @@ public final class TerminalPane extends View {
     @Override protected void onDraw(Canvas canvas){
         renderer.render(buffer.vt,canvas,buffer.top,-1,-1,-1,-1);
     }
+    public static String shifted(String value){
+        if(value.length()!=1)return value;
+        char c=value.charAt(0);
+        int i="1234567890-=[]\\;',./`".indexOf(c);
+        return String.valueOf(i<0?Character.toUpperCase(c):"!@#$%^&*()_+{}|:\"<>?~".charAt(i));
+    }
     public void type(String value){
         if(value.isEmpty())return;
-        if(ctrl) {
-            if(value.length()==1) {
-                char key=Character.toUpperCase(value.charAt(0));
-                if(key>='@' && key<='_') value=String.valueOf((char)(key-64));
-                else if(key==' ')value="\0";
+        if(shift)value=shifted(value);
+        if(ctrl && value.length()==1){
+            char key=Character.toUpperCase(value.charAt(0));
+            if(shift && (key=='C'||key=='V')){
+                clearModifiers();
+                if(key=='C')buffer.listener.copy();else buffer.listener.paste();
+                return;
             }
-            ctrl=false;
-            buffer.listener.ctrlConsumed();
+            if(key>='@' && key<='_')value=String.valueOf((char)(key-64));
+            else if(key==' ')value="\0";
         }
+        writeInput(value);
+    }
+    private void writeInput(String value){
+        clearModifiers();
         if(buffer.top!=0){buffer.top=0;invalidate();}
         buffer.write(value);
     }
     public boolean key(int code,int mods){
+        if(ctrl)mods|=KeyHandler.KEYMOD_CTRL;
+        if(shift)mods|=KeyHandler.KEYMOD_SHIFT;
         String value=KeyHandler.getCode(code,mods,buffer.vt.isCursorKeysApplicationMode(),buffer.vt.isKeypadApplicationMode());
         if(value==null)return false;
-        type(value);
+        writeInput(value);
         return true;
     }
     @Override public boolean onKeyDown(int code,KeyEvent event){
         if(code==KeyEvent.KEYCODE_BACK || KeyEvent.isModifierKey(code))return super.onKeyDown(code,event);
-        if(event.isCtrlPressed() && event.isShiftPressed()){
+        if((ctrl||event.isCtrlPressed()) && (shift||event.isShiftPressed())){
+            if(code==KeyEvent.KEYCODE_C||code==KeyEvent.KEYCODE_V)clearModifiers();
             if(code==KeyEvent.KEYCODE_C){buffer.listener.copy();return true;}
             if(code==KeyEvent.KEYCODE_V){buffer.listener.paste();return true;}
         }

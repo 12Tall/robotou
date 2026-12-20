@@ -18,7 +18,6 @@ import android.widget.LinearLayout;
 import android.widget.Toast;
 
 import org.json.JSONException;
-import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -44,13 +43,20 @@ abstract class SshActivity extends Activity {
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        // Allow user screenshots. The password/passphrase dialog protects its own window.
+        if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false);
         pins = getSharedPreferences("pins", MODE_PRIVATE);
         clipboard = getSystemService(ClipboardManager.class);
     }
 
     protected abstract void post(String action, String id, String value);
     protected abstract void output(String id, byte[] bytes);
+
+    protected final SshConnection connection(String id) { return tabs.get(id); }
+
+    protected final boolean trusted(SshConnection connection) {
+        return connection != null && connection.trustedBy(endpoint -> pins.getString(endpoint, null));
+    }
 
     protected final void consumed(String id) {
         SshConnection connection = tabs.get(id);
@@ -194,8 +200,11 @@ abstract class SshActivity extends Activity {
         String profile = m.optString("profile");
         boolean stored = supplied==null;
         long version = credentials==null ? 0 : credentials.revision(profile);
-        String binding = new JSONArray().put(profile).put(m.optString("host")).put(m.optInt("port"))
-                .put(m.optString("user")).put(m.optBoolean("key")).toString();
+        // Only native profiles can opt in. WebView messages always require confirmation.
+        boolean autoInstall = credentials != null && m.optBoolean("autoInstall")
+                && "robotou".equals(m.optString("mode")) && !m.optBoolean("resume");
+        boolean device = stored && credentials.usesDeviceKey(profile);
+        String binding = CredentialStore.binding(m, profile, device);
         class Listener implements SshConnection.Events, RobotouServer.Dialogs {
             SshConnection connection;
             boolean changed;
@@ -219,7 +228,8 @@ abstract class SshActivity extends Activity {
                         return;
                     }
                     new AlertDialog.Builder(SshActivity.this).setTitle(R.string.fingerprint)
-                            .setMessage(getString(R.string.confirm, endpoint, fingerprint))
+                            .setMessage(getString(R.string.confirm, endpoint, fingerprint)
+                                    + (autoInstall ? "\n\n" + getString(R.string.auto_install) : ""))
                             .setNegativeButton(android.R.string.cancel, (d, w) -> decision.complete(false))
                             .setOnCancelListener(d -> decision.complete(false))
                             .setPositiveButton(R.string.trust, (d, w) -> {
@@ -258,7 +268,7 @@ abstract class SshActivity extends Activity {
             }
             @Override public InputStream approveInstall(String arch, String asset) throws IOException {
                 String target = m.optString("user")+"@"+m.optString("host")+":"+m.optInt("port");
-                if (ask(getString(R.string.setup), getString(R.string.setup_note, target, arch), null) != 0)
+                if (!autoInstall && ask(getString(R.string.setup), getString(R.string.setup_note, target, arch), null) != 0)
                     return null;
                 return getAssets().open("servers/" + asset + ".payload");
             }
@@ -316,7 +326,7 @@ abstract class SshActivity extends Activity {
             try {
                 if (stored) {
                     try {
-                        byte[][] pair=credentials.read(profile,binding,m.optBoolean("key"));
+                        byte[][] pair=credentials.read(device ? "device."+profile : profile,binding,device || m.optBoolean("key"));
                         secret=pair[0];
                         key=pair[1];
                     } catch (Exception unavailable) {

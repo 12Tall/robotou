@@ -11,6 +11,7 @@
     <string name="forget">忘记 %1$s 的主机指纹？</string>
     <string name="forget_note">此地址和端口下的所有账号下次连接时都要重新核对指纹。同时清除此地址下的已保存登录凭据。</string>
     <string name="forget_action">忘记指纹</string>
+    <string name="auto_install">自动安装缺失的服务端并进入 robotou 模式（Linux，约 20 MB，写入 ~/.robotou/bin/robotou，不覆盖）</string>
     <string name="setup">在远端安装 robotou？</string>
     <string name="setup_note">%1$s · Linux %2$s\n\n通过 SSH 发送内置的 v0.8.1 安装包（约 20 MB），校验后安装到当前用户的 ~/.robotou/bin/robotou。无需 sudo，不覆盖已有文件。</string>
     <string name="install">安装并连接</string>

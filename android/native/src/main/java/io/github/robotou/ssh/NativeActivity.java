@@ -47,8 +47,10 @@ public final class NativeActivity extends SshActivity {
     private LinearLayout listing;
     private EditText filter;
     private TextView status;
-    private Button retry,ctrl;
+    private Button retry,ctrl,shift;
+    private final Map<Button,String> printable=new LinkedHashMap<>();
     private boolean cn;
+    private final Set<String> installingKeys=new HashSet<>();
     Tab current;
     TerminalPane pane;
 
@@ -150,7 +152,7 @@ public final class NativeActivity extends SshActivity {
             current.buffer=null;
             if(!current.started||!current.persistent())records.remove(current);
         }
-        current=null;pane=null;ctrl=null;retry=null;status=null;
+        current=null;pane=null;ctrl=shift=null;printable.clear();retry=null;status=null;
         root.removeAllViews();
     }
     void home(){
@@ -312,11 +314,25 @@ public final class NativeActivity extends SshActivity {
     }
     private void manageCredentials(JSONObject h){
         String kind=h.optBoolean("key")?t("私钥与口令","Private key and passphrase"):t("密码","Password");
-        boolean saved=credentials.has(h.optString("id"));
+        String profile=h.optString("id");
+        boolean device=credentials.hasDeviceKey(profile);
+        boolean saved=credentials.has(profile)||device;
         String note=saved?t("清除后，下次连接可输入新密码或选择新私钥。已连接的终端保持在线。","Clear to enter a new password or select a new key next time. Live connections stay open.")
                 :t("未保存。下次登录时可勾选加密保存。","Nothing saved. Opt in when signing in.");
+        boolean enabled=credentials.usesDeviceKey(profile);
+        if(device){
+            kind=t("本机 SSH 密钥","Device SSH key");
+            note=(enabled?t("正在使用本机密钥","Using device key")+"\n"+credentials.fingerprint(profile)
+                    :t("未启用。可从在线会话重试安装。","Inactive. Retry installation from an online session."))
+                    +"\n\n"+t("清除会删除本机私钥及此主机保存的其他凭据。请先确认有其他登录方式。远端公钥会保留。",
+                    "Clearing deletes the device key and other saved credentials for this host. Check you have another way in. The remote public key stays.");
+        }
         AlertDialog.Builder b=new AlertDialog.Builder(this).setTitle(kind+" · "+title(h))
             .setMessage(address(h)+"\n\n"+note).setNegativeButton(android.R.string.cancel,null);
+        if(enabled)b.setNeutralButton(t("改用原方式","Use original login"),(d,w)->{
+            credentials.selectDeviceKey(profile,credentials.revision(profile),null);
+            stopPending(h);render();
+        });
         if(saved)b.setPositiveButton(t("清除凭据","Clear credentials"),(d,w)->{
             clearCredentials(h);toast(t("已清除本机凭据","Saved credentials cleared"));render();
         });
@@ -349,11 +365,26 @@ public final class NativeActivity extends SshActivity {
         body.addView(host);body.addView(user);body.addView(port);body.addView(name);
         body.addView(text(t("认证方式","Authentication"),13,MUTE));body.addView(auth);
         body.addView(text(t("终端模式","Terminal mode"),13,MUTE));body.addView(mode);
+        CheckBox install=new CheckBox(this);
+        install.setText(R.string.auto_install);
+        install.setChecked(mode.getSelectedItemPosition()==0 && h.optBoolean("autoInstall",true));
+        body.addView(install);
+        install.setOnCheckedChangeListener((b,checked)->{
+            if(checked)mode.setSelection(0);
+        });
+        mode.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener(){
+            public void onItemSelected(AdapterView<?> parent,View view,int position,long id){
+                if(position!=0)install.setChecked(false);
+            }
+            public void onNothingSelected(AdapterView<?> parent){}
+        });
         CheckBox auto=new CheckBox(this);
         auto.setText(t("断线自动接回（需保存凭据，普通 SSH 除外）","Auto-resume with saved credentials (persistent sessions only)"));
         auto.setChecked(h.optBoolean("auto",true));
         body.addView(auto);
-        if(credentials.has(h.optString("id")))
+        if(credentials.usesDeviceKey(h.optString("id")))
+            body.addView(text(t("本机密钥优先，原认证方式在「登录凭据」中恢复。","Device key takes priority. Restore the original login under Credentials."),13,MUTE));
+        if(credentials.has(h.optString("id"))||credentials.hasDeviceKey(h.optString("id")))
             body.addView(text(t("更改地址、账号或认证方式会清除保存的凭据。","Changing address, user or authentication clears saved credentials."),13,MUTE));
         AlertDialog d=new AlertDialog.Builder(this).setTitle(previous==null?t("添加主机","Add host"):t("编辑主机","Edit host"))
             .setView(scroll).setNegativeButton(android.R.string.cancel,null).setPositiveButton(t("保存","Save"),null).create();
@@ -372,6 +403,7 @@ public final class NativeActivity extends SshActivity {
                 host.setError(t("请另建主机，避免接错已有会话","Create a separate host for this account"));host.requestFocus();return;
             }
             JSONObject next=json("host",endpoint,"user",login,"port",p,"name",name.getText().toString().trim(),
+                    "autoInstall",mode.getSelectedItemPosition()==0 && install.isChecked(),
                     "auto",auto.isChecked(),"mode",modes[mode.getSelectedItemPosition()],"key",auth.getSelectedItemPosition()==1);
             if(previous!=null && (!address(h).equals(address(next)) || h.optBoolean("key")!=next.optBoolean("key")))
                 clearCredentials(h);
@@ -422,7 +454,7 @@ public final class NativeActivity extends SshActivity {
             }
             public void copy(){if(current==s)copyText(s);}
             public void paste(){if(current==s)requestPaste(s);}
-            public void ctrlConsumed(){if(current==s)ctrl.setTextColor(GOLD);}
+            public void modifiersConsumed(){if(current==s)refreshModifiers();}
         });
     }
     private void copyText(Tab s){
@@ -447,6 +479,7 @@ public final class NativeActivity extends SshActivity {
         s.state="connecting";update();
         action(json("action","open","id",s.id,"profile",s.host.optString("id"),"automatic",s.automatic,"host",s.host.optString("host"),"port",s.host.optInt("port"),
                 "user",s.host.optString("user"),"key",s.host.optBoolean("key"),"mode",s.mode,"remote",s.remote,
+                "autoInstall",s.host.optBoolean("autoInstall",true),
                 "resume",s.resuming,"cols",s.buffer.cols(),"rows",s.buffer.rows()));
     }
     void open(Tab s){
@@ -454,7 +487,7 @@ public final class NativeActivity extends SshActivity {
         if(current!=null&&current!=s)leave();
         root.removeAllViews();
         listing=null;filter=null;current=s;
-        LinearLayout page=box(false),bar=box(true),info=box(false),keys=box(true);
+        LinearLayout page=box(false),bar=box(true),info=box(false);
         Button back=button("‹",this::home);back.setContentDescription(t("主机","Hosts"));back.setTextSize(28);bar.addView(back);
         info.addView(text(title(s.host),16,INK));status=text("",12,MUTE);info.addView(status);expand(bar,info);
         bar.addView(button(t("会话","Tabs"),this::switcher));bar.addView(button("•••",()->sessionMenu(s)));page.addView(bar);
@@ -463,24 +496,61 @@ public final class NativeActivity extends SshActivity {
         pane.setContentDescription(t("远程终端","Remote terminal"));
         expand(page,pane);
         retry=button(t("重新连接","Reconnect"),()->{if(s.waiting()||s.automatic)stopRetry(s);else open(s);});page.addView(retry);
-        HorizontalScrollView scroll=new HorizontalScrollView(this);
-        ctrl=button("Ctrl",()->{
-            boolean armed=ctrl.getCurrentTextColor()==GOLD;
-            ctrl.setTextColor(armed?GREEN:GOLD);pane.ctrl(armed);
-        });
-        keys.addView(button("Esc",()->pane.type("\033")));keys.addView(ctrl);
-        keys.addView(button("Tab",()->pane.key(KeyEvent.KEYCODE_TAB,0)));
-        String[] arrows={"←","↑","↓","→"};
-        int[] codes={KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_UP,KeyEvent.KEYCODE_DPAD_DOWN,KeyEvent.KEYCODE_DPAD_RIGHT};
-        for(int i=0;i<codes.length;i++){int code=codes[i];keys.addView(button(arrows[i],()->pane.key(code,0)));}
-        keys.addView(button("^C",()->pane.type("\003")));
-        keys.addView(button(t("粘贴","Paste"),()->requestPaste(s)));
-        keys.addView(button(t("复制","Copy"),()->copyText(s)));
-        for(String key:new String[]{"/","-","|","~"})keys.addView(button(key,()->pane.type(key)));
-        scroll.addView(keys);page.addView(scroll);
+        addKeyboard(page,s);
         root.addView(page);
         if(!s.active())activate(s);else update();
         pane.requestFocus();
+    }
+    private Button character(String value){
+        Button b=button(value,()->pane.type(value));
+        b.setPadding(0,0,0,0);
+        b.setSingleLine();
+        printable.put(b,value);
+        return b;
+    }
+    private void refreshModifiers(){
+        ctrl.setSelected(pane.ctrl());shift.setSelected(pane.shift());
+        ctrl.setTextColor(pane.ctrl()?GREEN:GOLD);
+        shift.setTextColor(pane.shift()?GREEN:GOLD);
+        for(Map.Entry<Button,String> item:printable.entrySet()){
+            String value=item.getValue();
+            item.getKey().setText(pane.shift()?TerminalPane.shifted(value):value);
+        }
+    }
+    // DirectionPad routes taps through Button.performClick(), also used by accessibility.
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    private void addKeyboard(LinearLayout page,Tab s){
+        printable.clear();
+        LinearLayout digits=box(true),row=box(true),keys=box(true);
+        digits.setBackgroundColor(CARD);
+        for(char digit:"1234567890".toCharArray()){
+            Button b=character(String.valueOf(digit));
+            b.setMinWidth(0);b.setMinimumWidth(0);b.setTextColor(INK);
+            expand(digits,b);
+        }
+        page.addView(digits);
+        ctrl=button("Ctrl",()->{pane.toggleCtrl();refreshModifiers();});
+        shift=button("Shift",()->{pane.toggleShift();refreshModifiers();});
+        String directions=t("拖动发送方向键，轻点选择方向","Drag to move or tap to choose an arrow");
+        Button pad=button("↕↔",()->new AlertDialog.Builder(this).setTitle(directions)
+                .setItems(DirectionPad.LABELS,(d,i)->{if(current==s)pane.key(DirectionPad.CODES[i],0);}).show());
+        pad.setContentDescription(directions);
+        pad.setBackground(fill(CARD));
+        pad.setOnTouchListener(new DirectionPad(dp(18),code->pane.key(code,0)));
+        for(Button b:new Button[]{button("Esc",()->pane.key(KeyEvent.KEYCODE_ESCAPE,0)),ctrl,shift,pad}){
+            b.setPadding(dp(4),0,dp(4),0);row.addView(b);
+        }
+        HorizontalScrollView scroll=new HorizontalScrollView(this);
+        Button tab=button("Tab",()->pane.key(KeyEvent.KEYCODE_TAB,0));
+        tab.setPadding(dp(4),0,dp(4),0);keys.addView(tab);
+        for(String key:new String[]{".","/","-",":","|","~"})
+            keys.addView(character(key));
+        keys.addView(button("^C",()->pane.type("\003")));
+        keys.addView(button(t("粘贴","Paste"),()->{pane.clearModifiers();requestPaste(s);}));
+        keys.addView(button(t("复制","Copy"),()->{pane.clearModifiers();copyText(s);}));
+        for(String key:new String[]{"_","=","@","\\",",",";","'","\"","[","]"})
+            keys.addView(character(key));
+        scroll.addView(keys);expand(row,scroll);page.addView(row);
     }
     private void switcher(){
         List<Tab> list=new ArrayList<>(records);
@@ -488,14 +558,70 @@ public final class NativeActivity extends SshActivity {
         for(int i=0;i<list.size();i++)labels[i+1]=list.get(i).label()+" · "+stateLabel(list.get(i));
         new AlertDialog.Builder(this).setItems(labels,(d,i)->{if(i==0)home();else open(list.get(i-1));}).show();
     }
+    private String copyIdLabel(){return t("安装本机公钥 · ssh-copy-id","Install device key · ssh-copy-id");}
+    private void confirmDeviceKey(Tab s){
+        String profile=s.host.optString("id");
+        SshConnection ssh=connection(s.id);
+        if(!trusted(ssh)){toast(t("请重新连接并核对主机指纹","Reconnect and verify the host key"));return;}
+        if(installingKeys.contains(profile)){toast(t("正在安装公钥…","Installing public key…"));return;}
+        long version=credentials.revision(profile);
+        String action=credentials.hasDeviceKey(profile)?t("复用此主机的本机密钥。","Reuse this host’s device key.")
+                :t("在手机生成密钥对并加密保存私钥。","Generate a key pair and store the encrypted private key on this phone.");
+        String target=address(s.host);
+        ask(copyIdLabel(),target+"\n\n"+action+"\n"+t(
+                "仅将公钥追加到此账号的 ~/.ssh/authorized_keys。验证登录成功后，此手机将优先用密钥登录。请保留备用登录方式。",
+                "Append only the public key to this account’s ~/.ssh/authorized_keys. After a successful test login this phone will prefer the key. Keep a backup login."),()->{
+            if(connection(s.id)!=ssh || !trusted(ssh) || version!=credentials.revision(profile)){
+                toast(t("连接或凭据有变化，请重试","Connection or credentials changed. Try again."));return;
+            }
+            if(!installingKeys.add(profile))return;
+            toast(t("正在安装并验证公钥…","Installing and testing the public key…"));
+            String binding=CredentialStore.binding(s.host,profile,true);
+            new Thread(()->{
+                String fingerprint=null;
+                byte[] key=null;
+                try{
+                    if(credentials.hasDeviceKey(profile)){
+                        key=credentials.read("device."+profile,binding,true)[1];
+                    }else{
+                        key=DeviceIdentity.generate();
+                        String sealed=CredentialStore.seal(binding,new byte[0],key);
+                        if(!credentials.stageDeviceKey(profile,version,sealed))return;
+                    }
+                    if(credentials.revision(profile)==version && trusted(ssh))
+                        fingerprint=DeviceIdentity.installAndVerify(ssh.onlineSession(),key);
+                }catch(Exception failed){
+                    // Never surface host output or key material in errors.
+                }finally{
+                    if(key!=null)Arrays.fill(key,(byte)0);
+                    String verified=fingerprint;
+                    runOnUiThread(()->{
+                        installingKeys.remove(profile);
+                        if(isFinishing()||isDestroyed())return;
+                        boolean ok=verified!=null && connection(s.id)==ssh && trusted(ssh)
+                                && credentials.selectDeviceKey(profile,version,verified);
+                        String message=ok?t("密钥登录验证成功，下次将使用本机密钥。","Key login verified. Future logins will use the device key.")+"\n"+verified
+                                :t("未能确认密钥登录，原登录方式不变。公钥可能已写入。检查远端权限和公钥认证设置后可重试。",
+                                "Could not verify key login. Login settings are unchanged. The public key may be present. Check permissions and public key authentication, then retry.");
+                        new AlertDialog.Builder(this).setTitle(target).setMessage(message)
+                                .setPositiveButton(android.R.string.ok,null).show();
+                    });
+                }
+            },"ssh-copy-id").start();
+        });
+    }
     private void sessionMenu(Tab s){
         String name=s.remote.isEmpty()&&s.mode.equals("tmux")?"robotou-"+s.id:s.remote;
         String info=address(s.host)+(name.isEmpty()?"":"\n"+name);
         if(s.active()){
             String detach=t("断开连接","Disconnect");
-            menu(info,new String[]{t("打开","Open"),detach,t("帮助","Help")},()->open(s),()->ask(detach,
+            Runnable disconnect=()->ask(detach,
                 s.persistent()?t("远端会话继续运行。","The remote session will keep running."):t("普通 SSH 任务可能结束。","Plain SSH tasks may stop."),
-                ()->detach(s)),this::help);
+                ()->detach(s));
+            String open=t("打开","Open"),help=t("帮助","Help");
+            if("online".equals(s.state))
+                menu(info,new String[]{open,copyIdLabel(),detach,help},()->open(s),()->confirmDeviceKey(s),disconnect,this::help);
+            else menu(info,new String[]{open,detach,help},()->open(s),disconnect,this::help);
         }else{
             String forget=t("移除记录","Remove record");
             menu(info,new String[]{t("连接","Connect"),forget,t("帮助","Help")},()->open(s),()->ask(forget,
@@ -563,9 +689,9 @@ public final class NativeActivity extends SshActivity {
         }
     }
     private void help(){
-        String body=t("主机页：n 新建，Enter 打开，Ctrl+F / Alt+N 搜索，F2 编辑，Delete 删除。Ctrl+S 保存。Alt+A 操作，Alt+K 帮助。\n\n轻点终端打开键盘，滑动查看历史，双指缩放，长按选择文本。Ctrl+Shift+C/V 复制或粘贴。返回键离开终端但不断开连接。\n\n勾选保存后，应用在前台最多自动接回 5 次。主机菜单可清除凭据。使用 robotou 时可重新登录接回。普通 SSH 无法保留。远端重启或退出 Shell 后会话可能结束。",
-            "Hosts · n new, Enter open, Ctrl+F / Alt+N search, F2 edit, Delete remove. Ctrl+S saves. Alt+A actions, Alt+K help.\n\nTap for keyboard, scroll for history, pinch to zoom, hold for selection. Ctrl+Shift+C/V copies or pastes. Back keeps the connection open.\n\nSaved credentials allow up to 5 foreground reconnects. Clear them from the host menu. Sign in again to resume robotou sessions. Plain SSH is temporary. Server restarts and shell exit can end sessions.");
-        new AlertDialog.Builder(this).setTitle("robotou · 0.4.0").setMessage(body).setPositiveButton(android.R.string.ok,null).show();
+        String body=t("主机页：n 新建，Enter 打开，Ctrl+F / Alt+N 搜索，F2 编辑，Delete 删除。Ctrl+S 保存。Alt+A 操作，Alt+K 帮助。\n\n点 Ctrl 或 Shift 对下一键生效。拖动 ↕↔ 连续移动，轻点选择方向。数字行随 Shift 切换符号。在线会话菜单可安装本机公钥。默认自动安装缺失的服务端并进入 robotou。编辑主机可关闭自动安装。\n\n轻点终端打开键盘，滑动查看历史，双指缩放，长按选择文本。Ctrl+Shift+C/V 复制或粘贴。返回键离开终端但不断开连接。\n\n勾选保存后，应用在前台最多自动接回 5 次。主机菜单可清除凭据。使用 robotou 时可重新登录接回。普通 SSH 无法保留。远端重启或退出 Shell 后会话可能结束。",
+            "Hosts · n new, Enter open, Ctrl+F / Alt+N search, F2 edit, Delete remove. Ctrl+S saves. Alt+A actions, Alt+K help.\n\nCtrl and Shift apply to the next key. Drag ↕↔ to move or tap to choose a direction. Shift switches digits to symbols. Install a device key from the online session menu. By default SSH installs robotou if missing and opens a robotou session. Edit a host to disable automatic installation.\n\nTap for keyboard, scroll for history, pinch to zoom, hold for selection. Ctrl+Shift+C/V copies or pastes. Back keeps the connection open.\n\nSaved credentials allow up to 5 foreground reconnects. Clear them from the host menu. Sign in again to resume robotou sessions. Plain SSH is temporary. Server restarts and shell exit can end sessions.");
+        new AlertDialog.Builder(this).setTitle("robotou · "+BuildConfig.VERSION_NAME).setMessage(body).setPositiveButton(android.R.string.ok,null).show();
     }
     @Override public boolean dispatchKeyEvent(KeyEvent e){
         if(e.getAction()==KeyEvent.ACTION_DOWN && e.getRepeatCount()==0){

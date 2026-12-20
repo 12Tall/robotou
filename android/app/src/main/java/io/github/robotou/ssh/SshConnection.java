@@ -49,6 +49,7 @@ final class SshConnection implements AutoCloseable {
     private volatile OutputStream input;
     private volatile int cols = 80, rows = 24;
     private volatile boolean refused;
+    private volatile String verifiedFingerprint;
 
     SshConnection(String host, int port, String user, Events events) {
         this.endpoint = endpoint(host, port);
@@ -65,7 +66,10 @@ final class SshConnection implements AutoCloseable {
             try {
                 byte[] hash = MessageDigest.getInstance("SHA-256").digest(key);
                 String fp = "SHA256:" + Base64.getEncoder().withoutPadding().encodeToString(hash);
-                if (!stopped && events.trust(endpoint, fp)) return OK;
+                if (!stopped && events.trust(endpoint, fp)) {
+                    verifiedFingerprint = fp;
+                    return OK;
+                }
                 refused = true;
                 return CHANGED;
             } catch (NoSuchAlgorithmException impossible) {
@@ -174,6 +178,16 @@ final class SshConnection implements AutoCloseable {
             close();
             try { client.removeAllIdentity(); } catch (JSchException ignored) {}
         }
+    }
+
+    boolean trustedBy(java.util.function.Function<String,String> pin) {
+        return onlineSession() != null && verifiedFingerprint != null
+                && verifiedFingerprint.equals(pin.apply(endpoint));
+    }
+
+    Session onlineSession() {
+        Session current = session;
+        return !stopped && input != null && current != null && current.isConnected() ? current : null;
     }
 
     void consumed() { if (window.availablePermits() < 12) window.release(); }

@@ -144,10 +144,14 @@ final class RobotouServer {
     }
 
     private String execute(String command, InputStream payload) throws Exception {
+        return execute(ssh, command, payload, payload == null ? 20 : 240);
+    }
+
+    static String execute(Session ssh, String command, InputStream payload, int timeout) throws Exception {
         ChannelExec channel = (ChannelExec) ssh.openChannel("exec");
         ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
         try {
-            timer.schedule(channel::disconnect, payload == null ? 20 : 240, TimeUnit.SECONDS);
+            timer.schedule(channel::disconnect, timeout, TimeUnit.SECONDS);
             channel.setCommand(command);
             if (payload != null) channel.setInputStream(payload, true);
             InputStream from = channel.getInputStream();

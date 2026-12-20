@@ -11,6 +11,7 @@
     <string name="forget">Forget the trusted key for %1$s?</string>
     <string name="forget_note">All users of this address and port will have to verify the host again. Saved sign-in details for this address will also be cleared.</string>
     <string name="forget_action">Forget key</string>
+    <string name="auto_install">Install robotou if missing on Linux and enter robotou mode (~20 MB to ~/.robotou/bin/robotou, no overwrite)</string>
     <string name="setup">Install robotou on the host?</string>
     <string name="setup_note">%1$s · Linux %2$s\n\nSend the bundled v0.8.1 build (about 20 MB) over SSH, verify it and install under ~/.robotou/bin/robotou for this account. No sudo. No existing file will be replaced.</string>
     <string name="install">Install and connect</string>

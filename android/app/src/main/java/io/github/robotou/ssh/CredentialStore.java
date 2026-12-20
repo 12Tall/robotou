@@ -5,6 +5,8 @@ import android.content.SharedPreferences;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
+import org.json.JSONArray;
+import org.json.JSONObject;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
@@ -24,16 +26,37 @@ final class CredentialStore {
         entries = context.getSharedPreferences("credentials", Context.MODE_PRIVATE);
     }
 
-    boolean has(String id) { return entries.contains(id); }
+    static String binding(JSONObject host,String profile,boolean device) {
+        String target=new JSONArray().put(profile).put(host.optString("host")).put(host.optInt("port"))
+                .put(host.optString("user")).put(device || host.optBoolean("key")).toString();
+        return device ? "device."+target : target;
+    }
+
+    boolean has(String id) { return entries.contains(id) || usesDeviceKey(id); }
+    boolean hasDeviceKey(String id) { return entries.contains("device."+id); }
+    boolean usesDeviceKey(String id) { return entries.contains("active."+id) && hasDeviceKey(id); }
+    String fingerprint(String id) { return entries.getString("active."+id,""); }
+
+    // Persist before sending the public key so an interrupted install can reuse it.
+    synchronized boolean stageDeviceKey(String id,long version,String sealed) {
+        if(revision(id)!=version || hasDeviceKey(id))return false;
+        return entries.edit().putString("device."+id,sealed).commit();
+    }
+
+    synchronized boolean selectDeviceKey(String id,long version,String fingerprint) {
+        if(revision(id)!=version || !hasDeviceKey(id))return false;
+        entries.edit().putString("active."+id,fingerprint).putLong("rev."+id,version+1).apply();
+        return true;
+    }
     long revision(String id) { return entries.getLong("rev."+id,0); }
 
-    void remove(String id) {
-        entries.edit().remove(id).putLong("rev."+id,revision(id)+1).apply();
+    synchronized void remove(String id) {
+        entries.edit().remove(id).remove("device."+id).remove("active."+id).putLong("rev."+id,revision(id)+1).apply();
     }
 
     // Called on the UI thread after a successful connection. A pending login
     // cannot restore a credential that the user has since removed or replaced.
-    boolean publish(String id, long revision, String sealed) {
+    synchronized boolean publish(String id, long revision, String sealed) {
         if (revision(id)!=revision) return false;
         entries.edit().putString(id,sealed).putLong("rev."+id,revision+1).apply();
         return true;
