@@ -1644,11 +1644,44 @@ the LSP `languageId`.
 | Zig | `zls` | Pinned official ZIP on Windows Arm64; other targets are manual (their assets use xz or have no supplied pin) |
 
 A server already on PATH always wins. Without internet, see
-[Installing robotou](install.md#language-servers) for what to copy and where. If a default server is missing, robotou asks once for that
-language: **Install** installs this one, **Always** also installs later missing servers without
-asking, and **Never** stops asking for this language. Nothing is downloaded or installed before an
-affirmative answer. Set `[lsp] install = "ask"`, `"always"` or `"never"`, and
-`[lsp.<language>] install = false`, in Settings or `config.toml`. A custom
+[Installing robotou](install.md#language-servers) for what to copy and where. With the default
+`[lsp] install = "ask"`, the first missing, installable server opens a project choice.
+The dialog shows the folder, target host and proposed packages. Use Tab or the arrow keys and
+Enter, or click a button. Enter initially selects **Later**.
+
+| Choice | Result |
+| --- | --- |
+| Allow | Install the missing packages and automatically install future missing servers in this project |
+| Do not download | Remember the refusal and skip automatic installs and prompts here |
+| Later or Esc | Save nothing. A new project session can ask again |
+
+Open **Edit → Manage language servers**, click the language status menu, or run `lsp manage`.
+The list shows the active machine, package status and the version pinned by this Robotou build.
+A running process may keep using an earlier version until you restart it with `lsp restart`.
+
+| In the language server list | Key |
+| --- | --- |
+| Choose a language | ↑ / ↓, Page Up / Page Down, or click a row |
+| Filter by language or package | Ctrl+F, type, then Enter to return to the list |
+| Recheck this computer or the SSH host | F5 |
+| Review installation or update to the pinned version | Enter |
+| Cancel a pending installation, including other languages sharing it | x |
+| Review removal of a verified Robotou copy | Delete |
+| Clear the filter or close the list | Esc |
+
+Click the corresponding hint for the same action. Confirmations list the affected languages
+and default to Cancel. The jobs list tracks background work after you close the picker.
+SSH checks run on the host. A PATH match there takes precedence over a private installation.
+Installing a new pin leaves older version folders alone. Manual actions keep your project choice.
+
+Run `lsp project` or use **Edit → Project language server downloads** to change the choice.
+`lsp` shows the current choice. Decisions are stored locally under `<data_dir>/lsp-projects`.
+Local folders are independent. SSH choices use the destination, profile and remote root, independent
+of the local cache. A saved refusal still permits manual installation.
+
+Explicit `install = "always"` keeps automatic per-file installation, and `"never"` disables
+automatic installation. Both override the project setting. Exclude an individual language with
+`[lsp.<language>] install = false` in Settings or your user `config.toml`. A custom
 `[lsp.<language>] command = [...]` is never replaced; `enabled = false` disables it.
 
 Each account shares the installed programs across projects and Sessions on the same machine.
@@ -1683,8 +1716,8 @@ It uses names such as `pyproject.toml`, `go.mod` and source file extensions, not
 source contents. It looks for tools on the execution host, never using the local
 PATH to guess what is installed over SSH. Run `lsp recommend` to review the
 missing packages and approve them together, or `lsp scan` to refresh after
-adding files. The scan itself never installs anything, even with `always`.
-Per-file installation policy is unchanged. Disabled languages, custom commands,
+adding files. The explicit `lsp scan` command stays read-only. Opening a project with a
+saved approval queues each missing package once. Disabled languages, custom commands,
 manual-only installers and `never` are respected. Cancel leaves the project alone.
 
 `lsp` names the target and lists every default and its state. A language not yet checked on a

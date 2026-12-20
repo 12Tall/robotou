@@ -1733,7 +1733,7 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
         value: lookup(table, &install_path).map(shown),
         path: install_path,
         label: tr("Install missing servers").to_string(),
-        help: "Whether to ask before installing a missing language server",
+        help: "Ask once per project, always install on file open, or never install",
         control: Control::Choice(vec!["ask".into(), "always".into(), "never".into()]),
         default: "ask".into(),
         on: false,

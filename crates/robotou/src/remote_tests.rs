@@ -1827,6 +1827,14 @@ fn recommendation_workspace(
     tag: &str,
     mixed: bool,
 ) -> (App, Arc<AtomicBool>, std::sync::mpsc::Receiver<String>) {
+    recommendation_workspace_with_policy(tag, mixed, "always")
+}
+
+fn recommendation_workspace_with_policy(
+    tag: &str,
+    mixed: bool,
+    policy: &str,
+) -> (App, Arc<AtomicBool>, std::sync::mpsc::Receiver<String>) {
     let (host, mut app) = test_workspace(tag);
     std::fs::write(host.root.join("pyproject.toml"), "").unwrap();
     if mixed {
@@ -1838,7 +1846,7 @@ fn recommendation_workspace(
     let installed = now_installed.clone();
     let cache = app.files_root();
     app.lsp = robotou_lsp::LspManager::new(
-        robotou_lsp::LspConfig::from_toml("[lsp]\ninstall = 'always'").unwrap(),
+        robotou_lsp::LspConfig::from_toml(&format!("[lsp]\ninstall = '{policy}'")).unwrap(),
         cache.clone(),
     );
     app.lsp.set_remote_with_installer(
@@ -1881,6 +1889,101 @@ fn review_project_check(app: &mut App) {
     if !matches!(app.mode, Mode::Confirm(_)) {
         finish_project_check(app);
     }
+}
+
+#[test]
+fn project_downloads_remember_an_ssh_choice_without_using_the_cache_as_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _, installs) =
+        recommendation_workspace_with_policy("project-consent", true, "ask");
+    app.set_lsp_project_directory(dir.path().to_owned());
+    finish_project_check(&mut app);
+    let Mode::Confirm(state) = &app.mode else {
+        panic!("missing choice")
+    };
+    assert_eq!(state.confirm.items.len(), 2);
+    assert!(installs.try_recv().is_err());
+    press(&mut app, KeyCode::Char('y'));
+    assert!(matches!(app.mode, Mode::Confirm(_)));
+    press(&mut app, KeyCode::Esc);
+    assert!(dir.path().read_dir().unwrap().next().is_none());
+    app.execute("lsp.project", vec![]).unwrap();
+    finish_project_check(&mut app);
+    app.answer_confirm(true);
+    finish_project_check(&mut app);
+    let mut names = (0..2)
+        .map(|_| installs.recv_timeout(Duration::from_secs(3)).unwrap())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, ["javascript", "python"]);
+    assert!(installs.try_recv().is_err());
+    assert!(app
+        .lsp_status_text()
+        .contains("Automatic downloads allowed"));
+    let (mut next, _, installs) =
+        recommendation_workspace_with_policy("project-reopened", false, "ask");
+    next.set_lsp_project_directory(dir.path().to_owned());
+    let old = app.remote.workspace.as_ref().unwrap();
+    let new = next.remote.workspace.as_mut().unwrap();
+    new.root = old.root.clone();
+    new.destination = old.destination.clone();
+    new.key = old.key.clone();
+    finish_project_check(&mut next);
+    assert!(matches!(next.mode, Mode::Normal));
+    assert_eq!(
+        installs.recv_timeout(Duration::from_secs(3)).unwrap(),
+        "python"
+    );
+}
+
+#[test]
+fn project_downloads_reject_stale_choice_and_remember_no() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _, installs) = recommendation_workspace_with_policy("project-deny", false, "ask");
+    app.set_lsp_project_directory(dir.path().to_owned());
+    finish_project_check(&mut app);
+    app.workspace_changed();
+    app.answer_confirm(true);
+    assert!(dir.path().read_dir().unwrap().next().is_none());
+    finish_project_check(&mut app);
+    app.screen = ratatui::layout::Rect::new(0, 0, 42, 15);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Enter);
+    assert!(app
+        .lsp_status_text()
+        .contains("Automatic downloads disabled"));
+    app.workspace_changed();
+    app.poll_lsp();
+    assert!(app
+        .lsp_status_text()
+        .contains("Automatic downloads disabled"));
+    app.route_lsp(robotou_core::LspReply::InstallQuestion {
+        language: "python".into(),
+        server: "pyright".into(),
+    });
+    assert!(matches!(app.mode, Mode::Normal));
+    assert!(installs.try_recv().is_err());
+    app.remote
+        .workspace
+        .as_mut()
+        .unwrap()
+        .root
+        .push_str("/different");
+    app.workspace_changed();
+    finish_project_check(&mut app);
+    assert!(matches!(app.mode, Mode::Confirm(_)));
+}
+
+#[test]
+fn project_downloads_cannot_install_if_saving_the_choice_fails() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let (mut app, _, installs) =
+        recommendation_workspace_with_policy("project-no-write", false, "ask");
+    app.set_lsp_project_directory(file.path().to_owned());
+    finish_project_check(&mut app);
+    app.answer_confirm(true);
+    assert!(message(&app).contains("Could not save"));
+    assert!(installs.try_recv().is_err());
 }
 
 #[test]

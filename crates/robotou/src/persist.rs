@@ -241,6 +241,9 @@ pub(crate) fn start_with_setup(
         root.clone(),
         crate::remote::local_lsp_spawner(local_link),
     ));
+    if let Some(data) = robotou_core::config::data_dir() {
+        app.set_lsp_project_directory(data.join("lsp-projects"));
+    }
     // The agent reads its providers and `[agent]` section from the same config file.
     let config_text = user_config_text();
     let mut remote_notice = None;

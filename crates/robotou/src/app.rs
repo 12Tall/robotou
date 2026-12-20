@@ -1477,6 +1477,7 @@ impl App {
             Mode::Palette(_) => self.handle_palette_key(key),
             Mode::HostPicker(_) => self.handle_host_picker_key(key),
             Mode::Ports(_) => self.handle_ports_key(key),
+            Mode::Lsp(_) => self.lsp_manager_key(key),
             Mode::Quark(_) => self.handle_quark_key(key),
             Mode::Usb(_) => self.handle_usb_key(key),
             Mode::Workspaces(_) => self.handle_workspace_picker_key(key),
@@ -1562,6 +1563,11 @@ impl App {
     pub fn handle_paste(&mut self, text: &str) {
         self.recommendations.interrupt_review();
         self.changed = true;
+        if let Mode::Lsp(state) = &mut self.mode {
+            state.insert(text);
+            self.overlay_scrollbar_content.changed();
+            return;
+        }
         if let Mode::Quark(state) = &mut self.mode {
             state.paste(text);
             self.overlay_scrollbar_content.changed();
@@ -3533,6 +3539,8 @@ impl App {
                 self.jump_to(PathBuf::from(path), pos);
             }
             "lsp.status" => self.lsp_command(&args)?,
+            "lsp.manage" => self.manage_lsp()?,
+            "lsp.project" => self.review_lsp_project()?,
             "jobs.list" => self.open_jobs(),
             "app.update" => self.update_command(args),
             "lsp.install_answer" => self.answer_lsp_install(&args)?,
@@ -4621,6 +4629,8 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("problems.next", "Next problem"),
         CommandSpec::new("problems.prev", "Previous problem"),
         CommandSpec::new("lsp.status", "Language servers").slash("lsp"),
+        CommandSpec::new("lsp.manage", "Manage language servers").slash("lsp manage"),
+        CommandSpec::new("lsp.project", "Project language server downloads").slash("lsp project"),
         CommandSpec::new("jobs.list", "Jobs running: progress, stop one").slash("jobs"),
         CommandSpec::new(
             "git.history",

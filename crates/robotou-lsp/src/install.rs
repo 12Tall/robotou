@@ -263,6 +263,15 @@ pub fn spec(language: &str) -> Option<&'static InstallSpec> {
     SPECS.iter().find(|spec| spec.language == language)
 }
 
+/// Every language affected by replacing or removing this version directory.
+pub fn shared_languages(spec: &InstallSpec) -> Vec<&'static str> {
+    SPECS
+        .iter()
+        .filter(|other| other.server == spec.server && other.folder() == spec.folder())
+        .map(|other| other.language)
+        .collect()
+}
+
 pub fn manual_note(reason: ManualReason) -> String {
     match reason {
         ManualReason::Java => t!("install Eclipse JDT LS and a Java runtime"),

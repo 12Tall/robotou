@@ -169,6 +169,8 @@ pub enum Then {
     Switch(Switch),
     InstallServer(Box<crate::remote_server::InstallJob>),
     InstallRecommendations(Box<crate::lsp::recommend::Batch>),
+    LspPackage(crate::lsp::manage::Change),
+    ProjectDownloads(Box<crate::lsp::recommend::Batch>),
     SaveNew(crate::file_actions::NewFile),
     MoveCut(Box<crate::file_actions::MovePlan>),
     CopyRemote(Box<crate::file_actions::CopyPlan>),
@@ -182,6 +184,7 @@ pub enum Then {
 enum Choice {
     Cancel,
     Keep,
+    Deny,
     Yes,
 }
 
@@ -234,6 +237,7 @@ impl ConfirmState {
         match self.then {
             Then::Info => &[Choice::Yes],
             Then::Quit => &[Choice::Cancel, Choice::Keep, Choice::Yes],
+            Then::ProjectDownloads(_) => &[Choice::Cancel, Choice::Deny, Choice::Yes],
             _ => &[Choice::Cancel, Choice::Yes],
         }
     }
@@ -276,7 +280,11 @@ fn place(screen: Rect, state: &ConfirmState) -> Placed {
         .iter()
         .map(|&choice| {
             let label = match choice {
+                Choice::Cancel if matches!(state.then, Then::ProjectDownloads(_)) => {
+                    tr("Later").to_string()
+                }
                 Choice::Cancel => tr("Cancel").to_string(),
+                Choice::Deny => tr("Do not download").to_string(),
                 Choice::Keep => tr("Keep running").to_string(),
                 Choice::Yes => state.confirm.yes.clone(),
             };
@@ -401,6 +409,25 @@ impl App {
         {
             return;
         }
+        // A late project prompt must never turn typing or a held key into consent.
+        if matches!(state.then, Then::ProjectDownloads(_) | Then::LspPackage(_))
+            && (key.kind == KeyEventKind::Repeat
+                || !matches!(
+                    key.code,
+                    KeyCode::Tab
+                        | KeyCode::BackTab
+                        | KeyCode::Up
+                        | KeyCode::Down
+                        | KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::PageUp
+                        | KeyCode::PageDown
+                        | KeyCode::Enter
+                        | KeyCode::Esc
+                ))
+        {
+            return;
+        }
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -505,6 +532,19 @@ impl App {
             return;
         };
         self.changed = true;
+        if let Then::LspPackage(change) = state.then {
+            self.decide_lsp_package(change, choice == Choice::Yes);
+            return;
+        }
+        if let Then::ProjectDownloads(batch) = state.then {
+            let answer = match choice {
+                Choice::Yes => Some(true),
+                Choice::Deny => Some(false),
+                _ => None,
+            };
+            self.decide_project_downloads(*batch, answer);
+            return;
+        }
         if choice == Choice::Cancel {
             // Nothing is left half-agreed.
             self.quit_armed = false;
@@ -535,6 +575,7 @@ impl App {
             }
             Then::InstallServer(job) => self.start_server_install(*job),
             Then::InstallRecommendations(batch) => self.install_recommendations(*batch),
+            Then::LspPackage(_) | Then::ProjectDownloads(_) => unreachable!(),
             Then::CopyRemote(approved) => {
                 if let Err(err) = self.confirm_remote_copy(*approved) {
                     self.alert(err.to_string());

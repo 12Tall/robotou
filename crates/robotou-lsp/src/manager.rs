@@ -7,6 +7,7 @@
 //! arrive through the client's reader thread and are read in [`LspManager::poll`].
 
 use std::borrow::Cow;
+mod packages;
 pub mod recommend;
 
 use std::collections::{HashMap, HashSet};
@@ -209,6 +210,8 @@ pub struct LspManager {
     automatic_installs: HashSet<Key>,
     /// One background installation per destination, shared by languages using one package.
     installing: HashMap<InstallKey, Installation>,
+    removing: HashMap<InstallKey, packages::Removal>,
+    lookup: Option<packages::Lookup>,
     /// Jobs started since [`LspManager::take_jobs`] was last called.
     new_jobs: Vec<robotou_core::jobs::JobWatch>,
     /// Only observations from this host, never local PATH or local installations.
@@ -257,6 +260,8 @@ impl LspManager {
             install_asked: HashSet::new(),
             automatic_installs: HashSet::new(),
             installing: HashMap::new(),
+            removing: HashMap::new(),
+            lookup: None,
             new_jobs: Vec::new(),
             remote_states: HashMap::new(),
             deferred: HashSet::new(),
@@ -335,6 +340,7 @@ impl LspManager {
     /// A pending workspace open may replace this host. Keep polling clients but defer
     /// automatic installs until the app knows which workspace will remain active.
     pub fn poll_with_install_target(&mut self, ready: bool) -> Vec<LspReply> {
+        self.poll_packages();
         self.poll_installations();
         while let Ok(result) = self.spawns_rx.try_recv() {
             self.finish_remote_spawn(result);
@@ -421,10 +427,14 @@ impl LspManager {
                 return;
             }
         };
-        let key = InstallKey {
-            server: spec.server,
-            folder: spec.folder(),
-        };
+        let key = InstallKey::from(&spec);
+        if self.removing.contains_key(&key) {
+            self.out.push(LspReply::Error {
+                message: t!("Package operation in progress"),
+            });
+            return;
+        }
+        self.lookup = None;
         if let Some(installation) = self.installing.get_mut(&key) {
             installation.languages.insert(language.to_string());
             return;
@@ -483,10 +493,8 @@ impl LspManager {
 
     /// Cancels the installation serving `language`.
     pub fn cancel_install(&mut self, language: &str) {
-        if let Some(install) = self
-            .installing
-            .values()
-            .find(|install| install.languages.contains(language))
+        if let Some(install) =
+            crate::install::spec(language).and_then(|s| self.installing.get(&s.into()))
         {
             install.cancel.store(true, Ordering::Relaxed);
         }
@@ -494,6 +502,7 @@ impl LspManager {
 
     /// Removes robotou's copy of a server where this workspace runs. PATH is never touched.
     pub fn uninstall(&mut self, language: &str) -> io::Result<()> {
+        self.prepare_uninstall(language)?;
         let spec = crate::install::spec(language).ok_or_else(|| {
             io::Error::other(t!("no installer is known for {language}", language))
         })?;
@@ -502,10 +511,7 @@ impl LspManager {
                 io::Error::other(t!("no connection to the host's robotou server"))
             })?;
             (remote.uninstall)(language)?;
-            self.remote_states.retain(|other, _| {
-                !crate::install::spec(other)
-                    .is_some_and(|s| s.server == spec.server && s.folder() == spec.folder())
-            });
+            self.forget_package(&spec.into());
             return Ok(());
         }
         crate::install::uninstall(spec)
@@ -551,8 +557,16 @@ impl LspManager {
                             ),
                         };
                         if matches!(location, InstalledAt::Remote(_)) {
-                            self.remote_states
-                                .insert(language.clone(), CatalogState::Installed);
+                            for alias in crate::install::shared_languages(spec) {
+                                if self
+                                    .config
+                                    .server(alias)
+                                    .is_some_and(|s| !s.command_overridden)
+                                {
+                                    self.remote_states
+                                        .insert(alias.to_owned(), CatalogState::Installed);
+                                }
+                            }
                         }
                         self.out.push(LspReply::Status {
                             message: t!(
@@ -608,21 +622,31 @@ impl LspManager {
         &self,
         data: Option<&Path>,
     ) -> Vec<(String, Vec<String>, CatalogState)> {
+        self.catalog_states(data, true)
+    }
+
+    /// Package presence is independent of a running process.
+    pub fn packages(&self) -> Vec<(String, Vec<String>, CatalogState)> {
+        let data = self
+            .remote
+            .is_none()
+            .then(crate::install::host_root)
+            .and_then(Result::ok);
+        self.catalog_states(data.as_deref(), false)
+    }
+
+    fn catalog_states(
+        &self,
+        data: Option<&Path>,
+        show_running: bool,
+    ) -> Vec<(String, Vec<String>, CatalogState)> {
         self.config
             .languages()
             .map(|(language, command)| {
-                let state = if self.servers.iter().any(|(key, server)| {
-                    key.0 == language
-                        && server.state == ServerState::Running
-                        && self.is_remote_key(key) == self.remote.is_some()
-                }) {
-                    CatalogState::Running
-                } else if self
-                    .installing
-                    .values()
-                    .any(|install| install.languages.contains(language))
-                {
+                let state = if self.package_installing(language) {
                     CatalogState::Installing
+                } else if show_running && self.package_running(language) {
+                    CatalogState::Running
                 } else if self.remote.is_some() {
                     self.remote_states
                         .get(language)
@@ -709,6 +733,8 @@ impl LspManager {
         for (_, install) in self.installing.drain() {
             install.cancel.store(true, Ordering::Relaxed);
         }
+        self.removing.clear();
+        self.lookup = None;
         self.install_asked.clear();
         self.automatic_installs.clear();
         self.remote_states.clear();

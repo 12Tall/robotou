@@ -109,6 +109,8 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 ),
                 ("Add cursor above", "editor.cursor_above", Text),
                 ("Add cursor below", "editor.cursor_below", Text),
+                ("Manage language servers", "lsp.manage", Always),
+                ("Project language server downloads", "lsp.project", Always),
                 ("Format", "lsp.format", Editor),
                 ("Rename", "lsp.rename", Editor),
             ]

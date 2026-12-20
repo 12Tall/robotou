@@ -15,6 +15,10 @@ impl LspManager {
         (self.install_epoch, self.remote.is_some())
     }
 
+    pub fn asks_before_installing(&self) -> bool {
+        self.config.install_policy() == crate::InstallPolicy::Ask
+    }
+
     pub fn recommendation_probe(&self) -> Option<Probe> {
         if self.config.install_policy() == crate::InstallPolicy::Never {
             return None;

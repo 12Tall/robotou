@@ -316,6 +316,14 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     app.overlay_scrollbar = match &app.mode {
         Mode::HostPicker(state) => render_host_picker(frame, area, state),
         Mode::Ports(state) => render_ports(frame, area, app, state),
+        Mode::Lsp(state) => render_popup(
+            frame,
+            area,
+            "Manage language servers",
+            &state.header(),
+            &state.rows(),
+            state.selected,
+        ),
         Mode::Quark(state) => render_popup(
             frame,
             area,
