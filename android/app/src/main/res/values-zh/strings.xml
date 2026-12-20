@@ -1,0 +1,24 @@
+<resources>
+    <string name="password">SSH 密码</string>
+    <string name="passphrase">私钥口令（可选）</string>
+    <string name="connect">连接</string>
+    <string name="trust">信任并继续</string>
+    <string name="fingerprint">核对主机指纹</string>
+    <string name="confirm">%1$s\n\n%2$s\n\n请先向管理员核对指纹，确认一致后再信任此主机。</string>
+    <string name="copied">已复制</string>
+    <string name="paste">粘贴到 %1$s？</string>
+    <string name="paste_action">粘贴</string>
+    <string name="forget">忘记 %1$s 的主机指纹？</string>
+    <string name="forget_note">此地址和端口下的所有账号下次连接时都要重新核对指纹。同时清除此地址下的已保存登录凭据。</string>
+    <string name="forget_action">忘记指纹</string>
+    <string name="setup">在远端安装 robotou？</string>
+    <string name="setup_note">%1$s · Linux %2$s\n\n通过 SSH 发送内置的 v0.8.1 安装包（约 20 MB），校验后安装到当前用户的 ~/.robotou/bin/robotou。无需 sudo，不覆盖已有文件。</string>
+    <string name="install">安装并连接</string>
+    <string name="create">＋ 新建终端</string>
+    <string name="select_session">%1$s · 选择终端</string>
+    <string name="clients">已有 %1$d 个连接 · 共享输入和输出</string>
+    <string name="renderer_gone">终端界面已停止。请重新打开主机列表，接回已保存的会话。普通 SSH 连接已关闭。</string>
+    <string name="reopen">重新打开主机列表</string>
+    <string name="save_password">在本机加密保存密码，用于下次登录和自动接回</string>
+    <string name="save_key">在本机加密保存私钥副本和口令，用于下次登录和自动接回</string>
+</resources>

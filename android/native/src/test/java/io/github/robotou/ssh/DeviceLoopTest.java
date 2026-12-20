@@ -1,0 +1,123 @@
+package io.github.robotou.ssh;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.sshd.server.SshServer;
+import org.apache.sshd.server.keyprovider.SimpleGeneratorHostKeyProvider;
+import org.apache.sshd.server.shell.ProcessShellFactory;
+import org.junit.*;
+import org.junit.rules.TemporaryFolder;
+import static org.junit.Assert.*;
+
+/** Opt in with ROBOTOU_TEST_AVD=emulator-PORT after installing both debug APKs. */
+public class DeviceLoopTest {
+    @Rule public TemporaryFolder tmp = new TemporaryFolder();
+
+    @Test public void manualResume() throws Exception { exercise(false,false); }
+    @Test public void automaticResume() throws Exception { exercise(true,false); }
+
+    @Test public void sustainedOutput() throws Exception { exercise(true,true); }
+
+    private String readText(Path file) throws IOException {
+        return new String(Files.readAllBytes(file),java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    private void exercise(boolean automatic,boolean sustained) throws Exception {
+        String serial=System.getenv("ROBOTOU_TEST_AVD");
+        Assume.assumeTrue(serial!=null && serial.matches("emulator-[0-9]+"));
+        Path dir=tmp.getRoot().toPath();
+        Path task=dir.resolve("task");
+        Files.write(task, """
+                #!/bin/sh
+                echo "test session $$"
+                echo "$$" > "$HOME/pid"
+                while read -r line; do
+                    case "$line" in
+                        run) echo started; echo "$$" >> "$HOME/started"; sleep 7
+                             echo "$$" > "$HOME/finished"; echo "finished $$";;
+                        check) echo "$$" > "$HOME/verified"; echo "connected $$";;
+                        stream) n=0
+                            while [ "$n" -lt 120 ]; do
+                                awk 'BEGIN {for(i=0;i<300;i++)print "terminal-row",i,"abcdefghij"}'
+                                n=$((n+1))
+                                echo "tick-$n"
+                                sleep 1
+                            done
+                            echo "stream-complete";;
+                        cut) echo "$$" > "$HOME/cut";;
+                    esac
+                done
+                """.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertTrue(task.toFile().setExecutable(true,true));
+        String home=dir.toString();
+        SshServer server=SshServer.setUpDefaultServer();
+        server.setHost("127.0.0.1");
+        server.setPort(0);
+        server.setKeyPairProvider(new SimpleGeneratorHostKeyProvider());
+        String pass=UUID.randomUUID().toString().replace("-","");
+        server.setPasswordAuthenticator((u,p,s)->u.equals("android") && p.equals(pass));
+        server.setPublickeyAuthenticator((u,k,s)->false);
+        AtomicInteger attaches=new AtomicInteger();
+        server.setCommandFactory((channel,command)->{
+            var match=java.util.regex.Pattern.compile("server attach '(robotou-phone-[a-f0-9]{32})'").matcher(command);
+            boolean pty=match.find() && (command.equals(RobotouServer.attach(match.group(1),false)) ||
+                command.equals(RobotouServer.attach(match.group(1),true)));
+            if(!pty && !command.equals(RobotouServer.PROBE) && !command.equals(RobotouServer.LIST)
+                    && !command.equals(RobotouServer.install("x86_64")))throw new IOException("Unexpected command");
+            List<String> args=new ArrayList<>(List.of("/usr/bin/env","-i","HOME="+home,
+                "ROBOTOU_SERVER_DIR="+home+"/run","TERM=xterm-256color","SHELL=/bin/sh","PATH=/usr/bin:/bin"));
+            if(pty){
+                attaches.incrementAndGet();
+                args.addAll(List.of("/usr/bin/script","-qefc",
+                    "stty rows 24 cols 80; export SHELL=\"$HOME/task\"; "+command,"/dev/null"));
+            }else args.addAll(List.of("/bin/sh","-c",command));
+            return new ProcessShellFactory("env",args).createShell(channel);
+        });
+        Process probe=null;
+        server.start();
+        try {
+            Path status=dir.resolve("status");
+            probe=new ProcessBuilder("adb","-s",serial,"shell","am","instrument","-w","-r",
+                "-e","port",Integer.toString(server.getPort()),"-e","testValue",pass,
+                "-e","auto",automatic?"yes":"no","-e","stream",sustained?"yes":"no",
+                "io.github.robotou.ssh.nativeui.test/io.github.robotou.ssh.NativeSmoke")
+                .redirectErrorStream(true).redirectOutput(status.toFile()).start();
+            int cuts=0;
+            long limit=System.nanoTime()+TimeUnit.SECONDS.toNanos(sustained?300:120);
+            while(probe.isAlive()&&System.nanoTime()<limit){
+                if(automatic && cuts<2 && Files.exists(dir.resolve(cuts==0?"started":"cut"))){
+                    Thread.sleep(500);
+                    server.getActiveSessions().forEach(s->s.close(true));
+                    cuts++;
+                }
+                Thread.sleep(100);
+            }
+            String result=readText(status);
+            String stage=result.lines().filter(line->line.startsWith("INSTRUMENTATION_STATUS: stage="))
+                .reduce((a,b)->b).orElse("no stage");
+            assertFalse(stage,probe.isAlive());
+            assertTrue(stage,result.contains("INSTRUMENTATION_RESULT: native=ok"));
+            if(automatic)assertTrue(stage,result.contains("INSTRUMENTATION_RESULT: automatic="));
+            String pid=readText(dir.resolve("pid"));
+            assertEquals(pid,readText(dir.resolve("started")));
+            assertEquals(pid,readText(dir.resolve("finished")));
+            assertEquals(pid,readText(dir.resolve("verified")));
+            assertEquals(automatic?3:2,attaches.get());
+            assertEquals(automatic?2:0,cuts);
+        } finally {
+            if(probe!=null && probe.isAlive())probe.destroy();
+            server.stop(true);
+            Path robotou=dir.resolve(".robotou/bin/robotou");
+            if(Files.isExecutable(robotou)){
+                ProcessBuilder stop=new ProcessBuilder(robotou.toString(),"server","stop");
+                stop.environment().put("ROBOTOU_SERVER_DIR",home+"/run");
+                stop.environment().put("HOME",home);
+                stop.start().waitFor(10,TimeUnit.SECONDS);
+            }
+        }
+    }
+}

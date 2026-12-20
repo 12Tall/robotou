@@ -1,0 +1,7 @@
+{
+  "name": "robotou-android",
+  "private": true,
+  "scripts": { "test": "node --test tests/*.test.mjs" },
+  "dependencies": { "@xterm/xterm": "6.0.0", "@xterm/addon-fit": "0.11.0" },
+  "devDependencies": { "playwright-core": "1.60.0" }
+}

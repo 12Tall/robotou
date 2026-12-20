@@ -1,0 +1,8 @@
+The terminal emulator and TerminalRenderer are from the terminal-emulator and
+terminal-view libraries of Termux v0.118.3, derived from Android Terminal
+Emulator by Jack Palevich and contributors. See termux-LICENSE.md and
+Apache-2.0.txt. Source: https://github.com/termux/termux-app/tree/v0.118.3
+Only the Java terminal components are used. No local shell is started.
+Robotou integration changes: diagnostic formatting in TerminalEmulator.java uses
+Locale.ROOT. A reduced cursor interface and silent diagnostic adapter replace
+the local Android session and logging hooks.

@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
+<title>robotou</title>
+<link rel="stylesheet" href="xterm.css">
+<link rel="stylesheet" href="app.css">
+<script src="xterm.js" defer></script>
+<script src="addon-fit.js" defer></script>
+<script src="app.js" defer></script>
+</head>
+<body>
+<main id="home">
+  <header><img src="robotou.png" alt=""><strong>robotou</strong>
+    <button id="help" class="icon" data-icon="help"></button>
+    <button id="add" class="primary icon" data-icon="plus"></button>
+  </header>
+  <div id="library">
+    <h1></h1>
+    <label id="search"><span data-icon="search"></span><input id="query" type="search" autocomplete="off"></label>
+    <section id="recent"><h2></h2><div id="sessions"></div></section>
+    <section id="saved"><h2></h2><div id="hosts"></div></section>
+    <section id="empty">
+      <div class="illustration" aria-hidden="true"><span>● ● ●</span><b>❯ <i></i></b></div>
+      <h3></h3><p></p><button class="primary" id="first"></button>
+    </section>
+  </div>
+</main>
+<main id="shell" hidden>
+  <header><button id="back" class="icon" data-icon="back"></button>
+    <div id="caption"><strong></strong><small></small></div>
+    <button id="switch" class="icon" data-icon="tabs"></button>
+    <button id="more" class="icon" data-icon="more"></button>
+  </header>
+  <div id="panes"></div>
+  <div id="notice" hidden><span></span><button id="retry" class="primary"></button></div>
+  <nav id="keys"></nav>
+</main>
+<dialog id="sheet"><form id="edit" novalidate>
+  <div class="bar"><h3></h3><button type="button" class="icon close" data-icon="close"></button></div>
+  <label><span></span><input name="host" dir="ltr" autocapitalize="none" autocomplete="off" spellcheck="false" placeholder="server.example.com" maxlength="253" required></label>
+  <div class="pair">
+    <label><span></span><input name="user" dir="ltr" autocapitalize="none" autocomplete="off" spellcheck="false" maxlength="128" required></label>
+    <label><span></span><input name="port" inputmode="numeric" value="22" maxlength="5" required></label>
+  </div>
+  <label><span></span><input name="name" maxlength="48"></label>
+  <label><span></span><select name="auth"><option value="password"></option><option value="key"></option></select></label>
+  <label><span></span><select name="mode">
+    <option value="robotou"></option><option value="tmux"></option><option value="plain"></option>
+  </select></label>
+  <small id="hint"></small>
+  <p id="error" role="alert"></p>
+  <footer><button type="button" class="close"></button><button type="submit" class="primary"></button></footer>
+</form></dialog>
+<dialog id="actions"><div class="bar"><h3></h3><button class="icon close" data-icon="close"></button></div>
+  <p></p><div id="options"></div>
+</dialog>
+<div id="toast" role="status" hidden></div>
+</body>
+</html>
