@@ -882,7 +882,7 @@ impl CompletionContext {
         self.family == Family::Server
             && matches!(
                 self.subcommand.as_deref(),
-                Some("attach" | "kill" | "interrupt")
+                Some("attach" | "kill" | "interrupt" | "label" | "watch-label")
             )
             && matches!(self.cursor_role(), Role::Positional(0))
     }
@@ -894,11 +894,14 @@ impl CompletionContext {
     }
 }
 
-const SERVER_COMMANDS: [(&str, &str); 11] = [
+const SERVER_COMMANDS: [(&str, &str); 14] = [
     ("run", "run the server"),
     ("attach", "attach to a terminal"),
     ("stdio", "relay standard input and output"),
     ("list", "list terminals"),
+    ("labels", "list terminal display names"),
+    ("label", "set a terminal display name from stdin"),
+    ("watch-label", "follow a terminal display name"),
     ("kill", "end a terminal"),
     ("interrupt", "interrupt a terminal"),
     ("jobs", "list jobs"),
@@ -910,7 +913,7 @@ const SERVER_COMMANDS: [(&str, &str); 11] = [
 
 fn server_positional_max(command: Option<&str>) -> usize {
     match command {
-        Some("attach" | "kill" | "interrupt" | "logs") | None => 1,
+        Some("attach" | "kill" | "interrupt" | "label" | "watch-label" | "logs") | None => 1,
         _ => 0,
     }
 }
@@ -1203,7 +1206,7 @@ fn server_candidates(context: &CompletionContext, data: &CompletionData) -> Vec<
         Role::Positional(0)
             if matches!(
                 context.subcommand.as_deref(),
-                Some("attach" | "kill" | "interrupt")
+                Some("attach" | "kill" | "interrupt" | "label" | "watch-label")
             ) =>
         {
             data.terminals
@@ -2039,6 +2042,8 @@ mod tests {
         assert!(values(&["server", ""], 1).contains(&"stdio".into()));
         assert_eq!(values(&["server", "attach", ""], 2), ["term one"]);
         assert_eq!(values(&["server", "kill", ""], 2), ["term one"]);
+        assert_eq!(values(&["server", "label", ""], 2), ["term one"]);
+        assert_eq!(values(&["server", "watch-label", ""], 2), ["term one"]);
         assert_eq!(values(&["server", "interrupt", ""], 2), ["term one"]);
         assert_eq!(values(&["server", "logs", ""], 2), ["job-1"]);
         assert!(!values(&["server", "attach", "-"], 2).contains(&"--cwd".into()));

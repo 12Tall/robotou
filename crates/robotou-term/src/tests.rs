@@ -2961,6 +2961,7 @@ fn closing_during_attachment_waits_until_the_killed_name_is_gone_before_reopenin
                             &Reply::ok(
                                 request.id,
                                 vec![SessionInfo {
+                                    display_name: String::new(),
                                     name: "host-test".into(),
                                     clients: 0,
                                     activity: 0,

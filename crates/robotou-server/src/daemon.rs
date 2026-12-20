@@ -650,8 +650,16 @@ fn subscribe_to_session(
     })
 }
 
+#[derive(Default)]
+struct SessionLabel {
+    text: String,
+    // Queue at most one wake-up per watcher. Never block on a slow peer under a session lock.
+    watchers: HashMap<u64, SyncSender<()>>,
+}
+
 struct Session {
     name: String,
+    label: Mutex<SessionLabel>,
     cwd: PathBuf,
     shell: String,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
@@ -736,6 +744,7 @@ impl Session {
         spawn_session_writer(writer, writes, Arc::downgrade(&input), Arc::clone(&screen));
         Ok(Session {
             name: name.to_string(),
+            label: Mutex::default(),
             cwd: cwd.to_path_buf(),
             shell,
             master: Mutex::new(Some(pair.master)),
@@ -808,6 +817,7 @@ impl Session {
         let pid = lock(&self.child).process_id();
         SessionInfo {
             name: self.name.clone(),
+            display_name: lock(&self.label).text.clone(),
             clients: u32::try_from(lock(&self.screen).subscribers.len()).unwrap_or(u32::MAX),
             activity: self.activity.load(Ordering::Relaxed),
             command: front_command(self).unwrap_or_else(|| shell_name(&self.shell)),
@@ -1396,6 +1406,7 @@ fn watch_exit(server: &Server, session: &Arc<Session>) {
             .is_some_and(|s| Arc::ptr_eq(s, session))
         {
             sessions.remove(&session.name);
+            lock(&session.label).watchers.clear();
         }
     }
     // Ended because the server stops: its clients are hung up and see a lost connection (for
@@ -1864,6 +1875,48 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             conn.reply(&Reply::ok(rid, metrics))
         }
         Op::Which { names } => conn.reply(&Reply::ok(rid, crate::host::which_all(&names))),
+        Op::SetSessionLabel { name, label } => {
+            if label.encode_utf16().count() > 64 || label.chars().any(|c| c.is_control()
+                || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}')) {
+                return conn.reply(&Reply::error(rid, "invalid", "invalid terminal label"));
+            }
+            let session = lock(&server.sessions).get(&name).cloned();
+            let Some(session) = session else {
+                return conn.reply(&Reply::error(rid, "missing", format!("no session {name}")));
+            };
+            let mut current = lock(&session.label);
+            if current.text != label.trim() {
+                current.text = label.trim().to_owned();
+                for notify in current.watchers.values() {
+                    let _ = notify.try_send(());
+                }
+            }
+            drop(current);
+            conn.reply(&Reply::ok(rid, ()))
+        }
+        Op::WatchSessionLabel { name } => {
+            let id = server.next_id.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = sync_channel(1);
+            let _ = tx.try_send(());
+            let session = lock(&server.sessions).get(&name).map(|s| {
+                lock(&s.label).watchers.insert(id, tx);
+                Arc::downgrade(s)
+            });
+            let Some(session) = session else {
+                return conn.reply(&Reply::error(rid, "missing", format!("no session {name}")));
+            };
+            let window = Arc::new(Window::default());
+            let channel = conn.open_channel(Chan::Download(Arc::clone(&window)));
+            if let Err(e) = conn.reply(&Reply::ok(rid, serde_json::json!({"channel":channel}))) {
+                if let Some(s) = session.upgrade() {
+                    lock(&s.label).watchers.remove(&id);
+                }
+                return Err(e);
+            }
+            let conn = Arc::clone(conn);
+            std::thread::spawn(move || send_labels(&conn, channel, &window, session, id, rx));
+            Ok(())
+        }
         Op::List => {
             let mut list: Vec<SessionInfo> =
                 lock(&server.sessions).values().map(|s| s.info()).collect();
@@ -2449,6 +2502,42 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
         // Handled by the connection's loop.
         Op::Stop | Op::StopDiscardDrafts | Op::Bye => conn.reply(&Reply::ok(rid, ())),
     }
+}
+
+fn send_labels(
+    conn: &Conn,
+    channel: u32,
+    window: &Window,
+    session: Weak<Session>,
+    id: u64,
+    rx: Receiver<()>,
+) {
+    let mut last = None;
+    while !window.is_closed() {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => break,
+        }
+        let Some(text) = session.upgrade().map(|s| lock(&s.label).text.clone()) else {
+            break;
+        };
+        if last.as_ref() == Some(&text) {
+            continue;
+        }
+        let body = serde_json::to_vec(&text).expect("a string is JSON");
+        if !matches!(window.take(body.len(), Some(STUCK_CLIENT)), Taken::Yes)
+            || conn.send(&Frame::data(channel, &body)).is_err()
+        {
+            break;
+        }
+        last = Some(text);
+    }
+    if let Some(s) = session.upgrade() {
+        lock(&s.label).watchers.remove(&id);
+    }
+    conn.drop_channel(channel);
+    let _ = conn.send(&Frame::close(channel, &Closed::default()));
 }
 
 fn send_terminal_credit(conn: &Conn, channel: u32, credits: &Receiver<u32>) {

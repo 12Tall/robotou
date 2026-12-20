@@ -13,7 +13,7 @@ pub const IDLE: Duration = Duration::from_secs(60);
 
 /// The usage text.
 pub fn usage() -> String {
-    t!("usage: robotou server run | attach <name> [--cwd <folder>] [--shell <program>] | stdio | list | kill <name> | interrupt <name> | jobs | logs <job> [--follow] | stop [--discard-drafts] | status | uninstall")
+    t!("usage: robotou server run | attach <name> [--cwd <folder>] [--shell <program>] | stdio | list | labels | label <name> | watch-label <name> | kill <name> | interrupt <name> | jobs | logs <job> [--follow] | stop [--discard-drafts] | status | uninstall")
 }
 
 /// Runs `robotou server <args>`; the process's exit code.
@@ -60,8 +60,12 @@ pub fn validate_args(args: &[String]) -> Result<(), String> {
     let (_, rest) = dir_and_rest(args)?;
     let valid = match rest.first().map(String::as_str) {
         Some("stop") => rest.len() == 1 || rest == ["stop", "--discard-drafts"],
-        Some("run" | "stdio" | "list" | "jobs" | "status" | "uninstall") => rest.len() == 1,
-        Some("kill" | "interrupt" | "keep") => rest.len() == 2 && !rest[1].starts_with("--"),
+        Some("run" | "stdio" | "list" | "labels" | "jobs" | "status" | "uninstall") => {
+            rest.len() == 1
+        }
+        Some("kill" | "interrupt" | "keep" | "label" | "watch-label") => {
+            rest.len() == 2 && !rest[1].starts_with("--")
+        }
         Some("logs") => {
             rest.len() >= 2
                 && !rest[1].starts_with("--")
@@ -183,6 +187,69 @@ fn run(args: &[String]) -> Result<i32, String> {
                 .map_err(|e| e.to_string())?;
             // The input copy may still be waiting when the server ended first.
             std::process::exit(0)
+        }
+        Some("labels") => {
+            let client = connect(&place)?;
+            if !client.can(crate::proto::CAN_SESSION_LABELS) {
+                return Ok(4);
+            }
+            let sessions = client.list().map_err(|e| e.to_string())?;
+            println!("robotou:labels-v1");
+            for session in sessions {
+                if !session.display_name.is_empty() && !session.name.chars().any(char::is_control) {
+                    println!("{}\t{}", session.name, session.display_name);
+                }
+            }
+            Ok(0)
+        }
+        Some("label") => {
+            use std::io::{BufRead as _, Read as _};
+            let name = rest.get(1).ok_or_else(usage)?;
+            let client = connect(&place)?;
+            if !client.can(crate::proto::CAN_SESSION_LABELS) {
+                return Ok(4);
+            }
+            // Only a deliberate empty line resets a label. EOF or truncation must not clear it.
+            let mut value = String::new();
+            std::io::stdin()
+                .lock()
+                .take(260)
+                .read_line(&mut value)
+                .map_err(|e| e.to_string())?;
+            let line = value.strip_suffix('\n').ok_or_else(usage)?;
+            client
+                .set_session_label(name, line.strip_suffix('\r').unwrap_or(line))
+                .map_err(|e| e.to_string())?;
+            Ok(0)
+        }
+        Some("watch-label") => {
+            use std::io::Write as _;
+            let client = connect(&place)?;
+            if !client.can(crate::proto::CAN_SESSION_LABELS) {
+                return Ok(4);
+            }
+            let channel = client
+                .watch_session_label(rest.get(1).ok_or_else(usage)?)
+                .map_err(|e| e.to_string())?;
+            let mut out = std::io::stdout().lock();
+            loop {
+                let line = match channel.recv_timeout(Duration::from_secs(12)) {
+                    Ok(Some(crate::ChannelEvent::Data(body))) => {
+                        let label: String =
+                            serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                        format!("display\t{label}")
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => String::new(),
+                    Err(e) => return Err(e.to_string()),
+                    _ => break,
+                };
+                // An idle pipe still detects a disconnected SSH reader.
+                if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
+                    break;
+                }
+            }
+            let _ = channel.close();
+            Ok(0)
         }
         Some("list") => {
             // Read by `robotou_core::sessions::parse_list`.

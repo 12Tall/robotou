@@ -174,7 +174,14 @@ impl SessionsPane {
             .rows
             .iter()
             .filter(|r| r.place == place)
-            .filter(|r| self.passes(&[&r.session.name, &r.session.command, &r.session.dir]))
+            .filter(|r| {
+                self.passes(&[
+                    &r.session.name,
+                    &r.session.display_name,
+                    &r.session.command,
+                    &r.session.dir,
+                ])
+            })
             .collect()
     }
 
@@ -544,6 +551,15 @@ fn session_line(row: &SessionRow, width: usize) -> Line<'static> {
         Span::raw(format!("{}  ", pad(&row.session.name, width))),
         Span::styled(row.session.dir.clone(), dim),
     ];
+    if !row.session.display_name.is_empty() {
+        spans.insert(
+            4,
+            Span::styled(
+                format!("{}  ", row.session.display_name),
+                Style::default().fg(Color::Green),
+            ),
+        );
+    }
     if row.old {
         spans.push(Span::styled(
             format!("  {}", tr("old name: nothing reattaches it")),
@@ -1058,6 +1074,7 @@ mod tests {
             place,
             session: KeptSession {
                 name: name.into(),
+                display_name: String::new(),
                 clients,
                 activity: 0,
                 command: "bash".into(),
@@ -1096,6 +1113,27 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn sessions_show_and_filter_the_label_but_keep_the_original_key() {
+        let mut pane = pane();
+        let mut item = row(SessionPlace::Local, "stable", false, 0);
+        item.session.display_name = "构建 Kit".into();
+        pane.view = Arc::new(SessionsView {
+            rows: vec![item],
+            local_heading: "Local".into(),
+            ..Default::default()
+        });
+        pane.filter = "kit".into();
+        let (lines, at) = pane.lines();
+        assert_eq!(at.len(), 1);
+        let text = lines[at[0]].to_string();
+        assert!(text.contains("构建 Kit") && text.contains("stable"));
+        assert_eq!(
+            Item::Session(pane.view.rows[0].clone()).key(),
+            "s local stable"
+        );
     }
 
     #[test]

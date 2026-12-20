@@ -5,6 +5,8 @@
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeptSession {
     pub name: String,
+    /// For display only, never a target for commands.
+    pub display_name: String,
     /// Terminals showing it now.
     pub clients: u32,
     /// When something last happened in it, in seconds since the epoch (the clock where it runs).
@@ -28,6 +30,7 @@ pub fn parse_list(text: &str) -> Vec<KeptSession> {
             let name = parts.next()?.to_string();
             let dir = parts.next()?.to_string();
             Some(KeptSession {
+                display_name: String::new(),
                 name,
                 clients,
                 activity,
@@ -178,6 +181,7 @@ mod tests {
             list[0],
             KeptSession {
                 name: "robotou-ab12cd34-1".into(),
+                display_name: String::new(),
                 clients: 1,
                 activity: 1_700_000_000,
                 command: "bash".into(),
