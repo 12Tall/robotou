@@ -15,7 +15,7 @@ pub(crate) const EXTRA_SETTINGS: &[(&str, &str, &str)] = &[
     (
         "lsp.install",
         "Language servers",
-        "Whether to ask before installing a missing language server",
+        "Ask once per project, always install on file open, or never install",
     ),
     (
         "lsp.install_root",

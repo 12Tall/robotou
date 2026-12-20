@@ -2403,6 +2403,41 @@ fn presses_further_apart_than_400_ms_are_not_a_double_click() {
     assert_eq!(app.ws.docks.left_width, 40);
 }
 
+// The LSP manager draws an app overlay, so its bar is outside scrollbars_drawn.
+fn check_lsp_picker_scrollbar() -> robotou_core::ScrollbarPart {
+    use robotou_core::scrollbar::ScrollDrag;
+
+    let workspace = Fixture::new();
+    let manager =
+        robotou_lsp::LspManager::new(robotou_lsp::LspConfig::defaults(), workspace.root());
+    let mut app = App::new_default().with_lsp(manager);
+    app.execute("lsp.manage", vec![]).unwrap();
+    screen_sized(&mut app, 48, 10);
+    let bar = app.overlay_scrollbar.expect("the server list overflows");
+    let part = robotou_core::ScrollbarPart::LspPicker;
+    let region = robotou_core::ScrollbarRegion::new(part, app.overlay_scrollbar_content.get(), bar);
+    let left = MouseButton::Left;
+    app.handle_mouse(mouse(MouseEventKind::Down(left), bar.thumb.x, bar.thumb.y));
+    let expected = ScrollDrag::start(region, bar.thumb.y).unwrap();
+    assert_eq!(app.overlay_scrollbar_drag, Some(expected));
+
+    let bottom = bar.track.bottom() - 1;
+    app.handle_mouse(mouse(MouseEventKind::Drag(left), bar.track.x, bottom));
+    app.handle_mouse(mouse(MouseEventKind::Up(left), bar.track.x, bottom));
+    screen_sized(&mut app, 48, 10);
+    assert_eq!(
+        app.overlay_scrollbar.unwrap().position.first,
+        bar.position.last()
+    );
+    assert!(matches!(&app.mode, Mode::Lsp(state) if state.selected + 1 == bar.position.total));
+    assert!(app.overlay_scrollbar_drag.is_none());
+
+    app.scrollbars = false;
+    screen_sized(&mut app, 48, 10);
+    assert!(app.overlay_scrollbar.is_none());
+    part
+}
+
 #[test]
 fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
     let files_fixture = Fixture::new();
@@ -2964,6 +2999,7 @@ fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
     let mut covered: std::collections::HashSet<_> = cases
         .iter()
         .map(|(_, _, _, part)| *part)
+        .chain([check_lsp_picker_scrollbar()])
         .chain(excluded.iter().map(|(part, _)| *part))
         .collect();
     // Without the Mail add-on there is no Mail reader to exercise.

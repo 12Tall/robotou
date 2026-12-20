@@ -2,6 +2,7 @@
 //! go to the Problems store and to every editor, hover to the editor showing the file, and
 //! locations to a jump or the Usages list. Also the jump list and `lsp`.
 
+pub(crate) mod manage;
 pub(crate) mod recommend;
 
 use std::collections::HashMap;
@@ -36,10 +37,13 @@ impl App {
             self.add_job(job);
         }
         let any = self.poll_recommendations() || !replies.is_empty();
+        let changed = replies
+            .iter()
+            .any(|r| matches!(r, LspReply::Status { .. } | LspReply::Error { .. }));
         for reply in replies {
             self.route_lsp(reply);
         }
-        any
+        self.refresh_lsp_manager(changed) || any
     }
 
     pub(crate) fn route_lsp(&mut self, reply: LspReply) {
@@ -78,6 +82,9 @@ impl App {
             LspReply::WorkspaceEdit { edits } => self.apply_workspace_edit(edits),
             LspReply::Locations { kind, items, .. } => self.on_locations(kind, items),
             LspReply::Symbols { path, items } => self.palette_symbols_arrived(path, items),
+            LspReply::InstallQuestion { language, .. } if self.project_lsp_enabled() => {
+                self.missing_project_server(&language);
+            }
             LspReply::InstallQuestion { language, server } => {
                 self.lsp_install_questions.push_back((language, server));
                 self.show_next_lsp_install_question();
@@ -591,6 +598,9 @@ impl App {
 
     /// `lsp`: a read-only list, `lsp restart`, or install/uninstall for one language.
     pub(crate) fn lsp_command(&mut self, args: &[String]) -> anyhow::Result<()> {
+        if args.first().is_some_and(|s| s == "manage") {
+            return self.manage_lsp();
+        }
         if let Some("recommend" | "scan") = args.first().map(String::as_str) {
             return self.review_recommendations(args[0] == "scan");
         }
@@ -633,13 +643,18 @@ impl App {
 
     pub(crate) fn lsp_status_text(&self) -> String {
         let mut out = format!(
-            "{}\n{}\n",
+            "{}\n",
             t!(
                 "{target} · installations shared across your projects",
                 target = self.lsp_target()
-            ),
-            t!("language  command  state")
+            )
         );
+        if self.project_lsp_enabled() {
+            out.push_str(&self.project_lsp_status());
+            out.push_str("  (lsp project)\n");
+        }
+        out.push_str(&t!("language  command  state"));
+        out.push('\n');
         for (language, command, state) in self.lsp.catalog() {
             let state = match state {
                 robotou_lsp::CatalogState::Running => t!("running"),

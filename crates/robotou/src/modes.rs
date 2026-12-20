@@ -25,6 +25,7 @@ pub enum Mode {
     HostPicker(HostPickerState),
     /// The ports popup: the host's listening ports and the forwards.
     Ports(crate::ports::PortsState),
+    Lsp(Box<crate::lsp::manage::Manager>),
     Quark(Box<crate::quark::Picker>),
     Usb(crate::usb::Picker),
     /// The right-click menu is open.
@@ -54,6 +55,7 @@ impl Mode {
             Mode::Palette(_) => "PALETTE",
             Mode::HostPicker(_) => "PICK HOST",
             Mode::Ports(_) => "PORTS",
+            Mode::Lsp(_) => "LSP",
             Mode::Quark(_) => "Quark Drive",
             Mode::Usb(_) => "USB",
             Mode::Context(_) => "MENU",
@@ -72,6 +74,7 @@ impl Mode {
         let list = [("↑↓", "choose"), ("type", "filter"), ("Ctrl+U", "clear")];
         let mut keys = match self {
             Mode::Normal => return Vec::new(),
+            Mode::Lsp(state) => return state.keys(),
             Mode::Context(_) => {
                 return vec![
                     ("↑↓", "choose"),
@@ -103,6 +106,22 @@ impl Mode {
                     ("F5", "refresh"),
                     ("s", "settings"),
                     ("Esc", "close"),
+                ]
+            }
+            Mode::Confirm(state)
+                if matches!(state.then, crate::confirm::Then::ProjectDownloads(_)) =>
+            {
+                return vec![
+                    ("←→", "choose"),
+                    ("Enter", "press the chosen button"),
+                    ("Esc", "Later"),
+                ]
+            }
+            Mode::Confirm(state) if matches!(state.then, crate::confirm::Then::LspPackage(_)) => {
+                return vec![
+                    ("←→", "choose"),
+                    ("Enter", "press the chosen button"),
+                    ("Esc", "cancel"),
                 ]
             }
             Mode::Confirm(state) if matches!(state.then, crate::confirm::Then::Quit) => {

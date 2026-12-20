@@ -48,6 +48,16 @@ pub(crate) fn common_lines() -> Vec<String> {
             ][..],
         ),
         (
+            tr("Manage language servers"),
+            &[
+                ("Ctrl+F", tr("filter")),
+                ("F5", tr("refresh")),
+                ("Enter", tr("Install or update")),
+                ("x", tr("Cancel installation")),
+                ("Delete", tr("Uninstall")),
+            ][..],
+        ),
+        (
             tr("Forms and suggestions"),
             &[
                 ("Tab / ↓", tr("next field")),

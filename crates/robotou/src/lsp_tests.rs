@@ -181,6 +181,80 @@ fn missing_server_questions_wait_in_order_until_each_is_answered() {
     assert!(app.answer_lsp_install(&answer).is_err());
 }
 
+/// Exercise discovery through publication without using the developer's PATH,
+/// fetching dependencies or changing process-wide variables in parallel tests.
+#[cfg(unix)]
+#[test]
+fn project_auto_local_installs_from_a_marker_once_in_an_isolated_home() {
+    use std::os::unix::fs::PermissionsExt;
+    const CHILD: &str = "ROBOTOU_TEST_PROJECT_AUTO_INSTALL";
+    let Some(home) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let go = bin.join("go");
+        fs::write(
+            &go,
+            r#"#!/bin/sh
+[ "$1" = install ] || exit 2
+printf '%s\n' "$2" >> "$ROBOTOU_HOME/calls"
+printf '#!/bin/sh\nexit 0\n' > "$GOBIN/gopls"
+/bin/chmod +x "$GOBIN/gopls"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&go, fs::Permissions::from_mode(0o755)).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "lsp_tests::project_auto_local_installs_from_a_marker_once_in_an_isolated_home",
+                "--nocapture",
+            ])
+            .env(CHILD, home.path())
+            .env("PATH", bin)
+            .env("HOME", home.path())
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(result.success());
+        assert!(home.path().join("calls").exists());
+        return;
+    };
+    let project = home.join("workspace");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("go.mod"), "module example").unwrap();
+    let config = LspConfig::defaults();
+    let mut app = App::new_with_root(&project);
+    app.lsp = robotou_lsp::LspManager::new(config, project);
+    let spec = robotou_lsp::install::spec("go").unwrap();
+    let launcher = robotou_lsp::install::installed_executable(
+        &robotou_lsp::install::host_root().unwrap(),
+        spec,
+    );
+    app.set_lsp_project_directory(home.join("choices"));
+    let start = Instant::now();
+    while !matches!(app.mode, Mode::Confirm(_)) {
+        app.poll_lsp();
+        assert!(start.elapsed() < TIMEOUT);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!launcher.exists());
+    app.answer_confirm(true);
+    while !launcher.is_file() {
+        app.poll_lsp();
+        assert!(start.elapsed() < TIMEOUT, "{}", app.lsp_status_text());
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(app
+        .lsp_status_text()
+        .contains("Automatic downloads allowed"));
+    assert_eq!(
+        fs::read_to_string(home.join("calls")).unwrap(),
+        format!("golang.org/x/tools/gopls@{}\n", spec.version)
+    );
+    assert!(matches!(app.mode, Mode::Normal));
+}
+
 /// The text of each screen row, trailing blanks removed.
 fn rows(screen: &Buffer) -> Vec<String> {
     let area = screen.area;
@@ -887,4 +961,154 @@ fn at_without_a_language_server_says_so() {
     s.app.execute("palette.open", vec!["@".into()]).unwrap();
     let text = s.screen_text();
     assert!(text.contains("no language server for this file"), "{text}");
+}
+
+fn package_session(name: &str) -> (Session, Receiver<String>) {
+    use std::sync::Arc;
+    let mut s = session(name, FakeOpts::default(), &[]);
+    let (events, rx) = std::sync::mpsc::channel();
+    let installs = events.clone();
+    s.app.lsp.set_remote_with_installer(
+        s.dir.clone(),
+        Box::new(|_, _, _, _| panic!("unexpected server launch")),
+        Some(robotou_lsp::RemoteInstaller {
+            platform: robotou_lsp::install::Platform::new("linux", "x86_64"),
+            resolve: Arc::new(|language, _, private| {
+                Ok(match language {
+                    "rust" => Some("/usr/bin/rust-analyzer".into()),
+                    "html" | "css" | "json" if private => Some("/managed/server".into()),
+                    _ => None,
+                })
+            }),
+            install: Arc::new(move |language, cancelled| {
+                installs.send(format!("install {language}")).unwrap();
+                let start = Instant::now();
+                while !cancelled.load(std::sync::atomic::Ordering::Relaxed)
+                    && start.elapsed() < TIMEOUT
+                {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                let _ = installs.send("cancelled".into());
+                Err("cancelled".into())
+            }),
+            uninstall: Arc::new(move |language| {
+                events.send(format!("remove {language}")).unwrap();
+                Ok(())
+            }),
+        }),
+    );
+    s.app.execute("lsp.manage", vec![]).unwrap();
+    s.wait_until("package check", |app| !app.lsp.checking_packages());
+    s.screen();
+    (s, rx)
+}
+
+fn filter_package(s: &mut Session, query: &str) {
+    s.press(KeyCode::Char('f'), KeyModifiers::CONTROL);
+    s.app.handle_paste(query);
+    s.press(KeyCode::Enter, KeyModifiers::NONE);
+}
+
+#[test]
+fn lsp_manager_filters_and_cancels_one_shared_installation() {
+    let (mut s, rx) = package_session("package-install");
+    filter_package(&mut s, "javascript");
+    s.press(KeyCode::Enter, KeyModifiers::NONE);
+    let Mode::Confirm(state) = &s.app.mode else {
+        panic!("missing install review")
+    };
+    assert!(state.confirm.items.iter().any(|lang| lang == "typescript"));
+    assert!(!s.app.mode.keys().iter().any(|(key, _)| *key == "y"));
+    s.press(KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(matches!(s.app.mode, Mode::Confirm(_)));
+    s.press(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(rx.try_recv().is_err());
+    s.press(KeyCode::Enter, KeyModifiers::NONE);
+    s.press(KeyCode::Tab, KeyModifiers::NONE);
+    s.press(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), "install javascript");
+    assert!(s.screen_text().contains("installing"));
+    s.press(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(s.app.mode, Mode::Lsp(_)));
+    s.press(KeyCode::Esc, KeyModifiers::NONE);
+    filter_package(&mut s, "typescript");
+    assert!(s.app.lsp.package_installing("typescript"));
+    assert!(s.app.lsp.uninstall("typescript").is_err());
+    s.press(KeyCode::Char('x'), KeyModifiers::NONE);
+    assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), "cancelled");
+    s.wait_until("cancel", |app| !app.lsp.package_installing("javascript"));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn lsp_manager_verifies_shared_removal_and_rejects_path() {
+    let (mut s, rx) = package_session("package-remove");
+    filter_package(&mut s, "rust");
+    assert!(s.screen_text().contains("PATH"));
+    s.press(KeyCode::Delete, KeyModifiers::NONE);
+    assert!(matches!(s.app.mode, Mode::Lsp(_)));
+    s.press(KeyCode::Esc, KeyModifiers::NONE);
+    filter_package(&mut s, "html");
+    s.press(KeyCode::Delete, KeyModifiers::NONE);
+    let Mode::Confirm(state) = &s.app.mode else {
+        panic!("missing removal review")
+    };
+    for lang in ["html", "json", "css"] {
+        assert!(state.confirm.items.iter().any(|item| item == lang));
+    }
+    s.press(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(rx.try_recv().is_err());
+    s.press(KeyCode::Delete, KeyModifiers::NONE);
+    s.app.answer_confirm(true);
+    assert!(s.app.lsp.package_removing("css"));
+    s.app.lsp.install("css");
+    assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), "remove html");
+    s.wait_until("remove", |app| !app.lsp.package_removing("html"));
+    assert!(s.screen_text().contains("not checked on host"));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn lsp_manager_rejects_a_confirmation_after_reconnection() {
+    let (mut s, rx) = package_session("package-switch");
+    filter_package(&mut s, "html");
+    s.press(KeyCode::Delete, KeyModifiers::NONE);
+    assert!(matches!(s.app.mode, Mode::Confirm(_)));
+    s.app.lsp.clear_remote();
+    s.app.answer_confirm(true);
+    assert!(matches!(s.app.mode, Mode::Normal));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn lsp_manager_narrow_mouse_keyboard_and_empty_filter() {
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let mut s = session("package-mouse", FakeOpts::default(), &[]);
+    s.app.execute("lsp.status", vec!["manage".into()]).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(38, 10)).unwrap();
+    terminal
+        .draw(|frame| ui::render(frame, &mut s.app))
+        .unwrap();
+    let area = ui::popup_area(s.app.screen);
+    let click = |kind| MouseEvent {
+        kind,
+        column: area.x + 2,
+        row: area.y + 3,
+        modifiers: KeyModifiers::NONE,
+    };
+    s.app
+        .handle_mouse(click(MouseEventKind::Down(MouseButton::Left)));
+    assert!(matches!(&s.app.mode,Mode::Lsp(state) if state.selected==1));
+    s.app.handle_mouse(click(MouseEventKind::ScrollDown));
+    assert!(matches!(&s.app.mode,Mode::Lsp(state) if state.selected==2));
+    s.press(KeyCode::Up, KeyModifiers::NONE);
+    assert!(matches!(&s.app.mode,Mode::Lsp(state) if state.selected==1));
+    filter_package(&mut s, "no-such-language");
+    s.press(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(s.screen_text().contains("No matches"));
+    s.press(KeyCode::Esc, KeyModifiers::NONE);
+    s.press(KeyCode::F(5), KeyModifiers::NONE);
+    assert!(matches!(&s.app.mode,Mode::Lsp(state) if state.rows().len()>1));
+    s.press(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(matches!(s.app.mode, Mode::Normal));
 }

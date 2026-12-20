@@ -40,7 +40,7 @@ the newest build is.
 | robotou itself | at most once a day, at start (release builds only) | Only the newest build's name is fetched, and the status line says when a newer one is out. **Help › Check for updates** lists what changed, and installs only when you agree. | `[update] check = false` turns the check off. `auto = true` installs without asking. |
 | A host's robotou server | connecting to a host that has none, or one too old for this robotou | The confirm box asks before anything is uploaded. | — |
 | A host's robotou server | connecting to a host whose server is older than the newest build | The confirm box offers the upgrade, and the folder opens either way. Answering no leaves it alone until robotou restarts. | `[update] server = "ask"` (default), `"always"` (upgrade without asking when the server runs no terminals), or `"never"` |
-| A language server | opening a file whose language has no server on PATH | The box asks: **Install** this one, **Always** (later ones too, without asking), or **Never** (stop asking for this language). | `[lsp] install = "ask"` (default), `"always"` or `"never"`; `[lsp.<language>] install = false` |
+| A language server | discovery of missing servers in a project | **Allow** or **Do not download** saves the project choice. **Later** defers it. Change it with `lsp project`. | `[lsp] install = "ask"` (default), `"always"` or `"never"`; `[lsp.<language>] install = false` |
 
 All of these settings live in **Settings**, or in the `config.toml` in robotou's config folder.
 

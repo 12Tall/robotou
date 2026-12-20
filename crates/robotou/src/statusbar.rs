@@ -266,13 +266,14 @@ impl App {
                     .and_then(|(path, _)| self.lsp.key_for_path(&path))
                     .is_some();
                 let items = vec![
+                    entry(tr("Manage language servers").to_string(), "lsp.manage"),
                     entry(tr("Show language server status").to_string(), "lsp.status"),
                     entry(
                         tr("Restart language server").to_string(),
                         "lsp.status restart",
                     ),
                 ];
-                let dimmed = vec![false, !can_restart];
+                let dimmed = vec![false, false, !can_restart];
                 self.open_status_menu(tr("Language server").to_string(), items, dimmed, at);
             }
             StatusItem::Sync => self.run_command(
