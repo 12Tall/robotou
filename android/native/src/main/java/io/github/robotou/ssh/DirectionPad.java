@@ -6,7 +6,7 @@ import android.view.View;
 import android.widget.Button;
 import java.util.function.IntConsumer;
 
-/** The pad sits outside the scrolling key strip so horizontal drags stay here. */
+/** Keep horizontal drags on the pad even when reordered into the scrolling strip. */
 final class DirectionPad implements View.OnTouchListener {
     static final String[] LABELS={"←","↑","↓","→"};
     static final int[] CODES={KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_UP,
@@ -20,6 +20,8 @@ final class DirectionPad implements View.OnTouchListener {
 
     @Override public boolean onTouch(View view,MotionEvent event){
         Button button=(Button)view;
+        if(event.getActionMasked()==MotionEvent.ACTION_DOWN && view.getParent()!=null)
+            view.getParent().requestDisallowInterceptTouchEvent(true);
         switch(event.getActionMasked()){
             case MotionEvent.ACTION_DOWN -> {
                 x=event.getX();y=event.getY();
@@ -35,7 +37,7 @@ final class DirectionPad implements View.OnTouchListener {
                 if(count>0){
                     int i=horizontal?(dx<0?0:3):(dy<0?1:2);
                     moved=true;
-                    button.setText(LABELS[i]);
+                    if(button.getBackground() instanceof DirectionIcon icon)icon.point(i);
                     for(int n=0;n<Math.min(count,12);n++)send.accept(CODES[i]);
                     float rest=distance%step;
                     x=event.getX()-(horizontal?rest:0);
@@ -53,6 +55,6 @@ final class DirectionPad implements View.OnTouchListener {
     private void reset(Button button){
         active=false;
         button.setPressed(false);
-        button.setText("↕↔");
+        if(button.getBackground() instanceof DirectionIcon icon)icon.point(-1);
     }
 }

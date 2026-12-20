@@ -40,6 +40,10 @@ with zipfile.ZipFile(io.BytesIO(archive)) as z:
         data = z.read(path)
         if out.name == 'TerminalEmulator.java':
             data = data.replace(b'String.format("SGR unknown', b'String.format(Locale.ROOT, "SGR unknown')
+            # Any-event tracking (1003) also accepts wheel reports. We never send pointer motion.
+            data = data.replace(b'case 1002:\n                return DECSET_BIT_MOUSE_TRACKING_BUTTON_EVENT;',
+                                b'case 1003:\n            case 1002:\n                return DECSET_BIT_MOUSE_TRACKING_BUTTON_EVENT;')
+            data = data.replace(b'String.format("\\033[<%d;', b'String.format(Locale.ROOT, "\\033[<%d;')
         out.write_bytes(data)
     (folder/'assets').mkdir(exist_ok=True)
     (folder/'assets/termux-LICENSE.md').write_bytes(z.read(prefix+'LICENSE.md'))

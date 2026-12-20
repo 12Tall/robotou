@@ -319,6 +319,7 @@ abstract class SshActivity extends Activity {
         }
         listener.connection = ssh;
         tabs.put(id, ssh);
+        ssh.keepAlive(m.optInt("keepAlive", 15));
         ssh.resize(m.optInt("cols", 80), m.optInt("rows", 24));
         new Thread(() -> {
             byte[] secret=supplied;

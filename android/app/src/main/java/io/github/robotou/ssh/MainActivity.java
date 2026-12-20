@@ -105,6 +105,8 @@ public final class MainActivity extends SshActivity {
     }
 
     @Override protected void post(String action, String id, String value) {
+        // The legacy WebView only understands the original disconnected state.
+        if ("state".equals(action) && ("finished".equals(value) || "failed".equals(value))) value = "offline";
         if (port != null) port.postMessage(new WebMessage(new JSONArray().put(action).put(id).put(value).toString()));
     }
 

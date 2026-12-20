@@ -61,6 +61,8 @@ public class DeviceLoopTest {
         assertTrue(task.toFile().setExecutable(true,true));
         String home=dir.toString();
         SshServer server=SshServer.setUpDefaultServer();
+        if(keyLogin && new java.io.File(RemoteFilesTest.SFTP).canExecute())
+            RemoteFilesTest.fixture(server,home);
         server.setHost("127.0.0.1");
         server.setPort(0);
         server.setKeyPairProvider(new SimpleGeneratorHostKeyProvider());
@@ -87,7 +89,7 @@ public class DeviceLoopTest {
             boolean install=keyLogin && command.equals(DeviceIdentity.INSTALL);
             if(install)installed.incrementAndGet();
             if(command.equals(RobotouServer.install("x86_64")))deployments.incrementAndGet();
-            if(!pty && !install && !command.equals(RobotouServer.PROBE) && !command.equals(RobotouServer.LIST)
+            if(!pty && !install && !command.equals(HostInfo.REPORT) && !command.equals(RobotouServer.PROBE) && !command.equals(RobotouServer.LIST)
                     && !command.equals(RobotouServer.install("x86_64")))throw new IOException("Unexpected command");
             List<String> args=new ArrayList<>(List.of("/usr/bin/env","-i","HOME="+home,
                 "ROBOTOU_SERVER_DIR="+home+"/run","TERM=xterm-256color","SHELL=/bin/sh","PATH=/usr/bin:/bin"));
@@ -98,13 +100,35 @@ public class DeviceLoopTest {
             }else args.addAll(List.of("/bin/sh","-c",command));
             return new ProcessShellFactory("env",args).createShell(channel);
         });
+        SshServer second=SshServer.setUpDefaultServer();
+        if(keyLogin){
+            second.setHost("127.0.0.1");second.setPort(0);
+            second.setKeyPairProvider(new SimpleGeneratorHostKeyProvider());
+            second.setPasswordAuthenticator((user,p,session)->"android".equals(user)&&p.equals(pass));
+            // A full-screen conversation that has no local scrollback. Only the
+            // expected SGR wheel-up report can reveal the earlier message.
+            second.setShellFactory(new ProcessShellFactory("/bin/bash","/bin/bash","-c","""
+                printf '\\033[?1049h\\033[?1000h\\033[?1006hLatest message'
+                IFS= read -r -d M wheel || exit 1
+                [[ "$wheel" == $'\\033[<64;'* ]] || exit 2
+                printf '\\033[?1000l\\033[?1006l\\033[2J\\033[HEarlier message'
+                IFS= read -r -d '~' page || exit 3
+                [[ "$page" == $'\\033[6' ]] || exit 4
+                printf '\\033[?1049lother session [Y/n] '
+                dd bs=1 count=1 of=/dev/null 2>/dev/null
+                exit 0
+                """));
+            second.start();
+        }
         Process probe=null;
         server.start();
         try {
             Path status=dir.resolve("status");
             probe=new ProcessBuilder("adb","-s",serial,"shell","am","instrument","-w","-r",
                 "-e","port",Integer.toString(server.getPort()),"-e","testValue",pass,
+                "-e","other",Integer.toString(second.getPort()),
                 "-e","keyLogin",keyLogin?"yes":"no",
+                "-e","sftp",new java.io.File(RemoteFilesTest.SFTP).canExecute()?"yes":"no",
                 "-e","capture","yes".equals(System.getenv("ROBOTOU_CAPTURE_FIXTURE"))?"yes":"no",
                 "-e","auto",automatic?"yes":"no","-e","stream",sustained?"yes":"no",
                 "io.github.robotou.ssh.nativeui.test/io.github.robotou.ssh.NativeSmoke")
@@ -130,6 +154,8 @@ public class DeviceLoopTest {
             assertEquals(pid,readText(dir.resolve("finished")));
             assertEquals(pid,readText(dir.resolve("verified")));
             if(keyLogin){
+                if(new java.io.File(RemoteFilesTest.SFTP).canExecute())
+                    assertArrayEquals(new byte[]{0,1,2,3,-1},Files.readAllBytes(dir.resolve("sample image.png")));
                 assertEquals(3,installed.get());
                 assertEquals(1,passwordLogins.get());
                 assertEquals(1,Files.readAllLines(authorized).size());
@@ -140,6 +166,7 @@ public class DeviceLoopTest {
             assertEquals(automatic?2:0,cuts);
         } finally {
             if(probe!=null && probe.isAlive())probe.destroy();
+            if(keyLogin)second.stop(true);
             server.stop(true);
             Path robotou=dir.resolve(".robotou/bin/robotou");
             if(Files.isExecutable(robotou)){

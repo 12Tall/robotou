@@ -116,7 +116,7 @@ final class SshConnection implements AutoCloseable {
                 client.addIdentity("selected", key, null, secret.length == 0 ? null : secret);
                 end = "offline";
             }
-            s.setServerAliveInterval(15000);
+            s.setServerAliveInterval(interval);
             s.setServerAliveCountMax(3);
             if (stopped) return;
             s.connect(20000);
@@ -153,12 +153,16 @@ final class SshConnection implements AutoCloseable {
                 window.acquire();
                 if (!stopped) events.output(Arrays.copyOf(buffer, count));
             }
-            if (persistentId != null && dialogs == null) {
+            if (!stopped) {
                 // SSH permits EOF before the exit-status request.
                 for (int i = 0; i < 50 && !stopped && !ch.isClosed() && ch.getExitStatus() < 0; i++)
                     Thread.sleep(20);
-                if (ch.getExitStatus() == 91) end = "noTmux";
-                if (ch.getExitStatus() == 92) end = "missing";
+                if (persistentId != null && dialogs == null) {
+                    if (ch.getExitStatus() == 91) end = "noTmux";
+                    if (ch.getExitStatus() == 92) end = "missing";
+                } else if (persistentId == null && ch.getExitStatus() >= 0) {
+                    end = ch.getExitStatus() == 0 ? "finished" : "failed";
+                }
             }
         } catch (RobotouServer.Failure failure) {
             end = failure.state;
@@ -195,6 +199,17 @@ final class SshConnection implements AutoCloseable {
     private void setSize() {
         if (channel instanceof ChannelShell shell) shell.setPtySize(cols, rows, 0, 0);
         if (channel instanceof ChannelExec exec) exec.setPtySize(cols, rows, 0, 0);
+    }
+
+    private volatile int interval = 15000;
+
+    void keepAlive(int seconds) {
+        interval = switch (seconds) { case 0, 15, 30, 60 -> seconds * 1000; default -> 15000; };
+        Session current = onlineSession();
+        if (current != null) enqueue(() -> {
+            try { current.setServerAliveInterval(interval); }
+            catch (JSchException ignored) { /* Connection closed while applying settings. */ }
+        });
     }
 
     void resize(int width, int height) {

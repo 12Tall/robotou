@@ -48,12 +48,12 @@ public final class NativeSmoke extends Instrumentation {
     private boolean click(String label){
         for(View v:views())if(v instanceof TextView text && !(v instanceof EditText)&&label.contentEquals(text.getText())){
             while(!v.isClickable() && v.getParent() instanceof View parent)v=parent;
-            return v.performClick();
+            return v.isEnabled()&&v.performClick();
         }
         return false;
     }
     private boolean accept(){
-        for(View v:views())if(v.getId()==android.R.id.button1)return v.performClick();
+        for(View v:views())if(v.getId()==android.R.id.button1)return v.isEnabled()&&v.performClick();
         return false;
     }
     private void password() throws Exception{
@@ -150,7 +150,7 @@ public final class NativeSmoke extends Instrumentation {
     }
     private void keyboardTest(){
         Button pad=null;
-        for(View v:views())if(v instanceof Button b && "↕↔".contentEquals(b.getText()))pad=b;
+        for(View v:views())if(v instanceof Button b && b.getBackground() instanceof DirectionIcon)pad=b;
         if(pad==null || !activity.pane.hasFocus())throw new AssertionError("pad");
         for(String key:"1234567890.".split("")){
             if(key.isEmpty())continue;
@@ -172,6 +172,190 @@ public final class NativeSmoke extends Instrumentation {
         }
         if(!activity.pane.hasFocus())throw new AssertionError("focus");
         activity.pane.type("\025");
+    }
+    private boolean item(String label){
+        for(View v:views())if(v instanceof ListView list){
+            for(int i=0;i<list.getCount();i++)if(list.getItemAtPosition(i).toString().equals(label))
+                return list.performItemClick(list.getChildAt(i-list.getFirstVisiblePosition()),i,list.getItemIdAtPosition(i));
+        }
+        return false;
+    }
+    private boolean cancelDialog(){
+        for(View v:views())if(v.getId()==android.R.id.button2)return v.isEnabled()&&v.performClick();
+        return false;
+    }
+    private void swipe(TerminalPane pane,float distance){
+        long start=android.os.SystemClock.uptimeMillis();
+        int i=0;
+        for(int action:new int[]{MotionEvent.ACTION_DOWN,MotionEvent.ACTION_MOVE,MotionEvent.ACTION_UP}){
+            MotionEvent e=MotionEvent.obtain(start,start+i++*60,action,90,260+(action==MotionEvent.ACTION_DOWN?0:distance),0);
+            pane.dispatchTouchEvent(e);e.recycle();
+        }
+    }
+    private void scrollTest(){
+        StringBuilder sent=new StringBuilder();
+        TerminalPane.Buffer buffer=new TerminalPane.Buffer(new TerminalPane.Listener(){
+            public void write(byte[] data){sent.append(new String(data,StandardCharsets.UTF_8));}
+            public void resize(int w,int h){}
+            public void copy(){}
+            public void paste(){}
+            public void modifiersConsumed(){}
+        });
+        TerminalPane pane=new TerminalPane(activity,buffer);
+        pane.layout(0,0,480,620);
+        StringBuilder output=new StringBuilder();
+        for(int i=0;i<1600;i++)output.append("line ").append(i).append("\r\n");
+        buffer.append(output.toString().getBytes(StandardCharsets.UTF_8));
+        swipe(pane,210);
+        if(pane.rowsBack()==0||!buffer.text().contains("line 0\n")||sent.length()!=0)throw new AssertionError("local scroll");
+        pane.jump(true);
+        if(pane.rowsBack()!=pane.historyRows())throw new AssertionError("oldest");
+        pane.layout(0,0,480,440);
+        if(pane.rowsBack()!=pane.historyRows())throw new AssertionError("keyboard anchor");
+        pane.jump(false);
+        buffer.append("\033[?1003h\033[?1006h".getBytes(StandardCharsets.UTF_8));
+        swipe(pane,-180);
+        if(!sent.toString().startsWith("\033[<65;"))throw new AssertionError("wheel down");
+        sent.setLength(0);
+        pane.scrollMode(TerminalPane.ScrollMode.LOCAL);swipe(pane,180);
+        if(sent.length()!=0||pane.rowsBack()==0)throw new AssertionError("override");
+        pane.scrollMode(TerminalPane.ScrollMode.PAGES);swipe(pane,240);
+        if(!sent.toString().equals("\033[5~"))throw new AssertionError("page up");
+        pane.retire();swipe(pane,-240);
+        if(!sent.toString().equals("\033[5~"))throw new AssertionError("retired");
+    }
+    private void switching() throws Exception {
+        stage("second host");
+        NativeActivity.Tab first=activity.current;
+        org.json.JSONObject host=new org.json.JSONObject(first.host.toString());
+        host.put("port",Integer.parseInt(params.getString("other")));
+        host.put("id",UUID.randomUUID().toString().replace("-",""));
+        host.put("mode","plain");host.put("keepAlive",30);
+        android.view.inputmethod.InputConnection[] old=new android.view.inputmethod.InputConnection[1];
+        runOnMainSync(()->{
+            old[0]=activity.pane.onCreateInputConnection(new android.view.inputmethod.EditorInfo());
+            activity.pane.toggleShift();
+            activity.start(host);
+        });
+        password();
+        until(()->click(activity.getString(R.string.trust)));
+        stage("remote wheel");
+        until(()->contains("Latest message")&&activity.pane.getHeight()>0);
+        runOnMainSync(()->swipe(activity.pane,70));
+        until(()->contains("Earlier message"));
+        stage("remote page");
+        runOnMainSync(()->swipe(activity.pane,-245));
+        until(()->contains("other session")&&activity.current.signal==TerminalSignals.Signal.ATTENTION);
+        NativeActivity.Tab other=activity.current;
+        stage("switch between live sessions");
+        runOnMainSync(()->{
+            if(activity.pane.shift()||old[0].commitText("stale",1))throw new AssertionError("stale input");
+            if(activity.connection(other.id).onlineSession().getServerAliveInterval()!=30000)throw new AssertionError("keepalive");
+        });
+        until(()->click("Tabs")||click("● Tabs")||click("会话")||click("● 会话"));
+        until(()->{
+            for(View v:views())if(v instanceof ListView list){
+                for(int i=0;i<list.getCount();i++)if(list.getItemAtPosition(i).toString().contains(first.label()))
+                    return list.performItemClick(list.getChildAt(i),i,list.getItemIdAtPosition(i));
+            }
+            return false;
+        });
+        until(()->activity.current==first&&contains("test session"));
+        runOnMainSync(()->{
+            if(activity.pane.shift()||activity.matches(other,activity.connection(other.id)))throw new AssertionError();
+            activity.open(other);
+            activity.pane.type("yes\r");
+        });
+        stage("remote exit");
+        until(()->other.signal==TerminalSignals.Signal.DONE);
+        runOnMainSync(()->activity.open(first));
+        until(()->activity.current==first&&first.state.equals("online"));
+    }
+    private void features() throws Exception {
+        stage("rename");
+        until(()->click("•••"));until(()->item(activity.t("重命名会话","Rename session")));
+        String alias="Terminal "+params.getString("port");
+        until(()->{
+            for(View v:views())if(v instanceof EditText field){
+                field.setText(alias);return accept();
+            }
+            return false;
+        });
+        until(()->alias.equals(activity.current.label()));
+        stage("host info");
+        until(()->click(alias));
+        until(()->{
+            for(View v:views())if(v instanceof TextView tv&&tv.getText().toString().contains("Linux"))return cancelDialog();
+            return false;
+        });
+        stage("conversation scrolling menu");
+        until(()->click("•••"));until(()->item(activity.t("对话滚动","Conversation scrolling")));
+        until(()->item(activity.t("远端翻页 · PgUp / PgDn","Remote pages · PgUp / PgDn")));
+        until(()->activity.pane.scrollMode()==TerminalPane.ScrollMode.PAGES);
+        until(()->click("•••"));until(()->item(activity.t("对话滚动","Conversation scrolling")));
+        until(()->item(activity.t("自动 · 跟随远端程序","Auto · follow remote app")));
+        until(()->activity.pane.scrollMode()==TerminalPane.ScrollMode.AUTO);
+        stage("key order");
+        until(()->click("•••"));until(()->item(activity.t("热键排序","Arrange keys")));
+        for(String key:new String[]{"Esc","Tab"}){
+            until(()->{
+                for(View v:views())if(v instanceof Button b&&key.contentEquals(b.getText())&&
+                    v.getRootView()!=activity.getWindow().getDecorView())return b.performClick();
+                return false;
+            });
+        }
+        until(this::accept);
+        until(()->KeyOrder.load(activity.getSharedPreferences("library",0),false).get(4).equals("Esc"));
+        until(()->click("•••"));until(()->item(activity.t("热键排序","Arrange keys")));
+        until(()->click(activity.t("重置","Reset")));until(this::accept);
+        until(()->KeyOrder.load(activity.getSharedPreferences("library",0),false).get(0).equals("Esc"));
+        stage("alerts");
+        runOnMainSync(()->{
+            NativeActivity.Tab s=activity.current;
+            s.buffer.append(new byte[]{7});
+            if(s.signal!=TerminalSignals.Signal.ATTENTION)throw new AssertionError();
+            activity.pane.type("\025");
+            if(s.signal!=TerminalSignals.Signal.NONE)throw new AssertionError();
+        });
+        if(!"yes".equals(params.getString("sftp")))return;
+        stage("clipboard");
+        android.content.ContentResolver cr=activity.getContentResolver();
+        android.content.ContentValues values=new android.content.ContentValues();
+        values.put("_display_name","sample image.png");values.put("mime_type","image/png");
+        android.net.Uri uri=cr.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,values);
+        try{
+            try(java.io.OutputStream out=cr.openOutputStream(uri)){out.write(new byte[]{0,1,2,3,-1});}
+            runOnMainSync(()->{
+                activity.getSystemService(android.content.ClipboardManager.class)
+                    .setPrimaryClip(android.content.ClipData.newUri(cr,"fixture",uri));
+                activity.pane.toggleCtrl();activity.pane.toggleShift();activity.pane.type("v");
+            });
+            stage("select destination");
+            until(()->click(activity.t("传到这里","Send here")));
+            stage("confirm upload");
+            until(()->{
+                for(View v:views())if(v instanceof EditText f){
+                    f.setText("sample image.png");return accept();
+                }
+                return false;
+            });
+            stage("paste path");
+            until(()->click(activity.t("粘贴路径","Paste path")));
+            until(()->contains("sample image.png'"));
+            runOnMainSync(()->activity.pane.type("\025"));
+        }finally{cr.delete(uri,null,null);}
+    }
+    private void testUpdates() throws Exception {
+        String json="[{\"tag_name\":\"android-v0.4.10\",\"prerelease\":true,\"assets\":[{\"name\":\"robotou-android-0.4.10.apk\","
+            +"\"browser_download_url\":\"https://github.com/12Tall/robotou/releases/download/android-v0.4.10/robotou-android-0.4.10.apk\","
+            +"\"size\":9999,\"state\":\"uploaded\",\"digest\":\"sha256:"+String.format("%064d",0)+"\"}]}]";
+        if(Updates.latest(json,"0.4.9")==null||Updates.latest(json,"0.4.10")!=null||
+                Updates.latest(json.replace("github.com","example.org"),"0.4.1")!=null||
+                Updates.latest(json.replace("sha256","wrong"),"0.4.1")!=null||
+                Updates.latest(json.replace("prerelease","draft"),"0.4.1")!=null)
+            throw new AssertionError();
+        if(Updates.verified(activity.getPackageManager(),activity.getPackageName(),
+            new java.io.File(activity.getApplicationInfo().sourceDir),BuildConfig.VERSION_NAME))throw new AssertionError("same build");
     }
     private void keyLogin(String profile) throws Exception {
         for(int attempt=0;attempt<4;attempt++){
@@ -204,8 +388,10 @@ public final class NativeSmoke extends Instrumentation {
     @Override public void onStart(){
         Bundle result=new Bundle();
         try{
+            getTargetContext().getSharedPreferences("library",0).edit().putBoolean("autoUpdate",false).apply();
             stage("launch");
             launch();
+            stage("updates");testUpdates();
             stage("keystore");
             testStore();
             stage("native form");
@@ -247,6 +433,7 @@ public final class NativeSmoke extends Instrumentation {
             });
             stage("terminal input");
             runOnMainSync(this::inputTest);
+            stage("scrolling");runOnMainSync(this::scrollTest);
             stage("terminal parser");
             TerminalPane.Buffer sample=new TerminalPane.Buffer(new TerminalPane.Listener(){
                 public void write(byte[] data){}
@@ -278,6 +465,8 @@ public final class NativeSmoke extends Instrumentation {
                     stage("keyboard");
                     captureTerminal();
                     runOnMainSync(this::keyboardTest);
+                    features();
+                    switching();
                     keyLogin(profile);
                 }
                 if("yes".equals(params.getString("stream"))){

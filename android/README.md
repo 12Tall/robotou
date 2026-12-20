@@ -1,11 +1,59 @@
-# robotou Android · 0.4.1 原生预发布版
+# robotou Android · 0.4.2 原生预发布版
 
 Android 9 及以上。原生版使用 Android Views 和 Canvas，无需 WebView。手机通过 SSH 直接连接主机。默认使用 robotou 原生会话，不依赖 tmux。
 
-下载 [android-v0.4.1](https://github.com/12Tall/robotou/releases/tag/android-v0.4.1) 的 `robotou-android-0.4.1.apk`，安装后打开 **robotou Native**。
+下载 [android-v0.4.2](https://github.com/12Tall/robotou/releases/tag/android-v0.4.2) 的 `robotou-android-0.4.2.apk`，安装后打开 **robotou Native**。
 包名为 `io.github.robotou.ssh.nativeui`。旧版 WebView 客户端使用不同包名，可以同时安装。
 
-0.4.1 新增自动安装、本机密钥、数字行、Shift、拖动方向键和终端截屏。原生版 0.4.0 长期签名包可直接覆盖升级。
+0.4.0 和 0.4.1 的长期签名预发布包可直接覆盖升级。首次升级到 0.4.2 需手动安装，之后可在应用内检查更新。
+独立包名的 robotou Preview 可以与本版共存，两者不共享主机、会话或凭据。
+
+## 0.4.2 新功能
+
+### 主机、会话和提醒
+
+- 顶栏「会话」可切换或新建连接，同时最多 8 个。切换保留各自的终端，圆点表示有新输出。
+- 在「••• → 重命名会话」修改手机上的名称，留空恢复默认。robotou 和 tmux 会话重启应用后保留别名，普通 SSH 随临时连接保留。
+- 点终端标题查看用户、地址、模式、保活和已连接时长。独立通道读取主机名、系统、负载、运行时间、内存和主目录磁盘用量。按 F5 刷新。
+- 受限账号或非 Linux 系统可能缺少指标。编辑主机可设置保活间隔为 15、30、60 秒或关闭，对该主机全部连接生效。默认 15 秒，重试上限 3。
+- 「⚙ → 状态提醒」可分别关闭图标和短振动。▶ 运行，⚠ 待查看，✓ 完成，✕ 异常结束。短振动间隔至少两秒。
+- 识别终端响铃、常见确认提示、OSC 通知、OSC 133/633 命令标记和普通 SSH 退出状态。普通 Shell 也会尝试识别回车后原提示符重新出现。
+- 提示符识别可能遗漏或误判，无法确认任意程序的退出码。仅在客户端进程和连接存活时接收新信号，后台可能被系统限制。提醒不会代替用户确认。
+
+### 对话滚动
+
+- 手指向下拖动看更早的消息，向上推回到后续内容。程序开启鼠标跟踪时，会向触点所在的远端窗口发送滚轮事件。
+- 默认自动选择滚动方式。全屏备用屏幕未开启鼠标时按页翻动，普通终端则浏览手机历史。仅本地历史支持惯性滑动。
+- 翻不动时打开「••• → 对话滚动」。选择「远端翻页」会发送 PgUp / PgDn，选择「本地历史」只滚动手机缓存。手动选择适用于当前连接。
+- 也可以仅点一次 PgUp 或 PgDn 测试远端是否支持翻页。某些程序会把翻页键用于其他操作，离开程序后可以切回「自动」。
+- 「本地最早」和「本地最新」只跳转到手机保存的范围。右侧滑块表示本地阅读位置。远端未提供、已清空或已被覆盖的历史无法补回。
+
+### 文件和剪贴板
+
+- 在线打开「••• → 远程文件」或点「文件」热键。使用当前 SSH 连接的 SFTP 子系统。起点是 SFTP 主目录，可能与终端工作目录不同。
+- 点目录进入，↑ 返回上级，长按可重命名、粘贴路径或确认删除。删除仅支持文件和空目录。点普通文件下载并在系统选择器中选择保存位置。
+- 点「上传」选本机文件。剪贴板含可读的内容 URI 时，点「粘贴」上传第一项，先选目录，再确认名称。纯文本沿用粘贴预览。
+- 已有同名文件会提示改名。上传完成后可点「粘贴路径」，以 POSIX Shell 单引号转义，不发回车。使用嵌套 SSH 或其他 Shell 时请先核对路径。
+- 关闭文件窗口会取消正在进行的传输。中断可能留下部分下载或远端临时文件。每个目录最多显示 5000 项，隐藏不安全名称，符号链接不直接下载。
+- 「⚙ → 热键排序」先点按键，再点同组目标位置，可重置或取消。前四个热键常驻，其余横向滚动。数字行单独排序。
+
+### 应用更新
+
+每天回到前台时自动检查一次 GitHub。发现较新的 Android 版本后，主机页显示提示。「⚙ → 检查更新」可关闭或手动检查。
+确认下载后，客户端核对大小、SHA-256、包名、版本名、递增的版本号与签名，再交给 Android 系统安装器确认。系统可能要求允许此来源安装。
+调试包与发布包的签名不同，无法相互覆盖。安装包校验失败时不会交给系统。
+
+### Android 0.4.2
+
+- Use **Tabs** to switch or add connections. Rename each session from its menu. Clear the name to restore the default.
+- Tap the terminal title for host details. F5 refreshes the report. Edit a host to set its SSH keepalive interval.
+- **Settings** controls shortcut order, vibration, status icons and daily GitHub checks. Tap a key, then its new position.
+- ▶ running, ⚠ attention, ✓ finished, ✕ failed. Signals and prompts vary by shell. Android may suspend background connections.
+- Drag down for older messages. Auto uses mouse wheel reports, page keys on the alternate screen, or local history.
+- In **Conversation scrolling**, select remote pages or local history for this connection. PgUp / PgDn always go to the host.
+- **Remote files** uses SFTP. Tap a file to download. Hold for actions. Use n, F2, Delete and F5 to create folders, rename, remove and refresh.
+- Paste a clipboard image or file, choose a remote folder, then confirm its name. **Paste path** inserts a quoted path without Enter.
+- Confirm an update to download and verify it before Android asks to install it. Debug and release signatures differ.
 
 ## 从原生调试版迁移
 
@@ -63,7 +111,7 @@ Android 15 x86_64 KVM 模拟器通过主机表单、无效端口校验、中文�
 持续输出测试每秒约 300 行，持续 120 秒，随后核对命令只执行一次、原进程仍在。此前的 0.4.0 APK 在模拟器飞行模式下验证任务离线完成，恢复网络后自动接回。
 测试使用隔离的回环服务，没有测量公网延迟或真机能耗。
 
-只绘制当前终端。在线会话各自保留最多 1000 行的终端缓冲，退出离线终端时释放缓存。
+只绘制当前终端。按内存给每个在线会话分配 2,000 到 10,000 行终端缓冲（含可见行），退出离线终端时释放缓存。
 重连依赖服务端屏幕快照，无法保证恢复全部历史输出。手机端不向文件写入历史输出。
 远端剪贴板控制序列不会触发本地复制或粘贴。
 
@@ -102,8 +150,11 @@ Android 15 x86_64 KVM 模拟器通过主机表单、无效端口校验、中文�
 | --- | --- |
 | 主机列表 | n 添加，Ctrl+F 或 Alt+N 搜索，聚焦主机后 Enter 打开、F2 编辑、Delete 确认删除 |
 | 表单 | Tab 和 Shift+Tab 切换字段，Ctrl+S 保存，Esc 取消 |
+| 会话列表 | F2 重命名，Enter 打开，Alt+A 显示操作菜单 |
+| 远程文件 | n 新建目录，Enter 打开，F5 刷新，F2 重命名，Delete 确认删除，Esc 关闭 |
 | 会话 | 顶栏「会话」切换，双指缩放字号。底部有一行数字，Tab 所在区域可横向滚动，常用键包括 `.`、`/`、`-` 和 `:` |
-| 方向键 | 在 ↕↔ 上向上下左右拖动，拖得越远移动越多。轻点打开单步方向选择，取消不发送 |
+| 对话 | 下拉查看更早的消息。PgUp / PgDn 发送给远端，「••• → 对话滚动」可换模式 |
+| 方向键 | 在四向图标上向上下左右拖动，拖得越远移动越多。轻点打开单步方向选择，取消不发送 |
 | 组合键 | Ctrl 和 Shift 各对下一键生效，再点取消。Shift 可输入大写字母、切换数字行符号，或与 Tab、方向键组合 |
 | 终端 | Esc 发给远端。长按或 Ctrl+Shift+C 进入文本选择，Ctrl+Shift+V 预览粘贴 |
 | 截屏 | 主机列表和终端支持系统截屏。密码和私钥口令弹窗保留截屏保护。分享前请检查终端输出是否包含敏感信息 |

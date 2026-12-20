@@ -20,6 +20,7 @@ import com.termux.view.TerminalPane;
 import org.json.*;
 import java.util.*;
 import static android.view.ViewGroup.LayoutParams.*;
+import static io.github.robotou.ssh.TerminalSignals.Signal;
 
 public final class NativeActivity extends SshActivity {
     static final int BG=0xff10151b, CARD=0xff1b232d, INK=0xffeef3f8, MUTE=0xffa7bacb,
@@ -28,8 +29,10 @@ public final class NativeActivity extends SshActivity {
     static final class Tab {
         final String id,mode;
         final JSONObject host;
-        String remote="",state="offline";
-        boolean started,automatic,resuming;
+        String alias="",directory="",remote="",state="offline";
+        boolean unread,started,automatic,resuming;
+        TerminalSignals signals=new TerminalSignals();
+        Signal signal=Signal.NONE;
         int attempts;
         long since;
         Runnable timer;
@@ -38,7 +41,7 @@ public final class NativeActivity extends SshActivity {
         Tab(JSONObject h,String id,String mode){host=h;this.id=id;this.mode=mode;}
         boolean active(){return switch(state){case "waiting","connecting","installing","opening","online" -> true;default -> false;};}
         boolean persistent(){return !mode.equals("plain");}
-        String label(){return title(host)+"  ·  "+(remote.isEmpty()?id.substring(27):remote.startsWith("robotou-phone-")?remote.substring(remote.length()-5):remote);}
+        String label(){return !alias.isEmpty()?alias:title(host)+"  ·  "+(remote.isEmpty()?id.substring(27):remote.startsWith("robotou-phone-")?remote.substring(remote.length()-5):remote);}
     }
     private final List<JSONObject> hosts=new ArrayList<>();
     private final List<Tab> records=new ArrayList<>();
@@ -46,19 +49,25 @@ public final class NativeActivity extends SshActivity {
     private FrameLayout root;
     private LinearLayout listing;
     private EditText filter;
-    private TextView status;
-    private Button retry,ctrl,shift;
+    private TextView status,heading;
+    private LinearLayout keyboard;
+    private RemoteBrowser browser;
+    private int documentRequest=1024;
+    int nextDocumentRequest(){return ++documentRequest;}
+    private Updates updates;
+    private Button retry,ctrl,shift,tabsButton;
+    private long lastBuzz=-3000;
     private final Map<Button,String> printable=new LinkedHashMap<>();
     private boolean cn;
     private final Set<String> installingKeys=new HashSet<>();
     Tab current;
     TerminalPane pane;
 
-    private String t(String zh,String en){return cn?zh:en;}
-    private int dp(int v){return Math.round(v*getResources().getDisplayMetrics().density);}
+    String t(String zh,String en){return cn?zh:en;}
+    int dp(int v){return Math.round(v*getResources().getDisplayMetrics().density);}
     private static String id(){return UUID.randomUUID().toString().replace("-","");}
     private static String title(JSONObject h){return h.optString("name").isEmpty()?h.optString("host"):h.optString("name");}
-    private static String address(JSONObject h){return h.optString("user")+"@"+h.optString("host")+":"+h.optInt("port");}
+    static String address(JSONObject h){return h.optString("user")+"@"+h.optString("host")+":"+h.optInt("port");}
     private static JSONObject json(Object... pairs){
         JSONObject data=new JSONObject();
         try{for(int i=0;i<pairs.length;i+=2)data.put((String)pairs[i],pairs[i+1]);}
@@ -73,6 +82,7 @@ public final class NativeActivity extends SshActivity {
         cn=getResources().getConfiguration().getLocales().get(0).getLanguage().equals("zh");
         credentials=new CredentialStore(this);
         store=getSharedPreferences("library",MODE_PRIVATE);
+        updates=new Updates(this,store);
         root=new FrameLayout(this);
         root.setBackgroundColor(BG);
         if(Build.VERSION.SDK_INT>=30){
@@ -92,7 +102,7 @@ public final class NativeActivity extends SshActivity {
                 JSONObject item=savedTabs.getJSONObject(i);
                 for(JSONObject h:hosts)if(h.optString("id").equals(item.getString("host"))){
                     Tab tab=new Tab(h,item.getString("id"),item.getString("mode"));
-                    tab.remote=item.optString("remote");tab.started=true;records.add(tab);break;
+                    tab.alias=item.optString("alias");tab.remote=item.optString("remote");tab.started=true;records.add(tab);break;
                 }
             }
         }catch(JSONException bad){toast(t("主机记录无法读取","Could not read saved hosts"));}
@@ -102,44 +112,44 @@ public final class NativeActivity extends SshActivity {
     }
     private void save(){
         JSONArray sessions=new JSONArray();
-        for(Tab s:records)if(s.started&&s.persistent())sessions.put(json("id",s.id,"host",s.host.optString("id"),"mode",s.mode,"remote",s.remote));
+        for(Tab s:records)if(s.started&&s.persistent())sessions.put(json("id",s.id,"host",s.host.optString("id"),"mode",s.mode,"alias",s.alias,"remote",s.remote));
         store.edit().putString("data",json("hosts",new JSONArray(hosts),"records",sessions).toString()).apply();
     }
-    private LinearLayout box(boolean horizontal){
+    LinearLayout box(boolean horizontal){
         LinearLayout l=new LinearLayout(this);
         l.setOrientation(horizontal?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL);
         if(horizontal)l.setGravity(Gravity.CENTER_VERTICAL);
         return l;
     }
-    private void expand(LinearLayout box,View v){
+    void expand(LinearLayout box,View v){
         boolean row=box.getOrientation()==LinearLayout.HORIZONTAL;
         box.addView(v,new LinearLayout.LayoutParams(row?0:MATCH_PARENT,row?WRAP_CONTENT:0,1));
     }
-    private TextView text(String s,int size,int color){
+    TextView text(String s,int size,int color){
         TextView v=new TextView(this);
         v.setText(s);v.setTextSize(size);v.setTextColor(color);
         v.setPadding(dp(8),dp(5),dp(8),dp(5));
         v.setMaxLines(2);v.setEllipsize(TextUtils.TruncateAt.END);
         return v;
     }
-    private GradientDrawable fill(int color){
+    GradientDrawable fill(int color){
         GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(12));return d;
     }
-    private Button button(String label,Runnable click){
+    Button button(String label,Runnable click){
         Button b=new Button(this,null,android.R.attr.borderlessButtonStyle);
         b.setAllCaps(false);b.setText(label);b.setTextColor(GOLD);b.setTextSize(15);
         b.setMinWidth(dp(48));b.setMinimumWidth(dp(48));b.setMinimumHeight(dp(48));b.setPadding(dp(10),0,dp(10),0);
         b.setOnClickListener(v->click.run());return b;
     }
-    private void toast(String s){Toast.makeText(this,s,Toast.LENGTH_SHORT).show();}
-    private void ask(String title,String note,Runnable yes){
+    void toast(String s){Toast.makeText(this,s,Toast.LENGTH_SHORT).show();}
+    void ask(String title,String note,Runnable yes){
         new AlertDialog.Builder(this).setTitle(title).setMessage(note).setNegativeButton(android.R.string.cancel,null)
                 .setPositiveButton(android.R.string.ok,(d,w)->yes.run()).show();
     }
-    private void menu(String title,String[] labels,Runnable... steps){
+    void menu(String title,String[] labels,Runnable... steps){
         new AlertDialog.Builder(this).setTitle(title).setItems(labels,(d,i)->steps[i].run()).show();
     }
-    private EditText input(String hint,String value,int kind){
+    EditText input(String hint,String value,int kind){
         EditText f=new EditText(this);
         f.setHint(hint);f.setInputType(kind);f.setSingleLine();f.setText(value);f.setTextSize(16);
         f.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);f.setMinHeight(dp(48));return f;
@@ -147,12 +157,17 @@ public final class NativeActivity extends SshActivity {
     private void hideKeyboard(){
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(),0);
     }
+    private void retirePane(){
+        if(browser!=null){browser.close();browser=null;}
+        if(pane!=null)pane.retire();
+    }
     private void leave(){
+        retirePane();
         if(current!=null&&(!current.active()||current.waiting())){
             current.buffer=null;
             if(!current.started||!current.persistent())records.remove(current);
         }
-        current=null;pane=null;ctrl=shift=null;printable.clear();retry=null;status=null;
+        current=null;pane=null;keyboard=null;ctrl=shift=null;printable.clear();retry=null;status=null;
         root.removeAllViews();
     }
     void home(){
@@ -161,11 +176,15 @@ public final class NativeActivity extends SshActivity {
         body.setPadding(dp(12),dp(10),dp(12),0);
         TextView brand=text("robotou",23,INK);brand.setTypeface(Typeface.MONOSPACE,Typeface.BOLD);
         expand(header,brand);
-        header.addView(button("?",this::help));
+        Button settings=button("⚙",()->menu("robotou · "+BuildConfig.VERSION_NAME,
+                new String[]{t("热键排序","Arrange keys"),t("检查更新","Updates"),t("状态提醒","Activity alerts"),t("帮助","Help")},
+                this::arrange,updates::settings,this::alertSettings,this::help));
+        settings.setContentDescription(t("设置","Settings"));header.addView(settings);
         Button add=button(t("＋ 主机","＋ Host"),()->edit(null));
         add.setBackground(fill(GOLD));add.setTextColor(BG);
         header.addView(add);
         body.addView(header);
+        updates.attach(body);
         filter=input(t("搜索主机、地址或用户","Search hosts, addresses or users"),"",InputType.TYPE_CLASS_TEXT);
         filter.setVisibility(hosts.isEmpty()?View.GONE:View.VISIBLE);
         filter.addTextChangedListener(new TextWatcher(){
@@ -208,7 +227,7 @@ public final class NativeActivity extends SshActivity {
         for(Tab s:records){
             if(!(s.label()+address(s.host)).toLowerCase(Locale.ROOT).contains(q))continue;
             if(first){section(t("会话","Sessions"));first=false;}
-            row(s,s.label(),stateLabel(s)+" · "+address(s.host),s.state.equals("online"),()->open(s),()->sessionMenu(s));
+            row(s,s.label(),badge(s)+(s.unread?"● ":"")+stateLabel(s)+" · "+address(s.host),s.state.equals("online"),()->open(s),()->sessionMenu(s));
         }
         first=true;
         for(JSONObject h:hosts){
@@ -228,6 +247,7 @@ public final class NativeActivity extends SshActivity {
     @Override protected void onStart(){
         super.onStart();
         foreground=true;
+        updates.check(false);
         connectivity=getSystemService(ConnectivityManager.class);
         try{
             connectivity.registerDefaultNetworkCallback(networkEvents,reconnects);
@@ -285,10 +305,46 @@ public final class NativeActivity extends SshActivity {
         if(current!=s)s.buffer=null;
         update();
     }
+    private String badge(Tab s){
+        if(!store.getBoolean("alerts",true))return "";
+        return switch(s.signal){
+            case ATTENTION -> "⚠ "+t("待查看","Attention")+" · ";
+            case DONE -> "✓ "+t("已完成","Done")+" · ";
+            case FAILED -> "✕ "+t("异常结束","Failed")+" · ";
+            case RUNNING -> "▶ ";
+            default -> "";
+        };
+    }
+    private void alertSettings(){
+        String[] keys={"alerts","vibrate"};
+        boolean[] flags={store.getBoolean(keys[0],true),store.getBoolean(keys[1],true)};
+        new AlertDialog.Builder(this).setTitle(t("状态提醒","Activity alerts"))
+            .setMultiChoiceItems(new String[]{t("会话图标","Session icons"),t("短振动","Short vibration")},flags,(d,i,on)->flags[i]=on)
+            .setNegativeButton(android.R.string.cancel,null)
+            .setPositiveButton(t("保存","Save"),(d,w)->{
+                store.edit().putBoolean(keys[0],flags[0]).putBoolean(keys[1],flags[1]).apply();
+                if(!flags[0])for(Tab tab:records)tab.signal=Signal.NONE;
+                update();
+            }).show();
+    }
+    private void signal(Tab tab,Signal next){
+        if(next==tab.signal)return;
+        tab.signal=next;
+        update();
+        long now=SystemClock.elapsedRealtime();
+        if(next==Signal.NONE||next==Signal.RUNNING||now-lastBuzz<2000||!store.getBoolean("vibrate",true))return;
+        lastBuzz=now;
+        android.os.Vibrator vibrator=getSystemService(android.os.Vibrator.class);
+        if(vibrator!=null&&vibrator.hasVibrator())
+            vibrator.vibrate(android.os.VibrationEffect.createOneShot(70,android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+    }
     private void onConnectionState(Tab s,String value){
         boolean established="online".equals(s.state);
         s.state=value;
+        if(established&&"finished".equals(value))signal(s,Signal.DONE);
+        if(established&&"failed".equals(value))signal(s,Signal.FAILED);
         if("online".equals(value)){
+            s.signal=Signal.NONE;s.signals=new TerminalSignals();
             s.since=SystemClock.elapsedRealtime();
             s.automatic=false;
         }else if(!s.active()){
@@ -382,6 +438,12 @@ public final class NativeActivity extends SshActivity {
         auto.setText(t("断线自动接回（需保存凭据，普通 SSH 除外）","Auto-resume with saved credentials (persistent sessions only)"));
         auto.setChecked(h.optBoolean("auto",true));
         body.addView(auto);
+        int[] seconds={15,30,60,0};
+        int choice=0;
+        for(int i=0;i<seconds.length;i++)if(seconds[i]==h.optInt("keepAlive",15))choice=i;
+        Spinner interval=choices(new String[]{"15 s","30 s","60 s",t("关闭","Off")},choice);
+        body.addView(text(t("SSH 保活间隔 · 此主机全部连接","SSH keepalive · all connections to this host"),13,MUTE));
+        body.addView(interval);
         if(credentials.usesDeviceKey(h.optString("id")))
             body.addView(text(t("本机密钥优先，原认证方式在「登录凭据」中恢复。","Device key takes priority. Restore the original login under Credentials."),13,MUTE));
         if(credentials.has(h.optString("id"))||credentials.hasDeviceKey(h.optString("id")))
@@ -404,13 +466,15 @@ public final class NativeActivity extends SshActivity {
             }
             JSONObject next=json("host",endpoint,"user",login,"port",p,"name",name.getText().toString().trim(),
                     "autoInstall",mode.getSelectedItemPosition()==0 && install.isChecked(),
-                    "auto",auto.isChecked(),"mode",modes[mode.getSelectedItemPosition()],"key",auth.getSelectedItemPosition()==1);
+                    "keepAlive",seconds[interval.getSelectedItemPosition()],"auto",auto.isChecked(),"mode",modes[mode.getSelectedItemPosition()],"key",auth.getSelectedItemPosition()==1);
             if(previous!=null && (!address(h).equals(address(next)) || h.optBoolean("key")!=next.optBoolean("key")))
                 clearCredentials(h);
             if(!auto.isChecked())stopPending(h);
             try{for(Iterator<String> it=next.keys();it.hasNext();){String key=it.next();h.put(key,next.get(key));}}
             catch(JSONException bad){throw new IllegalArgumentException(bad);}
             if(previous==null)hosts.add(0,h);
+            for(Tab tab:records)if(tab.host==h && connection(tab.id)!=null)
+                connection(tab.id).keepAlive(h.optInt("keepAlive",15));
             commit.setEnabled(false);save();d.dismiss();home();
         });
         d.setOnKeyListener((dialog,code,e)->{
@@ -454,6 +518,11 @@ public final class NativeActivity extends SshActivity {
             }
             public void copy(){if(current==s)copyText(s);}
             public void paste(){if(current==s)requestPaste(s);}
+            public void submit(String line){
+                if(s.signals.command(line))signal(s,Signal.RUNNING);
+            }
+            public void bell(){signal(s,Signal.ATTENTION);}
+            public void interaction(){if(s.signal!=Signal.RUNNING)signal(s,Signal.NONE);}
             public void modifiersConsumed(){if(current==s)refreshModifiers();}
         });
     }
@@ -470,7 +539,13 @@ public final class NativeActivity extends SshActivity {
             }).show();
     }
     private void requestPaste(Tab s){
-        if(s.state.equals("online"))action(json("action","paste","id",s.id,"label",address(s.host)));
+        if(!s.state.equals("online"))return;
+        android.content.ClipData clip=getSystemService(android.content.ClipboardManager.class).getPrimaryClip();
+        if(clip!=null)for(int i=0;i<clip.getItemCount();i++){
+            android.net.Uri uri=clip.getItemAt(i).getUri();
+            if(uri!=null && "content".equals(uri.getScheme())){files(s,uri);return;}
+        }
+        action(json("action","paste","id",s.id,"label",address(s.host)));
     }
     private void activate(Tab s){
         if(s.active())return;
@@ -479,24 +554,28 @@ public final class NativeActivity extends SshActivity {
         s.state="connecting";update();
         action(json("action","open","id",s.id,"profile",s.host.optString("id"),"automatic",s.automatic,"host",s.host.optString("host"),"port",s.host.optInt("port"),
                 "user",s.host.optString("user"),"key",s.host.optBoolean("key"),"mode",s.mode,"remote",s.remote,
-                "autoInstall",s.host.optBoolean("autoInstall",true),
+                "keepAlive",s.host.optInt("keepAlive",15),"autoInstall",s.host.optBoolean("autoInstall",true),
                 "resume",s.resuming,"cols",s.buffer.cols(),"rows",s.buffer.rows()));
     }
     void open(Tab s){
         if(current==s&&s.active())return;
         if(current!=null&&current!=s)leave();
+        else retirePane();
+        s.unread=false;
         root.removeAllViews();
         listing=null;filter=null;current=s;
         LinearLayout page=box(false),bar=box(true),info=box(false);
         Button back=button("‹",this::home);back.setContentDescription(t("主机","Hosts"));back.setTextSize(28);bar.addView(back);
-        info.addView(text(title(s.host),16,INK));status=text("",12,MUTE);info.addView(status);expand(bar,info);
-        bar.addView(button(t("会话","Tabs"),this::switcher));bar.addView(button("•••",()->sessionMenu(s)));page.addView(bar);
+        heading=text(s.label(),16,INK);heading.setSingleLine();heading.setEllipsize(TextUtils.TruncateAt.MIDDLE);info.addView(heading);
+        info.setFocusable(true);info.setOnClickListener(v->hostInfo(s));
+        status=text("",12,MUTE);status.setSingleLine();info.addView(status);expand(bar,info);
+        tabsButton=button(t("会话","Tabs"),this::switcher);bar.addView(tabsButton);bar.addView(button("•••",()->sessionMenu(s)));page.addView(bar);
         if(!s.active()||s.buffer==null)s.buffer=createBuffer(s);
         pane=new TerminalPane(this,s.buffer);
         pane.setContentDescription(t("远程终端","Remote terminal"));
         expand(page,pane);
         retry=button(t("重新连接","Reconnect"),()->{if(s.waiting()||s.automatic)stopRetry(s);else open(s);});page.addView(retry);
-        addKeyboard(page,s);
+        keyboard=box(false);page.addView(keyboard);addKeyboard(keyboard,s);
         root.addView(page);
         if(!s.active())activate(s);else update();
         pane.requestFocus();
@@ -523,40 +602,108 @@ public final class NativeActivity extends SshActivity {
         printable.clear();
         LinearLayout digits=box(true),row=box(true),keys=box(true);
         digits.setBackgroundColor(CARD);
-        for(char digit:"1234567890".toCharArray()){
-            Button b=character(String.valueOf(digit));
+        for(String digit:KeyOrder.load(store,true)){
+            Button b=character(digit);
             b.setMinWidth(0);b.setMinimumWidth(0);b.setTextColor(INK);
             expand(digits,b);
         }
         page.addView(digits);
-        ctrl=button("Ctrl",()->{pane.toggleCtrl();refreshModifiers();});
-        shift=button("Shift",()->{pane.toggleShift();refreshModifiers();});
-        String directions=t("拖动发送方向键，轻点选择方向","Drag to move or tap to choose an arrow");
-        Button pad=button("↕↔",()->new AlertDialog.Builder(this).setTitle(directions)
-                .setItems(DirectionPad.LABELS,(d,i)->{if(current==s)pane.key(DirectionPad.CODES[i],0);}).show());
-        pad.setContentDescription(directions);
-        pad.setBackground(fill(CARD));
-        pad.setOnTouchListener(new DirectionPad(dp(18),code->pane.key(code,0)));
-        for(Button b:new Button[]{button("Esc",()->pane.key(KeyEvent.KEYCODE_ESCAPE,0)),ctrl,shift,pad}){
-            b.setPadding(dp(4),0,dp(4),0);row.addView(b);
-        }
         HorizontalScrollView scroll=new HorizontalScrollView(this);
-        Button tab=button("Tab",()->pane.key(KeyEvent.KEYCODE_TAB,0));
-        tab.setPadding(dp(4),0,dp(4),0);keys.addView(tab);
-        for(String key:new String[]{".","/","-",":","|","~"})
-            keys.addView(character(key));
-        keys.addView(button("^C",()->pane.type("\003")));
-        keys.addView(button(t("粘贴","Paste"),()->{pane.clearModifiers();requestPaste(s);}));
-        keys.addView(button(t("复制","Copy"),()->{pane.clearModifiers();copyText(s);}));
-        for(String key:new String[]{"_","=","@","\\",",",";","'","\"","[","]"})
-            keys.addView(character(key));
+        int pos=0;
+        for(String key:KeyOrder.load(store,false)){
+            Button b=switch(key){
+                case "Ctrl" -> ctrl=button(key,()->{pane.toggleCtrl();refreshModifiers();});
+                case "Shift" -> shift=button(key,()->{pane.toggleShift();refreshModifiers();});
+                case "Pad" -> {
+                    String hint=t("拖动发送方向键，轻点选择方向","Drag to move or tap to choose an arrow");
+                    Button pad=button("",()->new AlertDialog.Builder(this).setTitle(hint)
+                        .setItems(DirectionPad.LABELS,(d,i)->{if(current==s)pane.key(DirectionPad.CODES[i],0);}).show());
+                    pad.setContentDescription(hint);pad.setBackground(new DirectionIcon());
+                    pad.setOnTouchListener(new DirectionPad(dp(18),code->pane.key(code,0)));
+                    yield pad;
+                }
+                case "Esc" -> button(key,()->pane.key(KeyEvent.KEYCODE_ESCAPE,0));
+                case "Tab" -> button(key,()->pane.key(KeyEvent.KEYCODE_TAB,0));
+                case "PgUp" -> button(key,()->pane.key(KeyEvent.KEYCODE_PAGE_UP,0));
+                case "PgDn" -> button(key,()->pane.key(KeyEvent.KEYCODE_PAGE_DOWN,0));
+                case "^C" -> button(key,()->pane.type("\003"));
+                case "Paste" -> button(KeyOrder.label(this,key),()->{pane.clearModifiers();requestPaste(s);});
+                case "Copy" -> button(KeyOrder.label(this,key),()->{pane.clearModifiers();copyText(s);});
+                case "Files" -> button(KeyOrder.label(this,key),()->files(s,null));
+                default -> character(key);
+            };
+            b.setPadding(dp(2),0,dp(2),0);b.setSingleLine();
+            (pos++<4?row:keys).addView(b);
+        }
         scroll.addView(keys);expand(row,scroll);page.addView(row);
+        refreshModifiers();
+    }
+    private void arrange(){
+        new KeyOrder(this,store,()->{
+            if(keyboard!=null){keyboard.removeAllViews();addKeyboard(keyboard,current);pane.requestFocus();}
+        });
     }
     private void switcher(){
         List<Tab> list=new ArrayList<>(records);
-        String[] labels=new String[list.size()+1];labels[0]=t("主机列表","Hosts");
-        for(int i=0;i<list.size();i++)labels[i+1]=list.get(i).label()+" · "+stateLabel(list.get(i));
-        new AlertDialog.Builder(this).setItems(labels,(d,i)->{if(i==0)home();else open(list.get(i-1));}).show();
+        String[] labels=new String[list.size()+2];
+        labels[0]=t("＋ 新建连接","＋ New connection");
+        labels[1]=t("主机列表","Hosts");
+        for(int i=0;i<list.size();i++){
+            Tab s=list.get(i);
+            labels[i+2]=badge(s)+(s==current?"✓ ":s.unread?"● ":"")+s.label()+" · "+stateLabel(s)+"\n"+address(s.host);
+        }
+        new AlertDialog.Builder(this).setItems(labels,(d,i)->{
+            if(i==0){
+                String[] names=new String[hosts.size()+1];
+                names[0]=t("＋ 添加主机","＋ Add host");
+                for(int j=0;j<hosts.size();j++)names[j+1]=title(hosts.get(j))+"\n"+address(hosts.get(j));
+                new AlertDialog.Builder(this).setItems(names,(x,j)->{if(j==0)edit(null);else start(hosts.get(j-1));}).show();
+            }else if(i==1)home();
+            else open(list.get(i-2));
+        }).show();
+    }
+    void prompt(String label,String hint,String initial,java.util.function.Predicate<String> submit){
+        EditText field=input(hint,initial,InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        AlertDialog d=new AlertDialog.Builder(this).setTitle(label).setView(field)
+                .setNegativeButton(android.R.string.cancel,null).setPositiveButton(t("保存","Save"),null).show();
+        Button ok=d.getButton(AlertDialog.BUTTON_POSITIVE);
+        ok.setOnClickListener(v->{
+            if(!d.isShowing())return;
+            if(submit.test(field.getText().toString())){ok.setEnabled(false);d.dismiss();}
+            else{field.setError(t("请检查名称","Check the name"));field.requestFocus();}
+        });
+        d.setOnKeyListener((dialog,code,event)->{
+            if(code==KeyEvent.KEYCODE_ESCAPE){d.cancel();return true;}
+            if(!event.isCtrlPressed()||code!=KeyEvent.KEYCODE_S)return false;
+            if(event.getAction()==KeyEvent.ACTION_DOWN&&event.getRepeatCount()==0)ok.performClick();
+            return true;
+        });
+        field.requestFocus();field.selectAll();
+    }
+    private void rename(Tab s){
+        prompt(t("重命名会话","Rename session"),t("留空恢复默认名称","Empty for default name"),s.alias,value->{
+            if(value.length()>64||RemoteFiles.unsafe(value))return false;
+            s.alias=value.trim();save();update();return true;
+        });
+    }
+    boolean matches(Tab s,SshConnection ssh){
+        return !isFinishing()&&!isDestroyed()&&current==s&&"online".equals(s.state)&&connection(s.id)==ssh&&trusted(ssh);
+    }
+    private void hostInfo(Tab s){
+        if(current!=s)open(s);
+        new HostInfo(this,s,connection(s.id),()->edit(s.host));
+    }
+    void files(Tab s,android.net.Uri clip){
+        if(current!=s)open(s);
+        SshConnection ssh=connection(s.id);
+        if(!matches(s,ssh)){toast(t("请先连接主机","Connect first"));return;}
+        pane.clearModifiers();
+        if(browser!=null)browser.close();
+        browser=new RemoteBrowser(this,s,ssh,clip);
+    }
+    @Override protected void onActivityResult(int request,int result,android.content.Intent data){
+        super.onActivityResult(request,result,data);
+        if(browser!=null)browser.result(request,result,data);
     }
     private String copyIdLabel(){return t("安装本机公钥 · ssh-copy-id","Install device key · ssh-copy-id");}
     private void confirmDeviceKey(Tab s){
@@ -610,9 +757,25 @@ public final class NativeActivity extends SshActivity {
             },"ssh-copy-id").start();
         });
     }
+    private void scrolling(Tab s){
+        if(current!=s)open(s);
+        TerminalPane view=pane;
+        String[] choices={t("自动 · 跟随远端程序","Auto · follow remote app"),
+                t("本地历史 · 不发送按键","Local history · send no keys"),
+                t("远端翻页 · PgUp / PgDn","Remote pages · PgUp / PgDn")};
+        new AlertDialog.Builder(this).setTitle(t("对话滚动","Conversation scrolling"))
+            .setSingleChoiceItems(choices,view.scrollMode().ordinal(),(d,i)->{
+                if(pane==view)view.scrollMode(TerminalPane.ScrollMode.values()[i]);
+                d.dismiss();
+            })
+            .setNeutralButton(t("本地最早","Oldest local"),(d,w)->{if(pane==view)view.jump(true);})
+            .setPositiveButton(t("本地最新","Latest local"),(d,w)->{if(pane==view)view.jump(false);})
+            .show();
+    }
     private void sessionMenu(Tab s){
         String name=s.remote.isEmpty()&&s.mode.equals("tmux")?"robotou-"+s.id:s.remote;
         String info=address(s.host)+(name.isEmpty()?"":"\n"+name);
+        String rename=t("重命名会话","Rename session");
         if(s.active()){
             String detach=t("断开连接","Disconnect");
             Runnable disconnect=()->ask(detach,
@@ -620,11 +783,13 @@ public final class NativeActivity extends SshActivity {
                 ()->detach(s));
             String open=t("打开","Open"),help=t("帮助","Help");
             if("online".equals(s.state))
-                menu(info,new String[]{open,copyIdLabel(),detach,help},()->open(s),()->confirmDeviceKey(s),disconnect,this::help);
-            else menu(info,new String[]{open,detach,help},()->open(s),disconnect,this::help);
+                menu(info,new String[]{open,rename,t("对话滚动","Conversation scrolling"),t("远程文件","Remote files"),t("主机信息","Host info"),
+                    t("热键排序","Arrange keys"),copyIdLabel(),detach,help},()->open(s),()->rename(s),()->scrolling(s),()->files(s,null),
+                    ()->hostInfo(s),this::arrange,()->confirmDeviceKey(s),disconnect,this::help);
+            else menu(info,new String[]{open,rename,detach,help},()->open(s),()->rename(s),disconnect,this::help);
         }else{
             String forget=t("移除记录","Remove record");
-            menu(info,new String[]{t("连接","Connect"),forget,t("帮助","Help")},()->open(s),()->ask(forget,
+            menu(info,new String[]{t("连接","Connect"),rename,forget,t("帮助","Help")},()->open(s),()->rename(s),()->ask(forget,
                 t("仅移除手机记录，不关闭远端终端。","Only the local record will be removed.")+"\n"+name,()->{
                     if(s.active())return;
                     records.remove(s);s.buffer=null;save();if(current==s)home();else render();
@@ -640,7 +805,18 @@ public final class NativeActivity extends SshActivity {
     }
     private void update(){
         if(current==null){render();return;}
-        status.setText(stateLabel(current));
+        heading.setText(current.label());
+        String indicator="";
+        for(Tab tab:records)if(tab!=current){
+            if(tab.signal==Signal.ATTENTION&&!badge(tab).isEmpty()){indicator="⚠ ";break;}
+            if(tab.signal==Signal.FAILED&&!badge(tab).isEmpty())indicator="✕ ";
+            else if(tab.signal==Signal.DONE&&!badge(tab).isEmpty()&&!indicator.equals("✕ "))indicator="✓ ";
+            else if(tab.unread&&indicator.isEmpty())indicator="● ";
+        }
+        String tabsLabel=indicator+t("会话","Tabs");
+        tabsButton.setText(tabsLabel);
+        String detail=badge(current)+(current.state.equals("online")?"● ":stateLabel(current)+" · ")+address(current.host);
+        status.setText(detail);
         status.setTextColor(current.state.equals("online")?GREEN:MUTE);
         boolean pending=current.waiting()||current.automatic;
         retry.setVisibility(current.active()&&!pending?View.GONE:View.VISIBLE);
@@ -652,7 +828,11 @@ public final class NativeActivity extends SshActivity {
         try{
             if(s!=null&&s.buffer!=null){
                 s.buffer.append(data);
+                Signal next=s.signals.read(data);
+                if(next!=Signal.NONE)signal(s,next);
+                else if(s.signals.watching()&&s.signals.returned(s.buffer.cursorLine()))signal(s,Signal.DONE);
                 if(s==current)pane.postInvalidateOnAnimation();
+                else if(!s.unread){s.unread=true;update();}
             }
         }finally{consumed(id);}
     }
@@ -662,6 +842,7 @@ public final class NativeActivity extends SshActivity {
             case "state" -> {
                 if(s==null)return;
                 onConnectionState(s,value);
+                if(s==current&&!value.equals("online")&&browser!=null)browser.close();
                 if(value.equals("opening")||value.equals("online")){
                     if(!s.started){s.started=true;save();}
                     if(value.equals("online")&&s.buffer!=null){
@@ -673,13 +854,13 @@ public final class NativeActivity extends SshActivity {
                 // session shortcut into a request to create a new shell.
                 if(value.equals("noTmux")&&!s.resuming){s.started=false;save();}
                 if((!s.active()||s.waiting())&&s!=current)s.buffer=null;
-                if(current==null||current==s)update();
+                update();
             }
             case "selected" -> {
                 if(s==null)return;
                 s.remote=value;s.started=true;
                 records.removeIf(other->other!=s&&other!=current&&!other.active()&&other.host==s.host&&value.equals(other.remote));
-                save();if(current==null)render();
+                save();update();
             }
             case "paste" -> {if(s!=null&&s==current&&s.buffer!=null)s.buffer.paste(value);}
             case "saveFailed" -> toast(t("已连接，但凭据未保存","Connected, but credentials were not saved"));
@@ -689,8 +870,8 @@ public final class NativeActivity extends SshActivity {
         }
     }
     private void help(){
-        String body=t("主机页：n 新建，Enter 打开，Ctrl+F / Alt+N 搜索，F2 编辑，Delete 删除。Ctrl+S 保存。Alt+A 操作，Alt+K 帮助。\n\n点 Ctrl 或 Shift 对下一键生效。拖动 ↕↔ 连续移动，轻点选择方向。数字行随 Shift 切换符号。在线会话菜单可安装本机公钥。默认自动安装缺失的服务端并进入 robotou。编辑主机可关闭自动安装。\n\n轻点终端打开键盘，滑动查看历史，双指缩放，长按选择文本。Ctrl+Shift+C/V 复制或粘贴。返回键离开终端但不断开连接。\n\n勾选保存后，应用在前台最多自动接回 5 次。主机菜单可清除凭据。使用 robotou 时可重新登录接回。普通 SSH 无法保留。远端重启或退出 Shell 后会话可能结束。",
-            "Hosts · n new, Enter open, Ctrl+F / Alt+N search, F2 edit, Delete remove. Ctrl+S saves. Alt+A actions, Alt+K help.\n\nCtrl and Shift apply to the next key. Drag ↕↔ to move or tap to choose a direction. Shift switches digits to symbols. Install a device key from the online session menu. By default SSH installs robotou if missing and opens a robotou session. Edit a host to disable automatic installation.\n\nTap for keyboard, scroll for history, pinch to zoom, hold for selection. Ctrl+Shift+C/V copies or pastes. Back keeps the connection open.\n\nSaved credentials allow up to 5 foreground reconnects. Clear them from the host menu. Sign in again to resume robotou sessions. Plain SSH is temporary. Server restarts and shell exit can end sessions.");
+        String body=t("主机页：n 新建，Enter 打开，Ctrl+F / Alt+N 搜索，F2 编辑，Delete 删除。Ctrl+S 保存。Alt+A 操作，Alt+K 帮助。\n\n会话列表按 F2 重命名。点终端标题查看主机状态，点会话切换或新增连接。齿轮菜单可排序热键、检查更新、设置状态图标和振动。⚠ 提醒查看，✓ 完成，✕ 异常结束。远程文件支持 n 新建目录、F5 刷新、F2 重命名、Delete 删除。粘贴文件先选目录，上传后可粘贴路径。\n\n点 Ctrl 或 Shift 对下一键生效。拖动方向键 连续移动，轻点选择方向。数字行随 Shift 切换符号。在线会话菜单可安装本机公钥。默认自动安装缺失的服务端并进入 robotou。编辑主机可关闭自动安装。\n\n轻点终端打开键盘，下拉查看更早对话，上推回到后续内容。全屏程序优先用滚轮，否则翻页。「••• → 对话滚动」可切换本地历史或远端翻页，PgUp/PgDn 直接发给远端。双指缩放，长按选择文本。Ctrl+Shift+C/V 复制或粘贴。返回键离开终端但不断开连接。\n\n勾选保存后，应用在前台最多自动接回 5 次。主机菜单可清除凭据。使用 robotou 时可重新登录接回。普通 SSH 无法保留。远端重启或退出 Shell 后会话可能结束。",
+            "Hosts · n new, Enter open, Ctrl+F / Alt+N search, F2 edit, Delete remove. Ctrl+S saves. Alt+A actions, Alt+K help.\n\nF2 renames sessions in the list. Tap the title for host info or Tabs to switch or connect. Use settings for key order, updates and vibration. ⚠ attention, ✓ done, ✕ failed. Remote files · n creates a folder, F5 refreshes, F2 renames, Delete removes. Choose a folder before uploading clipboard files. Tap to paste the path afterward.\n\nCtrl and Shift apply to the next key. Drag the pad to move or tap to choose a direction. Shift switches digits to symbols. Install a device key from the online session menu. By default SSH installs robotou if missing and opens a robotou session. Edit a host to disable automatic installation.\n\nTap for keyboard, drag down for older messages or up for newer ones. Full-screen apps use wheel events or page keys. Choose local history or remote paging in Conversation scrolling. PgUp/PgDn go to the host. Pinch to zoom, hold for selection. Ctrl+Shift+C/V copies or pastes. Back keeps the connection open.\n\nSaved credentials allow up to 5 foreground reconnects. Clear them from the host menu. Sign in again to resume robotou sessions. Plain SSH is temporary. Server restarts and shell exit can end sessions.");
         new AlertDialog.Builder(this).setTitle("robotou · "+BuildConfig.VERSION_NAME).setMessage(body).setPositiveButton(android.R.string.ok,null).show();
     }
     @Override public boolean dispatchKeyEvent(KeyEvent e){
@@ -712,6 +893,7 @@ public final class NativeActivity extends SshActivity {
                     filter.requestFocus();return true;
                 }
                 if(!filter.hasFocus()&&code==KeyEvent.KEYCODE_N&&!e.isCtrlPressed()&&!e.isAltPressed()){edit(null);return true;}
+                if(code==KeyEvent.KEYCODE_F2&&getCurrentFocus()!=null&&getCurrentFocus().getTag() instanceof Tab s){rename(s);return true;}
                 if(!filter.hasFocus()&&getCurrentFocus()!=null&&getCurrentFocus().getTag() instanceof JSONObject h){
                     if(code==KeyEvent.KEYCODE_F2){edit(h);return true;}
                     if(code==KeyEvent.KEYCODE_FORWARD_DEL){removeHost(h);return true;}
