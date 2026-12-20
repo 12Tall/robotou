@@ -3,7 +3,9 @@ package com.termux.view;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Typeface;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.Selection;
 import android.view.*;
 import android.widget.OverScroller;
 import android.view.inputmethod.*;
@@ -25,6 +27,7 @@ public final class TerminalPane extends View {
         default void bell(){}
         default void interaction(){}
         default void submit(String line){}
+        default void choice(String line,String key){}
     }
 
     public enum ScrollMode { AUTO, LOCAL, PAGES }
@@ -72,7 +75,9 @@ public final class TerminalPane extends View {
     private final OverScroller fling;
     private Route drag;
     private int lastFling;
-    private boolean multi;
+    private boolean multi,trackedTap;
+    private int tapRow,tapCol;
+    private String tapLine;
     private final ScaleGestureDetector zoom;
     private TerminalRenderer renderer;
     private float font,dy;
@@ -100,9 +105,30 @@ public final class TerminalPane extends View {
         });
         gestures=new GestureDetector(c,new GestureDetector.SimpleOnGestureListener(){
             @Override public boolean onDown(MotionEvent e){
-                fling.forceFinished(true);dy=0;multi=false;drag=route();return true;
+                boolean moving=!fling.isFinished();
+                fling.forceFinished(true);dy=0;multi=false;drag=route();
+                tapCol=column(e);tapRow=row(e);
+                trackedTap=buffer.vt.isMouseTrackingActive();
+                tapLine=moving?null:liveLine(tapRow,tapCol);
+                return true;
             }
-            @Override public boolean onSingleTapUp(MotionEvent e){return performClick();}
+            @Override public boolean onSingleTapUp(MotionEvent e){
+                if(multi||retired||zoom.isInProgress())return true;
+                String line=tapLine;tapLine=null;
+                if(line==null)return performClick();
+                if(!line.equals(liveLine(tapRow,tapCol))||trackedTap!=buffer.vt.isMouseTrackingActive())return true;
+                if(trackedTap){
+                    requestFocus();
+                    buffer.listener.interaction();
+                    buffer.vt.sendMouseEvent(TerminalEmulator.MOUSE_LEFT_BUTTON,tapCol,tapRow,true);
+                    buffer.vt.sendMouseEvent(TerminalEmulator.MOUSE_LEFT_BUTTON,tapCol,tapRow,false);
+                    return true;
+                }
+                String key=PromptChoice.key(line,tapCol-1);
+                if(key==null)return performClick();
+                buffer.listener.choice(line,key);
+                return true;
+            }
             @Override public void onLongPress(MotionEvent e){buffer.listener.copy();}
             @Override public boolean onScroll(MotionEvent e,MotionEvent next,float x,float y){
                 if(multi||zoom.isInProgress()||retired||drag!=route())return true;
@@ -130,6 +156,8 @@ public final class TerminalPane extends View {
                 postInvalidateOnAnimation();return true;
             }
         });
+        // A quick second tap (e.g. after Cancel) is a new click, not a zoom gesture.
+        gestures.setOnDoubleTapListener(null);
     }
     public ScrollMode scrollMode(){return buffer.mode;}
     public int historyRows(){return buffer.vt.getScreen().getActiveTranscriptRows();}
@@ -160,6 +188,15 @@ public final class TerminalPane extends View {
             local(pos-lastFling);lastFling=pos;
         }
     }
+    private int column(MotionEvent e){return 1+(int)Math.floor(e.getX()/renderer.mFontWidth);}
+    private int row(MotionEvent e){
+        return 1+(int)Math.floor((e.getY()-renderer.mFontLineSpacingAndAscent)/renderer.mFontLineSpacing);
+    }
+    private String liveLine(int row,int col){
+        if(buffer.top!=0||buffer.mode==ScrollMode.LOCAL||row<1||row>buffer.rows()||col<1||col>buffer.cols())
+            return null;
+        return buffer.vt.getSelectedText(0,row-1,buffer.cols()-1,row-1);
+    }
     private void scroll(Route target,int steps,MotionEvent event){
         if(target==Route.HISTORY){local(steps);return;}
         // No momentum or repeated key injection after lifting a finger in a remote TUI.
@@ -168,8 +205,7 @@ public final class TerminalPane extends View {
             return;
         }
         int count=Math.min(Math.abs(steps),4);
-        int col=1+(int)(event.getX()/renderer.mFontWidth);
-        int row=1+(int)((event.getY()-renderer.mFontLineSpacingAndAscent)/renderer.mFontLineSpacing);
+        int col=column(event),row=row(event);
         int button=steps<0?TerminalEmulator.MOUSE_WHEELUP_BUTTON:TerminalEmulator.MOUSE_WHEELDOWN_BUTTON;
         for(int i=0;i<count;i++)buffer.vt.sendMouseEvent(button,col,row,true);
     }
@@ -206,12 +242,14 @@ public final class TerminalPane extends View {
         getContext().getSystemService(InputMethodManager.class).showSoftInput(this,0);
         return true;
     }
-    // GestureDetector routes a single tap through performClick, excluding pinch and scroll.
+    // Accessibility clicks open the keyboard. Only physical taps supply a remote cell.
     @android.annotation.SuppressLint("ClickableViewAccessibility")
     @Override public boolean onTouchEvent(MotionEvent e){
         if(retired)return false;
         if(e.getPointerCount()>1)multi=true;
-        zoom.onTouchEvent(e);gestures.onTouchEvent(e);return true;
+        zoom.onTouchEvent(e);gestures.onTouchEvent(e);
+        if(e.getActionMasked()==MotionEvent.ACTION_CANCEL||e.getActionMasked()==MotionEvent.ACTION_UP)tapLine=null;
+        return true;
     }
     @Override protected void onSizeChanged(int w,int h,int oldW,int oldH){fit();}
     private void fit(){
@@ -293,30 +331,99 @@ public final class TerminalPane extends View {
         return true;
     }
     private boolean retired;
+    private int imeGeneration;
     public void retire(){retired=true;fling.forceFinished(true);clearModifiers();}
     @Override public boolean onCheckIsTextEditor(){return true;}
     @Override public InputConnection onCreateInputConnection(EditorInfo out){
-        out.inputType=InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS|InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
-        out.imeOptions=EditorInfo.IME_ACTION_NONE|EditorInfo.IME_FLAG_NO_EXTRACT_UI|EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
-        return new BaseInputConnection(this,true){
-            @Override public boolean commitText(CharSequence text,int cursor){
-                if(retired)return false;
-                getEditable().clear();
-                type(text.toString().replace('\n','\r'));
+        // Visible-password and no-suggestions modes disable CJK candidate input on some IMEs.
+        out.inputType=InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_NORMAL;
+        out.initialSelStart=out.initialSelEnd=0;
+        out.imeOptions=EditorInfo.IME_ACTION_NONE|EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                |EditorInfo.IME_FLAG_NO_FULLSCREEN|EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+        return new TerminalInput(++imeGeneration);
+    }
+
+    /** Only the IME's pending composition is editable. The remote shell owns committed text. */
+    private final class TerminalInput extends BaseInputConnection {
+        private final int generation;
+        private boolean closed;
+        TerminalInput(int generation){super(TerminalPane.this,true);this.generation=generation;}
+        private boolean active(){return !retired&&!closed&&generation==imeGeneration;}
+        private void syncSelection(){
+            Editable text=getEditable();
+            if(!isAttachedToWindow())return;
+            getContext().getSystemService(InputMethodManager.class).updateSelection(TerminalPane.this,
+                    Selection.getSelectionStart(text),Selection.getSelectionEnd(text),
+                    getComposingSpanStart(text),getComposingSpanEnd(text));
+        }
+        @Override public boolean setComposingText(CharSequence text,int cursor){
+            if(!active())return false;
+            boolean accepted=super.setComposingText(text,cursor);
+            syncSelection();
+            return accepted;
+        }
+        @Override public boolean commitText(CharSequence text,int cursor){
+            if(!active())return false;
+            String value=text.toString();
+            Editable pending=getEditable();
+            removeComposingSpans(pending);
+            pending.clear();
+            Selection.setSelection(pending,0);
+            syncSelection();
+            type(value.replace("\r\n","\n").replace('\n','\r'));
+            return true;
+        }
+        @Override public boolean finishComposingText(){
+            if(!active())return false;
+            if(getEditable().length()!=0)return commitText(getEditable(),1);
+            return super.finishComposingText();
+        }
+        @Override public boolean deleteSurroundingText(int before,int after){
+            return delete(before,after,false);
+        }
+        @Override public boolean deleteSurroundingTextInCodePoints(int before,int after){
+            return delete(before,after,true);
+        }
+        private boolean delete(int before,int after,boolean codePoints){
+            if(!active()||before<0||after<0)return false;
+            Editable pending=getEditable();
+            if(pending.length()>0){
+                // BaseInputConnection protects the composing span from surrounding
+                // deletes. A terminal must never forward these to the shell.
+                int pos=Math.max(0,Selection.getSelectionEnd(pending));
+                int start=pos-Math.min(before,pos);
+                int end=pos+Math.min(after,pending.length()-pos);
+                if(codePoints){
+                    start=Character.offsetByCodePoints(pending,pos,-Math.min(before,Character.codePointCount(pending,0,pos)));
+                    end=Character.offsetByCodePoints(pending,pos,Math.min(after,Character.codePointCount(pending,pos,pending.length())));
+                }
+                pending.delete(start,end);
+                Selection.setSelection(pending,start);
+                syncSelection();
                 return true;
             }
-            @Override public boolean finishComposingText(){
-                if(getEditable().length()>0)commitText(getEditable().toString(),1);
-                return super.finishComposingText();
-            }
-            @Override public boolean deleteSurroundingText(int before,int after){
-                if(retired)return false;
-                if(getEditable().length()>0)return super.deleteSurroundingText(before,after);
-                for(int n=0;n<Math.min(64,before);n++)type("\177");
-                if(after>0)key(KeyEvent.KEYCODE_FORWARD_DEL,0);
+            for(int n=0;n<Math.min(64,before);n++)type("\177");
+            for(int n=0;n<Math.min(64,after);n++)key(KeyEvent.KEYCODE_FORWARD_DEL,0);
+            return true;
+        }
+        @Override public boolean sendKeyEvent(KeyEvent e){
+            if(!active())return false;
+            if(e.getAction()==KeyEvent.ACTION_MULTIPLE&&e.getKeyCode()==KeyEvent.KEYCODE_UNKNOWN
+                    &&e.getCharacters()!=null)return commitText(e.getCharacters(),1);
+            if(e.getKeyCode()==KeyEvent.KEYCODE_DEL&&getEditable().length()>0){
+                if(e.getAction()==KeyEvent.ACTION_DOWN)delete(1,0,true);
                 return true;
             }
-            @Override public boolean performEditorAction(int action){if(retired)return false;type("\r");return true;}
-        };
+            return super.sendKeyEvent(e);
+        }
+        @Override public boolean performEditorAction(int action){
+            if(!active())return false;
+            finishComposingText();type("\r");return true;
+        }
+        @Override public void closeConnection(){
+            closed=true;
+            getEditable().clear();
+            super.closeConnection();
+        }
     }
 }

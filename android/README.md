@@ -1,12 +1,36 @@
-# robotou Android · 0.4.2 原生预发布版
+# robotou Android · 0.4.3 原生预发布版
 
 Android 9 及以上。原生版使用 Android Views 和 Canvas，无需 WebView。手机通过 SSH 直接连接主机。默认使用 robotou 原生会话，不依赖 tmux。
 
-下载 [android-v0.4.2](https://github.com/12Tall/robotou/releases/tag/android-v0.4.2) 的 `robotou-android-0.4.2.apk`，安装后打开 **robotou Native**。
+下载 [android-v0.4.3](https://github.com/12Tall/robotou/releases/tag/android-v0.4.3) 的 `robotou-android-0.4.3.apk`，安装后打开 **robotou Native**。
 包名为 `io.github.robotou.ssh.nativeui`。旧版 WebView 客户端使用不同包名，可以同时安装。
 
-0.4.0 和 0.4.1 的长期签名预发布包可直接覆盖升级。首次升级到 0.4.2 需手动安装，之后可在应用内检查更新。
+使用长期签名的 0.4.0 至 0.4.2 预发布包可直接覆盖升级。0.4.2 支持在应用内检查更新，更早版本请手动下载安装。
 独立包名的 robotou Preview 可以与本版共存，两者不共享主机、会话或凭据。
+
+## 0.4.3 新功能
+
+| 操作 | 效果 |
+| --- | --- |
+| 会话「••• → 关闭会话并移除」或列表 Delete | 确认后结束指定远端会话，其他连接到同一会话的客户端也会断开。未保存的工作可能丢失。 |
+| 断开连接 | 保留 robotou 或 tmux 远端会话和本机记录，之后可以接回。 |
+| 离线会话「仅移除记录」 | 只删除本机快捷方式，不向主机发送关闭命令。 |
+| 远端程序支持鼠标 | 直接轻点按钮，发送对应位置的鼠标按下和释放。滑动、长按、取消触摸和本地回看不会触发点击。 |
+| 纯文本选项 | 点带编号或快捷键的选项，例如 `1. Allow`、`Yes (y)`、`[Y/n]`，核对提示后发送一个键。不会自动回车。 |
+| 中文输入 | 按 ⌨ 调出输入法，拼音选词后发送。需要键盘操作的程序仍可用方向键、Enter、Tab 和 Ctrl。 |
+| SSH 密码、私钥口令 | 默认使用系统密码键盘。需要中文时，可在弹窗勾选「允许中文输入」，请只使用可信输入法。 |
+| 远端命令等待密码 | 先确认程序已关闭回显。用「终端密码」或「密码」热键输入，点发送后自行按 Enter。应用不保存此密码，无法控制远端回显。 |
+
+关闭操作使用 robotou 的单会话命令或 tmux 的精确会话名。离线时会要求登录，已有凭据可复用。关闭失败会保留本机记录。
+普通 SSH 关闭的是当前 SSH 终端，不会清理已独立运行的后台任务。没有明确快捷键且不支持鼠标的界面请使用键盘操作。
+
+### Android 0.4.3
+
+- **Shut down and remove** ends the named robotou or tmux session after confirmation. All its clients disconnect. Detached sessions require authentication.
+- **Disconnect** keeps a persistent session running. **Remove record only** forgets a local shortcut. Closing plain SSH may leave detached jobs running.
+- Tap a remote mouse-enabled button to click. For numbered or labeled shortcuts, confirm the displayed key. Plain text without shortcuts still needs the keyboard.
+- Use ⌨ for direct CLI typing and Chinese IME composition. Enable Chinese in password prompts only with a trusted keyboard.
+- **Terminal password** sends masked input without Enter or saving. Check that the remote program has disabled echo before sending.
 
 ## 0.4.2 新功能
 

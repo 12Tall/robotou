@@ -41,10 +41,14 @@ public class DeviceLoopTest {
                 #!/bin/sh
                 echo "test session $$"
                 echo "$$" > "$HOME/pid"
-                while read -r line; do
+                # util-linux script injects a Ctrl-D when the SSH pipe closes.
+                # Keep the fixture shell alive across that single synthetic EOF.
+                while read -r line || read -r line; do
                     case "$line" in
                         run) echo started; echo "$$" >> "$HOME/started"; sleep 7
                              echo "$$" > "$HOME/finished"; echo "finished $$";;
+                        masked) stty -echo; printf 'test hidden input'; read -r answer; stty echo
+                                if [ "$answer" = '中文42!' ]; then echo 'hidden input ok'; else echo 'unexpected input'; fi;;
                         check) echo "$$" > "$HOME/verified"; echo "connected $$";;
                         stream) n=0
                             while [ "$n" -lt 120 ]; do
@@ -81,15 +85,20 @@ public class DeviceLoopTest {
                 return Files.readAllLines(authorized).contains(entry+" robotou-android");
             }catch(IOException missing){return false;}
         });
+        AtomicInteger shutdowns=new AtomicInteger();
         AtomicInteger attaches=new AtomicInteger(),deployments=new AtomicInteger();
         server.setCommandFactory((channel,command)->{
             var match=java.util.regex.Pattern.compile("server attach '(robotou-phone-[a-f0-9]{32})'").matcher(command);
             boolean pty=match.find() && (command.equals(RobotouServer.attach(match.group(1),false)) ||
                 command.equals(RobotouServer.attach(match.group(1),true)));
+            var ending=java.util.regex.Pattern.compile("server kill '(robotou-phone-([a-f0-9]{32}))'").matcher(command);
+            boolean kill=ending.find()&&command.equals(new SessionShutdown("robotou",ending.group(2),ending.group(1)).command());
+            if(kill&&shutdowns.incrementAndGet()==1&&keyLogin)
+                return new ProcessShellFactory("/bin/false","/bin/false").createShell(channel);
             boolean install=keyLogin && command.equals(DeviceIdentity.INSTALL);
             if(install)installed.incrementAndGet();
             if(command.equals(RobotouServer.install("x86_64")))deployments.incrementAndGet();
-            if(!pty && !install && !command.equals(HostInfo.REPORT) && !command.equals(RobotouServer.PROBE) && !command.equals(RobotouServer.LIST)
+            if(!pty && !kill && !install && !command.equals(HostInfo.REPORT) && !command.equals(RobotouServer.PROBE) && !command.equals(RobotouServer.LIST)
                     && !command.equals(RobotouServer.install("x86_64")))throw new IOException("Unexpected command");
             List<String> args=new ArrayList<>(List.of("/usr/bin/env","-i","HOME="+home,
                 "ROBOTOU_SERVER_DIR="+home+"/run","TERM=xterm-256color","SHELL=/bin/sh","PATH=/usr/bin:/bin"));
@@ -108,13 +117,20 @@ public class DeviceLoopTest {
             // A full-screen conversation that has no local scrollback. Only the
             // expected SGR wheel-up report can reveal the earlier message.
             second.setShellFactory(new ProcessShellFactory("/bin/bash","/bin/bash","-c","""
-                printf '\\033[?1049h\\033[?1000h\\033[?1006hLatest message'
+                printf '\\033[?1049h\\033[?1000h\\033[?1006h\\033[H[Allow]'
+                IFS= read -r -d M press || exit 10
+                IFS= read -r -d m release || exit 11
+                [[ "$press" == $'\\033[<0;2;1' && "$press" == "$release" ]] || exit 12
+                printf '\\033[HLatest message'
                 IFS= read -r -d M wheel || exit 1
                 [[ "$wheel" == $'\\033[<64;'* ]] || exit 2
                 printf '\\033[?1000l\\033[?1006l\\033[2J\\033[HEarlier message'
                 IFS= read -r -d '~' page || exit 3
                 [[ "$page" == $'\\033[6' ]] || exit 4
-                printf '\\033[?1049lother session [Y/n] '
+                printf '\\033[?1049l\\033[H1. Allow once'
+                IFS= read -r -n 1 digit || exit 13
+                [[ "$digit" == 1 ]] || exit 14
+                printf '\\033[Hother session [Y/n] '
                 dd bs=1 count=1 of=/dev/null 2>/dev/null
                 exit 0
                 """));
@@ -160,6 +176,15 @@ public class DeviceLoopTest {
                 assertEquals(1,passwordLogins.get());
                 assertEquals(1,Files.readAllLines(authorized).size());
                 assertEquals("rw-------",java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(authorized)));
+            }
+            assertEquals(automatic?0:keyLogin?2:1,shutdowns.get());
+            if(!automatic){
+                ProcessBuilder list=new ProcessBuilder(dir.resolve(".robotou/bin/robotou").toString(),"server","list");
+                list.environment().put("HOME",home);list.environment().put("ROBOTOU_SERVER_DIR",home+"/run");
+                Process live=list.start();
+                assertTrue(live.waitFor(5,TimeUnit.SECONDS));
+                assertEquals(0,live.exitValue());
+                assertEquals("",new String(live.getInputStream().readAllBytes(),java.nio.charset.StandardCharsets.UTF_8).trim());
             }
             assertEquals(1,deployments.get());
             assertEquals(automatic?3:2,attaches.get());

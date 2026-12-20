@@ -22,4 +22,6 @@
     <string name="reopen">Reopen hosts</string>
     <string name="save_password">Encrypt and save this password on this device for future logins and automatic resume</string>
     <string name="save_key">Encrypt and save a copy of this key and passphrase on this device for future logins and automatic resume</string>
+    <string name="password_ime">Enable Chinese input with a trusted keyboard (text stays masked)</string>
+    <string name="terminal_password">Terminal password</string>
 </resources>

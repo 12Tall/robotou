@@ -64,6 +64,13 @@ public final class NativeSmoke extends Instrumentation {
                     if(remember.isChecked())throw new AssertionError();
                     if(automatic)remember.setChecked(true);
                 }
+                boolean enabled=false;
+                for(View item:views())if(item instanceof CheckBox cb&&activity.getString(R.string.password_ime).contentEquals(cb.getText())){
+                    if(!cb.isChecked())cb.performClick();
+                    enabled=true;
+                }
+                if(!enabled||!(f.getTransformationMethod() instanceof android.text.method.PasswordTransformationMethod)
+                    ||(f.getInputType()&android.text.InputType.TYPE_MASK_VARIATION)!=0)throw new AssertionError("masked IME");
                 f.setText(params.getString("testValue"));return accept();
             }
             return false;
@@ -129,6 +136,23 @@ public final class NativeSmoke extends Instrumentation {
         }
         if(!sent.toString().equals("Ab!>\033[Z\033[1;6D\003\033[C\033[C")||taps[0]!=1||pane.ctrl()||pane.shift())
             throw new AssertionError("modifiers");
+        sent.setLength(0);
+        android.view.inputmethod.EditorInfo info=new android.view.inputmethod.EditorInfo();
+        android.view.inputmethod.InputConnection ime=pane.onCreateInputConnection(info);
+        if(info.inputType!=android.text.InputType.TYPE_CLASS_TEXT||info.initialSelStart!=0)
+            throw new AssertionError("IME flags");
+        ime.setComposingText("ni",1);
+        ime.setComposingText("nihaoo",1);
+        ime.deleteSurroundingText(1,0);
+        if(sent.length()!=0||!"nihao".contentEquals(ime.getTextBeforeCursor(10,0)))
+            throw new AssertionError("preedit");
+        ime.commitText("你好",1);ime.finishComposingText();
+        ime.setComposingText("中文",1);ime.finishComposingText();
+        ime.commitText(" UTF-8",1);
+        if(!"你好中文 UTF-8".contentEquals(sent))throw new AssertionError("Chinese commit");
+        ime.setComposingText("cancel",1);ime.setComposingText("",1);ime.finishComposingText();
+        pane.onCreateInputConnection(info);
+        if(ime.commitText("stale",1)||!"你好中文 UTF-8".contentEquals(sent))throw new AssertionError("IME restart");
     }
     private void captureTerminal() throws Exception {
         waitForIdleSync();
@@ -183,6 +207,15 @@ public final class NativeSmoke extends Instrumentation {
     private boolean cancelDialog(){
         for(View v:views())if(v.getId()==android.R.id.button2)return v.isEnabled()&&v.performClick();
         return false;
+    }
+    private void tapCell(TerminalPane pane,int col,int row,boolean cancel){
+        long start=android.os.SystemClock.uptimeMillis();
+        float x=(col-0.5f)*pane.getWidth()/activity.current.buffer.cols();
+        float y=(row-0.35f)*pane.getHeight()/activity.current.buffer.rows();
+        for(int action:new int[]{MotionEvent.ACTION_DOWN,cancel?MotionEvent.ACTION_CANCEL:MotionEvent.ACTION_UP}){
+            MotionEvent e=MotionEvent.obtain(start,start+action*30,action,x,y,0);
+            pane.dispatchTouchEvent(e);e.recycle();
+        }
     }
     private void swipe(TerminalPane pane,float distance){
         long start=android.os.SystemClock.uptimeMillis();
@@ -239,12 +272,24 @@ public final class NativeSmoke extends Instrumentation {
         });
         password();
         until(()->click(activity.getString(R.string.trust)));
+        stage("remote mouse button");
+        until(()->contains("[Allow]")&&activity.pane.getHeight()>0);
+        runOnMainSync(()->{tapCell(activity.pane,2,1,true);tapCell(activity.pane,2,1,false);});
         stage("remote wheel");
         until(()->contains("Latest message")&&activity.pane.getHeight()>0);
         runOnMainSync(()->swipe(activity.pane,70));
         until(()->contains("Earlier message"));
         stage("remote page");
         runOnMainSync(()->swipe(activity.pane,-245));
+        stage("keyboard-only choice");
+        until(()->contains("1. Allow once"));
+        runOnMainSync(()->tapCell(activity.pane,5,1,false));until(this::cancelDialog);
+        stage("tap choice after cancel");
+        waitForIdleSync();
+        until(()->activity.hasWindowFocus()&&contains("1. Allow once"));
+        runOnMainSync(()->tapCell(activity.pane,5,1,false));
+        until(this::accept);
+        stage("verify selected digit");
         until(()->contains("other session")&&activity.current.signal==TerminalSignals.Signal.ATTENTION);
         NativeActivity.Tab other=activity.current;
         stage("switch between live sessions");
@@ -270,6 +315,25 @@ public final class NativeSmoke extends Instrumentation {
         until(()->other.signal==TerminalSignals.Signal.DONE);
         runOnMainSync(()->activity.open(first));
         until(()->activity.current==first&&first.state.equals("online"));
+    }
+    private void passwordPrompt() throws Exception {
+        stage("masked password input");
+        runOnMainSync(()->activity.pane.type("masked\r"));
+        until(()->contains("test hidden input"));
+        until(()->click("•••"));until(()->item(activity.getString(R.string.terminal_password)));
+        until(()->{
+            for(View v:views())if(v instanceof EditText f&&activity.getString(R.string.terminal_password).contentEquals(f.getHint())){
+                if(!(f.getTransformationMethod() instanceof android.text.method.PasswordTransformationMethod))
+                    throw new AssertionError("visible password");
+                for(View view:views())if(view instanceof CheckBox cb&&activity.getString(R.string.password_ime).contentEquals(cb.getText()))
+                    cb.performClick();
+                f.setText("中文42");return accept();
+            }
+            return false;
+        });
+        runOnMainSync(()->activity.pane.type("!\r"));
+        until(()->contains("hidden input ok"));
+        if(contains("中文42"))throw new AssertionError("password echoed");
     }
     private void features() throws Exception {
         stage("rename");
@@ -356,6 +420,30 @@ public final class NativeSmoke extends Instrumentation {
             throw new AssertionError();
         if(Updates.verified(activity.getPackageManager(),activity.getPackageName(),
             new java.io.File(activity.getApplicationInfo().sourceDir),BuildConfig.VERSION_NAME))throw new AssertionError("same build");
+    }
+    private boolean recorded(NativeActivity.Tab tab){
+        return activity.getSharedPreferences("library",0).getString("data","").contains(tab.id);
+    }
+    private boolean menuFor(NativeActivity.Tab tab){
+        if(activity.current==tab)return click("•••");
+        for(View view:views())if(view.getTag()==tab)return view.performLongClick();
+        return false;
+    }
+    private void endSession(NativeActivity.Tab tab,boolean online) throws Exception {
+        String end=activity.t("关闭会话并移除","Shut down and remove");
+        if(!online)runOnMainSync(()->activity.detach(tab));
+        stage("cancel shutdown");
+        until(()->menuFor(tab));until(()->item(end));until(this::cancelDialog);
+        if(!recorded(tab))throw new AssertionError("removed on cancel");
+        if(online){
+            stage("failed shutdown retains live session");
+            until(()->menuFor(tab));until(()->item(end));until(this::accept);
+            until(()->tab.ending==null&&"online".equals(tab.state)&&recorded(tab));
+        }
+        stage(online?"end online":"end detached");
+        until(()->menuFor(tab));until(()->item(end));until(this::accept);
+        if(!online)password();
+        until(()->activity.current==null&&!recorded(tab));
     }
     private void keyLogin(String profile) throws Exception {
         for(int attempt=0;attempt<4;attempt++){
@@ -465,6 +553,7 @@ public final class NativeSmoke extends Instrumentation {
                     stage("keyboard");
                     captureTerminal();
                     runOnMainSync(this::keyboardTest);
+                    passwordPrompt();
                     features();
                     switching();
                     keyLogin(profile);
@@ -509,7 +598,8 @@ public final class NativeSmoke extends Instrumentation {
                 until(()->contains("connected"));
                 result.putString("session","offline output and input verified");
                 NativeActivity.Tab tab=activity.current;
-                runOnMainSync(()->activity.detach(tab));
+                if(!automatic)endSession(tab,keyLogin);
+                else runOnMainSync(()->activity.detach(tab));
                 if(automatic){
                     stage("remove saved credential");
                     runOnMainSync(()->activity.clearCredentials(tab.host));

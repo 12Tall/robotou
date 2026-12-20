@@ -9,12 +9,8 @@ import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.text.InputType;
-import android.view.View;
-import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.CheckBox;
-import android.widget.LinearLayout;
 import android.widget.Toast;
 
 import org.json.JSONException;
@@ -37,6 +33,9 @@ abstract class SshActivity extends Activity {
     protected CredentialStore credentials;
 
     protected void pinForgotten(String endpoint) {}
+
+    // Native UI only. Do not accept destructive operations in WebView messages.
+    protected SessionShutdown pendingShutdown(String id) { return null; }
 
     private JSONObject choosing;
     private ClipboardManager clipboard;
@@ -149,31 +148,21 @@ abstract class SshActivity extends Activity {
     }
 
     private void password(JSONObject m, Uri selected) {
-        EditText field = new EditText(this);
-        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
-        field.setSingleLine();
-        field.setHint(selected == null ? R.string.password : R.string.passphrase);
+        PasswordInput layout=new PasswordInput(this,selected==null?R.string.password:R.string.passphrase);
+        EditText field=layout.field;
         String id = m.optString("id");
         String title = m.optString("user") + "@" + m.optString("host") + ":" + m.optInt("port");
         CheckBox remember = new CheckBox(this);
         remember.setText(selected == null ? R.string.save_password : R.string.save_key);
-        LinearLayout layout=new LinearLayout(this);
-        layout.setOrientation(LinearLayout.VERTICAL);
-        layout.addView(field);
         if (credentials != null) layout.addView(remember);
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle(title).setView(layout)
                 .setOnCancelListener(d -> post("state", id, "cancelled"))
                 .setNegativeButton(android.R.string.cancel, (d, w) -> d.cancel())
                 .setPositiveButton(R.string.connect, (d, w) -> {
-                    byte[] secret = field.getText().toString().getBytes(StandardCharsets.UTF_8);
-                    field.getText().clear();
+                    byte[] secret=layout.take();
                     connect(m, selected, secret, remember.isChecked());
                 }).create();
-        dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-        dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
-        field.requestFocus();
-        dialog.show();
+        layout.show(dialog);
         field.setOnEditorActionListener((v, action, e) -> {
             if (dialog.isShowing()) dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
             return true;
@@ -198,6 +187,7 @@ abstract class SshActivity extends Activity {
     private void connect(JSONObject m, Uri selected, byte[] supplied, boolean remember) {
         String id = m.optString("id");
         String profile = m.optString("profile");
+        SessionShutdown shutdown=pendingShutdown(id);
         boolean stored = supplied==null;
         long version = credentials==null ? 0 : credentials.revision(profile);
         // Only native profiles can opt in. WebView messages always require confirmation.
@@ -294,7 +284,7 @@ abstract class SshActivity extends Activity {
                     if (tabs.get(id) != connection) return;
                     if (!value.equals("connecting") && !value.equals("opening")
                             && !value.equals("online") && !value.equals("installing")) tabs.remove(id);
-                    if (value.equals("online") && remember) {
+                    if ((value.equals("online") || value.equals("ended")) && remember) {
                         if (saveFailed || pending==null || !credentials.publish(profile,version,pending))
                             post("saveFailed",id,"");
                         pending=null;
@@ -344,7 +334,7 @@ abstract class SshActivity extends Activity {
                 }
                 String mode = m.optString("mode");
                 ssh.run(secret, key, mode.equals("plain") ? null : id, m.optBoolean("resume"),
-                        mode.equals("robotou") ? listener : null, m.optString("remote"));
+                        mode.equals("robotou") ? listener : null, m.optString("remote"),shutdown);
             } catch (IOException | SecurityException bad) {
                 listener.state("invalidKey");
                 ssh.close();

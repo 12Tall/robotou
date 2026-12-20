@@ -100,6 +100,11 @@ final class SshConnection implements AutoCloseable {
 
     void run(byte[] secret, byte[] key, String persistentId, boolean resume,
              RobotouServer.Dialogs dialogs, String previous) {
+        run(secret,key,persistentId,resume,dialogs,previous,null);
+    }
+
+    void run(byte[] secret, byte[] key, String persistentId, boolean resume,
+             RobotouServer.Dialogs dialogs, String previous, SessionShutdown shutdown) {
         JSch client = new JSch();
         String end = "offline";
         try {
@@ -123,6 +128,13 @@ final class SshConnection implements AutoCloseable {
             Arrays.fill(secret, (byte) 0);
             if (key != null) Arrays.fill(key, (byte) 0);
             if (stopped) return;
+            if (shutdown != null) {
+                // Authenticate a detached session for a control-only request. Never
+                // start a PTY, install software or create a missing session here.
+                shutdown.execute(s);
+                end = "ended";
+                return;
+            }
             Channel ch;
             if (persistentId == null) {
                 ChannelShell shell = (ChannelShell) s.openChannel("shell");
@@ -178,10 +190,22 @@ final class SshConnection implements AutoCloseable {
         } finally {
             Arrays.fill(secret, (byte) 0);
             if (key != null) Arrays.fill(key, (byte) 0);
-            if (!stopped) events.state(end);
-            close();
+            // A successful kill can close the PTY before its separate exec
+            // channel has finished checking the server response.
+            synchronized (this) {
+                if (!stopped) events.state(end);
+                close();
+            }
             try { client.removeAllIdentity(); } catch (JSchException ignored) {}
         }
+    }
+
+    synchronized void endSession(SessionShutdown target) throws Exception {
+        Session current = onlineSession();
+        if (current == null) throw new java.io.IOException("disconnected");
+        target.execute(current);
+        if (!stopped) events.state("ended");
+        close();
     }
 
     boolean trustedBy(java.util.function.Function<String,String> pin) {
@@ -218,8 +242,15 @@ final class SshConnection implements AutoCloseable {
         if (input != null) enqueue(this::setSize);
     }
 
-    void send(byte[] bytes) {
-        if (input == null || stopped) return;
+    void send(byte[] bytes) { send(bytes,false); }
+
+    void sendPassword(byte[] bytes) { send(bytes,true); }
+
+    private void send(byte[] bytes, boolean sensitive) {
+        if (input == null || stopped) {
+            if(sensitive) Arrays.fill(bytes,(byte)0);
+            return;
+        }
         enqueue(() -> {
             try {
                 input.write(bytes);
@@ -227,6 +258,8 @@ final class SshConnection implements AutoCloseable {
             } catch (java.io.IOException failed) {
                 if (!stopped) events.state("offline");
                 close();
+            } finally {
+                if(sensitive) Arrays.fill(bytes,(byte)0);
             }
         });
     }

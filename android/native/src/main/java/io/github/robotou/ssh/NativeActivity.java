@@ -34,12 +34,13 @@ public final class NativeActivity extends SshActivity {
         TerminalSignals signals=new TerminalSignals();
         Signal signal=Signal.NONE;
         int attempts;
-        long since;
+        long since,outputSerial;
         Runnable timer;
         boolean waiting(){return "waiting".equals(state);}
+        SessionShutdown ending;
         TerminalPane.Buffer buffer;
         Tab(JSONObject h,String id,String mode){host=h;this.id=id;this.mode=mode;}
-        boolean active(){return switch(state){case "waiting","connecting","installing","opening","online" -> true;default -> false;};}
+        boolean active(){return switch(state){case "waiting","connecting","installing","opening","online","ending" -> true;default -> false;};}
         boolean persistent(){return !mode.equals("plain");}
         String label(){return !alias.isEmpty()?alias:title(host)+"  ·  "+(remote.isEmpty()?id.substring(27):remote.startsWith("robotou-phone-")?remote.substring(remote.length()-5):remote);}
     }
@@ -486,6 +487,7 @@ public final class NativeActivity extends SshActivity {
 
     private String stateLabel(Tab s){
         return switch(s.state){
+            case "ending" -> t("正在关闭远端会话…","Shutting down remote session…");
             case "waiting" -> t("等待自动接回 ","Waiting to resume ")+(s.attempts+1)+"/5";
             case "exhausted" -> t("自动重试已停止","Automatic retries stopped");
             case "unlock" -> t("请在主机菜单清除凭据后重新登录","Clear credentials in the host menu and sign in");
@@ -520,6 +522,20 @@ public final class NativeActivity extends SshActivity {
             public void paste(){if(current==s)requestPaste(s);}
             public void submit(String line){
                 if(s.signals.command(line))signal(s,Signal.RUNNING);
+            }
+            public void choice(String line,String key){
+                SshConnection ssh=connection(s.id);
+                if(!matches(s,ssh))return;
+                long serial=s.outputSerial;
+                String caption=t("发送按键 ","Send key ")+key+"?";
+                ask(caption,address(s.host)+"\n\n"+line.trim()+"\n\n"+
+                    t("只发送此键，不回车。程序可能立即执行该选择。",
+                            "Sends this key without Enter. The program may act immediately."),()->{
+                    if(serial!=s.outputSerial||!matches(s,ssh)){
+                        toast(t("终端已变化，未发送","Terminal changed. Nothing sent."));return;
+                    }
+                    pane.clearModifiers();pane.type(key);
+                });
             }
             public void bell(){signal(s,Signal.ATTENTION);}
             public void interaction(){if(s.signal!=Signal.RUNNING)signal(s,Signal.NONE);}
@@ -558,6 +574,7 @@ public final class NativeActivity extends SshActivity {
                 "resume",s.resuming,"cols",s.buffer.cols(),"rows",s.buffer.rows()));
     }
     void open(Tab s){
+        if(s.ending!=null){toast(stateLabel(s));return;}
         if(current==s&&s.active())return;
         if(current!=null&&current!=s)leave();
         else retirePane();
@@ -607,6 +624,9 @@ public final class NativeActivity extends SshActivity {
             b.setMinWidth(0);b.setMinimumWidth(0);b.setTextColor(INK);
             expand(digits,b);
         }
+        Button ime=button("⌨",()->pane.performClick());
+        ime.setContentDescription(t("打开键盘","Open keyboard"));
+        ime.setTextSize(17);ime.setPadding(0,0,0,0);digits.addView(ime,dp(40),dp(48));
         page.addView(digits);
         HorizontalScrollView scroll=new HorizontalScrollView(this);
         int pos=0;
@@ -624,11 +644,13 @@ public final class NativeActivity extends SshActivity {
                 }
                 case "Esc" -> button(key,()->pane.key(KeyEvent.KEYCODE_ESCAPE,0));
                 case "Tab" -> button(key,()->pane.key(KeyEvent.KEYCODE_TAB,0));
+                case "Enter" -> button(key,()->pane.key(KeyEvent.KEYCODE_ENTER,0));
                 case "PgUp" -> button(key,()->pane.key(KeyEvent.KEYCODE_PAGE_UP,0));
                 case "PgDn" -> button(key,()->pane.key(KeyEvent.KEYCODE_PAGE_DOWN,0));
                 case "^C" -> button(key,()->pane.type("\003"));
                 case "Paste" -> button(KeyOrder.label(this,key),()->{pane.clearModifiers();requestPaste(s);});
                 case "Copy" -> button(KeyOrder.label(this,key),()->{pane.clearModifiers();copyText(s);});
+                case "Password" -> button(KeyOrder.label(this,key),()->terminalPassword(s));
                 case "Files" -> button(KeyOrder.label(this,key),()->files(s,null));
                 default -> character(key);
             };
@@ -772,28 +794,132 @@ public final class NativeActivity extends SshActivity {
             .setPositiveButton(t("本地最新","Latest local"),(d,w)->{if(pane==view)view.jump(false);})
             .show();
     }
+    private void terminalPassword(Tab s){
+        if(current!=s)open(s);
+        SshConnection ssh=connection(s.id);
+        if(!matches(s,ssh)){toast(t("请先连接主机","Connect first"));return;}
+        pane.clearModifiers();
+        long serial=s.outputSerial;
+        PasswordInput input=new PasswordInput(this,R.string.terminal_password);
+        TextView note=text(t("请先确认远端正等待密码且未开启回显。仅发送密码，不自动回车，不保存。",
+                "Check the remote prompt and that echo is off. Sends only the password, without Enter or saving."),14,MUTE);
+        note.setMaxLines(6);input.addView(note,0);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(getString(R.string.terminal_password)+" · "+s.label())
+                .setMessage(address(s.host)).setView(input).setNegativeButton(android.R.string.cancel,null)
+                .setPositiveButton(t("发送密码","Send password"),null).create();
+        input.show(dialog);
+        Button send=dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        send.setOnClickListener(v->{
+            if(!dialog.isShowing()||!send.isEnabled())return;
+            CharSequence value=input.field.getText();
+            if(value.length()==0||value.length()>4096||value.chars().anyMatch(Character::isISOControl)){
+                input.field.setError(t("请输入单行密码","Enter a single-line password"));return;
+            }
+            send.setEnabled(false);
+            if(serial==s.outputSerial&&matches(s,ssh)){
+                signal(s,Signal.NONE);
+                ssh.sendPassword(input.take());
+            }
+            else toast(t("终端已变化，未发送密码","Terminal changed. Password not sent."));
+            dialog.dismiss();
+        });
+    }
+    private String endLabel(){return t("关闭会话并移除","Shut down and remove");}
+    private String remoteName(Tab s){return s.mode.equals("tmux")?"robotou-"+s.id:s.remote;}
+    private void forgetRecord(Tab s){
+        ask(t("仅移除记录","Remove record only"),s.label()+"\n"+address(s.host)+"\n"+
+                t("只移除手机记录。远端会话和任务将继续运行。","Remove the phone shortcut. The remote session and tasks keep running."),()->{
+            if(s.active())return;
+            records.remove(s);s.buffer=null;save();if(current==s)home();else render();
+        });
+    }
+    private void confirmEnd(Tab s){
+        if(s.ending!=null||!records.contains(s))return;
+        String state=s.state,name=remoteName(s);
+        boolean live=state.equals("online");
+        if(s.active()&&!live&&!s.waiting()){
+            toast(t("请等待连接完成，或先断开连接","Wait for connection or disconnect first"));return;
+        }
+        if(!live&&(!s.started||!s.persistent())){forgetRecord(s);return;}
+        SshConnection ssh=connection(s.id);
+        String effect=s.persistent()?t("将结束此远端会话及其前台任务，并移除手机记录。其他连接到该会话的设备也会断开，未保存的内容可能丢失。",
+                "End this remote session and its foreground tasks, then remove the phone record. Other clients of this session will disconnect. Unsaved work may be lost.")
+            :t("关闭此 SSH 终端并移除记录。独立后台任务可能继续运行。",
+                "Close this SSH terminal and remove its record. Detached jobs may keep running.");
+        String identity=s.label()+"\n"+address(s.host)+"\n"+s.mode+"  "+name;
+        if(!live)effect+="\n"+t("将登录主机执行关闭，不会新建终端。","Sign in to shut it down without opening a new terminal.");
+        AlertDialog prompt=new AlertDialog.Builder(this).setTitle(endLabel()).setMessage(identity+"\n\n"+effect)
+            .setNegativeButton(android.R.string.cancel,null).setPositiveButton(endLabel(),null).show();
+        Button confirm=prompt.getButton(AlertDialog.BUTTON_POSITIVE);
+        confirm.setOnClickListener(v->{
+            if(!prompt.isShowing()||!confirm.isEnabled())return;
+            confirm.setEnabled(false);prompt.dismiss();
+            if(!records.contains(s)||!s.state.equals(state)||!remoteName(s).equals(name)
+                    ||s.ending!=null||connection(s.id)!=ssh||(live&&!trusted(ssh))){
+                toast(t("会话已变化，请重新核对","Session changed. Check it again."));return;
+            }
+            if(!s.persistent()){detach(s);return;}
+            SessionShutdown target;
+            try{target=new SessionShutdown(s.mode,s.id,s.remote);}
+            catch(IllegalArgumentException invalid){toast(t("远端会话名无效","Invalid remote session name"));return;}
+            cancelTimer(s);s.automatic=false;s.ending=target;s.state="ending";update();
+            if(!live){
+                action(json("action","open","id",s.id,"profile",s.host.optString("id"),
+                        "host",s.host.optString("host"),"port",s.host.optInt("port"),
+                        "user",s.host.optString("user"),"key",s.host.optBoolean("key"),
+                        "mode",s.mode,"remote",s.remote,"resume",true,"autoInstall",false));
+                return;
+            }
+            new Thread(()->{
+                try{ssh.endSession(target);}
+                catch(Exception failed){
+                    runOnUiThread(()->{
+                        if(!isDestroyed()&&s.ending==target&&connection(s.id)==ssh)
+                            endFailed(s,trusted(ssh)?"online":"offline");
+                    });
+                }
+            },"end-session").start();
+        });
+    }
+    @Override protected SessionShutdown pendingShutdown(String id){
+        Tab s=find(id);return s==null?null:s.ending;
+    }
+    private void endFailed(Tab s,String state){
+        s.ending=null;s.state=state;update();
+        if(!state.equals("cancelled"))
+            toast(t("未能确认远端关闭，已保留记录","Shutdown unconfirmed. Record kept."));
+    }
+    private void finishEnd(Tab s){
+        cancelTimer(s);s.ending=null;s.state="offline";s.buffer=null;
+        records.remove(s);save();
+        if(current==s)home();else update();
+        toast(t("远端会话已关闭并移除","Remote session shut down and removed"));
+    }
     private void sessionMenu(Tab s){
-        String name=s.remote.isEmpty()&&s.mode.equals("tmux")?"robotou-"+s.id:s.remote;
+        if(s.ending!=null){toast(stateLabel(s));return;}
+        String name=remoteName(s);
         String info=address(s.host)+(name.isEmpty()?"":"\n"+name);
-        String rename=t("重命名会话","Rename session");
-        if(s.active()){
+        String rename=t("重命名会话","Rename session"),help=t("帮助","Help");
+        if(s.active()&&!s.waiting()){
             String detach=t("断开连接","Disconnect");
             Runnable disconnect=()->ask(detach,
                 s.persistent()?t("远端会话继续运行。","The remote session will keep running."):t("普通 SSH 任务可能结束。","Plain SSH tasks may stop."),
                 ()->detach(s));
-            String open=t("打开","Open"),help=t("帮助","Help");
+            String open=t("打开","Open");
             if("online".equals(s.state))
                 menu(info,new String[]{open,rename,t("对话滚动","Conversation scrolling"),t("远程文件","Remote files"),t("主机信息","Host info"),
-                    t("热键排序","Arrange keys"),copyIdLabel(),detach,help},()->open(s),()->rename(s),()->scrolling(s),()->files(s,null),
-                    ()->hostInfo(s),this::arrange,()->confirmDeviceKey(s),disconnect,this::help);
+                    t("热键排序","Arrange keys"),getString(R.string.terminal_password),copyIdLabel(),detach,endLabel(),help},()->open(s),()->rename(s),()->scrolling(s),()->files(s,null),
+                    ()->hostInfo(s),this::arrange,()->terminalPassword(s),()->confirmDeviceKey(s),disconnect,()->confirmEnd(s),this::help);
             else menu(info,new String[]{open,rename,detach,help},()->open(s),()->rename(s),disconnect,this::help);
+        }else if(s.waiting()){
+            menu(info,new String[]{t("停止重试","Stop retrying"),rename,endLabel(),help},
+                    ()->stopRetry(s),()->rename(s),()->confirmEnd(s),this::help);
         }else{
-            String forget=t("移除记录","Remove record");
-            menu(info,new String[]{t("连接","Connect"),rename,forget,t("帮助","Help")},()->open(s),()->rename(s),()->ask(forget,
-                t("仅移除手机记录，不关闭远端终端。","Only the local record will be removed.")+"\n"+name,()->{
-                    if(s.active())return;
-                    records.remove(s);s.buffer=null;save();if(current==s)home();else render();
-                }),this::help);
+            String forget=t("仅移除记录","Remove record only"),connect=t("连接","Connect");
+            if(s.started&&s.persistent())
+                menu(info,new String[]{connect,rename,endLabel(),forget,help},
+                    ()->open(s),()->rename(s),()->confirmEnd(s),()->forgetRecord(s),this::help);
+            else menu(info,new String[]{connect,rename,forget,help},()->open(s),()->rename(s),()->forgetRecord(s),this::help);
         }
     }
     void detach(Tab s){
@@ -827,6 +953,7 @@ public final class NativeActivity extends SshActivity {
         Tab s=find(id);
         try{
             if(s!=null&&s.buffer!=null){
+                s.outputSerial++;
                 s.buffer.append(data);
                 Signal next=s.signals.read(data);
                 if(next!=Signal.NONE)signal(s,next);
@@ -841,6 +968,11 @@ public final class NativeActivity extends SshActivity {
         switch(event){
             case "state" -> {
                 if(s==null)return;
+                if(s.ending!=null){
+                    if(value.equals("ended"))finishEnd(s);
+                    else if(!value.equals("connecting"))endFailed(s,value);
+                    return;
+                }
                 onConnectionState(s,value);
                 if(s==current&&!value.equals("online")&&browser!=null)browser.close();
                 if(value.equals("opening")||value.equals("online")){
@@ -870,8 +1002,8 @@ public final class NativeActivity extends SshActivity {
         }
     }
     private void help(){
-        String body=t("主机页：n 新建，Enter 打开，Ctrl+F / Alt+N 搜索，F2 编辑，Delete 删除。Ctrl+S 保存。Alt+A 操作，Alt+K 帮助。\n\n会话列表按 F2 重命名。点终端标题查看主机状态，点会话切换或新增连接。齿轮菜单可排序热键、检查更新、设置状态图标和振动。⚠ 提醒查看，✓ 完成，✕ 异常结束。远程文件支持 n 新建目录、F5 刷新、F2 重命名、Delete 删除。粘贴文件先选目录，上传后可粘贴路径。\n\n点 Ctrl 或 Shift 对下一键生效。拖动方向键 连续移动，轻点选择方向。数字行随 Shift 切换符号。在线会话菜单可安装本机公钥。默认自动安装缺失的服务端并进入 robotou。编辑主机可关闭自动安装。\n\n轻点终端打开键盘，下拉查看更早对话，上推回到后续内容。全屏程序优先用滚轮，否则翻页。「••• → 对话滚动」可切换本地历史或远端翻页，PgUp/PgDn 直接发给远端。双指缩放，长按选择文本。Ctrl+Shift+C/V 复制或粘贴。返回键离开终端但不断开连接。\n\n勾选保存后，应用在前台最多自动接回 5 次。主机菜单可清除凭据。使用 robotou 时可重新登录接回。普通 SSH 无法保留。远端重启或退出 Shell 后会话可能结束。",
-            "Hosts · n new, Enter open, Ctrl+F / Alt+N search, F2 edit, Delete remove. Ctrl+S saves. Alt+A actions, Alt+K help.\n\nF2 renames sessions in the list. Tap the title for host info or Tabs to switch or connect. Use settings for key order, updates and vibration. ⚠ attention, ✓ done, ✕ failed. Remote files · n creates a folder, F5 refreshes, F2 renames, Delete removes. Choose a folder before uploading clipboard files. Tap to paste the path afterward.\n\nCtrl and Shift apply to the next key. Drag the pad to move or tap to choose a direction. Shift switches digits to symbols. Install a device key from the online session menu. By default SSH installs robotou if missing and opens a robotou session. Edit a host to disable automatic installation.\n\nTap for keyboard, drag down for older messages or up for newer ones. Full-screen apps use wheel events or page keys. Choose local history or remote paging in Conversation scrolling. PgUp/PgDn go to the host. Pinch to zoom, hold for selection. Ctrl+Shift+C/V copies or pastes. Back keeps the connection open.\n\nSaved credentials allow up to 5 foreground reconnects. Clear them from the host menu. Sign in again to resume robotou sessions. Plain SSH is temporary. Server restarts and shell exit can end sessions.");
+        String body=t("主机页：n 新建，Enter 打开，Ctrl+F / Alt+N 搜索，F2 编辑，Delete 删除。Ctrl+S 保存。Alt+A 操作，Alt+K 帮助。\n\n会话列表按 F2 重命名，Delete 确认关闭远端会话并移除记录。断开连接可保留远端 robotou 和 tmux 会话。点终端标题查看主机状态，点会话切换或新增连接。齿轮菜单可排序热键、检查更新、设置状态图标和振动。⚠ 提醒查看，✓ 完成，✕ 异常结束。远程文件支持 n 新建目录、F5 刷新、F2 重命名、Delete 删除。粘贴文件先选目录，上传后可粘贴路径。\n\n点 Ctrl 或 Shift 对下一键生效。拖动方向键 连续移动，轻点选择方向。数字行随 Shift 切换符号。在线会话菜单可安装本机公钥。默认自动安装缺失的服务端并进入 robotou。编辑主机可关闭自动安装。\n\n点 ⌨ 打开键盘，支持中文选词。远端支持鼠标时可直接点按钮。纯文本选项带编号或快捷键时，点选并确认发送。密码提示时可用「终端密码」遮挡输入，发送后自行回车。下拉查看更早对话，上推回到后续内容。全屏程序优先用滚轮，否则翻页。「••• → 对话滚动」可切换本地历史或远端翻页，PgUp/PgDn 直接发给远端。双指缩放，长按选择文本。Ctrl+Shift+C/V 复制或粘贴。返回键离开终端但不断开连接。\n\n勾选保存后，应用在前台最多自动接回 5 次。主机菜单可清除凭据。使用 robotou 时可重新登录接回。普通 SSH 无法保留。远端重启或退出 Shell 后会话可能结束。",
+            "Hosts · n new, Enter open, Ctrl+F / Alt+N search, F2 edit, Delete remove. Ctrl+S saves. Alt+A actions, Alt+K help.\n\nIn the session list, F2 renames and Delete asks to shut down and remove. Disconnect keeps robotou and tmux sessions running. Tap the title for host info or Tabs to switch or connect. Use settings for key order, updates and vibration. ⚠ attention, ✓ done, ✕ failed. Remote files · n creates a folder, F5 refreshes, F2 renames, Delete removes. Choose a folder before uploading clipboard files. Tap to paste the path afterward.\n\nCtrl and Shift apply to the next key. Drag the pad to move or tap to choose a direction. Shift switches digits to symbols. Install a device key from the online session menu. By default SSH installs robotou if missing and opens a robotou session. Edit a host to disable automatic installation.\n\nTap ⌨ for the keyboard and Chinese input. Tap mouse-enabled buttons directly. Confirm printed shortcuts for text prompts. Terminal password masks input and sends without Enter. Drag down for older messages or up for newer ones. Full-screen apps use wheel events or page keys. Choose local history or remote paging in Conversation scrolling. PgUp/PgDn go to the host. Pinch to zoom, hold for selection. Ctrl+Shift+C/V copies or pastes. Back keeps the connection open.\n\nSaved credentials allow up to 5 foreground reconnects. Clear them from the host menu. Sign in again to resume robotou sessions. Plain SSH is temporary. Server restarts and shell exit can end sessions.");
         new AlertDialog.Builder(this).setTitle("robotou · "+BuildConfig.VERSION_NAME).setMessage(body).setPositiveButton(android.R.string.ok,null).show();
     }
     @Override public boolean dispatchKeyEvent(KeyEvent e){
@@ -893,7 +1025,10 @@ public final class NativeActivity extends SshActivity {
                     filter.requestFocus();return true;
                 }
                 if(!filter.hasFocus()&&code==KeyEvent.KEYCODE_N&&!e.isCtrlPressed()&&!e.isAltPressed()){edit(null);return true;}
-                if(code==KeyEvent.KEYCODE_F2&&getCurrentFocus()!=null&&getCurrentFocus().getTag() instanceof Tab s){rename(s);return true;}
+                if(!filter.hasFocus()&&getCurrentFocus()!=null&&getCurrentFocus().getTag() instanceof Tab s){
+                    if(code==KeyEvent.KEYCODE_F2){rename(s);return true;}
+                    if(code==KeyEvent.KEYCODE_FORWARD_DEL){confirmEnd(s);return true;}
+                }
                 if(!filter.hasFocus()&&getCurrentFocus()!=null&&getCurrentFocus().getTag() instanceof JSONObject h){
                     if(code==KeyEvent.KEYCODE_F2){edit(h);return true;}
                     if(code==KeyEvent.KEYCODE_FORWARD_DEL){removeHost(h);return true;}

@@ -11,7 +11,7 @@ import static io.github.robotou.ssh.NativeActivity.*;
 /** Stable IDs keep saved positions independent of language and Shift state. */
 final class KeyOrder {
     static final String DIGITS="1 2 3 4 5 6 7 8 9 0";
-    static final String KEYS="Esc Ctrl Shift Pad Tab . / PgUp PgDn - : | ~ ^C Paste Copy _ = @ \\ , ; ' \" [ ] Files";
+    static final String KEYS="Esc Ctrl Shift Pad Tab . / Enter PgUp PgDn - : | ~ ^C Paste Copy _ = @ \\ , ; ' \" [ ] Files Password";
     static List<String> restore(String defaults,String saved){
         Set<String> allowed=new LinkedHashSet<>(Arrays.asList(defaults.split(" ")));
         List<String> result=new ArrayList<>();
@@ -27,6 +27,7 @@ final class KeyOrder {
             case "Pad" -> a.t("方向","Pad");
             case "Paste" -> a.t("粘贴","Paste");
             case "Copy" -> a.t("复制","Copy");
+            case "Password" -> a.t("密码","Pwd");
             case "Files" -> a.t("文件","Files");
             default -> key;
         };

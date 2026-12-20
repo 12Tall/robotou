@@ -22,4 +22,6 @@
     <string name="reopen">重新打开主机列表</string>
     <string name="save_password">在本机加密保存密码，用于下次登录和自动接回</string>
     <string name="save_key">在本机加密保存私钥副本和口令，用于下次登录和自动接回</string>
+    <string name="password_ime">允许中文输入（仍遮挡字符，请使用可信键盘）</string>
+    <string name="terminal_password">终端密码</string>
 </resources>
