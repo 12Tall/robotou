@@ -3447,6 +3447,8 @@
 "Open a separate preview window first." = "请先打开独立预览窗口。"
 "Preview in separate window" = "在独立窗口预览"
 "Window preview supports HTML, PNG, JPEG, GIF, WebP, BMP and PDF." = "独立预览支持 HTML、PNG、JPEG、GIF、WebP、BMP 和 PDF。"
+"Window preview needs a Windows desktop and Microsoft Edge WebView2 Runtime. Try Preview file as text." = "独立预览需要 Windows 桌面和 Microsoft Edge WebView2 运行时。可改用文本预览。"
+"Cannot display this document." = "无法显示此文档。"
 "Window preview needs a Linux desktop, Python 3, GTK 3, Pillow and WebKitGTK 4.1. Try Preview file as text." = "独立预览需要 Linux 桌面、Python 3、GTK 3、Pillow 和 WebKitGTK 4.1。可改用文本预览。"
 "Window preview is limited to 16 MiB." = "独立预览仅支持 16 MiB 以内的文件。"
 "Cannot read this file for window preview." = "无法读取文件以在独立窗口预览。"

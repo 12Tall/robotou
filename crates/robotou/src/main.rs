@@ -613,6 +613,11 @@ fn run_session_cli(command: SessionCommand) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if args.first().is_some_and(|arg| arg == "__preview_window_v1") {
+        anyhow::ensure!(args.len() == 2, "invalid window helper arguments");
+        return preview::run_windows(&args[1]);
+    }
     if args
         .first()
         .is_some_and(|arg| matches!(arg.as_str(), "__quark_mount_v1" | "__quark_mount_rw_v2"))
