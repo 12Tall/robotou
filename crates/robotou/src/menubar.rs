@@ -129,6 +129,12 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 ("Hide all panels", "panel.hide_all", Always),
                 ("Show hidden files", "files.toggle_hidden", Always),
                 ("Preview file as text", "file.preview", Always),
+                ("Preview in separate window", "file.preview_window", Always),
+                (
+                    "Toggle preview following file selection",
+                    "file.preview_follow",
+                    Always,
+                ),
                 (
                     "Preview in web view",
                     if files_focused {

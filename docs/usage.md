@@ -913,6 +913,34 @@ menu; without a path, the command previews the file shown by the editor. The tab
 finds, F3/Shift+F3 move between matches, Ctrl+C copies, F5 converts again, and Esc stops a conversion.
 Preview tabs are left out of saved sessions.
 
+**Preview in separate window** opens one reusable, read-only Linux desktop window.
+Select one file in Files and use its context menu, the View menu, or the action palette.
+`file preview_window [path]` works on a selection, a focused editor or an explicit path.
+Open the window from Files to follow the selected file. Pause on an item for 150 ms to load it.
+Arrow keys and mouse selection work alike. Folders, marked selections and unsupported formats
+leave the last preview visible. Explicit paths and editor previews start pinned.
+Use **Toggle preview following file selection** in View or run `file preview_follow` to pin or
+resume. Closing the window stops automatic reads. Bind `file.preview_window` or
+`file.preview_follow` in your keymap if desired.
+The shortcut list reflects your binding. Existing `p` and `P` actions are unchanged.
+
+| Window control | Keyboard |
+| --- | --- |
+| Zoom | + / − or Ctrl + wheel |
+| Reset zoom | 0 |
+| Previous / next PDF page | PgUp / PgDn |
+| Close | Esc |
+
+The TUI host needs a Linux desktop and system Python 3. On Debian install
+`python3-gi python3-gi-cairo python3-pil gir1.2-gtk-3.0 gir1.2-webkit2-4.1 poppler-utils`.
+A local TUI can read files in its SSH workspace. A headless TUI can still use text preview.
+The window never launches an external browser automatically.
+
+Supports UTF-8 HTML (including unsaved editor text), PNG, JPEG, GIF (first frame), WebP, BMP
+and PDF up to 16 MiB. Images are limited to 32 million pixels. HTML uses inline styles and
+embedded data images. Scripts, linked resources and navigation are disabled. Use web preview
+for interactive pages. Switching workspaces or disconnecting SSH closes the window.
+
 `file preview_web [path]` (also **Preview in web view** in the menus, or `P` in the Files
 panel) opens supported local or SSH-host Markdown, HTML, images, audio/video, and PDF documents in a
 separate browser window. Markdown and HTML start from the editor's current buffer, including unsaved

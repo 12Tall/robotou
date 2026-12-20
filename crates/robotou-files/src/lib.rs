@@ -2325,6 +2325,14 @@ impl Pane for FilesPane {
         Some(vec![path, state])
     }
 
+    fn preview_selection(&self) -> Option<PathBuf> {
+        if self.marks.is_empty() {
+            self.selected_file()
+        } else {
+            None
+        }
+    }
+
     fn file_selection(&self) -> Vec<PathBuf> {
         if !self.marks.is_empty() {
             self.work_paths()
@@ -2353,6 +2361,7 @@ impl Pane for FilesPane {
                 entries.extend([
                     ("o", "open", "files.open_selected"),
                     ("p", "preview as text", "files.preview"),
+                    ("", "Preview in separate window", "file.preview_window"),
                     ("P", "preview in web view", "files.preview_web"),
                 ]);
             }
@@ -4248,6 +4257,8 @@ mod tests {
             mouse(MouseEventKind::Down(MouseButton::Right), file),
             &mut Ctx::new(),
         );
+        assert_eq!(pane.preview_selection(), Some(project.0.join("README.md")));
+        assert!(has(&pane, "file.preview_window"));
         assert!(has(&pane, "files.preview_web") && has(&pane, "files.delete"));
         assert!(!has(&pane, "files.new_file_prompt"));
         pane.handle_mouse(
@@ -4256,6 +4267,8 @@ mod tests {
         );
         assert_eq!(pane.file_selection(), std::slice::from_ref(&project.0));
         assert!(has(&pane, "files.new_file_prompt") && !has(&pane, "files.delete"));
+        assert_eq!(pane.preview_selection(), None);
+        assert!(!has(&pane, "file.preview_window"));
         assert!(!has(&pane, "files.preview_web"));
         assert!(pane.run_command("files.toggle_dotfiles", &[], &mut Ctx::new()));
         pane.toggle_hidden(&mut Ctx::new());

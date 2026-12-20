@@ -316,6 +316,7 @@ impl Desk {
         robotou_vault::Keyring::shared().hold();
         for slot in self.parked.iter_mut().chain(std::iter::once(app)) {
             slot.set_application_focused(false);
+            slot.preview_window = None;
             if matches!(slot.mode, Mode::Password(_) | Mode::Confirm(_)) {
                 slot.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
             }
@@ -344,6 +345,7 @@ impl Desk {
     }
 
     fn activate(&mut self, app: &mut App, mut next: App, close: bool) {
+        app.preview_window = None;
         next.desk.parked = false;
         app.desk.parked = true;
         if let Some(hub) = &self.sync {

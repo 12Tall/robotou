@@ -845,6 +845,11 @@ pub trait Pane: std::any::Any {
         self.menu()
     }
 
+    /// The single visible file under the cursor, outside marked selections.
+    fn preview_selection(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// File-tree command targets, in visible order. Never includes the synthetic `..` row.
     fn file_selection(&self) -> Vec<PathBuf> {
         Vec::new()
