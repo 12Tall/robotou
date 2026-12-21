@@ -859,7 +859,14 @@ Resting the pointer on an entry shows its path from the top and its git state.
 Quark Drive is a bundled add-on, enabled by default. Unmount before disabling it in
 **Settings → Add-ons** or set `enabled = false` under `[addons.quark]` and restart.
 
-**Native Rust Web API access (experimental)** requires a registered application with
+**QR sign-in (experimental)** requires your own approved Quark agent. Use **File → Quark Drive →
+Register a QR app** for first-time setup. Choose **Sign in with a Quark QR code** to
+request a short-lived authorization page. The terminal renders it with a four-module
+white margin and integer scaling, with a text fallback. Press R for a new code, Ctrl+C
+to copy the link, or Esc to cancel. An expired code disappears. Signing in on the
+public website alone does not connect the drive.
+
+**Browser authorization (experimental)** requires a registered application with
 the callback `http://127.0.0.1:43867/quark/callback`. On first use, enter your application ID,
 signing key and OAuth client secret locally if prompted. Click **Save and sign in** or
 press Ctrl+S to open browser authorization. With an existing configuration the browser
@@ -870,8 +877,7 @@ service `robotou-quark`, accounts `<app-id>:sign`, `<app-id>:secret` and `<app-i
 The public ID is saved in the profile's `quark-client-id` unless `ROBOTOU_QUARK_CLIENT_ID` is set.
 
 Select a destination folder in Files, then choose **File → Quark Drive** or run `quark`.
-With a file selected, its parent is the destination. Press Ctrl+L to sign in through the
-browser if needed. Type to filter, Enter to enter a folder, Backspace to clear one character
+With a file selected, its parent is the destination. Press Ctrl+L to sign in again. Type to filter, Enter to enter a folder, Backspace to clear one character
 or go up, and F5 to refresh. Press Ctrl+S on a file or folder, check the destination and
 press Enter to copy. Esc cancels. File collisions use the usual transfer prompt.
 
@@ -3117,6 +3123,19 @@ Esc asks before discarding. A sent message is kept in the Sent folder, except wi
 keep it themselves. Bcc addresses are not written into the message.
 
 ## Browser
+
+Use `web preview https://example.org` or click **HD** in the browser toolbar to capture a
+1440×2400 snapshot. With no argument, `web preview` uses the current browser URL.
+Robotou launches a local headless Chromium-family browser or Firefox with a fresh
+temporary profile. Set `ROBOTOU_WEB_BROWSER` to the absolute executable path to override
+automatic detection. Only HTTP(S) URLs without embedded credentials are accepted.
+The browser loads a fresh page, including its scripts. Avoid sensitive links as URLs
+are passed to the browser on its command line. Capture stops after 25 seconds.
+
+Use 1 for original pixels, F to fit, + or - to zoom, the arrow keys or dragging to pan,
+PageUp or PageDown to move a screen at a time, Home or End for the top or bottom,
+F5 to recapture and Esc to close. This is a static viewport. For forms and navigation
+use the browser.
 
 `web <query>` searches; `web go <url>` opens a URL. The browser has no tab of its own: the first
 page opens it as a tab of the code tab's main area, next to the open files, and pages the agent

@@ -97,7 +97,9 @@ pub fn run(terminal: &mut Term, app: &mut App, desk: &mut Desk) -> Result<()> {
             terminal_title = workspace;
         }
         if dirty {
-            if app.inline_image.is_some() {
+            if app.inline_image.is_some()
+                || matches!(&app.mode,crate::modes::Mode::Quark(state) if state.qr_active())
+            {
                 app.image_display = crate::preview::inline::graphics::Display::detect();
             }
             // The TUI diff must be written after the previous placement is erased.

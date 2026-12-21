@@ -6,7 +6,7 @@ use robotou_addon_api::{
 use std::sync::Arc;
 
 mod native;
-pub use native::{Client, Failure, REDIRECT};
+pub use native::{Client, Failure, QrApp, REDIRECT};
 
 struct Lifecycle;
 impl AddonLifecycle for Lifecycle {

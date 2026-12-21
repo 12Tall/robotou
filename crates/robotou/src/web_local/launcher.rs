@@ -185,6 +185,41 @@ fn app_candidates(platform: Platform) -> &'static [&'static str] {
     }
 }
 
+/// Only a browser executable, never a shell command or a desktop URL opener.
+pub(crate) fn snapshot_browser() -> Option<(String, bool)> {
+    if let Ok(path) = std::env::var("ROBOTOU_WEB_BROWSER") {
+        let file = Path::new(&path);
+        let firefox = file
+            .file_name()?
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with("firefox");
+        return (file.is_absolute() && is_executable_file(file)).then_some((path, firefox));
+    }
+    let chromium = app_candidates(Platform::current())
+        .iter()
+        .find_map(|name| find_binary_on_path(name));
+    if let Some(binary) = chromium {
+        return Some((binary, false));
+    }
+    if let Some(binary) = find_binary_on_path("firefox") {
+        return Some((binary, true));
+    }
+    #[cfg(target_os = "macos")]
+    for (path, firefox) in [
+        (
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            false,
+        ),
+        ("/Applications/Firefox.app/Contents/MacOS/firefox", true),
+    ] {
+        if is_executable_file(Path::new(path)) {
+            return Some((path.into(), firefox));
+        }
+    }
+    None
+}
+
 fn system_launcher(platform: Platform, url: &str) -> (&'static str, Vec<String>) {
     match platform {
         Platform::Windows => (

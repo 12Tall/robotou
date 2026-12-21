@@ -1,5 +1,6 @@
 //! A focused full-screen image preview. Only a bounded worker reads or decodes images.
 pub(crate) mod graphics;
+mod web;
 use crate::{app::App, remote_file_ops::FileWebPreviewPermit};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use graphics::{Display, Paint, Placement, Protocol};
@@ -18,7 +19,10 @@ use std::sync::{
     Arc,
 };
 
-static NEXT: AtomicU64 = AtomicU64::new(1);
+pub(crate) fn next_image_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 static JOBS: AtomicUsize = AtomicUsize::new(0);
 struct Slot;
 impl Drop for Slot {
@@ -28,6 +32,7 @@ impl Drop for Slot {
 }
 
 enum Source {
+    Web(url::Url),
     Local(super::hosts::ReadFile),
     Remote(FileWebPreviewPermit, ScopedPath),
 }
@@ -72,6 +77,7 @@ fn load(
     let bad = || t!("Cannot decode this image or it exceeds the preview limit.");
     if cache.is_none() {
         let bytes = match source {
+            Source::Web(url) => web::capture(url, cancel)?,
             Source::Local(read) => read(pixels::MAX_SOURCE)
                 .map_err(|_| t!("Cannot read the image within the preview limit."))?,
             Source::Remote(permit, path) => {
@@ -222,6 +228,11 @@ impl App {
         if self.desk.away() {
             return None;
         }
+        if let crate::modes::Mode::Quark(state) = &self.mode {
+            if self.inline_image.is_none() {
+                return state.login_paint(Rect::new(0, 0, w, h), self.image_display);
+            }
+        }
         let viewer = self.inline_image.as_ref()?;
         if viewer.screen != Rect::new(0, 0, w, h) || viewer.display != self.image_display {
             return None;
@@ -286,7 +297,7 @@ impl Viewer {
         if self.requested == Some(request) || self.body().is_empty() || self.screen.width < 4 {
             return;
         }
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let id = next_image_id();
         self.current.store(id, Ordering::Release);
         self.error = None;
         match self.tx.try_send((id, request)) {
@@ -494,6 +505,10 @@ impl Viewer {
             KeyCode::Char('1') if self.display.protocol != Protocol::Text => self.view.zoom = 1000,
             KeyCode::Char('+' | '=') => self.zoom(true),
             KeyCode::Char('-') => self.zoom(false),
+            KeyCode::PageUp => self.pan(0, -(self.view.height as i32)),
+            KeyCode::PageDown => self.pan(0, self.view.height as i32),
+            KeyCode::Home => self.pan(0, i32::MIN),
+            KeyCode::End => self.pan(0, i32::MAX),
             KeyCode::Left => self.pan(-((self.view.width / 5).max(1) as i32), 0),
             KeyCode::Right => self.pan((self.view.width / 5).max(1) as i32, 0),
             KeyCode::Up => self.pan(0, -((self.view.height / 5).max(1) as i32)),
@@ -594,6 +609,15 @@ mod tests {
         wait(&mut v);
         assert_eq!(v.ready.as_ref().unwrap().shape.origin, (320, 80));
         assert_eq!(reads.load(Ordering::Relaxed), 1);
+        for (key, y) in [
+            (KeyCode::Home, 0),
+            (KeyCode::PageDown, 160),
+            (KeyCode::PageUp, 0),
+            (KeyCode::End, 160),
+        ] {
+            v.key(key.into());
+            assert_eq!(v.view.shape((640, 320)).unwrap().origin, (320, y));
+        }
         v.key(KeyCode::F(5).into());
         term.draw(|f| v.render(f, Display::default())).unwrap();
         wait(&mut v);

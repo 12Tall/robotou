@@ -814,6 +814,17 @@ impl App {
     /// A click while a picker is open closes it; one on a row picks that row.
     fn click_in_overlay(&mut self, ev: MouseEvent) {
         let area = ui::popup_area(self.screen);
+        if let Mode::Quark(state) = &self.mode {
+            if state.qr_active() {
+                if let Some(key) = state
+                    .qr_click(self.screen, self.image_display, ev.column, ev.row)
+                    .filter(|_| self.clicks == 1)
+                {
+                    self.handle_quark_key(key);
+                }
+                return;
+            }
+        }
         match std::mem::take(&mut self.mode) {
             Mode::Devices(state) if contains(area, ev.column, ev.row) => {
                 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -830,12 +841,8 @@ impl App {
                 let index =
                     ui::popup_row_at(area, state.cursor(), state.rows().len(), ev.column, ev.row);
                 let code = index.and_then(|i| {
-                    if state.configuring() {
-                        if self.clicks == 1 && i <= 3 {
-                            state.choose(i);
-                            return (i == 3).then_some(KeyCode::Enter);
-                        }
-                        return None;
+                    if let Some(activate) = state.setup_click(i, self.clicks) {
+                        return activate.then_some(KeyCode::Enter);
                     }
                     if state.confirming_delete() && (i > 1 || self.clicks > 1) {
                         return None;

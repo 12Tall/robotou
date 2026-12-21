@@ -1,5 +1,7 @@
 //! Quark Open API using a registered application's own credentials.
 //! No cookies from browsers, bundled application keys or credentials in SSH requests.
+mod qr;
+pub use qr::QrApp;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -20,6 +22,8 @@ pub enum Failure {
     Configuration,
     SignIn,
     Browser,
+    Denied,
+    Expired,
     Network,
     Invalid,
     Cancelled,
@@ -252,7 +256,7 @@ impl Client {
         url.query_pairs_mut()
             .append_pair("req_id", &Uuid::new_v4().to_string())
             .extend_pairs(params.iter().copied());
-        if body.is_some() {
+        if body.is_some() && path != qr::QR_PAGE {
             url.query_pairs_mut()
                 .append_pair("access_token", self.token.as_ref().ok_or(Failure::SignIn)?);
         }
@@ -277,6 +281,7 @@ impl Client {
             .body(body.map(|v| v.to_string()).unwrap_or_default())
             .map_err(|_| Failure::Invalid)?;
         let response = self.http.run(req).map_err(|error| match error {
+            ureq::Error::StatusCode(401 | 403) if path.starts_with("/agent/") => Failure::Denied,
             ureq::Error::StatusCode(401) if method == "POST" => Failure::SignIn,
             _ => Failure::Network,
         })?;

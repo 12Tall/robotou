@@ -3012,6 +3012,7 @@ impl App {
                 .preview_file_command(&args)
                 .map_err(anyhow::Error::msg)?,
             "file.preview_follow" => self.toggle_preview_follow().map_err(anyhow::Error::msg)?,
+            "browser.preview" => self.preview_page(&args).map_err(anyhow::Error::msg)?,
             "file.preview_image" => self.preview_image(&args).map_err(anyhow::Error::msg)?,
             "file.preview_window" => self
                 .preview_window_command(&args)
@@ -4454,6 +4455,9 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("agent.compare", "Agent: same task on every provider")
             .slash("agent compare")
             .args("<task>"),
+        CommandSpec::new("browser.preview", "Preview web page in terminal")
+            .slash("web preview")
+            .args("[url]"),
         CommandSpec::new("browser.open", "Browser: open URL")
             .slash("web go")
             .args("<url>"),

@@ -361,6 +361,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             &state.rows(),
             state.selected,
         ),
+        Mode::Quark(state) if state.draw_login_qr(frame, area, app.image_display) => None,
         Mode::Quark(state) => render_popup(
             frame,
             area,

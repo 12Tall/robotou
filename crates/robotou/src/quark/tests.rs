@@ -339,6 +339,107 @@ fn opening_drive_only_requests_browser_for_missing_authorization() {
 }
 
 #[test]
+fn quark_web_launch_and_copy_use_only_the_public_website() {
+    use crate::web_local::LaunchMode;
+    use setup::Action;
+    let mut page = setup::Welcome::default();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(page.key(enter), Some(Action::LoginQr)));
+    page.choose(1);
+    assert!(matches!(page.key(enter), Some(Action::OpenWeb)));
+    let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    assert!(matches!(page.key(ctrl('l')), Some(Action::LoginQr)));
+    for key in [enter, ctrl('l'), ctrl('c')] {
+        let mut repeated = key;
+        repeated.kind = KeyEventKind::Repeat;
+        assert!(page.key(repeated).is_none());
+    }
+    let mut page = page.open(|url| {
+        assert_eq!(url, "https://pan.quark.cn/");
+        LaunchMode::Unavailable("private launch details".into())
+    });
+    assert!(matches!(page.key(enter), Some(Action::OpenWeb)));
+    assert!(matches!(page.key(ctrl('c')), Some(Action::CopyLink)));
+    assert!(!page.notice.unwrap().contains("private"));
+    let mut clipboard = robotou_core::clipboard::Clipboard::internal_only();
+    page.copy(&mut clipboard);
+    assert_eq!(clipboard.get().as_deref(), Some("https://pan.quark.cn/"));
+    let page = page.open(|_| LaunchMode::SystemBrowser("browser".into()));
+    assert_eq!(page.notice, Some(tr("Continue in your browser")));
+}
+
+#[test]
+fn quark_welcome_hides_fields_and_returns_from_advanced_setup() {
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::{backend::TestBackend, Terminal};
+    let mut app = App::new_default();
+    let (tx, rx) = mpsc::channel();
+    tx.send(Ok(Response::Setup(Error::Missing))).unwrap();
+    app.mode = Mode::Quark(Box::new(Picker {
+        worker: Some(Worker {
+            cancel: Arc::default(),
+            rx,
+            title: "test",
+            restore_count: 0,
+        }),
+        ..Default::default()
+    }));
+    assert!(app.poll_quark());
+    let Mode::Quark(state) = &mut app.mode else {
+        panic!()
+    };
+    assert!(state.welcome.is_some() && state.setup.is_none());
+    state.paste("ignored-paste");
+    assert!(state.query.is_empty() && !state.can_delete(0));
+    assert_eq!(state.setup_click(2, 2), Some(false));
+    assert_eq!(state.setup_click(4, 1), Some(false));
+    assert_eq!(state.cursor(), 0);
+    let mut term = Terminal::new(TestBackend::new(34, 11)).unwrap();
+    robotou_core::i18n::with_lang(robotou_core::i18n::Lang::ZhCn, || {
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let screen = term.backend().to_string();
+        assert!(screen.contains("扫码登录夸克网盘"));
+        assert!(screen.contains("打开夸克官网扫码登录"));
+        assert!(screen.contains("https://pan.quark.cn/"));
+        assert!(screen.contains("扫码只登录网页版"));
+        assert!(!screen.contains("签名密钥"));
+    });
+    app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 4,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        },
+        Instant::now(),
+    );
+    let Mode::Quark(state) = &mut app.mode else {
+        panic!()
+    };
+    let form = state
+        .setup
+        .as_mut()
+        .expect("single click opens advanced setup");
+    form.choose(1);
+    state.paste("fixture-signing");
+    app.handle_quark_key(KeyCode::Esc.into());
+    let Mode::Quark(state) = &app.mode else {
+        panic!()
+    };
+    assert!(state.setup.is_none() && state.worker.is_none());
+    assert_eq!(state.cursor(), 2);
+    app.handle_quark_key(KeyCode::Enter.into());
+    let Mode::Quark(state) = &app.mode else {
+        panic!()
+    };
+    assert!(state.setup.as_ref().unwrap().signing.is_empty());
+    app.handle_quark_key(KeyCode::Esc.into());
+    app.handle_quark_key(KeyCode::Esc.into());
+    assert!(matches!(app.mode, Mode::Normal));
+}
+
+#[test]
 fn setup_validates_masks_and_discards_input_without_saving() {
     let mut picker = Picker {
         setup: Some(setup::Setup::default()),
@@ -362,4 +463,272 @@ fn setup_validates_masks_and_discards_input_without_saving() {
     picker.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT), &mut app);
     assert_eq!(picker.cursor(), 1);
     assert!(picker.key(KeyCode::Esc.into(), &mut app));
+}
+
+#[test]
+fn quark_authorization_link_only_lives_while_the_login_worker_waits() {
+    let mut app = App::new_default();
+    let url = "https://pan.quark.cn/open/v1/oauth/authorize?client_id=example&state=sample";
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    app.mode = Mode::Quark(Box::new(Picker {
+        worker: Some(Worker {
+            cancel: cancel.clone(),
+            rx,
+            title: "login",
+            restore_count: 0,
+        }),
+        ..Default::default()
+    }));
+    let send_link = || {
+        tx.send(Ok(Response::LoginLink(Some(setup::LoginLink::new(
+            url, false,
+        )))))
+        .unwrap()
+    };
+    send_link();
+    assert!(app.poll_quark());
+    let Mode::Quark(picker) = &mut app.mode else {
+        panic!()
+    };
+    assert!(picker.worker.is_some());
+    assert!(picker.keys().contains(&("Ctrl+C", "copy URL")));
+    assert!(!picker.rows().join("").contains("sample"));
+    let mut clipboard = robotou_core::clipboard::Clipboard::internal_only();
+    picker.link.as_mut().unwrap().copy(&mut clipboard);
+    assert_eq!(clipboard.get().as_deref(), Some(url));
+    tx.send(Ok(Response::LoginLink(None))).unwrap();
+    assert!(app.poll_quark());
+    let Mode::Quark(picker) = &app.mode else {
+        panic!()
+    };
+    assert!(picker.link.is_none() && picker.worker.is_some());
+    send_link();
+    assert!(app.poll_quark());
+    app.handle_quark_key(KeyCode::Esc.into());
+    assert!(cancel.load(Ordering::Acquire));
+    assert!(!matches!(app.mode, Mode::Quark(_)));
+}
+
+#[test]
+fn quark_terminal_qr_encodes_the_live_link_and_cancels_on_escape() {
+    use ratatui::{
+        backend::TestBackend,
+        style::{Color, Style},
+        widgets::Block,
+        Terminal,
+    };
+    for (width, height, background, url) in [
+        (
+            80,
+            35,
+            Color::Black,
+            "https://pan.quark.cn/approve?ticket=first",
+        ),
+        (
+            110,
+            48,
+            Color::White,
+            "https://pan.quark.cn/approve?ticket=second",
+        ),
+    ] {
+        let mut app = App::new_default();
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.mode = Mode::Quark(Box::new(Picker {
+            qr: Some(web_qr::Login {
+                app: None,
+                page: None,
+                error: None,
+            }),
+            worker: Some(Worker {
+                cancel: cancel.clone(),
+                rx,
+                title: "qr",
+                restore_count: 0,
+            }),
+            ..Default::default()
+        }));
+        tx.send(Ok(Response::QrPage(web_qr::Page::new(
+            url,
+            Instant::now() + Duration::from_secs(60),
+        ))))
+        .unwrap();
+        assert!(app.poll_quark());
+        let Mode::Quark(state) = &mut app.mode else {
+            panic!()
+        };
+        let page = state.qr.as_mut().unwrap().page.as_mut().unwrap();
+        let mut clipboard = robotou_core::clipboard::Clipboard::internal_only();
+        page.copy(&mut clipboard);
+        assert_eq!(clipboard.get().as_deref(), Some(url));
+        let qr = page
+            .area(ratatui::layout::Rect::new(0, 0, width, height))
+            .unwrap();
+        assert!(page
+            .area(ratatui::layout::Rect::new(0, 0, 20, 10))
+            .is_none());
+        assert!(!state.rows().join("").contains("ticket"));
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|frame| {
+            frame.render_widget(
+                Block::default().style(Style::default().bg(background)),
+                frame.area(),
+            );
+            crate::ui::render(frame, &mut app);
+        })
+        .unwrap();
+        let cells = term.backend().buffer();
+        let scale = 6;
+        let mut image = rqrr::PreparedImage::prepare_from_greyscale(
+            usize::from(qr.width - 2) * scale,
+            usize::from(qr.height - 3) * 2 * scale,
+            |x, y| {
+                let cell = &cells[(
+                    qr.x + 1 + (x / scale) as u16,
+                    qr.y + 1 + (y / scale / 2) as u16,
+                )];
+                assert_eq!(cell.bg, Color::Rgb(255, 255, 255));
+                assert_eq!(cell.fg, Color::Rgb(0, 0, 0));
+                let dark = match cell.symbol() {
+                    " " => false,
+                    "█" => true,
+                    "▀" => y / scale % 2 == 0,
+                    "▄" => y / scale % 2 == 1,
+                    _ => panic!("unexpected QR glyph"),
+                };
+                if dark {
+                    0
+                } else {
+                    255
+                }
+            },
+        );
+        let grids = image.detect_grids();
+        assert_eq!(grids.len(), 1);
+        assert_eq!(grids[0].decode().unwrap().1, url);
+
+        app.handle_quark_key(KeyCode::Esc.into());
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(tx
+            .send(Ok(Response::QrApproved(mpsc::channel().0)))
+            .is_err());
+        let Mode::Quark(state) = &app.mode else {
+            panic!()
+        };
+        assert!(state.welcome.is_some() && !state.qr_active());
+    }
+}
+
+#[test]
+fn quark_qr_refresh_retires_the_old_worker_and_expired_code() {
+    let mut app = App::new_default();
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let page = web_qr::Page::new(
+        "https://pan.quark.cn/approve?ticket=expired",
+        Instant::now(),
+    );
+    app.mode = Mode::Quark(Box::new(Picker {
+        qr: Some(web_qr::Login {
+            app: None,
+            page: Some(page),
+            error: None,
+        }),
+        worker: Some(Worker {
+            cancel: cancel.clone(),
+            rx,
+            title: "qr",
+            restore_count: 0,
+        }),
+        ..Default::default()
+    }));
+    let (ack, wait) = mpsc::channel();
+    tx.send(Ok(Response::QrApproved(ack))).unwrap();
+    assert!(app.poll_quark());
+    assert!(wait.recv().is_err());
+    let Mode::Quark(p) = &mut app.mode else {
+        panic!()
+    };
+    assert!(p.qr.as_ref().unwrap().page.is_none());
+    assert_eq!(p.qr.as_ref().unwrap().error, Some(Error::QrExpired));
+    assert!(p.wants_qr_refresh(KeyCode::Char('r').into()));
+    assert!(p.worker.is_none());
+    assert!(cancel.load(Ordering::Acquire));
+    assert!(tx
+        .send(Ok(Response::QrApproved(mpsc::channel().0)))
+        .is_err());
+}
+
+#[test]
+fn quark_no_registration_has_no_misleading_login_code() {
+    let mut app = App::new_default();
+    let (tx, rx) = mpsc::channel();
+    tx.send(Err(Error::Missing)).unwrap();
+    app.mode = Mode::Quark(Box::new(Picker {
+        qr: Some(web_qr::Login {
+            app: None,
+            page: None,
+            error: None,
+        }),
+        worker: Some(Worker {
+            cancel: Arc::default(),
+            rx,
+            title: "qr",
+            restore_count: 0,
+        }),
+        ..Default::default()
+    }));
+    assert!(app.poll_quark());
+    let Mode::Quark(p) = &app.mode else { panic!() };
+    assert!(p.qr.is_none());
+    assert!(p.rows().contains(&Error::QrUnavailable.text().to_string()));
+}
+
+#[test]
+fn quark_pixel_qr_is_scannable_in_a_narrow_pane_and_clears_on_exit() {
+    use crate::preview::inline::graphics::{Display, Protocol};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let url = "https://pan.quark.cn/approve?ticket=synthetic";
+    let mut app = App::new_default();
+    app.image_display = Display {
+        protocol: Protocol::Kitty,
+        cell: (9, 18),
+    };
+    let make_page = |expires| {
+        Mode::Quark(Box::new(Picker {
+            qr: Some(web_qr::Login {
+                app: None,
+                page: Some(web_qr::Page::new(url, expires)),
+                error: None,
+            }),
+            ..Picker::default()
+        }))
+    };
+    app.mode = make_page(Instant::now() + Duration::from_secs(60));
+    let paint = app.image_paint(36, 15).unwrap();
+    let p = paint.placement;
+    assert_eq!(p.width, p.height);
+    assert!(p.y + p.rows < 15 && p.x + p.cols < 36);
+    assert_eq!(p, app.image_paint(36, 15).unwrap().placement);
+    let bytes = STANDARD.decode(paint.data.as_bytes()).unwrap();
+    let rgb = robotou_server::pixels::decode(&bytes).unwrap();
+    assert!(rgb.pixels().all(|v| v.0 == [0; 3] || v.0 == [255; 3]));
+    assert_eq!(rgb[(0, 0)].0, [255; 3]);
+    let mut image =
+        rqrr::PreparedImage::prepare_from_greyscale(p.width as usize, p.height as usize, |x, y| {
+            rgb[(x as u32, y as u32)].0[0]
+        });
+    assert_eq!(image.detect_grids()[0].decode().unwrap().1, url);
+    assert!(app.image_paint(9, 4).is_none());
+    app.image_display.protocol = Protocol::Text;
+    assert!(app.image_paint(36, 15).is_none());
+    app.image_display.protocol = Protocol::Sixel;
+    let sixel = app.image_paint(36, 15).unwrap();
+    assert_eq!(sixel.placement.protocol, Protocol::Sixel);
+    assert_ne!(sixel.placement.id, p.id);
+    app.handle_quark_key(KeyCode::Esc.into());
+    assert!(app.image_paint(36, 15).is_none());
+    app.mode = make_page(Instant::now());
+    assert!(app.image_paint(36, 15).is_none());
 }

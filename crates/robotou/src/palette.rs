@@ -1294,8 +1294,23 @@ impl App {
                 edited = true;
             }
             KeyCode::Char(c) if !ctrl && !alt => {
-                // Kitty can report Shift+minus as the base key plus a modifier.
-                let c = if shift && c == '-' { '_' } else { c };
+                // Kitty can report the base key with Shift. Preserve already
+                // translated characters and limit URL punctuation to web commands.
+                let c = if shift && c == '-' {
+                    '_'
+                } else if shift && st.text.iter().copied().take(5).eq(">web ".chars()) {
+                    match c {
+                        ';' => ':',
+                        '/' => '?',
+                        '7' => '&',
+                        '3' => '#',
+                        '5' => '%',
+                        '=' => '+',
+                        _ => c,
+                    }
+                } else {
+                    c
+                };
                 st.text.insert(st.cursor, c);
                 st.cursor += 1;
                 edited = true;
@@ -1461,13 +1476,12 @@ fn value_argument(id: &str, rest: &str) -> Option<ValueArgument> {
     };
     match id {
         "tab.goto" | "agent.new_chat" | "agent.provider" | "agent.model" | "agent.effort"
-        | "browser.open" | "term.rename" | "editor.open" | "editor.find" | "remote.forward"
-        | "remote.unforward" | "ssh.connect" | "plugins.enable" | "plugins.disable"
-        | "plugins.reload" | "plugins.test_mcp" | "plugins.picked" | "session.save"
-        | "session.load" | "session.new" | "session.delete" | "menu.bar" | "sql.forget"
-        | "sql.use" | "sql.go" | "sql.data" | "sql.columns" | "sql.structure" | "sql.history" => {
-            Some(one())
-        }
+        | "browser.open" | "browser.preview" | "term.rename" | "editor.open" | "editor.find"
+        | "remote.forward" | "remote.unforward" | "ssh.connect" | "plugins.enable"
+        | "plugins.disable" | "plugins.reload" | "plugins.test_mcp" | "plugins.picked"
+        | "session.save" | "session.load" | "session.new" | "session.delete" | "menu.bar"
+        | "sql.forget" | "sql.use" | "sql.go" | "sql.data" | "sql.columns" | "sql.structure"
+        | "sql.history" => Some(one()),
         "session.rename" => (parsed.len() <= 1 && !rest.ends_with(char::is_whitespace)).then(one),
         "sessions.job_rename" => {
             (parsed.len() <= 1 && !rest.ends_with(char::is_whitespace)).then(one)
@@ -1656,10 +1670,13 @@ impl App {
                 return;
             }
         };
-        self.remember_recent(Recent::Command {
-            id: id.clone(),
-            line: line.trim().to_string(),
-        });
+        // A pasted web address can contain a short-lived or private query.
+        if id != "browser.preview" {
+            self.remember_recent(Recent::Command {
+                id: id.clone(),
+                line: line.trim().to_string(),
+            });
+        }
         let args = if raw {
             let rest = robotou_core::cmdline::rest_after(line, used);
             if rest.is_empty() {
@@ -1763,6 +1780,7 @@ mod path_tests {
             "agent.model",
             "agent.effort",
             "browser.open",
+            "browser.preview",
             "term.rename",
             "editor.find",
             "remote.forward",
@@ -1829,6 +1847,23 @@ mod path_tests {
             panic!("palette closed")
         };
         assert_eq!(state.text(), ">file preview_image a-");
+    }
+
+    #[test]
+    fn web_preview_accepts_shifted_url_punctuation_in_kitty() {
+        let mut app = App::new_default();
+        app.mode = Mode::Palette(PaletteState::with_text(">web preview https"));
+        let shifted = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT);
+        app.handle_palette_key(shifted(';'));
+        app.paste_in_palette("//example.org/");
+        app.handle_palette_key(shifted('/'));
+        app.paste_in_palette("a=1");
+        app.handle_palette_key(shifted('7'));
+        app.paste_in_palette("b=2");
+        let Mode::Palette(state) = &app.mode else {
+            panic!("palette closed")
+        };
+        assert_eq!(state.text(), ">web preview https://example.org/?a=1&b=2");
     }
 
     #[test]
