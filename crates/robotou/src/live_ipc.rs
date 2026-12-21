@@ -12,7 +12,7 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::*;
 
-const MAX_MESSAGE: usize = 8 * 1024 * 1024;
+pub(super) const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn checked_length(length: usize) -> io::Result<usize> {

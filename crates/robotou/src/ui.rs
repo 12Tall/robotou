@@ -218,6 +218,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         }
         app.screen = area;
     }
+    if let Some(viewer) = &mut app.inline_image {
+        viewer.render(frame, app.image_display);
+        return;
+    }
     app.settle_modal();
     robotou_core::scrollbar::set_enabled(app.scrollbars);
     let r = workspace_regions(area, app);

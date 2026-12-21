@@ -949,6 +949,25 @@ and check the cloud version before remounting.
 
 ### File preview and opening outside
 
+**Preview image in terminal** is available from the file context menu and the action palette.
+Use `file preview_image [path]` or Ctrl+click a PNG, JPEG or GIF path in terminal output.
+Quote paths containing spaces. The viewer shows the first frame of a GIF.
+Press F to fit, 1 for original pixels, + or - to zoom and arrow keys to pan. The wheel zooms
+and dragging pans. Click the footer controls or press F5 to reread and Esc to close.
+A right click closes the viewer.
+
+The front end selects Kitty, iTerm2 or SIXEL from the terminal environment. A terminal
+must report pixel dimensions for pixel output. With tmux, use a single attached client
+and a single active pane in Kitty or Ghostty, a bottom status bar and
+`allow-passthrough on`. If those checks fail, or when running under screen or without
+pixel dimensions, the viewer uses text blocks without original-pixel mode. If auto-detection is wrong, set
+`ROBOTOU_IMAGE_PROTOCOL` to `kitty`, `iterm2`, `sixel` or `text` before launch.
+The viewer accepts up to 32 million pixels and 64 MiB of input. SSH previews are confined
+to the workspace. Hosts advertising `image-preview-v1` return the visible portion in tiles for
+files over 2 MiB. When both ends support `image-pan-v1`, panning at original size only
+transfers the newly exposed pixels. Older hosts with scoped file reads can send original files up to 16 MiB.
+Use the separate window for WebP and BMP or for another way to view full detail.
+
 In the files panel press Ctrl+Shift+F for **Find in files** or Alt+Shift+R for **Replace in files**. Both are
 also on the right-click menu. They search the whole local or remote project, regardless of the
 selected row or marks. Replacement opens a preview before anything is written.

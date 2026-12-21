@@ -535,6 +535,8 @@ pub struct App {
     pub(crate) pending_properties: Option<crate::file_actions::Properties>,
     /// A desktop open that is fetching or starting outside the UI thread.
     pub(crate) preview_window: Option<crate::preview::Window>,
+    pub(crate) inline_image: Option<Box<crate::preview::inline::Viewer>>,
+    pub(crate) image_display: crate::preview::inline::graphics::Display,
     pub(crate) outside_job: Option<crate::preview::OutsideJob>,
     /// Read-only copies opened by desktop programs, kept until this workspace closes.
     pub(crate) outside_copies: Vec<tempfile::TempDir>,
@@ -679,6 +681,8 @@ impl App {
             pending_web_previews: HashMap::new(),
             pending_properties: None,
             preview_window: None,
+            inline_image: None,
+            image_display: Default::default(),
             outside_job: None,
             outside_copies: Vec::new(),
             show_pages: true,
@@ -1454,6 +1458,7 @@ impl App {
             dirty |= file_web.poll(&mut bridge, &mut ctx);
             self.process_requests(ctx.take_requests());
         }
+        dirty |= self.poll_inline_image();
         dirty |= self.poll_preview_window();
         dirty |= self.poll_outside_open();
         dirty |= self.poll_jobs();
@@ -1481,6 +1486,20 @@ impl App {
 
     /// Handles one key press according to the current mode.
     pub fn handle_key(&mut self, key: KeyEvent) {
+        if let Some(viewer) = &mut self.inline_image {
+            if self
+                .keymap
+                .lookup(&key, None)
+                .is_some_and(|b| matches!(b.command.as_str(), "app.detach" | "app.quit"))
+            {
+                self.inline_image = None;
+            } else {
+                if viewer.key(key) {
+                    self.inline_image = None;
+                }
+                return;
+            }
+        }
         if key.kind == KeyEventKind::Release {
             return;
         }
@@ -1584,6 +1603,9 @@ impl App {
 
     /// Pasted text goes to the focused editor as one insert, or to the focused terminal.
     pub fn handle_paste(&mut self, text: &str) {
+        if self.inline_image.is_some() {
+            return;
+        }
         self.recommendations.interrupt_review();
         self.changed = true;
         if let Mode::Lsp(state) = &mut self.mode {
@@ -2990,6 +3012,7 @@ impl App {
                 .preview_file_command(&args)
                 .map_err(anyhow::Error::msg)?,
             "file.preview_follow" => self.toggle_preview_follow().map_err(anyhow::Error::msg)?,
+            "file.preview_image" => self.preview_image(&args).map_err(anyhow::Error::msg)?,
             "file.preview_window" => self
                 .preview_window_command(&args)
                 .map_err(anyhow::Error::msg)?,
@@ -4477,6 +4500,9 @@ fn build_registry() -> CommandRegistry {
             "Toggle preview following file selection",
         )
         .slash("file preview_follow"),
+        CommandSpec::new("file.preview_image", "Preview image in terminal")
+            .slash("file preview_image")
+            .args("[path]"),
         CommandSpec::new("file.preview_window", "Preview in separate window")
             .slash("file preview_window")
             .args("[path]"),

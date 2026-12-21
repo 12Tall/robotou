@@ -1,6 +1,7 @@
 //! Read-only file previews made by converters installed beside the file.
 
 mod hosts;
+pub(crate) mod inline;
 mod kinds;
 mod outside;
 mod pane;

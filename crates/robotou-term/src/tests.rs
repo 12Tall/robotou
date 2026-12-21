@@ -3286,3 +3286,98 @@ fn clicks_after_wide_characters_land_where_the_text_is_drawn() {
         assert_eq!(pane.tooltip(end, 1), None, "after {word}");
     }
 }
+
+#[test]
+fn terminal_image_links_preview_without_pasting_or_opening_a_text_editor() {
+    for (text, needle, image) in [
+        ("生成：图表.PNG。", "图表", "图表.PNG"),
+        ("see `out/my image.jpg`", "my", "out/my image.jpg"),
+        ("![demo](./plots/test.webp)", "test", "./plots/test.webp"),
+        ("(screens/a.jpeg), next", "screens", "screens/a.jpeg"),
+        ("saved: 'photos/a (2).gif'", "(2)", "photos/a (2).gif"),
+        ("test image.bmp", "image", "image.bmp"),
+    ] {
+        let mut pane = detached();
+        let mut ctx = Ctx::new();
+        pane.run_command("term.paste", &[text.into()], &mut ctx);
+        let col = robotou_core::cells::width(text.split_once(needle).unwrap().0) as u16;
+        let before = pane.pending_writes();
+        assert_eq!(
+            pane.tooltip(col, 1).unwrap(),
+            [
+                image,
+                if image.ends_with(".bmp") || image.ends_with(".webp") {
+                    "Ctrl+click previews this image in a separate window"
+                } else {
+                    "Ctrl+click previews this image in the terminal"
+                }
+            ]
+        );
+        let mut ctx = Ctx::new();
+        let click = with_mods(
+            mouse(MouseEventKind::Down(MouseButton::Left), col, 1),
+            KeyModifiers::CONTROL,
+        );
+        pane.handle_mouse(click, &mut ctx);
+        assert_eq!(
+            ctx.take_requests(),
+            vec![robotou_core::Request::Run {
+                command: if image.ends_with(".bmp") || image.ends_with(".webp") {
+                    "file.preview_window"
+                } else {
+                    "file.preview_image"
+                }
+                .into(),
+                args: vec![pane.place_path(image).to_string_lossy().into_owned()]
+            }],
+            "{text}"
+        );
+        assert_eq!(pane.pending_writes(), before);
+    }
+}
+
+#[test]
+fn terminal_image_links_keep_urls_mouse_capture_and_selection_separate() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.run_command(
+        "term.paste",
+        &["a.png https://test.org/a.png [Image #1]".into()],
+        &mut ctx,
+    );
+    assert_eq!(
+        pane.tooltip(15, 1).unwrap()[1],
+        "Ctrl+click opens it in the browser"
+    );
+    assert!(pane.tooltip(34, 1).is_none());
+    assert!(pane.tooltip(40, 1).is_none());
+    drag(&mut pane, (0, 1), (4, 1), KeyModifiers::NONE);
+    assert_eq!(pane.preview_selection(), Some(pane.place_path("a.png")));
+    assert!(pane
+        .context_menu()
+        .iter()
+        .any(|item| item.command.as_str() == "file.preview_window"));
+    pane.run_command("term.paste", &["\x1b[?1002h\x1b[?1006h".into()], &mut ctx);
+    assert!(pane.tooltip(1, 1).is_none());
+    let mut ctx = Ctx::new();
+    pane.handle_mouse(
+        with_mods(
+            mouse(MouseEventKind::Down(MouseButton::Left), 1, 1),
+            KeyModifiers::CONTROL,
+        ),
+        &mut ctx,
+    );
+    assert!(ctx.is_empty());
+}
+
+#[test]
+fn terminal_image_links_span_wrapped_rows_in_a_narrow_pane() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.run_command("term.resize", &["9".into(), "24".into()], &mut ctx);
+    let image = "images/generated/01234567890123456789.png";
+    pane.run_command("term.paste", &[image.into()], &mut ctx);
+    for (row, col) in [(1, 3), (2, 1)] {
+        assert_eq!(pane.tooltip(col, row).unwrap()[0], image);
+    }
+}

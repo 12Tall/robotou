@@ -64,6 +64,7 @@ fn detached_owner_repaints_after_explicit_detach_and_pipe_loss() {
                 attached,
                 sessions,
                 pid,
+                ..
             } = ipc::recv(&mut status).unwrap()
             else {
                 panic!("missing status")

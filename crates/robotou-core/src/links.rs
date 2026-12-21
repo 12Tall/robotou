@@ -82,6 +82,18 @@ fn trim_url(url: &[char]) -> usize {
     len
 }
 
+/// Raster formats shared by terminal path recognition and the desktop preview.
+pub fn preview_image_mime(path: &std::path::Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        _ => None,
+    }
+}
+
 /// A file named in program output, with the line and column after it when given (1-based, as
 /// compilers print them): `src/main.rs:12:5`, `app.ts(12,5)`, `"/x/y.py"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +166,14 @@ pub fn find_place_at(line: &str, col: usize) -> Option<Place> {
         return None;
     }
     Some(Place { path, line, col })
+}
+
+/// Formats supported by the built-in terminal image decoder.
+pub fn terminal_image(path: &std::path::Path) -> bool {
+    matches!(
+        preview_image_mime(path),
+        Some("image/jpeg" | "image/png" | "image/gif")
+    )
 }
 
 #[cfg(test)]

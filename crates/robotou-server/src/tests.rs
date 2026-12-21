@@ -3450,3 +3450,89 @@ fn label_protocol_keeps_older_lists_and_public_cli_arities() {
         assert!(crate::cli::validate_args(&[cmd.into()]).is_err());
     }
 }
+
+#[test]
+fn terminal_image_tiles_use_scoped_reads_and_versioned_binary_channels() {
+    use crate::pixels::{self, View};
+    let server = TestServer::start();
+    let client = server.client();
+    assert!(client.can(pixels::CAP));
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let image = image::RgbImage::from_fn(1200, 720, |x, y| {
+        image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+    });
+    let bytes = pixels::png(&image).unwrap();
+    std::fs::write(dir.path().join("test.png"), &bytes).unwrap();
+    let mut view = View {
+        width: 700,
+        height: 560,
+        zoom: 1000,
+        center: Some((800, 400)),
+    };
+    let (frame, version) = client
+        .scoped_image(&root, "test.png", view, &|| false)
+        .unwrap();
+    assert_eq!(version.hash, crate::proto::fnv1a(&bytes));
+    assert_eq!(frame.shape.origin, (450, 120));
+    assert_eq!(frame.rgb.dimensions(), (700, 560));
+    for (x, y) in [(0, 0), (511, 511), (512, 512), (699, 559)] {
+        assert_eq!(frame.rgb[(x, y)], image[(450 + x, 120 + y)]);
+    }
+    assert!(client.can(pixels::PAN_CAP));
+    let base = pixels::Previous {
+        base: pixels::Base { view, version },
+        rgb: frame.rgb,
+    };
+    let panned = View {
+        center: Some((650, 330)),
+        ..view
+    };
+    let (next, v) = client
+        .scoped_image_after(&root, "test.png", panned, Some(&base), &|| false)
+        .unwrap();
+    assert_eq!(v, version);
+    assert_eq!(next.rgb, pixels::render(&image, panned).unwrap().rgb);
+    let replacement = image::RgbImage::from_pixel(1200, 720, image::Rgb([33, 66, 99]));
+    std::fs::write(
+        dir.path().join("test.png"),
+        pixels::png(&replacement).unwrap(),
+    )
+    .unwrap();
+    let (changed, v) = client
+        .scoped_image_after(&root, "test.png", panned, Some(&base), &|| false)
+        .unwrap();
+    assert_ne!(v, version);
+    assert!(changed.rgb.pixels().all(|p| p.0 == [33, 66, 99]));
+    view.zoom = 0;
+    let (fit, _) = client
+        .scoped_image(&root, "test.png", view, &|| false)
+        .unwrap();
+    assert_eq!(fit.rgb.dimensions(), (700, 420));
+    assert!(client
+        .scoped_image(&root, "../test.png", view, &|| false)
+        .is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.path().join("test.png"), dir.path().join("link.png"))
+            .unwrap();
+        assert!(client
+            .scoped_image(&root, "link.png", view, &|| false)
+            .is_err());
+    }
+    let err = client
+        .scoped_image(&root, "test.png", view, &|| true)
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    std::fs::write(dir.path().join("test.png"), b"truncated").unwrap();
+    assert!(client
+        .scoped_image(&root, "test.png", view, &|| false)
+        .is_err());
+    assert!(client.scoped_stat(&root, "test.png").unwrap().is_some());
+}

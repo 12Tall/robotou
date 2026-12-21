@@ -1180,6 +1180,26 @@ impl RemoteFiles for ServerFiles {
             .map_err(|error| ScopedError::from_io(error, false))
     }
 
+    fn scoped_image(
+        &self,
+        path: &ScopedPath,
+        view: robotou_server::pixels::View,
+        previous: Option<&robotou_server::pixels::Previous>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Option<(robotou_server::pixels::Frame, Version)>, ScopedError> {
+        let path = wire_path(path);
+        self.link
+            .with(|client| {
+                if !client.can(robotou_server::pixels::CAP) {
+                    return Ok(None);
+                }
+                client
+                    .scoped_image_after(&self.root, &path, view, previous, cancel)
+                    .map(|(frame, v)| Some((frame, version(v))))
+            })
+            .map_err(|err| ScopedError::from_io(err, false))
+    }
+
     fn scoped_fetch(&self, path: &ScopedPath, limit: u64) -> Result<Fetched, ScopedError> {
         let path = wire_path(path);
         self.link

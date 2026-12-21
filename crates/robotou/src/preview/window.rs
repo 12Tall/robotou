@@ -43,6 +43,9 @@ fn unavailable() -> String {
 }
 
 fn media(path: &Path) -> Result<&'static str, String> {
+    if let Some(mime) = robotou_core::links::preview_image_mime(path) {
+        return Ok(mime);
+    }
     match path
         .extension()
         .and_then(|s| s.to_str())
@@ -51,11 +54,6 @@ fn media(path: &Path) -> Result<&'static str, String> {
         .as_str()
     {
         "html" | "htm" => Ok("text/html"),
-        "png" => Ok("image/png"),
-        "jpg" | "jpeg" => Ok("image/jpeg"),
-        "gif" => Ok("image/gif"),
-        "webp" => Ok("image/webp"),
-        "bmp" => Ok("image/bmp"),
         "pdf" => Ok("application/pdf"),
         _ => Err(t!(
             "Window preview supports HTML, PNG, JPEG, GIF, WebP, BMP and PDF."
@@ -215,6 +213,36 @@ impl Window {
     }
 }
 
+// The host can use a different path syntax than the desktop. Convert only
+// workspace paths to the names understood by the scoped preview reader.
+fn host_image_path(
+    root: &str,
+    windows: bool,
+    printed: &str,
+) -> Option<robotou_core::workspace_fs::RelPath> {
+    use robotou_core::workspace_fs::RelPath;
+    let root = robotou_remote::server_files::host_root(root);
+    let normalized;
+    let path = if windows {
+        normalized = printed.replace('\\', "/");
+        &normalized[..]
+    } else {
+        printed
+    };
+    let absolute = path.starts_with('/') || (windows && path.as_bytes().get(1) == Some(&b':'));
+    let relative = if absolute {
+        let root = root.trim_end_matches('/');
+        let prefix = path.get(..root.len())?;
+        if !(prefix == root || (windows && prefix.eq_ignore_ascii_case(root))) {
+            return None;
+        }
+        path[root.len()..].strip_prefix('/')?
+    } else {
+        path.strip_prefix("./").unwrap_or(path)
+    };
+    RelPath::parse(relative).ok().filter(|p| !p.is_root())
+}
+
 impl crate::app::App {
     pub(crate) fn preview_window_reader(&mut self, path: &Path) -> Result<ReadFile, String> {
         if self.remote.workspace.is_some() {
@@ -240,19 +268,56 @@ impl crate::app::App {
         }))
     }
 
-    pub(crate) fn preview_window_command(&mut self, args: &[String]) -> Result<(), String> {
-        self.poll_window_job();
-        if self.preview_window.as_ref().is_some_and(|w| w.busy) {
-            return Err(t!("Wait for the current preview to load."));
+    pub(super) fn window_input_path(&self, path: PathBuf) -> Result<PathBuf, String> {
+        if let Some(workspace) = &self.remote.workspace {
+            if robotou_core::links::preview_image_mime(&path).is_some()
+                && workspace.copies.rel(&path).is_none()
+            {
+                return host_image_path(
+                    &workspace.root,
+                    workspace.windows,
+                    &path.to_string_lossy(),
+                )
+                .map(|relative| relative.to_local(workspace.copies.root()))
+                .ok_or_else(|| t!("Image path is outside the remote workspace."));
+            }
         }
+        Ok(if path.is_absolute() {
+            path
+        } else {
+            self.files_root().join(path)
+        })
+    }
+
+    pub(super) fn selected_preview_path(&self, args: &[String]) -> Result<(PathBuf, bool), String> {
         let from_files = args.is_empty() && self.focused_id() == self.docks.files;
         let path = if from_files {
             self.panes[&self.docks.files]
                 .preview_selection()
                 .ok_or_else(|| t!("select a file"))?
+        } else if args.is_empty() && self.focused_id() == self.docks.terminal {
+            self.panes[&self.docks.terminal]
+                .preview_selection()
+                .ok_or_else(|| t!("Select an image path in the terminal or provide a path."))?
+        } else if !args.is_empty() {
+            PathBuf::from(args.join(" "))
         } else {
             self.preview_path(args)?
         };
+        let path = if !from_files && (!args.is_empty() || self.focused_id() == self.docks.terminal)
+        {
+            self.window_input_path(path)?
+        } else {
+            path
+        };
+        Ok((path, from_files))
+    }
+    pub(crate) fn preview_window_command(&mut self, args: &[String]) -> Result<(), String> {
+        self.poll_window_job();
+        if self.preview_window.as_ref().is_some_and(|w| w.busy) {
+            return Err(t!("Wait for the current preview to load."));
+        }
+        let (path, from_files) = self.selected_preview_path(args)?;
         let cancel = from_files.then(|| Arc::new(AtomicBool::new(false)));
         self.send_preview(path.clone(), cancel.clone())?;
         self.preview_window.as_mut().unwrap().follow = from_files.then_some(Follow {
@@ -385,6 +450,30 @@ impl crate::app::App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_image_paths_are_relative_to_the_correct_host_root() {
+        for (root, windows, path) in [
+            ("/srv/web", false, "/srv/web/out/a.png"),
+            ("/srv/web", false, "./out/a.png"),
+            ("/C:/Repo", true, r"c:\repo\out\a.png"),
+            ("/C:/Repo", true, r"out\a.png"),
+        ] {
+            assert_eq!(
+                host_image_path(root, windows, path).unwrap().as_str(),
+                "out/a.png"
+            );
+        }
+        for path in [
+            "/srv/web2/a.png",
+            "/srv/web/../a.png",
+            "../out/a.png",
+            "/tmp/a.png",
+        ] {
+            assert!(host_image_path("/srv/web", false, path).is_none());
+        }
+        assert!(host_image_path("/C:/Repo", true, r"D:\Repo\a.png").is_none());
+    }
 
     #[test]
     fn windows_zoom_leaves_pdf_page_input_and_altgr_alone() {

@@ -1439,6 +1439,8 @@ struct Conn {
     write: Mutex<()>,
     channels: Mutex<HashMap<u32, Chan>>,
     next_channel: AtomicU32,
+    image_busy: AtomicBool,
+    image_cache: Mutex<Option<ImageCache>>,
     /// The client takes long answers in parts.
     parts: AtomicBool,
 }
@@ -1680,6 +1682,8 @@ fn serve_client(server: &Arc<Server>, stream: Stream) {
         write: Mutex::new(()),
         channels: Mutex::new(HashMap::new()),
         next_channel: AtomicU32::new(1),
+        image_busy: AtomicBool::new(false),
+        image_cache: Mutex::new(None),
         parts: AtomicBool::new(false),
     });
     let id = server.next_id.fetch_add(1, Ordering::Relaxed);
@@ -1839,6 +1843,8 @@ fn welcome(server: &Server, conn: &Conn) -> bool {
                     !matches!(
                         **capability,
                         crate::proto::CAN_SCOPED_FILES
+                            | crate::pixels::CAP
+                            | crate::pixels::PAN_CAP
                             | crate::proto::CAN_COLLAB
                             | crate::proto::CAN_COLLAB_RECEIPTS
                     ) || crate::scoped_files::supported()
@@ -2300,6 +2306,53 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                     Err(error) => io_error(rid, &error),
                 };
                 let _ = conn.reply(&reply);
+            });
+            Ok(())
+        }
+        Op::ScopedImage {
+            root,
+            path,
+            view,
+            previous,
+        } => {
+            if let Err(err) = view.validate() {
+                return conn.reply(&io_error(rid, &err));
+            }
+            if conn.image_busy.swap(true, Ordering::AcqRel) {
+                return conn.reply(&io_error(rid, &io::Error::other("image preview busy")));
+            }
+            let conn = Arc::clone(conn);
+            std::thread::spawn(move || {
+                let result = (|| -> io::Result<_> {
+                    let (data, version) =
+                        crate::scoped_files::read(&root, &path, crate::pixels::MAX_SOURCE)?;
+                    let image = preview_source(&conn, data)?;
+                    let frame = crate::pixels::render(&image, view)?;
+                    drop(image);
+                    let shared = previous.and_then(|base| {
+                        crate::pixels::overlap(base, view, version, frame.shape.source)
+                    });
+                    Ok((
+                        crate::pixels::pack(&frame, shared)?,
+                        frame.shape.source,
+                        version,
+                        shared.is_some(),
+                    ))
+                })();
+                conn.image_busy.store(false, Ordering::Release);
+                match result {
+                    Ok((data, source, version, reused)) => {
+                        send_scoped_bytes(&conn, rid, data, |channel| crate::pixels::Opened {
+                            channel,
+                            source,
+                            version,
+                            reused,
+                        })
+                    }
+                    Err(err) => {
+                        let _ = conn.reply(&io_error(rid, &err));
+                    }
+                }
             });
             Ok(())
         }
@@ -3066,6 +3119,52 @@ fn download(conn: &Arc<Conn>, rid: u64, path: &str, limit: u64) {
     }
 }
 
+// At most one decoded source per connection. Each pan revalidates scope and
+// compares the entire bounded snapshot before reusing it, even on a hash collision.
+struct ImageCache {
+    bytes: Vec<u8>,
+    image: Arc<image::RgbImage>,
+    touched: Instant,
+}
+fn preview_source(conn: &Arc<Conn>, data: Vec<u8>) -> io::Result<Arc<image::RgbImage>> {
+    const TTL: Duration = Duration::from_secs(20);
+    {
+        let mut slot = lock(&conn.image_cache);
+        if let Some(cached) = slot.as_mut() {
+            if cached.bytes == data {
+                cached.touched = Instant::now();
+                return Ok(Arc::clone(&cached.image));
+            }
+        }
+    }
+    let image = Arc::new(crate::pixels::decode(&data)?);
+    if data.len() + image.len() <= 128 << 20 {
+        let previous = lock(&conn.image_cache).replace(ImageCache {
+            bytes: data,
+            image: Arc::clone(&image),
+            touched: Instant::now(),
+        });
+        if previous.is_none() {
+            let weak = Arc::downgrade(conn);
+            std::thread::spawn(move || {
+                let mut wait = TTL;
+                loop {
+                    std::thread::sleep(wait);
+                    let Some(conn) = weak.upgrade() else { return };
+                    let mut slot = lock(&conn.image_cache);
+                    let Some(entry) = slot.as_ref() else { return };
+                    wait = TTL.saturating_sub(entry.touched.elapsed());
+                    if wait.is_zero() {
+                        *slot = None;
+                        return;
+                    }
+                }
+            });
+        }
+    }
+    Ok(image)
+}
+
 /// `ScopedRead`: sends bytes whose version was computed after a stable no-follow bounded read.
 fn scoped_download(conn: &Arc<Conn>, rid: u64, root: &str, path: &str, limit: u64) {
     let (data, version) = match crate::scoped_files::read(root, path, limit) {
@@ -3075,9 +3174,21 @@ fn scoped_download(conn: &Arc<Conn>, rid: u64, root: &str, path: &str, limit: u6
             return;
         }
     };
+    send_scoped_bytes(conn, rid, data, |channel| crate::proto::ScopedReadOpened {
+        channel,
+        version,
+    });
+}
+
+fn send_scoped_bytes<T: serde::Serialize>(
+    conn: &Arc<Conn>,
+    rid: u64,
+    data: Vec<u8>,
+    open: impl FnOnce(u32) -> T,
+) {
     let window = Arc::new(Window::default());
     let channel = conn.open_channel(Chan::Download(Arc::clone(&window)));
-    let opened = crate::proto::ScopedReadOpened { channel, version };
+    let opened = open(channel);
     if conn.reply(&Reply::ok(rid, opened)).is_err() {
         conn.drop_channel(channel);
         return;

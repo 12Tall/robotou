@@ -43,6 +43,12 @@ fn dock_size(value: i32, lo: u16, hi: u16) -> u16 {
 impl App {
     /// Handles a mouse event using the current time for double clicks.
     pub fn handle_mouse(&mut self, ev: MouseEvent) {
+        if let Some(viewer) = &mut self.inline_image {
+            if viewer.mouse(ev) {
+                self.inline_image = None;
+            }
+            return;
+        }
         if self.desk_mouse(ev) {
             return;
         }

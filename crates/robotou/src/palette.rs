@@ -1294,6 +1294,8 @@ impl App {
                 edited = true;
             }
             KeyCode::Char(c) if !ctrl && !alt => {
+                // Kitty can report Shift+minus as the base key plus a modifier.
+                let c = if shift && c == '-' { '_' } else { c };
                 st.text.insert(st.cursor, c);
                 st.cursor += 1;
                 edited = true;
@@ -1507,6 +1509,7 @@ fn path_argument(id: &str, rest: &str) -> Option<PathArgument> {
     match id {
         "editor.open"
         | "file.preview"
+        | "file.preview_image"
         | "file.preview_window"
         | "file.preview_web"
         | "file.open_outside" => {
@@ -1816,10 +1819,24 @@ mod path_tests {
     }
 
     #[test]
+    fn terminal_image_palette_accepts_kitty_shift_minus() {
+        let mut app = App::new_default();
+        app.mode = Mode::Palette(PaletteState::with_text(">file preview"));
+        app.handle_palette_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::SHIFT));
+        app.paste_in_palette("image a");
+        app.handle_palette_key(KeyCode::Char('-').into());
+        let Mode::Palette(state) = &app.mode else {
+            panic!("palette closed")
+        };
+        assert_eq!(state.text(), ">file preview_image a-");
+    }
+
+    #[test]
     fn preview_paths_complete_like_open_paths() {
         let open = path_argument("editor.open", "./docs/report.pdf");
         for id in [
             "file.preview",
+            "file.preview_image",
             "file.preview_window",
             "file.preview_web",
             "file.open_outside",

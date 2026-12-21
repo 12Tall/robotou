@@ -106,7 +106,7 @@ pub(crate) struct FileWebPreviewPermit {
 }
 
 impl FileWebPreviewPermit {
-    pub(crate) fn read(&self, path: &ScopedPath, limit: u64) -> Result<FileWebPreviewRead, String> {
+    fn check_path(&self, path: &ScopedPath) -> Result<(), String> {
         if self.state.workspace_generation == 0
             || self.state.session_generation == 0
             || !self.state.active.load(Ordering::Acquire)
@@ -124,6 +124,38 @@ impl FileWebPreviewPermit {
         if !self.parent.is_root() && !is_under(&relative, &self.parent) && relative != self.parent {
             return Err("the host preview asset is outside the permitted parent".into());
         }
+        Ok(())
+    }
+    pub(crate) fn active(&self) -> bool {
+        self.state.active.load(Ordering::Acquire)
+    }
+    pub(crate) fn image_frame(
+        &self,
+        path: &ScopedPath,
+        view: robotou_server::pixels::View,
+        previous: Option<&robotou_server::pixels::Previous>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Option<(robotou_server::pixels::Frame, Version)>, String> {
+        self.check_path(path)?;
+        if previous.is_none()
+            && self
+                .files
+                .scoped_stat(path)
+                .map_err(|e| e.to_string())?
+                .is_some_and(|m| m.size <= 2 << 20)
+        {
+            return Ok(None);
+        }
+        let result = self
+            .files
+            .scoped_image(path, view, previous, &|| cancel() || !self.active())
+            .map_err(|e| e.to_string())?;
+        self.check_path(path)?;
+        Ok(result)
+    }
+
+    pub(crate) fn read(&self, path: &ScopedPath, limit: u64) -> Result<FileWebPreviewRead, String> {
+        self.check_path(path)?;
         let fetched = self
             .files
             .scoped_fetch(path, limit)
