@@ -905,6 +905,73 @@ fn one_server_per_place_and_stop_ends_it() {
 }
 
 #[test]
+fn upgrade_reuses_a_busy_daemon_and_releases_it_after_the_last_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let place = Place::at(dir.path().join("run"));
+    let (tx, rx) = channel();
+    let thread = {
+        let p = place.clone();
+        std::thread::spawn(move || serve(&p, Duration::from_millis(350), || tx.send(()).unwrap()))
+    };
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let client = Client::connect(&place).unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let terminal = client
+        .attach("existing", &cwd, shell_and_sum().0, 24, 80)
+        .unwrap();
+    for _ in 0..5 {
+        assert_eq!(crate::stdio::workspace_place(&place).unwrap(), place);
+    }
+    drop(terminal);
+    drop(client);
+    std::thread::sleep(Duration::from_millis(850));
+    assert!(crate::daemon::holds(&place));
+    assert!(place.running_beside().is_empty());
+    let reconnected = Client::connect(&place).unwrap();
+    assert_eq!(reconnected.list().unwrap()[0].name, "existing");
+    let terminal = reconnected
+        .attach("existing", &cwd, shell_and_sum().0, 24, 80)
+        .unwrap();
+    terminal.input(shell_and_sum().1).unwrap();
+    read_until(&terminal, "42").unwrap();
+    reconnected.kill("existing").unwrap();
+    drop(terminal);
+    drop(reconnected);
+    wait_for("idle daemon kept running after upgrade", || {
+        thread.is_finished()
+    });
+    thread.join().unwrap().unwrap();
+    assert!(!crate::daemon::holds(&place));
+    assert!(!place.token_path().exists());
+    #[cfg(unix)]
+    assert!(!place.socket_path().exists());
+}
+
+#[test]
+fn upgrade_uses_one_sibling_for_an_incompatible_server_without_stopping_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = Place::at(dir.path().join("run"));
+    let old = old_server(&main, 2);
+    let beside = crate::stdio::workspace_place(&main).unwrap();
+    assert_eq!(beside, main.protocol_sibling());
+    let (tx, rx) = channel();
+    let sibling = {
+        let p = beside.clone();
+        std::thread::spawn(move || serve(&p, Duration::from_secs(10), || tx.send(()).unwrap()))
+    };
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(crate::stdio::workspace_place(&main).unwrap(), beside);
+    assert_eq!(crate::legacy::sessions(&main).unwrap(), 2);
+    assert!(Client::connect(&beside).unwrap().list().unwrap().is_empty());
+    crate::legacy::stop(&main).unwrap();
+    old.join().unwrap();
+    assert_eq!(crate::stdio::workspace_place(&main).unwrap(), beside);
+    Client::connect(&beside).unwrap().stop().unwrap();
+    sibling.join().unwrap().unwrap();
+    assert_eq!(crate::stdio::workspace_place(&main).unwrap(), main);
+}
+
+#[test]
 fn an_idle_server_goes_by_itself() {
     let dir = tempfile::tempdir().unwrap();
     let place = Place::at(dir.path().join("run"));

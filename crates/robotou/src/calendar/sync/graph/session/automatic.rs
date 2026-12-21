@@ -272,10 +272,10 @@ fn after_enrollment(
     } else {
         tr("No sync run. Press F5 to sync this module.").to_owned()
     };
-    ui.finish(format!(
+    ui.enrolled(format!(
         "{}\n{message}\n{}",
         tr("Authorization saved."),
-        tr("For Alt+S, select this module in Settings → Automatic sync.")
+        tr("For periodic sync, select this module and enable the timer in Automatic sync.")
     ))
 }
 
@@ -303,7 +303,6 @@ pub(super) fn background_at(root: PathBuf, module: &str, stop: &AtomicBool) -> R
         return Ok(Outcome::Busy);
     };
     let ring = Keyring::shared();
-    ring.lock_if_idle(Duration::from_secs(600));
     let (unlocked, generation) = ring.get();
     let Some(unlocked) = unlocked else {
         let paths = robotou_vault::registered_vaults(None);

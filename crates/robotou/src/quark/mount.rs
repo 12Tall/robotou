@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::usb_drive;
 
 const HELLO: &[u8; 4] = b"RQD1";
 const READY: &[u8; 4] = b"OPEN";

@@ -139,6 +139,16 @@ fn option(rest: &[String], name: &str) -> Option<String> {
 fn run(args: &[String]) -> Result<i32, String> {
     validate_args(args)?;
     let (place, rest) = place_and_rest(args)?;
+    // Terminal commands must find the same daemon as a new SSH workspace.
+    // Explicit lifecycle operations below still cover all running siblings.
+    let place = if matches!(
+        rest.first().map(String::as_str),
+        Some("attach" | "list" | "labels" | "label" | "watch-label" | "kill" | "interrupt")
+    ) {
+        crate::stdio::workspace_place(&place).map_err(|e| e.to_string())?
+    } else {
+        place
+    };
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     match rest.first().map(String::as_str) {
         Some("run") => match serve_with_keepers(&place, &exe) {

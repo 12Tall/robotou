@@ -119,6 +119,10 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .bulk-bar { padding: 6px 10px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 5px; flex-wrap: wrap; background: var(--panel-alt); font-size: 12px; }
 .bulk-bar button { padding: 3px 7px; font-size: 11.5px; }
 #bulkActions:not([hidden]) { display: contents; }
+#messageMenu { position:fixed; margin:0; padding:5px; max-width:95vw; max-height:90dvh; overflow:auto; color:var(--text); background:var(--panel); border:1px solid var(--border); border-radius:8px; box-shadow:var(--shadow); }
+#messageMenu button { display:block; width:100%; text-align:left; border:0; padding:6px 12px; }
+#messageMenu button:focus { background:var(--sel-bg); }
+.msg-row:has(input:checked) { background:var(--sel-bg); }
 .page-nav:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px; padding: 6px 10px; border-top: 1px solid var(--border); }
 .page-nav span { font-size: 12px; color: var(--muted); }
 .msg-list { overflow-anchor: none; flex: 1; overflow-y: auto; }
@@ -377,6 +381,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       <div class="bulk-bar">
         <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="selectAllBox"> <span>All loaded</span></label>
         <div id="bulkActions" hidden>
+          <strong id="selectionCount" aria-live="polite"></strong>
           <button id="bulkReadBtn">Read</button><button id="bulkUnreadBtn">Unread</button><button id="bulkStarBtn">Star</button>
           <button id="bulkSpamBtn">Spam</button><button id="bulkNotSpamBtn">Not spam</button>
           <button id="bulkMoveBtn">Move</button><button id="bulkExportBtn">Export</button><button id="bulkDeleteBtn" class="danger">Delete</button>
@@ -400,7 +405,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       <section class="center-bottom" id="centerBottom" aria-labelledby="agentHeading">
         <div class="agent-header">
           <div class="agent-title"><span id="agentHeading">Mail Agent</span><span class="status-pill" id="agentModelPill">loading...</span><span class="status-pill" id="agentStatusPill">Idle</span><span class="status-pill" id="agentTargetPill">Target: not set</span></div>
-          <div style="display:flex;gap:6px;"><button id="agentTargetBtn">Use current folder</button><button id="openAgentDraftBtn" class="primary" style="display:none;">Open Agent Draft</button><button id="agentClearBtn">Clear</button></div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap"><button id="agentSettingsBtn">⚙</button><button id="agentTargetBtn">Use current folder</button><button id="openAgentDraftBtn" class="primary" style="display:none;">Open Agent Draft</button><button id="agentClearBtn">Clear</button></div>
         </div>
         <div class="agent-timeline" id="agentTimeline"></div>
         <div class="agent-input-bar">
@@ -427,6 +432,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     <button type="button" id="checkClose">Close</button>
   </div>
 </dialog>
+<dialog id="messageMenu"></dialog>
 <div class="dialog-backdrop" id="dialogBackdrop">
   <div class="safe-dialog" id="safeDialog" role="alertdialog" aria-modal="true" aria-labelledby="dialogTitle" aria-describedby="dialogMessage" tabindex="-1">
     <h2 id="dialogTitle"></h2>
@@ -492,7 +498,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     idleWarningTimer: null,
     idleLockTimer: null,
     leaseRefreshTimer: null,
-    idleTimeoutMs: 600000,
+    idleTimeoutMs: 0,
     idleWarningMs: 60000,
     activityTimer: null,
     activityLastSentAt: 0,
@@ -561,6 +567,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   };
   let notificationSerial = 0;
   let activeDialog = null;
+  let selectionAnchor = null;
 
   function localizeStatic() {
     document.title = t('robotou Mail');
@@ -588,6 +595,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     $('searchScope').setAttribute('aria-label', t('Search scope'));
     $('searchScope').options[0].textContent = t('Current folder');
     $('searchScope').options[1].textContent = t('All folders');
+    $('agentSettingsBtn').textContent = '⚙ ' + t('Agent settings');
     $('agentInput').placeholder = t('Ask Mail Agent to search, summarize, draft, or organize mail...');
     $('themeBtn').title = t('Toggle theme');
     $('lockBtn').title = t('Lock Mail and OTP');
@@ -944,6 +952,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   function trapDialogKeydown(event) {
     if (!activeDialog) return;
     event.stopPropagation();
+    if (event.key === 'Delete' && activeDialog.deleteKey) {
+      event.preventDefault();
+      if (!event.repeat && !event.isComposing && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) closeSafeDialog(true);
+      return;
+    }
     if (event.key === 'Escape') {
       event.preventDefault();
       closeSafeDialog(false);
@@ -962,10 +975,10 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     controls[(index + (event.shiftKey ? -1 : 1) + controls.length) % controls.length].focus();
   }
 
-  function confirmAction(message, confirmLabel, title = confirmLabel, input = null) {
+  function confirmAction(message, confirmLabel, title = confirmLabel, input = null, deleteKey = false) {
     if (state.locked || state.hidden || activeDialog || state.mailCheck) return Promise.resolve(false);
     return new Promise((resolve) => {
-      activeDialog = { resolve, input, returnFocus: document.activeElement, appWasInert: $('app').inert };
+      activeDialog = { resolve, input, deleteKey, returnFocus: document.activeElement, appWasInert: $('app').inert };
       $('dialogInput').hidden = !input || !!input.multiline;
       $('dialogText').hidden = !input?.multiline;
       $(input?.multiline ? 'dialogText' : 'dialogInput').value = input?.value || '';
@@ -1119,6 +1132,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     $('selectAllBox').checked = false;
     $('selectAllBox').indeterminate = false;
     $('bulkActions').hidden = true;
+    $('selectionCount').textContent = '';
     $('centerTop').textContent = '';
     $('agentTimeline').textContent = '';
     $('agentInput').value = '';
@@ -1135,6 +1149,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 
   function showPrivacyOverlay(title, text, canRetry = false) {
     state.hidden = true;
+    $('messageMenu').close();
+    selectionAnchor = null;
     closeMailboxCheck(false);
     closeSafeDialog(false, false);
     $('notificationStack').hidden = true;
@@ -1218,7 +1234,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     }
     clearSensitiveClientState();
     if (suspended) {
-      suspended.timer = setTimeout(() => { state.suspendedDraft = null; }, Math.min(60000, state.idleTimeoutMs));
+      suspended.timer = setTimeout(() => { state.suspendedDraft = null; }, Math.min(60000, state.idleTimeoutMs || 60000));
       state.suspendedDraft = suspended;
     }
     showPrivacyOverlay(
@@ -1480,7 +1496,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     clearTimeout(state.idleWarningTimer);
     clearTimeout(state.idleLockTimer);
     $('idleWarning').style.display = 'none';
-    if (state.locked || state.hidden || state.activityLeased || state.sessionGeneration === null) return;
+    if (!state.idleTimeoutMs || state.locked || state.hidden || state.activityLeased || state.sessionGeneration === null) return;
     state.idleWarningTimer = setTimeout(() => {
       $('idleWarning').textContent = t('Mail will lock soon due to inactivity.');
       $('idleWarning').style.display = '';
@@ -1547,7 +1563,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     clearTimeout(suspended?.timer);
     const restoreDraft = suspended && suspended.generation === state.sessionGeneration && data.locked === false;
     hidePrivacyOverlay();
-    if (data.idle_timeout_seconds) state.idleTimeoutMs = data.idle_timeout_seconds * 1000;
+    state.idleTimeoutMs = (data.idle_timeout_seconds || 0) * 1000;
     state.activityLeased = !!data.idle_deferred;
     clearTimeout(state.leaseRefreshTimer);
     state.leaseRefreshTimer = null;
@@ -1563,7 +1579,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
           });
         }, Math.max(50, remaining + 50));
       }
-    } else if (data.idle_seconds !== null && data.idle_seconds !== undefined) {
+    } else if (state.idleTimeoutMs && data.idle_seconds !== null && data.idle_seconds !== undefined) {
       const remaining = Math.max(0, state.idleTimeoutMs - data.idle_seconds * 1000);
       clearTimeout(state.idleWarningTimer);
       clearTimeout(state.idleLockTimer);
@@ -2158,6 +2174,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       $('msgList').focus({ preventScroll: true });
     }
     actions.hidden = !any;
+    $('selectionCount').textContent = any ? t('{count} selected', {count: selected.length}) : '';
     for (const id of ['bulkReadBtn', 'bulkUnreadBtn', 'bulkStarBtn', 'bulkMoveBtn', 'bulkSpamBtn', 'bulkNotSpamBtn', 'bulkDeleteBtn']) {
       $(id).disabled = !ready || !oneMailbox;
     }
@@ -2168,7 +2185,81 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     all.indeterminate = any && !all.checked;
   }
 
+  function markRange(row) {
+    const rows = [...$('msgList').querySelectorAll('.msg-row')];
+    const start = rows.findIndex(item => item.dataset.messageKey === selectionAnchor);
+    const end = rows.indexOf(row);
+    if (end < 0) return;
+    if (start < 0) selectionAnchor = row.dataset.messageKey;
+    const anchor = start < 0 ? end : start;
+    for (const item of rows.slice(Math.min(anchor, end), Math.max(anchor, end) + 1)) {
+      for (const key of item.memberKeys) state.selectedMessageKeys.add(key);
+      const box = item.querySelector('input');
+      box.checked = true;
+      box.indeterminate = false;
+    }
+    updateBulkControls();
+  }
+
+  const messageMenu = $('messageMenu');
+  messageMenu.addEventListener('close', () => {
+    if (!messageMenu.open) messageMenu.replaceChildren();
+  });
+  messageMenu.addEventListener('click', event => {
+    if (event.target === messageMenu) messageMenu.close();
+  });
+  messageMenu.addEventListener('keydown', event => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const buttons = [...messageMenu.querySelectorAll('button')];
+    const index = buttons.indexOf(document.activeElement);
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1
+      : (index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
+    buttons[next].focus();
+  });
+  function showMessageMenu(event, row, identities, open, box, categories) {
+    event.preventDefault();
+    if (state.listStatus !== 'ready' || state.locked || state.hidden || activeDialog || state.compose) return;
+    const marked = row.memberKeys.some(key => state.selectedMessageKeys.has(key));
+    const targets = marked ? selectedTargets() : identities;
+    if (!targets.length) return;
+    const target = targets[0];
+    const uids = targets.map(item => item.uid);
+    const menu = messageMenu;
+    open.focus({preventScroll:true});
+    menu.replaceChildren();
+    const add = (label, action) => {
+      const button = document.createElement('button');
+      button.textContent = label;
+      button.onclick = () => {
+        menu.close();
+        if (row.isConnected && state.listStatus === 'ready' && !state.locked && !state.hidden) action();
+      };
+      menu.appendChild(button);
+    };
+    add(t('Open message'), () => open.click());
+    add(t('Bayesian categories'), categories);
+    add(t('Select / deselect message'), () => box.click());
+    const count = document.createElement('strong');
+    count.textContent = t('{count} selected', {count: targets.length});
+    menu.appendChild(count);
+    if (targets.every(item => item.account === target.account && item.folder === target.folder && item.uidValidity === target.uidValidity)) {
+      add(t('Mark as read'), () => setFlags(uids, true, null, target));
+      add(t('Mark as unread'), () => setFlags(uids, false, null, target));
+      add(t('Star'), () => setFlags(uids, null, true, target));
+      add(t('Move'), () => promptMove(uids, target));
+      add(t('Delete'), () => deleteMessages(uids, false, target, true));
+    }
+    add(t('Export'), () => exportMessages(targets));
+    const rect = open.getBoundingClientRect();
+    menu.showModal();
+    const x = event.clientX || rect.left, y = event.clientY || rect.top;
+    menu.style.left = Math.max(0, Math.min(x, innerWidth - menu.offsetWidth)) + 'px';
+    menu.style.top = Math.max(0, Math.min(y, innerHeight - menu.offsetHeight)) + 'px';
+  }
+
   function renderMessages(preservePosition = false) {
+    messageMenu.close();
     const list = $('msgList');
     historyObserver?.disconnect();
     const previousScroll = list.scrollTop;
@@ -2239,6 +2330,10 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       cb.checked = rowKeys.every((key) => state.selectedMessageKeys.has(key));
       cb.indeterminate = !cb.checked && rowKeys.some(key => state.selectedMessageKeys.has(key));
       cb.setAttribute('aria-label', t('Mark this message for bulk actions'));
+      cb.addEventListener('click', event => {
+        if (event.shiftKey) markRange(row);
+        else selectionAnchor = latestMessageKey;
+      });
       cb.addEventListener('change', () => {
         if (state.listAccount !== listTarget.account || state.listFolder !== listTarget.folder || state.listUidValidity !== listTarget.uidValidity) return;
         for (const key of rowKeys) {
@@ -2281,10 +2376,25 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         meta.appendChild(source);
       }
       open.appendChild(meta);
-      open.addEventListener('click', () => {
+      const read = (categories = false) => {
         state.currentThread = threaded ? { messages, latest_uid: latest.uid } : null;
         state.focusedMessageKey = [rowTarget.account, rowTarget.folder, rowTarget.uidValidity, latest.uid].join('\u0000');
-        openMessage(latest.uid, rowTarget.account, rowTarget.folder, rowTarget.uidValidity);
+        openMessage(latest.uid, rowTarget.account, rowTarget.folder, rowTarget.uidValidity, categories);
+      };
+      open.addEventListener('click', event => {
+        if (event.shiftKey) return markRange(row);
+        if (event.ctrlKey || event.metaKey) return cb.click();
+        selectionAnchor = latestMessageKey;
+        read();
+      });
+      row.addEventListener('contextmenu', event => showMessageMenu(event, row, identities, open, cb, () => read(true)));
+      row.addEventListener('keydown', event => {
+        if (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) {
+          showMessageMenu(event, row, identities, open, cb, () => read(true));
+        } else if (event.key === 'C' && !event.altKey && !event.ctrlKey && !event.metaKey && !event.repeat && !event.isComposing && !state.compose) {
+          event.preventDefault();
+          read(true);
+        }
       });
       row.appendChild(open);
 
@@ -2349,7 +2459,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     }
   }
 
-  async function openMessage(uid, account = state.activeAccount, folder = state.activeFolder, uidValidity = state.listUidValidity) {
+  async function openMessage(uid, account = state.activeAccount, folder = state.activeFolder, uidValidity = state.listUidValidity, categoriesOpen = false) {
     const navigationEpoch = ++state.navigationEpoch;
     if (!await canLeaveDirtyDraft() || navigationEpoch !== state.navigationEpoch) return;
     if (state.mode === 'composer') {
@@ -2374,6 +2484,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         uidValidity,
         uid: detail.uid || uid,
         objectKey: targetKey,
+        categoriesOpen,
       };
       state.mode = 'reader';
       state.loadRemotePictures = !detail.invitation;
@@ -2381,6 +2492,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       renderMessages();
       renderCenterTop();
       setCompactView('content');
+      if (categoriesOpen) revealCategories();
     } catch (e) {
       if (seq !== state.msgSeq || e.stale) return;
       showToast(t('Failed to read message: {detail}', { detail: e.message }), 'error');
@@ -2416,6 +2528,14 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     }
   }
 
+  function revealCategories() {
+    const panel = $('centerTop').querySelector('.category-panel');
+    if (!panel) return showToast(t('Cannot open encrypted mail data.'), 'error');
+    panel.open = true;
+    panel.querySelector('summary').focus();
+    panel.scrollIntoView({block:'nearest'});
+  }
+
   function renderCenterTop() {
     const top = $('centerTop');
     top.textContent = '';
@@ -2445,6 +2565,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     addBtn(t('Reply'), () => openReply(msg, false));
     addBtn(t('Reply All'), () => openReply(msg, true));
     addBtn(t('Forward message'), () => openForward(msg));
+    if (msg.categories && msg.uidValidity) addBtn(t('Bayesian categories'), revealCategories);
     addBtn(t('Keep offline'), () => keepOffline(msg));
     if (isDraftsFolder(msg.folder)) {
       addBtn(t('Edit Draft'), () => openEditDraft(msg), 'primary');
@@ -4523,14 +4644,19 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       panel.replaceChildren();
       const best=data.label||data.suggestion?.name;
       const status=data.label?'Your label':data.suggestion?'Suggested category':'Local categories';
-      el('summary',panel,tr(status)+(best?' · '+best:''));
+      el('summary',panel,t('Bayesian categories')+' · '+tr(status)+(best?' · '+best:''));
       el('p',panel,tr('Only your labels train this account. Saving a preview does not enable it.'));
       if(data.suggestion)el('p',panel,tr('Clues')+' · '+data.suggestion.terms.join(' · '));
       if(data.categories.length<2)el('p',panel,tr('Label examples in at least two categories to get suggestions.'));
       else if(!best)el('p',panel,tr('No clear suggestion. Choose a category.'));
-      const labels=row(panel);
-      for(const c of data.categories){
-        const b=el('button',labels,c.name+' ('+c.count+')');b.type='button';
+      el('p',panel,t('Click a category to apply or change it.'));
+      const labels=row(panel),choices=[...data.categories];
+      for(const name of ['Work','Personal','Travel'].map(key=>t(key))){
+        if(!choices.some(c=>c.name===name))choices.push({name,count:0});
+      }
+      for(const c of choices){
+        const b=el('button',labels,(data.label===c.name?'✓ ':'')+c.name+(c.count?' ('+c.count+')':''));
+        b.type='button';
         b.onclick=()=>send({op:'label',name:c.name});
         b.setAttribute('aria-pressed',String(data.label===c.name));b.disabled=data.label===c.name;
       }
@@ -4759,7 +4885,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         isPermanent ? t('Permanently delete {count} message(s) from "{folder}"? This cannot be undone.', { count: uids.length, folder })
           : t('Move {count} message(s) to Trash', { count: uids.length }),
         isPermanent ? t('Permanently delete {count} message(s)', { count: uids.length }) : t('Delete'),
-        t('Delete')
+        t('Delete') + ' · ' + t('Delete again to confirm, Esc to cancel'), null, true
       );
       if (!confirmed || epoch !== state.sessionEpoch || navigation !== state.navigationEpoch || state.locked || state.hidden) return;
     }
@@ -5480,28 +5606,37 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   $('msgList').addEventListener('keydown', (event) => {
     if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
         state.locked || state.hidden || state.compose || state.localDialog?.open ||
-        $('dialogBackdrop').classList.contains('show') || event.altKey || event.shiftKey ||
+        $('dialogBackdrop').classList.contains('show') || event.altKey ||
+        (event.shiftKey && (event.ctrlKey || event.metaKey || !['ArrowUp','ArrowDown'].includes(event.key))) ||
         event.target.isContentEditable || event.target.closest('textarea, select, input:not([type=checkbox])')) return;
     const row = event.target.closest('.msg-row');
     const shortcut = event.ctrlKey || event.metaKey ? 'Ctrl+' + event.key.toLowerCase() : event.key;
     const action = {
       'Ctrl+f': () => { $('searchInput').focus(); $('searchInput').select(); },
       'Ctrl+a': () => $('selectAllBox').click(),
+      Escape: () => {
+        if (!state.selectedMessageKeys.size) return;
+        state.selectedMessageKeys.clear();
+        selectionAnchor = null;
+        renderMessages(true);
+      },
       n: () => $('composeBtn').click(),
       F5: () => $('refreshBtn').click(),
       ' ': () => row?.querySelector('input[type=checkbox]')?.click(),
       Delete: () => {
-        if (!row || state.listStatus !== 'ready') return;
+        if ((!row && !state.selectedMessageKeys.size) || state.listStatus !== 'ready') return;
         if (!state.selectedMessageKeys.size) row.querySelector('input[type=checkbox]')?.click();
         const selection = bulkSelection();
         if (selection) deleteMessages(selection.uids, false, selection.target, true);
       },
     };
+    if (shortcut === 'Escape' && !state.selectedMessageKeys.size) return;
     if (Object.hasOwn(action, shortcut) && (shortcut !== ' ' || event.target.matches('.msg-open'))) {
       event.preventDefault();
       if (!event.repeat) action[shortcut]();
       return;
     }
+    if (event.ctrlKey || event.metaKey) return;
     if (event.key === 'PageDown') {
       if (nearHistoryEnd()) loadOlder();
       return;
@@ -5509,13 +5644,17 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
     const buttons = [...$('msgList').querySelectorAll('.msg-open')];
     if (buttons.length === 0) return;
-    const current = buttons.indexOf(document.activeElement);
+    const current = buttons.indexOf(row?.querySelector('.msg-open'));
     let next = current;
     if (event.key === 'ArrowDown') next = Math.min(buttons.length - 1, current < 0 ? 0 : current + 1);
     if (event.key === 'ArrowUp') next = Math.max(0, current < 0 ? buttons.length - 1 : current - 1);
     if (event.key === 'Home') next = 0;
     if (event.key === 'End') next = buttons.length - 1;
     event.preventDefault();
+    if (event.shiftKey && row) {
+      if (!selectionAnchor) selectionAnchor = row.dataset.messageKey;
+      markRange(buttons[next].closest('.msg-row'));
+    }
     buttons[next].focus();
     if (event.key === 'End' || (event.key === 'ArrowDown' && nearHistoryEnd())) loadOlder();
   });
@@ -5606,6 +5745,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     const res = await mutationApi('/api/agent/cancel', {}, t('Stop Agent request'));
     if (res.snapshot) state.agent = res.snapshot;
     renderAgent();
+  });
+  $('agentSettingsBtn').addEventListener('click', async () => {
+    if (state.locked || state.hidden) return;
+    await api('POST', '/api/agent/settings', {});
+    showToast(t('Open robotou to manage Agent settings.'));
   });
   $('agentClearBtn').addEventListener('click', async () => {
     const status = state.agent && state.agent.status ? state.agent.status.state : 'idle';

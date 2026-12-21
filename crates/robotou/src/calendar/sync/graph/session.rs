@@ -272,6 +272,9 @@ trait Dialog {
     fn challenge(&self, message: String) -> Result<()>;
     fn ask(&self, message: String) -> Result<bool>;
     fn finish(&self, message: String) -> Result<()>;
+    fn enrolled(&self, message: String) -> Result<()> {
+        self.finish(message)
+    }
 }
 
 struct Terminal;

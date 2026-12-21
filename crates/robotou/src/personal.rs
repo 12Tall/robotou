@@ -1055,13 +1055,21 @@ impl<B: Board> Pane for Planner<B> {
         Handled::No
     }
     fn run_command(&mut self, id: &str, _: &[String], _: &mut Ctx) -> bool {
-        if id == B::NEW {
+        let setup = id == "sync.calendar_setup" && B::ID == "calendar";
+        if id == B::NEW || setup {
             if matches!(self.mode, Mode::Browse)
                 && self.sync_panel.is_none()
                 && self.picker.is_none()
                 && self.marked.is_empty()
             {
-                self.dispatch_action(KeyCode::Char('n'));
+                if setup {
+                    self.dispatch_action(KeyCode::Char('S'));
+                    if let Some(panel) = &mut self.sync_panel {
+                        panel.setup();
+                    }
+                } else {
+                    self.dispatch_action(KeyCode::Char('n'));
+                }
             }
             return true;
         }
@@ -1228,6 +1236,18 @@ impl<B: Board> Pane for Planner<B> {
         } else {
             self.draw(area, buf);
         }
+    }
+    fn tick_ctx(&mut self, ctx: &mut Ctx) -> bool {
+        if self
+            .sync_panel
+            .as_ref()
+            .is_some_and(|panel| panel.wants_settings())
+        {
+            self.close_sync();
+            ctx.run("settings.show", vec![format!("sync.{}", B::ID)]);
+            return true;
+        }
+        self.tick()
     }
     fn tick(&mut self) -> bool {
         let Some(panel) = &mut self.sync_panel else {

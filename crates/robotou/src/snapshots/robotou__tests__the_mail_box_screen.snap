@@ -4,7 +4,7 @@ expression: screen(&mut app)
 ---
 " File Edit View Go Run Help Sessions │ ⚷ OTP ⛁ DB ✉ Mail ⚙ Settings            files git term agent "
 " files ────── +  +/  ⟳  .* ┐ editor ────────────────────────────────────────────────────────────────"
-"   ..┌ ✉ Mail · Esc closes ───────────────────────────────────────────────────────────────────┐     "
+"   ..┌ ✉ Mail · Esc closes ──────────────────────────────────────────────────────── Actions ▾ ┐     "
 " ▾ 🗁 │ mail ───────────── ✎  ⟳ ┐ Mail (locked) × ─────────────────────────────────────────────│     "
 " │ ▸ │ No data folder (set HOME│ No data folder (set HOME or ROBOTOU_HOME), so there is       │     "
 " │   │ or ROBOTOU_HOME), so    │ nowhere to keep accounts.                                    │     "

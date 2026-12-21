@@ -125,7 +125,30 @@ enum Mode {
     Trial,
     Clear,
 }
+// Presets are choices only. They never count as training examples until selected.
+fn choices(panel: &Panel) -> Vec<(&str, usize)> {
+    let mut names: Vec<_> = panel
+        .categories
+        .iter()
+        .map(|c| (c.name.as_str(), c.count))
+        .collect();
+    for name in ["Work", "Personal", "Travel"].map(robotou_core::i18n::tr) {
+        if !names.iter().any(|(old, _)| *old == name) {
+            names.push((name, 0));
+        }
+    }
+    names
+}
+
+#[derive(Default)]
+struct Picker {
+    hits: Vec<(Rect, KeyCode, Option<usize>)>,
+    scroll: Option<usize>,
+    max: usize,
+}
+
 pub(super) struct Categories {
+    picker: Picker,
     message: Identity,
     panel: Panel,
     mode: Mode,
@@ -362,8 +385,36 @@ impl Categories {
     pub(super) fn entering(&self) -> bool {
         matches!(self.mode, Mode::New(_) | Mode::Name(_))
     }
+    pub(super) fn mouse(&mut self, ev: MouseEvent) -> Option<KeyEvent> {
+        if !matches!(self.mode, Mode::Labels | Mode::Name(_)) {
+            return None;
+        }
+        let offset = self.picker.scroll.unwrap_or(0);
+        match ev.kind {
+            MouseEventKind::ScrollDown => {
+                self.picker.scroll = Some((offset + WHEEL_STEP).min(self.picker.max))
+            }
+            MouseEventKind::ScrollUp => {
+                self.picker.scroll = Some(offset.saturating_sub(WHEEL_STEP))
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let (_, key, choice) = *self
+                    .picker
+                    .hits
+                    .iter()
+                    .find(|(area, _, _)| area.contains((ev.column, ev.row).into()))?;
+                if let Some(i) = choice {
+                    self.at = i;
+                }
+                return Some(key.into());
+            }
+            _ => {}
+        }
+        None
+    }
+
     pub(super) fn render(
-        &self,
+        &mut self,
         area: Rect,
         buf: &mut Buffer,
         account: &str,
@@ -371,16 +422,17 @@ impl Categories {
         error: bool,
     ) {
         let tr = |k: &'static str| translate(jp, k);
+        self.picker.hits.clear();
+        let mut actions = Vec::new();
         let p = &self.panel;
-        let mut lines = vec![
-            Line::styled(
-                format!("{} · {account} · F2 日本語", tr("Local categories")),
-                Style::default().fg(Color::Cyan),
+        let mut lines = vec![Line::styled(
+            format!(
+                "{} · {} · {account} · F2 日本語",
+                tr("Bayesian categories"),
+                tr("Local categories")
             ),
-            Line::raw(tr(
-                "Only your labels train this account. Saving a preview does not enable it.",
-            )),
-        ];
+            Style::default().fg(Color::Cyan),
+        )];
         if !p.automation.enabled.is_empty() {
             lines.push(Line::styled(
                 format!(
@@ -424,6 +476,47 @@ impl Categories {
                 unreachable!("report uses the scrollable viewer")
             }
             Mode::Labels => {
+                lines.push(Line::raw(tr("Click a category to apply or change it.")));
+                for (key, label) in [
+                    (KeyCode::Esc, "Back"),
+                    (KeyCode::Char('n'), "New category"),
+                    (KeyCode::Char('u'), "Forget this label"),
+                ] {
+                    if key == KeyCode::Char('u') && p.label.is_none() {
+                        continue;
+                    }
+                    actions.push((lines.len(), key, None));
+                    lines.push(Line::styled(
+                        format!("[ {} ]", tr(label)),
+                        Style::default().fg(Color::Cyan),
+                    ));
+                }
+                for (i, (name, count)) in choices(p).into_iter().enumerate() {
+                    let active = p.label.as_deref() == Some(name);
+                    let cursor = if i == self.at {
+                        focus = lines.len();
+                        "›"
+                    } else {
+                        " "
+                    };
+                    let mark = if active { "✓" } else { "○" };
+                    let suffix = if count == 0 {
+                        String::new()
+                    } else {
+                        format!(" ({count})")
+                    };
+                    let color = if active { Color::Green } else { Color::Cyan };
+                    if !active {
+                        actions.push((lines.len(), KeyCode::Enter, Some(i)));
+                    }
+                    lines.push(Line::styled(
+                        format!("{cursor} {mark} {name}{suffix}"),
+                        Style::default().fg(color),
+                    ));
+                }
+                lines.push(Line::raw(tr(
+                    "Only your labels train this account. Saving a preview does not enable it.",
+                )));
                 if p.categories.len() < 2 {
                     lines.push(Line::raw(tr(
                         "Label examples in at least two categories to get suggestions.",
@@ -459,25 +552,21 @@ impl Categories {
                 }
                 actions.push(format!("e {}", tr("Evaluate and preview batch")));
                 lines.push(Line::raw(actions.join(" · ")));
-                for (i, c) in p.categories.iter().enumerate() {
-                    let mark = if i == self.at {
-                        focus = lines.len();
-                        "›"
-                    } else {
-                        " "
-                    };
-                    lines.push(Line::raw(format!("{mark} {} ({})", c.name, c.count)));
-                }
             }
             Mode::Name(f) => {
                 lines.push(Line::raw(tr("New category")));
                 lines.extend(f.draw(true));
-                focus = lines.len() - 1;
-                lines.push(Line::raw(format!(
-                    "Enter {} · Esc {}",
-                    tr("Label this message"),
-                    tr("Cancel")
-                )));
+                actions.push((lines.len(), KeyCode::Enter, None));
+                lines.push(Line::styled(
+                    format!("[ {} ]", tr("Label this message")),
+                    Style::default().fg(Color::Cyan),
+                ));
+                focus = lines.len();
+                actions.push((lines.len(), KeyCode::Esc, None));
+                lines.push(Line::styled(
+                    format!("[ {} ]", tr("Cancel")),
+                    Style::default().fg(Color::Cyan),
+                ));
             }
             Mode::Clear => {
                 lines.push(Line::raw(tr(
@@ -548,10 +637,33 @@ impl Categories {
         if area.width == 0 {
             return;
         }
+        let mut offsets = Vec::new();
         for (i, line) in lines.iter().enumerate() {
+            offsets.push(rows.len());
             rows.extend(wrap_styled_line(line, area.width));
             if i == focus {
                 scroll = rows.len().saturating_sub(area.height as usize)
+            }
+        }
+        offsets.push(rows.len());
+        self.picker.max = rows.len().saturating_sub(area.height as usize);
+        scroll = self.picker.scroll.unwrap_or(scroll).min(self.picker.max);
+        self.picker.scroll = Some(scroll);
+        for (line, key, choice) in actions {
+            for (y, row) in rows
+                .iter()
+                .enumerate()
+                .take(offsets[line + 1])
+                .skip(offsets[line])
+            {
+                if y >= scroll && y - scroll < area.height as usize {
+                    let width = row.width().min(area.width as usize) as u16;
+                    self.picker.hits.push((
+                        Rect::new(0, (y - scroll) as u16, width, 1),
+                        key,
+                        choice,
+                    ));
+                }
             }
         }
         Paragraph::new(rows)
@@ -565,6 +677,7 @@ impl Categories {
         index: usize,
         local: &Arc<Local>,
     ) -> Option<bool> {
+        self.picker = Picker::default();
         let code = k.code;
         if code == KeyCode::Esc {
             if matches!(self.mode, Mode::Labels) {
@@ -653,7 +766,7 @@ impl Categories {
                 return Some(false);
             }
             (Mode::Labels, KeyCode::Enter) => Edit::Label {
-                name: self.panel.categories.get(self.at)?.name.clone(),
+                name: choices(&self.panel).get(self.at)?.0.to_owned(),
             },
             (Mode::Labels, KeyCode::Char('u')) if self.panel.label.is_some() => Edit::Forget,
             (Mode::Labels, KeyCode::Delete) if !self.panel.categories.is_empty() => {
@@ -711,7 +824,7 @@ impl Categories {
                 let n = if matches!(self.mode, Mode::Rules) {
                     self.panel.rules.len()
                 } else {
-                    self.panel.categories.len()
+                    choices(&self.panel).len()
                 };
                 self.at = step(self.at, n, code == KeyCode::Down);
                 return Some(false);
@@ -775,6 +888,7 @@ impl MailPane {
         let Some(open) = self.open_mut() else { return };
         let View::Read(r) = &open.view else { return };
         let Some(local) = open.boxes.get(index).and_then(|b| b.worker.local()) else {
+            self.warn(t!("Cannot open encrypted mail data."));
             return;
         };
         let Some(panel) = local.categories_for(&message, &r.raw, None) else {
@@ -782,6 +896,7 @@ impl MailPane {
             return;
         };
         let mut categories = Categories {
+            picker: Picker::default(),
             message,
             panel,
             mode: Mode::Labels,

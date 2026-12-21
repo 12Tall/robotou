@@ -41,13 +41,6 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 ("Open folder…", "workspace.open_prompt", Always),
                 ("Connect to host…", "remote.open", Always),
             ];
-            for addon in crate::addons::descriptors() {
-                for launcher in &addon.launchers {
-                    if let Some(command) = addon.new_item(launcher.id.as_str()) {
-                        list.push((command.title, command.id, Always));
-                    }
-                }
-            }
             list.push(("Save", "editor.save", Text));
             #[cfg(any(target_os = "linux", windows))]
             if app.has_pending_drafts() {

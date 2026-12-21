@@ -627,6 +627,7 @@ pub struct MailWebServer {
     state: Arc<Mutex<MailWebState>>,
     locked: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    agent_settings: Arc<AtomicBool>,
     active_conns: Arc<AtomicUsize>,
     accept_thread: Option<JoinHandle<()>>,
 }
@@ -714,7 +715,9 @@ impl MailWebServer {
             let backend = guard.backend.lock().unwrap_or_else(|e| e.into_inner());
             backend.local_handles()
         };
+        let agent_settings = Arc::new(AtomicBool::new(false));
         let ctx = Arc::new(ServerContext {
+            agent_settings: agent_settings.clone(),
             one_click: Mutex::default(),
             locals,
             port: addr.port(),
@@ -743,6 +746,7 @@ impl MailWebServer {
             locked,
             shutdown,
             active_conns,
+            agent_settings,
             accept_thread: Some(handle),
         })
     }
@@ -761,6 +765,10 @@ impl MailWebServer {
 
     pub fn token(&self) -> &str {
         &self.token
+    }
+
+    pub(crate) fn take_agent_settings(&self) -> bool {
+        self.agent_settings.swap(false, Ordering::AcqRel) && !self.is_locked()
     }
 
     pub fn app_url(&self) -> String {
@@ -855,6 +863,7 @@ impl Drop for MailWebServer {
 }
 
 struct ServerContext {
+    agent_settings: Arc<AtomicBool>,
     one_click: Mutex<Vec<robotou_mail::unsubscribe::Ticket>>,
     locals: Vec<std::sync::Weak<robotou_mail::offline::Local>>,
     port: u16,
@@ -1367,6 +1376,11 @@ fn dispatch_request(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         ("GET", "/api/agent/snapshot") => handle_agent_snapshot(ctx),
         ("POST", "/api/agent/send") => handle_agent_send(req, ctx),
         ("POST", "/api/agent/target") => handle_agent_target(ctx),
+        ("POST", "/api/agent/settings") => {
+            // Only request the native dialog. No configuration crosses the web boundary.
+            ctx.agent_settings.store(true, Ordering::Release);
+            HttpResponse::json(200, &json!({"ok": true}))
+        }
         ("POST", "/api/agent/approve") => handle_agent_approve(req, ctx),
         ("POST", "/api/agent/reject") => handle_agent_reject(req, ctx),
         ("POST", "/api/agent/cancel") => handle_agent_cancel(ctx),
@@ -1423,7 +1437,7 @@ fn locked_state_response(state: &MailWebState) -> HttpResponse {
             "mutation_outcomes": state.agent_outcomes.as_ref().map(MutationOutcomeTracker::snapshot).unwrap_or_default(),
             "session_generation": state.session_generation,
             "idle_seconds": null,
-            "idle_timeout_seconds": 600,
+            "idle_timeout_seconds": null,
             "idle_deferred": false,
             "idle_deferred_millis_remaining": null,
             "backend_released": state.backend_released
@@ -1537,7 +1551,7 @@ fn handle_state(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
             "event_seq": state.current_event_seq(),
             "session_generation": state.session_generation,
             "idle_seconds": state.keyring.as_ref().map(|keyring| keyring.idle().as_secs()),
-            "idle_timeout_seconds": 600,
+            "idle_timeout_seconds": null,
             "idle_deferred": state.keyring.as_ref().is_some_and(|keyring| keyring.has_activity_lease()),
             "idle_deferred_millis_remaining": state.keyring.as_ref().and_then(|keyring| keyring.activity_lease_remaining()).map(|remaining| remaining.as_millis() as u64),
             "backend_released": state.backend_released
@@ -2488,12 +2502,7 @@ fn handle_export(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
     }
     let mut mbox = Vec::new();
     for raw in raws {
-        mbox.extend_from_slice(b"From robotou@localhost Thu Jan 01 00:00:00 1970\r\n");
-        append_mboxrd_message(&mut mbox, &raw);
-        if !raw.ends_with(b"\n") {
-            mbox.extend_from_slice(b"\r\n");
-        }
-        mbox.extend_from_slice(b"\r\n");
+        append_mbox_message(&mut mbox, &raw);
     }
     HttpResponse::bytes(
         200,
@@ -2504,6 +2513,15 @@ fn handle_export(req: &HttpRequest, ctx: &ServerContext) -> HttpResponse {
         )],
         mbox,
     )
+}
+
+pub(crate) fn append_mbox_message(mbox: &mut Vec<u8>, raw: &[u8]) {
+    mbox.extend_from_slice(b"From robotou@localhost Thu Jan 01 00:00:00 1970\r\n");
+    append_mboxrd_message(mbox, raw);
+    if !raw.ends_with(b"\n") {
+        mbox.extend_from_slice(b"\r\n");
+    }
+    mbox.extend_from_slice(b"\r\n");
 }
 
 fn append_mboxrd_message(out: &mut Vec<u8>, raw: &[u8]) {
@@ -5849,6 +5867,27 @@ mod tests {
             assert!(Instant::now() < deadline, "background Agent did not finish");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn web_agent_settings_requests_one_native_dialog_only_while_unlocked() {
+        let (server, _mock) = start_test_server(vec![]);
+        let request = || {
+            raw_request(
+                server.addr(),
+                "POST",
+                "/api/agent/settings",
+                &[("X-Robotou-Token", server.token())],
+                Some(b"{}"),
+            )
+        };
+        assert!(!server.take_agent_settings());
+        assert_eq!(request().status, 200);
+        assert!(server.take_agent_settings());
+        assert!(!server.take_agent_settings());
+        server.lock_session();
+        assert_ne!(request().status, 200);
+        assert!(!server.take_agent_settings());
     }
 
     #[test]

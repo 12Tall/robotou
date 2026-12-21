@@ -1057,3 +1057,59 @@ fn sync_settings_save_live_and_reject_out_of_range_values() {
     key(&mut p, KeyCode::Enter);
     assert_eq!(fs::read_to_string(path).unwrap(), original);
 }
+
+#[test]
+fn settings_export_button_creates_a_portable_private_profile_without_keys_or_binaries() {
+    use std::io::Read;
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("plugins/example")).unwrap();
+    fs::create_dir_all(dir.join("keys")).unwrap();
+    fs::write(dir.join("config.toml"), "[agent]\nprovider='ollama'\n").unwrap();
+    for name in [
+        "plugins/example/plugin.toml",
+        "keymap.toml",
+        "connections.toml",
+        "terminal-connections.json",
+        "outlook-client-id",
+        "quark-client-id",
+        "keys/test.key",
+        "plugins/example/program",
+        "accounts.json",
+    ] {
+        fs::write(dir.join(name), "example").unwrap();
+    }
+    let mut pane = SettingsPane::with_dir(Some(dir.into()));
+    let area = Rect::new(10, 5, 26, 14);
+    pane.render(area, &mut Buffer::empty(area), true, &mut Vec::new());
+    let mut event = robotou_core::list::click_at(0);
+    event.column = pane.export_button.x;
+    pane.handle_mouse(event, &mut Ctx::new());
+    assert!(pane.error.is_none(), "{:?}", pane.error);
+    let path = fs::read_dir(dir.join("exports"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+    }
+    let mut zip = zip::ZipArchive::new(fs::File::open(&path).unwrap()).unwrap();
+    assert_eq!(zip.len(), 8);
+    assert!(zip.by_name("config/plugins/example/plugin.toml").is_ok());
+    assert!(zip.by_name("config/keys/test.key").is_err());
+    let mut text = String::new();
+    zip.by_name("config/config.toml")
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(text, "[agent]\nprovider='ollama'\n");
+    pane.open(FileKind::Config).unwrap();
+    draft(&mut pane, "# unsaved");
+    pane.run_command("settings.export", &[], &mut Ctx::new());
+    assert!(pane.error.is_some());
+    assert_eq!(fs::read_dir(dir.join("exports")).unwrap().count(), 1);
+}

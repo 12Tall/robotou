@@ -13,11 +13,14 @@ A terminal workspace (TUI) for coding, AI agents and SQL, written in Rust.
 
 ## Available now
 
+- Right-click a file tab to close it, other files, tabs to its left or right, or all files in that editor. Press **Shift+F10** then **t** for the active file.
 - Workspace tabs, split panes, dock panels, mouse support and saved sessions.
 - [Search files, actions and settings](docs/usage.md#the-palette) with **Alt+N**, or actions with **Alt+A**.
   Find actions by English or Chinese title, command ID or shortcut.
-- Right-click Mail, Calendar or Todo in the top row to start an email, event or task.
-  The same actions are available in the File menu and **Alt+A**.
+- Open Mail, Calendar or Todo, then click **Actions** or press **Alt+A** to create an item.
+- Right-click a session tab to manage it. Use the gear in the Agent panel to configure providers.
+- Run `remote server install` to upgrade without stopping active terminals. Supported hosts can receive incremental uploads.
+- On Linux, share a serial port or a mounted USB drive with a trusted Linux SSH host. Drive access is read-only.
 - Use **Tab / Shift+Tab** to follow the on-screen field order. In fields with suggestions,
   **Ctrl+Space** shows matches, **↑↓** selects, **Tab** completes and **Esc** closes the list.
 - New tasks in Today and Tomorrow inherit the due date. Pick Today, Tomorrow or In a week
@@ -35,6 +38,9 @@ A terminal workspace (TUI) for coding, AI agents and SQL, written in Rust.
 - [Local mail rules](docs/usage.md#automatic-rules-for-new-inbox-mail) support batch previews and per-session opt-in for new mail.
 - Press **Alt+S** to [sync selected modules](docs/usage.md#automatic-sync-experimental) in Mail, Calendar and Todo.
   Click **Retry failed** in the status bar to retry just the modules that failed.
+- Mail and OTP stay open when idle. Press **L** in OTP to lock codes separately. Right-click selected entries to export.
+  Mail exports are unencrypted. OTP exports use the vault passphrase.
+- Use **Export settings** in Settings to transfer saved configuration. Review inline values before sharing the unencrypted ZIP.
 - Validated configuration editor with save/discard prompts and external-change detection; restart to apply.
 
 See [usage and configuration](docs/usage.md) and the

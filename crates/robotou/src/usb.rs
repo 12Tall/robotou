@@ -1,5 +1,7 @@
-//! Read-only USB inventory. Opening a picker or matching a host selector never
+//! USB inventory and user-selected sharing. Opening a picker or matching a host selector never
 //! grants a lease or runs a privileged helper.
+#[cfg(target_os = "linux")]
+pub(crate) mod share;
 use crate::{app::App, modes::Mode};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use robotou_core::i18n::tr;
@@ -23,6 +25,8 @@ fn saved_hosts(path: &std::path::Path) -> Option<Vec<HostProfile>> {
 #[derive(Default)]
 pub(crate) struct Picker {
     pub probe: UsbProbe,
+    #[cfg(target_os = "linux")]
+    share: share::Controls,
     devices: Vec<UsbDevice>,
     hosts: Option<Vec<HostProfile>>,
     detail_row: usize,
@@ -219,6 +223,8 @@ impl Picker {
             });
         self.details &= same.is_some();
         self.selected = same.unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        self.setup_sources();
         true
     }
 
@@ -234,6 +240,12 @@ impl Picker {
     }
 
     pub fn rows(&self) -> Vec<String> {
+        #[cfg(target_os = "linux")]
+        {
+            if self.share.active.is_some() || self.share.confirming.is_some() {
+                return self.share.rows();
+            }
+        }
         let note = if !cfg!(target_os = "linux") && self.devices.is_empty() {
             Some("USB forwarding is available only from Linux to Linux")
         } else if self.pending.is_some() {
@@ -266,8 +278,20 @@ impl Picker {
                     label(device),
                     format!("{}  {}", tr("USB drivers"), drivers(device)),
                     remote_status(self.probe.status()),
-                    tr("USB mapping is not active in this build").into(),
+                    tr("Select a serial port or mounted drive to share.").into(),
                 ];
+                #[cfg(target_os = "linux")]
+                {
+                    let mut options = self.share.rows();
+                    if let Some(note) = self.share.note {
+                        options.push(note.into());
+                    }
+                    if self.share.options.is_empty() {
+                        options.push(tr("No USB serial port or mounted drive found.").into());
+                    }
+                    options.append(&mut rows);
+                    rows = options;
+                }
                 if self.devices.iter().filter(|d| d.id == device.id).count() > 1 {
                     rows.push(tr("Multiple devices share this VID:PID").into());
                 }
@@ -289,8 +313,30 @@ impl Picker {
         rows
     }
 
+    pub fn sharing_active(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.share.active.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+    pub fn confirming_share(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.share.confirming.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
     pub fn cursor(&self) -> usize {
-        if self.pending.is_some() {
+        if self.sharing_active() {
+            self.detail_row.min(1)
+        } else if self.pending.is_some() {
             0
         } else if self.details {
             self.detail_row
@@ -300,6 +346,10 @@ impl Picker {
     }
 
     pub fn choose(&mut self, index: usize) {
+        if self.sharing_active() {
+            self.detail_row = index.min(1);
+            return;
+        }
         if self.pending.is_some() {
             return;
         }
@@ -314,6 +364,8 @@ impl Picker {
         if self.pending.is_none() && self.filtered().nth(self.selected).is_some() {
             self.detail_row = 0;
             self.details = !self.details;
+            #[cfg(target_os = "linux")]
+            self.setup_sources();
         }
     }
 
@@ -380,8 +432,28 @@ impl Picker {
 }
 
 impl App {
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn usb_picker(&self) -> Picker {
+        Picker::open(self.remote.connection.as_ref())
+    }
+
     pub(crate) fn handle_usb_key(&mut self, key: KeyEvent) {
         if let Mode::Usb(state) = &mut self.mode {
+            if state.sharing_active() && key.code == KeyCode::Esc && key.kind == KeyEventKind::Press
+            {
+                self.mode = Mode::Normal;
+                return;
+            }
+            if (state.sharing_active() || state.confirming_share())
+                && key.kind != KeyEventKind::Press
+            {
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            if state.sharing_keys(key, self.remote.connection.as_ref(), &mut self.usb_share) {
+                self.overlay_scrollbar_content.changed();
+                return;
+            }
             if key.code == KeyCode::F(5)
                 && key.modifiers.is_empty()
                 && key.kind == KeyEventKind::Press

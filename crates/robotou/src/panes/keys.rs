@@ -32,6 +32,13 @@ pub(crate) fn common_lines() -> Vec<String> {
     let mut lines = Vec::new();
     for (heading, group) in [
         (
+            tr("File tabs…"),
+            &[
+                ("Right-click", tr("Close files from the clicked tab")),
+                ("Shift+F10 → t", tr("Close files from the active tab")),
+            ][..],
+        ),
+        (
             tr("Telnet / Serial"),
             &[
                 ("n", tr("Open connections from Sessions")),
@@ -82,11 +89,41 @@ pub(crate) fn common_lines() -> Vec<String> {
             ][..],
         ),
         (
+            tr("OTP"),
+            &[
+                ("Space / Ctrl+click", tr("toggle selection")),
+                ("Shift+↑/↓ / Shift+click", tr("Extend selection")),
+                ("Ctrl+A", tr("select all")),
+                ("Shift+F10", tr("Export selected codes")),
+                ("L", tr("Lock OTP only")),
+            ][..],
+        ),
+        (
+            tr("Mail"),
+            &[
+                ("Shift+F10", tr("Export selected messages")),
+                ("Space / Ctrl+click", tr("Select / deselect message")),
+                ("Shift+↑/↓ / Shift+click", tr("Extend selection")),
+                ("C", tr("Bayesian categories")),
+                ("Delete ×2", tr("Delete again to confirm, Esc to cancel")),
+            ][..],
+        ),
+        (
+            tr("Calendar"),
+            &[("Shift+S → A", tr("Set up Outlook Calendar sync"))][..],
+        ),
+        (
             tr("Quark Drive"),
+            &[
+                ("Ctrl+L", tr("Complete Quark sign-in in your browser")),
+                ("Ctrl+S", tr("Save and sign in")),
+            ][..],
+        ),
+        (
+            tr("Quark recovery"),
             &[
                 (tr("Delete / Right-click"), tr("Move to Robotou-Recovery")),
                 ("Ctrl+R", tr("Quark recovery")),
-                ("Ctrl+L", tr("Quark sign-in")),
             ][..],
         ),
     ] {

@@ -52,6 +52,8 @@ pub enum Hit {
     Launcher(&'static str),
     /// A registered add-on launcher. Both IDs are opaque to generic mouse/tooltip code.
     AddonLauncher { addon: String, launcher: String },
+    /// Actions owned by the currently open add-on.
+    AddonActions,
     /// Around an open box: a click there closes it.
     Backdrop,
 }

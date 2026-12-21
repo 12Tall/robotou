@@ -626,6 +626,14 @@ fn main() -> Result<()> {
         anyhow::ensure!(args.len() == 1, "invalid Quark helper arguments");
         return quark::mount::helper(args[0] == "__quark_mount_rw_v2").map_err(Into::into);
     }
+    #[cfg(target_os = "linux")]
+    if args.len() == 1 {
+        match args[0].as_str() {
+            "__usb-drive-v1" => return quark::mount::usb_drive().map_err(Into::into),
+            "__usb-serial-v1" => return usb::share::serial_helper().map_err(Into::into),
+            _ => {}
+        }
+    }
     // Reserved USB helpers are dispatched before askpass or any ordinary startup work. A
     // malformed reserved invocation is still consumed here and never becomes a workspace path.
     if let Some(result) = robotou_usb::helper::dispatch_internal(&args) {
@@ -646,6 +654,9 @@ fn main() -> Result<()> {
     if args.first().is_some_and(|a| a == "__complete") {
         completions::hidden(&args[1..]);
         return Ok(());
+    }
+    if args.first().is_some_and(|a| a == "server") && args.get(1).is_some_and(|a| a == "delta-v1") {
+        return robotou_remote::deploy::serve_delta(&args[2..]).map_err(Into::into);
     }
     // Messages of the command line are in robotou's language too.
     persist::set_language(&persist::user_config_text());

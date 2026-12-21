@@ -3,15 +3,15 @@
 //! The vault is an Ente Auth encrypted export (see `robotou_otp::ente`), so Ente can import it
 //! with the same passphrase, and robotou imports Ente's exports, plain or encrypted. The
 //! passphrase (shared with the mail tab) is asked once per run, or not at all once remembered
-//! in the system's credential store (see `robotou_vault`); the vault locks again after
-//! [`AUTO_LOCK`] without a key press here (and opens by itself when shown, if remembered), or
-//! with `L` (then it is asked until robotou restarts). Deriving the key takes about a second, so it runs on a thread.
+//! in the system credential store. L locks only OTP, leaving mail and sync running.
+//! Deriving the key takes about a second, so it runs on a thread.
 //!
 //! Keys: ↑↓ choose, Ctrl+C or double-click copies the code, v note (asks passphrase), e edit note, y copy
 //! revealed note, t edit groups, Tab/Shift+Tab or [/] switch group filter, / filter (name & groups),
 //! a add (an otpauth:// URI), i import a file, d delete (asks), n next code of a counter (HOTP)
 //! entry, L lock.
 
+mod export;
 mod qr;
 use qr::Scan;
 
@@ -19,7 +19,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
@@ -42,8 +44,8 @@ use zeroize::Zeroizing;
 
 use robotou_core::list::{render_rows, render_text, set_first, ListCursor, ListMouse};
 
-/// How long the vault stays open without a key press in this tab.
-pub const AUTO_LOCK: Duration = Duration::from_secs(10 * 60);
+#[cfg(test)]
+const FORMER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Passphrases shorter than this are refused for a new vault.
 const MIN_PASSPHRASE: usize = 8;
@@ -313,6 +315,7 @@ enum Prompt {
     ImportPassword(ImportFile, Input),
     /// Delete the entry at this vault index? `y` deletes.
     Delete(usize),
+    Export(Vec<usize>),
     /// Ask the user to type the vault passphrase manually before revealing/editing a note.
     NotePassphrase {
         entry_index: usize,
@@ -329,6 +332,7 @@ enum Prompt {
 }
 
 struct Open {
+    selection: export::Selection,
     vault: Vault,
     cursor: ListCursor,
     filter: String,
@@ -356,6 +360,7 @@ impl Open {
 
     fn set_tag_filter(&mut self, filter: TagFilter) {
         if !self.tag_filter.matches(&filter) {
+            self.selection = Default::default();
             self.tag_filter = filter;
             self.cursor.selected = 0;
             self.cursor.top = 0;
@@ -664,8 +669,7 @@ impl OtpPane {
     /// Locked on the user's word (`L`, the lock command): the remembered passphrase does not
     /// open it again in this run.
     fn lock_on_purpose(&mut self) {
-        self.seen = self.keyring.hold();
-        self.lock_here();
+        self.expire_otp_here();
     }
 
     /// The vaults the shared key opens: this one and the other tab's.
@@ -695,7 +699,6 @@ impl OtpPane {
         self.seen = generation;
         match unlocked {
             None => self.lock_here(),
-            Some(_) if self.keyring.idle_expired(AUTO_LOCK) => self.expire_otp_here(),
             Some(_) if self.keyring.otp_reauthentication_required() => self.lock_here(),
             Some(u) if matches!(self.state, State::Locked(_) | State::Create { .. }) => {
                 self.open_by_key(u)
@@ -1367,17 +1370,20 @@ impl OtpPane {
                         open.filter.pop();
                         open.cursor.selected = 0;
                         open.sync_revealed();
+                        open.selection = Default::default();
                         open.prompt = Some(Prompt::Filter);
                     }
                     KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                         open.filter.push(c);
                         open.cursor.selected = 0;
                         open.sync_revealed();
+                        open.selection = Default::default();
                         open.prompt = Some(Prompt::Filter);
                     }
                     _ => open.prompt = Some(Prompt::Filter),
                 }
                 if matches!(key.code, KeyCode::Up | KeyCode::Down) {
+                    open.selection = Default::default();
                     open.prompt = Some(Prompt::Filter);
                 }
             }
@@ -1437,9 +1443,17 @@ impl OtpPane {
                     open.prompt = Some(Prompt::ImportPassword(file, input));
                 }
             }
+            Prompt::Export(ids) => {
+                if enter || key.code == KeyCode::Char('y') {
+                    self.finish_export(&ids);
+                } else if !esc {
+                    open.prompt = Some(Prompt::Export(ids));
+                }
+            }
             Prompt::Delete(i) => {
                 if key.code == KeyCode::Char('y') && i < open.vault.entries.len() {
                     open.clear_revealed();
+                    open.selection = Default::default();
                     let gone = open.vault.entries.remove(i);
                     open.normalize_tag_filter();
                     open.cursor.clamp(Self::visible(open).len());
@@ -1604,6 +1618,20 @@ impl OtpPane {
             return Handled::Yes;
         }
         let count = Self::visible(open).len();
+        if robotou_core::keymap::control(key, 'a') {
+            open.selection.marked = Self::visible(open).into_iter().collect();
+            open.selection.anchor = None;
+            return Handled::Yes;
+        }
+        if key.modifiers == KeyModifiers::SHIFT && matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            let row = if key.code == KeyCode::Up {
+                open.cursor.selected.saturating_sub(1)
+            } else {
+                open.cursor.selected + 1
+            };
+            open.select_row(row, key.modifiers, false);
+            return Handled::Yes;
+        }
         if open.cursor.handle_key(key, count) {
             open.sync_revealed();
             return Handled::Yes;
@@ -1621,6 +1649,12 @@ impl OtpPane {
             return Handled::No;
         }
         match key.code {
+            KeyCode::Char(' ') => {
+                open.select_row(open.cursor.selected, KeyModifiers::CONTROL, false)
+            }
+            KeyCode::Esc if !open.selection.marked.is_empty() => {
+                open.selection = Default::default()
+            }
             KeyCode::Char('v') => self.toggle_or_ask_note(),
             KeyCode::Char('e') => self.start_edit_note(),
             KeyCode::Char('y') if open.revealed.is_some() => self.copy_revealed_note(),
@@ -1632,6 +1666,7 @@ impl OtpPane {
             KeyCode::BackTab => Self::cycle_tag_filter(open, false),
             _ if filter => {
                 open.clear_revealed();
+                open.selection = Default::default();
                 open.prompt = Some(Prompt::Filter);
             }
             KeyCode::Char('s') => self.start_scan(),
@@ -1919,6 +1954,20 @@ impl OtpPane {
                         Some(Prompt::ImportPassword(_, input)) => {
                             ask(&mut header, tr("Password of the encrypted export:"), input);
                         }
+                        Some(Prompt::Export(ids)) => {
+                            header.push(Line::styled(
+                                t!("Export {count} codes and notes?", count = ids.len()),
+                                bold,
+                            ));
+                            header.push(Line::styled(
+                                tr("Encrypted with your vault passphrase."),
+                                dim,
+                            ));
+                            header.push(Line::styled(
+                                format!("[{}]  [{}]", tr("Export"), tr("Cancel")),
+                                Style::default().fg(Color::Cyan),
+                            ));
+                        }
                         Some(Prompt::Delete(i)) => {
                             let ask_style = Style::default()
                                 .fg(Color::Yellow)
@@ -2010,7 +2059,14 @@ impl OtpPane {
                     if let Some(entry_index) = Self::selected(open) {
                         let label = open.vault.entries[entry_index].label();
                         header.push(Line::styled(
-                            format!("{}: {label}", tr("Selected entry")),
+                            if open.selection.marked.is_empty() {
+                                format!("{}: {label}", tr("Selected entry"))
+                            } else {
+                                t!(
+                                    "{count} selected · Right-click to export",
+                                    count = open.selection.marked.len()
+                                )
+                            },
                             dim,
                         ));
                         let row = header.len();
@@ -2079,7 +2135,18 @@ impl OtpPane {
                         if row == open.cursor.selected {
                             selected_line = Some(line_row);
                         }
-                        let (line, badge_cols) = entry_line(&open.vault.entries[i], now, width);
+                        let (mut line, mut badge_cols) =
+                            entry_line(&open.vault.entries[i], now, width);
+                        let checked = open.selection.marked.contains(&i);
+                        line.spans.insert(
+                            0,
+                            Span::styled(
+                                if checked { "[x] " } else { "[ ] " },
+                                Style::default().fg(Color::Cyan),
+                            ),
+                        );
+                        badge_cols =
+                            badge_cols.map(|(a, b)| (a.saturating_add(4), b.saturating_add(4)));
                         body.push(line);
                         if let Some((col_start, col_end)) = badge_cols {
                             note_hits.push(NoteHit {
@@ -2713,7 +2780,10 @@ impl Pane for OtpPane {
     }
 
     fn popup_paste(&mut self, text: &str, _ctx: &mut Ctx) -> Handled {
-        if matches!(self.state, State::Open(_)) && !self.keyring.touch_generation(self.seen) {
+        if matches!(self.state, State::Open(_))
+            && (self.keyring.otp_reauthentication_required()
+                || !self.keyring.touch_generation(self.seen))
+        {
             self.follow_keyring();
             return Handled::Yes;
         }
@@ -2729,7 +2799,10 @@ impl Pane for OtpPane {
     fn handle_key(&mut self, key: KeyEvent, _ctx: &mut Ctx) -> Handled {
         self.content.changed();
         self.last_key = Instant::now();
-        if matches!(self.state, State::Open(_)) && !self.keyring.touch_generation(self.seen) {
+        if matches!(self.state, State::Open(_))
+            && (self.keyring.otp_reauthentication_required()
+                || !self.keyring.touch_generation(self.seen))
+        {
             self.follow_keyring();
             return Handled::Yes;
         }
@@ -2796,7 +2869,10 @@ impl Pane for OtpPane {
     /// The codes, tag chips, and note controls take clicks while no prompt is open; a double
     /// click on an entry copies its code.
     fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
-        if matches!(self.state, State::Open(_)) && !self.keyring.is_generation_unlocked(self.seen) {
+        if matches!(self.state, State::Open(_))
+            && (self.keyring.otp_reauthentication_required()
+                || !self.keyring.is_generation_unlocked(self.seen))
+        {
             self.follow_keyring();
             return Handled::Yes;
         }
@@ -2822,6 +2898,23 @@ impl Pane for OtpPane {
             }
         }
         let layout = self.layout();
+        if matches!(&self.state,State::Open(o) if matches!(o.prompt,Some(Prompt::Export(_)))) {
+            if ev.kind == MouseEventKind::Down(MouseButton::Left)
+                && !ctx.double_click()
+                && usize::from(ev.row) + 1 == layout.header.len()
+            {
+                let end = robotou_core::cells::width(tr("Export")) + 2;
+                let col = usize::from(ev.column);
+                if col < end {
+                    self.prompt_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                } else if (end + 2..end + 4 + robotou_core::cells::width(tr("Cancel")))
+                    .contains(&col)
+                {
+                    self.prompt_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                }
+            }
+            return Handled::Yes;
+        }
         let (top, editing_groups) = match &self.state {
             State::Open(open) if open.verifying.is_none() => match &open.prompt {
                 None => (open.cursor.top, false),
@@ -2943,6 +3036,31 @@ impl Pane for OtpPane {
             },
             _ => return Handled::No,
         };
+        if matches!(
+            ev.kind,
+            MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+        ) {
+            if let Some(row) = layout
+                .entry_rows
+                .iter()
+                .position(|&r| r == top + usize::from(body_ev.row))
+            {
+                let right = ev.kind == MouseEventKind::Down(MouseButton::Right);
+                let mut modifiers = ev.modifiers;
+                if ev.column < 3 && !modifiers.contains(KeyModifiers::SHIFT) {
+                    modifiers.insert(KeyModifiers::CONTROL);
+                }
+                if let Some(open) = self.open_mut() {
+                    open.select_row(row, modifiers, right);
+                }
+                if right
+                    || modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+                        && !ctx.double_click()
+                {
+                    return Handled::Yes;
+                }
+            }
+        }
         let mouse = {
             let Some(open) = self.open_mut() else {
                 return Handled::No;
@@ -3019,7 +3137,6 @@ impl Pane for OtpPane {
                         self.keyring.touch();
                         self.last_key = Instant::now();
                     } else if !self.keyring.is_generation_unlocked(self.seen)
-                        || self.keyring.idle_expired(AUTO_LOCK)
                         || self.keyring.otp_reauthentication_required()
                     {
                         self.expire_otp_here();
@@ -3027,6 +3144,7 @@ impl Pane for OtpPane {
                     }
                     let count = vault.entries.len();
                     self.state = State::Open(Box::new(Open {
+                        selection: Default::default(),
                         vault,
                         cursor: ListCursor::default(),
                         filter: String::new(),
@@ -3098,17 +3216,6 @@ impl Pane for OtpPane {
             dirty = true;
         }
         if matches!(self.state, State::Open(_)) {
-            if let Some(generation) = self.keyring.lock_if_idle(AUTO_LOCK) {
-                self.seen = generation;
-                self.expire_otp_here();
-                return true;
-            }
-            // A running Mail task may keep the shared key alive, but must never keep OTP codes
-            // visible past OTP's own idle deadline.
-            if self.keyring.has_activity_lease() && self.keyring.idle_expired(AUTO_LOCK) {
-                self.expire_otp_here();
-                return true;
-            }
             // Codes and their seconds change every second.
             dirty |= (self.now)() != self.drawn_second;
         }
@@ -3118,7 +3225,8 @@ impl Pane for OtpPane {
     fn wants_esc(&self) -> bool {
         match &self.state {
             State::Open(open) => {
-                open.prompt.is_some()
+                !open.selection.marked.is_empty()
+                    || open.prompt.is_some()
                     || open.verifying.is_some()
                     || open.revealed.is_some()
                     || !open.filter.is_empty()
@@ -3171,6 +3279,9 @@ impl Pane for OtpPane {
                             ("L", "lock"),
                         ],
                         None => &[
+                            ("Space", "toggle selection"),
+                            ("Ctrl+A", "select all"),
+                            ("Shift+F10", "Export selected codes"),
                             ("Ctrl+C", "Copy code or double-click a row"),
                             ("v", "note"),
                             ("e", "edit note"),
@@ -3225,8 +3336,22 @@ impl Pane for OtpPane {
         }
     }
 
+    fn context_menu(&self) -> Vec<robotou_core::MenuItem> {
+        if !self.keyring.otp_reauthentication_required()
+            && self.keyring.is_generation_unlocked(self.seen)
+            && matches!(&self.state,State::Open(open) if open.prompt.is_none() && open.verifying.is_none() && open.importing.is_none() && Self::selected(open).is_some())
+        {
+            return vec![robotou_core::MenuItem {
+                command: "otp.export".into(),
+                key: String::new(),
+                label: "Export selected codes".into(),
+            }];
+        }
+        Vec::new()
+    }
     fn run_command(&mut self, id: &str, args: &[String], _ctx: &mut Ctx) -> bool {
         match id {
+            "otp.export" if args.is_empty() => self.begin_export(),
             "otp.paste" => {
                 self.paste(args.first().map(String::as_str).unwrap_or_default());
                 true
@@ -3624,7 +3749,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_expiry_stays_locked_through_real_tick_and_render_with_remembered_credential() {
+    fn remembered_otp_stays_open_through_idle_ticks_and_render() {
         #[derive(Default)]
         struct IdleClock(std::sync::atomic::AtomicU64);
         impl robotou_otp::keyring::KeyringClock for IdleClock {
@@ -3648,21 +3773,17 @@ mod tests {
         });
 
         clock.0.fetch_add(
-            AUTO_LOCK.as_millis() as u64,
+            FORMER_TIMEOUT.as_millis() as u64,
             std::sync::atomic::Ordering::SeqCst,
         );
-        assert!(pane.tick());
-        for _ in 0..20 {
-            shown(&mut pane);
-            pane.tick();
-        }
-        assert!(matches!(pane.state, State::Locked(_)), "{}", text(&pane));
-        assert_eq!(keyring.recall_state(), Recall::Idle);
-        assert!(keyring.get().0.is_none());
+        pane.tick();
+        shown(&mut pane);
+        assert!(matches!(pane.state, State::Open(_)));
+        assert!(keyring.get().0.is_some());
     }
 
     #[test]
-    fn automatic_shared_key_open_completing_at_idle_deadline_stays_locked() {
+    fn automatic_shared_key_open_completes_after_idle() {
         #[derive(Default)]
         struct IdleClock(std::sync::atomic::AtomicU64);
         impl robotou_otp::keyring::KeyringClock for IdleClock {
@@ -3690,17 +3811,17 @@ mod tests {
         pane.state = State::Unlocking(rx, None);
 
         clock.0.fetch_add(
-            AUTO_LOCK.as_millis() as u64,
+            FORMER_TIMEOUT.as_millis() as u64,
             std::sync::atomic::Ordering::SeqCst,
         );
         assert!(pane.tick());
-        assert!(matches!(pane.state, State::Locked(_)), "{}", text(&pane));
-        assert!(keyring.otp_reauthentication_required());
-        assert!(keyring.idle_expired(AUTO_LOCK));
+        assert!(matches!(pane.state, State::Open(_)));
+        assert!(!keyring.otp_reauthentication_required());
+        assert!(keyring.idle_expired(FORMER_TIMEOUT));
     }
 
     #[test]
-    fn mail_activity_lease_never_keeps_otp_codes_visible_past_idle_deadline() {
+    fn otp_manual_lock_preserves_mail_session_and_resists_shared_unlock() {
         #[derive(Default)]
         struct IdleClock(std::sync::atomic::AtomicU64);
         impl robotou_otp::keyring::KeyringClock for IdleClock {
@@ -3726,20 +3847,23 @@ mod tests {
         let lease = keyring.activity_lease(generation).unwrap();
 
         clock.0.fetch_add(
-            AUTO_LOCK.as_millis() as u64,
+            FORMER_TIMEOUT.as_millis() as u64,
             std::sync::atomic::Ordering::SeqCst,
         );
-        assert!(otp.tick());
-        assert!(matches!(otp.state, State::Locked(_)), "{}", text(&otp));
+        otp.tick();
+        assert!(matches!(otp.state, State::Open(_)));
+        otp.run_command("otp.lock", &[], &mut Ctx::new());
+        assert!(keyring.otp_reauthentication_required());
+        assert!(matches!(otp.state, State::Locked(_)));
         assert!(keyring.is_generation_unlocked(generation));
         assert_ne!(keyring.recall_state(), Recall::Idle);
 
         drop(lease);
-        assert!(keyring.idle_expired(AUTO_LOCK));
+        assert!(keyring.idle_expired(FORMER_TIMEOUT));
 
         // Later Mail activity and even a shared-key unlock are not OTP authentication.
         keyring.touch();
-        assert!(!keyring.idle_expired(AUTO_LOCK));
+        assert!(!keyring.idle_expired(FORMER_TIMEOUT));
         let unlocked = keyring.get().0.unwrap();
         keyring.lock();
         keyring.unlock(unlocked);
@@ -3842,6 +3966,60 @@ mod tests {
             row,
             modifiers: KeyModifiers::NONE,
         }
+    }
+
+    #[test]
+    fn right_click_exports_only_marked_codes_encrypted_and_cancel_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked_rich(dir.path());
+        let rows = |p: &OtpPane, i: usize| {
+            let layout = p.layout();
+            (layout.header.len() + layout.entry_rows[i]) as u16
+        };
+        let mut ctx = Ctx::new();
+        for i in [0, 2] {
+            p.handle_mouse(click(rows(&p, i), 1), &mut ctx);
+        }
+        let right = |row| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            ..click(row, 8)
+        };
+        p.handle_mouse(right(rows(&p, 0)), &mut ctx);
+        assert_eq!(p.open_mut().unwrap().export_indices(), vec![0, 2]);
+        let command = p.context_menu()[0].command.clone();
+        assert!(p.run_command(command.as_str(), &[], &mut ctx));
+        p.handle_key(key(KeyCode::Esc), &mut ctx);
+        let exports = dir.path().join("otp/exports");
+        assert!(!exports.exists());
+        assert!(p.run_command(command.as_str(), &[], &mut ctx));
+        let line = p.layout().header.len() - 1;
+        p.handle_mouse(click(line as u16, 1), &mut ctx);
+        let path = std::fs::read_dir(exports)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let file = ImportFile::read(&path).unwrap();
+        assert!(file.entries("wrong").is_err());
+        let (entries, errors) = file.entries("long passphrase").unwrap();
+        assert!(errors.is_empty());
+        assert_eq!(entries.len(), 2);
+        for (entry, i) in entries.iter().zip([0, 2]) {
+            assert!(entry.to_uri() == p.open_mut().unwrap().vault.entries[i].to_uri());
+        }
+        p.handle_mouse(right(rows(&p, 1)), &mut ctx);
+        assert_eq!(p.open_mut().unwrap().export_indices(), vec![1]);
+        p.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT), &mut ctx);
+        assert_eq!(p.open_mut().unwrap().export_indices(), vec![0, 1]);
+        p.handle_key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            &mut ctx,
+        );
+        assert_eq!(p.open_mut().unwrap().export_indices().len(), 3);
+        p.run_command("otp.lock", &[], &mut ctx);
+        assert!(p.context_menu().is_empty());
+        assert!(!p.run_command(command.as_str(), &[], &mut ctx));
     }
 
     fn ctrl_s(pane: &mut OtpPane) {
@@ -4001,7 +4179,7 @@ mod tests {
         p.settle();
         assert!(!text(&p).contains("ALICE_SECRET_RECOVERY"));
 
-        // AUTO_LOCK (lock()) also clears revealed note.
+        // Explicit lock also clears revealed notes.
         reveal_current(&mut p);
         assert!(text(&p).contains("ALICE_SECRET_RECOVERY"));
         p.lock();

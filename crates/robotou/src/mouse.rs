@@ -215,7 +215,7 @@ impl App {
                 }
                 MouseEventKind::Down(MouseButton::Left) if self.overlay_bar_down(ev) => {}
                 MouseEventKind::Down(MouseButton::Left) => {
-                    if matches!(self.mode, Mode::Quark(_) | Mode::Devices(_)) {
+                    if matches!(self.mode, Mode::Quark(_) | Mode::Devices(_) | Mode::Usb(_)) {
                         self.register_click(ev.column, ev.row, now);
                     }
                     self.click_in_overlay(ev)
@@ -302,6 +302,7 @@ impl App {
             Some(Hit::AddonLauncher { addon, launcher }) => {
                 self.toggle_addon_launcher(&addon, &launcher);
             }
+            Some(Hit::AddonActions) => self.open_addon_actions((ev.column, ev.row + 1)),
             Some(Hit::Backdrop) => self.close_modal(),
             Some(Hit::MainMenu) => self.open_main_menu((ev.column, ev.row + 1)),
             Some(Hit::Menu(index)) => self.open_menu(index),
@@ -458,15 +459,8 @@ impl App {
     /// there), then opens the pane's right-click menu at the pointer.
     fn mouse_right(&mut self, ev: MouseEvent) {
         let (id, tab) = match self.hitmap.hit(ev.column, ev.row) {
-            Some(Hit::AddonLauncher { addon, launcher }) => {
-                let command = crate::addons::descriptors()
-                    .iter()
-                    .find(|item| item.id.as_str() == addon)
-                    .and_then(|item| item.new_item(launcher))
-                    .map(|item| item.id);
-                if let Some(command) = command {
-                    self.run_command(command, Vec::new());
-                }
+            Some(Hit::AddonActions) => {
+                self.open_addon_actions((ev.column, ev.row + 1));
                 return;
             }
             Some(Hit::Pane(id)) => (*id, false),
@@ -487,6 +481,13 @@ impl App {
         {
             if self.bar_at(id, ev.column, ev.row).is_some() {
                 return;
+            }
+            if let Some(inner) = self.pane_inner(id) {
+                if ev.row == inner.y
+                    && self.file_tab_menu((ev.column, ev.row), Some(ev.column - inner.x))
+                {
+                    return;
+                }
             }
             self.forward(id, ev, false);
         }
@@ -819,16 +820,26 @@ impl App {
             }
             Mode::Quark(state) if state.restoring() => self.mode = Mode::Quark(state),
             Mode::Quark(mut state) if contains(area, ev.column, ev.row) => {
+                use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
                 let index =
-                    ui::popup_row_at(area, state.cursor(), state.rows().len(), ev.column, ev.row)
-                        .filter(|&i| !state.confirming_delete() || (i < 2 && self.clicks <= 1));
-                if let Some(i) = index {
+                    ui::popup_row_at(area, state.cursor(), state.rows().len(), ev.column, ev.row);
+                let code = index.and_then(|i| {
+                    if state.configuring() {
+                        if self.clicks == 1 && i <= 3 {
+                            state.choose(i);
+                            return (i == 3).then_some(KeyCode::Enter);
+                        }
+                        return None;
+                    }
+                    if state.confirming_delete() && (i > 1 || self.clicks > 1) {
+                        return None;
+                    }
                     state.choose(i);
-                }
+                    Some(KeyCode::Enter)
+                });
                 self.mode = Mode::Quark(state);
-                if index.is_some() {
-                    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-                    self.handle_quark_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                if let Some(code) = code {
+                    self.handle_quark_key(KeyEvent::new(code, KeyModifiers::NONE));
                 }
             }
             Mode::Lsp(mut state) if contains(area, ev.column, ev.row) => {
@@ -840,16 +851,15 @@ impl App {
                 self.mode = Mode::Lsp(state);
             }
             Mode::Usb(mut state) if contains(area, ev.column, ev.row) => {
-                if state.details {
-                    state.details = false;
-                } else if let Some(index) =
-                    ui::popup_row_at(area, state.selected, state.rows().len(), ev.column, ev.row)
-                {
+                let row =
+                    ui::popup_row_at(area, state.cursor(), state.rows().len(), ev.column, ev.row);
+                if let Some(index) = row {
                     state.choose(index);
-                    state.inspect();
                 }
-                self.overlay_scrollbar_content.changed();
                 self.mode = Mode::Usb(state);
+                if row.is_some() && self.clicks == 1 {
+                    self.handle_usb_key(ratatui::crossterm::event::KeyCode::Enter.into());
+                }
             }
             Mode::Workspaces(state) => {
                 let matches = state.matches();

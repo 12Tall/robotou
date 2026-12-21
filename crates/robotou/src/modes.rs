@@ -165,8 +165,18 @@ impl Mode {
             Mode::Ports(_) => vec![("Enter", "forward / stop"), ("type", "8080:3000")],
             Mode::Devices(state) => return state.keys(),
             Mode::Quark(state) => return state.keys(),
+            Mode::Usb(state) if state.sharing_active() => {
+                return vec![("Enter", "Stop sharing"), ("Esc", "close")]
+            }
+            Mode::Usb(state) if state.confirming_share() => {
+                return vec![("↑↓", "choose"), ("Enter", "confirm"), ("Esc", "cancel")]
+            }
             Mode::Usb(state) if state.details => {
-                return vec![("F5", "refresh"), ("Esc", "back to the list")]
+                return vec![
+                    ("Enter", "choose"),
+                    ("F5", "refresh"),
+                    ("Esc", "back to the list"),
+                ]
             }
             Mode::Usb(state) => {
                 let mut hints = vec![("Enter", "Details"), ("F5", "refresh")];
@@ -368,11 +378,32 @@ impl App {
             .collect()
     }
 
+    pub(crate) fn command_visible(&self, id: &str) -> bool {
+        if id == "sync.calendar_setup" {
+            return matches!(
+                self.modal,
+                Some(crate::app::Launcher::Addon("calendar" | "mail"))
+            );
+        }
+        if !crate::addons::command_visible(id) {
+            return false;
+        }
+        if let Some((addon, command)) = crate::addons::command(id) {
+            use robotou_addon_api::CommandTarget::*;
+            return match command.target {
+                Launcher { .. } | Overlay => true,
+                NoticeAndClose { .. } => false,
+                _ => self.focused_kind().scope() == Some(addon.as_str()),
+            };
+        }
+        true
+    }
+
     /// Exact names win over fuzzy matches, then prefer actions in the active tab or box.
     pub fn palette_items(&self, query: &str) -> Vec<CommandSpec> {
         let tab = self.tab_commands();
         let mut matches = self.registry.fuzzy(query);
-        matches.retain(|spec| crate::addons::command_visible(spec.id.as_str()));
+        matches.retain(|spec| self.command_visible(spec.id.as_str()));
         let q = query.trim();
         matches.sort_by_cached_key(|spec| {
             let exact = spec.id.as_str().eq_ignore_ascii_case(q)

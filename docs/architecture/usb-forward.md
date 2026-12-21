@@ -1,6 +1,17 @@
 # USB forwarding architecture
 
-USB forwarding is designed for a Linux device owner and a Linux SSH host. It moves the whole USB device with the kernel USB/IP drivers and installed `usbip` tools; the device is unavailable to local applications while attached remotely.
+## Available sharing modes
+
+The Linux picker currently offers USB serial streams and read-only mounted drives over
+a pinned robotou SSH channel. The client confirms the physical device and destination,
+then rechecks the device before serving the remote helper. A serial peer receives a PTY.
+A drive peer mounts a snapshot of visible names via FUSE and requests file ranges by index.
+Local access stays available. Stopping sharing or losing the connection ends the stream.
+These modes need matching robotou helpers and use no privileged USB driver operations.
+
+## Planned whole-device forwarding
+
+Whole-device USB forwarding is designed for a Linux device owner and a Linux SSH host. It moves the whole USB device with the kernel USB/IP drivers and installed `usbip` tools; the device is unavailable to local applications while attached remotely.
 
 ## Decisions
 

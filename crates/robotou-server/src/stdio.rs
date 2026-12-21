@@ -7,9 +7,25 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::client::Client;
+use crate::client::{self, Client};
 use crate::place::Place;
 use crate::proto::{read_frame, write_frame, Frame, Hello, Kind, Op, Request};
+
+/// Keep using a compatible daemon so its terminals, drafts and jobs remain reachable.
+/// An incompatible daemon may still own work. Use the existing sibling convention
+/// and keep routing to that sibling even if the original daemon has since drained.
+pub(crate) fn workspace_place(main: &Place) -> io::Result<Place> {
+    let beside = main.protocol_sibling();
+    if crate::daemon::holds(&beside) {
+        return Ok(beside);
+    }
+    match Client::connect(main) {
+        Ok(_) => Ok(main.clone()),
+        Err(e) if client::no_server(&e) => Ok(main.clone()),
+        Err(e) if client::other_version(&e).is_some() => Ok(beside),
+        Err(e) => Err(e),
+    }
+}
 
 /// Joins `input`/`output` to the server at `place` (started from `exe` if needed). Returns when
 /// the server ends the connection; the copy from `input` may still be waiting then.
@@ -24,9 +40,13 @@ pub fn relay(
         return Err(io::Error::other("expected hello"));
     }
     let mut hello: Hello = first.parse()?;
-    // Running, and of this version (an older one without sessions is replaced here).
-    drop(Client::connect_or_start(place, exe)?);
+    let place = workspace_place(place)?;
+    // A competing relay may have acquired the place lock before binding the socket.
+    // Wait for that listener and keep a client guard until our stream is connected.
+    // Never invoke legacy replacement here, even if another build wins the start race.
+    let guard = client::start_and_connect(&place, || client::start(&place, exe))?;
     let stream = Arc::new(place.connect()?);
+    drop(guard);
     hello.token = place.read_token().unwrap_or_default();
     write_frame(&mut &*stream, &Frame::json(Kind::Hello, &hello))?;
     {

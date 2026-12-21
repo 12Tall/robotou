@@ -1,8 +1,8 @@
 //! `remote server install` / `remote server remove` (M7.6-4): puts robotou's server on the
 //! connected host, or takes it away, only when the user asks, and asks a second time before
 //! doing it. A remote workspace needs the server (M8-6): a host without one, or with one of
-//! another protocol, is told so, and `install` there installs or upgrades it (an upgrade stops
-//! the server running, whose terminals end; kept jobs go on). The binary is the latest stable release for the host's platform, checked against the
+//! another protocol, is told so. An upgrade replaces the executable only. Existing
+//! connections and their daemons stay alive. The platform release is checked against the
 //! release's SHA-256 here and again on the host (see `robotou_remote::deploy`).
 
 mod lsp;
@@ -49,7 +49,7 @@ fn latest_from_release(target: &'static str) -> Result<(String, String), String>
 }
 
 /// What the check after connecting found: the host's server is older than the latest stable release
-/// (`short`), and runs `terminals` terminals that an update would end.
+/// (`short`), and runs `terminals` active terminals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewerServer {
     pub short: String,
@@ -64,7 +64,7 @@ pub struct InstallJob {
     pub target: &'static str,
     /// A Windows host: `robotou.exe` and `cmd` lines.
     pub windows: bool,
-    /// Replacing a server that runs: it is stopped once the new one is in place.
+    /// An existing installation, possibly serving other clients.
     pub upgrade: bool,
     /// A release archive copied here to install from, instead of downloading the newest build.
     pub archive: Option<std::path::PathBuf>,
@@ -109,7 +109,8 @@ pub fn install_from_release(
             (binary, digest, release.short().to_string())
         }
     };
-    progress.phase(t!("uploading"));
+    progress.phase(t!("Comparing server builds"));
+    let mut amount = binary.len() as u64;
     let destination = job.destination.clone();
     let ssh = ssh.clone();
     let cancel = progress.cancel_flag();
@@ -123,6 +124,14 @@ pub fn install_from_release(
         &digest,
         &cancel,
         &mut |done, size| {
+            if done == 0 {
+                amount = size;
+                progress.phase(if size < binary.len() as u64 {
+                    t!("Uploading changed blocks")
+                } else {
+                    t!("uploading")
+                });
+            }
             if done >= size {
                 progress.phase(t!("checking it on the host"));
             } else {
@@ -130,41 +139,28 @@ pub fn install_from_release(
             }
         },
     )
-    .map(|path| format!("{path} ({shown})"))
+    .map(|path| {
+        let mut result = format!("{path} ({shown})");
+        if amount < binary.len() as u64 {
+            result.push_str(" · ");
+            result.push_str(&t!(
+                "Incremental upload: {sent} of {total} bytes",
+                sent = amount,
+                total = binary.len()
+            ));
+        }
+        result
+    })
 }
 
-/// Stops the server running on `job`'s host with the robotou just installed there (which
-/// stops an older one too).
-fn stop_server(job: &InstallJob, transport: &dyn Transport) -> Result<(), String> {
-    let path = deploy::install_path(&job.home, job.windows);
-    let line = if job.windows {
-        robotou_remote::windows::cmd_call(&path, &["server", "stop"])
-    } else {
-        robotou_remote::quote::sh_command(&[&path, "server", "stop"])
-    };
-    let out = transport
-        .run(
-            &job.destination,
-            &line,
-            Duration::from_secs(60),
-            &AtomicBool::new(false),
-        )
-        .map_err(|e| e.to_string())?;
-    match out.status {
-        Some(0) => Ok(()),
-        _ => Err(t!(
-            "installed, but the old server did not stop: {why}",
-            why = out.stderr.trim()
-        )),
-    }
-}
+type DeployResult = Receiver<Result<String, String>>;
 
 /// What the server commands keep between calls.
 pub struct ServerDeploy {
     pub install: InstallServer,
     pub(crate) provision_lsp: fn(&InstallJob, &OpenSsh, &Job) -> String,
-    /// The install or removal running now, and its host.
-    running: Option<(String, Receiver<Result<String, String>>)>,
+    /// Destination, whether this is a removal, and the job result.
+    running: Option<(String, bool, DeployResult)>,
     /// Hosts told already that they have no server.
     hinted: Vec<String>,
     /// What to open once the connected host has its server: it was asked for before.
@@ -304,7 +300,7 @@ impl App {
                     )
                 } else {
                     t!(
-                        "a newer robotou server ({short}) is out for {destination}; it runs {terminals} terminals, which an upgrade ends",
+                        "a newer robotou server ({short}) is out for {destination}; it runs {terminals} terminals, which will keep running",
                         short,
                         destination,
                         terminals
@@ -326,7 +322,7 @@ impl App {
                 self.remote_server_install(std::slice::from_ref(&destination));
             }
             Some(NewerServer { short, terminals }) => self.notify(t!(
-                "a newer robotou server ({short}) is out for {destination}; it runs {terminals} terminals, so it was not updated: remote server install updates it (they end)",
+                "a newer robotou server ({short}) is out for {destination}; it runs {terminals} terminals, so it was not updated: remote server install updates it without stopping them",
                 short,
                 destination,
                 terminals
@@ -378,7 +374,7 @@ impl App {
                     "The robotou server on {destination} is too old",
                     destination
                 ),
-                t!("Upgrade it and open the folder (its terminals end, kept jobs go on)"),
+                t!("Upgrade and open the folder (existing sessions keep running)"),
             )
         } else {
             (
@@ -492,7 +488,7 @@ impl App {
                 },
                 message: if upgrade {
                     t!(
-                        "{source}, uploads it and stops the server running: its terminals end (kept jobs go on).",
+                        "{source}. Transfer changed blocks when possible. Existing sessions keep running. The new build takes effect on the next server start.",
                         source
                     )
                 } else {
@@ -543,13 +539,12 @@ impl App {
         self.add_job(progress.watch());
         std::thread::spawn(move || {
             let result = robotou_remote::askpass::may_ask(|| {
-                install(&job, &transport, &ssh, &progress).and_then(|path| {
+                install(&job, &transport, &ssh, &progress).map(|path| {
                     let mut message = if job.upgrade {
-                        // The server running is the old one: stopped, the next connection starts
-                        // the new one.
-                        progress.phase(t!("stopping the old server"));
-                        stop_server(&job, transport.as_ref())?;
-                        t!("upgraded the robotou server: {path}", path)
+                        t!(
+                            "Server updated on disk: {path}. Existing sessions keep running.",
+                            path
+                        )
                     } else {
                         t!("installed the robotou server: {path}", path)
                     };
@@ -557,12 +552,12 @@ impl App {
                         let summary = provision_lsp(&job, &ssh, &progress);
                         message = format!("{summary} · {message}");
                     }
-                    Ok(message)
+                    message
                 })
             });
             let _ = tx.send(result);
         });
-        self.remote.deploy.running = Some((destination.clone(), rx));
+        self.remote.deploy.running = Some((destination.clone(), false, rx));
         self.notify(t!(
             "installing the robotou server on {destination}…",
             destination
@@ -632,7 +627,7 @@ impl App {
                 let _ = tx.send(result);
             });
         }
-        self.remote.deploy.running = Some((destination.clone(), rx));
+        self.remote.deploy.running = Some((destination.clone(), true, rx));
         self.notify(t!(
             "removing the robotou server from {destination}…",
             destination
@@ -644,13 +639,17 @@ impl App {
     /// changed.
     pub(crate) fn poll_server_deploy(&mut self) -> bool {
         let mut changed = self.poll_server_check();
-        let finished = self
-            .remote
-            .deploy
-            .running
-            .as_ref()
-            .and_then(|(destination, rx)| rx.try_recv().ok().map(|r| (destination.clone(), r)));
-        if let Some((destination, result)) = finished {
+        let finished =
+            self.remote
+                .deploy
+                .running
+                .as_ref()
+                .and_then(|(destination, removing, rx)| {
+                    rx.try_recv()
+                        .ok()
+                        .map(|r| (destination.clone(), *removing, r))
+                });
+        if let Some((destination, removing, result)) = finished {
             self.remote.deploy.running = None;
             let installed = result.is_ok();
             match result {
@@ -662,10 +661,20 @@ impl App {
                 )),
             }
             if let Some(conn) = self.remote.connection.as_mut() {
-                if conn.destination() == destination {
-                    conn.connect();
-                    if installed {
-                        self.remote.pending_open = self.remote.deploy.open_after.take();
+                if conn.destination() == destination && installed {
+                    // Replacing an established HostLink would also interrupt live channels.
+                    if removing
+                        || matches!(
+                            conn.state(),
+                            ConnectionState::NoServer(_) | ConnectionState::OldServer { .. }
+                        )
+                    {
+                        conn.connect();
+                    }
+                    if !removing {
+                        if let Some(pending) = self.remote.deploy.open_after.take() {
+                            self.remote.pending_open = Some(pending);
+                        }
                     }
                 }
             }

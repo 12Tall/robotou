@@ -233,6 +233,98 @@ impl App {
         });
     }
 
+    pub(crate) fn open_addon_actions(&mut self, at: (u16, u16)) {
+        let Some(crate::app::Launcher::Addon(alias)) = self.modal else {
+            return;
+        };
+        let Some((owner, launcher)) = crate::addons::launcher_for_alias(alias) else {
+            return;
+        };
+        let Some(addon) = crate::addons::descriptors()
+            .into_iter()
+            .find(|a| a.id == owner)
+        else {
+            return;
+        };
+        let mut items = Vec::new();
+        let mut push = |label: &str, command: &str| {
+            items.push(MenuItem {
+                key: self.chord_of(command),
+                label: label.into(),
+                command: command.into(),
+            })
+        };
+        if let Some(new) = addon.new_item(launcher.id.as_str()) {
+            push(new.title, new.id);
+        }
+        if matches!(alias, "mail" | "calendar") {
+            push("Set up Outlook Calendar sync", "sync.calendar_setup");
+        }
+        if alias == "mail" {
+            push("Agent settings", "settings.agent");
+        }
+        for setting in addon.settings.iter().filter(|s| s.launcher == launcher.id) {
+            push(
+                setting.title,
+                &format!("addon.settings {} {}", owner, setting.id),
+            );
+        }
+        for command in &addon.commands {
+            if matches!(command.target, robotou_addon_api::CommandTarget::AllViews) {
+                push(command.title, command.id);
+            }
+        }
+        if let Some(pane) = self.panes.get(&self.focused_id()) {
+            for item in pane.context_menu() {
+                if !items.iter().any(|i| i.command == item.command) {
+                    items.push(item);
+                }
+            }
+        }
+        if !items.is_empty() {
+            self.mode = Mode::Context(ContextMenu {
+                at,
+                items,
+                question: Some(tr(launcher.title).into()),
+                ..Default::default()
+            });
+        }
+    }
+
+    pub(crate) fn file_tab_menu(&mut self, at: (u16, u16), col: Option<u16>) -> bool {
+        let Some(pane) = self.panes.get(&self.focused_id()) else {
+            return false;
+        };
+        let Some((index, id)) = pane.file_tab_at(col) else {
+            return false;
+        };
+        let n = pane.sub_tab_count();
+        let actions = [
+            ("c", "Close file", "one", false),
+            ("o", "Close other files", "others", n <= 1),
+            ("l", "Close tabs to the left", "left", index == 0),
+            ("r", "Close tabs to the right", "right", index + 1 == n),
+            ("a", "Close all files", "all", false),
+        ];
+        let mut menu = ContextMenu {
+            at,
+            ..Default::default()
+        };
+        for (key, label, scope, disabled) in actions {
+            menu.items.push(MenuItem {
+                key: key.into(),
+                label: label.into(),
+                command: format!("editor.close_files {scope} {id}").as_str().into(),
+            });
+            menu.dimmed.push(disabled);
+        }
+        if index == pane.active_sub_tab() {
+            menu.keys.push(self.chord_of("editor.close_tab"));
+        }
+        self.mode = Mode::Context(menu);
+        true
+    }
+
     /// The right-click menu of the focused pane's tab.
     pub(crate) fn open_tab_menu(&mut self, at: (u16, u16)) {
         self.mode = Mode::Context(ContextMenu {

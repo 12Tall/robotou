@@ -113,12 +113,17 @@ fn render_modal(
     let ModalArea { outer, inner } = modal_area(screen, app.hint_row());
     hits.push(body, Hit::Backdrop);
     frame.render_widget(Clear, outer);
-    let title = format!(
+    let mut title = format!(
         " {} {} · {} ",
         launcher.symbol(),
         tr(launcher.word()),
         tr("Esc closes")
     );
+    if matches!(launcher, crate::app::Launcher::Addon(_))
+        && title.width() + tr("Actions").width() + 7 > outer.width as usize
+    {
+        title = format!(" {} {} ", launcher.symbol(), tr(launcher.word()));
+    }
     frame.render_widget(
         Block::bordered()
             .title(title)
@@ -126,6 +131,21 @@ fn render_modal(
         outer,
     );
     hits.push(outer, Hit::Pane(focused));
+    if matches!(launcher, crate::app::Launcher::Addon(_)) && outer.width >= 8 {
+        let label = format!(" {} ▾ ", tr("Actions"));
+        let text = if label.width() + tr(launcher.word()).width() + 8 <= outer.width as usize {
+            label.as_str()
+        } else {
+            " ⋯ "
+        };
+        let width = text.width() as u16;
+        let button = Rect::new(outer.right() - width - 1, outer.y, width, 1);
+        frame.render_widget(
+            Paragraph::new(text).style(Style::default().fg(Color::Black).bg(Color::Cyan)),
+            button,
+        );
+        hits.push(button, Hit::AddonActions);
+    }
     let panes = box_panes(app);
     let alone = panes.len() == 1;
     let mut caret = None;
@@ -348,10 +368,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Mode::Usb(state) => render_popup(
             frame,
             area,
-            if state.details {
-                "USB details · read only"
+            if state.sharing_active() || state.details {
+                "USB sharing"
             } else {
-                "Local USB devices · read only"
+                "Local USB devices"
             },
             &state.query,
             &state.rows(),

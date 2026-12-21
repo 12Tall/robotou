@@ -470,3 +470,40 @@ fn task_hits_follow_the_scrolled_list_and_not_the_frame_origin() -> Result<()> {
     assert!(matches!(p.mode, Mode::Delete(_)));
     Ok(())
 }
+
+#[test]
+#[cfg(feature = "mail")]
+fn mail_calendar_offer_respects_cancel_enablement_and_existing_link() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    std::fs::write(tmp.path().join("microsoft.grant"), b"fixture")?;
+    let mut app = crate::app::App::new_default();
+    crate::addons::set_runtime_enabled("calendar", false).unwrap();
+    app.execute("mail.open_tui", vec![])?;
+    app.execute("sync.offer_calendar", vec![])?;
+    assert!(crate::confirm::asked(&app).contains(tr("Set up Outlook Calendar sync?")));
+    app.handle_key(KeyCode::Esc.into());
+    assert_eq!(app.focused_kind().scope(), Some("mail"));
+    assert!(!crate::addons::is_enabled("calendar"));
+    app.execute("sync.offer_calendar", vec![])?;
+    app.answer_confirm(true);
+    assert!(
+        matches!(&app.mode, crate::modes::Mode::Confirm(s) if s.confirm.command.as_str()=="sync.calendar_setup")
+    );
+    crate::addons::set_runtime_enabled("calendar", true).unwrap();
+    let id = app.ws.alloc_pane_id();
+    app.panes.insert(
+        id,
+        Box::new(Planner::<Calendar>::new(Some(tmp.path().to_owned()))),
+    );
+    app.answer_confirm(true);
+    assert_eq!(app.focused_id(), id);
+    assert!(crate::tests::screen(&mut app).contains("previously linked"));
+    app.handle_key(KeyCode::Char('s').into());
+    app.tick();
+    assert_eq!(app.focused_kind(), PaneKind::Settings);
+    assert_eq!(
+        std::fs::read(tmp.path().join("microsoft.grant"))?,
+        b"fixture"
+    );
+    Ok(())
+}

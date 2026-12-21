@@ -1285,6 +1285,28 @@ fn alt_f12_focuses_then_hides_then_shows_terminal() {
 }
 
 #[test]
+fn agent_settings_button_opens_provider_configuration_and_returns_to_agent() {
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::Char('0'), KeyModifiers::ALT);
+    let id = app.focused_id();
+    let tools = app.panes[&id].toolbar();
+    let index = tools
+        .iter()
+        .position(|t| t.command == "settings.agent")
+        .unwrap();
+    draw_sized(&mut app, 140, 40);
+    let area = rect_of(&app, &Hit::Tool(id, index));
+    let (x, y) = (area.x, area.y);
+    click(&mut app, x, y);
+    assert_eq!(app.modal, Some(Launcher::Settings));
+    assert!(screen_sized(&mut app, 140, 40).contains("Set up an agent provider"));
+    press(&mut app, KeyCode::Char('p'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(app.focused_id(), id);
+}
+
+#[test]
 fn alt_digits_are_jetbrains_tool_windows_and_ctrl_shift_f12_hides_them_all() {
     let mut app = App::new_default();
     // Alt+9 shows and focuses git; again (focused) hides it.
@@ -4653,7 +4675,7 @@ fn workspace_parent_reports_a_top_or_an_unknown_root() {
 }
 
 #[test]
-fn quick_new_commands_match_the_file_menu_and_current_build() {
+fn quick_new_commands_stay_in_their_addon_window() {
     let mut app = App::new_default();
     app.open_menu(0);
     let Mode::Context(menu) = &app.mode else {
@@ -4662,10 +4684,11 @@ fn quick_new_commands_match_the_file_menu_and_current_build() {
     for name in ["mail", "calendar", "todo"] {
         let id = format!("{name}.new");
         let included = name != "mail" || cfg!(feature = "mail");
-        assert_eq!(
-            menu.items.iter().any(|item| item.command.as_str() == id),
-            included
-        );
+        assert!(!menu.items.iter().any(|item| item.command.as_str() == id));
+        assert!(!app
+            .palette_items("")
+            .iter()
+            .any(|item| item.id.as_str() == id));
         assert_eq!(app.registry.get(&id).is_some(), included);
         if included {
             assert_eq!(
@@ -4682,7 +4705,7 @@ fn quick_new_commands_match_the_file_menu_and_current_build() {
 
 #[cfg(feature = "mail")]
 #[test]
-fn quick_new_right_click_opens_the_mail_composer_in_one_step() {
+fn quick_new_in_mail_actions_opens_the_mail_composer() {
     let mut app = App::new_default();
     app.execute(
         "mail.open_folder",
@@ -4706,8 +4729,20 @@ fn quick_new_right_click_opens_the_mail_composer_in_one_step() {
         },
     );
     let at = (rect.x + 1, rect.y);
-    assert!(app.tooltip_at(at).unwrap().join(" ").contains("New email"));
-    right_click(&mut app, at.0, at.1);
+    assert!(!app.tooltip_at(at).unwrap().join(" ").contains("New email"));
+    click(&mut app, at.0, at.1);
+    draw(&mut app);
+    let button = rect_of(&app, &Hit::AddonActions);
+    click(&mut app, button.x, button.y);
+    let Mode::Context(menu) = &app.mode else {
+        panic!("mail actions")
+    };
+    assert_eq!(menu.items[0].command.as_str(), "mail.new");
+    assert!(menu
+        .items
+        .iter()
+        .any(|item| item.command.as_str() == "sync.calendar_setup"));
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert_eq!(app.focused_id(), reader);
     assert!(screen(&mut app).contains("New message from"));
     assert_eq!(app.boxes[&Launcher::Mail].pane_ids().len(), 2);
@@ -7291,6 +7326,40 @@ fn mail_app_cjk_agent_controls_click_their_visible_display_cells() {
 
 #[cfg(feature = "mail")]
 #[test]
+fn mail_app_context_menu_executes_reader_commands() {
+    let mut app = App::new_default();
+    app.execute(
+        "mail.open_folder",
+        vec!["fixture@example.com".into(), "INBOX".into()],
+    )
+    .unwrap();
+    let mail = app.focused_id();
+    app.panes.insert(
+        mail,
+        Box::new(robotou_mail_addon::tui::MailPane::reading_for_test(
+            "reader".into(),
+        )),
+    );
+    draw_sized(&mut app, 80, 24);
+    press(&mut app, KeyCode::F(10), KeyModifiers::SHIFT);
+    let Mode::Context(menu) = &mut app.mode else {
+        panic!("missing message menu")
+    };
+    assert!(menu
+        .items
+        .iter()
+        .any(|i| i.command.as_str() == "mail.export 1"));
+    menu.selected = menu
+        .items
+        .iter()
+        .position(|i| i.command.as_str() == "mail.delete")
+        .unwrap();
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(screen_sized(&mut app, 80, 24).contains("Delete this message"));
+}
+
+#[cfg(feature = "mail")]
+#[test]
 fn mail_app_compact_selector_and_hidden_hints_keep_questions_visible() {
     let mut app = App::new_default();
     app.hint_learning.mode = crate::hintbar::HintsMode::Off;
@@ -9584,4 +9653,45 @@ fn app_folder_transfer_conflicts_apply_all_cancel_and_summary_are_exact() {
         app.answer_confirm(true);
         assert!(app.quit);
     }
+}
+
+#[test]
+fn file_tab_context_uses_clicked_file_and_keyboard_uses_active_file() {
+    let a = TempFile::new("tabs-a", "alpha");
+    let b = TempFile::new("tabs-b", "beta");
+    let mut app = App::new_default();
+    for file in [&a, &b] {
+        app.execute(
+            "editor.open",
+            vec![file.path.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+    }
+    type_text(&mut app, "changed");
+    let (x, y) = find_text(&draw(&mut app), "tabs-a").unwrap();
+    right_click(&mut app, x, y);
+    let Mode::Context(menu) = &app.mode else {
+        panic!("no file menu")
+    };
+    assert_eq!(menu.dimmed, [false, false, true, false, false]);
+    press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+    let question = crate::confirm::asked(&app);
+    assert!(question.contains("tabs-b") && !question.contains("tabs-a"));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(app.focused_sub_tab_count(), 2);
+    draw_sized(&mut app, 50, 14);
+    press(&mut app, KeyCode::F(10), KeyModifiers::SHIFT);
+    press(&mut app, KeyCode::Char('t'), KeyModifiers::NONE);
+    let Mode::Context(menu) = &app.mode else {
+        panic!("no file menu")
+    };
+    assert_eq!(menu.dimmed, [false, false, false, true, false]);
+    press(&mut app, KeyCode::Char('l'), KeyModifiers::NONE);
+    let question = crate::confirm::asked(&app);
+    assert!(question.contains("tabs-a") && !question.contains("tabs-b"));
+    draw(&mut app);
+    let (x, y) = crate::confirm::yes_button(&app);
+    click(&mut app, x, y);
+    assert_eq!(app.focused_sub_tab_count(), 1);
+    assert!(screen(&mut app).contains("changed"));
 }

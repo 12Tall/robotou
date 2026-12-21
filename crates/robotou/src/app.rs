@@ -410,6 +410,8 @@ pub struct App {
     pub(crate) jobs: Vec<robotou_core::jobs::JobWatch>,
     /// The app-owned recursive file transfer, if any.
     pub(crate) transfers: crate::transfer::app::TransferCoordinator,
+    #[cfg(target_os = "linux")]
+    pub(crate) usb_share: Option<crate::usb::share::Mapping>,
     pub(crate) quark_mount: Option<crate::quark::mount::Mount>,
     /// Synchronizes editor dirty transitions with every local publication.
     pub(crate) local_publication_gate: crate::publication_gate::PublicationGate,
@@ -615,6 +617,8 @@ impl App {
             quit_armed: false,
             jobs: Vec::new(),
             transfers: crate::transfer::app::TransferCoordinator::default(),
+            #[cfg(target_os = "linux")]
+            usb_share: None,
             quark_mount: None,
             local_publication_gate,
             jobs_frame: 0,
@@ -1407,6 +1411,10 @@ impl App {
         dirty |= self.poll_palette();
         dirty |= self.poll_remote();
         dirty |= self.poll_quark_mount();
+        #[cfg(target_os = "linux")]
+        {
+            dirty |= self.poll_usb_share();
+        }
         dirty |= self.poll_quark();
         if let Mode::Usb(state) = &mut self.mode {
             if state.poll() | state.probe.poll(self.remote.connection.as_ref()) {
@@ -2746,6 +2754,32 @@ impl App {
     }
 
     fn execute_inner(&mut self, id: &str, mut args: Vec<String>) -> anyhow::Result<()> {
+        if id == "settings.agent_from_mail" {
+            if matches!(self.mode, Mode::Normal)
+                && (self.modal.is_none() || self.focused_kind().scope() == Some("mail"))
+            {
+                self.run_settings_command("settings.agent", Vec::new())?;
+            } else {
+                self.notify(t!("Open Agent settings from Actions."));
+            }
+            return Ok(());
+        }
+        if id == "sync.offer_calendar" {
+            // Browser sign-in can finish while the user is working in another pane.
+            if matches!(self.mode, Mode::Normal) && self.focused_kind().scope() == Some("mail") {
+                self.ask(robotou_core::Confirm {
+                    title: t!("Set up Outlook Calendar sync?"),
+                    message: t!("Mail is connected. Calendar needs separate Microsoft permission. Check the account and choose what to sync."),
+                    items: Vec::new(),
+                    yes: t!("Set up sync"),
+                    command: "sync.calendar_setup".into(),
+                    args: Vec::new(),
+                });
+            } else {
+                self.notify(t!("Mail is connected. Open Calendar and press Shift+S then A to set up Outlook sync."));
+            }
+            return Ok(());
+        }
         if self.desk.secondary && !self.desk.away() && crate::desk::main_window_only(id) {
             bail!(t!("Switch projects in the main window"));
         }
@@ -2920,6 +2954,14 @@ impl App {
             }
             "editor.save_new" => self.save_new_file(&args)?,
             "subtab.new" => self.send_subtab(PaneEvent::NewSubTab),
+            "editor.file_tabs" => {
+                let at = self
+                    .pane_inner(self.focused_id())
+                    .map_or((1, 1), |r| (r.x, r.y));
+                if !self.file_tab_menu(at, None) {
+                    self.notify(t!("Not available now"));
+                }
+            }
             "subtab.close" => self.close_subtab()?,
             "pane.send_esc" => {
                 self.dispatch_to_pane(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -3291,7 +3333,7 @@ impl App {
                     bail!(t!("Usage: usb or remote usb list"));
                 }
                 self.overlay_scrollbar_content.changed();
-                self.mode = Mode::Usb(crate::usb::Picker::open(self.remote.connection.as_ref()));
+                self.mode = Mode::Usb(self.usb_picker());
             }
             "ssh.connect" => match args.first() {
                 Some(destination) => {
@@ -3597,6 +3639,13 @@ impl App {
             "app.update" => self.update_command(args),
             "lsp.install_answer" => self.answer_lsp_install(&args)?,
             "problems.open" => self.open_problems(true),
+            "sync.calendar_setup" => {
+                robotou_core::take_confirmed(&mut args);
+                if !args.is_empty() {
+                    bail!(t!("Not available now"));
+                }
+                self.launch_addon("calendar", "calendar", false, Some("sync.calendar_setup"))?;
+            }
             "sync.settings" => {
                 let field = crate::sync_hub::setup_field(&self.focused_kind()).unwrap_or("sync");
                 self.run_settings_command("settings.show", vec![field.into()])?;
@@ -4439,6 +4488,7 @@ fn build_registry() -> CommandRegistry {
             .args("[path]"),
         CommandSpec::new("editor.next_tab", "Editor: next tab"),
         CommandSpec::new("editor.prev_tab", "Editor: previous tab"),
+        CommandSpec::new("editor.file_tabs", "File tabs…").slash("editor tabs"),
         CommandSpec::new("editor.close_tab", "Editor: close tab").slash("editor close"),
         CommandSpec::new("goto.file", "Search everywhere: files, recent, actions"),
         CommandSpec::new("project.find", "Find a text in the project's files")
@@ -4681,6 +4731,7 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("nav.forward", "Navigate forward"),
         CommandSpec::new("problems.open", "Show problems").slash("problems"),
         CommandSpec::new("sync.settings", "Automatic sync settings"),
+        CommandSpec::new("sync.calendar_setup", "Set up Outlook Calendar sync"),
         CommandSpec::new("sync.now", "Sync selected modules now"),
         CommandSpec::new("sync.retry", "Retry failed sync modules"),
         CommandSpec::new("sync.history", "Sync history"),

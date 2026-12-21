@@ -63,6 +63,7 @@ rustix = { version = "1", features = ["termios"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { version = "0.16", default-features = false }
+serial2 = { version = "0.2.39", features = ["unix"] }
 libc.workspace = true
 rustix = { version = "1", features = ["net", "process", "stdio", "fs"] }
 

@@ -2,6 +2,7 @@
 //! copies use the Files pane's existing transfer and collision handling.
 mod drive;
 mod history;
+mod setup;
 use history::History;
 use mount::recovery;
 pub(crate) mod mount;
@@ -24,7 +25,9 @@ use std::time::{Duration, Instant};
 enum Error {
     Missing,
     Credentials,
+    InvalidEnv,
     SignIn,
+    Browser,
     Protocol,
     Command,
     Limit,
@@ -44,8 +47,10 @@ impl Error {
     fn text(self) -> &'static str {
         match self {
             Self::Missing => tr("Configure Quark Drive before connecting."),
+            Self::InvalidEnv => tr("Fix ROBOTOU_QUARK_CLIENT_ID and restart robotou."),
             Self::Credentials => tr("Check your Quark application ID and system keyring."),
             Self::SignIn => tr("Press Ctrl+L to authorize Quark Drive in your browser."),
+            Self::Browser => tr("No browser available. Retry Ctrl+L on a desktop."),
             Self::Command => {
                 tr("Quark command failed. Check the connection or sign in with Ctrl+L.")
             }
@@ -169,6 +174,8 @@ fn folder_path(folder: &Folder) -> String {
 }
 
 enum Task {
+    Open,
+    Enroll(setup::Setup),
     List(Folder),
     Delete(Folder, Entry),
     History(Folder, String),
@@ -179,6 +186,8 @@ enum Task {
     Copy(Entry, Target),
 }
 enum Response {
+    NeedsLogin,
+    Setup(Error),
     Listed(Folder, Vec<Entry>),
     Deleted(Entry),
     History(recovery::Page),
@@ -203,6 +212,7 @@ impl Drop for Worker {
 
 #[derive(Default)]
 pub(crate) struct Picker {
+    setup: Option<setup::Setup>,
     folder: Folder,
     entries: Vec<Entry>,
     matches: Vec<usize>,
@@ -235,7 +245,7 @@ impl Picker {
             };
         }
         let mut picker = Self::default();
-        picker.start(Task::List(Vec::new()));
+        picker.start(Task::Open);
         picker
     }
 
@@ -253,8 +263,8 @@ impl Picker {
             Task::Preview(..) => tr("Finding the original Quark folder…"),
             Task::Restore(..) => tr("Restoring in Quark Drive…"),
             Task::Delete(..) => tr("Moving to Robotou-Recovery…"),
-            Task::Login => tr("Complete Quark sign-in in your browser"),
-            Task::List(_) => tr("Loading Quark Drive…"),
+            Task::Login | Task::Enroll(_) => tr("Complete Quark sign-in in your browser"),
+            Task::List(_) | Task::Open => tr("Loading Quark Drive…"),
             Task::Copy(..) => tr("Downloading from Quark Drive…"),
         };
         self.confirm = None;
@@ -263,10 +273,16 @@ impl Picker {
         if std::thread::Builder::new()
             .name("quark-drive".into())
             .spawn(move || {
+                let interactive = matches!(task, Task::Login | Task::Open | Task::Enroll(_));
                 let work = || {
-                    let mut client = drive::connect()?;
+                    let (mut client, task) = match task {
+                        Task::Enroll(form) => (drive::enroll(form, &stop)?, Task::List(Vec::new())),
+                        other => (drive::connect()?, other),
+                    };
                     let cli = client.as_mut();
                     let folder = match task {
+                        Task::Open => return open_drive(cli, &stop),
+                        Task::Enroll(_) => unreachable!(),
                         Task::Login => {
                             cli.login(&stop)?;
                             Vec::new()
@@ -302,7 +318,13 @@ impl Picker {
                         cli.browse(id, &stop, Instant::now() + Duration::from_secs(90))?;
                     Ok(Response::Listed(folder, entries))
                 };
-                let _ = tx.send(work());
+                let result = match work() {
+                    Err(e @ (Error::Missing | Error::Credentials)) if interactive => {
+                        Ok(Response::Setup(e))
+                    }
+                    result => result,
+                };
+                let _ = tx.send(result);
             })
             .is_err()
         {
@@ -329,6 +351,10 @@ impl Picker {
     }
 
     pub fn paste(&mut self, text: &str) {
+        if let Some(form) = &mut self.setup {
+            form.insert(text.trim_end_matches(['\r', '\n']));
+            return;
+        }
         if self.attached.is_some()
             || self.worker.is_some()
             || self.deleting.is_some()
@@ -345,6 +371,12 @@ impl Picker {
     }
 
     pub fn header(&self) -> String {
+        if let Some(form) = &self.setup {
+            return form
+                .problem
+                .unwrap_or_else(|| tr("Set up Quark Drive"))
+                .into();
+        }
         if let Some((label, _, _)) = &self.attached {
             return label.clone();
         }
@@ -362,6 +394,9 @@ impl Picker {
     }
 
     pub fn rows(&self) -> Vec<String> {
+        if let Some(form) = &self.setup {
+            return form.rows();
+        }
         if let Some((_, ready, writable)) = &self.attached {
             return vec![if *ready && *writable {
                 tr("Mounted read-write · F6 to unmount")
@@ -388,13 +423,6 @@ impl Picker {
                 }
                 .into(),
                 tr("Move to Robotou-Recovery").into(),
-            ];
-        }
-        if self.error == Some(Error::Missing) {
-            return vec![
-                Error::Missing.text().into(),
-                tr("Native access requires ROBOTOU_QUARK_CLIENT_ID.").into(),
-                tr("See Quark Drive setup in the usage guide.").into(),
             ];
         }
         if let Some(err) = self.error {
@@ -434,6 +462,13 @@ impl Picker {
     }
 
     pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
+        if self.setup.is_some() {
+            return vec![
+                ("Tab", "next field"),
+                ("Ctrl+S", "Save and sign in"),
+                ("Esc", "cancel"),
+            ];
+        }
         if self.attached.is_some() {
             return vec![("F6", "unmount"), ("Enter", "browse"), ("Esc", "close")];
         }
@@ -447,9 +482,6 @@ impl Picker {
         if self.confirm.is_some() || self.deleting.is_some() {
             return vec![("Enter", "confirm"), ("Esc", "cancel")];
         }
-        if self.error == Some(Error::Missing) {
-            return vec![("F5", "refresh"), ("Esc", "close")];
-        }
         if self.error.is_some() {
             return vec![
                 ("F5", "refresh"),
@@ -462,6 +494,7 @@ impl Picker {
         }
         vec![
             ("Enter", "open / copy"),
+            ("Ctrl+L", "Quark sign-in"),
             ("Delete", "Move to Robotou-Recovery"),
             ("Ctrl+R", "Quark recovery"),
             ("Ctrl+S", "copy selection"),
@@ -478,7 +511,9 @@ impl Picker {
     }
 
     pub fn cursor(&self) -> usize {
-        if self.worker.is_some() || self.error.is_some() {
+        if let Some(form) = &self.setup {
+            form.focus
+        } else if self.worker.is_some() || self.error.is_some() {
             0
         } else if let Some(history) = &self.history {
             history.cursor()
@@ -488,6 +523,9 @@ impl Picker {
     }
 
     pub fn choose(&mut self, at: usize) {
+        if let Some(form) = &mut self.setup {
+            return form.choose(at);
+        }
         if self.worker.is_none() && self.error.is_none() {
             if let Some(history) = &mut self.history {
                 return history.choose(at);
@@ -508,7 +546,8 @@ impl Picker {
     }
 
     pub(crate) fn can_delete(&self, index: usize) -> bool {
-        self.worker.is_none()
+        self.setup.is_none()
+            && self.worker.is_none()
             && self.attached.is_none()
             && self.history.is_none()
             && self.confirm.is_none()
@@ -521,11 +560,24 @@ impl Picker {
         self.deleting.is_some()
     }
 
+    pub(crate) fn configuring(&self) -> bool {
+        self.setup.is_some()
+    }
+
     fn key(&mut self, key: KeyEvent, app: &mut App) -> bool {
         if key.kind == KeyEventKind::Release {
             return false;
         }
         let once = key.kind == KeyEventKind::Press;
+        if let Some(form) = &mut self.setup {
+            if key.code == KeyCode::Esc {
+                return true;
+            }
+            if form.key(key) && app.quark_mount.is_none() {
+                self.start_setup();
+            }
+            return false;
+        }
         if self.attached.is_some() {
             if !once {
                 return false;
@@ -729,6 +781,23 @@ impl Picker {
     }
 }
 
+// Only a user opening the picker can start OAuth. Never retry a mutation,
+// refresh, mount or failed login by launching a browser.
+fn open_drive(client: &dyn Drive, stop: &AtomicBool) -> Result<Response> {
+    match client.browse("0", stop, Instant::now() + Duration::from_secs(90)) {
+        Err(Error::SignIn) if !stop.load(Ordering::Acquire) => Ok(Response::NeedsLogin),
+        listed => Ok(Response::Listed(Vec::new(), listed?)),
+    }
+}
+
+impl Picker {
+    fn start_setup(&mut self) {
+        if let Some(form) = self.setup.take() {
+            self.start(Task::Enroll(form));
+        }
+    }
+}
+
 impl App {
     pub(crate) fn handle_quark_key(&mut self, key: KeyEvent) {
         if !matches!(self.mode, Mode::Quark(_)) {
@@ -799,7 +868,16 @@ impl App {
         state.worker = None;
         self.overlay_scrollbar_content.changed();
         match result {
-            Err(err) => state.error = Some(err),
+            Ok(Response::NeedsLogin) if self.quark_mount.is_none() => state.start(Task::Login),
+            Ok(Response::NeedsLogin) => state.error = Some(Error::SignIn),
+            Ok(Response::Setup(error)) if self.quark_mount.is_none() => {
+                let mut setup = setup::Setup::new();
+                if error == Error::Credentials {
+                    setup.problem = Some(error.text());
+                }
+                state.setup = Some(setup);
+            }
+            Ok(Response::Setup(err)) | Err(err) => state.error = Some(err),
             Ok(Response::History(page)) => match &mut state.history {
                 Some(history) => history.refresh(page),
                 None => state.history = Some(History::new(page)),

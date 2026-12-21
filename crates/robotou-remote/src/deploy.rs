@@ -4,8 +4,11 @@
 //! nothing outside `~/.robotou` is touched. Where the binary comes from (a release download,
 //! checked against the release's own digest) is the caller's business.
 
-use std::sync::atomic::AtomicBool;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+mod delta;
+pub use delta::serve as serve_delta;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use robotou_core::t;
 
@@ -98,13 +101,12 @@ pub fn install_with(
     let dot = format!("{home}/.robotou");
     let dir = format!("{home}/{INSTALL_DIR}");
     let path = install_path(home, windows);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
+    let mut nonce = [0; 16];
+    getrandom::getrandom(&mut nonce).map_err(|e| e.to_string())?;
+    let nonce = u128::from_le_bytes(nonce).to_string();
     // Windows runs only what ends in `.exe`.
     let temp = format!(
-        "{dir}/.robotou.upload-{nanos}{}",
+        "{dir}/.robotou.upload-{nonce}{}",
         if windows { ".exe" } else { "" }
     );
     let host = Host {
@@ -123,19 +125,71 @@ pub fn install_with(
                 .map_err(|e| t!("cannot create {folder} on the host: {e}", folder, e))?;
         }
     }
-    let size = binary.len() as u64;
-    let written = client.write_file_with(&temp, binary, 0o755, true, &mut |done| {
-        uploaded(done, size);
-        !cancel.load(std::sync::atomic::Ordering::Relaxed)
-    });
-    if let Err(e) = written {
-        return Err(t!("cannot upload to {temp}: {e}", temp, e));
+    // This role is served by the installed executable, independently of any live daemon.
+    // An old build that does not know delta-v1 simply gets a normal upload.
+    let check_cancel = || {
+        if cancel.load(Ordering::Relaxed) {
+            Err(t!("stopped"))
+        } else {
+            Ok(())
+        }
+    };
+    check_cancel()?;
+    let candidate = if (delta::MIN..=delta::LIMIT).contains(&binary.len())
+        && client
+            .lstat(&path)
+            .is_ok_and(|a| a.is_file() && a.size.is_some_and(|s| s <= delta::LIMIT as u64))
+    {
+        host.delta(&path, None)
+            .and_then(|index| delta::plan(&index, binary, cancel))
+    } else {
+        None
+    };
+    check_cancel()?;
+    let mut send = |sftp: &mut Sftp, name: &str, data: &[u8]| {
+        let size = data.len() as u64;
+        uploaded(0, size);
+        check_cancel()?;
+        sftp.client()
+            .write_file_with(name, data, 0o600, true, &mut |done| {
+                uploaded(done, size);
+                !cancel.load(Ordering::Relaxed)
+            })
+            .map_err(|e| t!("cannot upload to {temp}: {e}", temp = name, e))
+    };
+    let mut staged = false;
+    if let Some(patch) = candidate {
+        let patch_name = format!("{dir}/.robotou.delta-{nonce}");
+        send(&mut sftp, &patch_name, &patch)?;
+        let client = sftp.client();
+        let applied = !cancel.load(Ordering::Relaxed) && host.delta(&path, Some(&nonce)).is_some();
+        let _ = client.remove(&patch_name);
+        if applied && !cancel.load(Ordering::Relaxed) && host.check_digest(&temp, sha256).is_ok() {
+            staged = true;
+        } else {
+            let _ = client.remove(&temp);
+        }
     }
-    let checked = client
-        .set_permissions(&temp, 0o755)
-        .map_err(|e| t!("cannot make {temp} executable: {e}", temp, e))
-        .and_then(|()| host.check_digest(&temp, sha256))
-        .and_then(|()| host.check_runs(&temp));
+    if !staged {
+        check_cancel()?;
+        send(&mut sftp, &temp, binary)?;
+    }
+    let client = sftp.client();
+    let checked = check_cancel()
+        .and_then(|()| {
+            if staged {
+                Ok(())
+            } else {
+                host.check_digest(&temp, sha256)
+            }
+        })
+        .and_then(|()| {
+            client
+                .set_permissions(&temp, 0o755)
+                .map_err(|e| t!("cannot make {temp} executable: {e}", temp, e))
+        })
+        .and_then(|()| host.check_runs(&temp))
+        .and_then(|()| check_cancel());
     if let Err(why) = checked {
         let _ = client.remove(&temp);
         return Err(why);
@@ -150,17 +204,18 @@ pub fn install_with(
                 let _ = client.remove(&format!("{dir}/{}", entry.name));
             }
         }
-        if client.stat(&path).is_ok() {
-            let old = format!("{dir}/{}{nanos}.exe", robotou_server::cli::REPLACED_PREFIX);
-            if let Err(e) = client.rename(&path, &old) {
-                let _ = client.remove(&temp);
-                return Err(t!("cannot move the old {path} aside: {e}", path, e));
-            }
-            aside = Some(old);
+    }
+    if (windows || !client.rename_replaces()) && client.lstat(&path).is_ok() {
+        let old = format!(
+            "{dir}/{}{nonce}{}",
+            robotou_server::cli::REPLACED_PREFIX,
+            if windows { ".exe" } else { "" }
+        );
+        if let Err(e) = client.rename(&path, &old) {
+            let _ = client.remove(&temp);
+            return Err(t!("cannot move the old {path} aside: {e}", path, e));
         }
-    } else if !client.rename_replaces() {
-        // Plain SFTP v3 does not rename over a file; this server's rename is not atomic then.
-        let _ = client.remove(&path);
+        aside = Some(old);
     }
     if let Err(e) = client.rename(&temp, &path) {
         let _ = client.remove(&temp);
@@ -169,6 +224,10 @@ pub fn install_with(
             let _ = client.rename(&old, &path);
         }
         return Err(t!("cannot move the upload to {path}: {e}", path, e));
+    }
+    if let Some(old) = aside {
+        // A Windows process can still hold this file. A later upgrade retries cleanup.
+        let _ = client.remove(&old);
     }
     Ok(reported_path(home, windows))
 }
@@ -188,6 +247,21 @@ impl Host<'_> {
             .map_err(|e| e.to_string())
     }
 
+    fn delta(&self, path: &str, nonce: Option<&str>) -> Option<Vec<u8>> {
+        let mut args = vec!["server", "delta-v1"];
+        if let Some(nonce) = nonce {
+            args.push(nonce);
+        }
+        let command = if self.windows {
+            crate::windows::cmd_call(&crate::windows::native_path(path), &args)
+        } else {
+            args.insert(0, path);
+            sh_command(&args)
+        };
+        let out = self.run(&command).ok()?;
+        (out.status == Some(0)).then_some(out.stdout)
+    }
+
     /// The SHA-256 the host computes for `path` (SFTP form) must be `expected`.
     fn check_digest(&self, path: &str, expected: &str) -> Result<(), String> {
         let line = if self.windows {
@@ -199,7 +273,7 @@ impl Host<'_> {
         };
         let out = self.run(&line)?;
         match digest_in(&String::from_utf8_lossy(&out.stdout)) {
-            Some(got) if got == expected.to_ascii_lowercase() => Ok(()),
+            Some(got) if out.status==Some(0) && got == expected.to_ascii_lowercase() => Ok(()),
             Some(got) => Err(t!(
                 "the upload does not match its SHA-256 on the host (got {got}, expected {expected})",
                 got,

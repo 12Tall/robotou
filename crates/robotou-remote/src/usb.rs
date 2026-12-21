@@ -55,6 +55,38 @@ impl Pin {
     }
 }
 
+/// Fixed unprivileged helper on exactly the link inspected by the user.
+#[derive(Clone)]
+pub struct ShareTarget {
+    pin: Arc<Pin>,
+    path: String,
+    pub destination: String,
+}
+
+impl ShareTarget {
+    pub fn matches(&self, connection: Option<&Connection>) -> bool {
+        self.pin.matches(connection)
+    }
+
+    pub fn current(&self) -> bool {
+        self.pin.current()
+    }
+
+    pub fn start(&self, serial: bool) -> std::io::Result<robotou_server::client::Process> {
+        if !self.current() {
+            return Err(std::io::ErrorKind::NotConnected.into());
+        }
+        let role = if serial {
+            "__usb-serial-v1"
+        } else {
+            "__usb-drive-v1"
+        };
+        self.pin
+            .client
+            .spawn(&[self.path.clone(), role.into()], "/", &Default::default())
+    }
+}
+
 struct Slot(Arc<AtomicBool>);
 
 impl Drop for Slot {
@@ -72,6 +104,22 @@ pub struct UsbProbe {
 }
 
 impl UsbProbe {
+    pub fn share_target(&self, connection: &Connection) -> Option<ShareTarget> {
+        let pin = self.pin.as_ref()?;
+        if !matches!(self.status, ProbeStatus::Tools { .. }) || !pin.matches(Some(connection)) {
+            return None;
+        }
+        let ConnectionState::Connected(caps) = connection.state() else {
+            return None;
+        };
+        let path = caps.server.as_ref().filter(|p| valid_binary(p))?.clone();
+        Some(ShareTarget {
+            pin: pin.clone(),
+            path,
+            destination: connection.destination().into(),
+        })
+    }
+
     pub fn status(&self) -> ProbeStatus {
         self.status
     }

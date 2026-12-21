@@ -23,7 +23,7 @@ Your own keymap takes precedence. Text fields and shells keep their editing keys
 | Action where available | Key |
 | --- | --- |
 | New list item or message / open or edit / cancel | n / Enter / Esc |
-| Start an email, event or task from another pane | Right-click **Mail**, **Calendar** or **Todo** in the top row |
+| Start an email, event or task | Open its window and choose **Actions** in the upper right |
 | Search or filter / next or previous match | Ctrl+F / F3 or Shift+F3 |
 | Mark / select all / copy / save | Space / Ctrl+A / Ctrl+C / Ctrl+S |
 | Save a new task or event and start another with the same date or start time | Shift+Enter or click **Save and add** when space permits |
@@ -136,10 +136,9 @@ again closes it, and what it showed is kept for the next time (`launcher toggle 
 first. DB and Mail open their boxes the same way (see [SQL](#sql-sqlite) and [Mail](#mail)). When the row is narrow, the launchers keep only
 their symbols, from the right; then the panel words at the right shrink to their first letter.
 
-Right-click **Mail**, **Calendar** or **Todo** to start a new item.
-The **File** menu and **Alt+A** offer the same actions, including when
-the launcher is hidden. If the add-on is disabled, confirm that you want to
-enable it to continue directly to the form.
+Open **Mail**, **Calendar** or **Todo** and click **Actions** in the window title.
+On small screens the button reads **⋯**. The window owns its commands and settings.
+Alt+A searches actions for the open add-on. Existing shortcuts and command lines remain available.
 
 | Action | Command | Starting point |
 | --- | --- | --- |
@@ -311,6 +310,12 @@ blank tab. Ctrl+S opens `editor save-new ` in the command palette. Enter a filen
 new files: Esc or a conflict leaves your draft untitled. After saving, Ctrl+S saves
 the same file normally. Remote workspaces do not fall back to a local destination.
 
+**Editor file tabs.** Right-click a file tab to close it, all other files, the tabs to
+its left or right, or all files in that editor. The clicked tab sets the boundary even
+if you are editing another file. For the active tab press **Shift+F10** then **t**, or
+run `editor tabs`. Review the list before a group closes. A star marks unsaved files.
+**Esc** cancels the whole operation. Closing a file does not delete it from disk.
+
 A pane of the main area can hold other panes as tabs, one shown at a time: its header then lists
 them (`untitled │ untitled`), a click shows one, its `×` or a middle click closes it (so do
 Alt+W and Ctrl+F4; unsaved text is asked about first), a right click opens its menu, and dragging one onto
@@ -443,8 +448,11 @@ The top-row Mail, OTP, DB and Settings launchers keep their existing shortcuts a
 
 **Running sessions.** Choose a running row with Alt+O, click its tab, or press
 Alt+Shift+PageUp/PageDown (`session prev` / `session next`). The extra row appears
-only with multiple sessions and enough room. A star means unsaved edits; the counters
-show active jobs and important notices. Sessions → Running sessions (`session running`)
+only with multiple sessions and enough room. A cyan edge marks the active session.
+A star means unsaved edits. ▶ marks running jobs and ! marks alerts. Local, remote,
+connecting, disconnected and separate windows have distinct icons. Narrow tabs omit the text.
+Right-click a tab to see jobs or messages, or choose **Close session**. Check the
+session name and any unsaved files before confirming. Esc cancels. Sessions → Running sessions (`session running`)
 shows the full list. Sessions → Workspace activity (`session activity`) opens a job or
 notice in its originating session. Switching parks the old workspace in this process:
 its buffers, connection, running tasks and exclusive lock stay live. Alt+Q closes the
@@ -851,18 +859,15 @@ Resting the pointer on an entry shows its path from the top and its git state.
 Quark Drive is a bundled add-on, enabled by default. Unmount before disabling it in
 **Settings → Add-ons** or set `enabled = false` under `[addons.quark]` and restart.
 
-**Native Rust access (experimental)** needs a registered Quark application and no Node.js or Skill.
-It has not been tested against a live account. Register the loopback redirect
-`http://127.0.0.1:43867/quark/callback` and set `ROBOTOU_QUARK_CLIENT_ID` to your app ID.
-In the client's OS keyring use service `robotou-quark` and accounts `<app-id>:sign` and
-`<app-id>:secret` for your signing key and OAuth client secret. Ctrl+L opens browser authorization.
-The access token is stored under `<app-id>:access`. Sign in again when it expires.
-Keep all secrets out of workspace configuration.
+**Native Rust Web API access (experimental)** requires a registered application with
+the callback `http://127.0.0.1:43867/quark/callback`. On first use, enter your application ID,
+signing key and OAuth client secret locally if prompted. Click **Save and sign in** or
+press Ctrl+S to open browser authorization. With an existing configuration the browser
+opens automatically when sign-in is needed. Ctrl+L starts another sign-in.
 
-**Compatibility mode** is used only when the app ID is unset. It looks for Node.js and the
-[official Quark Drive Skill](https://www.quark.cn/documents/help/quark-drive-skill) 1.0.20.
-For a custom installation, set `ROBOTOU_QUARK_CLI` to the absolute path of the trusted
-`scripts/quark-drive.cjs` file before starting robotou.
+After authorization the OS keyring stores the signing key, secret and access token under
+service `robotou-quark`, accounts `<app-id>:sign`, `<app-id>:secret` and `<app-id>:access`.
+The public ID is saved in the profile's `quark-client-id` unless `ROBOTOU_QUARK_CLIENT_ID` is set.
 
 Select a destination folder in Files, then choose **File → Quark Drive** or run `quark`.
 With a file selected, its parent is the destination. Press Ctrl+L to sign in through the
@@ -1385,6 +1390,15 @@ without overwriting an existing path). Conflict detection is optimistic: it does
 non-cooperating external writer that races the final comparison/rename. Read-only and symlink files
 are refused; the editor accepts UTF-8 files up to 1 MiB.
 
+Use **Export settings** in the Settings header or run `settings export`.
+The ZIP appears under `exports/` in the configuration directory. It contains the saved
+config and keymap, SQL and terminal connections, Outlook and Quark application IDs,
+and plugin manifests. Unsaved drafts, key files, vaults, plugin programs and session
+data are excluded. The ZIP is unencrypted. Inline values and paths remain intact.
+Inspect the files before transfer. On the new client, close robotou, copy the contents
+of `config/` into its configuration directory, check machine-specific paths and restart.
+Reinstall plugins and supply credentials locally.
+
 A successful save shows **RESTART REQUIRED**. No live component is reconfigured. Settings drafts are
 not persisted in sessions; environment secret values are never fetched by the settings editor.
 
@@ -1489,8 +1503,22 @@ Under **Settings → Remote hosts**, select the host’s **usb** field. Press
 **Ctrl+Space** to list local models, **Tab** to insert a suggestion and **Enter**
 to save. You can also type space-separated `VID:PID` pairs. Clear the field to
 remove the selectors. A selector covers all devices of that model, including
-identical units. The current build only previews matches. It cannot attach or
-detach hardware, and neither inspection nor saving changes local drivers.
+identical units. Saving selectors does not start sharing.
+
+In a Linux SSH workspace, select a local USB device and click its serial rate or
+mounted volume. Check the destination and select **Start sharing**. The default is
+**Cancel**. The arrow keys and Enter work too. Reopen `usb` and choose **Stop sharing**
+to disconnect. One share stays active until stopped, disconnected or the workspace changes.
+Use a trusted host running a matching robotou server. The transport uses the current SSH link.
+
+- USB serial ports (`ttyUSB*`, `ttyACM*`) appear on the host as a bidirectional
+  `/dev/pts/N`. Use the baud rate selected locally, 8N1 without flow control.
+- Mount a USB drive locally under `/media`, `/run/media` or `/mnt`. A Linux host with
+  FUSE can read it at `~/Robotou-USB`. The directory must be empty. The file list
+  captures up to 8,192 entries, 64 levels and 1 MiB of metadata. Reconnect to refresh it.
+  Hidden files, symlinks, special files and nested mounts are excluded.
+
+These shares need no USB/IP driver changes. They expose serial bytes or read-only files.
 
 The host picker also offers the `Host` names of `~/.ssh/config` and of the files it includes, without
 patterns like `*`. As for `ssh`, an `Include` below a `Host` line counts only for that line's hosts: put
@@ -1637,11 +1665,21 @@ While a remote workspace is open:
 - `remote server install` puts robotou's server on a host that has none, or upgrades one too old
   for this robotou (robotou suggests it once when you connect to such a host; a remote workspace
   needs the server): the confirm box says what it will upload and where (`~/.robotou/bin/robotou`,
-  no root), and it runs once you agree; it then shows as a job you can stop. An upgrade then stops the
-  server running, so its terminals end; kept jobs go on. For a platform without a published
+  no root). Once you agree it appears as a cancellable job.
+  Upgrades replace the executable without stopping the server or reconnecting a working SSH link.
+  Compatible connections keep using the daemon that owns their terminals and drafts. It exits
+  after 60 idle seconds with no clients, terminals, kept processes or unsaved shared drafts.
+  The next daemon starts from the new file. An incompatible protocol uses a separate daemon
+  and leaves the old sessions with their original server. For a platform without a published
   build, build robotou on the host and put it on the `PATH` or in `~/.robotou/bin`. It takes the latest stable release for the host (a static build for Linux x86_64 or arm64,
   or Windows x86_64, see below), checks its
-  SHA-256 here and on the host and that it runs there, then reconnects so `ssh status` shows it.
+  SHA-256 here and on the host and checks that it runs there. First installs and incompatible
+  connections are probed again automatically.
+  When the installed executable supports incremental transfer, robotou compares block hashes
+  and uploads changed data over SFTP. The host reconstructs a new file alongside the original.
+  The client still fetches the complete release archive. Older installations, builds over 256 MiB
+  and changes saving less than 10% use full uploads. A failed reconstruction or checksum mismatch
+  falls back to a verified full upload. Cancelling leaves the running server alone.
   `remote server install --from <archive>` takes the build from a release archive copied here
   instead (the host's `robotou-<target>.tar.gz`, checked against the `SHA256SUMS` beside it), so
   neither this machine nor the host needs to reach GitHub.
@@ -1653,8 +1691,8 @@ While a remote workspace is open:
   or completed tools. To retry just one tool, open a folder there and use `lsp install python`;
   do not redeploy a running server just to add a language.
   **Kept up to date:** before a folder opens on a host, robotou compares the commit its server was
-  built from with the latest stable release, once per host each time robotou runs. When they differ and
-  the confirm box offers the upgrade (saying when it would end terminals) and the folder opens
+  built from with the latest stable release, once per host each time robotou runs. When they differ,
+  the confirm box offers the upgrade and the folder opens
   either way; nothing is downloaded unless you agree, and a no is not asked again until robotou
   restarts. With `[update] server = "always"`, a server that runs no terminals is updated
   without asking and the folder opens after; one that runs terminals is left alone and the
@@ -1917,6 +1955,11 @@ pass. With an older robotou server on the host a lost connection ends the sessio
 Preset providers are `claude`, `openai`, `ollama`, `gemini` and `openrouter`. Their usual credential
 variables are `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, none for local Ollama, `GEMINI_API_KEY` and
 `OPENROUTER_API_KEY`, respectively. Choose a model your endpoint supports with `agent model <id>`.
+
+Click ⚙ in the Agent or Mail Agent header to open **Agent settings**. From Web Mail
+switch back to robotou for the native settings dialog. Choose a default provider,
+effort and tool limits, or click **Set up an agent provider…** to configure a model
+and credential source. You can also run `settings agent-panel`.
 
 The provider wizard sets one up without editing TOML: `settings providers`, or `p` in the
 Settings box. Pick a provider (a preset, or any OpenAI-compatible server), its model and where
@@ -2320,19 +2363,26 @@ SHA512, 6 to 10 digits, any period), counter-based HOTP and Steam Guard codes.
 
 They are kept in one encrypted file, `<data dir>/otp/codes.json`, readable only by you. The
 first visit asks for a passphrase (at least 8 characters, typed twice); it cannot be recovered.
-The same passphrase opens the mail vault: unlocking either unlocks both. Unlocking
+The same passphrase opens the mail vault. A manual OTP lock still requires separate OTP authentication. Unlocking
 takes about a second: the key is derived with Argon2id (256 MiB).
 
 **Remembered passphrase.** Once typed, the passphrase is remembered in the system's credential
 store (Windows Credential Manager; on Linux the Secret Service: GNOME Keyring, KWallet), and
 the 2FA tab and the mail panel open by themselves when you show them, in this run and the next ones.
-They lock again after 10 minutes without a key press there (and open again by themselves when
-shown). `L` or `otp lock` / `mail lock` locks on purpose: then the passphrase is asked until
-robotou restarts. `vault forget` removes it from the store; `[vault] remember = false` in
+Neither pane locks on inactivity. In OTP, **L** or `otp lock` prompts for the passphrase
+on the next OTP unlock and keeps Mail running. An explicit **Lock Mail and OTP** or
+`mail lock` revokes the shared session. `vault forget` removes it from the store; `[vault] remember = false` in
 `config.toml` stops robotou from remembering it. Where there is no credential store (a Linux
 box without a desktop session, say), the passphrase is asked once per run as before. Anyone
 who can use your login session can open the vaults; the passphrase still protects copies of
 the files elsewhere.
+
+**Export selected codes.** Tick rows, Ctrl-click individual codes or Shift-click a range.
+Space toggles a code, Shift+↑/↓ extends a range, Ctrl+A selects the visible list and Esc clears it.
+Right-click a selected row or press Shift+F10 and choose **Export selected codes**.
+Review the count, then click **Export** or press Enter. Esc cancels.
+The encrypted JSON in `<data dir>/otp/exports/` includes the selected secrets, groups,
+notes and HOTP counters. Use the original vault passphrase to import it on the new client.
 
 The file is an Ente Auth encrypted export (Argon2id and XChaCha20-Poly1305), so Ente Auth
 imports it with the same passphrase (import, choosing an Ente Auth encrypted export).
@@ -2420,10 +2470,13 @@ Accounts and their passwords or tokens are kept in one encrypted file,
 `<data dir>/mail/accounts.json`, readable only by you, in the same format as the 2FA vault and
 opened with the same passphrase (see [Remembered passphrase](#2fa-codes-otp-tab): it opens by
 itself once remembered). The first visit, when neither vault exists yet, asks for it (at least
-8 characters, typed twice); it cannot be recovered. The panel and the tabs unlock together, and
-lock again after 10 minutes without genuine Mail/OTP/Web interaction, or with `L`. Merely leaving
-a draft or Agent panel open does not keep the vault unlocked; Mail warns before an idle lock so the
-draft can be saved to the mailbox.
+8 characters, typed twice); it cannot be recovered. Mail stays available during inactivity and when you manually lock OTP.
+The explicit shared lock remains available in Mail.
+
+**Export messages.** Right-click a selection or use Shift+F10 and choose **Export**.
+One message produces the original EML. A group produces one MBOX with attachments.
+Terminal Mail writes into `<data dir>/mail/exports/`. Web Mail downloads through the browser
+and accepts up to 200 messages per export. These files are unencrypted.
 
 ### Web Mail window
 
@@ -2500,10 +2553,7 @@ After a lock or interruption, check **Offline mail → Local drafts** and mailbo
 Changes made after the last successful save can be lost. A sent/moved/deleted/approved request whose
 response is lost or receives an unproven server failure is shown as **result unknown** and is never
 automatically replayed; check the mailbox before acknowledging that it may be submitted again.
-Background refresh, Agent output and programmatic scrolling do not extend the shared idle timer.
-Real keyboard, pointer, wheel, touch and input activity does, as does the explicit **Continue
-session** button. Activity admission is independent of a slow mailbox request, so genuine input can
-refresh the ten-minute timer without waiting behind IMAP I/O. Locking hides and clears mailbox,
+Web Mail stays open when idle. Locking hides and clears mailbox,
 search, composer and Agent context before the window reports whether the shared lock was confirmed.
 The privacy surface makes the underlying shell inert, takes keyboard focus, distinguishes a confirmed
 lock from temporary connection loss, and keeps manual connection recovery visible.
@@ -2563,11 +2613,19 @@ certificate. An unencrypted connection is only allowed to this machine (a local 
 The panel's title row has two buttons: `✎` writes a message from the selected account (as `n`)
 and `⟳` reads the folders again (as F5); they are dimmed while the vault is locked.
 
+After a successful Microsoft mailbox sign-in, choose **Set up Outlook Calendar sync**.
+Existing accounts can open **Actions → Set up Outlook Calendar sync** in Mail or Calendar.
+Review the account and grant Calendar permission separately. If a calendar is already
+linked, check it before syncing. Use **S Settings** to enable Calendar and the periodic
+timer in Automatic sync.
+
 ### Reading and writing
 
 When the Web Mail message list has focus, use n to compose, Ctrl+F to search,
 F5 to refresh, Space to mark a row and Ctrl+A to toggle all loaded messages.
-Delete asks for confirmation before acting on the marked messages or focused row.
+Use the checkboxes, Ctrl+click or Shift+click to select a group. Right-click a marked
+row for group actions. In Web Mail, Shift+F10 also opens the menu. Press Delete once to
+review the count and again to confirm, or Esc to cancel. Deleting from Trash is permanent.
 
 In the mail pane:
 
@@ -2581,7 +2639,8 @@ In the mail pane:
 | n | Write a new message |
 | `r`, `R` | Reply, reply to all (without your own address) |
 | `f` | Forward |
-| Delete | Delete, after `y`: to the trash, or for good when already there |
+| Delete twice | Review and confirm. The second press can also be `y`. Esc cancels |
+| C | Open Bayesian categories for the current message |
 | `m` | Move to another folder, after `y` |
 | `J`, `H` | Preview Spam or Not spam from the list or reader. Press `y` to confirm |
 | `F`, then `J` | Select an existing folder and confirm its use as Junk for this account |
@@ -2730,9 +2789,11 @@ Both leave recipients and attachments alone. The only substitutions are
 `{{name}}` for the first To recipient’s display name and `{{date}}` for the
 local date in YYYY-MM-DD format. A missing name stays visible as `{{name}}`.
 
-**Local categories.** Open a message and press `C` in the terminal. In Web
-Mail expand **Local categories** below the message headers. Once Mail has
-a suggestion or a label, that line shows the category instead.
+**Bayesian categories.** Right-click a message and choose **Bayesian categories**,
+or press `C` in the list or reader. Click Work, Personal, Travel or a previous category
+to label the message. Click another category to correct it. **Forget this label** undoes
+the manual label. **New category** lets you type your own name and click **Label this message**.
+Only manual labels train this account.
 
 Try labeling an invoice **Finance** and a booking confirmation **Travel**.
 After examples in at least two categories, open a different message. Mail
@@ -2832,7 +2893,7 @@ Check the account, conditions and destination before you confirm.
 
 | Task | Terminal | Web Mail |
 | --- | --- | --- |
-| Enable one rule | Open a message, press `C`, `p`, select it, press `a`, then `y` | **Local categories → Enable for new mail**, then confirm |
+| Enable one rule | Open a message, press `C`, `p`, select it, press `a`, then `y` | **Bayesian categories → Enable for new mail**, then confirm |
 | Turn off one rule | Select the enabled rule and press `a` | **Turn off rule** |
 | Stop all rules for the account | `A` in the category or rule list | **Stop all automatic rules** |
 | Check recent results | `h` in the rule list | **Recent rule activity → Refresh activity** |
@@ -3332,7 +3393,7 @@ calendar and each proposed change; scroll with ↑/↓ or PgDn. **Y** approves,
 **N** or Enter declines. **Esc** stops further steps and returns to the
 refreshed calendar. Requests already sent cannot be recalled. The command
 `robotou --outlook-sync` remains available in a terminal. There is no
-background service. The mail login is separate.
+background service. Mail sign-in offers setup and Calendar requires its own grant.
 Only use an application authorized for robotou with device code flow and
 delegated Microsoft Graph `Calendars.ReadWrite` for sync. Never paste a
 client secret, password or token.

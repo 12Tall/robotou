@@ -463,7 +463,7 @@ impl App {
     fn recent_row(&self, item: &Recent) -> Option<Row> {
         match item {
             Recent::Command { id, line } => {
-                if !crate::addons::command_visible(id) {
+                if !self.command_visible(id) {
                     return None;
                 }
                 let spec = self.registry.get(id)?;
@@ -660,7 +660,11 @@ impl App {
             let past_name = words.len() > used || query.ends_with(char::is_whitespace);
             // Past the name of a command that takes arguments: values for them. Words after
             // one that takes none are still a search (`split right`).
-            if past_name && !longer && (spec.args.is_some() || spec.raw) {
+            if past_name
+                && !longer
+                && (spec.args.is_some() || spec.raw)
+                && self.command_visible(spec.id.as_str())
+            {
                 let name = words[..used].join(" ");
                 st.signature = Some(match (spec.id.as_str(), &spec.args) {
                     ("project.find", _) => t!("Type the text to find and press Enter."),
@@ -680,9 +684,7 @@ impl App {
         // else matches, else last (`split right` is Split right, not `split` with `right`).
         let as_line = match self.registry.resolve(&words, scope) {
             Resolved::Found { spec, words: used }
-                if words.len() > used
-                    && !longer
-                    && crate::addons::command_visible(spec.id.as_str()) =>
+                if words.len() > used && !longer && self.command_visible(spec.id.as_str()) =>
             {
                 let mut row = self.command_row(spec, Group::Commands);
                 row.detail = q.to_string();
@@ -708,10 +710,7 @@ impl App {
         }
         // A name typed out in full (`split`, or the focused pane's `save`) comes first.
         if let Resolved::Found { spec, words: used } = self.registry.resolve(&words, scope) {
-            if used == words.len()
-                && !words.is_empty()
-                && crate::addons::command_visible(spec.id.as_str())
-            {
+            if used == words.len() && !words.is_empty() && self.command_visible(spec.id.as_str()) {
                 let spec = spec.clone();
                 specs.retain(|s| s.id != spec.id);
                 specs.insert(0, spec);

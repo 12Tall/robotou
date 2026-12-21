@@ -417,12 +417,20 @@ fn marked_mail_pane_owned() -> (
             vec!["* 3 EXISTS".into(), "* OK [UIDVALIDITY 9] ok".into()]
         } else if command.starts_with("CAPABILITY") {
             vec!["* CAPABILITY IMAP4rev1 MOVE".into()]
-        } else if command.starts_with("UID FETCH 2 ") {
-            let raw = b"From: sender2@example.test\r\nSubject: message 2\r\n\r\nbody 2\r\n";
+        } else if command.starts_with("UID FETCH ") {
+            let uid = command
+                .split_whitespace()
+                .nth(2)
+                .unwrap()
+                .parse::<u32>()
+                .unwrap();
+            let raw = format!(
+                "From: sender{uid}@example.test\r\nSubject: message {uid}\r\n\r\nbody {uid}\r\n"
+            );
             vec![format!(
-                "* 2 FETCH (UID 2 FLAGS () BODY[] {{{}}}\r\n{})",
+                "* {uid} FETCH (UID {uid} FLAGS () BODY[] {{{}}}\r\n{})",
                 raw.len(),
-                String::from_utf8_lossy(raw)
+                raw
             )]
         } else {
             Vec::new()
@@ -534,6 +542,88 @@ fn message_list_uses_the_files_marking_keys_and_mouse() {
         &mut Ctx::new(),
     );
     assert!(pane.open_mut().unwrap().boxes[0].marks.is_empty());
+}
+
+#[test]
+fn right_click_keeps_marked_messages_and_double_delete_confirms_only_once() {
+    let (mut pane, log) = marked_mail_pane();
+    draw_reading(&mut pane, Rect::new(7, 4, 60, 16));
+    let at = pane.whole_layout.list_hits[0].0;
+    let click = |button| MouseEvent {
+        kind: MouseEventKind::Down(button),
+        column: at.x,
+        row: at.y,
+        modifiers: KeyModifiers::NONE,
+    };
+    let mut ctx = Ctx::new();
+    pane.handle_mouse(click(MouseButton::Left), &mut ctx);
+    assert_eq!(pane.open_mut().unwrap().boxes[0].marks.len(), 1);
+    assert!(pane.run_command("mail.select_all", &[], &mut ctx));
+    pane.handle_mouse(click(MouseButton::Right), &mut ctx);
+    assert_eq!(pane.open_mut().unwrap().boxes[0].marks.len(), 3);
+    assert!(pane.run_command("mail.delete", &[], &mut ctx));
+    assert!(text(&pane).contains("Delete 3 marked messages?"));
+    press(&mut pane, KeyCode::Esc);
+    assert!(pane.open_mut().unwrap().confirm.is_none());
+    press(&mut pane, KeyCode::Delete);
+    let mut held = key(KeyCode::Delete);
+    held.kind = KeyEventKind::Repeat;
+    pane.handle_key(held, &mut ctx);
+    assert!(pane.open_mut().unwrap().confirm.is_some());
+    press(&mut pane, KeyCode::Delete);
+    assert!(pane.open_mut().unwrap().confirm.is_none());
+    wait(&mut pane, "double Delete", |p| {
+        text(p).contains("3 done, 0 not done")
+    });
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.starts_with("UID MOVE"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn context_export_reads_selected_messages_without_marking_read() {
+    let (mut pane, log, _imap, _smtp, dir) = marked_mail_pane_owned();
+    pane.open_mut().unwrap().vault.save().unwrap();
+    let mut ctx = Ctx::new();
+    for _ in 0..2 {
+        press(&mut pane, KeyCode::Char(' '));
+    }
+    assert!(pane
+        .context_menu()
+        .iter()
+        .any(|i| i.command.as_str() == "mail.export 2"));
+    assert!(pane.run_command("mail.export", &["2".into()], &mut ctx));
+    assert!(!pane.run_command("mail.export", &["2".into()], &mut ctx));
+    wait(&mut pane, "mbox export", |p| p.export.is_none());
+    let out = dir.path().join("mail/exports");
+    let find = |ext: &str| {
+        std::fs::read_dir(&out)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == ext))
+    };
+    let mbox =
+        std::fs::read_to_string(find("mbox").unwrap_or_else(|| panic!("{}", text(&pane)))).unwrap();
+    assert!(mbox.contains("body 3") && mbox.contains("body 2") && !mbox.contains("body 1"));
+    assert_eq!(mbox.matches("From robotou@localhost").count(), 2);
+    assert_eq!(pane.open_mut().unwrap().boxes[0].marks.len(), 2);
+    press(&mut pane, KeyCode::Esc);
+    assert!(pane.run_command("mail.export", &["1".into()], &mut ctx));
+    wait(&mut pane, "eml export", |p| p.export.is_none());
+    let raw = std::fs::read_to_string(find("eml").unwrap()).unwrap();
+    assert!(raw.starts_with("From: sender1") && raw.ends_with("body 1\r\n"));
+    assert!(log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.starts_with("UID FETCH "))
+        .all(|s| s.contains("PEEK")));
 }
 
 #[test]
@@ -872,7 +962,7 @@ fn retained_reader_delete_uses_its_original_account_identity() {
         "{}",
         text(&pane)
     );
-    press(&mut pane, KeyCode::Char('y'));
+    press(&mut pane, KeyCode::Delete);
     wait(&mut pane, "original-account delete", |_| {
         first_log
             .lock()
@@ -1825,6 +1915,13 @@ fn microsoft_sign_in_goes_through_the_browser_and_keeps_the_refresh_token() {
     wait(&mut p, "the inbox", |p| text(p).contains("Lunch"));
     let log = imap_log.lock().unwrap().join("\n");
     assert!(log.contains("AUTHENTICATE XOAUTH2"), "{log}");
+    let mut ctx = Ctx::new();
+    p.tick_ctx(&mut ctx);
+    p.tick_ctx(&mut ctx);
+    let offers = ctx.take_requests().into_iter().filter(|r| matches!(r,
+        robotou_core::pane::Request::Run {command, args} if command.as_str()=="sync.offer_calendar" && args.is_empty()
+    )).count();
+    assert_eq!(offers, 1);
     let open = p.open_mut().unwrap();
     match &open.vault.accounts[0].auth {
         Auth::OAuth2 {
@@ -1938,6 +2035,7 @@ fn enter_on_an_attachment_folder_navigates_without_clearing_the_path() {
         passphrase: Zeroizing::new("long passphrase".into()),
     });
     pane.state = State::Open(Box::new(Open {
+        offer_calendar: false,
         vault,
         boxes: Vec::new(),
         current: 0,
@@ -2570,6 +2668,18 @@ fn agent_panel_split_toggle_and_focus() {
     };
 
     assert!(draw(&mut pane, 24).contains("Mail Agent"));
+    let agent = pane.whole_layout.agent;
+    let mut ctx = Ctx::new();
+    pane.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: agent.right() - 1,
+            row: agent.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut ctx,
+    );
+    assert!(ctx.take_requests().iter().any(|r|matches!(r,robotou_core::pane::Request::Run{command,args} if command.as_str()=="settings.agent" && args.is_empty())));
     assert!(!draw(&mut pane, 10).contains("Mail Agent"));
     ctrl(&mut pane, 'g');
     assert!(!draw(&mut pane, 24).contains("Mail Agent"));
@@ -4846,7 +4956,7 @@ mod lock_r2a {
     }
 
     #[test]
-    fn web_activity_survives_the_original_deadline_then_idle_keeps_a_locked_service() {
+    fn web_and_terminal_mail_survive_idle_and_manual_otp_lock() {
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(ManualClock::default());
         let keyring = Keyring::new_with_clock(clock.clone());
@@ -4872,16 +4982,21 @@ mod lock_r2a {
         };
         let server = pane.web_server.as_ref().unwrap();
         let addr = server.addr();
-        clock.advance(AUTO_LOCK - Duration::from_secs(1));
+        clock.advance(FORMER_TIMEOUT - Duration::from_secs(1));
         let body = serde_json::json!({ "generation": pane.seen }).to_string();
         assert!(web_request(server, "POST", "/api/activity", &body).starts_with("HTTP/1.1 200"));
 
-        clock.advance(AUTO_LOCK - Duration::from_secs(1));
+        clock.advance(FORMER_TIMEOUT - Duration::from_secs(1));
         pane.tick();
         assert!(matches!(pane.state, State::Open(_)));
         assert_eq!(state(&pane)["locked"], false);
-        // Reading /state must not extend the shared idle deadline.
-        clock.advance(Duration::from_secs(1));
+        pane.keyring.require_otp_reauthentication();
+        clock.advance(Duration::from_secs(3600));
+        pane.tick();
+        assert!(matches!(pane.state, State::Open(_)));
+        assert_eq!(state(&pane)["locked"], false);
+        assert!(state(&pane)["idle_timeout_seconds"].is_null());
+        pane.lock_on_purpose();
         pane.tick();
         assert!(matches!(pane.state, State::Locked(_)));
         assert_eq!(pane.web_server.as_ref().unwrap().addr(), addr);
@@ -4891,7 +5006,7 @@ mod lock_r2a {
     }
 
     #[test]
-    fn mail_idle_expiry_stays_locked_through_tick_and_render_with_remembered_credential() {
+    fn mail_stays_open_through_idle_tick_and_render_with_remembered_credential() {
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(ManualClock::default());
         let keyring = Keyring::new_with_clock(clock.clone());
@@ -4911,15 +5026,11 @@ mod lock_r2a {
         pane.settle();
         assert!(matches!(pane.state, State::Open(_)));
 
-        clock.advance(AUTO_LOCK);
-        assert!(pane.tick());
-        for _ in 0..20 {
-            render(&mut pane);
-            pane.tick();
-        }
-        assert!(matches!(pane.state, State::Locked(_)));
-        assert_eq!(keyring.recall_state(), Recall::Idle);
-        assert!(keyring.get().0.is_none());
+        clock.advance(FORMER_TIMEOUT);
+        pane.tick();
+        render(&mut pane);
+        assert!(matches!(pane.state, State::Open(_)));
+        assert!(keyring.get().0.is_some());
     }
 
     struct MutationBarrierBackend {
@@ -6025,7 +6136,7 @@ fn terminal_categories_label_change_preview_and_forget_without_sending() {
     let imap = stateful_imap_server(state);
     let mut p = opened_with_account(dir.path(), imap.server());
     wait(&mut p, "inbox", |p| text(p).contains("ClassifyMe"));
-    press(&mut p, KeyCode::Enter);
+    assert!(p.run_command("mail.categories", &[], &mut Ctx::new()));
     wait(
         &mut p,
         "read",
@@ -6036,16 +6147,33 @@ fn terminal_categories_label_change_preview_and_forget_without_sending() {
     let key = |p: &mut MailPane, c| {
         press(p, KeyCode::Char(c));
     };
-    key(&mut p, 'C');
     let first = screen(&mut p);
     assert!(
-        first.contains("Local categories") && first.contains("at least two categories"),
+        first.contains("Bayesian categories") && first.contains("at least two categories"),
         "{first}"
     );
+    let click = |p: &mut MailPane, label: &str| {
+        let view = draw_reading(p, Rect::new(7, 3, 36, 16)).0;
+        let row = view
+            .lines()
+            .position(|line| line.contains(label))
+            .unwrap_or_else(|| panic!("{label}: {view}"));
+        p.handle_mouse(robotou_core::list::click_at(row as u16), &mut Ctx::new());
+    };
+    click(&mut p, "Work");
+    assert!(screen(&mut p).contains("Your label · Work"));
+    click(&mut p, "Travel");
+    assert!(screen(&mut p).contains("Your label · Travel"));
+    click(&mut p, "Forget this label");
+    assert!(!screen(&mut p).contains("Your label"));
+    click(&mut p, "New category");
+    p.paste("Discard");
+    click(&mut p, "Cancel");
+    assert!(!screen(&mut p).contains("Discard"));
     for name in ["Finance", "工作"] {
-        key(&mut p, 'n');
+        click(&mut p, "New category");
         p.paste(name);
-        press(&mut p, KeyCode::Enter);
+        click(&mut p, "Label this message");
         let s = screen(&mut p);
         // Wide glyphs have a trailing buffer cell.
         assert!(

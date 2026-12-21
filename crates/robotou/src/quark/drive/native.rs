@@ -6,6 +6,7 @@ impl From<Failure> for Error {
         match value {
             Failure::Configuration => Error::Credentials,
             Failure::SignIn => Error::SignIn,
+            Failure::Browser => Error::Browser,
             Failure::Invalid => Error::Protocol,
             Failure::Cancelled => Error::Interrupted,
             Failure::Network => Error::Command,
@@ -15,22 +16,52 @@ impl From<Failure> for Error {
     }
 }
 
-pub(in crate::quark) fn connect() -> Result<Box<dyn Drive>> {
+fn profile_path() -> Result<PathBuf> {
+    Ok(robotou_core::config::config_dir()
+        .ok_or(Error::Local)?
+        .join("quark-client-id"))
+}
+
+pub(in crate::quark) fn configured_id() -> Result<String> {
     match std::env::var("ROBOTOU_QUARK_CLIENT_ID") {
-        Ok(id) => Ok(Box::new(Client::new(id)?)),
-        Err(std::env::VarError::NotPresent) => Ok(Box::new(Cli::discover()?)),
-        Err(_) => Err(Error::Credentials),
+        Ok(id) if Client::valid_id(&id) => Ok(id),
+        Err(std::env::VarError::NotPresent) => match fs::read_to_string(profile_path()?) {
+            Ok(id) => Ok(id.trim().to_owned()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Error::Missing),
+            Err(_) => Err(Error::Local),
+        },
+        Ok(_) | Err(_) => Err(Error::InvalidEnv),
     }
+}
+
+pub(in crate::quark) fn connect() -> Result<Box<dyn Drive>> {
+    Ok(Box::new(Client::new(configured_id()?)?))
+}
+
+fn open_browser(url: &str) -> bool {
+    !matches!(
+        crate::web_local::launch_app_window(url),
+        crate::web_local::LaunchMode::Unavailable(_)
+    )
+}
+
+pub(in crate::quark) fn enroll(
+    setup: super::super::setup::Setup,
+    stop: &AtomicBool,
+) -> Result<Box<dyn Drive>> {
+    use robotou_core::session::{atomic_write, AtomicWrite};
+    let id = setup.id;
+    let client = Client::enroll(id.clone(), setup.signing, setup.secret, stop, open_browser)?;
+    if std::env::var_os("ROBOTOU_QUARK_CLIENT_ID").is_none() {
+        atomic_write(&profile_path()?, id.as_bytes(), AtomicWrite::Replace)
+            .map_err(|_| Error::Local)?;
+    }
+    Ok(Box::new(client))
 }
 
 impl Drive for Client {
     fn login(&mut self, cancel: &AtomicBool) -> Result<()> {
-        Client::login(self, cancel, |url| {
-            !matches!(
-                crate::web_local::launch_app_window(url),
-                crate::web_local::LaunchMode::Unavailable(_)
-            )
-        })?;
+        Client::login(self, cancel, open_browser)?;
         Ok(())
     }
     fn browse(&self, parent: &str, stop: &AtomicBool, end: Instant) -> Result<Vec<Entry>> {

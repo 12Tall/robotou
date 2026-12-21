@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 pub enum Failure {
     Configuration,
     SignIn,
+    Browser,
     Network,
     Invalid,
     Cancelled,
@@ -27,7 +28,7 @@ pub enum Failure {
 }
 type Result<T> = std::result::Result<T, Failure>;
 const SERVICE: &str = "robotou-quark";
-const REDIRECT: &str = "http://127.0.0.1:43867/quark/callback";
+pub const REDIRECT: &str = "http://127.0.0.1:43867/quark/callback";
 const SCOPE: &str = "clouddrive.base clouddrive.netdisk";
 const MAX_RESPONSE: u64 = 16 * 1024 * 1024;
 
@@ -118,32 +119,65 @@ fn success(mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
     Ok(v["data"].take())
 }
 impl Client {
-    pub fn new(id: String) -> Result<Self> {
-        if id.is_empty()
-            || id.len() > 128
-            || !id
+    pub fn valid_id(id: &str) -> bool {
+        !id.is_empty()
+            && id.len() <= 128
+            && id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-        {
+    }
+    pub fn new(id: String) -> Result<Self> {
+        if !Self::valid_id(&id) {
             return Err(Failure::Configuration);
         }
         let signing = read_secret(&id, "sign")?;
         let token = read_secret(&id, "access").ok();
+        Ok(Self::with_keys(id, signing, token))
+    }
+
+    fn with_keys(id: String, signing: Zeroizing<String>, token: Option<Zeroizing<String>>) -> Self {
         let http = ureq::Agent::config_builder()
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(60)))
             .build()
             .into();
-        Ok(Self {
+        Self {
             id,
             signing,
             token,
             http,
-        })
+        }
+    }
+
+    /// Persist a new application only after Quark accepts the authorization.
+    pub fn enroll(
+        id: String,
+        signing: Zeroizing<String>,
+        secret_value: Zeroizing<String>,
+        stop: &AtomicBool,
+        open: impl FnOnce(&str) -> bool,
+    ) -> Result<Self> {
+        if !Self::valid_id(&id) || signing.is_empty() || secret_value.is_empty() {
+            return Err(Failure::Configuration);
+        }
+        let mut client = Self::with_keys(id, signing, None);
+        client.authorize(stop, open, &secret_value, true)?;
+        Ok(client)
     }
 
     pub fn login(&mut self, stop: &AtomicBool, open: impl FnOnce(&str) -> bool) -> Result<()> {
         let secret_value = read_secret(&self.id, "secret")?;
+        self.authorize(stop, open, &secret_value, false)
+    }
+    fn authorize(
+        &mut self,
+        stop: &AtomicBool,
+        open: impl FnOnce(&str) -> bool,
+        secret_value: &str,
+        enroll: bool,
+    ) -> Result<()> {
+        let end = Instant::now() + Duration::from_secs(180);
+        check(stop, end)?;
         let listener = TcpListener::bind("127.0.0.1:43867").map_err(|_| Failure::Local)?;
         listener.set_nonblocking(true).map_err(|_| Failure::Local)?;
         let state = Uuid::new_v4().to_string();
@@ -156,9 +190,8 @@ impl Client {
             ("state", &state),
         ]);
         if !open(authorize.as_str()) {
-            return Err(Failure::SignIn);
+            return Err(Failure::Browser);
         }
-        let end = Instant::now() + Duration::from_secs(180);
         let code = loop {
             check(stop, end)?;
             match listener.accept() {
@@ -192,13 +225,20 @@ impl Client {
                 ("grant_type", "authorization_code"),
                 ("code", &code),
                 ("client_id", &self.id),
-                ("client_secret", &secret_value),
+                ("client_secret", secret_value),
                 ("scope", SCOPE),
                 ("redirect_uri", REDIRECT),
             ],
         )?;
         let access = field(&data, "access_token")?;
         check(stop, end)?;
+        if enroll {
+            for (kind, value) in [("sign", self.signing.as_str()), ("secret", secret_value)] {
+                secret(&self.id, kind)?
+                    .set_password(value)
+                    .map_err(|_| Failure::Configuration)?;
+            }
+        }
         secret(&self.id, "access")?
             .set_password(access)
             .map_err(|_| Failure::Configuration)?;
@@ -236,7 +276,10 @@ impl Client {
             .header("content-type", "application/json")
             .body(body.map(|v| v.to_string()).unwrap_or_default())
             .map_err(|_| Failure::Invalid)?;
-        let response = self.http.run(req).map_err(|_| Failure::Network)?;
+        let response = self.http.run(req).map_err(|error| match error {
+            ureq::Error::StatusCode(401) if method == "POST" => Failure::SignIn,
+            _ => Failure::Network,
+        })?;
         success(response)
     }
     fn post(&self, path: &str, body: Value) -> Result<Value> {

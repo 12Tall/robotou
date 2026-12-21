@@ -19,6 +19,7 @@ use robotou_otp::Keyring;
 pub(super) enum AgentPanelAction {
     Handled,
     Unfocus,
+    Settings,
     LoadDraft(Box<ComposedDraft>),
     PassThrough,
 }
@@ -34,6 +35,7 @@ pub(super) struct MailAgentPanel {
     last_area: Rect,
     pub(super) approve_rect: Option<Rect>,
     pub(super) reject_rect: Option<Rect>,
+    settings_rect: Option<Rect>,
     load_draft_rect: Option<Rect>,
 }
 
@@ -95,6 +97,7 @@ impl MailAgentPanel {
             last_area: Rect::default(),
             approve_rect: None,
             reject_rect: None,
+            settings_rect: None,
             load_draft_rect: None,
         }
     }
@@ -178,6 +181,7 @@ impl MailAgentPanel {
         self.last_area = local_rect(area, origin);
         self.approve_rect = None;
         self.reject_rect = None;
+        self.settings_rect = None;
         self.load_draft_rect = None;
         if area.height < 4 || area.width < 10 {
             return;
@@ -195,6 +199,11 @@ impl MailAgentPanel {
         let mut header = format!("─ {} ─ [{}]", tr("Mail Agent"), status);
         if let Some(target) = self.session.target() {
             let folders = target.folders.join(", ");
+            if robotou_core::cells::width(&header) + robotou_core::cells::width(tr("Target")) + 6
+                > area.width as usize
+            {
+                header = format!("{} · {}", tr("Mail Agent"), status);
+            }
             header.push_str(&format!(
                 " [{}: {} / {}]",
                 tr("Target"),
@@ -202,6 +211,23 @@ impl MailAgentPanel {
                 folders
             ));
         }
+        let settings = if area.width as usize
+            >= robotou_core::cells::width(&header) + robotou_core::cells::width(tr("Settings")) + 4
+        {
+            format!("⚙ {}", tr("Settings"))
+        } else {
+            "⚙".into()
+        };
+        let w = robotou_core::cells::width(&settings) as u16;
+        let button = Rect::new(area.right() - w, area.y, w, 1);
+        self.settings_rect = Some(local_rect(button, origin));
+        buf.set_string(
+            button.x,
+            button.y,
+            settings,
+            Style::default().fg(Color::Cyan),
+        );
+        let header_room = area.width.saturating_sub(w + 1);
         let hint_width = robotou_core::cells::width(hint) as u16;
         if self.session.last_draft().is_some() {
             let chip = tr("[Ctrl+O] Load draft");
@@ -209,7 +235,7 @@ impl MailAgentPanel {
                 + robotou_core::cells::width(chip)
                 + robotou_core::cells::width(hint)
                 + 2
-                <= area.width as usize
+                <= header_room as usize
             {
                 header.push(' ');
                 let x = area.x + robotou_core::cells::width(&header) as u16;
@@ -221,10 +247,10 @@ impl MailAgentPanel {
             }
         }
         let header_width = robotou_core::cells::width(&header) as u16;
-        buf.set_line(area.x, area.y, &Line::styled(header, bold), area.width);
-        if header_width.saturating_add(hint_width).saturating_add(1) <= area.width {
+        buf.set_line(area.x, area.y, &Line::styled(header, bold), header_room);
+        if header_width.saturating_add(hint_width).saturating_add(1) <= header_room {
             buf.set_string(
-                area.right() - hint_width,
+                area.x + header_room - hint_width,
                 area.y,
                 hint,
                 Style::default().fg(Color::DarkGray),
@@ -495,6 +521,9 @@ impl MailAgentPanel {
     pub(super) fn handle_mouse(&mut self, ev: MouseEvent) -> AgentPanelAction {
         let at = Position::new(ev.column, ev.row);
         if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
+            if self.settings_rect.is_some_and(|r| r.contains(at)) {
+                return AgentPanelAction::Settings;
+            }
             if self.approve_rect.is_some_and(|r| r.contains(at)) {
                 self.focused = true;
                 if let Some(id) = self.session.pending_action().map(|p| p.id.clone()) {

@@ -971,6 +971,11 @@ pub trait Pane: std::any::Any {
     fn active_sub_tab(&self) -> usize {
         0
     }
+    /// File tab at a column in the editor strip, or the active file for keyboard menus.
+    /// Its stable identity lets a pending action survive focus changes without retargeting.
+    fn file_tab_at(&self, _column: Option<u16>) -> Option<(usize, u64)> {
+        None
+    }
     /// The selected text of the active editor buffer; `None` when nothing is selected or the
     /// pane is not an editor.
     fn selection_text(&self) -> Option<String> {

@@ -349,12 +349,9 @@ impl App {
                     .launchers
                     .iter()
                     .find(|item| item.id.as_str() == launcher)?;
-                let mut lines = vec![tr(contribution.title).to_string()];
-                if let Some(command) = descriptor.new_item(launcher) {
-                    lines.push(t!("Right-click · {action}", action = tr(command.title)));
-                }
-                return Some(lines);
+                return Some(vec![tr(contribution.title).to_string()]);
             }
+            Hit::AddonActions => tr("Actions").to_string(),
             Hit::Backdrop => tr("Click closes the box").to_string(),
             Hit::MainMenu | Hit::Menu(_) => return None,
         };

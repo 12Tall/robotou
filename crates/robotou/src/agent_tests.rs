@@ -211,17 +211,19 @@ fn the_agent_menu_uses_shared_tab_shortcuts() {
     let fixture = Fixture::new();
     let fake = Fake::new();
     let app = agent_app(&fixture, &fake);
-    let keys: Vec<String> = app.panes[&app.focused_id()]
-        .menu()
-        .into_iter()
-        .map(|item| item.key)
+    let menu = app.panes[&app.focused_id()].menu();
+    let entries: Vec<_> = menu
+        .iter()
+        .map(|item| (item.key.as_str(), item.command.as_str()))
         .collect();
-    assert!(!keys.is_empty());
-    for key in keys {
-        assert!(
-            matches!(key.as_str(), "Alt+T" | "Alt+W" | "b" | "y"),
-            "unexpected agent menu key {key}"
-        );
+    assert!(entries.contains(&("", "settings.agent")));
+    for (key, command) in entries {
+        if command != "settings.agent" {
+            assert!(
+                matches!(key, "Alt+T" | "Alt+W" | "b" | "y"),
+                "unexpected agent menu key {key}"
+            );
+        }
     }
 }
 

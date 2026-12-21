@@ -27,7 +27,12 @@ fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
-fn manifest(mut reader: impl BufRead) -> io::Result<Vec<Node>> {
+#[cfg(test)]
+fn manifest(reader: impl BufRead) -> io::Result<Vec<Node>> {
+    read_nodes(reader, drive::MAX_ITEMS, drive::MAX_COPY)
+}
+
+fn read_nodes(mut reader: impl BufRead, limit: usize, mut remaining: u64) -> io::Result<Vec<Node>> {
     let mut line = Vec::new();
     if reader
         .by_ref()
@@ -39,11 +44,10 @@ fn manifest(mut reader: impl BufRead) -> io::Result<Vec<Node>> {
         return Err(invalid());
     }
     let nodes: Vec<Node> = serde_json::from_slice(&line).map_err(|_| invalid())?;
-    if nodes.is_empty() || nodes.len() > drive::MAX_ITEMS || !nodes[0].dir || nodes[0].parent != 1 {
+    if nodes.is_empty() || nodes.len() > limit || !nodes[0].dir || nodes[0].parent != 1 {
         return Err(invalid());
     }
     let mut names = std::collections::HashSet::new();
-    let mut remaining = drive::MAX_COPY;
     for (index, node) in nodes.iter().enumerate() {
         if !drive::normal_name(&node.name)
             || (node.dir && node.size != 0)
@@ -84,20 +88,34 @@ fn prepare(home: &Path, path: &Path) -> io::Result<File> {
 }
 
 pub(super) fn run(writable: bool) -> io::Result<()> {
+    serve(
+        "Robotou-Quark",
+        writable,
+        if writable { RW_HELLO } else { HELLO },
+        drive::MAX_ITEMS,
+        drive::MAX_COPY,
+    )
+}
+
+pub(crate) fn usb_drive() -> io::Result<()> {
+    serve("Robotou-USB", false, b"RUD1", 8192, u64::MAX)
+}
+
+fn serve(name: &str, writable: bool, greeting: &[u8], limit: usize, bytes: u64) -> io::Result<()> {
     let home = directories::BaseDirs::new()
         .ok_or_else(invalid)?
         .home_dir()
         .to_owned();
-    let path = home.join("Robotou-Quark");
+    let path = home.join(name);
     fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/fuse")?;
     let _guard = prepare(&home, &path)?;
     let mut stdout = io::stdout();
-    stdout.write_all(if writable { RW_HELLO } else { HELLO })?;
+    stdout.write_all(greeting)?;
     stdout.flush()?;
-    let nodes = manifest(io::stdin().lock())?;
+    let nodes = read_nodes(io::stdin().lock(), limit, bytes)?;
     let (tx, rx) = mpsc::sync_channel(1);
     let fs = View {
         writable,

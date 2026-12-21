@@ -12945,7 +12945,7 @@ fn install_upgrades_a_server_refuses_hosts_without_a_build_and_needs_a_connectio
     let asked = crate::confirm::asked(&app);
     assert!(
         asked.contains("Upgrade the robotou server on deb@dev?")
-            && asked.contains("its terminals end"),
+            && asked.contains("Existing sessions keep running"),
         "{asked}"
     );
     app.answer_confirm(false);
@@ -14607,6 +14607,32 @@ fn app_with_an_older_server(tag: &str, busy: bool) -> App {
 static ASKED_UPDATES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[test]
+fn server_upgrade_keeps_the_existing_link_and_sends_no_stop_or_reprobe() {
+    let (mut app, transport) = app_with(probe_report("server=/home/deb/.robotou/bin/robotou\n"));
+    app.remote.linker = Some(Arc::new(|_, _, _| Ok(Some(unreachable_link()))));
+    app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
+    settle(&mut app);
+    let count = transport.destinations.lock().unwrap().len();
+    let link = app.remote.connection.as_ref().unwrap().link().unwrap();
+    let generation = link.generation();
+    app.remote.deploy.install = |job, _, _, _| {
+        assert!(job.upgrade);
+        Ok("updated".into())
+    };
+    app.execute("remote.server_install", Vec::new()).unwrap();
+    app.answer_confirm(true);
+    wait_for_message(&mut app, "Server updated on disk");
+    let conn = app.remote.connection.as_ref().unwrap();
+    assert!(matches!(
+        conn.state(),
+        robotou_remote::ConnectionState::Connected(_)
+    ));
+    assert!(Arc::ptr_eq(&link, &conn.link().unwrap()));
+    assert_eq!(generation, link.generation());
+    assert_eq!(count, transport.destinations.lock().unwrap().len());
+}
+
+#[test]
 fn after_connecting_an_older_server_is_offered_in_the_box_and_updated_once_agreed() {
     // `[update] server = "ask"`, the default: the folder opens and the box asks; nothing is
     // downloaded until the user agrees.
@@ -14648,7 +14674,7 @@ fn after_connecting_an_older_server_is_offered_in_the_box_and_updated_once_agree
     wait_until(&mut app, "the folder did not open", |app| {
         app.remote.workspace.is_some()
     });
-    assert!(crate::confirm::asked(&app).contains("terminals end"));
+    assert!(crate::confirm::asked(&app).contains("Existing sessions keep running"));
     press(&mut app, KeyCode::Char('n'));
     app.execute("remote.close", Vec::new()).unwrap();
     app.execute("remote.open", vec!["dev".into()]).unwrap();

@@ -1,4 +1,5 @@
 //! Settings are draft text until validated save; never hot-reload runtime configuration.
+mod export;
 pub(crate) mod form;
 pub(crate) mod storage;
 #[cfg(test)]
@@ -43,6 +44,7 @@ pub struct SettingsPane {
     restart_required: bool,
     message: String,
     editor_area: Rect,
+    export_button: Rect,
     /// The provider wizard, while it is open.
     wizard: Option<wizard::Wizard>,
     /// The settings form, shown when no file is being edited as text.
@@ -66,6 +68,7 @@ impl SettingsPane {
             restart_required: false,
             message: t!("Changes are saved to config.toml as you make them."),
             editor_area: Rect::default(),
+            export_button: Rect::default(),
             wizard: None,
             form: form::Form::new(""),
             form_content: robotou_core::scrollbar::ScrollContent::new(),
@@ -418,6 +421,8 @@ pub(crate) fn storage_kind_config_validates(text: &str) -> Result<()> {
 pub fn commands() -> Vec<CommandSpec> {
     [
         ("settings.show", "Settings: the settings form", "settings"),
+        ("settings.agent", "Agent settings", "settings agent-panel"),
+        ("settings.export", "Export settings", "settings export"),
         (
             "settings.config",
             "Settings: edit config.toml as text",
@@ -503,6 +508,7 @@ impl Pane for SettingsPane {
             ("Ctrl+S", "save", "settings.save"),
             ("F5", "reload", "settings.reload"),
             ("p", "provider wizard", "settings.providers"),
+            ("", "Export settings", "settings.export"),
         ]
         .into_iter()
         .map(|(key, label, command)| MenuItem {
@@ -606,8 +612,30 @@ impl Pane for SettingsPane {
                 dim,
             )
         });
+        self.export_button = Rect::default();
+        let mut header_width = area.width;
+        if self.showing_form()
+            && self.pending.is_none()
+            && self.error.is_none()
+            && self.wizard.is_none()
+            && area.height > 0
+        {
+            let label = if area.width >= 36 {
+                tr("Export settings")
+            } else {
+                tr("Export")
+            };
+            let button = format!("[ {label} ]");
+            let width = robotou_core::cells::width(&button) as u16;
+            if area.width >= width + 2 {
+                header_width -= width;
+                self.export_button = Rect::new(header_width, 0, width, 1);
+                buf.set_string(area.x + header_width, area.y, button, accent);
+                header_width -= 1;
+            }
+        }
         Paragraph::new(Line::from(header)).render(
-            Rect::new(area.x, area.y, area.width, area.height.min(1)),
+            Rect::new(area.x, area.y, header_width, area.height.min(1)),
             buf,
         );
         // The open file's path; the overview lists both files itself.
@@ -690,6 +718,7 @@ impl Pane for SettingsPane {
     }
     fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
         let result = match id {
+            "settings.export" => Some(self.export(ctx)),
             "settings.config" => Some(self.request(Pending::Open(FileKind::Config))),
             "settings.keymap" => Some(self.request(Pending::Open(FileKind::Keymap))),
             "settings.save" | "editor.save" => Some(if self.pending.is_some() {
@@ -727,10 +756,14 @@ impl Pane for SettingsPane {
             wizard.paste(args.first().map(String::as_str).unwrap_or_default());
             return true;
         }
-        if id == "settings.show" {
+        if matches!(id, "settings.show" | "settings.agent") {
             if self.request(Pending::Close).is_ok() {
                 self.help = true;
-                let name = args.first().map(String::as_str).unwrap_or_default();
+                let name = if id == "settings.agent" {
+                    "agent.provider"
+                } else {
+                    args.first().map(String::as_str).unwrap_or_default()
+                };
                 if let Some(outcome) = self.form.select_with_outcome(name) {
                     let result = match outcome {
                         form::Outcome::Change(change, setting) => {
@@ -988,6 +1021,15 @@ impl Pane for SettingsPane {
             return Handled::Yes;
         }
         if self.showing_form() {
+            use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+            if self.export_button.contains((ev.column, ev.row).into())
+                && ev.kind == MouseEventKind::Down(MouseButton::Left)
+            {
+                if !ctx.double_click() {
+                    self.run_command("settings.export", &[], ctx);
+                }
+                return Handled::Yes;
+            }
             let result = match self.form.handle_mouse(&ev) {
                 form::Outcome::Change(change, name) => self.change_setting_live(change, &name, ctx),
                 form::Outcome::Run(id, args) => {

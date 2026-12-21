@@ -308,3 +308,58 @@ fn quark_delete_defaults_to_cancel_and_rejects_repeat_in_a_narrow_picker() {
     assert_eq!(state.cursor(), 1);
     assert!(!state.confirming_delete() && state.worker.is_none());
 }
+
+#[test]
+fn opening_drive_only_requests_browser_for_missing_authorization() {
+    struct Offline(Error);
+    impl Drive for Offline {
+        fn browse(&self, parent: &str, _: &AtomicBool, _: Instant) -> Result<Vec<Entry>> {
+            assert_eq!(parent, "0");
+            Err(self.0)
+        }
+        fn download(&self, _: &Entry, _: &Path, _: &AtomicBool, _: Instant) -> Result<()> {
+            unreachable!()
+        }
+    }
+    let stop = AtomicBool::new(false);
+    assert!(matches!(
+        open_drive(&Offline(Error::SignIn), &stop),
+        Ok(Response::NeedsLogin)
+    ));
+    assert!(matches!(
+        open_drive(&Offline(Error::Command), &stop),
+        Err(Error::Command)
+    ));
+    assert!(matches!(
+        open_drive(&Fake(Vec::new()), &stop),
+        Ok(Response::Listed(_, _))
+    ));
+    stop.store(true, Ordering::Release);
+    assert!(open_drive(&Offline(Error::SignIn), &stop).is_err());
+}
+
+#[test]
+fn setup_validates_masks_and_discards_input_without_saving() {
+    let mut picker = Picker {
+        setup: Some(setup::Setup::default()),
+        ..Default::default()
+    };
+    let mut app = App::new_default();
+    let save = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    picker.paste("fixture-id");
+    assert!(!picker.key(save, &mut app));
+    assert_eq!(picker.cursor(), 1);
+    picker.paste("fixture-signing");
+    picker.key(KeyCode::Tab.into(), &mut app);
+    picker.paste("fixture-secret");
+    let display = format!("{picker:?} {} {:?}", picker.header(), picker.rows());
+    assert!(display.contains("fixture-id"));
+    assert!(!display.contains("fixture-signing") && !display.contains("fixture-secret"));
+    let mut repeated = save;
+    repeated.kind = KeyEventKind::Repeat;
+    picker.key(repeated, &mut app);
+    assert!(picker.worker.is_none());
+    picker.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT), &mut app);
+    assert_eq!(picker.cursor(), 1);
+    assert!(picker.key(KeyCode::Esc.into(), &mut app));
+}

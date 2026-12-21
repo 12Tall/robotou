@@ -1057,6 +1057,7 @@ impl Pane for AgentPane {
         vec![
             Tool::new("+", "agent.new_chat", "New chat").enabled(!streaming),
             Tool::new("■", "agent.cancel", "Stop the reply").enabled(streaming),
+            Tool::new("⚙", "settings.agent", "Agent settings"),
         ]
     }
 
@@ -1285,6 +1286,7 @@ impl Pane for AgentPane {
             ("Alt+W", "close chat", "subtab.close"),
             ("b", "stop reply", "agent.cancel"),
             ("y", "next provider", "agent.cycle_provider"),
+            ("", "Agent settings", "settings.agent"),
         ]
         .into_iter()
         .map(|(key, label, command)| MenuItem {

@@ -196,6 +196,12 @@ impl Tools {
             f.paste(s);
         }
     }
+    pub(super) fn category_click(&mut self, ev: MouseEvent) -> Option<KeyEvent> {
+        match &mut self.page {
+            Page::Categories(c) => c.mouse(ev),
+            _ => None,
+        }
+    }
     pub(super) fn render(&mut self, area: Rect, buf: &mut Buffer) {
         Clear.render(area, buf);
         let mut lines = vec![Line::styled(
@@ -245,7 +251,8 @@ impl Tools {
             ));
         }
         let mut list = Vec::new();
-        match &self.page {
+        let naming = matches!(self.page, Page::Name(_));
+        match &mut self.page {
             Page::Categories(c) if c.reporting() => {
                 lines.push(Line::raw(format!("{} · F2 日本語", tr("Local categories"))));
                 lines.extend(c.report_lines(jp));
@@ -360,7 +367,7 @@ impl Tools {
                 lines.push(Line::raw(t!("Delete this entry? y Yes · Esc Cancel")))
             }
             Page::Name(f) | Page::Seconds(f) => {
-                lines.push(Line::raw(if matches!(self.page, Page::Name(_)) {
+                lines.push(Line::raw(if naming {
                     t!("Template name")
                 } else {
                     t!("Undo delay in seconds (0–30)")

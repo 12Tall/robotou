@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
-use robotou_core::{t, MenuItem};
+use robotou_core::{cells::cut, i18n::tr, t, MenuItem};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, BoxArea, Launcher};
@@ -26,8 +27,84 @@ pub(crate) struct Tab {
     pub name: String,
     pub label: String,
     pub place: String,
+    title: String,
+    dirty: bool,
+    location: Location,
     jobs: Vec<String>,
     alerts: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Location {
+    Local,
+    Remote,
+    Connecting,
+    Disconnected,
+    Window,
+}
+
+impl Tab {
+    fn status(&self) -> (&'static str, &'static str, Color) {
+        if !self.alerts.is_empty() {
+            return ("!", tr("Alerts"), Color::LightRed);
+        }
+        if self.location == Location::Disconnected {
+            return ("×", tr("Disconnected"), Color::LightRed);
+        }
+        if self.location == Location::Connecting {
+            return ("◌", tr("Connecting"), Color::Yellow);
+        }
+        if !self.jobs.is_empty() {
+            return ("▶", tr("Running"), Color::Green);
+        }
+        match self.location {
+            Location::Window => ("↗", tr("Separate window"), Color::Magenta),
+            Location::Remote => ("⇄", tr("Remote"), Color::LightBlue),
+            _ => ("●", tr("Local"), Color::Cyan),
+        }
+    }
+
+    fn line(&self, width: usize, active: bool) -> Line<'static> {
+        let (icon, status, color) = self.status();
+        let base = if active {
+            Style::default()
+                .bg(Color::DarkGray)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        let accent = base.fg(color);
+        let mut detail = String::new();
+        if !self.jobs.is_empty() {
+            let symbol = if icon == "▶" { "" } else { "▶" };
+            detail.push_str(&format!(" {symbol}{}", self.jobs.len()));
+        }
+        if !self.alerts.is_empty() {
+            detail.insert_str(0, &format!(" {}", self.alerts.len()));
+        }
+        let dirty = if self.dirty { "*" } else { "" };
+        let room = width.saturating_sub(4 + dirty.len());
+        if detail.width() + 4 > room {
+            detail.clear();
+        }
+        let mut name_room = room.saturating_sub(detail.width());
+        if name_room >= status.width() + 9 {
+            name_room -= status.width() + 1;
+            detail.insert_str(0, &format!(" {status}"));
+        }
+        let name = cut(&self.title, name_room);
+        let pad = name_room.saturating_sub(name.width());
+        Line::from(vec![
+            Span::styled(if active { "▌" } else { " " }, base.fg(Color::Cyan)),
+            Span::styled(format!("{icon} "), accent),
+            Span::styled(name, base),
+            Span::styled(dirty, base.fg(Color::Yellow)),
+            Span::styled(" ".repeat(pad), base),
+            Span::styled(detail, accent),
+            Span::styled("│", Style::default().fg(Color::DarkGray)),
+        ])
+    }
 }
 
 #[derive(Default)]
@@ -54,7 +131,7 @@ pub(crate) struct State {
     hits: Vec<(Rect, u64)>,
     pub request: Option<u64>,
     pub clipboard: Option<crate::file_actions::FileClipboard>,
-    after: Option<&'static str>,
+    after: Option<(u64, &'static str)>,
     #[cfg(target_os = "linux")]
     live: crate::live::Owner,
 }
@@ -150,24 +227,13 @@ impl State {
         let start = active
             .saturating_sub(visible / 2)
             .min(self.tabs.len() - visible);
-        let cell = width / visible as u16;
+        let edge = |i: usize| area.x + (i * width as usize / visible) as u16;
         for (i, tab) in self.tabs.iter().skip(start).take(visible).enumerate() {
-            let rect = Rect::new(area.x + i as u16 * cell, area.y + 1, cell, 1);
-            let style = if tab.id == self.id {
-                Style::default()
-                    .bg(Color::Cyan)
-                    .fg(Color::Black)
-                    .add_modifier(Modifier::BOLD)
-            } else if !tab.alerts.is_empty() {
-                Style::default().fg(Color::Yellow)
-            } else {
-                Style::default().fg(Color::Gray)
-            };
-            let mut text = format!(" {} ", tab.label);
-            if text.width() > cell as usize {
-                text = format!(" {}", tab.label);
-            }
-            frame.render_widget(Paragraph::new(text).style(style), rect);
+            let rect = Rect::new(edge(i), area.y + 1, edge(i + 1) - edge(i), 1);
+            frame.render_widget(
+                Paragraph::new(tab.line(rect.width.into(), tab.id == self.id)),
+                rect,
+            );
             self.hits.push((rect, tab.id));
         }
         let plus = Rect::new(area.right() - 4, area.y + 1, 4, 1);
@@ -197,16 +263,16 @@ impl App {
         } else {
             name.clone()
         };
-        let state = if self.desk.secondary {
-            "↗"
+        let (location, state) = if self.desk.secondary {
+            (Location::Window, "↗")
         } else if self.remote.opening_outstanding() {
-            "◌"
+            (Location::Connecting, "◌")
         } else if self.remote.workspace.is_some() {
-            "⇄"
+            (Location::Remote, "⇄")
         } else if self.session_reopen.is_some() {
-            "!"
+            (Location::Disconnected, "!")
         } else {
-            "⌂"
+            (Location::Local, "⌂")
         };
         let jobs: Vec<_> = self.job_views().into_iter().map(|job| job.title).collect();
         let alerts: Vec<_> = self
@@ -217,7 +283,8 @@ impl App {
             .map(|n| n.text.clone())
             .collect();
         let mut label = format!("{state} {short}");
-        if !self.unsaved_files().is_empty() {
+        let dirty = !self.unsaved_files().is_empty();
+        if dirty {
             label.push('*');
         }
         if !jobs.is_empty() {
@@ -230,6 +297,9 @@ impl App {
             id: self.desk.id,
             name,
             label,
+            title: short,
+            location,
+            dirty,
             place: place.label(),
             jobs,
             alerts,
@@ -280,12 +350,38 @@ impl App {
         });
     }
 
+    fn session_menu(&mut self, id: u64, at: (u16, u16)) {
+        let Some(tab) = self.desk.tabs.iter().find(|t| t.id == id) else {
+            return;
+        };
+        let items = [
+            ("Open session", "open"),
+            ("Jobs", "jobs"),
+            ("Messages", "messages"),
+            ("Close session", "close"),
+        ]
+        .into_iter()
+        .map(|(label, action)| MenuItem {
+            key: String::new(),
+            label: label.into(),
+            command: format!("session.focus {id} {action}").as_str().into(),
+        })
+        .collect();
+        self.mode = Mode::Context(ContextMenu {
+            at,
+            items,
+            question: Some(format!("{} · {}", tab.name, tab.status().1)),
+            ..Default::default()
+        });
+    }
+
     pub(crate) fn request_slot(&mut self, id: u64, action: Option<&str>) {
         if self.desk.tabs.iter().any(|tab| tab.id == id) {
             self.desk.request = Some(id);
             self.desk.after = match action {
-                Some("jobs") => Some("jobs.list"),
-                Some("messages") => Some("messages.show"),
+                Some("jobs") => Some((id, "jobs.list")),
+                Some("messages") => Some((id, "messages.show")),
+                Some("close") => Some((id, "app.quit")),
                 _ => None,
             };
         }
@@ -306,7 +402,8 @@ impl App {
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) if id == 0 => self.open_workspace_picker(),
             MouseEventKind::Down(MouseButton::Left) => self.request_slot(id, None),
-            MouseEventKind::Down(MouseButton::Right) => self.running_menu(false),
+            MouseEventKind::Down(MouseButton::Right) if id == 0 => self.running_menu(false),
+            MouseEventKind::Down(MouseButton::Right) => self.session_menu(id, (ev.column, ev.row)),
             MouseEventKind::ScrollUp => self.desk.cycle(false),
             MouseEventKind::ScrollDown => self.desk.cycle(true),
             _ => {}
@@ -570,10 +667,14 @@ impl Desk {
                 let next = self.parked.remove(index);
                 self.activate(app, next, false);
             }
-            if let Some(command) =
-                after.filter(|_| matches!(app.mode, Mode::Normal) && app.modal.is_none())
-            {
-                app.run_command(command, vec![]);
+            if let Some((_, command)) = after.filter(|(target, _)| *target == app.desk.id) {
+                if matches!(app.mode, Mode::Normal) && app.modal.is_none() {
+                    // Always show the target's own unsaved changes and terminal choices.
+                    app.quit_armed = false;
+                    app.run_command(command, vec![]);
+                } else if command == "app.quit" {
+                    app.notify(t!("Finish the open dialog before closing this session."));
+                }
             }
             return true;
         }
@@ -598,6 +699,63 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_tabs_keep_state_and_dirty_mark_in_narrow_cells() {
+        let mut tab = App::new_default().tab_summary();
+        tab.title = "项目一个很长的名字".into();
+        tab.dirty = true;
+        tab.jobs.push("build".into());
+        for width in [12, 17, 24, 50] {
+            let line = tab.line(width, true);
+            assert!(line.width() <= width);
+            let text = line.to_string();
+            assert!(text.contains('*') && text.contains("▶"), "{text}");
+        }
+        assert_eq!(tab.status().2, Color::Green);
+        tab.alerts.push("check".into());
+        assert_eq!(tab.status().2, Color::LightRed);
+        assert!(tab.line(42, false).to_string().contains("Alerts 1 ▶1"));
+    }
+
+    #[test]
+    fn right_click_close_targets_the_parked_session_and_requires_confirmation() {
+        let data = tempfile::tempdir().unwrap();
+        let _guard = crate::workspaces::test_data_dir(data.path());
+        let mut desk = Desk::default();
+        let mut app = App::new_default();
+        app.desk.id = 100;
+        app.session_name = "first".into();
+        let mut other = App::new_default();
+        other.desk.id = 200;
+        other.session_name = "second".into();
+        other.desk.parked = true;
+        desk.parked.push(other);
+        desk.sync(&mut app);
+        crate::tests::screen(&mut app);
+        let (area, _) = *app.desk.hits.iter().find(|(_, id)| *id == 200).unwrap();
+        assert!(app.desk_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: area.x,
+            row: area.y,
+            modifiers: ratatui::crossterm::event::KeyModifiers::NONE
+        }));
+        let Mode::Context(menu) = &mut app.mode else {
+            panic!("menu missing")
+        };
+        menu.selected = menu
+            .items
+            .iter()
+            .position(|i| i.command.as_str() == "session.focus 200 close")
+            .unwrap();
+        app.handle_context_key(ratatui::crossterm::event::KeyCode::Enter.into());
+        assert!(desk.poll(&mut app));
+        assert_eq!(app.desk.id, 200);
+        assert!(!app.quit);
+        assert!(crate::tests::screen(&mut app).contains("Close session second?"));
+        app.handle_key(ratatui::crossterm::event::KeyCode::Esc.into());
+        assert!(!app.quit && app.desk.tabs.len() == 2);
+    }
 
     #[test]
     fn closing_a_project_prefers_another_main_window_project() {

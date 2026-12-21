@@ -1249,6 +1249,23 @@ impl Pane for EditorPane {
     fn sub_tab_count(&self) -> usize {
         self.buffers.len()
     }
+    fn file_tab_at(&self, column: Option<u16>) -> Option<(usize, u64)> {
+        use robotou_core::tabstrip::Click;
+        if self.strip_rows() == 0 {
+            return None;
+        }
+        let index = match column {
+            Some(x) => match self
+                .strip()
+                .click(self.strip_width, self.strip_offset, x.into())?
+            {
+                Click::Tab(i) | Click::Close(i) => i,
+                _ => return None,
+            },
+            None => self.active,
+        };
+        Some((index, self.buffers.get(index)?.identity()))
+    }
     fn active_sub_tab(&self) -> usize {
         self.active
     }
@@ -1647,6 +1664,7 @@ impl Pane for EditorPane {
             ("m", "toggle comment", "editor.toggle_comment"),
             ("Ctrl+Z", "undo", "editor.undo"),
             ("Ctrl+Shift+Z", "redo", "editor.redo"),
+            ("t", "File tabs…", "editor.file_tabs"),
         ]
         .into_iter()
         .map(|(key, label, command)| MenuItem {
@@ -2033,6 +2051,7 @@ impl Pane for EditorPane {
             "editor.revert" => self.revert(ctx),
             "editor.next_tab" => self.step_tab(1),
             "editor.prev_tab" => self.step_tab(-1),
+            "editor.close_files" => self.close_files(args, ctx),
             // `editor.close_tab [index] [--confirmed]`: the confirm box names the tab it asked
             // about.
             "editor.close_tab" => {
