@@ -1666,12 +1666,7 @@ impl App {
     /// `workspaces` (Alt+O): the picker.
     pub(crate) fn open_workspace_picker(&mut self) {
         let current = self.workspace_place();
-        let mut choices = vec![
-            Choice::SaveSessionAs,
-            Choice::NewSession,
-            Choice::OpenFolder,
-            Choice::ConnectHost,
-        ];
+        let mut choices = Vec::new();
         choices.extend(
             self.desk
                 .tabs
@@ -1682,6 +1677,12 @@ impl App {
                     label: format!("{} · {}", tab.label, tab.place),
                 }),
         );
+        choices.extend([
+            Choice::SaveSessionAs,
+            Choice::NewSession,
+            Choice::OpenFolder,
+            Choice::ConnectHost,
+        ]);
         let mut places = recent();
         if !places.contains(&current) {
             places.insert(0, current.clone());
@@ -1991,6 +1992,10 @@ impl App {
     /// Leaves this workspace for `to`: like quitting (unsaved files are asked about first, and
     /// the session is saved), after which the main loop starts `to`.
     pub(crate) fn switch_workspace(&mut self, mut to: Switch) {
+        if self.desk.secondary && !self.desk.away() {
+            self.notify(t!("Switch projects in the main window"));
+            return;
+        }
         self.quit_armed = false;
         if self.desk.attached() && !to.follow_named {
             // Parking is not quitting: unsaved buffers, jobs and connections stay owned.

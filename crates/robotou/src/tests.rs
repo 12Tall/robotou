@@ -4714,7 +4714,7 @@ fn quick_new_right_click_opens_the_mail_composer_in_one_step() {
 }
 
 #[test]
-fn the_file_menu_of_the_top_row_has_the_workspace_entries() {
+fn the_file_menu_keeps_file_actions_and_sessions_owns_the_project_commands() {
     let mut app = App::new_default();
     screen(&mut app);
     let menu = rect_of(&app, &Hit::Menu(0));
@@ -4724,7 +4724,11 @@ fn the_file_menu_of_the_top_row_has_the_workspace_entries() {
     };
     let commands: Vec<&str> = open.items.iter().map(|i| i.command.as_str()).collect();
     assert!(commands.contains(&"workspace.open_prompt"), "{commands:?}");
-    assert!(commands.contains(&"workspace.pick"), "{commands:?}");
+    assert!(commands.contains(&"editor.save"));
+    assert!(commands
+        .iter()
+        .all(|cmd| !cmd.starts_with("session")
+            && !matches!(*cmd, "workspace.pick" | "workspace.prune")));
     assert!(commands.contains(&"remote.open"), "{commands:?}");
     assert!(
         !commands.contains(&"remote.close"),
@@ -4740,9 +4744,46 @@ fn the_file_menu_of_the_top_row_has_the_workspace_entries() {
             .execute(command, Vec::new())
             .unwrap_or_else(|e| panic!("{command}: {e}"));
     }
-    // `r` picks the recent workspaces.
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('i'), KeyModifiers::ALT);
+    let Mode::Context(sessions) = &app.mode else {
+        panic!("no Sessions menu")
+    };
+    assert_eq!(sessions.bar, Some(6));
+    for id in [
+        "workspace.pick",
+        "session.running",
+        "session.activity",
+        "session.manage",
+        "session.new_prompt",
+        "sessions.open",
+        "sessions.devices",
+    ] {
+        assert!(
+            sessions.items.iter().any(|row| row.command.as_str() == id),
+            "{id}"
+        );
+    }
+    assert_eq!(sessions.keys[0], "Alt+O");
+    // 'r' picks the recent workspaces.
     press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
     assert!(matches!(app.mode, Mode::Workspaces(_)));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    let menu = rect_of(&app, &Hit::Menu(6));
+    click(&mut app, menu.x + 1, menu.y);
+    assert!(matches!(&app.mode, Mode::Context(m) if m.bar == Some(6)));
+    app.execute("session.manage", vec![]).unwrap();
+    let Mode::Context(manage) = &app.mode else {
+        panic!("missing session management")
+    };
+    for id in [
+        "session.save_prompt",
+        "session.rename_prompt",
+        "session.delete_prompt",
+        "workspace.prune",
+    ] {
+        assert!(manage.items.iter().any(|row| row.command.as_str() == id));
+    }
 }
 
 #[test]
@@ -4813,7 +4854,12 @@ fn a_narrow_top_row_folds_the_menus_into_the_menu_symbol() {
             .to_string()
     };
     let top = top_at(&mut app, 100);
-    assert!(top.contains("Help") && top.contains("⚙ Settings"), "{top}");
+    assert!(
+        top.contains("Help Sessions") && top.contains("⚷ OTP") && top.contains("⚙ Settings"),
+        "{top}"
+    );
+    #[cfg(feature = "mail")]
+    assert!(top.contains("✉ Mail"), "{top}");
     let top = top_at(&mut app, 80);
     assert!(top.starts_with(" ≡ ") && !top.contains("File"), "{top}");
     assert!(top.contains("⚷ OTP") && top.contains("⚙ Settings"), "{top}");

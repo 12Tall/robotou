@@ -954,7 +954,9 @@ impl App {
                     .iter()
                     .flat_map(|job| [job.id.clone(), job.name.clone()]),
             ),
-            "menu.bar" => values.extend((0..=5).map(|number| number.to_string())),
+            "menu.bar" => {
+                values.extend((0..crate::menubar::MENUS.len()).map(|number| number.to_string()))
+            }
             "sql.sort" if !before.is_empty() => values.extend(["asc", "desc"].map(str::to_string)),
             "sql.copy" | "sql.export" if before.is_empty() => {
                 values.extend(["csv", "json", "md", "sql"].map(str::to_string))

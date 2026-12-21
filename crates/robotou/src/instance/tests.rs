@@ -38,11 +38,17 @@ fn routed_launches_use_the_callers_folder_and_keep_the_original_slot() {
             .arg("instance::tests::routed_launches_use_the_callers_folder_and_keep_the_original_slot")
             .args(["--exact", "--nocapture"])
             .env(CHILD,"1").env(robotou_core::config::HOME_ENV,home.path())
-            .env("ROBOTOU_SINGLE_INSTANCE", "1").env_remove("ROBOTOU_DRAFT_KEY_FILE")
+            .env_remove("ROBOTOU_SINGLE_INSTANCE").env_remove("ROBOTOU_DRAFT_KEY_FILE")
             .status().unwrap();
         assert!(status.success());
         return;
     }
+    assert!(enabled());
+    let config = robotou_core::config::config_path().unwrap();
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "[workspace]\nsingle_instance = false\n").unwrap();
+    assert!(!enabled());
+    std::fs::write(&config, "[workspace]\nsingle_instance = true\n").unwrap();
     assert!(enabled());
     let data = robotou_core::config::data_dir().unwrap();
     let _data = workspaces::test_data_dir(&data);

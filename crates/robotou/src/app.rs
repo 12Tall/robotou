@@ -914,6 +914,17 @@ impl App {
 
     /// Opens `launcher`'s box and gives it the focus.
     pub fn open_modal(&mut self, launcher: Launcher) {
+        if launcher == Launcher::Otp {
+            if self.desk.otp_elsewhere {
+                self.notify(t!("OTP is open in another window"));
+                return;
+            }
+            #[cfg(any(target_os = "linux", windows))]
+            if self.desk.secondary && self.desk.parked && !self.boxes.contains_key(&launcher) {
+                self.desk.request_otp = true;
+                return;
+            }
+        }
         self.ensure_box(launcher);
         if self.focus != Focus::Modal {
             self.modal_return = self.focus;
@@ -2735,6 +2746,9 @@ impl App {
     }
 
     fn execute_inner(&mut self, id: &str, mut args: Vec<String>) -> anyhow::Result<()> {
+        if self.desk.secondary && !self.desk.away() && crate::desk::main_window_only(id) {
+            bail!(t!("Switch projects in the main window"));
+        }
         if matches!(
             id,
             "editor.open_path" | "editor.open_at" | "editor.open_remote_copy"
@@ -3293,6 +3307,9 @@ impl App {
                     .unwrap_or_else(|| t!("SSH: not connected"));
                 self.notify(text);
             }
+            #[cfg(any(target_os = "linux", windows))]
+            "session.popout" => self.toggle_project_window()?,
+            "session.manage" => self.management_menu(),
             "session.running" => self.running_menu(false),
             "session.activity" => self.running_menu(true),
             #[cfg(any(target_os = "linux", windows))]
@@ -3408,6 +3425,8 @@ impl App {
                     sessions = result.sessions_removed
                 ));
             }
+            #[cfg(any(target_os = "linux", windows))]
+            "app.quit" | "app.detach" if self.desk.secondary => self.desk.recall = true,
             // Keep the ordinary confirmed “leave terminals running” choice separate:
             // that closes this workspace, whereas a direct detach parks the entire desk.
             #[cfg(any(target_os = "linux", windows))]
@@ -4586,6 +4605,10 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("session.save", "Save session")
             .slash("session save")
             .args("[session]"),
+        #[cfg(any(target_os = "linux", windows))]
+        CommandSpec::new("session.popout", "Show project in a separate window")
+            .slash("session popout"),
+        CommandSpec::new("session.manage", "Manage sessions…").slash("session manage"),
         CommandSpec::new("session.running", "Running sessions").slash("session running"),
         CommandSpec::new("session.activity", "Workspace activity").slash("session activity"),
         #[cfg(any(target_os = "linux", windows))]
@@ -4663,8 +4686,11 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("sync.history", "Sync history"),
         CommandSpec::new("messages.show", "Show the last messages").slash("messages"),
         CommandSpec::new("messages.dismiss", "Dismiss the first notification"),
-        CommandSpec::new("menu.bar", "Open a menu of the top row (0 File … 5 Help)")
-            .args("[number]"),
+        CommandSpec::new(
+            "menu.bar",
+            "Open a menu of the top row (0 File … 6 Sessions)",
+        )
+        .args("[number]"),
         CommandSpec::new("debug.start", "Debug: start a program")
             .slash("debug")
             .args("<program> [args…]"),

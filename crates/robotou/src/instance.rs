@@ -1,4 +1,4 @@
-//! Optional same-user, per-profile Linux and Windows instance routing. Only typed open requests cross
+//! Default same-user, per-profile Linux and Windows instance routing. Only typed open requests cross
 //! this endpoint. Never forward keys, commands, credentials or an instruction to reset data.
 use std::io;
 use std::path::{Path, PathBuf};
@@ -74,7 +74,7 @@ pub(crate) fn enabled() -> bool {
         .parse::<toml::Table>()
         .ok()
         .and_then(|config| config.get("workspace")?.get("single_instance")?.as_bool())
-        == Some(true)
+        .unwrap_or(true)
 }
 
 impl Instance {

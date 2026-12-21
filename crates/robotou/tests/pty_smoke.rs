@@ -478,13 +478,7 @@ fn instance_routes_a_new_folder_and_returns_to_the_unsaved_editor() {
     let home = scratch_dir("instance-home");
     fs::write(first.join("here.txt"), "owner-content\n").unwrap();
     fs::write(second.join("elsewhere.txt"), "other-content\n").unwrap();
-    let mut owner = App::start_with(
-        &first,
-        &home,
-        "Owner",
-        true,
-        &[("ROBOTOU_SINGLE_INSTANCE", std::path::Path::new("1"))],
-    );
+    let mut owner = App::start_with(&first, &home, "Owner", true, &[]);
     owner.wait_for("here.txt");
     owner.send(b"\x1bn");
     owner.wait_for("Search everywhere");
@@ -500,7 +494,7 @@ fn instance_routes_a_new_folder_and_returns_to_the_unsaved_editor() {
             .current_dir(&second)
             .env("ROBOTOU_HOME", &home)
             .env("ROBOTOU_SERVER_DIR", home.join("run"))
-            .env("ROBOTOU_SINGLE_INSTANCE", "1")
+            .env_remove("ROBOTOU_SINGLE_INSTANCE")
             .output()
             .unwrap()
     };
@@ -690,7 +684,13 @@ fn named_peer_joins_unsaved_text_without_moving_the_owner_cursor_or_saving() {
     let home = scratch_dir("live-home");
     let file = project.join("notes.txt");
     fs::write(&file, "original-text\n").unwrap();
-    let mut owner = App::start(&project, &home, "LiveWork", true);
+    let mut owner = App::start_with(
+        &project,
+        &home,
+        "LiveWork",
+        true,
+        &[("ROBOTOU_SINGLE_INSTANCE", std::path::Path::new("0"))],
+    );
     owner.wait_for("notes.txt");
     owner.send(b"\x1bn");
     owner.wait_for("Search everywhere");
@@ -701,7 +701,13 @@ fn named_peer_joins_unsaved_text_without_moving_the_owner_cursor_or_saving() {
     owner.send(b"owner-");
     owner.wait_for("owner-original-text");
 
-    let mut peer = App::start(&project, &home, "livework", false);
+    let mut peer = App::start_with(
+        &project,
+        &home,
+        "livework",
+        false,
+        &[("ROBOTOU_SINGLE_INSTANCE", std::path::Path::new("0"))],
+    );
     peer.wait_for("owner-original-text");
     peer.wait_for("Save in the original window");
     peer.send(b"peer-");
@@ -745,7 +751,13 @@ fn named_peer_keeps_input_after_f6_and_keeps_a_disconnected_draft() {
         )
         .unwrap();
     }
-    let mut owner = App::start(&project, &home, "switch", true);
+    let mut owner = App::start_with(
+        &project,
+        &home,
+        "switch",
+        true,
+        &[("ROBOTOU_SINGLE_INSTANCE", std::path::Path::new("0"))],
+    );
     owner.wait_for("alpha.txt");
     for name in ["alpha", "bravo"] {
         owner.send(b"\x1bn");
@@ -755,7 +767,13 @@ fn named_peer_keeps_input_after_f6_and_keeps_a_disconnected_draft() {
         owner.send(b"\r");
         owner.wait_for(&format!("{name}-body"));
     }
-    let mut peer = App::start(&project, &home, "switch", false);
+    let mut peer = App::start_with(
+        &project,
+        &home,
+        "switch",
+        false,
+        &[("ROBOTOU_SINGLE_INSTANCE", std::path::Path::new("0"))],
+    );
     peer.wait_for("bravo-body");
     // F6 and the immediately following text arrive in the same terminal read.
     peer.send(b"\x1b[17~switch-");
@@ -1210,5 +1228,75 @@ fn a_new_session_is_completed_while_it_runs() {
             .any(|line| line.split('\t').next() == Some(session.as_str()))),
         "{session} is not offered in {} attempts: {attempts:?}",
         attempts.len()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "uses two real PTYs for a project display and its owner"]
+fn project_window_moves_only_the_display_and_keeps_the_draft() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    let project = scratch_dir("window-project");
+    let home = scratch_dir("window-home");
+    let file = project.join("sample.txt");
+    fs::write(&file, "original-content\n").unwrap();
+    // Capture the launch arguments and supply the terminal ourselves, without a desktop.
+    let launcher = home.join("x-terminal-emulator");
+    fs::write(&launcher, "#!/bin/sh\n[ \"$1\" = '-e' ] || exit 1\nprintf '%s\\n' \"$3\" \"$4\" > \"$ROBOTOU_HOME/args\"\n").unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(home.to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut owner = App::start_with(
+        &project,
+        &home,
+        "Alpha",
+        true,
+        &[("PATH", Path::new(&path)), ("DISPLAY", Path::new(":test"))],
+    );
+    owner.wait_for("sample.txt");
+    owner.send(b"\x1bn");
+    owner.wait_for("Search everywhere");
+    owner.send(b"sample");
+    owner.wait_gone("loading");
+    owner.send(b"\r");
+    owner.wait_for("original-content");
+    owner.send(b"before-");
+    owner.wait_for("before-original-content");
+    owner.send(b"\x1bi");
+    owner.wait_for("Show project in a separate window");
+    owner.send(b"\x1b[B\x1b[B\x1b[B\x1b[B\r");
+    let until = Instant::now() + TIMEOUT;
+    let args = loop {
+        if let Ok(text) = fs::read_to_string(home.join("args")) {
+            if text.lines().count() == 2 {
+                break text;
+            }
+        }
+        assert!(Instant::now() < until, "{}", owner.contents());
+        thread::sleep(Duration::from_millis(20));
+    };
+    let args: Vec<_> = args.lines().collect();
+    assert_eq!(args[0], "--internal-project-window");
+    let mut display = App::start_args(&project, &home, &args, &[]);
+    display.wait_for("before-original-content");
+    owner.wait_for("Press Enter or click");
+    owner.send(b"wrong-");
+    display.send(b"during-");
+    display.wait_for("before-during-original-content");
+    display.send(b"\x1bq");
+    assert!(display.wait_exit(), "{}", display.contents());
+    owner.wait_for("before-during-original-content");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "original-content\n");
+    owner.send(b"\x13");
+    owner.quit();
+    assert!(owner.wait_exit());
+    assert_eq!(
+        fs::read_to_string(file).unwrap(),
+        "before-during-original-content\n"
     );
 }

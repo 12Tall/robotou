@@ -241,6 +241,28 @@ pub(crate) struct Display {
     failed: [bool; 3],
 }
 impl Display {
+    /// Extra displays send requests to the same scheduler and show its status.
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn follow(&mut self, primary: &mut Self) -> bool {
+        if let Some(request) = self.request.take() {
+            primary.request(request);
+        }
+        primary.reload |= std::mem::take(&mut self.reload);
+        let changed = self.running != primary.running
+            || self.configured != primary.configured
+            || self.progress != primary.progress
+            || self.failed != primary.failed
+            || self.history != primary.history;
+        if changed {
+            self.running = primary.running;
+            self.configured = primary.configured;
+            self.progress = primary.progress;
+            self.failed = primary.failed;
+            self.history.clone_from(&primary.history);
+        }
+        changed
+    }
+
     pub fn request(&mut self, request: Request) {
         if self.progress.is_none() {
             self.request.get_or_insert(request);

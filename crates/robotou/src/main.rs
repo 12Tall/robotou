@@ -654,6 +654,13 @@ fn main() -> Result<()> {
         std::process::exit(robotou_server::cli::main(&args[1..]));
     }
     #[cfg(any(target_os = "linux", windows))]
+    if args
+        .first()
+        .is_some_and(|arg| arg == resident::popout::FLAG)
+    {
+        return resident::popout::client(&args[1..]);
+    }
+    #[cfg(any(target_os = "linux", windows))]
     if args.first().is_some_and(|arg| arg == resident::WORKER) {
         return resident::worker(&args[1..]);
     }

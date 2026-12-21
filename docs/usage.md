@@ -61,7 +61,9 @@ Alt+4 for the terminal. Panes are separated by a line; the focused pane's title 
 | New terminal / connect to a host / new agent chat | Alt+Shift+T / Alt+Shift+C / Alt+Shift+A |
 | Hide every panel (editor only); again brings them back | Ctrl+Shift+F12 (`panels`) |
 | Recent files | Alt+N |
-| Open a folder, a host, a recent workspace or a session | Alt+O (`workspaces`), or the File menu |
+| Open a folder, a host, a recent workspace or a session | Alt+O (`workspaces`), or the Sessions menu |
+| Switch or manage live projects | Alt+I (Sessions), Alt+Shift+PageUp/PageDown to cycle |
+| Move the active project to another terminal and back (Linux and Windows) | Sessions → Show project in a separate window / Return to main window (`session popout`) |
 | Open a folder / its parent | `workspace open <folder>` / `workspace parent` (folders are offered as you type) |
 | What you changed: this file (unsaved edits, then since the last commit), or everything | Alt+D (`changes`); again on the diff for every file |
 | Commit / push (the palette asks or waits for Enter before doing it) | Ctrl+K / Ctrl+Shift+K; both stay in the shell in a terminal. If Shift is not reported, open the palette, type `git push`, then press Enter |
@@ -120,8 +122,8 @@ Menus and hints prefer your active bindings for the focused pane. When you add a
 second shortcut, the existing shortcut remains usable until you unbind it.
 Use an empty `command` for the same key and scope to remove a binding.
 
-The top row starts with the menus **File, Edit, View, Go, Run, Help**: click a word, or press
-Alt+F, Alt+E, Alt+V, Alt+G, Alt+U (Run) or Alt+H (in the terminal Alt+F stays the shell's). In a
+The top row starts with the menus **File, Edit, View, Go, Run, Help, Sessions**: click a word, or press
+Alt+F, Alt+E, Alt+V, Alt+G, Alt+U (Run), Alt+H or Alt+I (in the terminal Alt+F stays the shell's). In a
 menu, ↑↓ and Enter, an entry's letter or a click run an entry; ←/→ go to the next menu; Esc
 closes it. Each entry shows its key as your preset and `keymap.toml` bind it, and the entries that
 do nothing in the focused pane (Comment, Definition, … outside an editor) are dimmed. Below 90
@@ -420,6 +422,7 @@ A workspace is a local folder or a folder on a host, as in a desktop editor. Ope
 File menu at the left of the top row, the welcome page (shown when no file is open; its `Start`
 lines are clickable), or Alt+O, which lists:
 
+- other running projects first, searchable by name, directory or host,
 - **Open folder…**: the palette with `workspace open <folder>`, the folders completed as
   you type (`~` is your home folder);
 - **Connect to host…**: the host picker (see Remote hosts), or type `user@host` in it; the
@@ -434,11 +437,15 @@ lines are clickable), or Alt+O, which lists:
   remote-backed sessions show `⇄ target:root`, F2 starts a rename, and Del opens the same permanent
   deletion confirmation as `session delete`.
 
+**Sessions (Alt+I)** groups project switching, workspace activity and terminal sessions.
+Choose **Manage sessions…** for Save As, Rename, Delete and pruning missing workspaces.
+The top-row Mail, OTP, DB and Settings launchers keep their existing shortcuts and order.
+
 **Running sessions.** Choose a running row with Alt+O, click its tab, or press
 Alt+Shift+PageUp/PageDown (`session prev` / `session next`). The extra row appears
 only with multiple sessions and enough room. A star means unsaved edits; the counters
-show active jobs and important notices. File → Running sessions (`session running`)
-shows the full list. File → Workspace activity (`session activity`) opens a job or
+show active jobs and important notices. Sessions → Running sessions (`session running`)
+shows the full list. Sessions → Workspace activity (`session activity`) opens a job or
 notice in its originating session. Switching parks the old workspace in this process:
 its buffers, connection, running tasks and exclusive lock stay live. Alt+Q closes the
 current session after confirmation, returning to another one if present. This is not
@@ -548,15 +555,31 @@ Confirm to open unsaved copies. Ctrl+S creates local files only. Recovery neithe
 nor updates the SSH cache or pending sync journal. Already saved but unsent changes
 remain managed by remote sync. Unnamed tabs in remote workspaces are not included.
 
-**Single instance (Linux and Windows, opt-in).** Set `single_instance = true` in `[workspace]`
-in config.toml, or set `ROBOTOU_SINGLE_INSTANCE=1` on both invocations (`0` overrides
-the setting). Subsequent launches under the same user and profile route a folder,
+**Single instance (Linux and Windows, enabled by default).** Set `single_instance = false`
+in `[workspace]` in config.toml to opt out. The environment variable `ROBOTOU_SINGLE_INSTANCE`
+overrides this setting (`0` disables routing, `1` enables it). Subsequent launches under the same user and profile route a folder,
 host or `--session NAME` to the running TUI rather than opening a peer. Switch back
 to that terminal to interact. A bare launch keeps the current workspace. A reset
 (`--fresh`), a named host override or a busy modal interaction is refused, not replayed.
 If used with `--resident`, routed opens are refused while detached; use `--resume`
-first. The owner exits with its last workspace. Without this option, launches retain
+first. The owner exits with its last workspace. With routing disabled, launches retain
 the usual independent-window behavior and Linux named-session peer support.
+
+**Separate windows.** Choose **Sessions → Show project in a separate window** on Linux
+or Windows. Linux needs a graphical desktop and a terminal emulator. Windows opens a
+new console. The original process keeps ownership of the workspace and its unsaved
+edits, terminals and plugins. Wait for the new display to connect. During startup
+the menu lets you cancel. If startup fails the project remains in place.
+
+The main window switches to the previous available project. A ↗ marks a project
+shown elsewhere. Click its tab to bring it back. If all projects are in separate
+windows, click the main view or press Enter to return its project. Alt+Q or
+**Sessions → Return to main window** in the separate window returns that view.
+If the main window is busy, the separate window stays open. Finish the pending
+action in the main window and try again. Closing the external terminal leaves
+its project running in the background.
+Switch projects in the main window. Keep the main process running and save work
+before closing it. Disconnecting a resident display also closes its auxiliary displays.
 
 Recent and named-session rows include compact save age and open pane/file counts when a saved
 session is available. Missing local folders are marked `[missing]`. The bottom status bar shows the
@@ -1199,7 +1222,7 @@ With the shells kept:
 
 ### Telnet and serial sessions
 
-Open **File → Telnet / Serial**, run `sessions devices`, or press **n** on the
+Open **Sessions → Telnet / Serial**, run `sessions devices`, or press **n** on the
 Sessions tab (**Alt+2**). Choose **New Telnet session** or **New serial session**.
 Each connection runs in a terminal sub-tab on the client, including in an SSH
 workspace. No external shell, Telnet executable or serial console program is needed.
@@ -1233,7 +1256,7 @@ are never reopened automatically on workspace restore.
 
 ### Terminal sessions
 
-**Sessions** (`sessions`, or File → Terminal sessions) is a tab listing the workspace's terminal
+**Sessions** (`sessions`, or Sessions → Terminal sessions) is a tab listing the workspace's terminal
 sessions kept here and, in a remote workspace, kept by robotou's server on its host. Each row shows whether a
 terminal shows it (green `here`; yellow `elsewhere`, another robotou or terminal; grey
 `detached`), how long it has been idle, the program in front, its name and its folder. It lists
@@ -1504,7 +1527,7 @@ the next. On Linux and macOS, `ControlMaster auto` with `ControlPath` and `Contr
 | After a conflict: take the host's file instead of yours | `remote revert` |
 | Compare your copy with the host's file | `remote diff` |
 | Pick a port the host listens on and forward it here (Enter again stops it) | `ports` (Ctrl+Alt+P, or File → Ports) |
-| See and end the workspace's terminal sessions, here and on the host | `sessions` (or File → Terminal sessions) |
+| See and end the workspace's terminal sessions, here and on the host | `sessions` (or Sessions → Terminal sessions) |
 | Forward a local port to the host | `remote forward 8080`, `8080:3000` or `15432:db:5432` |
 | Stop forwarding / list forwards | `remote unforward <port>` / `remote forwards` |
 | Connect only (pick a host) | `ssh connect` |

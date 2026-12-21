@@ -52,7 +52,10 @@ cargo run -- ~/src/app  # open a folder, with its own session
 
 A plain run opens the last workspace; Alt+O (or the `≡` menu) opens another folder, a host or a
 recent workspace. Switch live sessions with Alt+Shift+PageUp/PageDown; Alt+Q closes only the
-current one. Linux and Windows users can opt into single-instance routing with `ROBOTOU_SINGLE_INSTANCE=1`.
+current one. **Alt+I** opens Sessions. On Linux and Windows, launches share a main window
+per user and profile by default. Set `ROBOTOU_SINGLE_INSTANCE=0` to run independently.
+Use **Sessions → Show project in a separate window** to move a live workspace to a new
+terminal. Close that terminal to keep the workspace running or choose **Return to main window**.
 On Linux and Windows, `robotou --resident` keeps the workspaces in memory after Ctrl+Alt+D detaches
 the display. Reconnect with `robotou --resume`; check with `robotou --resident-status`.
 

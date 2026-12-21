@@ -273,3 +273,23 @@ fn retry_ignores_review_authorization_busy_and_disabled_modules_even_when_due() 
     hub.tick(&mut app, now, Some(Request::Retry), no_start);
     assert_eq!(app.sync_view.failed_modules().count(), 0);
 }
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn project_displays_forward_requests_once_and_share_sync_status() {
+    let mut main = Display::default();
+    let mut window = Display {
+        reload: true,
+        ..Display::default()
+    };
+    window.request(Request::All);
+    assert!(!window.follow(&mut main));
+    assert!(main.reload && main.request.take() == Some(Request::All));
+    main.progress = Some((1, 3));
+    main.history = "Mail".into();
+    assert!(window.follow(&mut main));
+    assert!(main.request.is_none());
+    assert_eq!(window.progress, main.progress);
+    assert_eq!(window.history, main.history);
+    assert!(!window.follow(&mut main));
+}

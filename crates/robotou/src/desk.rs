@@ -34,6 +34,14 @@ pub(crate) struct Tab {
 pub(crate) struct State {
     pub id: u64,
     pub parked: bool,
+    pub secondary: bool,
+    pub otp_elsewhere: bool,
+    #[cfg(any(target_os = "linux", windows))]
+    pub request_otp: bool,
+    #[cfg(any(target_os = "linux", windows))]
+    pub window: Option<crate::resident::popout::Window>,
+    #[cfg(any(target_os = "linux", windows))]
+    pub recall: bool,
     #[cfg(any(target_os = "linux", windows))]
     pub display: crate::resident::Attachment,
     #[cfg(any(target_os = "linux", windows))]
@@ -51,7 +59,25 @@ pub(crate) struct State {
     live: crate::live::Owner,
 }
 
+/// These actions change the desk, even if the first step only opens a prompt.
+pub(crate) fn main_window_only(command: &str) -> bool {
+    command.starts_with("workspace.")
+        || matches!(command, "remote.open" | "remote.close")
+        || (command.starts_with("session.")
+            && !matches!(
+                command,
+                "session.popout" | "session.recover" | "session.discard_drafts"
+            ))
+}
+
 impl State {
+    pub fn away(&self) -> bool {
+        #[cfg(any(target_os = "linux", windows))]
+        return self.secondary && self.window.is_some();
+        #[cfg(not(any(target_os = "linux", windows)))]
+        false
+    }
+
     pub fn claim_cache(&self, path: &Path) -> Result<Arc<()>, String> {
         let mut owners = self.cache_owners.lock().unwrap_or_else(|e| e.into_inner());
         owners.retain(|_, owner| owner.strong_count() != 0);
@@ -109,7 +135,7 @@ impl State {
     }
 
     pub fn has_bar(&self, screen: Rect) -> bool {
-        self.tabs.len() > 1 && screen.height >= 8 && screen.width >= 16
+        !self.secondary && self.tabs.len() > 1 && screen.height >= 8 && screen.width >= 16
     }
 
     pub fn render(&mut self, frame: &mut Frame) {
@@ -151,6 +177,18 @@ impl State {
 }
 
 impl App {
+    fn transfer_otp(&mut self, next: &mut App) {
+        // The OTP box is process-wide, ephemeral and always a single leaf. Transfer the live
+        // pane (including its idle timer), never serialize or clone the unlocked contents.
+        if let Some(area) = self.boxes.remove(&Launcher::Otp) {
+            if let Some(pane) = self.panes.remove(&area.focus) {
+                let id = next.ws.alloc_pane_id();
+                next.panes.insert(id, pane);
+                next.boxes.insert(Launcher::Otp, BoxArea::leaf(id));
+            }
+        }
+    }
+
     fn tab_summary(&self) -> Tab {
         let place = self.workspace_place();
         let name = self.session_name.clone();
@@ -159,7 +197,9 @@ impl App {
         } else {
             name.clone()
         };
-        let state = if self.remote.opening_outstanding() {
+        let state = if self.desk.secondary {
+            "↗"
+        } else if self.remote.opening_outstanding() {
             "◌"
         } else if self.remote.workspace.is_some() {
             "⇄"
@@ -314,7 +354,15 @@ impl Desk {
         // Cancel pending confirmations and partially typed SSH logins on display loss.
         // Lock before the next client can request a frame, even if a vault job is pending.
         robotou_vault::Keyring::shared().hold();
+        for slot in &mut self.parked {
+            if slot.modal == Some(Launcher::Otp) {
+                slot.close_modal();
+                slot.transfer_otp(app);
+            }
+        }
+        app.desk.otp_elsewhere = false;
         for slot in self.parked.iter_mut().chain(std::iter::once(app)) {
+            slot.close_project_window();
             slot.set_application_focused(false);
             slot.preview_window = None;
             if matches!(slot.mode, Mode::Password(_) | Mode::Confirm(_)) {
@@ -330,6 +378,7 @@ impl Desk {
 
     pub fn sync(&self, app: &mut App) -> bool {
         app.desk.attach();
+        app.desk.otp_elsewhere = self.parked.iter().any(|s| s.modal == Some(Launcher::Otp));
         let mut tabs: Vec<_> = self
             .parked
             .iter()
@@ -353,19 +402,19 @@ impl Desk {
         }
         #[cfg(any(target_os = "linux", windows))]
         {
+            next.close_project_window();
+            if !app.desk.secondary {
+                app.close_project_window();
+            }
             next.desk.display = app.desk.display;
         }
         let focused = app.application_focused();
-        app.set_application_focused(false);
-        app.close_modal();
-        // The OTP box is process-wide, ephemeral and always a single leaf. Transfer the live
-        // pane (including its idle timer), never serialize or clone the unlocked contents.
-        if let Some(area) = app.boxes.remove(&Launcher::Otp) {
-            if let Some(pane) = app.panes.remove(&area.focus) {
-                let id = next.ws.alloc_pane_id();
-                next.panes.insert(id, pane);
-                next.boxes.insert(Launcher::Otp, BoxArea::leaf(id));
-            }
+        if !app.desk.secondary {
+            app.set_application_focused(false);
+            app.close_modal();
+        }
+        if app.modal != Some(Launcher::Otp) {
+            app.transfer_otp(&mut next);
         }
         next.desk.clipboard = app.desk.clipboard.take();
         app.desk.tabs.clear();
@@ -410,11 +459,74 @@ impl Desk {
 
     /// Closing a workspace runs its ordinary confirmation/shutdown path. The last one exits.
     pub fn resume(&mut self, app: &mut App) -> bool {
-        let Some(next) = self.parked.pop() else {
+        // Keep independent windows in place as long as a main-window project remains.
+        let Some(next) = self
+            .parked
+            .iter()
+            .rposition(|slot| !slot.desk.secondary)
+            .map(|i| self.parked.remove(i))
+            .or_else(|| self.parked.pop())
+        else {
             return false;
         };
         self.activate(app, next, true);
         true
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn poll_windows(&mut self, app: &mut App, changed: bool) -> bool {
+        let mut refresh = app.poll_window(changed, true);
+        if refresh && app.desk.away() {
+            app.desk.request = self
+                .parked
+                .iter()
+                .rev()
+                .find(|s| !s.desk.secondary)
+                .map(|s| s.desk.id);
+        }
+        for slot in &mut self.parked {
+            if !slot.desk.secondary || app.desk.request == Some(slot.desk.id) {
+                continue;
+            }
+            slot.desk.otp_elsewhere = slot.modal != Some(Launcher::Otp)
+                && (app.desk.otp_elsewhere || app.modal == Some(Launcher::Otp));
+            // Only one slot handles input at a time. Lend it the desk clipboard,
+            // including any cut's original slot and generation, without cloning it.
+            slot.desk.clipboard = app.desk.clipboard.take();
+            let dirty = slot.tick_slot() | slot.sync_view.follow(&mut app.sync_view);
+            let can_return = app.modal.is_none()
+                && matches!(app.mode, Mode::Normal)
+                && app.desk.request.is_none()
+                && app.switch_to.is_none();
+            refresh |= slot.poll_window(dirty, can_return);
+            app.desk.clipboard = slot.desk.clipboard.take();
+            if std::mem::take(&mut slot.desk.request_otp)
+                && slot.desk.secondary
+                && !slot.desk.otp_elsewhere
+                && crate::addons::is_enabled("otp")
+            {
+                app.transfer_otp(slot);
+                slot.ensure_box(Launcher::Otp);
+                slot.open_modal(Launcher::Otp);
+                app.desk.otp_elsewhere = true;
+            }
+            if slot.boxes.contains_key(&Launcher::Otp)
+                && (slot.modal != Some(Launcher::Otp) || !slot.desk.secondary)
+            {
+                if slot.modal == Some(Launcher::Otp) {
+                    slot.close_modal();
+                }
+                slot.transfer_otp(app);
+                app.desk.otp_elsewhere = false;
+            }
+            if std::mem::take(&mut slot.desk.recall) {
+                app.desk.request = Some(slot.desk.id);
+            }
+        }
+        if refresh {
+            self.sync(app);
+        }
+        refresh
     }
 
     pub fn poll(&mut self, app: &mut App) -> bool {
@@ -440,6 +552,10 @@ impl Desk {
         }
         if let Some(id) = app.desk.request.take() {
             let after = app.desk.after.take();
+            #[cfg(any(target_os = "linux", windows))]
+            if id == app.desk.id {
+                app.close_project_window();
+            }
             if id != app.desk.id {
                 let Some(index) = self.parked.iter().position(|other| other.desk.id == id) else {
                     return false;
@@ -467,6 +583,9 @@ impl Desk {
         }
         self.next_tick = Some(now + Duration::from_millis(200));
         for other in &mut self.parked {
+            if other.desk.secondary {
+                continue;
+            }
             if let Some(hub) = &self.sync {
                 hub.manage_mail(other, false);
             }
@@ -479,6 +598,23 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_a_project_prefers_another_main_window_project() {
+        let mut desk = Desk::default();
+        let mut current = App::new_default();
+        let mut other = App::new_default();
+        let mut separate = App::new_default();
+        other.desk.id = 42;
+        separate.desk.id = 43;
+        separate.desk.secondary = true;
+        desk.parked = vec![other, separate];
+        assert!(desk.resume(&mut current));
+        assert_eq!(current.desk.id, 42);
+        assert!(desk.parked[0].desk.secondary);
+        assert!(desk.resume(&mut current));
+        assert_eq!(current.desk.id, 43);
+    }
 
     #[test]
     fn remote_cache_has_one_writer_even_when_parked() {

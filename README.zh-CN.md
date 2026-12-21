@@ -46,8 +46,10 @@ cargo run -- ~/src/app  # 打开一个文件夹，使用它自己的会话
 ```
 
 直接运行会打开上一次的工作区；Alt+O（或 `≡` 菜单）可选择运行中的会话、已保存的会话、文件夹和主机。
-用 Alt+Shift+PageUp/PageDown 或点击标签切换会话，Alt+Q 只关闭当前会话。Linux 和 Windows 均可设置
-`ROBOTOU_SINGLE_INSTANCE=1`，让后续启动请求转给同一用户、同一配置目录下正在运行的 TUI。
+按 **Alt+I** 打开「会话」，用 Alt+Shift+PageUp/PageDown 或点击项目标签切换。邮件、OTP 等仍在顶栏。
+Linux 和 Windows 默认将同用户、同配置目录的启动请求交给主窗口。设置 `ROBOTOU_SINGLE_INSTANCE=0` 可独立启动。
+选「会话 → 在独立窗口中显示项目」弹出当前项目。Linux 需要图形桌面和终端模拟器，Windows 使用新控制台。
+关闭独立窗口后保留项目。选「收回到主窗口」或按 Alt+Q 主动收回。主窗口的 Alt+Q 仍关闭当前项目。
 Linux 和 Windows 均可用 `robotou --resident --session work` 启动常驻工作区，Ctrl+Alt+D 断开界面，
 `robotou --resume` 重新接入，`robotou --resident-status` 查看状态。断开后所有会话和草稿留在后台进程的内存中，
 不能替代磁盘备份。
@@ -71,7 +73,7 @@ SQLite 已内置；从源码构建除 Rust 外还需要 C 工具链。
 
 ## Telnet 和串口会话
 
-按 **Alt+2** 进入会话页，再按 **n**，或从「文件 → Telnet / 串口」新建连接。连接由客户端发起，使用当前电脑的网络和串口。
+按 **Alt+2** 进入会话页，再按 **n**，或从「会话 → Telnet / 串口」新建连接。连接由客户端发起，使用当前电脑的网络和串口。
 
 - Telnet 默认端口为 23，可用 `telnet router.local 23` 预填表单。Telnet 明文传输，请仅在可信网络内使用。
 - 串口可输入 `COM3` 或 `/dev/ttyUSB0`，也可按 **Ctrl+Space** 选择设备。默认 115200、8N1、无流控。

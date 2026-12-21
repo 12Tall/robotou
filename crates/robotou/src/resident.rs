@@ -25,6 +25,8 @@ use crate::desk::Desk;
 use crate::run::{self, Step};
 use crate::{live_ipc as ipc, term_setup, ui, Parsed};
 
+pub(crate) mod popout;
+
 // The reserved folder prefix keeps this endpoint disjoint from named editing peers.
 const ENDPOINT: &str = "folder-resident-display-v1";
 pub(crate) const WORKER: &str = "--internal-resident-owner";

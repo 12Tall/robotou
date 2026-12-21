@@ -1,4 +1,4 @@
-//! The menus of the top row: File, Edit, View, Go, Run and Help. Each opens as a menu box under
+//! The menus of the top row: File, Edit, View, Go, Run, Help and Sessions. Each opens as a menu box under
 //! its word with every entry's key, as the current preset and `keymap.toml` bind it; entries that
 //! do nothing in the focused pane are dimmed. ←/→ go to the next menu.
 
@@ -9,13 +9,14 @@ use crate::context_menu::ContextMenu;
 use crate::modes::Mode;
 
 /// The menus: their word and the Alt+letter that opens them.
-pub const MENUS: [(&str, char); 6] = [
+pub const MENUS: [(&str, char); 7] = [
     ("File", 'f'),
     ("Edit", 'e'),
     ("View", 'v'),
     ("Go", 'g'),
     ("Run", 'u'),
     ("Help", 'h'),
+    ("Sessions", 'i'),
 ];
 
 /// Below this width the words fold into `≡`.
@@ -39,7 +40,6 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
             let mut list = vec![
                 ("Open folder…", "workspace.open_prompt", Always),
                 ("Connect to host…", "remote.open", Always),
-                ("Recent workspaces and sessions…", "workspace.pick", Always),
             ];
             for addon in crate::addons::descriptors() {
                 for launcher in &addon.launchers {
@@ -48,18 +48,7 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                     }
                 }
             }
-            list.extend([
-                ("Running sessions", "session.running", Always),
-                ("Workspace activity", "session.activity", Always),
-                ("Save", "editor.save", Text),
-                ("Save session as…", "session.save_prompt", Always),
-                ("New session…", "session.new_prompt", Always),
-                ("Rename session…", "session.rename_prompt", Always),
-                ("Delete session…", "session.delete_prompt", Always),
-                ("Prune missing workspaces", "workspace.prune", Always),
-                ("Terminal sessions…", "sessions.open", Always),
-                ("Telnet / Serial", "sessions.devices", Always),
-            ]);
+            list.push(("Save", "editor.save", Text));
             #[cfg(any(target_os = "linux", windows))]
             if app.has_pending_drafts() {
                 list.push(("Recover editor drafts…", "session.recover", Always));
@@ -76,6 +65,13 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 list.push(("Terminal on the host", "remote.terminal", Always));
                 list.push(("Close remote workspace", "remote.close", Always));
             }
+            list.push(("Settings", "app.settings", Always));
+            #[cfg(any(target_os = "linux", windows))]
+            if app.desk.secondary {
+                list.retain(|(_, command, _)| !crate::desk::main_window_only(command));
+                list.push(("Return to main window", "session.popout", Always));
+                return list;
+            }
             let detach = "Detach (terminals keep running)";
             #[cfg(any(target_os = "linux", windows))]
             let detach = if app.desk.display == crate::resident::Attachment::Connected {
@@ -83,11 +79,7 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
             } else {
                 detach
             };
-            list.extend([
-                ("Settings", "app.settings", Always),
-                (detach, "app.detach", Always),
-                ("Quit", "app.quit", Always),
-            ]);
+            list.extend([(detach, "app.detach", Always), ("Quit", "app.quit", Always)]);
             list
         }
         1 => {
@@ -193,6 +185,33 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 Always,
             ),
         ],
+        #[cfg(any(target_os = "linux", windows))]
+        6 if app.desk.secondary => vec![
+            ("Return to main window", "session.popout", Always),
+            ("Terminal sessions…", "sessions.open", Always),
+            ("Telnet / Serial", "sessions.devices", Always),
+        ],
+        6 => vec![
+            ("Recent workspaces and sessions…", "workspace.pick", Always),
+            ("Running sessions", "session.running", Always),
+            ("Previous workspace", "session.prev", Always),
+            ("Next workspace", "session.next", Always),
+            #[cfg(any(target_os = "linux", windows))]
+            (
+                if app.desk.window.is_some() {
+                    "Cancel opening window"
+                } else {
+                    "Show project in a separate window"
+                },
+                "session.popout",
+                Always,
+            ),
+            ("Workspace activity", "session.activity", Always),
+            ("New session…", "session.new_prompt", Always),
+            ("Manage sessions…", "session.manage", Always),
+            ("Terminal sessions…", "sessions.open", Always),
+            ("Telnet / Serial", "sessions.devices", Always),
+        ],
         _ => vec![
             ("All keys", "keys.show", Always),
             ("What to type in the palette", "palette.open ?", Always),
@@ -262,6 +281,32 @@ impl App {
             ),
             Applies::Editor => self.focused_kind() == PaneKind::Editor,
         }
+    }
+
+    pub(crate) fn management_menu(&mut self) {
+        let rows = [
+            ("s", "Save session as…", "session.save_prompt"),
+            ("r", "Rename session…", "session.rename_prompt"),
+            ("d", "Delete session…", "session.delete_prompt"),
+            ("p", "Prune missing workspaces", "workspace.prune"),
+        ];
+        self.mode = Mode::Context(ContextMenu {
+            items: rows
+                .iter()
+                .map(|&(key, label, command)| MenuItem {
+                    key: key.into(),
+                    label: label.into(),
+                    command: command.into(),
+                })
+                .collect(),
+            keys: rows
+                .iter()
+                .map(|(_, _, command)| self.chord_of(command))
+                .collect(),
+            at: (1, 2),
+            question: Some(robotou_core::t!("Manage sessions…")),
+            ..Default::default()
+        });
     }
 
     /// Opens menu `index` under its word.

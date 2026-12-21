@@ -18,19 +18,14 @@ pub(crate) enum Step {
 /// Process at most one input before settling a pending switch. Never send queued
 /// input to a second workspace in the same iteration.
 pub(crate) fn advance(app: &mut App, desk: &mut Desk, input: Option<Event>) -> Step {
-    let mut dirty = true;
-    match input {
-        Some(Event::Key(key)) => app.handle_key(key),
-        Some(Event::Paste(text)) => app.handle_paste(&text),
-        Some(Event::Mouse(ev)) => {
-            app.handle_mouse(ev);
-            dirty = ev.kind != MouseEventKind::Moved || std::mem::take(&mut app.redraw);
-        }
-        Some(Event::Resize(..)) => {}
-        Some(Event::FocusLost) => app.set_application_focused(false),
-        Some(Event::FocusGained) => app.set_application_focused(true),
-        None => dirty = false,
-    }
+    #[cfg(any(target_os = "linux", windows))]
+    let mut dirty = if app.desk.away() {
+        crate::resident::popout::primary_input(app, input)
+    } else {
+        apply_input(app, input)
+    };
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let mut dirty = apply_input(app, input);
     // Detach must win over a simultaneous IPC switch. The next tick will run
     // with the display marked detached and reject the incoming open request.
     #[cfg(any(target_os = "linux", windows))]
@@ -42,6 +37,10 @@ pub(crate) fn advance(app: &mut App, desk: &mut Desk, input: Option<Event>) -> S
             dirty |= hub.poll(app);
         }
         dirty |= app.tick_slot();
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            dirty |= desk.poll_windows(app, dirty);
+        }
     }
     let previous = app.desk.id;
     let closing = app.quit;
@@ -62,6 +61,22 @@ pub(crate) fn advance(app: &mut App, desk: &mut Desk, input: Option<Event>) -> S
     } else {
         Step::Tick(dirty)
     }
+}
+
+pub(crate) fn apply_input(app: &mut App, input: Option<Event>) -> bool {
+    match input {
+        Some(Event::Key(key)) => app.handle_key(key),
+        Some(Event::Paste(text)) => app.handle_paste(&text),
+        Some(Event::Mouse(ev)) => {
+            app.handle_mouse(ev);
+            return ev.kind != MouseEventKind::Moved || std::mem::take(&mut app.redraw);
+        }
+        Some(Event::Resize(..)) => {}
+        Some(Event::FocusLost) => app.set_application_focused(false),
+        Some(Event::FocusGained) => app.set_application_focused(true),
+        None => return false,
+    }
+    true
 }
 
 pub(crate) fn input() -> std::io::Result<Option<Event>> {

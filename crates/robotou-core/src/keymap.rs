@@ -239,8 +239,8 @@ impl Keymap {
         add(&mut km, "alt+9", "panel.toggle_git");
         add(&mut km, "alt+0", "panel.toggle_agent");
         add(&mut km, "ctrl+shift+f12", "panel.hide_all");
-        // The menus of the top row: File, Edit, View, Go, Run (Alt+R is the find bar's), Help.
-        for (n, letter) in ['f', 'e', 'v', 'g', 'u', 'h'].into_iter().enumerate() {
+        // The menus of the top row: File, Edit, View, Go, Run (Alt+R is the find bar's), Help, Sessions.
+        for (n, letter) in ['f', 'e', 'v', 'g', 'u', 'h', 'i'].into_iter().enumerate() {
             add(&mut km, &format!("alt+{letter}"), &format!("menu.bar {n}"));
         }
         // Keys the shell owns even though they are shortcuts in other panes.

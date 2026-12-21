@@ -185,6 +185,11 @@ fn render_modal(
 /// Draws one frame. Also records the screen size, which focus movement uses.
 pub fn render(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
+    #[cfg(any(target_os = "linux", windows))]
+    if app.desk.away() {
+        crate::resident::popout::placeholder(frame, app);
+        return;
+    }
     if app.screen != area {
         match &mut app.mode {
             Mode::Confirm(state) => state.on_resize(area),
@@ -743,6 +748,17 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
             .map(|(text, _, _)| text.width() + 1)
             .sum()
     };
+    // Keep the launcher names readable beside Sessions. Labels already have a gap.
+    if area.width >= crate::menubar::WORDS_FROM && width_of(&tabs, &docks) > area.width as usize {
+        for (label, _, hit) in &mut tabs[first_launcher..] {
+            if matches!(hit, Some(Hit::Launcher(_) | Hit::AddonLauncher { .. })) {
+                *label = label.trim().to_owned();
+            }
+        }
+        for (label, _, _) in &mut docks {
+            *label = label.trim().to_owned();
+        }
+    }
     // Too wide: the tabs other than the active one shrink to their numbers, from the right,
     // one at a time until the row fits.
     for at in (0..tabs.len()).rev() {
