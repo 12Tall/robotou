@@ -3105,6 +3105,18 @@ It reloads local data and uses that module's existing authorization and upload
 preference. Without authorization you get sign-in options. **Shift+S** opens
 the manual review and authorization controls. A locked vault needs unlocking.
 Conflicts and changes requiring approval still wait for review.
+
+**Nothing appeared in Outlook or To Do?** Check the result for that module.
+**Download only** leaves local changes on this device. Press **Shift+S**,
+then **A** and **Y** to authorize automatic uploads of eligible changes.
+**Local only** includes items created before linking and tasks outside active
+lists. Press **Shift+S** then **Y** for a one-time session. After sign-in,
+choose to review local items, then confirm each upload separately. Confirming
+creates a new cloud item and links future edits. Check for duplicates first.
+Declining leaves that item private. Only supported events and ungrouped
+top-level tasks without subtasks can be linked this way. Recurring tasks and
+snoozed tasks need local attention and are never uploaded automatically.
+
 Choose modules, check **enabled**, and set each interval in minutes (1–1440).
 The controls apply immediately. New scheduling is opt-in. Without a `[sync]`
 section the existing one-minute refresh of open, unlocked mail continues.
@@ -3146,7 +3158,9 @@ todo_minutes = 5
   **N** or Enter for download only or explicitly choose **Y** for automatic
   uploads of new and edited items, **including pending changes**. Review
   the permission prompt, verify the application and account at Microsoft,
-  then confirm the primary calendar or default task list. Select the module
+  then confirm the primary calendar or default task list. After saving the
+  authorization, choose **Y** to run once with that direction, or **N** to
+  defer until F5 or the next scheduled run. Select the module
   in sync settings. Repeat **A** to change direction.
 - Each grant requests `offline_access` with `Calendars.Read` or `Tasks.Read`
   (or the corresponding `.ReadWrite` permission for uploads). It is sealed
@@ -3257,7 +3271,8 @@ client secret, password or token.
    the last saved page. Events absent from a new window stay local; absence
    alone never proves deletion. Uploads wait until the scan finishes.
    The panel refreshes on close. F5 refreshes Calendar and starts a new sync if authorized.
-3. Existing private rows are not uploaded. New local events after binding,
+3. Existing private rows stay local unless you review and approve each
+   one for upload. New local events after binding,
    edits and deletions are proposed one at a time. Only **y** approves a
    remote write. Declined changes remain pending. A deletion can affect an
    entire series. Confirmed remote deletions remove the local row and keep a

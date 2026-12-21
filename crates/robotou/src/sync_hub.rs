@@ -113,6 +113,10 @@ impl Clock {
 pub(crate) enum Outcome {
     Synced,
     Pending,
+    DownloadOnly,
+    DownloadPending,
+    LocalOnly,
+    Skipped,
     Failed,
     Locked,
     Authorize,
@@ -122,7 +126,11 @@ impl Outcome {
     pub(crate) fn label(self) -> &'static str {
         tr(match self {
             Self::Synced => "Synced",
-            Self::Pending => "Synced with pending changes. Press Shift+S to review.",
+            Self::Pending => "Some changes need review. Press Shift+S.",
+            Self::DownloadOnly => "Download only. Shift+S then A to enable uploads.",
+            Self::DownloadPending => "Download only. Changes pending. Shift+S to review or A in the panel to enable uploads.",
+            Self::LocalOnly => "Some items are local only. Shift+S then Y to review eligible items.",
+            Self::Skipped => "Some Outlook events are unsupported and were skipped.",
             Self::Failed => "Sync failed",
             Self::Locked => "Unlock Mail or 2FA first",
             Self::Authorize => "Press Shift+S then A to authorize",
@@ -425,7 +433,15 @@ impl Hub {
                     self.record(i, outcome);
                     self.clocks[i].finish(
                         now,
-                        matches!(outcome, Outcome::Synced | Outcome::Pending),
+                        matches!(
+                            outcome,
+                            Outcome::Synced
+                                | Outcome::Pending
+                                | Outcome::DownloadOnly
+                                | Outcome::DownloadPending
+                                | Outcome::LocalOnly
+                                | Outcome::Skipped
+                        ),
                         self.config.retry,
                     );
                     dirty = true;

@@ -203,7 +203,7 @@ pub(super) fn interactive(
     let description = if module == "todo" {
         tr("Link this default task list? Existing private tasks stay local. New ungrouped tasks can sync.")
     } else {
-        tr("Sync this primary calendar with the current profile?")
+        tr("Link this primary calendar? Existing events stay local until individually approved.")
     };
     let direction = if !offline {
         tr("Review uploads individually")
@@ -234,20 +234,59 @@ pub(super) fn interactive(
         let (key, current) = ring.get();
         ensure!(generation == current && active(), "locked");
         grant.save(root, &key.context("locked")?.key)?;
-        return ui.finish(
-            tr("Authorization saved. Select this module in Settings → Automatic sync.").into(),
-        );
+        return after_enrollment(ui, direction, || {
+            run_bound(&db, &grant, &lists, active, |r| {
+                microsoft(&agent, &login.access, r)
+            })
+        });
     }
-    let pending = tasks::sync_bound(&db, &id, &lists, &mut transport, true, Some(ui))?;
-    ui.finish(
-        if pending {
-            Outcome::Pending
-        } else {
-            Outcome::Synced
-        }
-        .label()
-        .into(),
-    )
+    let mut pending = tasks::sync_bound(&db, &id, &lists, &mut transport, true, Some(ui))?;
+    pending |= tasks::offer_tasks(&db, &id, &mut transport, ui)?;
+    let local = tasks::local_tasks(&db)?;
+    let outcome = status(true, pending, local, false);
+    ui.finish(format!(
+        "{}\n{}: {local}",
+        outcome.label(),
+        tr("Local only")
+    ))
+}
+
+fn after_enrollment(
+    ui: &dyn Dialog,
+    direction: &str,
+    run: impl FnOnce() -> Result<Outcome>,
+) -> Result<()> {
+    let message = if ui.ask(format!(
+        "{}\n{direction}\n{}",
+        tr("Authorization saved."),
+        tr("Sync now using these settings?")
+    ))? {
+        ensure!(ui.active(), "cancelled");
+        run().unwrap_or(Outcome::Failed).label()
+    } else {
+        tr("No sync run. Press F5 to sync this module.")
+    };
+    ui.finish(format!(
+        "{}\n{message}\n{}",
+        tr("Authorization saved."),
+        tr("For Alt+S, select this module in Settings → Automatic sync.")
+    ))
+}
+
+fn status(upload: bool, pending: bool, local: i64, skipped: bool) -> Outcome {
+    if pending && !upload {
+        Outcome::DownloadPending
+    } else if pending {
+        Outcome::Pending
+    } else if local > 0 {
+        Outcome::LocalOnly
+    } else if skipped {
+        Outcome::Skipped
+    } else if !upload {
+        Outcome::DownloadOnly
+    } else {
+        Outcome::Synced
+    }
 }
 
 pub(crate) fn scheduled(module: &str, stop: &AtomicBool) -> Outcome {
@@ -333,7 +372,7 @@ fn cycle(
         return Ok(Outcome::Authorize);
     };
     let mut transport = |r: Request| {
-        ensure!(active() && allowed(upload, r.method), tasks::NotSent);
+        ensure!(active() && r.method == "GET", tasks::NotSent);
         let result = exchange(&login.access, r)?;
         ensure!(active(), "cancelled");
         Ok(result)
@@ -341,24 +380,39 @@ fn cycle(
     let (account, _, lists) = identify(module, &mut transport)?;
     ensure!(grant.account == account, "account changed");
     grant.rotate(root, key, login.refresh)?;
-    let pending = if module == "todo" {
-        tasks::sync_bound(&db, &account, &lists, &mut transport, grant.upload, None)?
-    } else {
-        let today = Utc::now().date_naive();
-        let mut peer = Graph {
-            account,
-            start: today - Days::new(90),
-            end: today + Days::new(366),
-            transport,
-        };
-        reviewed_run(&db, &mut peer, |write, _, _| {
-            Ok(grant.upload && active() && !matches!(write, Write::Delete { .. }))
-        })?;
-        db.query_row("SELECT EXISTS(SELECT 1 FROM sync_conflicts) OR EXISTS(SELECT 1 FROM sync_link LEFT JOIN events ON id=local_id WHERE remote_id IS NULL OR spec IS NOT base) OR EXISTS(SELECT 1 FROM sync_unsupported)",[],|r|r.get(0))?
+    run_bound(&db, grant, &lists, active, |r| exchange(&login.access, r))
+}
+
+fn run_bound(
+    db: &Connection,
+    grant: &Grant,
+    lists: &tasks::Directory,
+    active: impl Fn() -> bool,
+    mut exchange: impl FnMut(Request) -> Result<Reply>,
+) -> Result<Outcome> {
+    let upload = grant.upload;
+    let mut transport = |r: Request| {
+        ensure!(active() && allowed(upload, r.method), tasks::NotSent);
+        let result = exchange(r)?;
+        ensure!(active(), "cancelled");
+        Ok(result)
     };
-    Ok(if pending {
-        Outcome::Pending
-    } else {
-        Outcome::Synced
-    })
+    if grant.module == "todo" {
+        let pending = tasks::sync_bound(db, &grant.account, lists, &mut transport, upload, None)?;
+        return Ok(status(upload, pending, tasks::local_tasks(db)?, false));
+    }
+    let today = Utc::now().date_naive();
+    let mut peer = Graph {
+        account: grant.account.clone(),
+        start: today - Days::new(90),
+        end: today + Days::new(366),
+        transport,
+    };
+    reviewed_run(db, &mut peer, |write, _, _| {
+        Ok(grant.upload && active() && !matches!(write, Write::Delete { .. }))
+    })?;
+    let (pending, skipped) = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_conflicts) OR EXISTS(SELECT 1 FROM sync_link LEFT JOIN events ON id=local_id WHERE remote_id IS NULL OR spec IS NOT base), EXISTS(SELECT 1 FROM sync_unsupported)",
+        [],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    Ok(status(upload, pending, local_events(db)?, skipped))
 }

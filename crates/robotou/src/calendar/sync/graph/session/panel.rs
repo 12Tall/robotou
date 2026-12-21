@@ -118,7 +118,6 @@ impl SyncPanel {
         if let Screen::Quick(result) = self.screen {
             Some(match result {
                 Outcome::Failed => tr("Sync failed. Press F5 to retry."),
-                Outcome::Pending => tr("Synced with pending changes. Press Shift+S to review."),
                 _ => result.label(),
             })
         } else {

@@ -418,7 +418,7 @@ fn reconcile(
                     || ui.is_none()
                     || row.protected
                     || row.local.is_none()
-                    || !send(db, &row, &collection, transport, ui)?;
+                    || !send(db, &row, &collection, transport, ui, false)?;
                 continue;
             };
             let item = items.get(remote).context("invalid receipt")?;
@@ -440,8 +440,11 @@ fn reconcile(
         let Some(remote) = row.remote.as_deref() else {
             if row.local.is_none() {
                 forget(db, id)?;
-            } else if !row.protected {
-                pending |= !upload || !send(db, &row, &collection, transport, ui)? || row.children;
+            } else {
+                pending |= row.protected
+                    || !upload
+                    || !send(db, &row, &collection, transport, ui, false)?
+                    || row.children;
             }
             continue;
         };
@@ -490,7 +493,7 @@ fn reconcile(
             }
         } else if cloud == *base && row.tag.as_deref() == Some(tag) {
             if !upload
-                || !send(db, &row, &collection, transport, ui)?
+                || !send(db, &row, &collection, transport, ui, false)?
                 || (row.local.is_some()
                     && steps::sync(db, id, &item, &collection, transport, step_ui)?)
             {
@@ -528,12 +531,69 @@ fn reconcile(
     Ok(pending)
 }
 
+pub(super) fn local_tasks(db: &Connection) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT count(*) FROM tasks t LEFT JOIN task_info i ON i.task_id=t.id
+         LEFT JOIN todo_link l ON l.local=t.id
+         LEFT JOIN todo_lists b ON b.name=coalesce(l.bucket,i.list_name,'')
+         WHERE i.parent_id IS NULL AND (l.local IS NULL OR b.enabled IS NOT 1
+            OR (l.remote IS NULL AND l.sent IS NULL AND l.local<=b.cutoff))",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+// Never infer a cloud list from the local label. Only the explicitly
+// confirmed default list can receive previously private, ungrouped tasks.
+pub(super) fn offer_tasks(
+    db: &Connection,
+    default: &str,
+    transport: &mut Transport<'_>,
+    ui: &dyn Dialog,
+) -> Result<bool> {
+    let ids = db
+        .prepare(
+            "SELECT t.id FROM tasks t LEFT JOIN task_info i ON i.task_id=t.id
+        WHERE i.parent_id IS NULL AND coalesce(i.list_name,'')=''
+        AND NOT EXISTS(SELECT 1 FROM todo_link WHERE local=t.id) ORDER BY t.id",
+        )?
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if ids.is_empty()
+        || !ui.ask(format!(
+            "{} ({})",
+            tr("Review local-only tasks for upload to the default Microsoft To Do list?"),
+            ids.len()
+        ))?
+    {
+        return Ok(false);
+    }
+    let collection = feed::collection(default)?;
+    let mut pending = false;
+    for id in ids {
+        // Preview with the normal task validation rules. No transaction or
+        // durable link survives while the user is deciding.
+        let tx = db.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO todo_link(local,nonce) VALUES(?,lower(hex(randomblob(16))))",
+            [id],
+        )?;
+        let row = link(&tx, id)?;
+        tx.rollback()?;
+        if row.local.is_some() && !row.protected && row.bucket.is_empty() && !row.children {
+            pending |= !send(db, &row, &collection, transport, Some(ui), true)?;
+        }
+    }
+    Ok(pending)
+}
+
 fn send(
     db: &Connection,
     row: &Link,
     collection: &Url,
     transport: &mut Transport<'_>,
     ui: Option<&dyn Dialog>,
+    enroll: bool,
 ) -> Result<bool> {
     if ui.is_none()
         && row.remote.is_none()
@@ -593,7 +653,9 @@ fn send(
         && !proposal(
             ui,
             &row.bucket,
-            if method == "DELETE" {
+            if enroll {
+                "Create this task in Microsoft To Do and link future edits? Check for duplicates first. Saved sync settings will apply."
+            } else if method == "DELETE" {
                 "Delete this Microsoft task?"
             } else {
                 "Upload this task to Microsoft?"
@@ -602,9 +664,24 @@ fn send(
             row.base.as_ref(),
         )?
     {
-        return Ok(false);
+        // Declining a private item leaves it outside the outbox.
+        return Ok(enroll);
     }
     let tx = db.unchecked_transaction()?;
+    if enroll {
+        ensure!(
+            method == "POST"
+                && ui.is_some_and(|ui| ui.active())
+                && row.bucket.is_empty()
+                && !row.protected
+                && !row.children,
+            "invalid task enrollment"
+        );
+        tx.execute(
+            "INSERT INTO todo_link(local,nonce) VALUES(?,?)",
+            params![row.id, row.nonce],
+        )?;
+    }
     ensure!(link(&tx, row.id)? == *row, "task changed during approval");
     if method == "POST" {
         changed(tx.execute(

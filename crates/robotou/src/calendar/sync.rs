@@ -579,17 +579,29 @@ fn reviewed_run(
         let Some(write) = prepare(db, id, &mut review)? else {
             continue;
         };
-        ensure!(
-            peer.scope() == bound && state(db, bound)?.1 == generation,
-            "stale sync worker"
-        );
-        let reply = peer.send(&write)?;
-        ensure!(peer.scope() == bound, "calendar identity changed");
-        let tx = db.unchecked_transaction()?;
-        advance(&tx, generation, None)?;
-        receipt(&tx, id, &write, reply)?;
-        tx.commit()?;
+        dispatch(db, peer, bound, generation, id, &write)?;
         generation += 1;
     }
+    Ok(())
+}
+
+fn dispatch(
+    db: &Connection,
+    peer: &mut impl Peer,
+    bound: (&str, &str),
+    generation: i64,
+    id: i64,
+    write: &Write,
+) -> Result<()> {
+    ensure!(
+        peer.scope() == bound && state(db, bound)?.1 == generation,
+        "stale sync worker"
+    );
+    let reply = peer.send(write)?;
+    ensure!(peer.scope() == bound, "calendar identity changed");
+    let tx = db.unchecked_transaction()?;
+    advance(&tx, generation, None)?;
+    receipt(&tx, id, write, reply)?;
+    tx.commit()?;
     Ok(())
 }

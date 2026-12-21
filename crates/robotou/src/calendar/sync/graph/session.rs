@@ -476,6 +476,76 @@ pub(crate) fn outlook_sync(command: Outlook) -> Result<()> {
     execute(&root, &client, diagnostics, &Terminal)
 }
 
+fn local_events(db: &Connection) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT count(*) FROM events e WHERE NOT EXISTS(
+            SELECT 1 FROM sync_link WHERE local_id=e.id)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+// Only an interactive, write-authorized session may enroll a private row.
+// Freeze exactly the version shown, using the same durable outbox as new events.
+fn offer_events(db: &Connection, peer: &mut impl Peer, ui: &dyn Dialog) -> Result<()> {
+    let count = local_events(db)?;
+    if count == 0
+        || !ui.ask(format!(
+            "{} ({count})",
+            tr("Review local-only events for upload to Outlook?")
+        ))?
+    {
+        return Ok(());
+    }
+    let ids = db
+        .prepare(
+            "SELECT id FROM events e WHERE NOT EXISTS(
+                SELECT 1 FROM sync_link WHERE local_id=e.id) ORDER BY id",
+        )?
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let (account, folder) = peer.scope();
+    let scope = (account.to_owned(), folder.to_owned());
+    let bound = (scope.0.as_str(), scope.1.as_str());
+    for id in ids {
+        let Some(spec) = db
+            .query_row(
+                "SELECT spec FROM events WHERE id=?1 AND NOT EXISTS(
+                SELECT 1 FROM sync_link WHERE local_id=?1)",
+                [id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            continue;
+        };
+        let question = tr("Create this event in Outlook and link future edits? Check for duplicates first. Saved sync settings will apply.");
+        if encode(&spec).is_err() || !ui.ask(format!("robotou: {spec}\n{question}"))? {
+            continue;
+        }
+        ensure!(ui.active() && peer.scope() == bound, "cancelled");
+        let tx = db.unchecked_transaction()?;
+        let generation = state(&tx, bound)?.1;
+        let transaction = tx.query_row(
+            "INSERT INTO sync_link(local_id,txid,sent)
+             SELECT id,lower(hex(randomblob(16))),spec FROM events
+             WHERE id=? AND spec=? RETURNING txid",
+            params![id, spec],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        dispatch(
+            db,
+            peer,
+            bound,
+            generation,
+            id,
+            &Write::Create { transaction, spec },
+        )?;
+    }
+    Ok(())
+}
+
 fn execute(
     root: &Path,
     client: &str,
@@ -526,6 +596,7 @@ fn execute(
     let (account, calendar) = peer.scope();
     bind(&db, account, calendar)?;
     reviewed_run(&db, &mut peer, |write, base, _| review(ui, write, base))?;
+    offer_events(&db, &mut peer, ui)?;
     resolve(&db, |local, remote| {
         ui.ask(format!(
             "robotou: {}\nOutlook: {}\n{}",
@@ -542,9 +613,11 @@ fn execute(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     ui.finish(format!(
-        "{summary}\n{}: {pending}   {}: {conflicts}",
+        "{summary}\n{}: {pending}   {}: {conflicts}   {}: {}",
         tr("Pending changes"),
-        tr("Conflicts")
+        tr("Conflicts"),
+        tr("Local only"),
+        local_events(&db)?
     ))
 }
 
