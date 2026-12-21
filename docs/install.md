@@ -32,6 +32,37 @@ startup files and completion alone.
 Update later with `robotou update`, or **Help › Check for updates…**. That window lists what
 changed before you install.
 
+## Uninstall
+
+Save your work, unmount drives and quit Robotou. To also remove the local terminal server,
+run `robotou server uninstall` first. It stops that server's terminals and jobs.
+The commands below only remove the local client. They also work with a v0.9.2 installation.
+
+macOS and Linux
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/12Tall/robotou/main/install.sh | sh -s -- --uninstall
+```
+
+Windows PowerShell
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/12Tall/robotou/main/install.ps1))) -Uninstall
+```
+
+For offline use, copy the current [install.sh](https://github.com/12Tall/robotou/blob/main/install.sh)
+or [install.ps1](https://github.com/12Tall/robotou/blob/main/install.ps1) from the main branch.
+The scripts bundled with v0.9.2 predate this option. Run `sh install.sh --uninstall` or
+`.\install.ps1 -Uninstall` from the script directory. No archive or network is required.
+
+- Reuse the same `ROBOTOU_INSTALL_DIR` for custom installs. Set `ROBOTOU_NO_MODIFY_PATH=1`
+  to leave PATH, shell profiles and completions alone.
+- By default, the script removes Robotou's marked PATH and completion lines and generated
+  completion files. Check linked profiles manually. Windows keeps custom or shared folders
+  on PATH and drops the default folder only when empty.
+- Settings, saved sessions, credentials, project files and remote servers stay in place.
+  Open a new terminal after uninstalling.
+
 ## What robotou downloads, and when it asks
 
 Nothing is downloaded until you agree. The one exception is a check that only asks GitHub what

@@ -3,6 +3,8 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/12Tall/robotou/main/install.sh | sh
 #
+# Uninstall the client with: sh install.sh --uninstall
+#
 # Without internet, give it a release archive copied from elsewhere (with the release's
 # SHA256SUMS beside it, it is checked against that):
 #
@@ -20,6 +22,98 @@ fail() {
     echo "robotou install: $*" >&2
     exit 1
 }
+
+# Match only the full lines the installer and "robotou completions install" write.
+# Pass them via ENVIRON so awk doesn't interpret backslashes in a path.
+clean_startup() {
+    rc=$1
+    if [ -L "$rc" ]; then
+        echo "note: left linked startup file $rc alone; check its robotou lines"
+        return 0
+    fi
+    [ -f "$rc" ] || return 0
+    if ! LC_ALL=C grep -qF '# robotou:' "$rc"; then return 0; fi
+    tmp="$(mktemp "$rc.XXXXXXXX")"
+    trap 'rm -f "$tmp"' EXIT
+    cp -p "$rc" "$tmp"
+    # Keep the final line terminator (including a missing one) and remove the
+    # blank separator added by add_to_path along with its PATH line.
+    last=$(tail -c 1 "$rc")
+    PATH_LINE=$2 SOURCE_LINE=${3:-} LAST=$last LC_ALL=C awk '
+        { line=$0; sub(/\r$/, "", line) }
+        line == ENVIRON["PATH_LINE"] { if (prev == "") pending=0; next }
+        ENVIRON["SOURCE_LINE"] != "" && line == ENVIRON["SOURCE_LINE"] { next }
+        { if (pending) print prev; prev=$0; pending=1; kept=NR }
+        END { if (pending) printf "%s%s", prev, (ENVIRON["LAST"] == "" || NR != kept ? "\n" : "") }
+    ' "$rc" > "$tmp"
+    if cmp -s "$rc" "$tmp"; then
+        rm -f "$tmp"
+    else
+        mv -f "$tmp" "$rc"
+    fi
+    trap - EXIT
+}
+
+remove_completion() {
+    [ -f "$1" ] && [ ! -L "$1" ] || return 0
+    if [ "$(head -n 1 "$1")" = '# robotou completion' ]; then
+        rm -f "$1"
+    fi
+}
+
+uninstall() {
+    exe="$dir/robotou"
+    if [ -L "$exe" ]; then fail "left symbolic link $exe alone"; fi
+    if [ ! -e "$exe" ]; then
+        echo "robotou is not installed at $exe"
+        return
+    fi
+    # Recognize existing releases without executing an arbitrary file in the selected directory.
+    [ -f "$exe" ] || fail "not a regular file: $exe"
+    case "$(od -An -tx1 -N 4 "$exe" | tr -d '[:space:]')" in
+        7f454c46|cffaedfe) ;; # ELF or 64-bit Mach-O
+        *) fail "unrecognized file at $exe; nothing removed" ;;
+    esac
+    LC_ALL=C grep -aFq '# robotou completion' "$exe" ||
+        fail "unrecognized file at $exe; nothing removed"
+    if [ "${ROBOTOU_NO_MODIFY_PATH:-}" != 1 ]; then
+        bash_file="${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/robotou"
+        zsh_file="$HOME/.local/share/robotou/completions/_robotou"
+        ps_file="$HOME/.config/powershell/robotou-completion.ps1"
+        path_line="export PATH=\"$dir:\$PATH\" # robotou: on PATH"
+        clean_startup "$HOME/.profile" "$path_line"
+        clean_startup "$HOME/.config/fish/conf.d/robotou.fish" "fish_add_path -g \"$dir\" # robotou: on PATH"
+        remove_completion "$HOME/.config/fish/completions/robotou.fish"
+        # The shell may have changed since install. Keep completions referenced by linked profiles.
+        if [ ! -L "$HOME/.bashrc" ]; then
+            clean_startup "$HOME/.bashrc" "$path_line" ". '$(shell_quote "$bash_file")' # robotou: completions"
+            remove_completion "$bash_file"
+        fi
+        if [ ! -L "$HOME/.zshrc" ]; then
+            clean_startup "$HOME/.zshrc" "$path_line" "source '$(shell_quote "$zsh_file")' # robotou: completions"
+            remove_completion "$zsh_file"
+        fi
+        ps_rc="$HOME/.config/powershell/Microsoft.PowerShell_profile.ps1"
+        if [ -f "$ps_rc" ] && ! LC_ALL=C grep -qF '# robotou: completions' "$ps_rc"; then
+            echo "note: check $ps_rc manually; PowerShell completion left alone"
+        elif [ ! -L "$ps_rc" ]; then
+            clean_startup "$ps_rc" "$path_line" ". '$(printf %s "$ps_file" | sed "s/'/''/g")' # robotou: completions"
+            remove_completion "$ps_file"
+        fi
+    fi
+    rm -f "$exe"
+    echo "uninstalled $exe; settings and data kept. Open a new terminal."
+}
+
+shell_quote() {
+    printf %s "$1" | sed "s/'/'\"'\"'/g"
+}
+
+if [ "${1:-}" = --uninstall ]; then
+    [ "$#" -eq 1 ] || fail "usage: sh install.sh --uninstall"
+    uninstall
+    exit 0
+fi
 
 case "$(uname -s)/$(uname -m)" in
     Darwin/x86_64) target="x86_64-apple-darwin" ;;

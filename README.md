@@ -140,6 +140,11 @@ shell's startup file (`~/.zshrc`, `~/.bashrc`, fish's `conf.d`, else `~/.profile
 curl -fsSL https://raw.githubusercontent.com/12Tall/robotou/main/install.sh | sh
 ```
 
+On a Mac, run the command in a native terminal. The installer picks the
+[Apple Silicon](https://github.com/12Tall/robotou/releases/latest/download/robotou-aarch64-apple-darwin.tar.gz)
+or [Intel](https://github.com/12Tall/robotou/releases/latest/download/robotou-x86_64-apple-darwin.tar.gz)
+build. Both are ad hoc signed terminal programs without Apple notarization.
+
 Windows (x86_64, PowerShell), into `%LOCALAPPDATA%\Programs\robotou`, added to your PATH:
 
 ```powershell
@@ -190,6 +195,27 @@ Inside robotou, **Help › Check for updates** (or `update` on the command line)
 build, the day it was published and the changes since the one running, and **Update now**
 downloads it as a job (its progress in the status line, stoppable in the jobs list) for the next
 start. The first start after an update shows once what changed since the build that ran before.
+
+## Uninstall the client
+
+Save your work, unmount drives and quit Robotou. To also remove the local terminal server,
+run `robotou server uninstall` **before** removing the client. This ends its terminals and jobs.
+
+macOS and Linux
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/12Tall/robotou/main/install.sh | sh -s -- --uninstall
+```
+
+Windows PowerShell
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/12Tall/robotou/main/install.ps1))) -Uninstall
+```
+
+Settings, saved sessions, credentials and project files stay in place. For a custom installation,
+set `ROBOTOU_INSTALL_DIR` to the same folder again. Reopen your terminal afterwards.
+See [offline uninstall and cleanup details](docs/install.md#uninstall).
 
 ## Releases
 
