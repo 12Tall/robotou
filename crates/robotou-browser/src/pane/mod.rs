@@ -825,6 +825,7 @@ impl Pane for BrowserPane {
             Tool::new("←", "browser.back", "Back"),
             Tool::new("→", "browser.forward", "Forward"),
             Tool::new("⟳", "browser.reload", "Reload"),
+            Tool::new("HD", "browser.preview", "Preview web page in terminal"),
         ]
     }
 
@@ -837,7 +838,7 @@ impl Pane for BrowserPane {
     }
 
     fn palette_values(&self, id: &str) -> Vec<String> {
-        if id == "browser.open" {
+        if matches!(id, "browser.open" | "browser.preview") {
             let mut values = vec![self.current_url()];
             values.extend(self.global_history.iter().map(|item| item.url.clone()));
             values.sort();

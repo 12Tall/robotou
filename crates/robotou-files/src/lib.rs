@@ -2361,6 +2361,7 @@ impl Pane for FilesPane {
                 entries.extend([
                     ("o", "open", "files.open_selected"),
                     ("p", "preview as text", "files.preview"),
+                    ("", "Preview image in terminal", "file.preview_image"),
                     ("", "Preview in separate window", "file.preview_window"),
                     ("P", "preview in web view", "files.preview_web"),
                 ]);

@@ -73,6 +73,9 @@ pub const CAN: &[&str] = &[
     CAN_METRICS,
     CAN_SESSION_LABELS,
     CAN_SCOPED_FILES,
+    crate::pixels::CAP,
+    crate::pixels::PAN_CAP,
+    crate::pixels::SCALED_PAN_CAP,
     CAN_COLLAB,
     CAN_COLLAB_RECEIPTS,
 ];
@@ -656,6 +659,14 @@ pub enum Op {
         root: String,
         path: String,
         limit: u64,
+    },
+    /// One bounded set of visible image tiles, using the same scope as ScopedRead.
+    ScopedImage {
+        root: String,
+        path: String,
+        view: crate::pixels::View,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous: Option<crate::pixels::Base>,
     },
     /// Makes one confined directory. Existing directories are successful and distinguished from
     /// newly created ones; an existing non-directory is an error.

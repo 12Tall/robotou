@@ -10,6 +10,7 @@ pub mod history;
 pub mod kept;
 mod keys;
 mod mouse;
+mod output;
 mod relaunch;
 mod selection;
 pub mod session;
@@ -28,9 +29,7 @@ use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
 use robotou_core::clipboard::{copied_note, Clipboard};
 use robotou_core::t;
-use robotou_core::{
-    cells, find_place_at, find_url_at, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind,
-};
+use robotou_core::{cells, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vt100::MouseProtocolMode;
@@ -1328,28 +1327,31 @@ impl TerminalPane {
             row: ev.row - 1,
             ..ev
         };
-        // Ctrl+click on a URL on screen opens it in the browser, unless the program asked for the
-        // mouse itself.
+        // Leave applications that requested mouse reporting in control.
         if ev.kind == MouseEventKind::Down(MouseButton::Left)
             && ev.modifiers.contains(KeyModifiers::CONTROL)
             && mode == MouseProtocolMode::None
         {
-            let line = session.screen_with(|s| {
-                let cols = s.size().1.get();
-                s.rows(0, cols).nth(usize::from(body.row))
-            });
-            let column = line
-                .as_deref()
-                .map_or(0, |text| cells::char_at(text, usize::from(body.column)));
-            if let Some(url) = line.as_deref().and_then(|text| find_url_at(text, column)) {
-                ctx.run("browser.new_tab", vec![url]);
-                return Handled::Yes;
-            }
-            // A file a compiler or a test named (`src/main.rs:12:5`) opens in the editor.
-            if let Some(place) = line.as_deref().and_then(|text| find_place_at(text, column)) {
-                let path = self.place_path(&place.path);
-                let at = |n: Option<u32>| n.unwrap_or(1).saturating_sub(1);
-                ctx.open_at(path, at(place.line), at(place.col));
+            if let Some(link) = self.output_link(body.row, body.column) {
+                match link {
+                    output::Link::Url(url) => ctx.run("browser.new_tab", vec![url]),
+                    output::Link::Image(image) => {
+                        let path = self.place_path(&image);
+                        ctx.run(
+                            if robotou_core::links::terminal_image(&path) {
+                                "file.preview_image"
+                            } else {
+                                "file.preview_window"
+                            },
+                            vec![path.to_string_lossy().into_owned()],
+                        );
+                    }
+                    output::Link::Source(place) => {
+                        let path = self.place_path(&place.path);
+                        let at = |n: Option<u32>| n.unwrap_or(1).saturating_sub(1);
+                        ctx.open_at(path, at(place.line), at(place.col));
+                    }
+                }
                 return Handled::Yes;
             }
         }
@@ -1388,12 +1390,19 @@ impl TerminalPane {
         Handled::Yes
     }
 
-    /// The text of row `row` of the active screen's body.
-    fn body_line(&self, row: u16) -> Option<String> {
-        self.sessions.get(self.active)?.screen_with(|s| {
-            let cols = s.size().1.get();
-            s.rows(0, cols).nth(usize::from(row))
-        })
+    /// Resolve the visible link once for both hover and activation.
+    fn output_link(&self, row: u16, column: u16) -> Option<output::Link> {
+        let session = self.sessions.get(self.active)?;
+        let link = session.screen_with(|s| output::link_at(s, row, column))?;
+        // Device output and independent SSH connections have no workspace file backend.
+        if matches!(link, output::Link::Image(_)) && !self.can_preview_image(session) {
+            return None;
+        }
+        Some(link)
+    }
+
+    fn can_preview_image(&self, session: &TermSession) -> bool {
+        session.endpoint().is_none() && (self.remote || session.relaunch.is_none())
     }
 
     /// Where a path printed in the active session is: from the shell's directory for a local
@@ -1833,7 +1842,7 @@ impl Pane for TerminalPane {
     }
 
     fn menu(&self) -> Vec<MenuItem> {
-        [
+        let mut items: Vec<_> = [
             ("Alt+T", "new session", "term.new"),
             ("Alt+W", "close session", "term.close"),
             ("F2", "rename session", "term.rename_prompt"),
@@ -1848,7 +1857,20 @@ impl Pane for TerminalPane {
             label: label.to_string(),
             command: command.into(),
         })
-        .collect()
+        .collect();
+        if self.preview_selection().is_some() {
+            items.push(MenuItem {
+                key: String::new(),
+                label: "Preview image in terminal".into(),
+                command: "file.preview_image".into(),
+            });
+            items.push(MenuItem {
+                key: String::new(),
+                label: "Preview in separate window".into(),
+                command: "file.preview_window".into(),
+            });
+        }
+        items
     }
 
     /// On a URL or a file place in the output: what Ctrl+click does with it.
@@ -1860,17 +1882,34 @@ impl Pane for TerminalPane {
         if session.screen_with(|s| s.mouse_protocol_mode()) != MouseProtocolMode::None {
             return None;
         }
-        let line = self.body_line(row - 1)?;
-        let column = cells::char_at(&line, usize::from(column));
-        if let Some(url) = find_url_at(&line, column) {
-            return Some(vec![url, t!("Ctrl+click opens it in the browser")]);
+        match self.output_link(row - 1, column)? {
+            output::Link::Url(url) => Some(vec![url, t!("Ctrl+click opens it in the browser")]),
+            output::Link::Image(path) => Some(vec![
+                path.clone(),
+                if robotou_core::links::terminal_image(Path::new(&path)) {
+                    t!("Ctrl+click previews this image in the terminal")
+                } else {
+                    t!("Ctrl+click previews this image in a separate window")
+                },
+            ]),
+            output::Link::Source(place) => {
+                let mut shown = place.path;
+                if let Some(n) = place.line {
+                    shown.push_str(&format!(":{n}"));
+                }
+                Some(vec![shown, t!("Ctrl+click opens it in the editor")])
+            }
         }
-        let place = find_place_at(&line, column)?;
-        let mut shown = place.path.clone();
-        if let Some(n) = place.line {
-            shown.push_str(&format!(":{n}"));
+    }
+
+    fn preview_selection(&self) -> Option<PathBuf> {
+        let selection = self.selection?;
+        let session = self.sessions.get(self.active)?;
+        if !self.can_preview_image(session) {
+            return None;
         }
-        Some(vec![shown, t!("Ctrl+click opens it in the editor")])
+        let text = session.screen_with(|s| selection.text(s));
+        output::image_path(&text).map(|image| self.place_path(image))
     }
 
     fn context_menu(&self) -> Vec<MenuItem> {

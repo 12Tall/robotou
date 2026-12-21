@@ -8,6 +8,7 @@
 mod http;
 #[path = "web_local/launcher.rs"]
 mod launcher;
+pub(crate) use launcher::snapshot_browser;
 
 #[allow(unused_imports)]
 pub use http::{

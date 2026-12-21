@@ -859,7 +859,14 @@ Resting the pointer on an entry shows its path from the top and its git state.
 Quark Drive is a bundled add-on, enabled by default. Unmount before disabling it in
 **Settings → Add-ons** or set `enabled = false` under `[addons.quark]` and restart.
 
-**Native Rust Web API access (experimental)** requires a registered application with
+**QR sign-in (experimental)** requires your own approved Quark agent. Use **File → Quark Drive →
+Register a QR app** for first-time setup. Choose **Sign in with a Quark QR code** to
+request a short-lived authorization page. The terminal renders it with a four-module
+white margin and integer scaling, with a text fallback. Press R for a new code, Ctrl+C
+to copy the link, or Esc to cancel. An expired code disappears. Signing in on the
+public website alone does not connect the drive.
+
+**Browser authorization (experimental)** requires a registered application with
 the callback `http://127.0.0.1:43867/quark/callback`. On first use, enter your application ID,
 signing key and OAuth client secret locally if prompted. Click **Save and sign in** or
 press Ctrl+S to open browser authorization. With an existing configuration the browser
@@ -870,8 +877,7 @@ service `robotou-quark`, accounts `<app-id>:sign`, `<app-id>:secret` and `<app-i
 The public ID is saved in the profile's `quark-client-id` unless `ROBOTOU_QUARK_CLIENT_ID` is set.
 
 Select a destination folder in Files, then choose **File → Quark Drive** or run `quark`.
-With a file selected, its parent is the destination. Press Ctrl+L to sign in through the
-browser if needed. Type to filter, Enter to enter a folder, Backspace to clear one character
+With a file selected, its parent is the destination. Press Ctrl+L to sign in again. Type to filter, Enter to enter a folder, Backspace to clear one character
 or go up, and F5 to refresh. Press Ctrl+S on a file or folder, check the destination and
 press Enter to copy. Esc cancels. File collisions use the usual transfer prompt.
 
@@ -948,6 +954,26 @@ If a save fails, copy the local draft shown in the warning out of temporary stor
 and check the cloud version before remounting.
 
 ### File preview and opening outside
+
+**Preview image in terminal** is available from the file context menu and the action palette.
+Use `file preview_image [path]` or Ctrl+click a PNG, JPEG or GIF path in terminal output.
+Quote paths containing spaces. The viewer shows the first frame of a GIF.
+Press F to fit, 1 for original pixels, + or - to zoom and arrow keys to pan. The wheel zooms
+and dragging pans. Click the footer controls or press F5 to reread and Esc to close.
+A right click closes the viewer.
+
+The front end selects Kitty, iTerm2 or SIXEL from the terminal environment. A terminal
+must report pixel dimensions for pixel output. With tmux, use a single attached client
+and a single active pane in Kitty or Ghostty, a bottom status bar and
+`allow-passthrough on`. If those checks fail, or when running under screen or without
+pixel dimensions, the viewer uses text blocks without original-pixel mode. If auto-detection is wrong, set
+`ROBOTOU_IMAGE_PROTOCOL` to `kitty`, `iterm2`, `sixel` or `text` before launch.
+The viewer accepts up to 32 million pixels and 64 MiB of input. SSH previews are confined
+to the workspace. Hosts advertising `image-preview-v1` return the visible portion in tiles for
+files over 2 MiB. When both ends support `image-pan-v1`, panning at original size only
+transfers the newly exposed pixels. With `image-pan-scaled-v1` on both ends, this also works
+at a fixed manual zoom. Small views use a full frame if it compresses better. Older hosts with scoped file reads can send original files up to 16 MiB.
+Use the separate window for WebP and BMP or for another way to view full detail.
 
 In the files panel press Ctrl+Shift+F for **Find in files** or Alt+Shift+R for **Replace in files**. Both are
 also on the right-click menu. They search the whole local or remote project, regardless of the
@@ -3098,6 +3124,25 @@ Esc asks before discarding. A sent message is kept in the Sent folder, except wi
 keep it themselves. Bcc addresses are not written into the message.
 
 ## Browser
+
+Use `web preview https://example.org` or click **HD** in the browser toolbar to capture the page.
+With no argument, `web preview` uses the current browser URL. Robotou launches a local
+headless Chromium-family browser or Firefox with a temporary profile. Set
+`ROBOTOU_WEB_BROWSER` to the absolute executable path to override automatic detection.
+Only HTTP(S) URLs without embedded credentials are accepted. Page scripts run normally.
+Avoid sensitive links as the static fallback passes the URL on the command line.
+
+The preview captures up to 24 million pixels (8192 wide, 24000 high) and marks clipped pages.
+If browser control is unavailable, a 1440×2400 static snapshot is attempted.
+In interactive mode, click a link or button, press Backspace to go back, or R to capture
+the current page again. Click a text field and press F2 to replace its contents. Type or
+paste up to 8192 bytes, then press Enter to apply or Esc to cancel. Page scripts receive
+the input immediately on apply. Click the page's submit button to submit a form.
+
+Use 1 for original pixels, F to fit, + or - to zoom, the arrow keys or dragging to pan,
+PageUp or PageDown to move a screen at a time, Home or End for the top or bottom,
+F5 to restart with a fresh profile at the original URL and Esc to close. Use a desktop
+browser for continuous animation, nested frames or controls that require native events.
 
 `web <query>` searches; `web go <url>` opens a URL. The browser has no tab of its own: the first
 page opens it as a tab of the code tab's main area, next to the open files, and pages the agent

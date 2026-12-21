@@ -115,7 +115,8 @@ pub(crate) fn common_lines() -> Vec<String> {
         (
             tr("Quark Drive"),
             &[
-                ("Ctrl+L", tr("Complete Quark sign-in in your browser")),
+                ("Ctrl+L", tr("Sign in to Quark Drive")),
+                ("Ctrl+C", tr("Copy the current Quark link")),
                 ("Ctrl+S", tr("Save and sign in")),
             ][..],
         ),

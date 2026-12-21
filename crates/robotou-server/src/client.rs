@@ -1132,6 +1132,58 @@ impl Client {
         })
     }
 
+    pub fn scoped_image(
+        &self,
+        root: &str,
+        path: &str,
+        view: crate::pixels::View,
+        cancel: &dyn Fn() -> bool,
+    ) -> io::Result<(crate::pixels::Frame, FileVersion)> {
+        self.scoped_image_after(root, path, view, None, cancel)
+    }
+
+    pub fn scoped_image_after(
+        &self,
+        root: &str,
+        path: &str,
+        view: crate::pixels::View,
+        previous: Option<&crate::pixels::Previous>,
+        cancel: &dyn Fn() -> bool,
+    ) -> io::Result<(crate::pixels::Frame, FileVersion)> {
+        self.require_scoped_files()?;
+        view.validate()?;
+        if !self.can(crate::pixels::CAP) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let previous = previous.filter(|p| {
+            p.base.view.zoom == view.zoom
+                && match view.zoom {
+                    0 => false,
+                    1000 => self.can(crate::pixels::PAN_CAP),
+                    _ => self.can(crate::pixels::SCALED_PAN_CAP),
+                }
+        });
+        let (channel, reply) = self.open(Op::ScopedImage {
+            previous: previous.map(|p| p.base),
+            root: root.into(),
+            path: path.into(),
+            view,
+        })?;
+        let opened: crate::pixels::Opened =
+            serde_json::from_value(reply).map_err(io::Error::other)?;
+        let shape = view.shape(opened.source)?;
+        let bytes = read_cancellable(&channel, crate::pixels::MAX_WIRE, path, cancel)?;
+        let reuse = if opened.reused {
+            let old = previous.ok_or(io::ErrorKind::InvalidData)?;
+            let overlap = crate::pixels::overlap(old.base, view, opened.version, opened.source)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            Some((old, overlap))
+        } else {
+            None
+        };
+        Ok((crate::pixels::unpack(&bytes, shape, reuse)?, opened.version))
+    }
+
     /// Reads a confined regular file and returns the version of exactly the returned bytes.
     pub fn scoped_read(
         &self,
@@ -1372,8 +1424,21 @@ impl Client {
 }
 
 fn read_bounded_channel(channel: &Channel, limit: u64, path: &str) -> io::Result<Vec<u8>> {
+    read_cancellable(channel, limit, path, &|| false)
+}
+
+fn read_cancellable(
+    channel: &Channel,
+    limit: u64,
+    path: &str,
+    cancel: &dyn Fn() -> bool,
+) -> io::Result<Vec<u8>> {
     let mut data = Vec::new();
     loop {
+        if cancel() {
+            let _ = channel.close();
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         match channel.recv()? {
             Some(ChannelEvent::Data(bytes)) => {
                 data.extend_from_slice(&bytes);

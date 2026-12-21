@@ -24,7 +24,7 @@ pub(crate) fn client(args: &[String]) -> Result<()> {
     };
     let id = SessionId::try_from(id.clone()).map_err(anyhow::Error::msg)?;
     require_terminal()?;
-    display(&mut ipc::connect(&profile()?, &endpoint(&id))?)
+    display(&mut ipc::connect(&profile()?, &endpoint(&id))?, true)
 }
 
 #[cfg(windows)]
@@ -85,6 +85,7 @@ fn accept_window(listener: &ipc::Listener, child: &mut Child) -> io::Result<ipc:
 }
 
 struct Turn {
+    caps: crate::preview::inline::graphics::Display,
     event: Option<Event>,
     response: SyncSender<Frame>,
 }
@@ -105,9 +106,16 @@ fn serve(tx: SyncSender<Turn>, dir: PathBuf) -> io::Result<()> {
     ipc::configure(&stream)?;
     ipc::send(&mut stream, &Reply::Ready)?;
     loop {
-        let event = ipc::recv(&mut stream)?;
+        let (caps, event) = ipc::recv::<images::Input>(&mut stream)?.split();
         let (response, rx) = mpsc::sync_channel(1);
-        let frame = if tx.send(Turn { event, response }).is_ok() {
+        let frame = if tx
+            .send(Turn {
+                caps,
+                event,
+                response,
+            })
+            .is_ok()
+        {
             rx.recv_timeout(Duration::from_secs(15))
                 .unwrap_or(Frame::Closed)
         } else {
@@ -122,6 +130,7 @@ fn serve(tx: SyncSender<Turn>, dir: PathBuf) -> io::Result<()> {
 
 pub(crate) struct Window {
     turns: Receiver<Turn>,
+    images: images::Outgoing,
     display: Option<Display>,
     dirty: bool,
 }
@@ -144,6 +153,7 @@ impl App {
                     let _ = serve(tx, dir);
                 })?;
             self.desk.window = Some(Window {
+                images: Default::default(),
                 turns,
                 display: None,
                 dirty: true,
@@ -217,6 +227,8 @@ impl Window {
         if let Some(Event::Resize(w, h)) = turn.event {
             self.display = Some(Display::new(viewport(w, h)?)?);
         }
+        self.dirty |= app.image_display != turn.caps;
+        app.image_display = turn.caps;
         self.dirty |= run::apply_input(app, turn.event);
         if app.desk.recall && !can_return {
             app.desk.recall = false;
@@ -242,7 +254,10 @@ impl Window {
         // The desk transfers the shared OTP pane just after this frame.
         self.dirty = app.desk.request_otp;
         turn.response
-            .send(Frame::Paint(text))
+            .send(
+                self.images
+                    .frame(text, app.image_paint(app.screen.width, app.screen.height))?,
+            )
             .map_err(|_| anyhow::anyhow!("display closed"))
     }
 }
@@ -299,6 +314,7 @@ mod tests {
     fn attach(app: &mut App) -> SyncSender<Turn> {
         let (tx, turns) = mpsc::sync_channel(1);
         app.desk.window = Some(Window {
+            images: Default::default(),
             turns,
             display: None,
             dirty: true,
@@ -309,6 +325,7 @@ mod tests {
     fn turn(tx: &SyncSender<Turn>, app: &mut App, desk: &mut Desk, event: Event) -> Frame {
         let (response, rx) = mpsc::sync_channel(1);
         tx.try_send(Turn {
+            caps: Default::default(),
             event: Some(event),
             response,
         })
@@ -327,6 +344,7 @@ mod tests {
         app.toggle_project_window().unwrap();
         assert!(tx
             .send(Turn {
+                caps: Default::default(),
                 event: None,
                 response: mpsc::sync_channel(1).0
             })
@@ -480,6 +498,7 @@ mod tests {
         turn(&tx, &mut app, &mut desk, alt_q);
         assert!(tx
             .try_send(Turn {
+                caps: Default::default(),
                 event: None,
                 response: mpsc::sync_channel(1).0
             })

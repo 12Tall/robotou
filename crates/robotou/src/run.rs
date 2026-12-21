@@ -88,6 +88,7 @@ pub(crate) fn input() -> std::io::Result<Option<Event>> {
 pub fn run(terminal: &mut Term, app: &mut App, desk: &mut Desk) -> Result<()> {
     let mut dirty = true;
     let mut terminal_title = String::new();
+    let mut layer = crate::preview::inline::graphics::Layer::default();
     desk.sync(app);
     loop {
         let workspace = crate::workspace_title(&app.workspace_place());
@@ -96,7 +97,19 @@ pub fn run(terminal: &mut Term, app: &mut App, desk: &mut Desk) -> Result<()> {
             terminal_title = workspace;
         }
         if dirty {
+            if app.inline_image.is_some()
+                || matches!(&app.mode,crate::modes::Mode::Quark(state) if state.qr_active())
+            {
+                app.image_display = crate::preview::inline::graphics::Display::detect();
+            }
+            // The TUI diff must be written after the previous placement is erased.
+            let size = terminal.size()?;
+            let paint = app.image_paint(size.width, size.height);
+            layer.clear_before(&mut std::io::stdout(), paint.as_ref().map(|p| p.placement))?;
             terminal.draw(|frame| ui::render(frame, app))?;
+            if let Some(image) = paint {
+                layer.draw(&mut std::io::stdout(), &image)?;
+            }
         }
         dirty = match advance(app, desk, input()?) {
             Step::Exit => return Ok(()),

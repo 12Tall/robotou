@@ -19,6 +19,7 @@ pub(crate) mod kept_process;
 pub mod legacy;
 pub mod local;
 pub mod metrics;
+pub mod pixels;
 pub mod place;
 pub mod process;
 pub mod proto;

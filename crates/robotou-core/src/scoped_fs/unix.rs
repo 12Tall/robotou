@@ -18,9 +18,9 @@ mod sys {
     pub use libc::{
         AT_FDCWD, ELOOP, ENOTDIR, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDWR,
     };
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     pub const CAPABILITY_OPEN: c_int = libc::O_PATH;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(target_os = "linux"))]
     pub const CAPABILITY_OPEN: c_int = libc::O_RDONLY | libc::O_NONBLOCK;
 
     extern "C" {
@@ -33,17 +33,6 @@ mod sys {
             oldpath: *const c_char,
             newdirfd: c_int,
             newpath: *const c_char,
-        ) -> c_int;
-    }
-
-    #[cfg(target_os = "android")]
-    extern "C" {
-        pub fn renameat2(
-            olddirfd: c_int,
-            oldpath: *const c_char,
-            newdirfd: c_int,
-            newpath: *const c_char,
-            flags: c_uint,
         ) -> c_int;
     }
 
@@ -996,18 +985,6 @@ fn commit_at(
                 ) as i32
             }
         }
-        #[cfg(target_os = "android")]
-        {
-            unsafe {
-                sys::renameat2(
-                    source_parent,
-                    source.as_ptr(),
-                    destination_parent,
-                    destination.as_ptr(),
-                    1,
-                )
-            }
-        }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             unsafe {
@@ -1045,6 +1022,16 @@ fn commit_at(
                 linked
             }
         }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
+        return Err(io::ErrorKind::Unsupported.into());
     };
     if result == 0 {
         Ok(())
@@ -1054,11 +1041,11 @@ fn commit_at(
 }
 
 fn descriptor_path(fd: RawFd) -> String {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     {
         format!("/proc/self/fd/{fd}")
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(target_os = "linux"))]
     {
         format!("/dev/fd/{fd}")
     }

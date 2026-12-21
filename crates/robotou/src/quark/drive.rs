@@ -1,7 +1,7 @@
 //! Shared drive contract and native Quark Web API client.
 mod native;
 use super::{Entry, Error, Result};
-pub(super) use native::{configured_id, connect, enroll};
+pub(super) use native::{configured_id, connect, enroll, login_qr, uses_qr};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -114,7 +114,7 @@ pub(super) enum Change<'a> {
 }
 
 pub(super) trait Drive {
-    fn login(&mut self, _cancel: &AtomicBool) -> Result<()> {
+    fn login(&mut self, _cancel: &AtomicBool, _open: &dyn Fn(&str) -> bool) -> Result<()> {
         Err(Error::Command)
     }
     fn change(
