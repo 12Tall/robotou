@@ -32,11 +32,12 @@ impl Drop for Slot {
 }
 
 enum Source {
-    Web(url::Url),
+    Web(Box<web::Page>),
     Local(super::hosts::ReadFile),
     Remote(FileWebPreviewPermit, ScopedPath),
 }
 struct Ready {
+    page: Option<web::Info>,
     id: u64,
     shape: Shape,
     cells: Option<RgbImage>,
@@ -48,11 +49,12 @@ struct Request {
     display: Display,
     revision: u64,
 }
+type Job = (u64, Request, Option<web::Action>);
 type Response = (u64, Result<Ready, String>);
 pub(crate) struct Viewer {
     generation: u64,
     name: String,
-    tx: SyncSender<(u64, Request)>,
+    tx: SyncSender<Job>,
     rx: Receiver<Response>,
     current: Arc<AtomicU64>,
     active: Option<FileWebPreviewPermit>,
@@ -62,12 +64,17 @@ pub(crate) struct Viewer {
     view: View,
     revision: u64,
     drag: Option<(u16, u16)>,
+    dragged: bool,
+    action: Option<web::Action>,
+    action_pending: bool,
+    editing: Option<zeroize::Zeroizing<String>>,
     screen: Rect,
     display: Display,
 }
 
 fn load(
-    source: &Source,
+    source: &mut Source,
+    action: Option<web::Action>,
     cache: &mut Option<RgbImage>,
     view: View,
     cancel: &dyn Fn() -> bool,
@@ -77,7 +84,7 @@ fn load(
     let bad = || t!("Cannot decode this image or it exceeds the preview limit.");
     if cache.is_none() {
         let bytes = match source {
-            Source::Web(url) => web::capture(url, cancel)?,
+            Source::Web(page) => page.capture(action, cancel)?,
             Source::Local(read) => read(pixels::MAX_SOURCE)
                 .map_err(|_| t!("Cannot read the image within the preview limit."))?,
             Source::Remote(permit, path) => {
@@ -118,17 +125,12 @@ fn load(
     pixels::render(cache.as_ref().unwrap(), view).map_err(|_| bad())
 }
 
-fn worker(
-    source: Source,
-    rx: Receiver<(u64, Request)>,
-    tx: SyncSender<Response>,
-    latest: Arc<AtomicU64>,
-) {
+fn worker(mut source: Source, rx: Receiver<Job>, tx: SyncSender<Response>, latest: Arc<AtomicU64>) {
     let mut cache = None;
     let mut version = None;
     let mut previous = None;
     let mut revision = 0;
-    while let Ok((id, request)) = rx.recv() {
+    while let Ok((id, request, action)) = rx.recv() {
         let cancel = || latest.load(Ordering::Acquire) != id;
         if cancel() {
             continue;
@@ -148,7 +150,8 @@ fn worker(
         }
         let result = (|| {
             let frame = load(
-                &source,
+                &mut source,
+                action,
                 &mut cache,
                 request.view,
                 &cancel,
@@ -163,6 +166,10 @@ fn worker(
                 .map_err(|_| t!("Cannot encode image for this terminal."))?;
             let cells = (protocol == Protocol::Text).then_some(frame.rgb);
             Ok(Ready {
+                page: match &source {
+                    Source::Web(page) => page.info.clone(),
+                    _ => None,
+                },
                 id,
                 shape: frame.shape,
                 cells,
@@ -276,6 +283,10 @@ impl Viewer {
             view: View::default(),
             revision: 0,
             drag: None,
+            dragged: false,
+            action: None,
+            action_pending: false,
+            editing: None,
             screen: Rect::default(),
             display: Display::default(),
         })
@@ -294,15 +305,26 @@ impl Viewer {
             display: self.display,
             revision: self.revision,
         };
-        if self.requested == Some(request) || self.body().is_empty() || self.screen.width < 4 {
+        if self.action_pending
+            || self.requested == Some(request)
+            || self.body().is_empty()
+            || self.screen.width < 4
+        {
             return;
         }
         let id = next_image_id();
         self.current.store(id, Ordering::Release);
         self.error = None;
-        match self.tx.try_send((id, request)) {
-            Ok(()) => self.requested = Some(request),
-            Err(mpsc::TrySendError::Full(_)) => self.requested = None,
+        let interactive = self.action.is_some();
+        match self.tx.try_send((id, request, self.action.take())) {
+            Ok(()) => {
+                self.requested = Some(request);
+                self.action_pending = interactive;
+            }
+            Err(mpsc::TrySendError::Full((_, _, action))) => {
+                self.action = action;
+                self.requested = None;
+            }
             Err(mpsc::TrySendError::Disconnected(_)) => {
                 self.error = Some(t!("Cannot start image preview."));
                 self.requested = Some(request);
@@ -324,8 +346,19 @@ impl Viewer {
         if id != self.current.load(Ordering::Acquire) {
             return false;
         }
+        self.action_pending = false;
         match result {
             Ok(ready) => {
+                if let Some(page) = &ready.page {
+                    self.name = page.origin.clone();
+                }
+                if self
+                    .requested
+                    .is_none_or(|req| req.view != self.view || req.display != self.display)
+                {
+                    self.submit();
+                    return true;
+                }
                 self.ready = Some(ready);
                 self.error = None;
             }
@@ -390,6 +423,14 @@ impl Viewer {
                 s.scale as f64 / 10.,
                 display.name()
             );
+            if let Some(page) = &r.page {
+                if !page.interactive {
+                    state.push_str(tr(" · Static snapshot"));
+                }
+                if page.clipped {
+                    state.push_str(tr(" · Page clipped"));
+                }
+            }
             if let Some(rgb) = &r.cells {
                 let x = (body.width - rgb.width() as u16) / 2;
                 let y = body.y + (body.height - (rgb.height() as u16).div_ceil(2)) / 2;
@@ -428,22 +469,42 @@ impl Viewer {
             Paragraph::new(title).style(Style::default().fg(Color::Black).bg(Color::Cyan)),
             Rect::new(0, 0, area.width, 1),
         );
-        let hint = self
+        let mut hint = self
             .buttons()
             .into_iter()
             .map(|(label, _)| label)
             .collect::<Vec<_>>()
             .join("  ");
+        if let Some(edit) = &self.editing {
+            hint.push_str(&format!(
+                "  {} {}",
+                tr("Replace field · characters"),
+                edit.chars().count()
+            ));
+        }
         frame.render_widget(
             Paragraph::new(hint),
             Rect::new(0, area.height - 1, area.width, 1),
         );
     }
     fn buttons(&self) -> Vec<(&'static str, KeyCode)> {
+        if self.editing.is_some() {
+            return vec![
+                (tr("Esc Cancel"), KeyCode::Esc),
+                (tr("Enter Apply"), KeyCode::Enter),
+            ];
+        }
         let mut buttons = vec![
             (tr("Esc Close"), KeyCode::Esc),
             (tr("F Fit"), KeyCode::Char('f')),
         ];
+        if let Some(page) = self.interactive() {
+            if page.editable {
+                buttons.insert(0, (tr("F2 Edit field"), KeyCode::F(2)));
+            }
+            buttons.push((tr("Backspace Back"), KeyCode::Backspace));
+            buttons.push((tr("R Capture"), KeyCode::Char('r')));
+        }
         if self.display.protocol != Protocol::Text {
             buttons.push((tr("1 Actual"), KeyCode::Char('1')));
         }
@@ -496,7 +557,21 @@ impl Viewer {
         if key.kind == KeyEventKind::Release {
             return false;
         }
+        if self.editing.is_some() {
+            self.edit_key(key);
+            return false;
+        }
+        if self.action_pending || self.action.is_some() {
+            return matches!(key.code, KeyCode::Esc | KeyCode::Char('q'));
+        }
         match key.code {
+            KeyCode::F(2) if self.interactive().is_some_and(|p| p.editable) => {
+                self.editing = Some(Default::default())
+            }
+            KeyCode::Char('r' | 'R') if self.interactive().is_some() => {
+                self.act(web::Action::Refresh)
+            }
+            KeyCode::Backspace if self.interactive().is_some() => self.act(web::Action::Back),
             KeyCode::Esc | KeyCode::Char('q') => return true,
             KeyCode::Char('f' | 'F' | '0') => {
                 self.view.zoom = 0;
@@ -525,6 +600,12 @@ impl Viewer {
         false
     }
     pub fn mouse(&mut self, event: MouseEvent) -> bool {
+        if self.action_pending || self.action.is_some() {
+            return matches!(event.kind, MouseEventKind::Down(MouseButton::Right));
+        }
+        if self.editing.is_some() && event.row != self.screen.height.saturating_sub(1) {
+            return false;
+        }
         match event.kind {
             MouseEventKind::ScrollUp => self.zoom(true),
             MouseEventKind::ScrollDown => self.zoom(false),
@@ -540,8 +621,12 @@ impl Viewer {
                     }
                 }
             }
-            MouseEventKind::Down(MouseButton::Left) => self.drag = Some((event.column, event.row)),
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.dragged = false;
+                self.drag = Some((event.column, event.row));
+            }
             MouseEventKind::Drag(MouseButton::Left) => {
+                self.dragged = true;
                 if let Some((x, y)) = self.drag.replace((event.column, event.row)) {
                     let (cw, ch) = if self.display.protocol == Protocol::Text {
                         (1, 2)
@@ -552,6 +637,11 @@ impl Viewer {
                         (i32::from(x) - i32::from(event.column)) * i32::from(cw),
                         (i32::from(y) - i32::from(event.row)) * i32::from(ch),
                     );
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if self.drag.take() == Some((event.column, event.row)) && !self.dragged {
+                    self.click(event.column, event.row);
                 }
             }
             MouseEventKind::Up(_) => self.drag = None,

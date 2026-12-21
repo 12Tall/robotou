@@ -3125,18 +3125,24 @@ keep it themselves. Bcc addresses are not written into the message.
 
 ## Browser
 
-Use `web preview https://example.org` or click **HD** in the browser toolbar to capture a
-1440×2400 snapshot. With no argument, `web preview` uses the current browser URL.
-Robotou launches a local headless Chromium-family browser or Firefox with a fresh
-temporary profile. Set `ROBOTOU_WEB_BROWSER` to the absolute executable path to override
-automatic detection. Only HTTP(S) URLs without embedded credentials are accepted.
-The browser loads a fresh page, including its scripts. Avoid sensitive links as URLs
-are passed to the browser on its command line. Capture stops after 25 seconds.
+Use `web preview https://example.org` or click **HD** in the browser toolbar to capture the page.
+With no argument, `web preview` uses the current browser URL. Robotou launches a local
+headless Chromium-family browser or Firefox with a temporary profile. Set
+`ROBOTOU_WEB_BROWSER` to the absolute executable path to override automatic detection.
+Only HTTP(S) URLs without embedded credentials are accepted. Page scripts run normally.
+Avoid sensitive links as the static fallback passes the URL on the command line.
+
+The preview captures up to 24 million pixels (8192 wide, 24000 high) and marks clipped pages.
+If browser control is unavailable, a 1440×2400 static snapshot is attempted.
+In interactive mode, click a link or button, press Backspace to go back, or R to capture
+the current page again. Click a text field and press F2 to replace its contents. Type or
+paste up to 8192 bytes, then press Enter to apply or Esc to cancel. Page scripts receive
+the input immediately on apply. Click the page's submit button to submit a form.
 
 Use 1 for original pixels, F to fit, + or - to zoom, the arrow keys or dragging to pan,
 PageUp or PageDown to move a screen at a time, Home or End for the top or bottom,
-F5 to recapture and Esc to close. This is a static viewport. For forms and navigation
-use the browser.
+F5 to restart with a fresh profile at the original URL and Esc to close. Use a desktop
+browser for continuous animation, nested frames or controls that require native events.
 
 `web <query>` searches; `web go <url>` opens a URL. The browser has no tab of its own: the first
 page opens it as a tab of the code tab's main area, next to the open files, and pages the agent

@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 base64 = "0.22"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif"] }
 similar = "2"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }

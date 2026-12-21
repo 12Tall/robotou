@@ -1603,7 +1603,8 @@ impl App {
 
     /// Pasted text goes to the focused editor as one insert, or to the focused terminal.
     pub fn handle_paste(&mut self, text: &str) {
-        if self.inline_image.is_some() {
+        if let Some(viewer) = &mut self.inline_image {
+            viewer.paste(text);
             return;
         }
         self.recommendations.interrupt_review();

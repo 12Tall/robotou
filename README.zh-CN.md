@@ -84,11 +84,13 @@ SQLite 已内置；从源码构建除 Rust 外还需要 C 工具链。
 - 也可运行 `file preview_window 图片路径` 打开独立窗口。WebP 和 BMP 的 Ctrl+单击仍使用独立窗口。
 - SSH 工作区只读取项目内文件。新服务端按可见区域传输大图，原像素平移时可复用重叠区域。支持受限读取的旧服务端最多读取 16 MiB。详见[预览说明](docs/architecture/terminal-image-preview.md)。
 
-### 网页高清快照
+### 网页高清预览
 
-按 **Alt+A** 输入 `web preview https://example.org`，或在内置浏览器工具栏点 **HD**。客户端会用独立的无窗口浏览器重新访问网址并显示 1440×2400 的静态快照。按 **1** 看原像素，方向键或拖动平移，放大后用 **PageUp / PageDown** 翻页、**Home / End** 跳到快照顶部或底部，**F5** 重新获取，**Esc** 关闭。
+按 **Alt+A** 输入 `web preview https://example.org`，或点击内置浏览器工具栏的 **HD**。默认显示整页。按 **1** 看原像素，拖动或用方向键平移。放大后用 **PageUp / PageDown** 翻页，**Home / End** 跳到顶部或底部。
 
-需要本机安装 Chromium 系浏览器或 Firefox。可用 `ROBOTOU_WEB_BROWSER` 指定可执行文件的绝对路径。快照不会带入已登录的浏览器状态，网页内的链接和表单需要回到浏览器操作。
+单击链接或按钮，按 **退格** 后退。点中普通输入框后按 **F2**，输入或粘贴新内容，按 **回车** 替换，按 **Esc** 放弃。提交表单需单击网页上的提交按钮。按 **R** 更新画面，**F5** 用新配置重新打开起始网址，**Esc** 退出。
+
+需要本机安装 Chromium 系浏览器或 Firefox。可用 `ROBOTOU_WEB_BROWSER` 指定可执行文件的绝对路径。预览使用独立临时配置。页面过大时会标注截断，无法启动交互接口时回退到静态快照。[查看限制和快捷键](docs/architecture/terminal-image-preview.md)
 
 ## 语言服务器
 
