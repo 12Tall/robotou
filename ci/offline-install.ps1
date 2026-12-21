@@ -52,3 +52,19 @@ $env:ROBOTOU_INSTALL_DIR = Join-Path $work 'stable'
 & (Join-Path $env:ROBOTOU_INSTALL_DIR 'robotou.exe') --version
 if ($LASTEXITCODE -ne 0) { throw 'stable install failed' }
 Write-Host 'stable install: ok'
+
+# Both the saved installer and the README command must work without a download.
+$installer = Join-Path $root 'install.ps1'
+$exe = Join-Path $env:ROBOTOU_INSTALL_DIR 'robotou.exe'
+$other = Join-Path $env:ROBOTOU_INSTALL_DIR 'keep.txt'
+Copy-Item -LiteralPath $exe -Destination "$exe.old"
+Set-Content -LiteralPath $other -Value 'keep'
+& ([scriptblock]::Create((Get-Content -Raw -LiteralPath $installer))) -Uninstall
+if ((Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath "$exe.old")) { throw 'client still installed' }
+if ((Get-Content -LiteralPath $other) -ne 'keep') { throw 'other file lost' }
+& $installer -Uninstall
+Set-Content -LiteralPath $exe -Value 'different program'
+$refused = $false
+try { & $installer -Uninstall } catch { $refused = $_.Exception.Message -match 'Unrecognized file' }
+if (-not $refused -or (Get-Content -LiteralPath $exe) -ne 'different program') { throw 'foreign file not protected' }
+Write-Host 'uninstall: ok'

@@ -257,7 +257,10 @@ Linux（x86_64、arm64）和 macOS（Intel、M 系列）安装到 `~/.local/bin`
 curl -fsSL https://raw.githubusercontent.com/12Tall/robotou/main/install.sh | sh
 ```
 
-Mac 版为终端程序，采用临时签名，未经 Apple 公证。Intel Mac 选择 `x86_64-apple-darwin`，M 系列选择 `aarch64-apple-darwin`。
+请在 Mac 原生终端中运行，脚本会自动选包。也可以手动下载
+[M 系列版](https://github.com/12Tall/robotou/releases/latest/download/robotou-aarch64-apple-darwin.tar.gz)
+或 [Intel 版](https://github.com/12Tall/robotou/releases/latest/download/robotou-x86_64-apple-darwin.tar.gz)。
+Mac 版为终端程序，采用临时签名，未经 Apple 公证。
 
 Windows（x86_64，PowerShell），安装到 `%LOCALAPPDATA%\Programs\robotou`，并加入你的 PATH：
 
@@ -280,6 +283,26 @@ robotou --version        # robotou 0.1.0 (7248187)：构建所用的提交
 已安装的 robotou 每天启动时也会检查一次是否有更新的构建，并在状态栏提示；在 `config.toml` 中设置
 `[update] auto = true` 会同时安装它，`check = false` 则不再检查。自己构建的版本（`cargo build`）
 从不检查，`robotou update` 只有加上 `--force` 才会替换它。
+
+## 卸载客户端
+
+先保存工作，断开网盘挂载并退出 Robotou。如需一并移除本机终端服务，请在卸载客户端前运行
+`robotou server uninstall`。这会结束该服务上的终端和任务。
+
+macOS 和 Linux
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/12Tall/robotou/main/install.sh | sh -s -- --uninstall
+```
+
+Windows PowerShell
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/12Tall/robotou/main/install.ps1))) -Uninstall
+```
+
+卸载保留设置、会话、凭据和项目文件。自定义安装目录请沿用安装时的 `ROBOTOU_INSTALL_DIR`。
+完成后重新打开终端。[离线卸载与清理范围](docs/install.md#uninstall)
 
 ## 发布
 
