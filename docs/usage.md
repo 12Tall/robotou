@@ -935,7 +935,9 @@ Select one file in Files and use its context menu, the View menu, or the action 
 `file preview_window [path]` works on a selection, a focused editor or an explicit path.
 Open the window from Files to follow the selected file. Pause on an item for 150 ms to load it.
 Arrow keys and mouse selection work alike. Folders, marked selections and unsupported formats
-leave the last preview visible. Explicit paths and editor previews start pinned.
+leave the last preview visible. Switching selections cancels pending reads,
+including unsaved HTML snapshots, before the window receives the next document.
+Explicit paths and editor previews start pinned.
 Use **Toggle preview following file selection** in View or run `file preview_follow` to pin or
 resume. Closing the window stops automatic reads. Bind `file.preview_window` or
 `file.preview_follow` in your keymap if desired.
@@ -1686,6 +1688,15 @@ it.
 
 ## Language servers
 
+Robotou checks up to 4,096 project paths for source files and project markers.
+Open a file outside that scan to trigger detection for it. Run `lsp scan` to check again.
+There is no need to register languages one by one.
+
+Settings → Language servers shows the installation policy, installation root and
+**Language overrides**. Select a language to reveal its options. The selection only
+changes the view. Choose **Auto-detect** or press Delete on the picker to collapse it.
+**Ctrl+F** finds hidden options such as `lsp.powershell.command` too.
+
 **Installation folder.** Under Settings → Language servers, set the absolute
 installation root, or edit the user profile on the machine running the tools:
 
@@ -1721,6 +1732,19 @@ the LSP `languageId`.
 | JSON | `vscode-json-language-server --stdio` | npm: `vscode-langservers-extracted` |
 | YAML | `yaml-language-server --stdio` | npm |
 | Bash | `bash-language-server start` | npm |
+| PowerShell | `pwsh` with `Start-EditorServices.ps1 -Stdio` | Pinned PowerShell Editor Services release for Linux, macOS and Windows |
+| Ruby | `ruby-lsp` | PATH |
+| PHP | `intelephense --stdio` | PATH |
+| CMake | `cmake-language-server` | PATH |
+| Vue | `vue-language-server --stdio` | PATH |
+| Svelte | `svelteserver --stdio` | PATH |
+| Kotlin | `kotlin-language-server` | PATH |
+| Swift | `sourcekit-lsp` | PATH |
+| Haskell | `haskell-language-server-wrapper --lsp` | PATH |
+| Terraform | `terraform-ls serve` | PATH |
+| LaTeX | `texlab` | PATH |
+| Typst | `tinymist` | PATH |
+| Elixir | `elixir-ls` | PATH |
 | Markdown | `marksman server` | Pinned official binary: Linux, macOS and Windows |
 | HTML | `vscode-html-language-server --stdio` | npm: `vscode-langservers-extracted` |
 | CSS | `vscode-css-language-server --stdio` | npm: `vscode-langservers-extracted` |
@@ -1730,6 +1754,10 @@ the LSP `languageId`.
 | Dockerfile | `docker-langserver --stdio` | npm |
 | SQL | `sqls` | `go install` |
 | Zig | `zls` | Pinned official ZIP on Windows Arm64; other targets are manual (their assets use xz or have no supplied pin) |
+
+For `.ps1`, `.psm1` and `.psd1`, install PowerShell 7 (`pwsh`) on the project host.
+Robotou can install [PowerShell Editor Services](https://github.com/PowerShell/PowerShellEditorServices#standard-input-and-output).
+An explicit command runs as configured. Entries marked PATH require an existing server on the project host.
 
 A server already on PATH always wins. Without internet, see
 [Installing robotou](install.md#language-servers) for what to copy and where. With the default
@@ -2289,7 +2317,7 @@ imports it with the same passphrase (import, choosing an Ente Auth encrypted exp
 | Key | Action |
 | --- | --- |
 | ↑↓, PgUp/PgDn | Choose |
-| Ctrl+C | Copy the code |
+| Ctrl+C or double-click an entry | Copy the current code without spaces. Single-click selects the row. HOTP counters stay unchanged. |
 | `t` | Edit the selected entry's groups |
 | Tab / Shift+Tab | Move among group filters |
 | `v` / `e` | View / edit the selected entry's password-gated note |
@@ -2455,7 +2483,10 @@ session** button. Activity admission is independent of a slow mailbox request, s
 refresh the ten-minute timer without waiting behind IMAP I/O. Locking hides and clears mailbox,
 search, composer and Agent context before the window reports whether the shared lock was confirmed.
 The privacy surface makes the underlying shell inert, takes keyboard focus, distinguishes a confirmed
-lock from temporary connection loss, and keeps manual connection recovery visible. During a
+lock from temporary connection loss, and keeps manual connection recovery visible.
+While recovering, a stalled session check times out after 15 seconds and a stalled
+message list after 30 seconds. Both use the limited read-only retry schedule.
+Recovery never resends mail or repeats writes. During a
 brief connection loss, Web Mail can hold the composer in memory for up to one minute. It returns
 only after the same unlocked session is verified; it is not automatically submitted. Locking,
 a different session, a page reload or a longer outage can discard unsaved edits.
@@ -3143,6 +3174,10 @@ the manual review and authorization controls. A locked vault needs unlocking.
 Conflicts and changes requiring approval still wait for review.
 
 **Nothing appeared in Outlook or To Do?** Check the result for that module.
+**Successful cloud writes** counts create, update and delete requests that Microsoft
+acknowledged in this run. One task and its checklist can require several writes.
+Zero means no write was confirmed. Check the local-only count and pending changes
+even when the download succeeded.
 **Download only** leaves local changes on this device. Press **Shift+S**,
 then **A** and **Y** to authorize automatic uploads of eligible changes.
 **Local only** includes items created before linking and tasks outside active

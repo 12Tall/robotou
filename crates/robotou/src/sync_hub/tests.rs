@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn planner_report_preserves_simultaneous_reasons_for_no_cloud_changes() {
+    let report = PlannerReport {
+        download_only: true,
+        writes: 0,
+        local: 3,
+        pending: true,
+        skipped: true,
+    };
+    let message = Outcome::Planner(report).label();
+    for key in [
+        "Download only. Shift+S then A to enable uploads.",
+        "Local only",
+        "Some changes need review. Press Shift+S.",
+        "Some Outlook events are unsupported and were skipped.",
+    ] {
+        assert!(message.contains(tr(key)));
+    }
+    assert!(message.contains("3 (Shift+S → Y)"));
+    let message = PlannerReport::default().label();
+    assert_eq!(message, format!("{}: 0", tr("Successful cloud writes")));
+}
+
+#[test]
 fn defaults_and_invalid_intervals_do_not_enable_network() {
     let old = Settings::read("").unwrap();
     assert!(!old.enabled && !old.managed);
@@ -231,7 +254,13 @@ fn retry_ignores_review_authorization_busy_and_disabled_modules_even_when_due() 
     let mut config = Settings::read("[sync]\nenabled=true\ncalendar=true\ntodo=true").unwrap();
     let mut hub = Hub::with_settings(config.clone(), now);
     hub.record(1, Outcome::Failed);
-    hub.record(2, Outcome::Pending);
+    hub.record(
+        2,
+        Outcome::Planner(PlannerReport {
+            pending: true,
+            ..Default::default()
+        }),
+    );
     hub.tick(&mut app, now, Some(Request::Retry), |_, _, i| {
         assert_eq!(i, 1);
         Err(Outcome::Authorize)

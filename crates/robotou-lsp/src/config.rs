@@ -50,7 +50,7 @@ impl LspConfig {
 
     /// The default servers from the language-server table.
     pub fn defaults() -> LspConfig {
-        let table: [(&str, &[&str]); 20] = [
+        let table: &[(&str, &[&str])] = &[
             ("rust", &["rust-analyzer"]),
             ("python", &["pyright-langserver", "--stdio"]),
             ("typescript", &["typescript-language-server", "--stdio"]),
@@ -62,6 +62,22 @@ impl LspConfig {
             ("json", &["vscode-json-language-server", "--stdio"]),
             ("yaml", &["yaml-language-server", "--stdio"]),
             ("bash", &["bash-language-server", "start"]),
+            (
+                "powershell",
+                &["Start-EditorServices.ps1", "-Stdio", "-LogLevel", "Error"],
+            ),
+            ("ruby", &["ruby-lsp"]),
+            ("php", &["intelephense", "--stdio"]),
+            ("cmake", &["cmake-language-server"]),
+            ("vue", &["vue-language-server", "--stdio"]),
+            ("svelte", &["svelteserver", "--stdio"]),
+            ("kotlin", &["kotlin-language-server"]),
+            ("swift", &["sourcekit-lsp"]),
+            ("haskell", &["haskell-language-server-wrapper", "--lsp"]),
+            ("terraform", &["terraform-ls", "serve"]),
+            ("latex", &["texlab"]),
+            ("typst", &["tinymist"]),
+            ("elixir", &["elixir-ls"]),
             ("markdown", &["marksman", "server"]),
             ("html", &["vscode-html-language-server", "--stdio"]),
             ("css", &["vscode-css-language-server", "--stdio"]),
@@ -236,6 +252,19 @@ pub fn root_markers(language: &str) -> &'static [&'static str] {
         "go" => &["go.mod"],
         "java" => &["pom.xml", "build.gradle", "build.gradle.kts"],
         "csharp" => &["global.json"],
+        "php" => &["composer.json"],
+        "ruby" => &["Gemfile"],
+        "vue" | "svelte" => &["package.json"],
+        "cmake" => &["CMakeLists.txt"],
+        "kotlin" => &[
+            "settings.gradle.kts",
+            "settings.gradle",
+            "build.gradle.kts",
+            "build.gradle",
+        ],
+        "elixir" => &["mix.exs"],
+        "swift" => &["Package.swift"],
+        "haskell" => &["stack.yaml", "cabal.project"],
         "zig" => &["build.zig"],
         "dockerfile" => &[
             "compose.yaml",

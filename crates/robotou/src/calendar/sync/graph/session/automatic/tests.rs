@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn graph_write_count_excludes_reads_unconfirmed_and_rejected_requests() {
+    let writes = CloudWrites::default();
+    for (method, status) in [("GET", 200), ("POST", 202), ("PATCH", 412), ("DELETE", 404)] {
+        writes.record(method, status);
+    }
+    assert_eq!(writes.count(), 0);
+    for (method, status) in [("POST", 201), ("PATCH", 200), ("DELETE", 204)] {
+        writes.record(method, status);
+    }
+    assert_eq!(writes.count(), 3);
+}
+
+fn expected_report(download_only: bool, writes: u32, pending: bool, local: i64) -> Outcome {
+    Outcome::Planner(PlannerReport {
+        download_only,
+        writes,
+        pending,
+        local,
+        skipped: false,
+    })
+}
+
+#[test]
 fn sealed_grant_rejects_another_profile_module_or_key_and_rotates() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path();
@@ -111,7 +134,7 @@ fn scheduled_todo_tracks_only_the_explicitly_linked_lists_and_never_writes_in_re
                 ))
             },
         )?;
-        assert!(outcome == Outcome::DownloadOnly);
+        assert!(outcome == expected_report(true, 0, false, 0));
     }
     assert_eq!(seen.len(), 4);
     for pair in seen.as_chunks::<2>().0 {
@@ -170,7 +193,7 @@ fn scheduled_sync_drains_a_legacy_cursor_and_rebases_only_once() -> Result<()> {
                 ))
             },
         )?;
-        assert!(outcome == Outcome::DownloadOnly);
+        assert!(outcome == expected_report(true, 0, false, 0));
     }
     assert_eq!(urls.len(), 3);
     assert_eq!(urls[0].as_str(), old);
@@ -248,13 +271,20 @@ fn offline_calendar_rechecks_binding_before_rotation_and_never_sends_deletes() -
         ))
     };
     assert!(
-        cycle(root, &key, &mut grant, || true, auth, &mut exchange)? == Outcome::DownloadPending
+        cycle(root, &key, &mut grant, || true, auth, &mut exchange)?
+            == expected_report(true, 0, true, 0)
     );
     assert_eq!(Grant::load(root, "calendar", &key)?.refresh, "rotated");
     grant.upload = true;
-    assert!(cycle(root, &key, &mut grant, || true, auth, &mut exchange)? == Outcome::Synced);
+    assert!(
+        cycle(root, &key, &mut grant, || true, auth, &mut exchange)?
+            == expected_report(false, 1, false, 0)
+    );
     db.execute("DELETE FROM events", [])?;
-    assert!(cycle(root, &key, &mut grant, || true, auth, &mut exchange)? == Outcome::Pending);
+    assert!(
+        cycle(root, &key, &mut grant, || true, auth, &mut exchange)?
+            == expected_report(false, 0, true, 0)
+    );
     assert_eq!(post, 1);
     assert!(cycle(
         root,
@@ -321,7 +351,7 @@ fn enroll_requires_separate_consent_and_uses_the_selected_direction() -> Result<
                     ))
                 },
             )?;
-            assert!(result == Outcome::DownloadOnly);
+            assert!(result == expected_report(true, 0, false, 0));
             Ok(result)
         })?;
         assert_eq!(calls, 1);
@@ -378,7 +408,7 @@ fn pre_binding_items_stay_private_in_background_and_need_per_item_consent() -> R
                 ))
             },
         )?;
-        assert!(outcome == Outcome::LocalOnly);
+        assert!(outcome == expected_report(false, 0, false, 1));
         let mut posts = 0;
         for consent in [false, true, true] {
             let ui = Answers {
@@ -482,9 +512,9 @@ fn new_task_after_binding_needs_write_access_then_uploads_exactly_once() -> Resu
     let mut grant = Grant::new(dir.path(), "todo", "app", "fixture", false, String::new())?;
     let mut posts = 0;
     for (upload, expected) in [
-        (false, Outcome::DownloadPending),
-        (true, Outcome::Synced),
-        (true, Outcome::Synced),
+        (false, expected_report(true, 0, true, 0)),
+        (true, expected_report(false, 1, false, 0)),
+        (true, expected_report(false, 0, false, 0)),
     ] {
         grant.upload = upload;
         let outcome = run_bound(

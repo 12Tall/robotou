@@ -6371,7 +6371,14 @@ function $(id) {
   if (!elements.has(id)) elements.set(id, {style:{}, classList:{add:noop,remove:noop}, focus:noop});
   return elements.get(id);
 }
-const setTimeout = (run, delay) => ({run, delay}), setInterval = setTimeout;
+let recoveryFinished = false;
+process.once('beforeExit', () => assert.ok(recoveryFinished, 'recovery stalled'));
+const timers = [];
+const setTimeout = (run, delay) => {
+  const timer = {run, delay};
+  timers.push(timer);
+  return timer;
+}, setInterval = setTimeout;
 function clearTimeout(timer) { if (timer) timer.cancelled = true; }
 const clearInterval = clearTimeout;
 class EventSource {
@@ -6379,7 +6386,7 @@ class EventSource {
   close() { this.closed = true; }
 }
 const live = {locked:false, session_generation:7, accounts:[], active_account:'a', active_folder:'INBOX', folders:[]};
-let session = live, listDown = true, writes = 0, lists = 0;
+let session = live, listDown = true, writes = 0, lists = 0, stall = null;
 let heldRequest;
 function holdNextRequest() {
   let resolve, reject;
@@ -6387,7 +6394,17 @@ function holdNextRequest() {
   return {resolve, reject};
 }
 async function fetch(path, opts) {
-  if (opts.method === 'POST') writes++;
+  if (opts.method === 'POST') {
+    assert.ok(!opts.signal);
+    writes++;
+  }
+  if (stall && path.startsWith(stall.path)) {
+    const wait = () => new Promise((resolve, reject) => {
+      opts.signal.addEventListener('abort', () => reject(Error('deadline')));
+      stall.ready(timers.at(-1));
+    });
+    return stall.body ? {ok:true, json:wait} : wait();
+  }
   if (heldRequest) {
     const pending = heldRequest;
     heldRequest = null;
@@ -6446,6 +6463,24 @@ async function fetch(path, opts) {
   listDown = false;
   await retryService();
   assert.equal(writes, 1);
+  // Hung headers and stalled JSON must both let bounded recovery advance.
+  for (const [path, body, ms] of [['/api/state', false, 15000], ['/api/messages', true, 30000]]) {
+    enterTransportUncertain();
+    const ready = new Promise(resolve => { stall = {path, body, ready:resolve}; });
+    const recovery = state.readRetryTimer.run();
+    const timer = await ready;
+    assert.equal(timer.delay, ms);
+    assert.ok(!timer.cancelled);
+    timer.run();
+    await recovery;
+    assert.ok(timer.cancelled && state.hidden && state.readRetryTimer);
+    assert.equal(state.readRetryAttempt, 2);
+    stall = null;
+    await state.readRetryTimer.run();
+    assert.ok(!state.hidden && state.mutationUnknown && !state.readRetryTimer);
+    assert.equal(writes, 1);
+  }
+  assert.ok(timers.filter(timer => [15000,30000].includes(timer.delay)).every(timer => timer.cancelled));
   // Manual retry can win while the automatic /state request is already on the wire.
   for (const result of ['success', 'failure', 'truncated']) {
     enterTransportUncertain();
@@ -6529,6 +6564,7 @@ async function fetch(path, opts) {
   assert.ok(state.locked && state.hidden && !state.mutationUnknown && !state.readRetryTimer);
   assert.equal(writes, 2);
   assert.deepEqual(failures, []);
+  recoveryFinished = true;
 })().catch(error => { console.error(error); process.exitCode = 1; });
 "#);
         run_spa_script(script);

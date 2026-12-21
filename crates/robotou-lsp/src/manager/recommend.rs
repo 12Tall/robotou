@@ -124,7 +124,13 @@ pub fn project_languages<'a>(names: impl IntoIterator<Item = &'a str>) -> BTreeS
             "package.json" => Some("javascript"),
             "tsconfig.json" => Some("typescript"),
             "go.mod" => Some("go"),
-            "CMakeLists.txt" | "compile_commands.json" => Some("cpp"),
+            "CMakeLists.txt" => {
+                languages.insert("cmake");
+                Some("cpp")
+            }
+            "compile_commands.json" => Some("cpp"),
+            "composer.json" => Some("php"),
+            "Gemfile.lock" => Some("ruby"),
             "package-lock.json" | "pnpm-lock.yaml" => None,
             _ => language_for_path(Path::new(base)),
         };
@@ -161,6 +167,28 @@ mod tests {
             found,
             BTreeSet::from(["dockerfile", "go", "python", "rust", "typescript"])
         );
+    }
+
+    #[test]
+    fn detects_project_languages_once_and_only_offers_managed_servers() {
+        let found = project_languages([
+            "a.PS1",
+            "src/b.psm1",
+            "data.psd1",
+            "Gemfile.lock",
+            "composer.json",
+            "views/app.vue",
+            "vendor/test.kt",
+            "CMakeLists.txt",
+        ]);
+        assert_eq!(
+            found,
+            BTreeSet::from(["powershell", "php", "ruby", "vue", "cmake", "cpp"])
+        );
+        let manager = LspManager::new(LspConfig::defaults(), ".".into());
+        let probe = manager.recommendation_probe().unwrap();
+        assert!(probe.eligible("powershell"));
+        assert!(!probe.eligible("ruby"));
     }
 
     #[test]

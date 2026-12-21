@@ -30,6 +30,7 @@ A terminal workspace (TUI) for coding, AI agents and SQL, written in Rust.
 - Text browser with page tabs, history, forms and Agent web tools (no JavaScript).
 - SQLite workspace with read-only-by-default connections, SQL editing, schema browsing and capped results.
 - 2FA codes (TOTP, HOTP, Steam) in an encrypted vault that is also an Ente Auth export; imports Ente's plain and encrypted exports.
+  Double-click an entry or press **Ctrl+C** to copy the code without advancing HOTP.
 - Mail over IMAP and SMTP: several accounts in an encrypted vault, password or Microsoft/Google sign-in; read, write, reply, forward.
 - [Local mail rules](docs/usage.md#automatic-rules-for-new-inbox-mail) support batch previews and per-session opt-in for new mail.
 - Press **Alt+S** to [sync selected modules](docs/usage.md#automatic-sync-experimental) in Mail, Calendar and Todo.
@@ -65,8 +66,10 @@ name create independent sessions. Also set `ROBOTOU_REMOTE_DRAFTS=1` to include
 unsaved remote file edits. Recovered copies save locally only, never to the host.
 See [Workspaces](docs/usage.md#workspaces) for behavior and limits.
 
-Git features require `git` on PATH; language servers must be
-installed separately. Agent network providers require their configured credentials.
+Git features require `git` on PATH. Agent network providers require their configured credentials.
+Robotou [detects languages](docs/usage.md#language-servers) from the project and open files.
+It uses servers on the project host's PATH and can offer to install supported missing servers.
+PowerShell scripts require PowerShell 7 (`pwsh`) on that host.
 SQLite is bundled; source builds require a C toolchain as well as Rust.
 
 ## Local checks

@@ -2053,7 +2053,6 @@ fn root_ratio(app: &App) -> f32 {
 }
 
 /// The text of the first row of `buf` that contains `needle`, as the cell where it starts.
-#[cfg(feature = "mail")]
 fn find_text_after(buf: &Buffer, needle: &str, min_x: u16, min_y: u16) -> Option<(u16, u16)> {
     let area = buf.area;
     for y in min_y..area.height {
@@ -7458,6 +7457,20 @@ where
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     wait_for(&mut app, |app| screen(app).contains("Example (alice)"));
     (dir, app, path)
+}
+
+#[test]
+fn otp_double_click_copies_from_the_visible_row_in_the_modal() {
+    let (_dir, mut app, _) = app_with_synthetic_otp();
+    let buffer = draw(&mut app);
+    let (_, header) = find_text(&buffer, "Copy code").unwrap();
+    let (x, y) = find_text_after(&buffer, "Example (alice)", 0, header + 1).unwrap();
+    let now = Instant::now();
+    press_at(&mut app, x, y, now);
+    app.handle_mouse_at(mouse(MouseEventKind::Up(MouseButton::Left), x, y), now);
+    assert!(!screen(&mut app).contains("copied the code"));
+    press_at(&mut app, x, y, now + Duration::from_millis(120));
+    assert!(screen(&mut app).contains("copied the code of Example (alice)"));
 }
 
 #[test]

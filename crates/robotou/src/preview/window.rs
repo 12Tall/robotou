@@ -109,20 +109,24 @@ struct Request {
 
 impl Request {
     fn write(self, out: &mut impl Write) -> io::Result<()> {
-        let data = match self.buffer {
-            Some(text) => text.into_bytes(),
-            None => {
-                let result = (self.read)(FILE_LIMIT);
-                if self
-                    .cancel
-                    .as_ref()
-                    .is_some_and(|token| token.load(Ordering::Acquire))
-                {
-                    return Ok(());
-                }
-                result?
-            }
+        let cancelled = || {
+            self.cancel
+                .as_ref()
+                .is_some_and(|token| token.load(Ordering::Acquire))
         };
+        if cancelled() {
+            return Ok(());
+        }
+        let result = match self.buffer {
+            Some(text) => Ok(text.into_bytes()),
+            None => (self.read)(FILE_LIMIT),
+        };
+        // Drop stale data or errors before the frame starts. After the header
+        // the reader needs the entire payload to keep the pipe in sync.
+        if cancelled() {
+            return Ok(());
+        }
+        let data = result?;
         if data.len() as u64 > FILE_LIMIT {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
@@ -249,9 +253,11 @@ impl crate::app::App {
         } else {
             self.preview_path(args)?
         };
-        self.send_preview(path.clone(), None)?;
+        let cancel = from_files.then(|| Arc::new(AtomicBool::new(false)));
+        self.send_preview(path.clone(), cancel.clone())?;
         self.preview_window.as_mut().unwrap().follow = from_files.then_some(Follow {
             selected: Some(path),
+            cancel,
             ..Default::default()
         });
         if from_files {
@@ -428,6 +434,40 @@ mod tests {
             cancel: Some(cancel),
         };
         follow.changed(Some("new.png".into()), Instant::now());
+        let mut bytes = Vec::new();
+        request.write(&mut bytes).unwrap();
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn cancelled_snapshots_and_queued_reads_never_start_a_frame() {
+        for buffer in [Some("<p>old draft</p>".into()), None] {
+            let request = Request {
+                path: "old.html".into(),
+                mime: "text/html",
+                read: Arc::new(|_| panic!("cancelled job read the file")),
+                buffer,
+                cancel: Some(Arc::new(AtomicBool::new(true))),
+            };
+            let mut bytes = Vec::new();
+            request.write(&mut bytes).unwrap();
+            assert!(bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn cancelled_inflight_read_suppresses_stale_errors() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let request = Request {
+            path: "old.pdf".into(),
+            mime: "application/pdf",
+            cancel: Some(cancel.clone()),
+            read: Arc::new(move |_| {
+                cancel.store(true, Ordering::Release);
+                Err(io::ErrorKind::NotFound.into())
+            }),
+            buffer: None,
+        };
         let mut bytes = Vec::new();
         request.write(&mut bytes).unwrap();
         assert!(bytes.is_empty());

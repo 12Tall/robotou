@@ -1239,7 +1239,7 @@ impl<B: Board> Pane for Planner<B> {
         if let Some(result) = panel.quick_result() {
             self.close_sync();
             if self.message.is_empty() {
-                self.message = result.to_owned();
+                self.message = result;
             }
         }
         true

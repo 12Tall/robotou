@@ -27,6 +27,43 @@ use crate::config::{find_root, language_for_document, language_for_path, languag
 use crate::convert::{apply_change, char_pos_to_wire, path_to_uri, uri_to_path, Encoding};
 use crate::translate::{self, TextOf};
 
+// A managed PowerShell server is a script, not an executable. Never pass
+// a bare -File argument: PowerShell would search the project directory.
+fn launch_server(
+    spawn: &mut Spawner,
+    powershell: bool,
+    windows: bool,
+    id: ClientId,
+    argv: &[String],
+    cwd: &Path,
+    events: Sender<(ClientId, Incoming)>,
+) -> io::Result<Client> {
+    if !powershell {
+        return spawn(id, argv, cwd, events);
+    }
+    let path = argv[0].as_bytes();
+    let absolute = if windows {
+        path.starts_with(br"\\")
+            || matches!(path, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+    } else {
+        path.starts_with(b"/")
+    };
+    if !absolute {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let mut args = ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File"]
+        .map(String::from)
+        .to_vec();
+    args.extend_from_slice(argv);
+    spawn(id, &args, cwd, events).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            io::Error::other(t!("PowerShell 7 (pwsh) is required on the project host"))
+        } else {
+            err
+        }
+    })
+}
+
 /// How long a server gets to exit after `shutdown` and `exit` before it is killed.
 pub const STOP_GRACE: Duration = Duration::from_secs(1);
 
@@ -959,6 +996,7 @@ impl LspManager {
             Some(server) => server,
             None => return false,
         };
+        let powershell = language == "powershell" && !server.command_overridden;
         let mut argv = server.command.clone();
         let id = self.next_client;
         self.next_client += 1;
@@ -966,13 +1004,13 @@ impl LspManager {
             (*root == key.1).then(|| (Arc::clone(spawner), installer.clone()))
         });
         if !server.command_overridden && remote.is_none() {
-            if let (Some(data), Some(spec)) = (
-                crate::install::host_root().ok(),
-                crate::install::spec(&language),
-            ) {
-                if let Some(program) =
-                    crate::install::resolve_executable(std::ffi::OsStr::new(&argv[0]), &data, spec)
-                {
+            if let Some(spec) = crate::install::spec(&language) {
+                let name = std::ffi::OsStr::new(&argv[0]);
+                let resolved = match crate::install::host_root() {
+                    Ok(data) => crate::install::resolve_executable(name, &data, spec),
+                    Err(_) => crate::install::on_path(name),
+                };
+                if let Some(program) = resolved {
                     argv[0] = program.to_string_lossy().into_owned();
                 }
             }
@@ -999,6 +1037,9 @@ impl LspManager {
             let recovery = self.remote_recovery;
             let private = !server.command_overridden;
             std::thread::spawn(move || {
+                let windows = installer
+                    .as_ref()
+                    .is_some_and(|host| host.platform.windows());
                 let resolved = match installer {
                     Some(installer) => (installer.resolve)(&language, &argv[0], private),
                     None => Ok(Some(argv[0].clone())),
@@ -1006,8 +1047,14 @@ impl LspManager {
                 let spawned = match resolved {
                     Ok(Some(program)) => {
                         argv[0] = program;
-                        spawner.lock().unwrap_or_else(PoisonError::into_inner)(
-                            id, &argv, &cwd, events,
+                        launch_server(
+                            &mut spawner.lock().unwrap_or_else(PoisonError::into_inner),
+                            powershell,
+                            windows,
+                            id,
+                            &argv,
+                            &cwd,
+                            events,
                         )
                     }
                     Ok(None) => Err(io::Error::from(io::ErrorKind::NotFound)),
@@ -1024,7 +1071,15 @@ impl LspManager {
             });
             return true;
         }
-        match (self.spawner)(id, &argv, &key.1, self.events_tx.clone()) {
+        match launch_server(
+            &mut self.spawner,
+            powershell,
+            cfg!(windows),
+            id,
+            &argv,
+            &key.1,
+            self.events_tx.clone(),
+        ) {
             Ok(client) => {
                 self.install_client(key, id, client);
                 true
@@ -1131,7 +1186,7 @@ impl LspManager {
                 .config
                 .server(language)
                 .is_some_and(|server| server.install && !server.command_overridden);
-            if may_install {
+            if may_install && crate::install::spec(language).is_some() {
                 match self.config.install_policy() {
                     crate::config::InstallPolicy::Always => {
                         self.automatic_installs.insert(key.clone());
@@ -1509,5 +1564,61 @@ fn read_text<'a>(docs: &'a HashMap<PathBuf, Doc>, path: &Path) -> Option<Cow<'a,
     match docs.get(path) {
         Some(doc) => Some(Cow::Borrowed(doc.text.as_str())),
         None => std::fs::read_to_string(path).ok().map(Cow::Owned),
+    }
+}
+
+#[cfg(test)]
+mod powershell_tests {
+    use super::*;
+
+    #[test]
+    fn only_wrap_resolved_default_scripts_for_the_target_platform() {
+        let (tx, rx) = channel();
+        let mut spawn: Spawner = Box::new(move |_, argv, _, _| {
+            tx.send(argv.to_vec()).unwrap();
+            Err(io::ErrorKind::NotFound.into())
+        });
+        let mut run = |name: &str, windows, default| {
+            launch_server(
+                &mut spawn,
+                default,
+                windows,
+                1,
+                &[name.into(), "-Stdio".into()],
+                Path::new("."),
+                channel().0,
+            )
+            .err()
+            .unwrap()
+            .kind()
+        };
+        let unix = "/host path/Start-EditorServices.ps1";
+        let win = r"C:\Host Path\Start-EditorServices.ps1";
+        for (path, windows) in [
+            ("Start-EditorServices.ps1", false),
+            ("./script.ps1", false),
+            (win, false),
+            (unix, true),
+        ] {
+            assert_eq!(run(path, windows, true), io::ErrorKind::NotFound);
+        }
+        assert!(rx.try_recv().is_err());
+        for (path, windows) in [(unix, false), (win, true)] {
+            assert_eq!(run(path, windows, true), io::ErrorKind::Other);
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                [
+                    "pwsh",
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-File",
+                    path,
+                    "-Stdio"
+                ]
+            );
+        }
+        assert_eq!(run("custom", false, false), io::ErrorKind::NotFound);
+        assert_eq!(rx.try_recv().unwrap(), ["custom", "-Stdio"]);
     }
 }

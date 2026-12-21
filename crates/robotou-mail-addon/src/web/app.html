@@ -1258,7 +1258,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     if (epoch !== state.sessionEpoch || state.locked || state.hidden) return;
     // A reachable state endpoint alone is not recovery: the list request
     // can lose transport again and schedule the next bounded attempt.
-    await loadMessages();
+    await loadMessages(false, null, true);
     if (epoch !== state.sessionEpoch || state.locked || state.hidden) return;
     state.readRetryAttempt = 0;
     $('retryServiceBtn').style.display = 'none';
@@ -1283,7 +1283,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     return { summary, rawDetail: rawDetail || ('HTTP ' + status) };
   }
 
-  async function api(method, path, body) {
+  async function api(method, path, body, readTimeoutMs = 0) {
     if (state.locked || state.lockPending || (state.hidden && method !== 'GET')) throw new Error(t('Mail vault is locked.'));
     const epoch = state.sessionEpoch;
     const opts = {
@@ -1294,6 +1294,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
     }
+    // A half-open connection can stall before headers or in json(). Only
+    // bound read-only checks. Writes always keep their original outcome path.
+    const controller = method === 'GET' && readTimeoutMs ? new AbortController() : null;
+    if (controller) opts.signal = controller.signal;
+    const deadline = controller && setTimeout(() => controller.abort(), readTimeoutMs);
     let res, data;
     try {
       res = await fetch(path, opts);
@@ -1312,6 +1317,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         throw error;
       }
       data = {};
+    } finally {
+      if (controller) clearTimeout(deadline);
     }
     // Old failures must be stale too: lease and idle callbacks may otherwise
     // hide the newly recovered mailbox a second time.
@@ -1522,7 +1529,9 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     const requestedAccount = state.activeAccount;
     const requestedFolder = state.activeFolder;
     const q = requestedAccount ? ('?account=' + encodeURIComponent(requestedAccount)) : '';
-    const data = await api('GET', '/api/state' + q);
+    // Normal folder discovery can legitimately wait on IMAP. Bound the
+    // check only while the recovery overlay is already hiding the mailbox.
+    const data = await api('GET', '/api/state' + q, undefined, state.hidden ? 15000 : 0);
     if (refreshSeq !== state.stateRefreshSeq || state.lockPending || state.locked) return;
     if (typeof data?.locked !== 'boolean') {
       enterTransportUncertain();
@@ -1998,7 +2007,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     (list.querySelector('.msg-open') || list).focus({preventScroll:true});
   });
 
-  async function loadMessages(isBackground = false, anchors = null) {
+  async function loadMessages(isBackground = false, anchors = null, recovering = false) {
     if (state.locked || !state.activeAccount) return;
     if (isBackground && (state.listStatus === 'loading' || state.loadingOlder)) return;
     state.loadingOlder = false;
@@ -2043,7 +2052,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
           q.set('before', String(before));
           q.set('uid_validity', String(state.listUidValidity));
         }
-        data = await api('GET', '/api/messages?' + q.toString());
+        data = await api('GET', '/api/messages?' + q.toString(), undefined, recovering ? 30000 : 0);
       }
       if (seq !== state.listSeq || reqAccount !== state.activeAccount || reqFolder !== state.activeFolder) {
         return;

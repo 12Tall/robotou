@@ -237,6 +237,13 @@ const SPECS: &[InstallSpec] = &[
         method: InstallMethod::Release,
     },
     InstallSpec {
+        language: "powershell",
+        server: "PowerShellEditorServices",
+        version: "4.7.0",
+        executable: "Start-EditorServices.ps1",
+        method: InstallMethod::Release,
+    },
+    InstallSpec {
         language: "java",
         server: "jdtls",
         version: "",
@@ -943,6 +950,15 @@ fn asset(
 pub fn release_asset(spec: &InstallSpec, platform: &Platform) -> Option<ReleaseAsset> {
     let (os, arch) = (platform.os.as_str(), platform.arch.as_str());
     Some(match (spec.server, os, arch) {
+        ("PowerShellEditorServices", "linux" | "windows" | "macos", "x86_64" | "aarch64") => asset(
+            "PowerShell/PowerShellEditorServices",
+            "v4.7.0",
+            "PowerShellEditorServices.zip",
+            "5084f0326cc88539e9d880b08f6c52ce5be4672bb8ecee8921e35f8895a6b9d7",
+            ReleaseFormat::Zip,
+            "PowerShellEditorServices/Start-EditorServices.ps1",
+            None,
+        ),
         ("rust-analyzer", "linux", "x86_64") => asset(
             "rust-lang/rust-analyzer",
             "2026-12-07",

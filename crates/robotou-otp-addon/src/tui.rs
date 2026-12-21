@@ -7,7 +7,7 @@
 //! [`AUTO_LOCK`] without a key press here (and opens by itself when shown, if remembered), or
 //! with `L` (then it is asked until robotou restarts). Deriving the key takes about a second, so it runs on a thread.
 //!
-//! Keys: ↑↓ choose, Enter/c copy the code, v note (asks passphrase), e edit note, y copy
+//! Keys: ↑↓ choose, Ctrl+C or double-click copies the code, v note (asks passphrase), e edit note, y copy
 //! revealed note, t edit groups, Tab/Shift+Tab or [/] switch group filter, / filter (name & groups),
 //! a add (an otpauth:// URI), i import a file, d delete (asks), n next code of a counter (HOTP)
 //! entry, L lock.
@@ -40,7 +40,7 @@ use robotou_otp::{
 };
 use zeroize::Zeroizing;
 
-use robotou_core::list::{enter, render_rows, render_text, set_first, ListCursor, ListMouse};
+use robotou_core::list::{render_rows, render_text, set_first, ListCursor, ListMouse};
 
 /// How long the vault stays open without a key press in this tab.
 pub const AUTO_LOCK: Duration = Duration::from_secs(10 * 60);
@@ -2020,7 +2020,7 @@ impl OtpPane {
                                 GroupAction::OpenEditor,
                             ),
                             (
-                                format!("[Enter/c] {}", tr("Copy code")),
+                                format!("[Ctrl+C] {}", tr("Copy code")),
                                 GroupAction::CopyCode,
                             ),
                             (format!("[v] {}", tr("View note")), GroupAction::ViewNote),
@@ -2956,7 +2956,10 @@ impl Pane for OtpPane {
             result
         };
         match mouse {
-            Some(ListMouse::Activate) => self.handle_key(enter(), ctx),
+            Some(ListMouse::Activate) => self.handle_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ctx,
+            ),
             Some(ListMouse::Moved) => {
                 self.last_key = Instant::now();
                 self.keyring.touch();
@@ -3162,13 +3165,13 @@ impl Pane for OtpPane {
                             ("y", "copy note"),
                             ("e", "edit note"),
                             ("Esc", "hide note"),
-                            ("Ctrl+C", "copy"),
+                            ("Ctrl+C", "Copy code or double-click a row"),
                             ("t", "edit groups"),
                             ("Tab", "group filter"),
                             ("L", "lock"),
                         ],
                         None => &[
-                            ("Ctrl+C", "copy"),
+                            ("Ctrl+C", "Copy code or double-click a row"),
                             ("v", "note"),
                             ("e", "edit note"),
                             ("t", "edit groups"),
@@ -4070,6 +4073,40 @@ mod tests {
         enter(&mut p);
         assert!(text(&p).contains("cleared note"));
         assert!(!text(&p).contains("NEW_RECOVERY_9999"));
+    }
+
+    #[test]
+    fn double_click_copies_only_the_clicked_code_and_never_advances_hotp() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pane = unlocked(dir.path());
+        let mut double = Ctx::new();
+        double.set_double_click(true);
+        let row = pane.layout().header.len() as u16;
+        let mut event = click(row + 1, 3);
+        pane.clipboard.set("unchanged");
+        pane.handle_mouse(event, &mut Ctx::new());
+        assert_eq!(pane.clipboard.get().as_deref(), Some("unchanged"));
+        pane.handle_mouse(event, &mut double);
+        assert_eq!(pane.clipboard.get().as_deref(), Some("254676"));
+        assert!(text(&pane).contains("#5"));
+
+        pane.clipboard.set("unchanged");
+        event.kind = MouseEventKind::Down(MouseButton::Right);
+        pane.handle_mouse(event, &mut double);
+        pane.handle_mouse(click(row + 5, 3), &mut double);
+        assert_eq!(pane.clipboard.get().as_deref(), Some("unchanged"));
+
+        let row = pane.layout().header.len() as u16;
+        pane.open_mut().unwrap().cursor.top = 1;
+        pane.handle_mouse(click(row, 2), &mut double);
+        assert_eq!(pane.clipboard.get().as_deref(), Some("254676"));
+        pane.clipboard.set("unchanged");
+        typed(&mut pane, "n");
+        pane.handle_mouse(click(row, 2), &mut double);
+        pane.handle_key(key(KeyCode::Esc), &mut Ctx::new());
+        pane.lock();
+        pane.handle_mouse(click(row, 2), &mut double);
+        assert_eq!(pane.clipboard.get().as_deref(), Some("unchanged"));
     }
 
     #[test]

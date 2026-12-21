@@ -176,6 +176,7 @@ These are the versions robotou installs, so a copy of them behaves the same as r
 | marksman | 2026-02-08 | markdown | a release download (below) |
 | clangd | 23.1.0 | c, cpp | a release download (below) |
 | lua-language-server | 3.19.2 | lua | a release download (below) |
+| PowerShellEditorServices | 4.7.0 | powershell | a release download (below) |
 | jdtls | — | java | not installed by robotou |
 | omnisharp | — | csharp | not installed by robotou |
 | zls | 0.17.0 | zig | a release download (below) |
@@ -207,6 +208,7 @@ The release downloads, by platform (robotou checks each against its SHA-256):
 - **marksman** 2026-02-08: [Linux x86_64](https://github.com/artempyanykh/marksman/releases/download/2026-02-08/marksman-linux-x64) · [Linux arm64](https://github.com/artempyanykh/marksman/releases/download/2026-02-08/marksman-linux-arm64) · [Windows x86_64](https://github.com/artempyanykh/marksman/releases/download/2026-02-08/marksman.exe) · [Windows arm64](https://github.com/artempyanykh/marksman/releases/download/2026-02-08/marksman.exe) · [macOS arm64](https://github.com/artempyanykh/marksman/releases/download/2026-02-08/marksman-macos)
 - **clangd** 23.1.0: [Linux x86_64](https://github.com/clangd/clangd/releases/download/23.1.0/clangd-linux-23.1.0.zip) · [Windows x86_64](https://github.com/clangd/clangd/releases/download/23.1.0/clangd-windows-23.1.0.zip) · [macOS arm64](https://github.com/clangd/clangd/releases/download/23.1.0/clangd-mac-23.1.0.zip)
 - **lua-language-server** 3.19.2: [Linux x86_64](https://github.com/LuaLS/lua-language-server/releases/download/3.19.2/lua-language-server-3.19.2-linux-x64.tar.gz) · [Linux arm64](https://github.com/LuaLS/lua-language-server/releases/download/3.19.2/lua-language-server-3.19.2-linux-arm64.tar.gz) · [Windows x86_64](https://github.com/LuaLS/lua-language-server/releases/download/3.19.2/lua-language-server-3.19.2-win32-x64.zip) · [macOS arm64](https://github.com/LuaLS/lua-language-server/releases/download/3.19.2/lua-language-server-3.19.2-darwin-arm64.tar.gz)
+- **PowerShellEditorServices** 4.7.0: [Linux x86_64](https://github.com/PowerShell/PowerShellEditorServices/releases/download/v4.7.0/PowerShellEditorServices.zip) · [Linux arm64](https://github.com/PowerShell/PowerShellEditorServices/releases/download/v4.7.0/PowerShellEditorServices.zip) · [Windows x86_64](https://github.com/PowerShell/PowerShellEditorServices/releases/download/v4.7.0/PowerShellEditorServices.zip) · [Windows arm64](https://github.com/PowerShell/PowerShellEditorServices/releases/download/v4.7.0/PowerShellEditorServices.zip) · [macOS arm64](https://github.com/PowerShell/PowerShellEditorServices/releases/download/v4.7.0/PowerShellEditorServices.zip)
 - **zls** 0.17.0: [Windows arm64](https://github.com/zigtools/zls/releases/download/0.17.0/zls-aarch64-windows.zip)
 <!-- end generated -->
 

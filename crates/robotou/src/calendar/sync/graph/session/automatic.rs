@@ -1,7 +1,7 @@
 //! Explicit per-module offline grants. The scheduler cannot bind a new account,
 //! interact with a prompt, upgrade a grant, resolve conflicts or issue DELETE.
 use super::*;
-use crate::sync_hub::Outcome;
+use crate::sync_hub::{Outcome, PlannerReport};
 use robotou_vault::{Keyring, SealKey};
 use std::sync::atomic::{AtomicBool, Ordering};
 use zeroize::Zeroize;
@@ -193,9 +193,12 @@ pub(super) fn interactive(
     ensure!(active(), "cancelled");
     let agent = agent();
     let mut login = authorize(&agent, client, scope, offline, ui)?;
+    let writes = CloudWrites::default();
     let mut transport = |r: Request| {
         ensure!(active() && (!offline || r.method == "GET"), tasks::NotSent);
+        let method = r.method;
         let reply = microsoft(&agent, &login.access, r)?;
+        writes.record(method, reply.0);
         ensure!(active(), "cancelled");
         Ok(reply)
     };
@@ -243,12 +246,15 @@ pub(super) fn interactive(
     let mut pending = tasks::sync_bound(&db, &id, &lists, &mut transport, true, Some(ui))?;
     pending |= tasks::offer_tasks(&db, &id, &mut transport, ui)?;
     let local = tasks::local_tasks(&db)?;
-    let outcome = status(true, pending, local, false);
-    ui.finish(format!(
-        "{}\n{}: {local}",
-        outcome.label(),
-        tr("Local only")
-    ))
+    ui.finish(
+        Outcome::Planner(PlannerReport {
+            writes: writes.count(),
+            pending,
+            local,
+            ..Default::default()
+        })
+        .label(),
+    )
 }
 
 fn after_enrollment(
@@ -264,29 +270,13 @@ fn after_enrollment(
         ensure!(ui.active(), "cancelled");
         run().unwrap_or(Outcome::Failed).label()
     } else {
-        tr("No sync run. Press F5 to sync this module.")
+        tr("No sync run. Press F5 to sync this module.").to_owned()
     };
     ui.finish(format!(
         "{}\n{message}\n{}",
         tr("Authorization saved."),
         tr("For Alt+S, select this module in Settings → Automatic sync.")
     ))
-}
-
-fn status(upload: bool, pending: bool, local: i64, skipped: bool) -> Outcome {
-    if pending && !upload {
-        Outcome::DownloadPending
-    } else if pending {
-        Outcome::Pending
-    } else if local > 0 {
-        Outcome::LocalOnly
-    } else if skipped {
-        Outcome::Skipped
-    } else if !upload {
-        Outcome::DownloadOnly
-    } else {
-        Outcome::Synced
-    }
 }
 
 pub(crate) fn scheduled(module: &str, stop: &AtomicBool) -> Outcome {
@@ -391,15 +381,24 @@ fn run_bound(
     mut exchange: impl FnMut(Request) -> Result<Reply>,
 ) -> Result<Outcome> {
     let upload = grant.upload;
+    let writes = CloudWrites::default();
     let mut transport = |r: Request| {
         ensure!(active() && allowed(upload, r.method), tasks::NotSent);
+        let method = r.method;
         let result = exchange(r)?;
+        writes.record(method, result.0);
         ensure!(active(), "cancelled");
         Ok(result)
     };
     if grant.module == "todo" {
         let pending = tasks::sync_bound(db, &grant.account, lists, &mut transport, upload, None)?;
-        return Ok(status(upload, pending, tasks::local_tasks(db)?, false));
+        return Ok(Outcome::Planner(PlannerReport {
+            download_only: !upload,
+            writes: writes.count(),
+            pending,
+            local: tasks::local_tasks(db)?,
+            skipped: false,
+        }));
     }
     let today = Utc::now().date_naive();
     let mut peer = Graph {
@@ -414,5 +413,11 @@ fn run_bound(
     let (pending, skipped) = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sync_conflicts) OR EXISTS(SELECT 1 FROM sync_link LEFT JOIN events ON id=local_id WHERE remote_id IS NULL OR spec IS NOT base), EXISTS(SELECT 1 FROM sync_unsupported)",
         [],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    Ok(status(upload, pending, local_events(db)?, skipped))
+    Ok(Outcome::Planner(PlannerReport {
+        download_only: !upload,
+        writes: writes.count(),
+        pending,
+        local: local_events(db)?,
+        skipped,
+    }))
 }

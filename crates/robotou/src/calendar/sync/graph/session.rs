@@ -387,6 +387,22 @@ fn review(ui: &dyn Dialog, write: &Write, base: &str) -> Result<bool> {
     ui.ask(message)
 }
 
+// Count Graph acknowledgements, not selected records. A task and its
+// checklist can use multiple requests. Reads and failed writes do not count.
+#[derive(Default)]
+struct CloudWrites(std::cell::Cell<u32>);
+
+impl CloudWrites {
+    fn record(&self, method: &str, status: u16) {
+        if matches!(method, "POST" | "PATCH" | "DELETE") && matches!(status, 200 | 201 | 204) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+    fn count(&self) -> u32 {
+        self.0.get()
+    }
+}
+
 fn primary_calendar(
     mut transport: impl FnMut(Request) -> Result<Reply>,
 ) -> Result<(String, String)> {
@@ -565,13 +581,16 @@ fn execute(
         None
     };
     let token = authorize(&agent, client, scope, false, ui)?.access;
+    let writes = CloudWrites::default();
     let transport = |r: Request| {
         ensure!(ui.active(), "cancelled");
         ensure!(
             diagnostics.is_none() || r.method == "GET",
             "diagnostic session is read-only"
         );
+        let method = r.method;
         let reply = microsoft(&agent, &token, r)?;
+        writes.record(method, reply.0);
         ensure!(ui.active(), "cancelled");
         Ok(reply)
     };
@@ -613,7 +632,9 @@ fn execute(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     ui.finish(format!(
-        "{summary}\n{}: {pending}   {}: {conflicts}   {}: {}",
+        "{}: {}\n{summary}\n{}: {pending}   {}: {conflicts}   {}: {}",
+        tr("Successful cloud writes"),
+        writes.count(),
         tr("Pending changes"),
         tr("Conflicts"),
         tr("Local only"),

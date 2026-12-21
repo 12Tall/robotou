@@ -3,6 +3,7 @@
 //! and remote hosts. A change is one edit of the file with `toml_edit`, so comments and the rest
 //! of the file stay as they were; the pane checks and saves it.
 
+mod languages;
 mod navigation;
 
 use anyhow::{bail, Context, Result};
@@ -229,6 +230,7 @@ pub struct Form {
     /// Where each row was drawn, for clicks: (y, row).
     targets: Vec<(u16, usize)>,
     navigation: navigation::Navigation,
+    languages: languages::Languages,
     /// The x where values start, for clicks on them.
     value_x: u16,
     /// Why the file could not be read as settings, shown instead of the rows' values.
@@ -353,6 +355,7 @@ impl Form {
             scroll: 0,
             targets: Vec::new(),
             navigation: navigation::Navigation::default(),
+            languages: languages::Languages::default(),
             value_x: 0,
             problem: None,
             suggestions: SuggestionList::default(),
@@ -377,6 +380,7 @@ impl Form {
         };
         self.problem = problem;
         self.rows = rows(&table, text);
+        self.collect_languages();
         self.navigation = navigation::Navigation::default();
         self.editing = None;
         self.suggestions.close();
@@ -464,8 +468,12 @@ impl Form {
     /// Selects a setting and returns the commit made while leaving the current field.
     /// Validation failure retains that field and its draft.
     pub fn select_with_outcome(&mut self, name: &str) -> Option<Outcome> {
+        let expanded = self.searching() || name.starts_with("lsp.");
+        if expanded {
+            self.show_languages(true);
+        }
         let found = self.rows.iter().position(|row| match row {
-            Row::Field(field) => {
+            Row::Field(field) if !field.path.is_empty() => {
                 let keys: Vec<&str> = field
                     .path
                     .iter()
@@ -480,9 +488,12 @@ impl Form {
             }
             Row::Button(_, _, Button::AddHost) => name == "remote.hosts",
             _ => false,
-        })?;
-        self.navigation.search = None;
-        Some(self.leave_to(found))
+        });
+        let outcome = found.map(|row| self.leave_to(row));
+        if expanded && (found.is_some() || !self.searching()) {
+            self.finish_search();
+        }
+        outcome
     }
 
     pub fn scroll_position(&self, shown: usize) -> robotou_core::ScrollPosition {
@@ -768,10 +779,7 @@ impl Form {
         }
         if let Some(field) = self.selected_field().cloned() {
             if matches!(field.control, Control::Choice(_)) && self.editing.is_none() {
-                return Outcome::Change(
-                    Change::Set(field.path, Value::from(candidate.value)),
-                    field.label,
-                );
+                return self.choose_value(field, candidate.value);
             }
         }
         self.editing = Some(Input::new(&candidate.value));
@@ -994,15 +1002,15 @@ impl Form {
         let at = options.iter().position(|o| o == now).unwrap_or(0) as isize;
         let len = options.len() as isize;
         let next = &options[(at + by).rem_euclid(len) as usize];
-        Outcome::Change(
-            Change::Set(field.path.clone(), Value::from(next.as_str())),
-            field.label.clone(),
-        )
+        self.choose_value(field.clone(), next.clone())
     }
 
     /// Delete on a setting: back to its default.
     fn reset(&mut self) -> Outcome {
         match self.selected_field() {
+            Some(field) if field.path.is_empty() => {
+                self.choose_value(field.clone(), field.default.clone())
+            }
             Some(field) if field.value.is_some() => {
                 let change = match &field.control {
                     Control::Usb(host) => {
@@ -1117,7 +1125,7 @@ impl Form {
     pub fn handle_mouse(&mut self, ev: &MouseEvent) -> Outcome {
         if self.searching() {
             if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
-                self.navigation.search = None;
+                self.finish_search();
             }
             return Outcome::None;
         }
@@ -1761,6 +1769,20 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
         }
     }
     languages.sort();
+    let collapsed = tr("Auto-detect").to_owned();
+    out.push(Row::Field(Field {
+        path: Vec::new(),
+        label: tr("Language overrides").to_string(),
+        help: "Choose a language to edit its server. Detection stays automatic.",
+        control: Control::Choice(
+            std::iter::once(collapsed.clone())
+                .chain(languages.iter().cloned())
+                .collect(),
+        ),
+        default: collapsed,
+        value: None,
+        on: false,
+    }));
     for language in languages {
         let base = defaults
             .languages()
@@ -1777,23 +1799,32 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
             value: enabled.map(shown),
             on: enabled.and_then(toml::Value::as_bool).unwrap_or(true),
         }));
-        let install_path = path(&["lsp", &language, "install"]);
-        let install = lookup(table, &install_path);
-        out.push(Row::Field(Field {
-            path: install_path,
-            label: format!("  {}", tr("Install automatically")),
-            help: "Allow robotou to offer or install this default server",
-            control: Control::Toggle,
-            default: "true".into(),
-            value: install.map(shown),
-            on: install.and_then(toml::Value::as_bool).unwrap_or(true),
-        }));
+        let managed = robotou_lsp::install::spec(&language).is_some_and(|spec| {
+            !matches!(spec.method, robotou_lsp::install::InstallMethod::Manual(_))
+        });
+        if managed {
+            let install_path = path(&["lsp", &language, "install"]);
+            let install = lookup(table, &install_path);
+            out.push(Row::Field(Field {
+                path: install_path,
+                label: format!("  {}", tr("Install automatically")),
+                help: "Allow robotou to offer or install this default server",
+                control: Control::Toggle,
+                default: "true".into(),
+                value: install.map(shown),
+                on: install.and_then(toml::Value::as_bool).unwrap_or(true),
+            }));
+        }
         let command_path = path(&["lsp", &language, "command"]);
         out.push(Row::Field(Field {
             value: lookup(table, &command_path).map(shown),
             path: command_path,
             label: format!("  {}", tr("command")),
-            help: "Its command and arguments",
+            help: if managed {
+                "Its command and arguments"
+            } else {
+                "Uses a language server from PATH on the project host"
+            },
             control: Control::Words,
             default: base.unwrap_or_default(),
             on: false,

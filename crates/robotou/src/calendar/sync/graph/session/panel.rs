@@ -113,11 +113,11 @@ impl SyncPanel {
         Ok(())
     }
 
-    pub(crate) fn quick_result(&self) -> Option<&'static str> {
+    pub(crate) fn quick_result(&self) -> Option<String> {
         use crate::sync_hub::Outcome;
         if let Screen::Quick(result) = self.screen {
             Some(match result {
-                Outcome::Failed => tr("Sync failed. Press F5 to retry."),
+                Outcome::Failed => tr("Sync failed. Press F5 to retry.").to_owned(),
                 _ => result.label(),
             })
         } else {
@@ -312,7 +312,7 @@ impl SyncPanel {
         }
         use robotou_core::cells::{rows, width};
         let text = match &self.screen {
-            Screen::Quick(_) => self.quick_result().unwrap_or_default().into(),
+            Screen::Quick(_) => self.quick_result().unwrap_or_default(),
             Screen::Start => format!("{}\n{}",tr("Sign in to Microsoft for this sync only?"),tr("A: Set up automatic sync · X: Forget saved authorization")) ,
             Screen::Client(id) => format!(
                 "{}\n{}\n{id}▏",
@@ -416,7 +416,7 @@ mod tests {
                 assert!(matches!(panel.screen, Screen::Start));
                 assert!(panel.quick_result().is_none());
             } else {
-                assert_eq!(panel.quick_result(), Some(tr("Synced")));
+                assert_eq!(panel.quick_result().as_deref(), Some(tr("Synced")));
             }
         }
     }

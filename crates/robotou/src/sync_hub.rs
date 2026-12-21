@@ -112,30 +112,62 @@ impl Clock {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Synced,
-    Pending,
-    DownloadOnly,
-    DownloadPending,
-    LocalOnly,
-    Skipped,
+    Planner(PlannerReport),
     Failed,
     Locked,
     Authorize,
     Busy,
 }
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PlannerReport {
+    pub(crate) download_only: bool,
+    pub(crate) writes: u32,
+    pub(crate) local: i64,
+    pub(crate) pending: bool,
+    pub(crate) skipped: bool,
+}
+
+impl PlannerReport {
+    fn label(self) -> String {
+        let mut parts = Vec::new();
+        if self.download_only {
+            parts.push(tr("Download only. Shift+S then A to enable uploads.").to_owned());
+        } else {
+            parts.push(format!(
+                "{}: {}",
+                tr("Successful cloud writes"),
+                self.writes
+            ));
+        }
+        if self.local > 0 {
+            parts.push(format!(
+                "{}: {} (Shift+S → Y)",
+                tr("Local only"),
+                self.local
+            ));
+        }
+        if self.pending {
+            parts.push(tr("Some changes need review. Press Shift+S.").to_owned());
+        }
+        if self.skipped {
+            parts.push(tr("Some Outlook events are unsupported and were skipped.").to_owned());
+        }
+        parts.join(" · ")
+    }
+}
+
 impl Outcome {
-    pub(crate) fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> String {
         tr(match self {
             Self::Synced => "Synced",
-            Self::Pending => "Some changes need review. Press Shift+S.",
-            Self::DownloadOnly => "Download only. Shift+S then A to enable uploads.",
-            Self::DownloadPending => "Download only. Changes pending. Shift+S to review or A in the panel to enable uploads.",
-            Self::LocalOnly => "Some items are local only. Shift+S then Y to review eligible items.",
-            Self::Skipped => "Some Outlook events are unsupported and were skipped.",
+            Self::Planner(report) => return report.label(),
             Self::Failed => "Sync failed",
             Self::Locked => "Unlock Mail or 2FA first",
             Self::Authorize => "Press Shift+S then A to authorize",
             Self::Busy => "Unavailable or busy",
         })
+        .to_owned()
     }
 }
 
@@ -319,7 +351,7 @@ impl Hub {
         for (i, result) in results.into_iter().enumerate() {
             if let Some(outcome) = result {
                 let label = if outcome == Outcome::Failed && self.failed[i] {
-                    tr("Sync failed · click Retry failed")
+                    tr("Sync failed · click Retry failed").to_owned()
                 } else {
                     outcome.label()
                 };
@@ -433,15 +465,7 @@ impl Hub {
                     self.record(i, outcome);
                     self.clocks[i].finish(
                         now,
-                        matches!(
-                            outcome,
-                            Outcome::Synced
-                                | Outcome::Pending
-                                | Outcome::DownloadOnly
-                                | Outcome::DownloadPending
-                                | Outcome::LocalOnly
-                                | Outcome::Skipped
-                        ),
+                        matches!(outcome, Outcome::Synced | Outcome::Planner(_)),
                         self.config.retry,
                     );
                     dirty = true;
