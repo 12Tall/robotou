@@ -313,7 +313,9 @@ mod tests {
 
     #[test]
     fn export_accepts_only_its_own_peer_and_leaves_no_listener() {
+        use std::{fs, os::fd::AsRawFd};
         let listener = TcpListener::bind(LOOPBACK_ANY_PORT).unwrap();
+        let socket = fs::read_link(format!("/proc/self/fd/{}", listener.as_raw_fd())).unwrap();
         let addr = listener.local_addr().unwrap();
         let mut other = TcpStream::connect(addr).unwrap();
         other
@@ -327,6 +329,27 @@ mod tests {
         assert_eq!(pair.metadata.local_port, addr.port());
         assert_eq!(pair.metadata.peer_port, own.port());
         assert_eq!(other.read(&mut [0; 1]).unwrap(), 0);
-        assert!(TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_err());
+        // A parallel test can reuse the port as soon as our listener closes.
+        // Check the original socket, including any duplicate descriptors.
+        for entry in fs::read_dir("/proc/self/fd").unwrap() {
+            match fs::read_link(entry.unwrap().path()) {
+                Ok(target) => assert!(target != socket, "USB listener is still open"),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => panic!("cannot inspect test descriptor: {e}"),
+            }
+        }
+        // Concurrent process tests may briefly inherit the socket until exec.
+        // Also verify that a new connection is refused once those copies close.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            match TcpStream::connect_timeout(&addr, Duration::from_millis(100)) {
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => break,
+                result => assert!(
+                    std::time::Instant::now() < deadline,
+                    "expected USB listener to reject new connections: {result:?}"
+                ),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
