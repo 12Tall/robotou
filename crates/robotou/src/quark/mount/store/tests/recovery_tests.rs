@@ -105,7 +105,7 @@ fn only_empty_directories_and_single_item_archives_are_restorable() {
     assert!(restore(&drive, &stop, &path, &backup).unwrap().dir);
     path.push(("recovery".into(), RECOVERY.into()));
     assert!(history(&drive, &stop, &path, "").is_err());
-    assert!(history(&drive, &stop, &[], "").is_err());
+    assert!(history(&drive, &stop, &[], "").unwrap().items.is_empty());
 }
 
 #[test]
@@ -708,4 +708,48 @@ fn partial_result_leaves_the_picker_on_the_next_version_and_keeps_both_queries()
     };
     assert_eq!(state.header(), "/documents/note (restored).md");
     assert!(state.worker.is_none());
+}
+
+#[test]
+fn picker_delete_moves_a_whole_folder_at_root_and_restores_its_contents() {
+    let (drive, _, _) = setup();
+    let stop = AtomicBool::new(false);
+    recovery::remove(&drive, &stop, &[], &root()).unwrap();
+    assert_eq!(drive.bytes("data").unwrap(), b"abc");
+    let backup = history(&drive, &stop, &[], "").unwrap().items.remove(0);
+    assert!(backup.item.dir);
+    assert_eq!(backup.item.id, root().id);
+    assert!(recovery::remove(&drive, &stop, &[], &root()).is_err());
+    let restored = restore(&drive, &stop, &[], &backup).unwrap();
+    assert_eq!(restored.id, root().id);
+    assert_eq!(drive.bytes("data").unwrap(), b"abc");
+    assert!(history(&drive, &stop, &[], "").unwrap().items.is_empty());
+}
+
+#[test]
+fn picker_delete_checks_snapshot_before_writes_and_recovers_lost_reply() {
+    let (drive, _, path) = setup();
+    let stop = AtomicBool::new(false);
+    let file = drive
+        .browse("root", &stop, Instant::now())
+        .unwrap()
+        .remove(0);
+    let mut stale = file.clone();
+    stale.version = "stale".into();
+    assert!(recovery::remove(&drive, &stop, &path, &stale).is_err());
+    assert!(recovery::remove(&drive, &stop, &[], &file).is_err());
+    assert_eq!(drive.items.lock().unwrap().len(), 2);
+    drive.lost_move_reply.store(true, Ordering::SeqCst);
+    recovery::remove(&drive, &stop, &path, &file).unwrap();
+    assert!(drive.archived(b"abc"));
+    let protected = drive
+        .browse("root", &stop, Instant::now())
+        .unwrap()
+        .remove(0);
+    assert_eq!(protected.name, RECOVERY);
+    assert!(!recovery::deletable(&path, &protected));
+    assert!(recovery::remove(&drive, &stop, &path, &protected).is_err());
+    let backup = history(&drive, &stop, &path, "").unwrap().items.remove(0);
+    restore(&drive, &stop, &path, &backup).unwrap();
+    assert_eq!(drive.bytes("data").unwrap(), b"abc");
 }

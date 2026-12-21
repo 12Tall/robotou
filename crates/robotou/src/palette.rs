@@ -463,6 +463,9 @@ impl App {
     fn recent_row(&self, item: &Recent) -> Option<Row> {
         match item {
             Recent::Command { id, line } => {
+                if !crate::addons::command_visible(id) {
+                    return None;
+                }
                 let spec = self.registry.get(id)?;
                 let mut row = self.command_row(spec, Group::Recent);
                 if !line.is_empty() {
@@ -676,7 +679,11 @@ impl App {
         // A command with words after it (`find two`), to run as a line: first when nothing
         // else matches, else last (`split right` is Split right, not `split` with `right`).
         let as_line = match self.registry.resolve(&words, scope) {
-            Resolved::Found { spec, words: used } if words.len() > used && !longer => {
+            Resolved::Found { spec, words: used }
+                if words.len() > used
+                    && !longer
+                    && crate::addons::command_visible(spec.id.as_str()) =>
+            {
                 let mut row = self.command_row(spec, Group::Commands);
                 row.detail = q.to_string();
                 row.action = Action::Line(q.to_string());
@@ -701,7 +708,10 @@ impl App {
         }
         // A name typed out in full (`split`, or the focused pane's `save`) comes first.
         if let Resolved::Found { spec, words: used } = self.registry.resolve(&words, scope) {
-            if used == words.len() && !words.is_empty() {
+            if used == words.len()
+                && !words.is_empty()
+                && crate::addons::command_visible(spec.id.as_str())
+            {
                 let spec = spec.clone();
                 specs.retain(|s| s.id != spec.id);
                 specs.insert(0, spec);

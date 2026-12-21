@@ -2453,7 +2453,9 @@ impl App {
         args: Vec<String>,
     ) -> anyhow::Result<()> {
         use robotou_addon_api::CommandTarget;
-        if descriptor.validator.is_some() && !crate::addons::is_enabled(addon.as_str()) {
+        if (descriptor.validator.is_some() || descriptor.target == CommandTarget::Overlay)
+            && !crate::addons::is_enabled(addon.as_str())
+        {
             let title = crate::addons::registry()
                 .lock()
                 .ok()
@@ -2468,6 +2470,18 @@ impl App {
             validate(&args).map_err(anyhow::Error::msg)?;
         }
         match descriptor.target {
+            CommandTarget::Overlay => {
+                if addon.as_str() != "quark" || descriptor.id != "drive.quark" {
+                    bail!(t!("Not available now"));
+                }
+                if !args.is_empty() {
+                    bail!(t!("Usage: quark"));
+                }
+                self.overlay_scrollbar_content.changed();
+                self.mode = Mode::Quark(Box::new(crate::quark::Picker::open(
+                    self.quark_mount.as_ref(),
+                )));
+            }
             CommandTarget::NewItem { launcher } => {
                 if !args.is_empty() {
                     bail!(t!("Not available now"));
@@ -3192,6 +3206,22 @@ impl App {
                 crate::addons::configure(text).map_err(anyhow::Error::msg)?;
                 for (id, enabled) in before {
                     if enabled
+                        && id == "quark"
+                        && crate::addons::explicit_choice(text, &id).map_err(anyhow::Error::msg)?
+                            == Some(false)
+                    {
+                        if self.quark_mount.is_some()
+                            || matches!(&self.mode, Mode::Quark(p) if p.restoring())
+                        {
+                            self.notify(t!("Disable Quark Drive after unmounting or restart."));
+                        } else {
+                            if matches!(self.mode, Mode::Quark(_)) {
+                                self.mode = Mode::Normal;
+                            }
+                            crate::addons::set_runtime_enabled(&id, false)
+                                .map_err(anyhow::Error::msg)?;
+                        }
+                    } else if enabled
                         && matches!(id.as_str(), "todo" | "calendar")
                         && crate::addons::explicit_choice(text, &id).map_err(anyhow::Error::msg)?
                             == Some(false)
@@ -3237,15 +3267,6 @@ impl App {
             "remote.server_install" => self.remote_server_install(&args),
             "remote.server_remove" => self.remote_server_remove(args.first().map(String::as_str)),
             "remote.ports" => self.open_ports(),
-            "drive.quark" => {
-                if !args.is_empty() {
-                    bail!(t!("Usage: quark"));
-                }
-                self.overlay_scrollbar_content.changed();
-                self.mode = Mode::Quark(Box::new(crate::quark::Picker::open(
-                    self.quark_mount.as_ref(),
-                )));
-            }
             "remote.usb" | "remote.usb.list" => {
                 if !args.is_empty() {
                     bail!(t!("Usage: usb or remote usb list"));
@@ -4585,7 +4606,6 @@ fn build_registry() -> CommandRegistry {
             "Remote: ports on the host — forward one here, or stop a forward",
         )
         .slash("ports"),
-        CommandSpec::new("drive.quark", "Quark Drive").slash("quark"),
         CommandSpec::new("remote.usb", "USB mapping: inspect local devices").slash("usb"),
         CommandSpec::new("remote.usb.list", "List local USB devices").slash("remote usb list"),
         CommandSpec::new(

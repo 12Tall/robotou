@@ -369,6 +369,7 @@ impl App {
     pub fn palette_items(&self, query: &str) -> Vec<CommandSpec> {
         let tab = self.tab_commands();
         let mut matches = self.registry.fuzzy(query);
+        matches.retain(|spec| crate::addons::command_visible(spec.id.as_str()));
         let q = query.trim();
         matches.sort_by_cached_key(|spec| {
             let exact = spec.id.as_str().eq_ignore_ascii_case(q)

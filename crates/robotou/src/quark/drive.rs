@@ -1,6 +1,7 @@
-//! Adapter for the user-installed Quark Drive Skill CLI (1.0.20).
-//! Authentication stays in that CLI. Never log its output or forward it to SSH.
+//! Shared drive contract, native client and optional legacy CLI adapter.
+mod native;
 use super::{Entry, Error, Result};
+pub(super) use native::connect;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -191,13 +192,26 @@ fn valid_id(s: &str) -> bool {
 }
 
 fn list(text: &str, parent: &str, count: u64) -> Result<Vec<Entry>> {
+    entries_from_rows(
+        text.lines()
+            .map(|line| serde_json::from_str(line).map_err(|_| Error::Protocol)),
+        parent,
+        count,
+    )
+}
+
+fn entries_from_rows(
+    rows: impl IntoIterator<Item = Result<Value>>,
+    parent: &str,
+    count: u64,
+) -> Result<Vec<Entry>> {
     if count > MAX_ROWS as u64 {
         return Err(Error::Limit);
     }
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
-    for line in text.lines() {
-        let item: Value = serde_json::from_str(line).map_err(|_| Error::Protocol)?;
+    for row in rows {
+        let item = row?;
         let id = field(&item, "fid")?;
         let name = field(&item, "filename")?;
         if !valid_id(id)
@@ -210,9 +224,9 @@ fn list(text: &str, parent: &str, count: u64) -> Result<Vec<Entry>> {
         {
             return Err(Error::Protocol);
         }
-        let dir = match item["file_type"].as_str() {
-            Some("0") => true,
-            Some("1") => false,
+        let dir = match &item["file_type"] {
+            value if value == "0" || value == 0 => true,
+            value if value == "1" || value == 1 => false,
             _ => return Err(Error::Protocol),
         };
         let size = if dir {
@@ -243,6 +257,9 @@ pub(super) enum Change<'a> {
 }
 
 pub(super) trait Drive {
+    fn login(&mut self, _cancel: &AtomicBool) -> Result<()> {
+        Err(Error::Command)
+    }
     fn change(
         &self,
         _parent: &str,
@@ -257,6 +274,9 @@ pub(super) trait Drive {
 }
 
 impl Drive for Cli {
+    fn login(&mut self, cancel: &AtomicBool) -> Result<()> {
+        Cli::login(self, cancel)
+    }
     fn change(
         &self,
         parent: &str,
@@ -264,7 +284,7 @@ impl Drive for Cli {
         stop: &AtomicBool,
         end: Instant,
     ) -> Result<String> {
-        if !valid_id(parent) || parent == "0" {
+        if !valid_id(parent) {
             return Err(Error::Protocol);
         }
         if let Change::Rename(old, name) = op {

@@ -825,8 +825,19 @@ Resting the pointer on an entry shows its path from the top and its git state.
 
 ### Quark Drive
 
-Install Node.js and the [official Quark Drive Skill](https://www.quark.cn/documents/help/quark-drive-skill)
-on the client. The adapter targets the 1.0.20 CLI with `browse --all` and `download`.
+Quark Drive is a bundled add-on, enabled by default. Unmount before disabling it in
+**Settings → Add-ons** or set `enabled = false` under `[addons.quark]` and restart.
+
+**Native Rust access (experimental)** needs a registered Quark application and no Node.js or Skill.
+It has not been tested against a live account. Register the loopback redirect
+`http://127.0.0.1:43867/quark/callback` and set `ROBOTOU_QUARK_CLIENT_ID` to your app ID.
+In the client's OS keyring use service `robotou-quark` and accounts `<app-id>:sign` and
+`<app-id>:secret` for your signing key and OAuth client secret. Ctrl+L opens browser authorization.
+The access token is stored under `<app-id>:access`. Sign in again when it expires.
+Keep all secrets out of workspace configuration.
+
+**Compatibility mode** is used only when the app ID is unset. It looks for Node.js and the
+[official Quark Drive Skill](https://www.quark.cn/documents/help/quark-drive-skill) 1.0.20.
 For a custom installation, set `ROBOTOU_QUARK_CLI` to the absolute path of the trusted
 `scripts/quark-drive.cjs` file before starting robotou.
 
@@ -835,6 +846,12 @@ With a file selected, its parent is the destination. Press Ctrl+L to sign in thr
 browser if needed. Type to filter, Enter to enter a folder, Backspace to clear one character
 or go up, and F5 to refresh. Press Ctrl+S on a file or folder, check the destination and
 press Enter to copy. Esc cancels. File collisions use the usual transfer prompt.
+
+**Delete from the browser.** Unmount first. Press Delete on a row or right-click it.
+Check the name. Cancel is selected initially. Press Down then Enter to move the file
+or the folder and all its contents to `Robotou-Recovery`. Esc cancels.
+This still uses cloud space. Return to the same directory, including the drive root,
+and press Ctrl+R to restore.
 
 The client stages whole files in a temporary directory for a copy and cleans it up afterwards.
 An SSH workspace receives only the selected content. Quark manages sign-in and
@@ -852,7 +869,7 @@ by others. Windows can use the copy workflow or target a Linux SSH host.
 
 For SSH, install a matching `~/.robotou/bin/robotou` on the Linux host and use an SSH
 configuration that can log in noninteractively. A separate SSH channel exposes the selected
-subtree to that host. Share only with a trusted host. Sign-in and the Skill stay on the client.
+subtree to that host. Share only with a trusted host. Only the client signs in.
 The folder limits above apply to the whole mount. Remount to see external changes.
 The client downloads each file on first read and caches it until the mount ends. Closing
 the workspace or losing the channel ends the mount.
@@ -871,7 +888,7 @@ briefly see the destination missing. Avoid editing the same file on multiple dev
 
 To recover a deleted or overwritten item, unmount with **F6** and reopen Quark Drive.
 Enter the previously mounted cloud folder and press **Ctrl+R**. Robotou searches upward for
-the nearest `Robotou-Recovery` folder. It lists files and empty folders from `old-` archives
+the nearest `Robotou-Recovery` folder. It lists files and folders from `old-` and `tree-` archives
 newest first in local time, skipping empty archives. Type or paste part of a name or
 date (like `2026-12-19`) to filter loaded backups. Use **PgUp/PgDn** to change pages.
 A `+` after the page count means older records remain. Select **Search older backups**

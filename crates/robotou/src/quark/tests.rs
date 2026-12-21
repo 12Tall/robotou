@@ -216,3 +216,95 @@ fn mount_confirms_a_folder_and_rechecks_the_workspace_before_starting() {
     let Mode::Quark(p) = &app.mode else { panic!() };
     assert_eq!(p.error, Some(Error::Destination));
 }
+
+#[test]
+fn quark_addon_respects_the_profile_switch_and_legacy_command() {
+    let project = tempfile::tempdir().unwrap();
+    let mut app = App::new_with_root(project.path());
+    assert!(crate::addons::default_enabled("quark"));
+    let (owner, command) = crate::addons::command("drive.quark").unwrap();
+    assert_eq!(owner.as_str(), "quark");
+    assert_eq!(command.slash, Some("quark"));
+    app.execute(
+        "addons.configure",
+        vec!["[addons.quark]\nenabled=false".into()],
+    )
+    .unwrap();
+    assert!(!crate::addons::is_enabled("quark"));
+    assert!(!app
+        .palette_items("quark")
+        .iter()
+        .any(|s| s.id.as_str() == "drive.quark"));
+    assert!(app.execute("drive.quark", vec![]).is_err());
+    assert!(!matches!(app.mode, Mode::Quark(_)));
+    app.execute(
+        "addons.configure",
+        vec!["[addons.quark]\nenabled=true".into()],
+    )
+    .unwrap();
+    assert!(crate::addons::is_enabled("quark"));
+    assert!(app
+        .palette_items("quark")
+        .iter()
+        .any(|s| s.id.as_str() == "drive.quark"));
+}
+
+#[test]
+fn quark_delete_defaults_to_cancel_and_rejects_repeat_in_a_narrow_picker() {
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::{backend::TestBackend, Terminal};
+    let project = tempfile::tempdir().unwrap();
+    let mut app = App::new_with_root(project.path());
+    let mut picker = Picker {
+        entries: vec![entry("one", "a", false), entry("two", "b", true)],
+        ..Picker::default()
+    };
+    picker.filter();
+    picker.choose(1);
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    picker.key(press(KeyCode::Delete), &mut app);
+    assert_eq!(picker.cursor(), 0);
+    assert_eq!(picker.header(), "two");
+    picker.key(press(KeyCode::Enter), &mut app);
+    assert!(picker.worker.is_none() && picker.deleting.is_none());
+    assert_eq!(picker.cursor(), 1);
+    app.mode = Mode::Quark(Box::new(picker));
+    let mut term = Terminal::new(TestBackend::new(34, 10)).unwrap();
+    term.draw(|frame| crate::ui::render(frame, &mut app))
+        .unwrap();
+    app.handle_mouse_at(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: 4,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        },
+        Instant::now(),
+    );
+    let Mode::Quark(state) = &app.mode else {
+        panic!()
+    };
+    assert_eq!(state.header(), "two");
+    assert!(state.confirming_delete());
+    robotou_core::i18n::with_lang(robotou_core::i18n::Lang::ZhCn, || {
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert!(term.backend().to_string().contains("删除文件夹及全部内容"));
+    });
+    app.handle_quark_key(press(KeyCode::Down));
+    app.handle_quark_key(KeyEvent::new_with_kind(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    ));
+    let Mode::Quark(state) = &app.mode else {
+        panic!()
+    };
+    assert!(state.confirming_delete() && state.worker.is_none());
+    app.handle_quark_key(press(KeyCode::Esc));
+    let Mode::Quark(state) = &app.mode else {
+        panic!()
+    };
+    assert_eq!(state.cursor(), 1);
+    assert!(!state.confirming_delete() && state.worker.is_none());
+}

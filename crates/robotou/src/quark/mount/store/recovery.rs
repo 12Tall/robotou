@@ -80,7 +80,10 @@ pub(super) fn archive_name(stamp: u128, directory: &Directory, item: &Entry) -> 
 }
 
 fn timestamp(entry: &Entry) -> Option<i64> {
-    let name = entry.name.strip_prefix("old-")?;
+    let name = entry
+        .name
+        .strip_prefix("old-")
+        .or_else(|| entry.name.strip_prefix("tree-"))?;
     let digits = if let Some((digits, encoded)) = name.split_once("-v1-") {
         let len = encoded.len().checked_sub(CHECK)?;
         if len % TAG != 0
@@ -128,23 +131,101 @@ fn available_name(item: &Entry, taken: &HashSet<String>) -> String {
 }
 
 fn destination(path: &Path) -> Result<&str> {
-    if path.is_empty()
-        || path.len() > drive::MAX_DEPTH + 1
+    if path.len() > drive::MAX_DEPTH + 1
         || path
             .iter()
             .any(|(_, name)| !normal_name(name) || name.eq_ignore_ascii_case(RECOVERY))
     {
         return Err(Error::RecoveryFolder);
     }
-    Ok(&path.last().unwrap().0)
+    Ok(path.last().map_or("0", |p| p.0.as_str()))
+}
+
+pub fn deletable(path: &Path, item: &Entry) -> bool {
+    destination(path).is_ok() && writable_name(&item.name)
+}
+
+/// The picker moves a selected folder as a unit. Mount rmdir and old archives
+/// retain their empty-directory invariant. No recursive delete API is needed.
+pub fn remove(drive: &dyn Drive, stop: &AtomicBool, path: &Path, item: &Entry) -> Result<()> {
+    let target = destination(path)?;
+    if !writable_name(&item.name) {
+        return Err(Error::RecoveryFolder);
+    }
+    let cloud = Cloud {
+        drive,
+        stop,
+        end: Instant::now() + Duration::from_secs(180),
+    };
+    let mut parent = "0";
+    let mut ids = HashSet::from([parent]);
+    for (id, name) in path {
+        if !ids.insert(id)
+            || !cloud
+                .find(parent, name)?
+                .is_some_and(|v| v.id == *id && v.dir)
+        {
+            return Err(Error::Changed);
+        }
+        parent = id;
+    }
+    if !ids.insert(&item.id) || cloud.find(target, &item.name)?.as_ref() != Some(item) {
+        return Err(Error::Changed);
+    }
+    // Use the nearest existing recovery directory so deleting a file here
+    // does not hide previous backups belonging to an ancestor mount.
+    let mut depth = path.len();
+    for (index, (id, _)) in path.iter().enumerate().rev() {
+        if cloud.find(id, RECOVERY)?.is_some() {
+            depth = index + 1;
+            break;
+        }
+    }
+    let root = path[..depth].last().map_or("0", |p| p.0.as_str());
+    let recovery = cloud.recovery(root)?;
+    if !ids.insert(&recovery) {
+        return Err(Error::Changed);
+    }
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(|_| Error::Local)?
+        .as_nanos();
+    let directory = Directory {
+        root: root.to_owned(),
+        descendants: path[depth..].iter().map(|p| p.0.clone()).collect(),
+    };
+    let mut name = archive_name(stamp, &directory, item);
+    if item.dir {
+        name.replace_range(..3, "tree");
+    }
+    let archive = cloud.folder(&recovery, &name)?;
+    if !ids.insert(&archive.id)
+        || cloud.find(target, &item.name)?.as_ref() != Some(item)
+        || !drive.browse(&archive.id, stop, cloud.end)?.is_empty()
+    {
+        return Err(Error::Changed);
+    }
+    cloud.transfer(target, item, &archive.id, &item.name)?;
+    if cloud.find(target, &item.name)?.is_some() {
+        return Err(Error::Changed);
+    }
+    Ok(())
 }
 
 pub fn history(drive: &dyn Drive, stop: &AtomicBool, path: &Path, query: &str) -> Result<Page> {
     let target = destination(path)?;
     let end = Instant::now() + Duration::from_secs(90);
     let mut taken = HashSet::new();
-    // Only resolve the original path when a backup is selected.
-    for (depth, (root, _)) in path.iter().enumerate().rev() {
+    // At the drive root only look for its own backups. A mounted subtree
+    // must never implicitly import backups from the whole drive.
+    let drive_root = "0".to_string();
+    let roots = path
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(i, p)| (i + 1, &p.0))
+        .chain(path.is_empty().then_some((0, &drive_root)));
+    for (depth, root) in roots {
         let children = drive.browse(root, stop, end)?;
         if root == target {
             taken.extend(children.iter().map(|e| e.name.to_lowercase()));
@@ -168,7 +249,7 @@ pub fn history(drive: &dyn Drive, stop: &AtomicBool, path: &Path, query: &str) -
             root: root.clone(),
             recovery: folder.id.clone(),
             target: target.to_owned(),
-            relative: path[depth + 1..].iter().map(|v| v.0.clone()).collect(),
+            relative: path[depth..].iter().map(|v| v.0.clone()).collect(),
             entries: archives,
         };
         return Cursor {
@@ -222,7 +303,9 @@ impl Cursor {
                 continue;
             };
             if !writable_name(&item.name)
-                || (item.dir && !drive.browse(&item.id, stop, end)?.is_empty())
+                || (item.dir
+                    && !archive.name.starts_with("tree-")
+                    && !drive.browse(&item.id, stop, end)?.is_empty())
             {
                 continue;
             }
@@ -435,6 +518,8 @@ pub fn restore(
     if drive.browse(&archive.id, stop, end)?.as_slice() != std::slice::from_ref(&backup.item) {
         return Err(Error::Changed);
     }
-    cloud.require_empty_directory(&backup.item)?;
+    if !archive.name.starts_with("tree-") {
+        cloud.require_empty_directory(&backup.item)?;
+    }
     cloud.transfer(&archive.id, &backup.item, target, &backup.target_name)
 }

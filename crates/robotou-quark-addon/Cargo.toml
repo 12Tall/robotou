@@ -1,0 +1,19 @@
+[package]
+name = "robotou-quark-addon"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+robotou-addon-api = { path = "../robotou-addon-api" }
+keyring.workspace = true
+zeroize = "1"
+serde_json.workspace = true
+ureq.workspace = true
+url.workspace = true
+sha2.workspace = true
+sha1 = "0.10"
+md-5 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+[dev-dependencies]
+tempfile.workspace = true

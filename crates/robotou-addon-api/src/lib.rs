@@ -226,6 +226,8 @@ pub struct KeyContribution {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandTarget {
+    /// A host-owned picker backed by a bundled add-on, without a persistent pane.
+    Overlay,
     Launcher {
         launcher: LauncherId,
         web_first: bool,

@@ -1,6 +1,6 @@
 //! Mount protocol. The helper receives metadata and requests operations by
 //! inode. It cannot supply a cloud ID, local path, or command to the client.
-use super::{drive, App, Cli, Drive, Entry, Error, Result, Staged, Target};
+use super::{drive, App, Drive, Entry, Error, Result, Staged, Target};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -99,16 +99,23 @@ impl Mount {
             .name("quark-mount".into())
             .spawn(move || {
                 let run = || {
-                    let cli = Cli::discover()?;
+                    let client = drive::connect()?;
                     let mut child = cmd
                         .stdin(Stdio::piped())
                         .stdout(Stdio::piped())
                         .stderr(Stdio::null())
                         .spawn()
                         .map_err(|_| Error::Mount)?;
-                    let result = serve(&mut child, &cli, item, &cancel, writable, |event| {
-                        let _ = tx.try_send(Ok(event));
-                    });
+                    let result = serve(
+                        &mut child,
+                        client.as_ref(),
+                        item,
+                        &cancel,
+                        writable,
+                        |event| {
+                            let _ = tx.try_send(Ok(event));
+                        },
+                    );
                     // Dropping stdin tells both local and SSH helpers to unmount.
                     let until = Instant::now() + Duration::from_secs(3);
                     while child.try_wait().ok().flatten().is_none() && Instant::now() < until {

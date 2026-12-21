@@ -63,8 +63,15 @@ SQLite 已内置；从源码构建除 Rust 外还需要 C 工具链。
 
 ## 夸克网盘
 
-先在运行 robotou 的客户端安装 Node.js 和[夸克官方 Skill](https://www.quark.cn/documents/help/quark-drive-skill)。
-本功能按 1.0.20 的命令格式接入，要求支持 `browse --all` 和 `download`。
+「设置 → 附加组件」中的夸克网盘默认启用。也可用 `[addons.quark]` 下的 `enabled = false` 关闭。先卸载挂载再停用。
+
+**原生 Rust 连接（实验性）** 无需 Node.js 或 Skill，需要已获夸克开放平台授权的应用。尚未完成真实账户联调。
+
+1. 将应用回调地址设为 `http://127.0.0.1:43867/quark/callback`，在客户端设置环境变量 `ROBOTOU_QUARK_CLIENT_ID` 为应用 ID。
+2. 在系统密钥环中，使用服务名 `robotou-quark`，分别给账户 `<应用ID>:sign` 和 `<应用ID>:secret` 保存自己的签名密钥和 OAuth 应用密钥。
+3. 按 **Ctrl+L** 登录。访问令牌保存在同一服务的 `<应用ID>:access` 中，过期后重新登录。不要把密钥写进项目配置。
+
+**兼容模式** 仅在未设置应用 ID 时查找已安装的 [官方 Skill](https://www.quark.cn/documents/help/quark-drive-skill) 1.0.20 和 Node.js。
 
 robotou 会在用户主目录下的 `.codex/skills`、`.agents/skills`、`.openclaw/skills`、`.claude/skills` 查找
 `quarkclouddrive/scripts/quark-drive.cjs`。安装在其他位置时，在启动前指定可信脚本的绝对路径。
@@ -82,7 +89,12 @@ $env:ROBOTOU_QUARK_CLI = "$HOME\.codex\skills\quarkclouddrive\scripts\quark-driv
 3. 输入名称筛选，按 **Enter** 打开目录，按 **Backspace** 删除筛选字符或返回上层。按 **F5** 刷新。
 4. 选中文件或整个文件夹后按 **Ctrl+S**，核对主机和目录，按 **Enter** 复制。遇到同名文件会询问，按 **Esc** 可取消。
 
-复制操作会在客户端暂存文件，传输结束后清理临时副本。登录信息和目录清单由客户端的官方 Skill 管理。
+复制操作会在客户端暂存文件，传输结束后清理临时副本。网盘授权仅保留在客户端。
+
+### 在网盘中删除
+
+卸载挂载后，选中一项按 **Delete**，或右击该行。核对名称，默认选中「取消」。按 **↓** 再按 **Enter** 确认，或按 **Esc** 返回。
+文件夹及其全部内容会一起移入 `Robotou-Recovery`，仍占用网盘空间。回到删除时所在目录（包括根目录），按 **Ctrl+R** 恢复。
 
 ### 在 Linux 上挂载
 
@@ -121,7 +133,7 @@ $env:ROBOTOU_QUARK_CLI = "$HOME\.codex\skills\quarkclouddrive\scripts\quark-driv
 目录改名后仍可识别。旧备份、原目录被删除或移到其他父目录时，可先进入想要存放文件的文件夹，再按 **Ctrl+R** 恢复到当前目录。
 同名时会保留现有文件，例如把备份恢复成 `报告 (restored).md`。确认前若目标名被占用，请刷新后重试。
 
-恢复列表从当前目录逐级向上查找最近的 `Robotou-Recovery`，按本地时间从新到旧显示文件和空目录。
+恢复列表从当前目录逐级向上查找最近的 `Robotou-Recovery`，按本地时间从新到旧显示文件及文件夹。
 列表会跳过空记录。页数旁的 `+` 表示还有更早的记录。筛选先查已加载的备份，选「搜索更早的备份」按 **Enter** 可继续查找。
 按 **Esc** 取消加载或清空筛选，按 **F5** 保留筛选并重新查找最新记录。恢复会把文件从备份目录移到你选的目录。
 

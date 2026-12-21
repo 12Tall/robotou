@@ -1,4 +1,4 @@
-//! Quark Drive browser and recovery. The CLI runs only on the client. Local and SSH
+//! Quark Drive browser and recovery. The backend runs only on the client. Local and SSH
 //! copies use the Files pane's existing transfer and collision handling.
 mod drive;
 mod history;
@@ -7,7 +7,7 @@ use mount::recovery;
 pub(crate) mod mount;
 
 use crate::{app::App, modes::Mode};
-use drive::{Cli, Drive, Staged};
+use drive::{Drive, Staged};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use robotou_core::{i18n::tr, workspace_fs::RelPath};
 use robotou_files::FilesPane;
@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Error {
     Missing,
+    Credentials,
+    SignIn,
     Protocol,
     Command,
     Limit,
@@ -35,18 +37,19 @@ enum Error {
     Write,
     RecoveryFolder,
     Mounted,
+    DeleteMounted,
 }
 
 impl Error {
     fn text(self) -> &'static str {
         match self {
-            Self::Missing => tr("Install Quark Drive Skill 1.0.20 and Node.js"),
+            Self::Missing => tr("Configure Quark Drive before connecting."),
+            Self::Credentials => tr("Check your Quark application ID and system keyring."),
+            Self::SignIn => tr("Press Ctrl+L to authorize Quark Drive in your browser."),
             Self::Command => {
                 tr("Quark command failed. Check the connection or sign in with Ctrl+L.")
             }
-            Self::Protocol => {
-                tr("Incomplete Quark response. Check the Skill version and retry with F5.")
-            }
+            Self::Protocol => tr("Incomplete Quark response. Refresh with F5."),
             Self::Limit => tr("Quark limit exceeded. Select a smaller folder or file."),
             Self::Local => tr("Cannot prepare local files. Check permissions and free space."),
             Self::Changed => {
@@ -54,6 +57,7 @@ impl Error {
             }
             Self::Interrupted => tr("Quark operation cancelled or timed out."),
             Self::RecoveryFolder => tr("Open a destination folder outside Robotou-Recovery first."),
+            Self::DeleteMounted => tr("Unmount Quark Drive before deleting items."),
             Self::Mounted => tr("Unmount Quark Drive before restoring items."),
             Self::Write => tr("Quark write failed. Check cloud and recovery copies."),
             Self::Folder => tr("Select a folder to mount."),
@@ -166,6 +170,7 @@ fn folder_path(folder: &Folder) -> String {
 
 enum Task {
     List(Folder),
+    Delete(Folder, Entry),
     History(Folder, String),
     More(recovery::Cursor, String),
     Preview(Folder, Box<recovery::Backup>),
@@ -175,6 +180,7 @@ enum Task {
 }
 enum Response {
     Listed(Folder, Vec<Entry>),
+    Deleted(Entry),
     History(recovery::Page),
     More(recovery::Page),
     Preview(Option<Box<recovery::Original>>),
@@ -205,6 +211,7 @@ pub(crate) struct Picker {
     error: Option<Error>,
     confirm: Option<(Entry, Target)>,
     mounting: bool,
+    deleting: Option<(Entry, usize)>,
     history: Option<History>,
     attached: Option<(String, bool, bool)>,
     worker: Option<Worker>,
@@ -238,12 +245,14 @@ impl Picker {
         let (tx, rx) = mpsc::channel();
         let restore_count = match &task {
             Task::Restore(_, backups) => backups.len(),
+            Task::Delete(..) => 1,
             _ => 0,
         };
         let title = match &task {
             Task::History(..) | Task::More(..) => tr("Finding Quark backups…"),
             Task::Preview(..) => tr("Finding the original Quark folder…"),
             Task::Restore(..) => tr("Restoring in Quark Drive…"),
+            Task::Delete(..) => tr("Moving to Robotou-Recovery…"),
             Task::Login => tr("Complete Quark sign-in in your browser"),
             Task::List(_) => tr("Loading Quark Drive…"),
             Task::Copy(..) => tr("Downloading from Quark Drive…"),
@@ -255,37 +264,37 @@ impl Picker {
             .name("quark-drive".into())
             .spawn(move || {
                 let work = || {
-                    let cli = Cli::discover()?;
+                    let mut client = drive::connect()?;
+                    let cli = client.as_mut();
                     let folder = match task {
                         Task::Login => {
                             cli.login(&stop)?;
                             Vec::new()
                         }
                         Task::List(folder) => folder,
+                        Task::Delete(folder, item) => {
+                            recovery::remove(cli, &stop, &folder, &item)?;
+                            return Ok(Response::Deleted(item));
+                        }
                         Task::More(cursor, query) => {
                             return cursor
-                                .read(
-                                    &cli,
-                                    &stop,
-                                    &query,
-                                    Instant::now() + Duration::from_secs(90),
-                                )
+                                .read(cli, &stop, &query, Instant::now() + Duration::from_secs(90))
                                 .map(Response::More);
                         }
                         Task::History(folder, query) => {
-                            return recovery::history(&cli, &stop, &folder, &query)
+                            return recovery::history(cli, &stop, &folder, &query)
                                 .map(Response::History)
                         }
                         Task::Preview(folder, backup) => {
-                            return recovery::original(&cli, &stop, &folder, *backup)
+                            return recovery::original(cli, &stop, &folder, *backup)
                                 .map(Response::Preview)
                         }
                         Task::Restore(folder, backups) => {
-                            return recovery::restore_selection(&cli, &stop, &folder, &backups)
+                            return recovery::restore_selection(cli, &stop, &folder, &backups)
                                 .map(|outcome| Response::Restored(folder, outcome))
                         }
                         Task::Copy(entry, target) => {
-                            return Ok(Response::Ready(drive::stage(&cli, entry, &stop)?, target))
+                            return Ok(Response::Ready(drive::stage(cli, entry, &stop)?, target))
                         }
                     };
                     let id = folder.last().map_or("0", |v| v.0.as_str());
@@ -322,6 +331,7 @@ impl Picker {
     pub fn paste(&mut self, text: &str) {
         if self.attached.is_some()
             || self.worker.is_some()
+            || self.deleting.is_some()
             || self.confirm.is_some()
             || self.error.is_some()
         {
@@ -337,6 +347,9 @@ impl Picker {
     pub fn header(&self) -> String {
         if let Some((label, _, _)) = &self.attached {
             return label.clone();
+        }
+        if let Some((item, _)) = &self.deleting {
+            return item.name.clone();
         }
         if let Some((item, _)) = &self.confirm {
             return item.name.clone();
@@ -365,11 +378,23 @@ impl Picker {
             }
             return vec![worker.title.to_owned()];
         }
+        if let Some((entry, _)) = &self.deleting {
+            return vec![
+                tr("Cancel").into(),
+                if entry.dir {
+                    tr("Delete folder and all contents")
+                } else {
+                    tr("Delete file")
+                }
+                .into(),
+                tr("Move to Robotou-Recovery").into(),
+            ];
+        }
         if self.error == Some(Error::Missing) {
             return vec![
                 Error::Missing.text().into(),
-                tr("For a custom path, set ROBOTOU_QUARK_CLI to").into(),
-                tr("the full path of scripts/quark-drive.cjs and restart.").into(),
+                tr("Native access requires ROBOTOU_QUARK_CLIENT_ID.").into(),
+                tr("See Quark Drive setup in the usage guide.").into(),
             ];
         }
         if let Some(err) = self.error {
@@ -419,7 +444,7 @@ impl Picker {
                 _ => vec![("Esc", "stop after current")],
             };
         }
-        if self.confirm.is_some() {
+        if self.confirm.is_some() || self.deleting.is_some() {
             return vec![("Enter", "confirm"), ("Esc", "cancel")];
         }
         if self.error == Some(Error::Missing) {
@@ -437,6 +462,7 @@ impl Picker {
         }
         vec![
             ("Enter", "open / copy"),
+            ("Delete", "Move to Robotou-Recovery"),
             ("Ctrl+R", "Quark recovery"),
             ("Ctrl+S", "copy selection"),
             ("F6", "mount folder"),
@@ -466,7 +492,9 @@ impl Picker {
             if let Some(history) = &mut self.history {
                 return history.choose(at);
             }
-            let len = if self.confirm.is_some() {
+            let len = if self.deleting.is_some() {
+                2
+            } else if self.confirm.is_some() {
                 if self.mounting {
                     3
                 } else {
@@ -477,6 +505,20 @@ impl Picker {
             };
             self.selected = at.min(len.saturating_sub(1));
         }
+    }
+
+    pub(crate) fn can_delete(&self, index: usize) -> bool {
+        self.worker.is_none()
+            && self.attached.is_none()
+            && self.history.is_none()
+            && self.confirm.is_none()
+            && self.deleting.is_none()
+            && self.error.is_none()
+            && index < self.matches.len()
+    }
+
+    pub(crate) fn confirming_delete(&self) -> bool {
+        self.deleting.is_some()
     }
 
     fn key(&mut self, key: KeyEvent, app: &mut App) -> bool {
@@ -499,6 +541,26 @@ impl Picker {
                     self.start(Task::List(Vec::new()));
                 }
                 KeyCode::Esc => return true,
+                _ => (),
+            }
+            return false;
+        }
+        if self.deleting.is_some() {
+            match key.code {
+                KeyCode::Up | KeyCode::Home => self.choose(0),
+                KeyCode::Down | KeyCode::End => self.choose(1),
+                KeyCode::Enter | KeyCode::Esc if once => {
+                    let (entry, previous) = self.deleting.take().unwrap();
+                    let confirm = key.code == KeyCode::Enter && self.selected == 1;
+                    self.selected = previous;
+                    if confirm {
+                        if app.quark_mount.is_some() {
+                            self.error = Some(Error::DeleteMounted);
+                        } else {
+                            self.start(Task::Delete(self.folder.clone(), entry));
+                        }
+                    }
+                }
                 _ => (),
             }
             return false;
@@ -603,6 +665,19 @@ impl Picker {
                     self.selected = 0;
                 }
                 _ if self.confirm.is_some() => (),
+                KeyCode::Delete
+                    if once && key.modifiers.is_empty() && self.can_delete(self.selected) =>
+                {
+                    let entry = &self.entries[self.matches[self.selected]];
+                    if app.quark_mount.is_some() {
+                        self.error = Some(Error::DeleteMounted);
+                    } else if !recovery::deletable(&self.folder, entry) {
+                        self.error = Some(Error::RecoveryFolder);
+                    } else {
+                        self.deleting = Some((entry.clone(), self.selected));
+                        self.selected = 0;
+                    }
+                }
                 KeyCode::Backspace if !self.query.is_empty() => {
                     self.query.pop();
                     self.filter()
@@ -774,6 +849,13 @@ impl App {
                     state.filter();
                 }
                 self.notify(message);
+            }
+            Ok(Response::Deleted(item)) => {
+                let cursor = state.selected;
+                state.entries.retain(|v| v.id != item.id);
+                state.filter();
+                state.choose(cursor);
+                self.notify(tr("Moved to Robotou-Recovery. Press Ctrl+R to restore."));
             }
             Ok(Response::Listed(folder, entries)) => {
                 state.folder = folder;

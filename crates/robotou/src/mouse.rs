@@ -182,8 +182,33 @@ impl App {
                         });
                     }
                 }
+                MouseEventKind::Down(MouseButton::Right) if matches!(self.mode, Mode::Quark(_)) => {
+                    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+                    if let Mode::Quark(state) = &mut self.mode {
+                        if let Some(i) = ui::popup_row_at(
+                            ui::popup_area(self.screen),
+                            state.cursor(),
+                            state.rows().len(),
+                            ev.column,
+                            ev.row,
+                        )
+                        .filter(|&i| state.can_delete(i))
+                        {
+                            state.choose(i);
+                            self.handle_quark_key(KeyEvent::new(
+                                KeyCode::Delete,
+                                KeyModifiers::NONE,
+                            ));
+                        }
+                    }
+                }
                 MouseEventKind::Down(MouseButton::Left) if self.overlay_bar_down(ev) => {}
-                MouseEventKind::Down(MouseButton::Left) => self.click_in_overlay(ev),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if matches!(self.mode, Mode::Quark(_)) {
+                        self.register_click(ev.column, ev.row, now);
+                    }
+                    self.click_in_overlay(ev)
+                }
                 MouseEventKind::Drag(MouseButton::Left) => self.overlay_bar_drag(ev.row),
                 MouseEventKind::Up(MouseButton::Left) => self.overlay_scrollbar_drag = None,
                 _ => {}
@@ -772,7 +797,8 @@ impl App {
             Mode::Quark(state) if state.restoring() => self.mode = Mode::Quark(state),
             Mode::Quark(mut state) if contains(area, ev.column, ev.row) => {
                 let index =
-                    ui::popup_row_at(area, state.cursor(), state.rows().len(), ev.column, ev.row);
+                    ui::popup_row_at(area, state.cursor(), state.rows().len(), ev.column, ev.row)
+                        .filter(|&i| !state.confirming_delete() || (i < 2 && self.clicks <= 1));
                 if let Some(i) = index {
                     state.choose(i);
                 }

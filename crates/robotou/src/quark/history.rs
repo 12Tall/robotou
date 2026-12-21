@@ -297,8 +297,6 @@ impl Picker {
     pub(super) fn load_history(&mut self, app: &App) {
         if app.quark_mount.is_some() {
             self.error = Some(Error::Mounted);
-        } else if self.folder.is_empty() {
-            self.error = Some(Error::RecoveryFolder);
         } else {
             let query = self.history.as_ref().map_or("", History::query).to_owned();
             self.start(Task::History(self.folder.clone(), query));

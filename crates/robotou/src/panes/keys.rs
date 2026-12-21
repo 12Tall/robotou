@@ -70,6 +70,14 @@ pub(crate) fn common_lines() -> Vec<String> {
                 ("Shift+Enter", tr("Add another task or event")),
             ][..],
         ),
+        (
+            tr("Quark Drive"),
+            &[
+                (tr("Delete / Right-click"), tr("Move to Robotou-Recovery")),
+                ("Ctrl+R", tr("Quark recovery")),
+                ("Ctrl+L", tr("Quark sign-in")),
+            ][..],
+        ),
     ] {
         if !lines.is_empty() {
             lines.push(String::new());

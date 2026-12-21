@@ -16,6 +16,7 @@ pub fn registry() -> &'static Mutex<Registry> {
 fn bundled_registry() -> Registry {
     let mut registry = Registry::default();
     crate::personal::register::<crate::todo::Tasks>(&mut registry);
+    robotou_quark_addon::register(&mut registry).expect("Quark is registered once");
     robotou_otp_addon::register(&mut registry).expect("OTP is registered once");
     #[cfg(feature = "mail")]
     robotou_mail_addon::register(&mut registry).expect("Mail is registered once");
@@ -246,6 +247,10 @@ pub fn compatibility_command_specs() -> Vec<robotou_core::CommandSpec> {
     ]
 }
 
+pub(crate) fn command_visible(id: &str) -> bool {
+    id != "drive.quark" || is_enabled("quark")
+}
+
 pub fn command(id: &str) -> Option<(AddonId, CommandDescriptor)> {
     registry()
         .lock()
@@ -326,10 +331,10 @@ pub fn descriptors() -> Vec<robotou_addon_api::AddonDescriptor> {
         .unwrap_or_default()
 }
 
-/// OTP was always available before it became a bundled add-on. Preserve that default
+/// OTP and Quark were available before they became bundled add-ons. Preserve that default
 /// without probing a vault on disk, especially when the profile explicitly opts out.
 pub fn default_enabled(id: &str) -> bool {
-    id == "otp"
+    matches!(id, "otp" | "quark")
 }
 
 /// Apply enables. Live OTP revocation needs the owning App to drop its pane first.
