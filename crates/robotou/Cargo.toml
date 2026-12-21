@@ -14,6 +14,8 @@ name = "robotou"
 path = "src/main.rs"
 
 [dependencies]
+crossterm = { version = "0.29", default-features = false, features = ["serde"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 base64 = "0.22"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
@@ -82,9 +84,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
 crypto_secretstream = "0.2"
-rand_core = { version = "0.6", features = ["getrandom"] }
 ratatui = { workspace = true, features = ["unstable-backend-writer"] }
-crossterm = { version = "0.29", default-features = false, features = ["serde"] }
 
 [dev-dependencies]
 rqrr = { version = "0.11", default-features = false }

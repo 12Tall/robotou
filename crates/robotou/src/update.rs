@@ -32,6 +32,10 @@ pub fn target() -> Option<&'static str> {
         Some("x86_64-unknown-linux-gnu")
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         Some("aarch64-unknown-linux-musl")
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Some("x86_64-apple-darwin")
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("aarch64-apple-darwin")
     } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         Some("x86_64-pc-windows-msvc")
     } else {
@@ -902,6 +906,13 @@ pub fn check_in_background(settings: UpdateSettings) -> Option<std::sync::mpsc::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_mac_update_matches_the_release_archive() {
+        let arch = std::env::consts::ARCH;
+        assert_eq!(target().unwrap(), format!("{arch}-apple-darwin"));
+    }
 
     /// The Windows build is read from its zip here, whatever tar this machine has.
     #[test]

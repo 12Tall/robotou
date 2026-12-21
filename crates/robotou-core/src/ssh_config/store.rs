@@ -9,7 +9,7 @@
 //! POSIX access ACL are not copied, so a replacement receives filesystem defaults (for example the
 //! directory's default SELinux label).
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod unix;
 #[cfg(windows)]
 mod windows;
@@ -89,7 +89,7 @@ where
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn platform_save<F>(prepared: PreparedChange, admission: F) -> Result<SaveOutcome, ConfigError>
 where
     F: FnOnce() -> Result<(), ConfigError>,
@@ -105,7 +105,7 @@ where
     windows::save(prepared, admission)
 }
 
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(any(target_os = "linux", windows)))]
 fn platform_save<F>(_prepared: PreparedChange, _admission: F) -> Result<SaveOutcome, ConfigError>
 where
     F: FnOnce() -> Result<(), ConfigError>,

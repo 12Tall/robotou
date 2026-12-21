@@ -2689,7 +2689,10 @@ fn client_metrics_returns_live_host_telemetry_and_rtt() {
         .metrics()
         .unwrap()
         .expect("server advertises metrics");
-    assert!(first_rtt < Duration::from_secs(5), "rtt={first_rtt:?}");
+    assert!(
+        first_rtt < Duration::from_secs(5),
+        "rtt={first_rtt:?}, metrics={first:?}"
+    );
 
     std::thread::sleep(Duration::from_millis(120));
 
@@ -2697,7 +2700,10 @@ fn client_metrics_returns_live_host_telemetry_and_rtt() {
         .metrics()
         .unwrap()
         .expect("server advertises metrics");
-    assert!(second_rtt < Duration::from_secs(5), "rtt={second_rtt:?}");
+    assert!(
+        second_rtt < Duration::from_secs(5),
+        "rtt={second_rtt:?}, metrics={second:?}"
+    );
 
     #[cfg(any(target_os = "linux", windows))]
     {

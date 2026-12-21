@@ -133,7 +133,7 @@ ROBOTOU_TEST_SFTP_SERVER=/usr/lib/openssh/sftp-server \
 
 ## Install and update
 
-Linux (x86_64, arm64), into `~/.local/bin`, put on PATH by a line in your
+Linux (x86_64, arm64) and macOS (Intel, Apple Silicon), into `~/.local/bin`, put on PATH by a line in your
 shell's startup file (`~/.zshrc`, `~/.bashrc`, fish's `conf.d`, else `~/.profile`):
 
 ```sh
@@ -194,7 +194,7 @@ start. The first start after an update shows once what changed since the build t
 ## Releases
 
 The [latest stable release](https://github.com/12Tall/robotou/releases/latest) includes Linux (x86_64),
-Windows (x86_64) and static Linux builds (x86_64 and aarch64). For example:
+macOS (Intel and Apple Silicon), Windows (x86_64) and static Linux builds (x86_64 and aarch64). For example:
 
 ```sh
 curl -L https://github.com/12Tall/robotou/releases/latest/download/robotou-x86_64-unknown-linux-gnu.tar.gz | tar xz

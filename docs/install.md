@@ -8,11 +8,13 @@ This guide covers:
 
 ## Install
 
-Linux (x86_64, arm64), into `~/.local/bin`:
+Linux (x86_64, arm64) and macOS (Intel or Apple Silicon), into `~/.local/bin`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/12Tall/robotou/main/install.sh | sh
 ```
+
+The macOS releases are ad hoc signed terminal binaries without Apple notarization. Run the installer from a native terminal so it selects the matching architecture.
 
 Windows (x86_64, PowerShell), into `%LOCALAPPDATA%\Programs\robotou`:
 
@@ -70,10 +72,12 @@ From the [latest stable release](https://github.com/12Tall/robotou/releases/late
   | Linux x86_64 | `robotou-x86_64-unknown-linux-gnu.tar.gz` |
   | Linux x86_64, any distribution | `robotou-x86_64-unknown-linux-musl.tar.gz` |
   | Linux arm64 | `robotou-aarch64-unknown-linux-musl.tar.gz` |
+  | macOS Intel | `robotou-x86_64-apple-darwin.tar.gz` |
+  | macOS Apple Silicon | `robotou-aarch64-apple-darwin.tar.gz` |
   | Windows x86_64 | `robotou-x86_64-pc-windows-msvc.zip` |
 
 - `SHA256SUMS`;
-- `install.sh` (Linux) or `install.ps1` (Windows).
+- `install.sh` (Linux or macOS) or `install.ps1` (Windows).
 
 Keep the three files together in one folder, then run:
 

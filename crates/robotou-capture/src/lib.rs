@@ -1,7 +1,11 @@
 //! One-shot region capture for trusted local UI callers. No workspace, remote,
 //! clipboard, plugin RPC, OCR or vault dependencies. Dropping a request cancels it.
 
-use std::io::{Cursor, Read};
+#[cfg(any(target_os = "linux", windows, test))]
+use std::io::Cursor;
+#[cfg(any(target_os = "linux", windows))]
+use std::io::Read;
+#[cfg(any(target_os = "linux", windows))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -16,6 +20,7 @@ mod linux;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(any(target_os = "linux", windows, test))]
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -41,6 +46,7 @@ impl Image {
         &self.pixels
     }
 
+    #[cfg(any(target_os = "linux", windows, test))]
     fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let mut decoder = png::Decoder::new(Cursor::new(bytes));
         decoder.set_limits(png::Limits { bytes: MAX_BYTES });
