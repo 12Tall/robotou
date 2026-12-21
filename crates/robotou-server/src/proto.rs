@@ -75,6 +75,7 @@ pub const CAN: &[&str] = &[
     CAN_SCOPED_FILES,
     crate::pixels::CAP,
     crate::pixels::PAN_CAP,
+    crate::pixels::SCALED_PAN_CAP,
     CAN_COLLAB,
     CAN_COLLAB_RECEIPTS,
 ];

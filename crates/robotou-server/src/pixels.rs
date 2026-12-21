@@ -7,6 +7,7 @@ use std::io::{self, Cursor, Read};
 
 pub const CAP: &str = "image-preview-v1";
 pub const PAN_CAP: &str = "image-pan-v1";
+pub const SCALED_PAN_CAP: &str = "image-pan-scaled-v1";
 pub const MAX_SOURCE: u64 = 64 << 20;
 pub const MAX_WIRE: u64 = 40 << 20;
 const TILE: u32 = 512;
@@ -129,6 +130,66 @@ impl View {
     }
 }
 
+impl Shape {
+    // Anchor sampling to the image, not the moving viewport. At the far edge
+    // align the final output pixel even if the crop rounded up a source pixel.
+    fn grid_origin(self) -> (u32, u32) {
+        let scaled = |v: u32| (v * self.scale + 500) / 1000;
+        let axis = |start, count, total, size| {
+            let last = scaled(total).saturating_sub(size);
+            if start + count == total {
+                last
+            } else {
+                scaled(start).min(last)
+            }
+        };
+        (
+            axis(self.origin.0, self.crop.0, self.source.0, self.size.0),
+            axis(self.origin.1, self.crop.1, self.source.1, self.size.1),
+        )
+    }
+
+    /// Map a displayed pixel to the underlying image, including fractional zoom.
+    pub fn source_pixel(self, x: u32, y: u32) -> (u32, u32) {
+        let (ox, oy) = self.grid_origin();
+        let axis = |p: u32, length: u32| ((p * 1000 + 500) / self.scale).min(length - 1);
+        (axis(ox + x, self.source.0), axis(oy + y, self.source.1))
+    }
+
+    fn scaled(self, source: &RgbImage) -> RgbImage {
+        let (ox, oy) = self.grid_origin();
+        let (w, h) = self.size;
+        let z = self.scale;
+        if z > 1000 {
+            let axis = |p: u32, length: u32| ((p * 1000 + 500) / z).min(length - 1);
+            return RgbImage::from_fn(w, h, |x, y| {
+                source[(axis(x + ox, source.width()), axis(y + oy, source.height()))]
+            });
+        }
+        // Area average with integer weights. A source pixel spans z units,
+        // an output pixel spans 1000. Even the largest sum fits in u32.
+        let span = |p: u32, total: u32| {
+            let start = p * 1000;
+            let end = (start + 1000).min(total * z);
+            (start / z..end.div_ceil(z)).map(move |i| (i, end.min((i + 1) * z) - start.max(i * z)))
+        };
+        RgbImage::from_fn(w, h, |x, y| {
+            let mut sums = [0u32; 3];
+            let mut weight = 0;
+            for (j, dy) in span(y + oy, source.height()) {
+                for (i, dx) in span(x + ox, source.width()) {
+                    let area = dx * dy;
+                    weight += area;
+                    for (sum, c) in sums.iter_mut().zip(source[(i, j)].0) {
+                        *sum += u32::from(c) * area;
+                    }
+                }
+            }
+            image::Rgb(sums.map(|v| ((v + weight / 2) / weight) as u8))
+        })
+    }
+}
+
 pub struct Frame {
     pub shape: Shape,
     pub rgb: RgbImage,
@@ -138,7 +199,9 @@ pub fn render(source: &RgbImage, view: View) -> io::Result<Frame> {
     let (x, y) = shape.origin;
     let (w, h) = shape.crop;
     let crop = imageops::crop_imm(source, x, y, w, h);
-    let rgb = if shape.size == shape.crop {
+    let rgb = if view.zoom != 0 && view.zoom != 1000 {
+        shape.scaled(source)
+    } else if shape.size == shape.crop {
         crop.to_image()
     } else {
         // Shrink before the final interpolation to bound the intermediate buffers.
@@ -177,7 +240,7 @@ pub(crate) struct Opened {
     pub reused: bool,
 }
 
-/// A client may only reference its last complete, source-resolution viewport.
+/// A client may only reference its last complete viewport at the same manual zoom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Base {
     pub view: View,
@@ -200,7 +263,7 @@ pub(crate) fn overlap(
     version: FileVersion,
     source: (u32, u32),
 ) -> Option<Overlap> {
-    if base.version != version || base.view.zoom != 1000 || view.zoom != 1000 {
+    if base.version != version || base.view.zoom != view.zoom || view.zoom == 0 {
         return None;
     }
     let old = base.view.shape(source).ok()?;
@@ -210,8 +273,10 @@ pub(crate) fn overlap(
         let len = (a + wa).min(b + wb).checked_sub(start)?;
         (len != 0).then_some((start - a, start - b, len))
     };
-    let (sx, dx, w) = axis(old.origin.0, new.origin.0, old.size.0, new.size.0)?;
-    let (sy, dy, h) = axis(old.origin.1, new.origin.1, old.size.1, new.size.1)?;
+    let a = old.grid_origin();
+    let b = new.grid_origin();
+    let (sx, dx, w) = axis(a.0, b.0, old.size.0, new.size.0)?;
+    let (sy, dy, h) = axis(a.1, b.1, old.size.1, new.size.1)?;
     Some(Overlap {
         src: (sx, sy),
         dst: (dx, dy),
@@ -256,6 +321,19 @@ pub(crate) fn pack(frame: &Frame, shared: Option<Overlap>) -> io::Result<Vec<u8>
         }
     }
     Ok(bytes)
+}
+
+pub(crate) fn encode_frame(frame: &Frame, shared: Option<Overlap>) -> io::Result<(Vec<u8>, bool)> {
+    let delta = pack(frame, shared)?;
+    // On small, highly magnified views multiple PNG headers can cost more
+    // than a single tile. Bound the extra work to small frames.
+    if shared.is_some() && !delta.is_empty() && frame.rgb.len() <= 3 * 65536 {
+        let full = pack(frame, None)?;
+        if full.len() <= delta.len() {
+            return Ok((full, false));
+        }
+    }
+    Ok((delta, shared.is_some()))
 }
 
 pub(crate) fn unpack(
@@ -346,6 +424,53 @@ mod tests {
 #[cfg(test)]
 mod pan_tests {
     use super::*;
+    #[test]
+    fn terminal_image_fractional_pan_matches_full_render_at_edges_and_on_resize() {
+        let src = RgbImage::from_fn(371, 251, |x, y| {
+            image::Rgb([x as u8, y as u8, (x * y) as u8])
+        });
+        let version = FileVersion {
+            size: 42,
+            mtime: None,
+            hash: 13,
+        };
+        for zoom in [333, 666, 999, 1001, 1375, 1500, 2125, 16000] {
+            let view = View {
+                width: 103,
+                height: 71,
+                zoom,
+                center: Some((369, 249)),
+            };
+            let base = Base { view, version };
+            let old = Previous {
+                base,
+                rgb: render(&src, view).unwrap().rgb,
+            };
+            let shape = view.shape(src.dimensions()).unwrap();
+            let next = View {
+                width: 105,
+                height: 73,
+                center: Some((371 - shape.crop.0 / 2 - 3, 251 - shape.crop.1 / 2 - 2)),
+                ..view
+            };
+            let shared = overlap(base, next, version, src.dimensions()).unwrap();
+            let target = render(&src, next).unwrap();
+            let partial = pack(&target, Some(shared)).unwrap();
+            assert_eq!(
+                unpack(&partial, target.shape, Some((&old, shared)))
+                    .unwrap()
+                    .rgb,
+                target.rgb
+            );
+            let (wire, reused) = encode_frame(&target, Some(shared)).unwrap();
+            let full = pack(&target, None).unwrap();
+            assert_eq!(wire.len(), partial.len().min(full.len()));
+            assert_eq!(reused, partial.len() < full.len());
+            if zoom == 1375 {
+                assert!(reused);
+            }
+        }
+    }
     #[test]
     fn terminal_image_reuses_only_matching_original_pixels() {
         let src = RgbImage::from_fn(1600, 900, |x, y| {

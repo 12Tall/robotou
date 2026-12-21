@@ -89,7 +89,7 @@ fn load(
                         return Err(t!("Image changed. Press F5 to reload."));
                     }
                     *version = Some(v);
-                    *previous = (view.zoom == 1000 && !cancel()).then(|| pixels::Previous {
+                    *previous = (view.zoom != 0 && !cancel()).then(|| pixels::Previous {
                         base: pixels::Base {
                             view,
                             version: robotou_server::proto::FileVersion {

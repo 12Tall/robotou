@@ -1156,7 +1156,12 @@ impl Client {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let previous = previous.filter(|p| {
-            self.can(crate::pixels::PAN_CAP) && view.zoom == 1000 && p.base.view.zoom == 1000
+            p.base.view.zoom == view.zoom
+                && match view.zoom {
+                    0 => false,
+                    1000 => self.can(crate::pixels::PAN_CAP),
+                    _ => self.can(crate::pixels::SCALED_PAN_CAP),
+                }
         });
         let (channel, reply) = self.open(Op::ScopedImage {
             previous: previous.map(|p| p.base),

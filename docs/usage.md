@@ -971,7 +971,8 @@ pixel dimensions, the viewer uses text blocks without original-pixel mode. If au
 The viewer accepts up to 32 million pixels and 64 MiB of input. SSH previews are confined
 to the workspace. Hosts advertising `image-preview-v1` return the visible portion in tiles for
 files over 2 MiB. When both ends support `image-pan-v1`, panning at original size only
-transfers the newly exposed pixels. Older hosts with scoped file reads can send original files up to 16 MiB.
+transfers the newly exposed pixels. With `image-pan-scaled-v1` on both ends, this also works
+at a fixed manual zoom. Small views use a full frame if it compresses better. Older hosts with scoped file reads can send original files up to 16 MiB.
 Use the separate window for WebP and BMP or for another way to view full detail.
 
 In the files panel press Ctrl+Shift+F for **Find in files** or Alt+Shift+R for **Replace in files**. Both are

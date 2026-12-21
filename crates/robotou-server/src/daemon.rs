@@ -1845,6 +1845,7 @@ fn welcome(server: &Server, conn: &Conn) -> bool {
                         crate::proto::CAN_SCOPED_FILES
                             | crate::pixels::CAP
                             | crate::pixels::PAN_CAP
+                            | crate::pixels::SCALED_PAN_CAP
                             | crate::proto::CAN_COLLAB
                             | crate::proto::CAN_COLLAB_RECEIPTS
                     ) || crate::scoped_files::supported()
@@ -2332,12 +2333,8 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                     let shared = previous.and_then(|base| {
                         crate::pixels::overlap(base, view, version, frame.shape.source)
                     });
-                    Ok((
-                        crate::pixels::pack(&frame, shared)?,
-                        frame.shape.source,
-                        version,
-                        shared.is_some(),
-                    ))
+                    let (wire, reused) = crate::pixels::encode_frame(&frame, shared)?;
+                    Ok((wire, frame.shape.source, version, reused))
                 })();
                 conn.image_busy.store(false, Ordering::Release);
                 match result {

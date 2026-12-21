@@ -3485,6 +3485,26 @@ fn terminal_image_tiles_use_scoped_reads_and_versioned_binary_channels() {
         assert_eq!(frame.rgb[(x, y)], image[(450 + x, 120 + y)]);
     }
     assert!(client.can(pixels::PAN_CAP));
+    assert!(client.can(pixels::SCALED_PAN_CAP));
+    let scaled = View { zoom: 1375, ..view };
+    let (prior, _) = client
+        .scoped_image(&root, "test.png", scaled, &|| false)
+        .unwrap();
+    let previous = pixels::Previous {
+        base: pixels::Base {
+            view: scaled,
+            version,
+        },
+        rgb: prior.rgb,
+    };
+    let moved = View {
+        center: Some((713, 371)),
+        ..scaled
+    };
+    let (after, _) = client
+        .scoped_image_after(&root, "test.png", moved, Some(&previous), &|| false)
+        .unwrap();
+    assert_eq!(after.rgb, pixels::render(&image, moved).unwrap().rgb);
     let base = pixels::Previous {
         base: pixels::Base { view, version },
         rgb: frame.rgb,
