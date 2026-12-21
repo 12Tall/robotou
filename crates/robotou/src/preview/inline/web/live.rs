@@ -153,8 +153,19 @@ impl Browser {
                 budget,
             )?;
         } else {
-            // The initial tab may not exist yet when DevToolsActivePort appears.
-            let page = browser.call("Target.createTarget", json!({"url":"about:blank"}), budget)?;
+            // A full Chrome build can stall on the first navigation in the
+            // default profile. Keep this preview in its own disposable context.
+            let context = browser.call(
+                "Target.createBrowserContext",
+                json!({"disposeOnDetach": true}),
+                budget,
+            )?;
+            let context_id = context["browserContextId"].as_str().ok_or(())?;
+            let page = browser.call(
+                "Target.createTarget",
+                json!({"url": "about:blank", "browserContextId": context_id}),
+                budget,
+            )?;
             let attached = browser.call(
                 "Target.attachToTarget",
                 json!({"targetId":page["targetId"],"flatten":true}),
