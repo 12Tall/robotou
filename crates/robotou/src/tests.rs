@@ -2403,7 +2403,33 @@ fn presses_further_apart_than_400_ms_are_not_a_double_click() {
     assert_eq!(app.ws.docks.left_width, 40);
 }
 
-// The LSP manager draws an app overlay, so its bar is outside scrollbars_drawn.
+// Both pickers use app overlays, so their bars are outside scrollbars_drawn.
+fn check_device_picker_scrollbar() -> robotou_core::ScrollbarPart {
+    let mut app = App::new_default();
+    app.execute("sessions.serial", vec![]).unwrap();
+    screen_sized(&mut app, 48, 10);
+    let bar = app.overlay_scrollbar.expect("serial form overflows");
+    let part = robotou_core::ScrollbarPart::DevicePicker;
+    let region = robotou_core::ScrollbarRegion::new(part, app.overlay_scrollbar_content.get(), bar);
+    let left = MouseButton::Left;
+    app.handle_mouse(mouse(MouseEventKind::Down(left), bar.thumb.x, bar.thumb.y));
+    assert_eq!(
+        app.overlay_scrollbar_drag,
+        robotou_core::scrollbar::ScrollDrag::start(region, bar.thumb.y)
+    );
+    let end = bar.track.bottom() - 1;
+    app.handle_mouse(mouse(MouseEventKind::Drag(left), bar.track.x, end));
+    app.handle_mouse(mouse(MouseEventKind::Up(left), bar.track.x, end));
+    screen_sized(&mut app, 48, 10);
+    assert_eq!(
+        app.overlay_scrollbar.unwrap().position.first,
+        bar.position.last()
+    );
+    assert!(matches!(&app.mode,Mode::Devices(p) if p.selected+1==bar.position.total));
+    assert!(app.overlay_scrollbar_drag.is_none());
+    part
+}
+
 fn check_lsp_picker_scrollbar() -> robotou_core::ScrollbarPart {
     use robotou_core::scrollbar::ScrollDrag;
 
@@ -2999,7 +3025,10 @@ fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
     let mut covered: std::collections::HashSet<_> = cases
         .iter()
         .map(|(_, _, _, part)| *part)
-        .chain([check_lsp_picker_scrollbar()])
+        .chain([
+            check_lsp_picker_scrollbar(),
+            check_device_picker_scrollbar(),
+        ])
         .chain(excluded.iter().map(|(part, _)| *part))
         .collect();
     // Without the Mail add-on there is no Mail reader to exercise.

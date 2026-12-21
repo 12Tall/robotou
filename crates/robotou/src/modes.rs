@@ -26,6 +26,7 @@ pub enum Mode {
     /// The ports popup: the host's listening ports and the forwards.
     Ports(crate::ports::PortsState),
     Lsp(Box<crate::lsp::manage::Manager>),
+    Devices(Box<crate::device_sessions::Picker>),
     Quark(Box<crate::quark::Picker>),
     Usb(crate::usb::Picker),
     /// The right-click menu is open.
@@ -56,6 +57,7 @@ impl Mode {
             Mode::HostPicker(_) => "PICK HOST",
             Mode::Ports(_) => "PORTS",
             Mode::Lsp(_) => "LSP",
+            Mode::Devices(_) => "Telnet / Serial",
             Mode::Quark(_) => "Quark Drive",
             Mode::Usb(_) => "USB",
             Mode::Context(_) => "MENU",
@@ -161,6 +163,7 @@ impl Mode {
                 ]
             }
             Mode::Ports(_) => vec![("Enter", "forward / stop"), ("type", "8080:3000")],
+            Mode::Devices(state) => return state.keys(),
             Mode::Quark(state) => return state.keys(),
             Mode::Usb(state) if state.details => {
                 return vec![("F5", "refresh"), ("Esc", "back to the list")]

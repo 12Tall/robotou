@@ -13,6 +13,7 @@ mod confirm;
 mod context_menu;
 mod debug;
 mod desk;
+mod device_sessions;
 #[cfg(any(target_os = "linux", windows))]
 mod drafts;
 mod file_actions;

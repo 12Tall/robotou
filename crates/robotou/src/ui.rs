@@ -324,6 +324,14 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             &state.rows(),
             state.selected,
         ),
+        Mode::Devices(state) => render_popup(
+            frame,
+            area,
+            "Telnet / Serial",
+            &state.header(),
+            &state.rows(),
+            state.selected,
+        ),
         Mode::Quark(state) => render_popup(
             frame,
             area,

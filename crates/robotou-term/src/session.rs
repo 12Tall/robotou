@@ -23,6 +23,8 @@ use robotou_core::t;
 
 use crate::history::{WorkspaceHistory, WorkspaceIdentity};
 
+pub mod device;
+
 /// The program name that stands for a session on the host: `[robotou:host, <session>, <cwd>]`.
 pub const HOST_PROGRAM: &str = "robotou:host";
 
@@ -1954,6 +1956,7 @@ pub struct TermSession {
     /// Directory the session was started in.
     pub cwd: PathBuf,
     pty: Option<Pty>,
+    device: Option<device::Link>,
     #[cfg(test)]
     test_input: Option<std::sync::mpsc::Sender<LocalWrite>>,
     host: Option<OnHost>,
@@ -2166,6 +2169,7 @@ impl TermSession {
             name: name.to_string(),
             scroll_content: robotou_core::scrollbar::ScrollContent::new(),
             cwd: cwd.to_path_buf(),
+            device: None,
             pty: Some(Pty {
                 master: pair.master,
                 input,
@@ -2264,6 +2268,7 @@ impl TermSession {
             name: name.to_string(),
             scroll_content: robotou_core::scrollbar::ScrollContent::new(),
             cwd: cwd.to_path_buf(),
+            device: None,
             pty: None,
             #[cfg(test)]
             test_input: None,
@@ -2293,6 +2298,7 @@ impl TermSession {
             name: name.to_string(),
             scroll_content: robotou_core::scrollbar::ScrollContent::new(),
             cwd: cwd.to_path_buf(),
+            device: None,
             pty: None,
             #[cfg(test)]
             test_input: None,
@@ -2508,6 +2514,9 @@ impl TermSession {
         }
         self.suspend_assistance();
         self.size = size;
+        if let Some(link) = &self.device {
+            link.resize(size);
+        }
         if let Some(host) = &self.host {
             host.shared.resize(size);
             return;
@@ -2555,6 +2564,12 @@ impl TermSession {
         kind: UserInputKind,
         focused_normal_screen: bool,
     ) -> Result<(), String> {
+        if let Some(link) = &self.device {
+            if kind == UserInputKind::Programmatic {
+                return Err(t!("Shell commands cannot run in a device session."));
+            }
+            return link.send(bytes);
+        }
         let probe = {
             let mut state = probe_lock(&self.integration);
             state.set_focused(focused_normal_screen);
@@ -3042,6 +3057,7 @@ impl TermSession {
     /// Stops the child process (for a session on the host: stops showing it, and the host keeps
     /// it). Calling it again does nothing harmful.
     pub fn kill(&mut self) {
+        self.device.take();
         if let Some(host) = self.host.take() {
             host.shared.close(HostClose::Normal, None, None);
         }

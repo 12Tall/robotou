@@ -32,6 +32,17 @@ pub(crate) fn common_lines() -> Vec<String> {
     let mut lines = Vec::new();
     for (heading, group) in [
         (
+            tr("Telnet / Serial"),
+            &[
+                ("n", tr("Open connections from Sessions")),
+                ("Ctrl+S", tr("Save")),
+                ("Ctrl+Space", tr("Select serial port")),
+                ("F2", tr("Edit profile")),
+                ("Delete", tr("Delete profile")),
+                ("x", tr("Close terminal")),
+            ][..],
+        ),
+        (
             tr("Common list shortcuts where available"),
             &[
                 ("n", tr("new")),

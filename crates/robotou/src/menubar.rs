@@ -58,6 +58,7 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 ("Delete session…", "session.delete_prompt", Always),
                 ("Prune missing workspaces", "workspace.prune", Always),
                 ("Terminal sessions…", "sessions.open", Always),
+                ("Telnet / Serial", "sessions.devices", Always),
             ]);
             #[cfg(any(target_os = "linux", windows))]
             if app.has_pending_drafts() {

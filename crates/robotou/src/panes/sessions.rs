@@ -37,6 +37,12 @@ enum Item {
     Attached(AttachedRow),
 }
 
+fn device(row: &AttachedRow) -> bool {
+    row.restart
+        .as_deref()
+        .is_some_and(|id| id.starts_with("device\t"))
+}
+
 impl Item {
     /// What stays the same while the row changes, to keep the highlight on it.
     fn key(&self) -> String {
@@ -58,6 +64,7 @@ impl Item {
 /// What `x` asked to end, waiting for `y`.
 #[derive(Debug, Clone)]
 enum Confirm {
+    Device(String),
     Session(SessionRow),
     Job(JobRow),
     Many {
@@ -389,6 +396,8 @@ impl SessionsPane {
     fn answer(&mut self, confirm: Confirm, key: &KeyEvent, ctx: &mut Ctx) {
         let yes = key.code == KeyCode::Char('y') && key.modifiers == KeyModifiers::NONE;
         match (confirm, yes) {
+            (Confirm::Device(name), true) => ctx.run("sessions.device_close", vec![name]),
+            (Confirm::Device(_), false) => (),
             (Confirm::Session(row), true) => ctx.run(
                 "sessions.end",
                 vec![row.place.word().into(), row.session.name.clone()],
@@ -465,6 +474,11 @@ fn confirm_lines(confirm: &Confirm, lines: &mut Vec<Line<'static>>) {
         .fg(Color::Yellow)
         .add_modifier(Modifier::BOLD);
     let (question, name, detail) = match confirm {
+        Confirm::Device(name) => (
+            tr("End this session? y ends it, other keys keep it").to_string(),
+            name.clone(),
+            t!("Device terminal"),
+        ),
         Confirm::Session(row) => {
             let detail = if row.session.dir.is_empty() {
                 t!("running {command}", command = row.session.command)
@@ -763,6 +777,7 @@ impl Pane for SessionsPane {
                     vec![row.place.word().into(), row.session.name],
                 ),
                 Some(Item::Job(job)) => ctx.run("sessions.job_show", vec![job.id]),
+                Some(Item::Attached(row)) if device(&row)=>ctx.run("sessions.device_show",vec![row.what]),
                 Some(Item::Attached(row)) => {
                     ctx.notify(t!("{kind}: {state}", kind = row.kind, state = row.state))
                 }
@@ -789,6 +804,7 @@ impl Pane for SessionsPane {
                 Some(Item::Job(job)) => {
                     ctx.notify(t!("{name} has ended: f forgets it", name = job.name))
                 }
+                Some(Item::Attached(row)) if device(&row)=>self.confirm=Some(Confirm::Device(row.what)),
                 Some(Item::Attached(_)) => ctx.notify(tr(
                     "it ends with the connection; R restarts a language server, and each has its own command (lsp, debug, ports)",
                 )),
@@ -834,6 +850,7 @@ impl Pane for SessionsPane {
             },
             KeyCode::Char(c @ ('i' | 'a' | 'f')) => return self.on_job(c, ctx),
             KeyCode::Char('F') => ctx.run("sessions.job_forget", vec!["--finished".into()]),
+            KeyCode::Char('n') => ctx.run("sessions.devices", Vec::new()),
             KeyCode::Char('o') => ctx.run("sessions.others", Vec::new()),
             KeyCode::F(5) => ctx.run("sessions.refresh", Vec::new()),
             _ => return Handled::No,
@@ -877,6 +894,7 @@ impl Pane for SessionsPane {
             "list.key_F",
         ));
         menu.push(menu_item("w", "other workspaces' jobs", "list.key_o"));
+        menu.push(menu_item("n", "Telnet / Serial", "sessions.devices"));
         menu.push(menu_item("F5", "refresh", "sessions.refresh"));
         menu
     }
@@ -980,6 +998,11 @@ impl Pane for SessionsPane {
                         .iter()
                         .flatten()
                         .any(|j| j.id == job.id && j.running),
+                    Some(Confirm::Device(name)) => self
+                        .view
+                        .attached
+                        .iter()
+                        .any(|row| device(row) && &row.what == name),
                     Some(Confirm::Many { .. }) => true,
                     None => true,
                 };
@@ -1026,6 +1049,12 @@ impl Pane for SessionsPane {
                 ("Ctrl+F", "filter"),
                 ("F5", "refresh"),
             ],
+            (None, Some(Item::Attached(row))) if device(&row) => &[
+                ("Enter", "show"),
+                ("R", "Reconnect"),
+                ("x", "Close terminal"),
+                ("F5", "refresh"),
+            ],
             (None, Some(Item::Attached(_))) => {
                 &[("R", "restart"), ("Ctrl+C", "copy"), ("Ctrl+F", "filter")]
             }
@@ -1058,6 +1087,8 @@ impl Pane for SessionsPane {
             ],
         };
         keys.iter()
+            .copied()
+            .chain(self.confirm.is_none().then_some(("n", "Telnet / Serial")))
             .map(|(key, label)| (key.to_string(), label.to_string()))
             .collect()
     }
@@ -1232,6 +1263,47 @@ mod tests {
             Handled::No
         );
         assert_eq!(pane.cursor.selected, 0);
+    }
+
+    #[test]
+    fn device_rows_show_reconnect_and_confirm_close_without_running_job_commands() {
+        let mut pane = SessionsPane::with_clipboard(Clipboard::internal_only());
+        let name = "Serial · Console".to_owned();
+        let id = format!("device\t{name}");
+        let view = SessionsView {
+            attached: vec![AttachedRow {
+                kind: "Device terminal".into(),
+                what: name.clone(),
+                state: "disconnected".into(),
+                restart: Some(id.clone()),
+            }],
+            ..SessionsView::default()
+        };
+        let mut ctx = Ctx::new();
+        pane.handle_event(&PaneEvent::Sessions(Arc::new(view)), &mut ctx);
+        for code in [
+            KeyCode::Char('n'),
+            KeyCode::Enter,
+            KeyCode::Char('R'),
+            KeyCode::Char('x'),
+            KeyCode::Char('n'),
+        ] {
+            pane.handle_key(key(code), &mut ctx);
+        }
+        assert_eq!(
+            runs(&mut ctx),
+            [
+                ("sessions.devices".into(), vec![]),
+                ("sessions.device_show".into(), vec![name.clone()]),
+                ("sessions.restart".into(), vec![id])
+            ]
+        );
+        pane.handle_key(key(KeyCode::Char('x')), &mut ctx);
+        pane.handle_key(key(KeyCode::Char('y')), &mut ctx);
+        assert_eq!(
+            runs(&mut ctx),
+            [("sessions.device_close".into(), vec![name])]
+        );
     }
 
     fn job(id: &str, running: bool) -> JobRow {

@@ -1195,6 +1195,42 @@ With the shells kept:
 - a second robotou in the same folder gets shells of its own: a shell another robotou shows is
   never reattached under it.
 
+### Telnet and serial sessions
+
+Open **File → Telnet / Serial**, run `sessions devices`, or press **n** on the
+Sessions tab (**Alt+2**). Choose **New Telnet session** or **New serial session**.
+Each connection runs in a terminal sub-tab on the client, including in an SSH
+workspace. No external shell, Telnet executable or serial console program is needed.
+
+| Connection | Settings |
+| --- | --- |
+| Telnet | Enter a hostname or IP and a port (default 23). `telnet router.local 23` pre-fills the form. |
+| Serial | Type a device or use **Ctrl+Space** to list local ports. **F5** refreshes the list. **Tab** accepts a choice. |
+| Serial framing | `serial COM3 115200` or `serial /dev/ttyUSB0 115200` opens the form. Defaults are 115200 baud, 8 data bits, no parity, 1 stop bit and no flow control. |
+
+Telnet sends data in clear text. Use it only on a trusted network. Use SSH for
+encrypted connections. Never put credentials in a profile. Enter them only at
+a terminal prompt. The profile file is plain JSON in the user configuration
+directory (`terminal-connections.json`).
+
+Use **Tab** and **Shift+Tab** to move between fields. Use **←/→** or click
+to change data bits (5–8), parity (none/odd/even), stop bits (1/2) and flow
+control (none, XON/XOFF or RTS/CTS). **Ctrl+S** saves without connecting.
+Choose **Save and connect** to open the terminal. **Esc** backs out.
+
+Open device terminals also appear under **Attached** in Sessions. Press
+**Enter** to show the tab, **R** to reconnect a disconnected device, or **x**
+then **y** to close it. Closing a tab preserves the connection profile.
+
+In the list, **Enter** opens or focuses a saved connection. Click the row or
+press **→** for its actions. **x** asks before closing its tab. **Alt+W** also
+closes the active terminal. Close it before editing (**F2**) or deleting
+(**Delete**) the profile. **F5** reloads profiles. After a disconnect, reopen
+the profile to reconnect. Device connections stay out of shell history and
+are never reopened automatically on workspace restore.
+
+### Terminal sessions
+
 **Sessions** (`sessions`, or File → Terminal sessions) is a tab listing the workspace's terminal
 sessions kept here and, in a remote workspace, kept by robotou's server on its host. Each row shows whether a
 terminal shows it (green `here`; yellow `elsewhere`, another robotou or terminal; grey

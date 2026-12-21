@@ -614,6 +614,62 @@ impl TerminalPane {
         self.add_session(name, cwd, None)
     }
 
+    /// A client-side connection never participates in shell persistence or host reattachment.
+    pub fn open_device(
+        &mut self,
+        name: &str,
+        endpoint: session::device::Endpoint,
+    ) -> Result<(), String> {
+        self.dismiss_completion();
+        if self.pending.is_empty() {
+            self.started = true;
+        } else {
+            self.ensure_started();
+        }
+        if let Some(i) = self.sessions.iter().position(|s| s.name == name) {
+            let old = &self.sessions[i];
+            if old.endpoint().is_none() || (!old.exited() && old.endpoint() != Some(&endpoint)) {
+                return Err(t!("This terminal name is in use. Close it first."));
+            }
+            if !old.exited() {
+                self.activate(i);
+                self.hide = false;
+                return Ok(());
+            }
+            self.sessions[i] = TermSession::connect_device(name, &self.root, self.size, endpoint)?;
+            self.activate(i);
+        } else {
+            let session = TermSession::connect_device(name, &self.root, self.size, endpoint)?;
+            self.sessions.push(session);
+            self.activate(self.sessions.len() - 1);
+        }
+        self.start_error = None;
+        self.hide = false;
+        Ok(())
+    }
+
+    pub fn show_device(&mut self, name: &str, reconnect: bool) -> Result<(), String> {
+        let i = self
+            .sessions
+            .iter()
+            .position(|s| s.name == name && s.endpoint().is_some())
+            .ok_or_else(|| t!("Device session closed."))?;
+        if reconnect && self.sessions[i].exited() {
+            return self.open_device(name, self.sessions[i].endpoint().unwrap().clone());
+        }
+        self.activate(i);
+        self.hide = false;
+        Ok(())
+    }
+
+    pub fn device_sessions(&self) -> Vec<(String, bool)> {
+        self.sessions
+            .iter()
+            .filter(|s| s.endpoint().is_some())
+            .map(|s| (s.name.clone(), !s.exited()))
+            .collect()
+    }
+
     /// Opens a session running `program` with `args` instead of a shell, called `name`, or
     /// switches to the session of that name when there is one. With `relaunch`, the command is
     /// started again when its connection is lost (see [`relaunch`]); such sessions are not saved.
@@ -986,6 +1042,10 @@ impl TerminalPane {
         let mut index = 0;
         while index < self.sessions.len() {
             let session = &mut self.sessions[index];
+            if session.endpoint().is_some() {
+                index += 1;
+                continue;
+            }
             let ended = match &session.relaunch {
                 Some(r) => r.ended_by_itself,
                 None => session.exited(),
@@ -1023,6 +1083,15 @@ impl TerminalPane {
     }
 
     fn rename_active(&mut self, name: &str) -> Result<(), String> {
+        if self
+            .sessions
+            .get(self.active)
+            .is_some_and(|s| s.endpoint().is_some())
+        {
+            return Err(t!(
+                "Close this terminal before editing or deleting its profile."
+            ));
+        }
         let name = name.trim();
         if name.is_empty() {
             return Err(t!("usage: term rename <name>"));
@@ -1845,7 +1914,7 @@ impl Pane for TerminalPane {
             let saved = self
                 .sessions
                 .iter()
-                .filter(|s| s.relaunch.is_none())
+                .filter(|s| s.relaunch.is_none() && s.endpoint().is_none())
                 .map(|s| SavedSession {
                     name: s.name.clone(),
                     cwd: session_cwd(s).to_string_lossy().into_owned(),
@@ -1854,7 +1923,7 @@ impl Pane for TerminalPane {
                 .collect();
             let before = self.sessions[..self.active.min(self.sessions.len())]
                 .iter()
-                .filter(|s| s.relaunch.is_none())
+                .filter(|s| s.relaunch.is_none() && s.endpoint().is_none())
                 .count();
             (saved, before)
         };

@@ -150,6 +150,17 @@ impl App {
         if !matches!(self.mode, Mode::Normal) {
             match ev.kind {
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    if matches!(self.mode, Mode::Devices(_)) =>
+                {
+                    if let Mode::Devices(state) = &mut self.mode {
+                        state.choose(if ev.kind == MouseEventKind::ScrollUp {
+                            state.selected.saturating_sub(1)
+                        } else {
+                            state.selected + 1
+                        });
+                    }
+                }
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                     if matches!(self.mode, Mode::Quark(_)) =>
                 {
                     if let Mode::Quark(state) = &mut self.mode {
@@ -204,7 +215,7 @@ impl App {
                 }
                 MouseEventKind::Down(MouseButton::Left) if self.overlay_bar_down(ev) => {}
                 MouseEventKind::Down(MouseButton::Left) => {
-                    if matches!(self.mode, Mode::Quark(_)) {
+                    if matches!(self.mode, Mode::Quark(_) | Mode::Devices(_)) {
                         self.register_click(ev.column, ev.row, now);
                     }
                     self.click_in_overlay(ev)
@@ -730,6 +741,7 @@ impl App {
                 Mode::Ports(_) => robotou_core::ScrollbarPart::PortPicker,
                 Mode::Quark(_) => robotou_core::ScrollbarPart::QuarkPicker,
                 Mode::Lsp(_) => robotou_core::ScrollbarPart::LspPicker,
+                Mode::Devices(_) => robotou_core::ScrollbarPart::DevicePicker,
                 Mode::Usb(_) => robotou_core::ScrollbarPart::UsbPicker,
                 _ => robotou_core::ScrollbarPart::WorkspacePicker,
             };
@@ -752,6 +764,7 @@ impl App {
             Mode::Ports(_) => robotou_core::ScrollbarPart::PortPicker,
             Mode::Quark(_) => robotou_core::ScrollbarPart::QuarkPicker,
             Mode::Lsp(_) => robotou_core::ScrollbarPart::LspPicker,
+            Mode::Devices(_) => robotou_core::ScrollbarPart::DevicePicker,
             Mode::Usb(_) => robotou_core::ScrollbarPart::UsbPicker,
             _ => robotou_core::ScrollbarPart::WorkspacePicker,
         };
@@ -768,6 +781,7 @@ impl App {
         let wanted = first.saturating_add(shown.saturating_sub(1));
         let forwards = self.forward_rows();
         match &mut self.mode {
+            Mode::Devices(state) => state.choose(wanted),
             Mode::Quark(state) => state.choose(wanted),
             Mode::Lsp(state) => state.choose(wanted),
             Mode::Usb(state) => state.choose(wanted),
@@ -794,6 +808,15 @@ impl App {
     fn click_in_overlay(&mut self, ev: MouseEvent) {
         let area = ui::popup_area(self.screen);
         match std::mem::take(&mut self.mode) {
+            Mode::Devices(state) if contains(area, ev.column, ev.row) => {
+                use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+                let index =
+                    ui::popup_row_at(area, state.selected, state.rows().len(), ev.column, ev.row);
+                self.mode = Mode::Devices(state);
+                if let Some(i) = index.filter(|_| self.clicks == 1) {
+                    self.device_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(i));
+                }
+            }
             Mode::Quark(state) if state.restoring() => self.mode = Mode::Quark(state),
             Mode::Quark(mut state) if contains(area, ev.column, ev.row) => {
                 let index =

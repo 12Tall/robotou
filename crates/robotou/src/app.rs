@@ -1481,6 +1481,7 @@ impl App {
             Mode::HostPicker(_) => self.handle_host_picker_key(key),
             Mode::Ports(_) => self.handle_ports_key(key),
             Mode::Lsp(_) => self.lsp_manager_key(key),
+            Mode::Devices(_) => self.device_key(key, None),
             Mode::Quark(_) => self.handle_quark_key(key),
             Mode::Usb(_) => self.handle_usb_key(key),
             Mode::Workspaces(_) => self.handle_workspace_picker_key(key),
@@ -1569,6 +1570,10 @@ impl App {
         if let Mode::Lsp(state) = &mut self.mode {
             state.insert(text);
             self.overlay_scrollbar_content.changed();
+            return;
+        }
+        if let Mode::Devices(state) = &mut self.mode {
+            state.paste(text);
             return;
         }
         if let Mode::Quark(state) = &mut self.mode {
@@ -3605,6 +3610,9 @@ impl App {
                 self.open_menu(index);
             }
             id if id.starts_with("debug.") => self.debug_command(id, &args),
+            "sessions.devices" | "sessions.telnet" | "sessions.serial" => {
+                self.open_devices(id, &args)?
+            }
             id if id.starts_with("sessions.") => self.sessions_command(id, &args)?,
             "nav.back" => self.nav_back(),
             "nav.forward" => self.nav_forward(),
@@ -4613,6 +4621,13 @@ fn build_registry() -> CommandRegistry {
             "Sessions: the workspace's terminal sessions and kept jobs, here and on the host",
         )
         .slash("sessions"),
+        CommandSpec::new("sessions.devices", "Telnet / Serial").slash("sessions devices"),
+        CommandSpec::new("sessions.telnet", "New Telnet session")
+            .slash("telnet")
+            .args("[host [port]]"),
+        CommandSpec::new("sessions.serial", "New serial session")
+            .slash("serial")
+            .args("[device [baud]]"),
         CommandSpec::new("sessions.job_rename", "Sessions: rename a kept job")
             .slash("sessions rename")
             .args("<job> <name>"),

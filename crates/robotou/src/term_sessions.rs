@@ -145,6 +145,27 @@ impl App {
         };
         match id {
             "sessions.open" => self.open_sessions(true),
+            "sessions.device_show" | "sessions.device_close" => {
+                let name = args.first().context(t!("which session?"))?;
+                let terminal = self
+                    .terminal_pane_mut()
+                    .context(t!("Terminal unavailable"))?;
+                if id == "sessions.device_close" {
+                    if terminal
+                        .device_sessions()
+                        .iter()
+                        .any(|(tab, _)| tab == name)
+                    {
+                        terminal.close_named(name);
+                    }
+                } else {
+                    terminal
+                        .show_device(name, false)
+                        .map_err(anyhow::Error::msg)?;
+                    self.focus_terminal_panel();
+                }
+                self.list_again_soon();
+            }
             "sessions.refresh" => self.refresh_sessions(),
             "sessions.show" => {
                 let (place, name) = target()?;
@@ -558,6 +579,15 @@ impl App {
 
     /// `sessions.restart <id>`: starts an attached program again (a language server).
     fn restart_attached(&mut self, id: &str) -> anyhow::Result<()> {
+        if let Some(name) = id.strip_prefix("device\t") {
+            self.terminal_pane_mut()
+                .context(t!("Terminal unavailable"))?
+                .show_device(name, true)
+                .map_err(anyhow::Error::msg)?;
+            self.focus_terminal_panel();
+            self.list_again_soon();
+            return Ok(());
+        }
         let Some(("lsp", rest)) = id.split_once('\t') else {
             bail!(t!("only a language server can be restarted from here"));
         };
@@ -627,6 +657,25 @@ impl App {
                 },
                 restart: None,
             });
+        }
+        if let Some(terminal) = self.panes.get(&self.docks.terminal).and_then(|pane| {
+            (pane.as_ref() as &dyn std::any::Any).downcast_ref::<robotou_term::TerminalPane>()
+        }) {
+            rows.extend(
+                terminal
+                    .device_sessions()
+                    .into_iter()
+                    .map(|(name, open)| AttachedRow {
+                        kind: t!("Device terminal"),
+                        state: if open {
+                            t!("running")
+                        } else {
+                            t!("Disconnected")
+                        },
+                        restart: Some(format!("device\t{name}")),
+                        what: name,
+                    }),
+            );
         }
         rows.extend(self.remote.forwards.iter().map(|f| AttachedRow {
             kind: t!("port forward"),
