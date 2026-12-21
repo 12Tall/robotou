@@ -6410,6 +6410,10 @@ function $(id) {
   if (!elements.has(id)) elements.set(id, {style:{}, classList:{add:noop,remove:noop}, focus:noop});
   return elements.get(id);
 }
+let selectionAnchor = 'first';
+const messageMenu = $('messageMenu');
+messageMenu.open = true;
+messageMenu.close = () => { messageMenu.open = false; };
 let recoveryFinished = false;
 process.once('beforeExit', () => assert.ok(recoveryFinished, 'recovery stalled'));
 const timers = [];
@@ -6465,6 +6469,8 @@ async function fetch(path, opts) {
   await refreshState();
   await assert.rejects(mutationApi('/api/send', {}, 'Send'), e => e.outcomeUnknown);
   assert.ok(state.hidden && !state.locked && state.mutationUnknown);
+  assert.equal(messageMenu.open, false);
+  assert.equal(selectionAnchor, null);
   for (const delay of READ_RETRY_DELAYS) {
     const timer = state.readRetryTimer;
     assert.ok(timer && !timer.cancelled);
@@ -6619,6 +6625,7 @@ async function fetch(path, opts) {
         script.push_str(
             r#"
 const assert = require('node:assert/strict');
+const t = (key, vars) => key.replace('{count}', String(vars.count));
 const elements = new Map();
 function $(id) {
   if (!elements.has(id)) elements.set(id, {});
@@ -6640,11 +6647,13 @@ check(true, false, false, false);
 const select = m => state.selectedMessageKeys.add(messageKey(messageIdentity(m)));
 select(state.messages[0]);
 check(false, false, true, false);
+assert.equal($('selectionCount').textContent, '1 selected');
 assert.equal($('bulkMoveBtn').disabled, false);
 document.activeElement = $('bulkMoveBtn');
 state.messages[1].folder = 'Archive';
 select(state.messages[1]);
 check(false, true, false, false);
+assert.equal($('selectionCount').textContent, '2 selected');
 assert.equal($('bulkMoveBtn').disabled, true);
 assert.equal($('bulkExportBtn').disabled, false);
 assert.equal(document.activeElement, $('msgList'));
@@ -6653,6 +6662,7 @@ check(false, true, false, false);
 assert.equal(document.activeElement, $('bulkExportBtn'));
 state.listStatus = 'loading';
 check(true, false, false, true);
+assert.equal($('selectionCount').textContent, '');
 assert.equal(document.activeElement, $('msgList'));
 state.listStatus = 'ready';
 state.messages = [{...state.messages[0], uid_validity:8}];
