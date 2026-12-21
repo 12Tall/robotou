@@ -1185,7 +1185,7 @@ fn path_part_has_wildcard(normal: bool, part: &OsStr) -> bool {
             .any(|byte| matches!(byte, b'*' | b'?' | b'['))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(crate) fn probe_matches(pattern: &Path) -> std::io::Result<Vec<PathBuf>> {
     if !pattern.components().any(component_has_wildcard) {
         return Ok(vec![pattern.to_path_buf()]);

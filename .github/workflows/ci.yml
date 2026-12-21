@@ -101,6 +101,7 @@ jobs:
           target/debug/robotou --help
           sh ci/offline-install.sh "${{ matrix.target }}"
       - run: 'cargo test --locked -p robotou --bin robotou -- update::tests:: preview::inline::'
+      - run: 'cargo test --locked -p robotou-core --lib -- native_creation_modes_are_private ssh_config::store::routing_tests::'
       - run: 'cargo test --locked -p robotou-server --lib -- pixels::'
 
   musl:

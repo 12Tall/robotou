@@ -11,7 +11,7 @@ use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod sys {
-    use std::ffi::{c_char, c_int, c_uint};
+    use std::ffi::c_int;
 
     // Flag and errno values differ by OS and by CPU architecture (for example O_NOFOLLOW and
     // O_DIRECTORY on aarch64 Linux), so they come from libc rather than being written here.
@@ -23,45 +23,18 @@ mod sys {
     #[cfg(not(target_os = "linux"))]
     pub const CAPABILITY_OPEN: c_int = libc::O_RDONLY | libc::O_NONBLOCK;
 
-    extern "C" {
-        pub fn geteuid() -> c_uint;
-        pub fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, mode: c_uint) -> c_int;
-        pub fn mkdirat(dirfd: c_int, pathname: *const c_char, mode: c_uint) -> c_int;
-        pub fn unlinkat(dirfd: c_int, pathname: *const c_char, flags: c_int) -> c_int;
-        pub fn renameat(
-            olddirfd: c_int,
-            oldpath: *const c_char,
-            newdirfd: c_int,
-            newpath: *const c_char,
-        ) -> c_int;
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    extern "C" {
-        pub fn renameatx_np(
-            olddirfd: c_int,
-            oldpath: *const c_char,
-            newdirfd: c_int,
-            newpath: *const c_char,
-            flags: c_uint,
-        ) -> c_int;
-    }
-
+    // Use the target ABI, particularly the variadic mode argument to
+    // openat on Apple Silicon and the platform-specific mode_t for mkdirat.
     #[cfg(any(
         target_os = "freebsd",
         target_os = "openbsd",
         target_os = "netbsd",
         target_os = "dragonfly"
     ))]
-    extern "C" {
-        pub fn linkat(
-            olddirfd: c_int,
-            oldpath: *const c_char,
-            newdirfd: c_int,
-            newpath: *const c_char,
-            flags: c_int,
-        ) -> c_int;
-    }
+    pub use libc::linkat;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub use libc::renameatx_np;
+    pub use libc::{geteuid, mkdirat, openat, renameat, unlinkat};
 }
 
 /// A directory capability pinned by an open descriptor. Every descendant is opened relative to a
@@ -909,7 +882,7 @@ fn mkdir_private_at(parent: RawFd, component: &str) -> io::Result<()> {
     mkdir_at_mode(parent, component, 0o700)
 }
 
-fn mkdir_at_mode(parent: RawFd, component: &str, mode: u32) -> io::Result<()> {
+fn mkdir_at_mode(parent: RawFd, component: &str, mode: libc::mode_t) -> io::Result<()> {
     let name = CString::new(component).map_err(|_| invalid_input("NUL in component"))?;
     if unsafe { sys::mkdirat(parent, name.as_ptr(), mode) } == 0 {
         Ok(())
@@ -1139,6 +1112,19 @@ mod tests {
             read_bounded(&mut reader, 5),
             Err(ScopedFsError::ReadLimit { limit: 5 })
         ));
+    }
+
+    #[test]
+    fn native_creation_modes_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let parent = File::open(temp.path()).unwrap();
+        let fd = parent.as_raw_fd();
+        mkdir_private_at(fd, "dir").unwrap();
+        let dir = std::fs::metadata(temp.path().join("dir")).unwrap();
+        assert_eq!(dir.permissions().mode() & 0o777, 0o700);
+        let file = create_file_at(fd, "file").unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

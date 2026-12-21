@@ -215,12 +215,12 @@ pub struct CleanupReport {
 }
 
 impl CleanupReport {
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn none() -> Self {
         Self::default()
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn leftover(detail: std::io::Error) -> Self {
         Self {
             detail: Some(detail),
