@@ -100,8 +100,8 @@ jobs:
           target/debug/robotou --version
           target/debug/robotou --help
           sh ci/offline-install.sh "${{ matrix.target }}"
-      - run: cargo test --locked -p robotou --bin robotou -- update::tests:: preview::inline::
-      - run: cargo test --locked -p robotou-server --lib -- pixels::
+      - run: 'cargo test --locked -p robotou --bin robotou -- update::tests:: preview::inline::'
+      - run: 'cargo test --locked -p robotou-server --lib -- pixels::'
 
   musl:
     # The static Linux builds the release publishes and `remote server install` puts on hosts.
