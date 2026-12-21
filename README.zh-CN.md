@@ -250,12 +250,14 @@ ROBOTOU_TEST_SFTP_SERVER=/usr/lib/openssh/sftp-server \
 
 ## 安装与更新
 
-Linux（x86_64、arm64），安装到 `~/.local/bin`，并在你的 shell 启动文件（`~/.zshrc`、
+Linux（x86_64、arm64）和 macOS（Intel、M 系列）安装到 `~/.local/bin`，并在你的 shell 启动文件（`~/.zshrc`、
 `~/.bashrc`、fish 的 `conf.d`，否则 `~/.profile`）中加一行把它加入 PATH：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/12Tall/robotou/main/install.sh | sh
 ```
+
+Mac 版为终端程序，采用临时签名，未经 Apple 公证。Intel Mac 选择 `x86_64-apple-darwin`，M 系列选择 `aarch64-apple-darwin`。
 
 Windows（x86_64，PowerShell），安装到 `%LOCALAPPDATA%\Programs\robotou`，并加入你的 PATH：
 
@@ -281,7 +283,7 @@ robotou --version        # robotou 0.1.0 (7248187)：构建所用的提交
 
 ## 发布
 
-[最新正式版](https://github.com/12Tall/robotou/releases/latest) 提供 Linux（x86_64）、Windows（x86_64）
+[最新正式版](https://github.com/12Tall/robotou/releases/latest) 提供 macOS（Intel、M 系列）、Linux（x86_64）、Windows（x86_64）
 和不依赖系统 libc 的 Linux 静态构建（x86_64、aarch64）。例如：
 
 ```sh

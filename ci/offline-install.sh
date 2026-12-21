@@ -5,12 +5,21 @@ set -eu
 root="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-name=robotou-x86_64-unknown-linux-gnu
+name="robotou-${1:-x86_64-unknown-linux-gnu}"
 mkdir -p "$work/copy/$name"
 cp "$root/target/debug/robotou" "$work/copy/$name/"
-(cd "$work/copy" && tar czf "$name.tar.gz" "$name" && sha256sum "$name.tar.gz" >SHA256SUMS)
+(
+    cd "$work/copy"
+    COPYFILE_DISABLE=1 tar czf "$name.tar.gz" "$name"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$name.tar.gz"
+    else
+        shasum -a 256 "$name.tar.gz"
+    fi > SHA256SUMS
+)
+digest="$(cut -d' ' -f1 "$work/copy/SHA256SUMS")"
 run() {
-    env -i PATH=/usr/bin:/bin HOME="$work/home" ROBOTOU_INSTALL_DIR="$1" ROBOTOU_NO_MODIFY_PATH=1 \
+    env -i TMPDIR="$work" PATH=/usr/bin:/bin HOME="$work/home" ROBOTOU_INSTALL_DIR="$1" ROBOTOU_NO_MODIFY_PATH=1 \
         sh "$root/install.sh" "$work/copy/$name.tar.gz"
 }
 mkdir -p "$work/home"
@@ -35,14 +44,14 @@ set -eu
 case "$*" in
     '-fsSL https://api.github.com/repos/12Tall/robotou/releases/latest')
         printf '{"tag_name":"v0.1.0","assets":[{"name":"%s","digest":"sha256:%s"}]}\n' \
-            "$(basename "$FIXTURE")" "$(sha256sum "$FIXTURE" | cut -d' ' -f1)" ;;
+            "$(basename "$FIXTURE")" "$DIGEST" ;;
     *)
         test "$4" = "https://github.com/12Tall/robotou/releases/download/v0.1.0/$(basename "$FIXTURE")"
         cp "$FIXTURE" "$3" ;;
 esac
 EOF
 chmod +x "$work/bin/curl"
-env -i PATH="$work/bin:/usr/bin:/bin" HOME="$work/home" ROBOTOU_INSTALL_DIR="$work/stable" \
-    ROBOTOU_NO_MODIFY_PATH=1 FIXTURE="$work/copy/$name.tar.gz" sh "$root/install.sh"
+env -i TMPDIR="$work" PATH="$work/bin:/usr/bin:/bin" HOME="$work/home" ROBOTOU_INSTALL_DIR="$work/stable" \
+    ROBOTOU_NO_MODIFY_PATH=1 FIXTURE="$work/copy/$name.tar.gz" DIGEST="$digest" sh "$root/install.sh"
 "$work/stable/robotou" --version
 echo "stable install: ok"

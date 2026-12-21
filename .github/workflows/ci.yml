@@ -66,6 +66,43 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq zsh fish
       - run: cargo test --workspace --all-features
 
+  macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            arch: x86_64
+            target: x86_64-apple-darwin
+          - os: macos-15
+            arch: arm64
+            target: aarch64-apple-darwin
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Verify native runner and Rust target
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          rustc -vV | grep -Fx "host: ${{ matrix.target }}"
+      - run: cargo build --locked --bin robotou
+      - name: Test native binary and installation
+        run: |
+          test "$(lipo -archs target/debug/robotou)" = "${{ matrix.arch }}"
+          target/debug/robotou --version
+          target/debug/robotou --help
+          sh ci/offline-install.sh "${{ matrix.target }}"
+      - run: cargo test --locked -p robotou --bin robotou -- update::tests:: preview::inline::
+      - run: cargo test --locked -p robotou-server --lib -- pixels::
+
   musl:
     # The static Linux builds the release publishes and `remote server install` puts on hosts.
     name: Musl (${{ matrix.target }})
