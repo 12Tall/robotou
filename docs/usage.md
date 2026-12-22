@@ -1258,8 +1258,15 @@ start. See them with `tmux -L robotou attach`, or end them all with `tmux -L rob
 `robotou server list`. For example, to label terminal `dev`, run
 `printf '%s\n' 'Build output' | robotou server label dev`. Send an empty line to reset it.
 The Sessions tab displays and filters the label alongside the original name. The original
-name still selects the terminal for attach, interrupt and kill. Labels belong to the live
-terminal and disappear when it ends. Everyone using the same server can read and change them.
+name still selects the terminal for attach, interrupt and kill. Everyone using the same
+server can read and change labels. Keep secrets out of them.
+
+The server stores labels under `workspace-labels-v1` in its private server directory.
+The key combines the original launch directory and the exact attach name. Changing directories
+inside the shell does not change the key. Starting that terminal again in the same workspace
+restores its label after a normal exit or server restart. Sending an empty line or explicitly
+running `robotou server kill dev` removes the saved label. Older servers may keep it in memory
+only. A failed save leaves the displayed name unchanged.
 
 `robotou server labels` prints `robotou:labels-v1` followed by tab-separated name and label
 pairs for labeled terminals. `robotou server watch-label dev` prints the initial value and

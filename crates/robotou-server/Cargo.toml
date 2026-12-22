@@ -15,6 +15,7 @@ vt100.workspace = true
 ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 getrandom = "0.2"
 
 [target.'cfg(unix)'.dependencies]

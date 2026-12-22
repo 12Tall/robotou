@@ -16,6 +16,7 @@ pub mod files;
 pub mod host;
 pub mod jobs;
 pub(crate) mod kept_process;
+mod labels;
 pub mod legacy;
 pub mod local;
 pub mod metrics;

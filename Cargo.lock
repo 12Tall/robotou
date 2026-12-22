@@ -3583,6 +3583,7 @@ dependencies = [
  "robotou-lsp",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "vt100",
  "windows-sys 0.61.2",
