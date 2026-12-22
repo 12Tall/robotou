@@ -23,6 +23,8 @@ pub enum DividerId {
     RightWidth,
     /// Top edge of the terminal dock.
     BottomHeight,
+    /// Top of Git when it spans the project tree and editor.
+    GitHeight,
     /// Between the files and git panels in the left column.
     LeftSplit,
 }
@@ -52,6 +54,8 @@ pub enum Hit {
     Launcher(&'static str),
     /// A registered add-on launcher. Both IDs are opaque to generic mouse/tooltip code.
     AddonLauncher { addon: String, launcher: String },
+    /// Actions owned by the currently open add-on.
+    AddonActions,
     /// Around an open box: a click there closes it.
     Backdrop,
 }

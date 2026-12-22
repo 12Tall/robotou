@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
-use robotou_core::{t, MenuItem};
+use robotou_core::{cells::cut, i18n::tr, t, MenuItem};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, BoxArea, Launcher};
@@ -26,14 +27,100 @@ pub(crate) struct Tab {
     pub name: String,
     pub label: String,
     pub place: String,
+    pub(crate) title: String,
+    pub(crate) dirty: bool,
+    #[cfg(target_os = "linux")]
+    pub(crate) network: Option<crate::connections::Summary>,
+    location: Location,
     jobs: Vec<String>,
     alerts: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Location {
+    Local,
+    Remote,
+    Connecting,
+    Disconnected,
+    Window,
+}
+
+impl Tab {
+    fn status(&self) -> (&'static str, &'static str, Color) {
+        if !self.alerts.is_empty() {
+            return ("!", tr("Alerts"), Color::LightRed);
+        }
+        if self.location == Location::Disconnected {
+            return ("×", tr("Disconnected"), Color::LightRed);
+        }
+        if self.location == Location::Connecting {
+            return ("◌", tr("Connecting"), Color::Yellow);
+        }
+        if !self.jobs.is_empty() {
+            return ("▶", tr("Running"), Color::Green);
+        }
+        match self.location {
+            Location::Window => ("↗", tr("Separate window"), Color::Magenta),
+            Location::Remote => ("⇄", tr("Remote"), Color::LightBlue),
+            _ => ("●", tr("Local"), Color::Cyan),
+        }
+    }
+
+    fn line(&self, width: usize, active: bool) -> Line<'static> {
+        let (icon, status, color) = self.status();
+        let base = if active {
+            Style::default()
+                .bg(Color::DarkGray)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        let accent = base.fg(color);
+        let mut detail = String::new();
+        if !self.jobs.is_empty() {
+            let symbol = if icon == "▶" { "" } else { "▶" };
+            detail.push_str(&format!(" {symbol}{}", self.jobs.len()));
+        }
+        if !self.alerts.is_empty() {
+            detail.insert_str(0, &format!(" {}", self.alerts.len()));
+        }
+        let dirty = if self.dirty { "*" } else { "" };
+        let room = width.saturating_sub(4 + dirty.len());
+        if detail.width() + 4 > room {
+            detail.clear();
+        }
+        let mut name_room = room.saturating_sub(detail.width());
+        if name_room >= status.width() + 9 {
+            name_room -= status.width() + 1;
+            detail.insert_str(0, &format!(" {status}"));
+        }
+        let name = cut(&self.title, name_room);
+        let pad = name_room.saturating_sub(name.width());
+        Line::from(vec![
+            Span::styled(if active { "▌" } else { " " }, base.fg(Color::Cyan)),
+            Span::styled(format!("{icon} "), accent),
+            Span::styled(name, base),
+            Span::styled(dirty, base.fg(Color::Yellow)),
+            Span::styled(" ".repeat(pad), base),
+            Span::styled(detail, accent),
+            Span::styled("│", Style::default().fg(Color::DarkGray)),
+        ])
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct State {
     pub id: u64,
     pub parked: bool,
+    pub secondary: bool,
+    pub otp_elsewhere: bool,
+    #[cfg(any(target_os = "linux", windows))]
+    pub request_otp: bool,
+    #[cfg(any(target_os = "linux", windows))]
+    pub window: Option<crate::resident::popout::Window>,
+    #[cfg(any(target_os = "linux", windows))]
+    pub recall: bool,
     #[cfg(any(target_os = "linux", windows))]
     pub display: crate::resident::Attachment,
     #[cfg(any(target_os = "linux", windows))]
@@ -46,12 +133,30 @@ pub(crate) struct State {
     hits: Vec<(Rect, u64)>,
     pub request: Option<u64>,
     pub clipboard: Option<crate::file_actions::FileClipboard>,
-    after: Option<&'static str>,
+    after: Option<(u64, &'static str)>,
     #[cfg(target_os = "linux")]
     live: crate::live::Owner,
 }
 
+/// These actions change the desk, even if the first step only opens a prompt.
+pub(crate) fn main_window_only(command: &str) -> bool {
+    command.starts_with("workspace.")
+        || matches!(command, "remote.open" | "remote.close")
+        || (command.starts_with("session.")
+            && !matches!(
+                command,
+                "session.popout" | "session.recover" | "session.discard_drafts"
+            ))
+}
+
 impl State {
+    pub fn away(&self) -> bool {
+        #[cfg(any(target_os = "linux", windows))]
+        return self.secondary && self.window.is_some();
+        #[cfg(not(any(target_os = "linux", windows)))]
+        false
+    }
+
     pub fn claim_cache(&self, path: &Path) -> Result<Arc<()>, String> {
         let mut owners = self.cache_owners.lock().unwrap_or_else(|e| e.into_inner());
         owners.retain(|_, owner| owner.strong_count() != 0);
@@ -109,7 +214,7 @@ impl State {
     }
 
     pub fn has_bar(&self, screen: Rect) -> bool {
-        self.tabs.len() > 1 && screen.height >= 8 && screen.width >= 16
+        !self.secondary && self.tabs.len() > 1 && screen.height >= 8 && screen.width >= 16
     }
 
     pub fn render(&mut self, frame: &mut Frame) {
@@ -124,24 +229,13 @@ impl State {
         let start = active
             .saturating_sub(visible / 2)
             .min(self.tabs.len() - visible);
-        let cell = width / visible as u16;
+        let edge = |i: usize| area.x + (i * width as usize / visible) as u16;
         for (i, tab) in self.tabs.iter().skip(start).take(visible).enumerate() {
-            let rect = Rect::new(area.x + i as u16 * cell, area.y + 1, cell, 1);
-            let style = if tab.id == self.id {
-                Style::default()
-                    .bg(Color::Cyan)
-                    .fg(Color::Black)
-                    .add_modifier(Modifier::BOLD)
-            } else if !tab.alerts.is_empty() {
-                Style::default().fg(Color::Yellow)
-            } else {
-                Style::default().fg(Color::Gray)
-            };
-            let mut text = format!(" {} ", tab.label);
-            if text.width() > cell as usize {
-                text = format!(" {}", tab.label);
-            }
-            frame.render_widget(Paragraph::new(text).style(style), rect);
+            let rect = Rect::new(edge(i), area.y + 1, edge(i + 1) - edge(i), 1);
+            frame.render_widget(
+                Paragraph::new(tab.line(rect.width.into(), tab.id == self.id)),
+                rect,
+            );
             self.hits.push((rect, tab.id));
         }
         let plus = Rect::new(area.right() - 4, area.y + 1, 4, 1);
@@ -151,6 +245,18 @@ impl State {
 }
 
 impl App {
+    fn transfer_otp(&mut self, next: &mut App) {
+        // The OTP box is process-wide, ephemeral and always a single leaf. Transfer the live
+        // pane (including its idle timer), never serialize or clone the unlocked contents.
+        if let Some(area) = self.boxes.remove(&Launcher::Otp) {
+            if let Some(pane) = self.panes.remove(&area.focus) {
+                let id = next.ws.alloc_pane_id();
+                next.panes.insert(id, pane);
+                next.boxes.insert(Launcher::Otp, BoxArea::leaf(id));
+            }
+        }
+    }
+
     fn tab_summary(&self) -> Tab {
         let place = self.workspace_place();
         let name = self.session_name.clone();
@@ -159,14 +265,16 @@ impl App {
         } else {
             name.clone()
         };
-        let state = if self.remote.opening_outstanding() {
-            "◌"
+        let (location, state) = if self.desk.secondary {
+            (Location::Window, "↗")
+        } else if self.remote.opening_outstanding() {
+            (Location::Connecting, "◌")
         } else if self.remote.workspace.is_some() {
-            "⇄"
+            (Location::Remote, "⇄")
         } else if self.session_reopen.is_some() {
-            "!"
+            (Location::Disconnected, "!")
         } else {
-            "⌂"
+            (Location::Local, "⌂")
         };
         let jobs: Vec<_> = self.job_views().into_iter().map(|job| job.title).collect();
         let alerts: Vec<_> = self
@@ -177,7 +285,8 @@ impl App {
             .map(|n| n.text.clone())
             .collect();
         let mut label = format!("{state} {short}");
-        if !self.unsaved_files().is_empty() {
+        let dirty = !self.unsaved_files().is_empty();
+        if dirty {
             label.push('*');
         }
         if !jobs.is_empty() {
@@ -190,7 +299,12 @@ impl App {
             id: self.desk.id,
             name,
             label,
+            title: short,
+            location,
+            dirty,
             place: place.label(),
+            #[cfg(target_os = "linux")]
+            network: crate::connections::Summary::from_app(self),
             jobs,
             alerts,
         }
@@ -240,12 +354,44 @@ impl App {
         });
     }
 
+    fn session_menu(&mut self, id: u64, at: (u16, u16)) {
+        let Some(tab) = self.desk.tabs.iter().find(|t| t.id == id) else {
+            return;
+        };
+        let items = [
+            ("Open session", "open"),
+            ("Jobs", "jobs"),
+            ("Messages", "messages"),
+            #[cfg(target_os = "linux")]
+            ("Connection center", "connections"),
+            ("Close session", "close"),
+        ]
+        .into_iter()
+        .map(|(label, action)| MenuItem {
+            key: String::new(),
+            label: label.into(),
+            command: format!("session.focus {id} {action}").as_str().into(),
+        })
+        .collect();
+        self.mode = Mode::Context(ContextMenu {
+            at,
+            items,
+            question: Some(format!("{} · {}", tab.name, tab.status().1)),
+            ..Default::default()
+        });
+    }
+
     pub(crate) fn request_slot(&mut self, id: u64, action: Option<&str>) {
         if self.desk.tabs.iter().any(|tab| tab.id == id) {
             self.desk.request = Some(id);
             self.desk.after = match action {
-                Some("jobs") => Some("jobs.list"),
-                Some("messages") => Some("messages.show"),
+                #[cfg(target_os = "linux")]
+                Some("connections") => Some((id, "session.connections")),
+                #[cfg(target_os = "linux")]
+                Some("redial") => Some((id, "ssh.redial")),
+                Some("jobs") => Some((id, "jobs.list")),
+                Some("messages") => Some((id, "messages.show")),
+                Some("close") => Some((id, "app.quit")),
                 _ => None,
             };
         }
@@ -266,7 +412,8 @@ impl App {
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) if id == 0 => self.open_workspace_picker(),
             MouseEventKind::Down(MouseButton::Left) => self.request_slot(id, None),
-            MouseEventKind::Down(MouseButton::Right) => self.running_menu(false),
+            MouseEventKind::Down(MouseButton::Right) if id == 0 => self.running_menu(false),
+            MouseEventKind::Down(MouseButton::Right) => self.session_menu(id, (ev.column, ev.row)),
             MouseEventKind::ScrollUp => self.desk.cycle(false),
             MouseEventKind::ScrollDown => self.desk.cycle(true),
             _ => {}
@@ -292,8 +439,10 @@ impl App {
 
 #[derive(Default)]
 pub(crate) struct Desk {
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub instance: Option<crate::instance::Instance>,
+    #[cfg(feature = "desktop")]
+    pub activate_window: bool,
     parked: Vec<App>,
     pub(crate) sync: Option<crate::sync_hub::Hub>,
     next_tick: Option<Instant>,
@@ -314,8 +463,17 @@ impl Desk {
         // Cancel pending confirmations and partially typed SSH logins on display loss.
         // Lock before the next client can request a frame, even if a vault job is pending.
         robotou_vault::Keyring::shared().hold();
+        for slot in &mut self.parked {
+            if slot.modal == Some(Launcher::Otp) {
+                slot.close_modal();
+                slot.transfer_otp(app);
+            }
+        }
+        app.desk.otp_elsewhere = false;
         for slot in self.parked.iter_mut().chain(std::iter::once(app)) {
+            slot.close_project_window();
             slot.set_application_focused(false);
+            slot.preview_window = None;
             if matches!(slot.mode, Mode::Password(_) | Mode::Confirm(_)) {
                 slot.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
             }
@@ -329,6 +487,7 @@ impl Desk {
 
     pub fn sync(&self, app: &mut App) -> bool {
         app.desk.attach();
+        app.desk.otp_elsewhere = self.parked.iter().any(|s| s.modal == Some(Launcher::Otp));
         let mut tabs: Vec<_> = self
             .parked
             .iter()
@@ -344,23 +503,27 @@ impl Desk {
     }
 
     fn activate(&mut self, app: &mut App, mut next: App, close: bool) {
+        app.preview_window = None;
         next.desk.parked = false;
         app.desk.parked = true;
+        if let Some(hub) = &self.sync {
+            hub.manage_mail(app, false);
+        }
         #[cfg(any(target_os = "linux", windows))]
         {
+            next.close_project_window();
+            if !app.desk.secondary {
+                app.close_project_window();
+            }
             next.desk.display = app.desk.display;
         }
         let focused = app.application_focused();
-        app.set_application_focused(false);
-        app.close_modal();
-        // The OTP box is process-wide, ephemeral and always a single leaf. Transfer the live
-        // pane (including its idle timer), never serialize or clone the unlocked contents.
-        if let Some(area) = app.boxes.remove(&Launcher::Otp) {
-            if let Some(pane) = app.panes.remove(&area.focus) {
-                let id = next.ws.alloc_pane_id();
-                next.panes.insert(id, pane);
-                next.boxes.insert(Launcher::Otp, BoxArea::leaf(id));
-            }
+        if !app.desk.secondary {
+            app.set_application_focused(false);
+            app.close_modal();
+        }
+        if app.modal != Some(Launcher::Otp) {
+            app.transfer_otp(&mut next);
         }
         next.desk.clipboard = app.desk.clipboard.take();
         app.desk.tabs.clear();
@@ -405,11 +568,77 @@ impl Desk {
 
     /// Closing a workspace runs its ordinary confirmation/shutdown path. The last one exits.
     pub fn resume(&mut self, app: &mut App) -> bool {
-        let Some(next) = self.parked.pop() else {
+        // Keep independent windows in place as long as a main-window project remains.
+        let Some(next) = self
+            .parked
+            .iter()
+            .rposition(|slot| !slot.desk.secondary)
+            .map(|i| self.parked.remove(i))
+            .or_else(|| self.parked.pop())
+        else {
             return false;
         };
         self.activate(app, next, true);
         true
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn poll_windows(&mut self, app: &mut App, changed: bool) -> bool {
+        let mut refresh = app.poll_window(changed, true);
+        if refresh && app.desk.away() {
+            app.desk.request = self
+                .parked
+                .iter()
+                .rev()
+                .find(|s| !s.desk.secondary)
+                .map(|s| s.desk.id);
+        }
+        for slot in &mut self.parked {
+            if !slot.desk.secondary || app.desk.request == Some(slot.desk.id) {
+                continue;
+            }
+            slot.desk.otp_elsewhere = slot.modal != Some(Launcher::Otp)
+                && (app.desk.otp_elsewhere || app.modal == Some(Launcher::Otp));
+            // Only one slot handles input at a time. Lend it the desk clipboard,
+            // including any cut's original slot and generation, without cloning it.
+            slot.desk.clipboard = app.desk.clipboard.take();
+            let dirty = slot.tick_slot() | slot.sync_view.follow(&mut app.sync_view);
+            if let Mode::SyncCenter(center) = &mut slot.mode {
+                center.update(&slot.sync_view);
+            }
+            let can_return = app.modal.is_none()
+                && matches!(app.mode, Mode::Normal)
+                && app.desk.request.is_none()
+                && app.switch_to.is_none();
+            refresh |= slot.poll_window(dirty, can_return);
+            app.desk.clipboard = slot.desk.clipboard.take();
+            if std::mem::take(&mut slot.desk.request_otp)
+                && slot.desk.secondary
+                && !slot.desk.otp_elsewhere
+                && crate::addons::is_enabled("otp")
+            {
+                app.transfer_otp(slot);
+                slot.ensure_box(Launcher::Otp);
+                slot.open_modal(Launcher::Otp);
+                app.desk.otp_elsewhere = true;
+            }
+            if slot.boxes.contains_key(&Launcher::Otp)
+                && (slot.modal != Some(Launcher::Otp) || !slot.desk.secondary)
+            {
+                if slot.modal == Some(Launcher::Otp) {
+                    slot.close_modal();
+                }
+                slot.transfer_otp(app);
+                app.desk.otp_elsewhere = false;
+            }
+            if std::mem::take(&mut slot.desk.recall) {
+                app.desk.request = Some(slot.desk.id);
+            }
+        }
+        if refresh {
+            self.sync(app);
+        }
+        refresh
     }
 
     pub fn poll(&mut self, app: &mut App) -> bool {
@@ -422,19 +651,27 @@ impl Desk {
         if renamed {
             self.sync(app);
         }
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         let routed = self
             .instance
             .as_mut()
             .is_some_and(|instance| instance.poll(app));
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         let routed = false;
+        #[cfg(feature = "desktop")]
+        if routed {
+            self.activate_window = true;
+        }
         if let Some(to) = app.switch_to.take() {
             self.open(app, to);
             return true;
         }
         if let Some(id) = app.desk.request.take() {
             let after = app.desk.after.take();
+            #[cfg(any(target_os = "linux", windows))]
+            if id == app.desk.id {
+                app.close_project_window();
+            }
             if id != app.desk.id {
                 let Some(index) = self.parked.iter().position(|other| other.desk.id == id) else {
                     return false;
@@ -449,10 +686,16 @@ impl Desk {
                 let next = self.parked.remove(index);
                 self.activate(app, next, false);
             }
-            if let Some(command) =
-                after.filter(|_| matches!(app.mode, Mode::Normal) && app.modal.is_none())
-            {
-                app.run_command(command, vec![]);
+            if let Some((_, command)) = after.filter(|(target, _)| *target == app.desk.id) {
+                if matches!(app.mode, Mode::Normal) && app.modal.is_none() {
+                    // Always show the target's own unsaved changes and terminal choices.
+                    app.quit_armed = false;
+                    app.run_command(command, vec![]);
+                } else if command == "ssh.redial" || command == "session.connections" {
+                    app.notify(t!("Finish the open dialog before managing connections."));
+                } else if command == "app.quit" {
+                    app.notify(t!("Finish the open dialog before closing this session."));
+                }
             }
             return true;
         }
@@ -462,8 +705,11 @@ impl Desk {
         }
         self.next_tick = Some(now + Duration::from_millis(200));
         for other in &mut self.parked {
+            if other.desk.secondary {
+                continue;
+            }
             if let Some(hub) = &self.sync {
-                crate::sync_hub::Hub::manage_mail(other, hub.managed());
+                hub.manage_mail(other, false);
             }
             other.tick_slot();
         }
@@ -474,6 +720,110 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_tabs_keep_state_and_dirty_mark_in_narrow_cells() {
+        let mut tab = App::new_default().tab_summary();
+        tab.title = "项目一个很长的名字".into();
+        tab.dirty = true;
+        tab.jobs.push("build".into());
+        for width in [12, 17, 24, 50] {
+            let line = tab.line(width, true);
+            assert!(line.width() <= width);
+            let text = line.to_string();
+            assert!(text.contains('*') && text.contains("▶"), "{text}");
+        }
+        assert_eq!(tab.status().2, Color::Green);
+        tab.alerts.push("check".into());
+        assert_eq!(tab.status().2, Color::LightRed);
+        assert!(tab.line(42, false).to_string().contains("Alerts 1 ▶1"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn connection_center_selects_by_id_and_esc_never_switches() {
+        use ratatui::crossterm::event::KeyCode;
+        let data = tempfile::tempdir().unwrap();
+        let _guard = crate::workspaces::test_data_dir(data.path());
+        let mut desk = Desk::default();
+        let mut app = App::new_default();
+        app.desk.id = 10;
+        app.session_name = "studio".into();
+        let mut other = App::new_default();
+        other.desk.id = 20;
+        other.session_name = "other-session".into();
+        other.desk.parked = true;
+        desk.parked.push(other);
+        desk.sync(&mut app);
+        app.run_command("session.connections", vec![]);
+        let text = crate::tests::screen(&mut app);
+        assert!(text.contains("Connection center") && text.contains("other-session"));
+        app.handle_key(KeyCode::Down.into());
+        app.handle_key(KeyCode::Esc.into());
+        assert!(app.desk.request.is_none());
+        app.run_command("session.connections", vec![]);
+        app.handle_key(KeyCode::End.into());
+        app.handle_key(KeyCode::Enter.into());
+        assert!(desk.poll(&mut app));
+        assert_eq!(app.desk.id, 20);
+        assert_eq!(app.session_name, "other-session");
+    }
+
+    #[test]
+    fn right_click_close_targets_the_parked_session_and_requires_confirmation() {
+        let data = tempfile::tempdir().unwrap();
+        let _guard = crate::workspaces::test_data_dir(data.path());
+        let mut desk = Desk::default();
+        let mut app = App::new_default();
+        app.desk.id = 100;
+        app.session_name = "first".into();
+        let mut other = App::new_default();
+        other.desk.id = 200;
+        other.session_name = "second".into();
+        other.desk.parked = true;
+        desk.parked.push(other);
+        desk.sync(&mut app);
+        crate::tests::screen(&mut app);
+        let (area, _) = *app.desk.hits.iter().find(|(_, id)| *id == 200).unwrap();
+        assert!(app.desk_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: area.x,
+            row: area.y,
+            modifiers: ratatui::crossterm::event::KeyModifiers::NONE
+        }));
+        let Mode::Context(menu) = &mut app.mode else {
+            panic!("menu missing")
+        };
+        menu.selected = menu
+            .items
+            .iter()
+            .position(|i| i.command.as_str() == "session.focus 200 close")
+            .unwrap();
+        app.handle_context_key(ratatui::crossterm::event::KeyCode::Enter.into());
+        assert!(desk.poll(&mut app));
+        assert_eq!(app.desk.id, 200);
+        assert!(!app.quit);
+        assert!(crate::tests::screen(&mut app).contains("Close session second?"));
+        app.handle_key(ratatui::crossterm::event::KeyCode::Esc.into());
+        assert!(!app.quit && app.desk.tabs.len() == 2);
+    }
+
+    #[test]
+    fn closing_a_project_prefers_another_main_window_project() {
+        let mut desk = Desk::default();
+        let mut current = App::new_default();
+        let mut other = App::new_default();
+        let mut separate = App::new_default();
+        other.desk.id = 42;
+        separate.desk.id = 43;
+        separate.desk.secondary = true;
+        desk.parked = vec![other, separate];
+        assert!(desk.resume(&mut current));
+        assert_eq!(current.desk.id, 42);
+        assert!(desk.parked[0].desk.secondary);
+        assert!(desk.resume(&mut current));
+        assert_eq!(current.desk.id, 43);
+    }
 
     #[test]
     fn remote_cache_has_one_writer_even_when_parked() {

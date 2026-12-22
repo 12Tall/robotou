@@ -34,15 +34,22 @@ use crate::ssh::{unanswered_authentication, OpenSsh, SshError};
 pub struct Link {
     pub client: Client,
     child: Option<Child>,
+    route_lease: Option<tempfile::NamedTempFile>,
 }
 
 impl Link {
+    pub(crate) fn with_lease(mut self, lease: Option<tempfile::NamedTempFile>) -> Self {
+        self.route_lease = lease;
+        self
+    }
+
     /// A connection to the server at the other end of `child`'s pipes, which the link now owns
     /// and ends with.
     pub fn over_child(client: Client, child: Child) -> Link {
         Link {
             client,
             child: Some(child),
+            route_lease: None,
         }
     }
 
@@ -51,6 +58,7 @@ impl Link {
         Link {
             client,
             child: None,
+            route_lease: None,
         }
     }
 }
@@ -99,7 +107,9 @@ fn ssh_opener(
     move |cancel| {
         let started = Instant::now();
         crate::ssh::check_destination(&destination).map_err(|e| io::Error::other(e.to_string()))?;
-        let (mut command, ticket) = ssh.command(&destination, ssh.args(&destination, &line));
+        let (mut command, ticket, lease) = ssh
+            .command(&destination, ssh.args(&destination, &line), &cancel, true)
+            .map_err(io::Error::other)?;
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -129,7 +139,7 @@ fn ssh_opener(
             match result.recv_timeout(Duration::from_millis(20)) {
                 Ok(Ok(client)) => {
                     ssh.done(ticket, RunEnd::Succeeded);
-                    return Ok(Link::over_child(client, child));
+                    return Ok(Link::over_child(client, child).with_lease(lease));
                 }
                 Ok(Err(e)) => {
                     // A password the host no longer takes must not be sent with every request
@@ -293,6 +303,7 @@ struct SharedLink {
 
 /// The connection to a host's server, made when first needed and made again when it ended.
 pub struct HostLink {
+    pub(crate) usb_probe_busy: Arc<AtomicBool>,
     shared: Arc<SharedLink>,
 }
 
@@ -310,6 +321,7 @@ impl HostLink {
 
     fn from_parts(open: Opener, status: ConnectionStatus, generation: u64) -> HostLink {
         HostLink {
+            usb_probe_busy: Arc::default(),
             shared: Arc::new(SharedLink {
                 open,
                 state: Mutex::new(LinkState {
@@ -364,6 +376,22 @@ impl HostLink {
     /// Leaves replacement logins to the [`crate::Connection`] that owns this link.
     pub(crate) fn managed_by_connection(&self) {
         self.state().managed = true;
+    }
+
+    /// Only used after the user has chosen to interrupt a live session.
+    /// Keep the shared handle so panes receive the successor transport.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn end_for_redial(&self) {
+        let mut state = self.state();
+        if let Some(opening) = state.opening.take() {
+            opening.cancel.store(true, Ordering::SeqCst);
+        }
+        let old = std::mem::replace(&mut state.status, ConnectionStatus::Down);
+        self.shared.changed.notify_all();
+        drop(state);
+        if let ConnectionStatus::Connected(link) = old {
+            retire(link);
+        }
     }
 
     /// Whether a connection installed here has ended and needs its owning connection to replace it.
@@ -556,12 +584,26 @@ impl HostLink {
 
     /// The client of the connection while there is one; never makes one, so no login starts.
     pub fn connected(&self) -> Option<Client> {
-        match &self.state().status {
+        self.pin_connected().map(|(client, _)| client)
+    }
+
+    /// Snapshot both pieces under one lock, without opening or retrying a link.
+    pub fn pin_connected(&self) -> Option<(Client, u64)> {
+        let state = self.state();
+        match &state.status {
             ConnectionStatus::Connected(link) if !link.client.is_closed() => {
-                Some(link.client.clone())
+                Some((link.client.clone(), state.generation))
             }
             _ => None,
         }
+    }
+
+    pub(crate) fn pin_current(&self, client: &Client, generation: u64) -> bool {
+        let state = self.state();
+        state.generation == generation
+            && matches!(&state.status,
+            ConnectionStatus::Connected(link)
+                if !link.client.is_closed() && link.client.connection_id() == client.connection_id())
     }
 
     /// The connected client now. When it is down, starts the one opener and answers
@@ -1164,6 +1206,25 @@ impl RemoteFiles for ServerFiles {
             .map_err(|error| ScopedError::from_io(error, false))
     }
 
+    fn scoped_image(
+        &self,
+        path: &ScopedPath,
+        view: robotou_server::pixels::View,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Option<(robotou_server::pixels::Frame, Version)>, ScopedError> {
+        let path = wire_path(path);
+        self.link
+            .with(|client| {
+                if !client.can(robotou_server::pixels::CAP) {
+                    return Ok(None);
+                }
+                client
+                    .scoped_image(&self.root, &path, view, cancel)
+                    .map(|(frame, v)| Some((frame, version(v))))
+            })
+            .map_err(|err| ScopedError::from_io(err, false))
+    }
+
     fn scoped_fetch(&self, path: &ScopedPath, limit: u64) -> Result<Fetched, ScopedError> {
         let path = wire_path(path);
         self.link
@@ -1216,7 +1277,7 @@ impl RemoteFiles for ServerFiles {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct OneWrite(bool);
@@ -1715,12 +1776,12 @@ mod tests {
     use std::time::Duration;
 
     /// A server on a place of its own; stopped when dropped.
-    struct Server {
+    pub(crate) struct Server {
         place: Place,
     }
 
     impl Server {
-        fn start(place: &Place) -> Server {
+        pub(crate) fn start(place: &Place) -> Server {
             let (ready, started) = std::sync::mpsc::channel();
             let at = place.clone();
             std::thread::spawn(move || {

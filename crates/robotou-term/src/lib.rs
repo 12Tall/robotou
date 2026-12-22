@@ -6,10 +6,12 @@
 //! shell; it is what the tests use.
 
 mod completion;
+mod graphics;
 pub mod history;
 pub mod kept;
 mod keys;
 mod mouse;
+mod output;
 mod relaunch;
 mod selection;
 pub mod session;
@@ -28,9 +30,7 @@ use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
 use robotou_core::clipboard::{copied_note, Clipboard};
 use robotou_core::t;
-use robotou_core::{
-    cells, find_place_at, find_url_at, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind,
-};
+use robotou_core::{cells, Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vt100::MouseProtocolMode;
@@ -173,6 +173,8 @@ pub struct TerminalPane {
     /// Directory for new sessions when there is no active session to copy from.
     root: PathBuf,
     sessions: Vec<TermSession>,
+    // Keep hits bound to the visible frame even if another session exits.
+    strip: Vec<(u64, usize)>,
     active: usize,
     /// Never starts shells; see [`TerminalPane::new_detached`].
     detached: bool,
@@ -224,6 +226,7 @@ impl TerminalPane {
         TerminalPane {
             root,
             sessions: Vec::new(),
+            strip: Vec::new(),
             active: 0,
             detached: false,
             pending: Vec::new(),
@@ -614,6 +617,62 @@ impl TerminalPane {
         self.add_session(name, cwd, None)
     }
 
+    /// A client-side connection never participates in shell persistence or host reattachment.
+    pub fn open_device(
+        &mut self,
+        name: &str,
+        endpoint: session::device::Endpoint,
+    ) -> Result<(), String> {
+        self.dismiss_completion();
+        if self.pending.is_empty() {
+            self.started = true;
+        } else {
+            self.ensure_started();
+        }
+        if let Some(i) = self.sessions.iter().position(|s| s.name == name) {
+            let old = &self.sessions[i];
+            if old.endpoint().is_none() || (!old.exited() && old.endpoint() != Some(&endpoint)) {
+                return Err(t!("This terminal name is in use. Close it first."));
+            }
+            if !old.exited() {
+                self.activate(i);
+                self.hide = false;
+                return Ok(());
+            }
+            self.sessions[i] = TermSession::connect_device(name, &self.root, self.size, endpoint)?;
+            self.activate(i);
+        } else {
+            let session = TermSession::connect_device(name, &self.root, self.size, endpoint)?;
+            self.sessions.push(session);
+            self.activate(self.sessions.len() - 1);
+        }
+        self.start_error = None;
+        self.hide = false;
+        Ok(())
+    }
+
+    pub fn show_device(&mut self, name: &str, reconnect: bool) -> Result<(), String> {
+        let i = self
+            .sessions
+            .iter()
+            .position(|s| s.name == name && s.endpoint().is_some())
+            .ok_or_else(|| t!("Device session closed."))?;
+        if reconnect && self.sessions[i].exited() {
+            return self.open_device(name, self.sessions[i].endpoint().unwrap().clone());
+        }
+        self.activate(i);
+        self.hide = false;
+        Ok(())
+    }
+
+    pub fn device_sessions(&self) -> Vec<(String, bool)> {
+        self.sessions
+            .iter()
+            .filter(|s| s.endpoint().is_some())
+            .map(|s| (s.name.clone(), !s.exited()))
+            .collect()
+    }
+
     /// Opens a session running `program` with `args` instead of a shell, called `name`, or
     /// switches to the session of that name when there is one. With `relaunch`, the command is
     /// started again when its connection is lost (see [`relaunch`]); such sessions are not saved.
@@ -947,7 +1006,11 @@ impl TerminalPane {
             self.hide = true;
             return Ok(());
         }
-        let index = self.active;
+        self.close_tab(self.active);
+        Ok(())
+    }
+
+    fn close_tab(&mut self, index: usize) {
         let mut gone = self.sessions.remove(index);
         if gone.host_is_shown() {
             // Unlike workspace detach, an explicit close ends the displayed host shell.
@@ -961,8 +1024,11 @@ impl TerminalPane {
         if let Some(name) = &gone.kept {
             kept::end(name);
         }
-        self.after_removal(index);
-        Ok(())
+        if index == self.active {
+            self.after_removal(index);
+        } else if index < self.active {
+            self.active -= 1;
+        }
     }
 
     /// After the session at `index` went: the one before it is active, or, with none left, the
@@ -986,6 +1052,10 @@ impl TerminalPane {
         let mut index = 0;
         while index < self.sessions.len() {
             let session = &mut self.sessions[index];
+            if session.endpoint().is_some() {
+                index += 1;
+                continue;
+            }
             let ended = match &session.relaunch {
                 Some(r) => r.ended_by_itself,
                 None => session.exited(),
@@ -1023,6 +1093,15 @@ impl TerminalPane {
     }
 
     fn rename_active(&mut self, name: &str) -> Result<(), String> {
+        if self
+            .sessions
+            .get(self.active)
+            .is_some_and(|s| s.endpoint().is_some())
+        {
+            return Err(t!(
+                "Close this terminal before editing or deleting its profile."
+            ));
+        }
         let name = name.trim();
         if name.is_empty() {
             return Err(t!("usage: term rename <name>"));
@@ -1196,10 +1275,56 @@ impl TerminalPane {
                     None if s.exited() => text.push_str(&format!(" {}", t!("(exited)"))),
                     None => {}
                 }
-                text.push(' ');
+                text.push_str(" × ");
                 (text, i == self.active)
             })
             .collect()
+    }
+
+    fn draw_tabs(&mut self, area: Rect, buf: &mut Buffer) {
+        let mut labels = self.tab_labels();
+        let width = usize::from(area.width);
+        let limit = width.min((width / labels.len()).saturating_sub(1).max(12));
+        let mut first = 0;
+        let mut used = 0;
+        for (i, (text, _)) in labels.iter_mut().enumerate() {
+            if cells::width(text) > limit {
+                let name = text.trim_end_matches(" × ");
+                *text = if limit >= 5 {
+                    format!("{} × ", cells::cut(name, limit - 3))
+                } else {
+                    cells::cut(name, limit)
+                };
+            }
+            let size = cells::width(text);
+            while used + size > width && first < i && i <= self.active {
+                used -= self.strip[first].1 + 1;
+                first += 1;
+            }
+            if used + size > width {
+                break;
+            }
+            self.strip.push((self.sessions[i].tab_id, size));
+            used += size + 1;
+        }
+        let end = self.strip.len();
+        self.strip.drain(..first);
+        view::draw_strip(area, buf, &labels[first..end]);
+    }
+
+    fn tab_hit(&self, column: u16) -> Option<(usize, bool)> {
+        if self.strip.is_empty() {
+            // Before the first frame, only allow selection.
+            let (index, _) = mouse::strip_hit(
+                self.tab_labels().iter().map(|(text, _)| cells::width(text)),
+                column,
+            )?;
+            return Some((index, false));
+        }
+        let (at, close) = mouse::strip_hit(self.strip.iter().map(|(_, width)| *width), column)?;
+        let (id, width) = self.strip[at];
+        let index = self.sessions.iter().position(|s| s.tab_id == id)?;
+        Some((index, close && width >= 5))
     }
 
     /// Scrolls the active view by `delta` rows (positive = further back).
@@ -1235,14 +1360,15 @@ impl TerminalPane {
         }
         if ev.row == 0 {
             if ev.kind == MouseEventKind::Down(MouseButton::Left) {
-                let widths: Vec<usize> = self
-                    .tab_labels()
-                    .iter()
-                    .map(|(text, _)| cells::width(text))
-                    .collect();
-                if let Some(index) = mouse::strip_index(&widths, ev.column) {
-                    self.activate(index);
-                    self.sessions[index].unread = false;
+                match self.tab_hit(ev.column) {
+                    Some((index, true)) if !ctx.double_click() && !ctx.triple_click() => {
+                        self.close_tab(index)
+                    }
+                    Some((index, false)) => {
+                        self.activate(index);
+                        self.sessions[index].unread = false;
+                    }
+                    _ => {}
                 }
             }
             return Handled::Yes;
@@ -1259,28 +1385,31 @@ impl TerminalPane {
             row: ev.row - 1,
             ..ev
         };
-        // Ctrl+click on a URL on screen opens it in the browser, unless the program asked for the
-        // mouse itself.
+        // Leave applications that requested mouse reporting in control.
         if ev.kind == MouseEventKind::Down(MouseButton::Left)
             && ev.modifiers.contains(KeyModifiers::CONTROL)
             && mode == MouseProtocolMode::None
         {
-            let line = session.screen_with(|s| {
-                let cols = s.size().1.get();
-                s.rows(0, cols).nth(usize::from(body.row))
-            });
-            let column = line
-                .as_deref()
-                .map_or(0, |text| cells::char_at(text, usize::from(body.column)));
-            if let Some(url) = line.as_deref().and_then(|text| find_url_at(text, column)) {
-                ctx.run("browser.new_tab", vec![url]);
-                return Handled::Yes;
-            }
-            // A file a compiler or a test named (`src/main.rs:12:5`) opens in the editor.
-            if let Some(place) = line.as_deref().and_then(|text| find_place_at(text, column)) {
-                let path = self.place_path(&place.path);
-                let at = |n: Option<u32>| n.unwrap_or(1).saturating_sub(1);
-                ctx.open_at(path, at(place.line), at(place.col));
+            if let Some(link) = self.output_link(body.row, body.column) {
+                match link {
+                    output::Link::Url(url) => ctx.run("browser.new_tab", vec![url]),
+                    output::Link::Image(image) => {
+                        let path = self.place_path(&image);
+                        ctx.run(
+                            if robotou_core::links::terminal_image(&path) {
+                                "file.preview_image"
+                            } else {
+                                "file.preview_window"
+                            },
+                            vec![path.to_string_lossy().into_owned()],
+                        );
+                    }
+                    output::Link::Source(place) => {
+                        let path = self.place_path(&place.path);
+                        let at = |n: Option<u32>| n.unwrap_or(1).saturating_sub(1);
+                        ctx.open_at(path, at(place.line), at(place.col));
+                    }
+                }
                 return Handled::Yes;
             }
         }
@@ -1319,12 +1448,19 @@ impl TerminalPane {
         Handled::Yes
     }
 
-    /// The text of row `row` of the active screen's body.
-    fn body_line(&self, row: u16) -> Option<String> {
-        self.sessions.get(self.active)?.screen_with(|s| {
-            let cols = s.size().1.get();
-            s.rows(0, cols).nth(usize::from(row))
-        })
+    /// Resolve the visible link once for both hover and activation.
+    fn output_link(&self, row: u16, column: u16) -> Option<output::Link> {
+        let session = self.sessions.get(self.active)?;
+        let link = session.screen_with(|s| output::link_at(s, row, column))?;
+        // Device output and independent SSH connections have no workspace file backend.
+        if matches!(link, output::Link::Image(_)) && !self.can_preview_image(session) {
+            return None;
+        }
+        Some(link)
+    }
+
+    fn can_preview_image(&self, session: &TermSession) -> bool {
+        session.endpoint().is_none() && (self.remote || session.relaunch.is_none())
     }
 
     /// Where a path printed in the active session is: from the shell's directory for a local
@@ -1411,6 +1547,7 @@ impl Pane for TerminalPane {
         focused: bool,
         scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
     ) {
+        self.strip.clear();
         self.displayed_suggestion = None;
         self.set_pane_focus(focused && !area.is_empty());
         if area.is_empty() {
@@ -1452,7 +1589,7 @@ impl Pane for TerminalPane {
         }
         let [strip, body] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
-        view::draw_strip(strip, buf, &self.tab_labels());
+        self.draw_tabs(strip, buf);
         if body.is_empty() {
             return;
         }
@@ -1472,6 +1609,7 @@ impl Pane for TerminalPane {
                 if session
                     .screen_with_completion(&context, |screen| {
                         view::draw_screen(body, buf, screen, focused, selection.as_ref());
+                        // Native images are deliberately hidden under terminal overlays.
                         completion::draw_popup(body, buf, &mut open);
                     })
                     .is_some()
@@ -1484,8 +1622,12 @@ impl Pane for TerminalPane {
                     });
                 }
             } else {
+                let graphics = session.graphics_snapshot();
                 let drawn = session.screen_with_suggestion(self.size, |screen, suggestion| {
                     view::draw_screen(body, buf, screen, focused, selection.as_ref());
+                    if selection.is_none() {
+                        graphics.draw(body, screen);
+                    }
                     let suggestion = suggestion.filter(|_| focused && selection.is_none());
                     if let Some(ghost) = &suggestion {
                         view::draw_ghost(body, buf, ghost.cursor, &ghost.shown);
@@ -1673,6 +1815,11 @@ impl Pane for TerminalPane {
         self.sessions.len()
     }
 
+    fn terminal_tab_at(&self, column: u16) -> Option<(u64, bool)> {
+        let (index, _) = self.tab_hit(column)?;
+        Some((self.sessions[index].tab_id, index == self.active))
+    }
+
     fn recent_output_in(&self, name: &str, lines: usize) -> Option<String> {
         let session = self.sessions.iter().find(|s| s.name == name)?;
         Some(session.recent_lines(lines).join("\n"))
@@ -1744,6 +1891,7 @@ impl Pane for TerminalPane {
             | PaneEvent::Removed(_)
             | PaneEvent::FilesChanged(_)
             | PaneEvent::Locations { .. }
+            | PaneEvent::AgentDraftAdd(_)
             | PaneEvent::AgentSendExpanded { .. }
             | PaneEvent::AgentToolResult { .. }
             | PaneEvent::AgentPreview { .. }
@@ -1764,13 +1912,13 @@ impl Pane for TerminalPane {
     }
 
     fn menu(&self) -> Vec<MenuItem> {
-        [
-            ("c", "new session", "term.new"),
-            ("x", "close session", "term.close"),
-            ("r", "rename session", "term.rename_prompt"),
+        let mut items: Vec<_> = [
+            ("Alt+T", "new session", "term.new"),
+            ("Alt+W", "close session", "term.close"),
+            ("F2", "rename session", "term.rename_prompt"),
             ("u", "scroll to bottom", "term.scroll_bottom"),
-            ("y", "copy selection", "term.copy"),
-            ("p", "paste", "term.paste_clipboard"),
+            ("Ctrl+Shift+C", "copy selection", "term.copy"),
+            ("Ctrl+Shift+V", "paste", "term.paste_clipboard"),
             ("d", "clear", "term.clear"),
         ]
         .into_iter()
@@ -1779,35 +1927,73 @@ impl Pane for TerminalPane {
             label: label.to_string(),
             command: command.into(),
         })
-        .collect()
+        .collect();
+        if self.preview_selection().is_some() {
+            items.push(MenuItem {
+                key: String::new(),
+                label: "Preview image in terminal".into(),
+                command: "file.preview_image".into(),
+            });
+            items.push(MenuItem {
+                key: String::new(),
+                label: "Preview in separate window".into(),
+                command: "file.preview_window".into(),
+            });
+        }
+        items
     }
 
     /// On a URL or a file place in the output: what Ctrl+click does with it.
     fn tooltip(&self, column: u16, row: u16) -> Option<Vec<String>> {
         if row == 0 {
-            return None;
+            let (index, close) = self.tab_hit(column)?;
+            let name = self.sessions[index].name.clone();
+            return Some(if close {
+                vec![t!("Close this terminal"), name]
+            } else {
+                vec![name]
+            });
         }
         let session = self.sessions.get(self.active)?;
         if session.screen_with(|s| s.mouse_protocol_mode()) != MouseProtocolMode::None {
             return None;
         }
-        let line = self.body_line(row - 1)?;
-        let column = cells::char_at(&line, usize::from(column));
-        if let Some(url) = find_url_at(&line, column) {
-            return Some(vec![url, t!("Ctrl+click opens it in the browser")]);
+        match self.output_link(row - 1, column)? {
+            output::Link::Url(url) => Some(vec![url, t!("Ctrl+click opens it in the browser")]),
+            output::Link::Image(path) => Some(vec![
+                path.clone(),
+                if robotou_core::links::terminal_image(Path::new(&path)) {
+                    t!("Ctrl+click previews this image in the terminal")
+                } else {
+                    t!("Ctrl+click previews this image in a separate window")
+                },
+            ]),
+            output::Link::Source(place) => {
+                let mut shown = place.path;
+                if let Some(n) = place.line {
+                    shown.push_str(&format!(":{n}"));
+                }
+                Some(vec![shown, t!("Ctrl+click opens it in the editor")])
+            }
         }
-        let place = find_place_at(&line, column)?;
-        let mut shown = place.path.clone();
-        if let Some(n) = place.line {
-            shown.push_str(&format!(":{n}"));
+    }
+
+    fn preview_selection(&self) -> Option<PathBuf> {
+        let selection = self.selection?;
+        let session = self.sessions.get(self.active)?;
+        if !self.can_preview_image(session) {
+            return None;
         }
-        Some(vec![shown, t!("Ctrl+click opens it in the editor")])
+        let text = session.screen_with(|s| selection.text(s));
+        output::image_path(&text).map(|image| self.place_path(image))
     }
 
     fn context_menu(&self) -> Vec<MenuItem> {
         // Copy and paste first; then the shortcut menu's entries.
         let mut items = self.menu();
-        items.sort_by_key(|item| !matches!(item.key.as_str(), "y" | "p"));
+        items.sort_by_key(|item| {
+            !matches!(item.command.as_str(), "term.copy" | "term.paste_clipboard")
+        });
         items
     }
 
@@ -1815,9 +2001,9 @@ impl Pane for TerminalPane {
         [
             ("drag", "select and copy"),
             ("Ctrl+Shift+V", "paste"),
-            ("Alt+T", "new"),
-            ("Alt+W", "close"),
-            ("Alt+←/→", "switch"),
+            (">subtab.new", "new"),
+            (">subtab.close", "close"),
+            (">subtab.prev|subtab.next", "switch"),
             ("Shift+PgUp", "scroll"),
         ]
         .into_iter()
@@ -1843,7 +2029,7 @@ impl Pane for TerminalPane {
             let saved = self
                 .sessions
                 .iter()
-                .filter(|s| s.relaunch.is_none())
+                .filter(|s| s.relaunch.is_none() && s.endpoint().is_none())
                 .map(|s| SavedSession {
                     name: s.name.clone(),
                     cwd: session_cwd(s).to_string_lossy().into_owned(),
@@ -1852,7 +2038,7 @@ impl Pane for TerminalPane {
                 .collect();
             let before = self.sessions[..self.active.min(self.sessions.len())]
                 .iter()
-                .filter(|s| s.relaunch.is_none())
+                .filter(|s| s.relaunch.is_none() && s.endpoint().is_none())
                 .count();
             (saved, before)
         };
@@ -1954,6 +2140,18 @@ impl Pane for TerminalPane {
                 Ok(())
             }
             "term.close" => self.close_active(),
+            "term.close_tab" => {
+                if let [id] = args {
+                    if let Some(index) = id
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|id| self.sessions.iter().position(|s| s.tab_id == id))
+                    {
+                        self.close_tab(index);
+                    }
+                }
+                Ok(())
+            }
             // `[name, program, args…]`: a session running a command, started again after a
             // lost connection (`term.open_relaunch`) or not (`term.open_command`).
             "term.open_relaunch" | "term.open_command" => match args {

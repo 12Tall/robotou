@@ -1,7 +1,7 @@
 # MAIL-FULL implementation milestone
 
 MAIL-FULL is delivered as 22 independently reviewable passes, each with its own tests in both
-UI surfaces (TUI and Web) and both supported languages. Mail becomes robotou's first bundled, optional
+UI surfaces (desktop and terminal) and both supported languages. Mail becomes robotou's first bundled, optional
 add-on (passes 01–03); features are then added to its shared service.
 
 Decisions taken with the user:
@@ -41,8 +41,8 @@ Decisions taken with the user:
 ## Pass 01 implementation note
 
 Turning a bundled add-on on is live. Turning Mail off in Pass 01 persists the explicit choice and
-shows a restart-required notice, but intentionally leaves running panes, Web/Agent work and local
-listeners untouched until robotou restarts. A disabled cold start constructs none of them. Reliable
+shows a restart-required notice, but intentionally leaves running panes and Mail Agent work
+untouched until robotou restarts. A disabled cold start constructs none of them. Reliable
 live disable belongs to Pass 03's single service owner, generation-scoped handles and cooperative
 cancellation; the registry preparation API is reserved for that work.
 
@@ -59,9 +59,8 @@ Pass 00 records, without changing product behavior:
 
 - TUI dirty composers survive focus/list navigation and block replacement by Mail Agent drafts.
 - Selecting a row does not read it; explicit open/double-click does.
-- Lock invalidates the shared generation and leaves Web Mail as a redacted locked shell.
+- Lock invalidates the shared generation and clears the reader.
 - SMTP success followed by uncertain Sent APPEND is success with an explicit unknown copy outcome; it never triggers another send.
 - Mail Agent mutations require immutable explicit approval, execute exactly once, and rejection never mutates.
-- Web Mail preserves dirty-draft navigation confirmation and reports uncertain Sent-copy outcomes structurally.
 
 Deterministic fixtures live in `crates/robotou-mail/src/testing.rs`: joinable IMAP/SMTP handles, barriers, a saturating manual clock, a frozen v1 vault, mailboxes over 200 messages, UIDVALIDITY resets, sparse UIDs, MIME attachments, and lost acknowledgements. Pass 00 remains awaiting review until its acceptance gates are independently confirmed.

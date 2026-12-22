@@ -34,18 +34,18 @@ impl Peer for Mock {
     fn scope(&self) -> (&str, &str) {
         (if self.other { "other" } else { "account" }, "calendar")
     }
-    fn changes(&mut self, cursor: &str) -> Result<Page> {
+    fn changes(&mut self, cursor: &str) -> Result<Option<Page>> {
         let start = if cursor.is_empty() {
             0
         } else {
             cursor.parse::<usize>()?
         };
         let end = (start + 2).min(self.log.len());
-        Ok(Page {
+        Ok(Some(Page {
             changes: self.log[start..end].to_vec(),
             cursor: end.to_string(),
             more: end < self.log.len(),
-        })
+        }))
     }
     fn send(&mut self, write: &Write) -> Result<Change> {
         self.writes += 1;
@@ -266,5 +266,49 @@ fn bad_page_rolls_back_and_wrong_account_or_rejected_write_cannot_advance_baseli
     run(&db, &mut peer)?;
     assert_eq!(peer.writes, 2);
     assert!(peer.records["first"].spec.contains("Local"));
+    Ok(())
+}
+
+#[test]
+fn calendar_destination_uploads_once_and_cannot_detach_a_frozen_post() -> Result<()> {
+    use crate::calendar::destination::{Overview, Status};
+    let (db, mut peer) = setup()?;
+    let cal = Calendar::default();
+    let dir = tempfile::tempdir()?;
+    let overview = || Overview::load(&db, dir.path());
+    let mut choice = overview()?.choice(None);
+    assert!(choice.outlook);
+    choice.outlook = false;
+    let tx = db.unchecked_transaction()?;
+    cal.save(&tx, None, "2028-02-29 | Private")?;
+    let id = tx.last_insert_rowid();
+    choice.apply(&tx, id)?;
+    tx.commit()?;
+    run(&db, &mut peer)?;
+    assert_eq!(peer.writes, 0);
+    let key = Key(id, 1);
+    let mut choice = overview()?.choice(Some(key));
+    assert!(!choice.outlook);
+    choice.outlook = true;
+    let tx = db.unchecked_transaction()?;
+    choice.apply(&tx, id)?;
+    tx.commit()?;
+    assert_eq!(overview()?.status(key), Status::Queued);
+    let mut stale = overview()?.choice(Some(key));
+    stale.outlook = false;
+    peer.lose_response = true;
+    assert!(run(&db, &mut peer).is_err());
+    assert_eq!(overview()?.status(key), Status::Unconfirmed);
+    assert!(!overview()?.choice(Some(key)).selectable);
+    let tx = db.unchecked_transaction()?;
+    cal.save(&tx, Some(key), "2028-02-29 | Not public")?;
+    assert!(stale.apply(&tx, id).is_err());
+    tx.rollback()?;
+    run(&db, &mut peer)?;
+    run(&db, &mut peer)?;
+    assert_eq!(overview()?.status(key), Status::Synced);
+    assert_eq!(peer.writes, 1);
+    assert_eq!(peer.records.len(), 1);
+    assert!(events(&db)?[0].1.title == "Private");
     Ok(())
 }

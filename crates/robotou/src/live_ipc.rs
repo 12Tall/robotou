@@ -7,12 +7,16 @@ use std::time::Duration;
 mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::*;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::*;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub(crate) use windows::*;
 
-const MAX_MESSAGE: usize = 8 * 1024 * 1024;
+pub(super) const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn checked_length(length: usize) -> io::Result<usize> {

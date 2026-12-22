@@ -19,9 +19,12 @@ toml.workspace = true
 thiserror.workspace = true
 zeroize = "1"
 tempfile.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 url.workspace = true
 flate2.workspace = true
-sha2.workspace = true
 zip.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.31", features = ["socket", "net", "uio", "poll"] }

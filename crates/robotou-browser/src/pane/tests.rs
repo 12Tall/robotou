@@ -239,7 +239,7 @@ fn back_and_forward_restore_the_scroll_position() {
     open(&mut pane, &format!("{base}/long"));
     draw(&mut pane, W, H);
     for _ in 0..5 {
-        press(&mut pane, KeyCode::Char('j'));
+        press(&mut pane, KeyCode::Down);
     }
     assert_eq!(pane.active_tab().scroll, 5);
     open(&mut pane, &format!("{base}/two"));
@@ -452,11 +452,11 @@ fn find_in_page_moves_between_matches() {
     let mut pane = BrowserPane::new();
     open(&mut pane, &format!("{base}/long"));
     draw(&mut pane, W, H);
-    press(&mut pane, KeyCode::Char('/'));
+    key(&mut pane, KeyCode::Char('f'), KeyModifiers::CONTROL);
     type_text(&mut pane, "needle");
     press(&mut pane, KeyCode::Enter);
     assert_eq!(pane.status().as_deref(), Some("find: needle  1/3"));
-    press(&mut pane, KeyCode::Char('n'));
+    press(&mut pane, KeyCode::F(3));
     assert_eq!(pane.status().as_deref(), Some("find: needle  2/3"));
     let doc = pane.active_tab().doc.as_ref().expect("doc");
     let row_30 = doc
@@ -465,8 +465,8 @@ fn find_in_page_moves_between_matches() {
         .position(|l| l.text().contains("row 30"))
         .expect("row 30");
     assert_eq!(pane.active_tab().scroll, row_30);
-    press(&mut pane, KeyCode::Char('N'));
-    press(&mut pane, KeyCode::Char('N'));
+    key(&mut pane, KeyCode::F(3), KeyModifiers::SHIFT);
+    key(&mut pane, KeyCode::F(3), KeyModifiers::SHIFT);
     assert_eq!(pane.status().as_deref(), Some("find: needle  3/3"));
     press(&mut pane, KeyCode::Esc);
     assert!(pane.active_tab().find.is_none());
@@ -492,14 +492,14 @@ fn about_home_and_history_list_the_pages() {
 }
 
 #[test]
-fn a_failed_load_shows_the_error_and_r_retries() {
+fn a_failed_load_shows_the_error_and_f5_retries() {
     install_test_agent();
     let mut pane = BrowserPane::new();
     open(&mut pane, "http://127.0.0.1:1/");
     let text = screen(&mut pane);
     assert!(text.contains("Could not load"), "{text}");
-    assert!(text.contains("press r to retry"));
-    press(&mut pane, KeyCode::Char('r'));
+    assert!(text.contains("press F5 to retry"));
+    press(&mut pane, KeyCode::F(5));
     assert!(pane.active_tab().is_loading());
     settle(&mut pane);
     assert!(matches!(pane.active_tab().load, Load::Error(_)));
@@ -521,7 +521,7 @@ fn binary_responses_say_so_and_text_is_shown_as_is() {
     open(&mut pane, &format!("{base}/binary"));
     let text = screen(&mut pane);
     assert!(text.contains("binary content (image/png"), "{text}");
-    assert!(text.contains("press s to save"));
+    assert!(text.contains("press Ctrl+S to save"));
     open(&mut pane, &format!("{base}/text"));
     assert!(screen(&mut pane).contains("plain text line"));
 }
@@ -545,13 +545,13 @@ fn wide_preformatted_lines_scroll_sideways() {
     let mut pane = BrowserPane::new();
     open(&mut pane, &format!("{base}/wide"));
     draw(&mut pane, W, H);
-    press(&mut pane, KeyCode::Char('l'));
+    press(&mut pane, KeyCode::Right);
     assert_eq!(pane.active_tab().hscroll, HSCROLL_STEP);
     for _ in 0..100 {
-        press(&mut pane, KeyCode::Char('l'));
+        press(&mut pane, KeyCode::Right);
     }
     assert_eq!(pane.active_tab().hscroll, pane.max_hscroll());
-    press(&mut pane, KeyCode::Char('h'));
+    press(&mut pane, KeyCode::Left);
     assert!(pane.active_tab().hscroll < pane.max_hscroll());
 }
 
@@ -560,14 +560,14 @@ fn tabs_open_switch_and_close() {
     let (base, _) = site();
     let mut pane = BrowserPane::new();
     open(&mut pane, &format!("{base}/"));
-    press(&mut pane, KeyCode::Char('t'));
+    pane.handle_event(&PaneEvent::NewSubTab, &mut Ctx::new());
     assert_eq!(pane.tabs().len(), 2);
     assert_eq!(pane.active_index(), 1);
-    press(&mut pane, KeyCode::Char('['));
+    pane.handle_event(&PaneEvent::SubTab(-1), &mut Ctx::new());
     assert_eq!(pane.active_index(), 0);
     pane.handle_event(&PaneEvent::SubTab(1), &mut Ctx::new());
     assert_eq!(pane.active_index(), 1);
-    press(&mut pane, KeyCode::Char('x'));
+    pane.handle_event(&PaneEvent::CloseSubTab, &mut Ctx::new());
     assert_eq!(pane.tabs().len(), 1);
     assert_eq!(pane.active_index(), 0);
 }
@@ -621,7 +621,7 @@ fn switching_tabs_closes_address_suggestions() {
     let (base, _) = site();
     let mut pane = BrowserPane::new();
     open(&mut pane, &format!("{base}/"));
-    press(&mut pane, KeyCode::Char('t'));
+    pane.handle_event(&PaneEvent::NewSubTab, &mut Ctx::new());
     key(&mut pane, KeyCode::Char('l'), KeyModifiers::CONTROL);
     assert!(pane.address_suggestions.is_open());
 
@@ -708,7 +708,14 @@ fn menu_keys_are_context_keys_that_do_not_shadow_globals() {
     let pane = BrowserPane::new();
     for item in pane.menu() {
         assert!(!global.contains(&item.key.as_str()), "{} shadows", item.key);
-        assert!("bcdimpruxy".contains(&item.key), "{}", item.key);
+        assert!(
+            matches!(
+                item.key.as_str(),
+                "Alt+T" | "Alt+W" | "F5" | "Ctrl+C" | "b" | "u" | "i"
+            ),
+            "{}",
+            item.key
+        );
     }
 }
 

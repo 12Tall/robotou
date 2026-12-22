@@ -1827,6 +1827,14 @@ fn recommendation_workspace(
     tag: &str,
     mixed: bool,
 ) -> (App, Arc<AtomicBool>, std::sync::mpsc::Receiver<String>) {
+    recommendation_workspace_with_policy(tag, mixed, "always")
+}
+
+fn recommendation_workspace_with_policy(
+    tag: &str,
+    mixed: bool,
+    policy: &str,
+) -> (App, Arc<AtomicBool>, std::sync::mpsc::Receiver<String>) {
     let (host, mut app) = test_workspace(tag);
     std::fs::write(host.root.join("pyproject.toml"), "").unwrap();
     if mixed {
@@ -1838,7 +1846,7 @@ fn recommendation_workspace(
     let installed = now_installed.clone();
     let cache = app.files_root();
     app.lsp = robotou_lsp::LspManager::new(
-        robotou_lsp::LspConfig::from_toml("[lsp]\ninstall = 'always'").unwrap(),
+        robotou_lsp::LspConfig::from_toml(&format!("[lsp]\ninstall = '{policy}'")).unwrap(),
         cache.clone(),
     );
     app.lsp.set_remote_with_installer(
@@ -1881,6 +1889,101 @@ fn review_project_check(app: &mut App) {
     if !matches!(app.mode, Mode::Confirm(_)) {
         finish_project_check(app);
     }
+}
+
+#[test]
+fn project_downloads_remember_an_ssh_choice_without_using_the_cache_as_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _, installs) =
+        recommendation_workspace_with_policy("project-consent", true, "ask");
+    app.set_lsp_project_directory(dir.path().to_owned());
+    finish_project_check(&mut app);
+    let Mode::Confirm(state) = &app.mode else {
+        panic!("missing choice")
+    };
+    assert_eq!(state.confirm.items.len(), 2);
+    assert!(installs.try_recv().is_err());
+    press(&mut app, KeyCode::Char('y'));
+    assert!(matches!(app.mode, Mode::Confirm(_)));
+    press(&mut app, KeyCode::Esc);
+    assert!(dir.path().read_dir().unwrap().next().is_none());
+    app.execute("lsp.project", vec![]).unwrap();
+    finish_project_check(&mut app);
+    app.answer_confirm(true);
+    finish_project_check(&mut app);
+    let mut names = (0..2)
+        .map(|_| installs.recv_timeout(Duration::from_secs(3)).unwrap())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, ["javascript", "python"]);
+    assert!(installs.try_recv().is_err());
+    assert!(app
+        .lsp_status_text()
+        .contains("Automatic downloads allowed"));
+    let (mut next, _, installs) =
+        recommendation_workspace_with_policy("project-reopened", false, "ask");
+    next.set_lsp_project_directory(dir.path().to_owned());
+    let old = app.remote.workspace.as_ref().unwrap();
+    let new = next.remote.workspace.as_mut().unwrap();
+    new.root = old.root.clone();
+    new.destination = old.destination.clone();
+    new.key = old.key.clone();
+    finish_project_check(&mut next);
+    assert!(matches!(next.mode, Mode::Normal));
+    assert_eq!(
+        installs.recv_timeout(Duration::from_secs(3)).unwrap(),
+        "python"
+    );
+}
+
+#[test]
+fn project_downloads_reject_stale_choice_and_remember_no() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _, installs) = recommendation_workspace_with_policy("project-deny", false, "ask");
+    app.set_lsp_project_directory(dir.path().to_owned());
+    finish_project_check(&mut app);
+    app.workspace_changed();
+    app.answer_confirm(true);
+    assert!(dir.path().read_dir().unwrap().next().is_none());
+    finish_project_check(&mut app);
+    app.screen = ratatui::layout::Rect::new(0, 0, 42, 15);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Enter);
+    assert!(app
+        .lsp_status_text()
+        .contains("Automatic downloads disabled"));
+    app.workspace_changed();
+    app.poll_lsp();
+    assert!(app
+        .lsp_status_text()
+        .contains("Automatic downloads disabled"));
+    app.route_lsp(robotou_core::LspReply::InstallQuestion {
+        language: "python".into(),
+        server: "pyright".into(),
+    });
+    assert!(matches!(app.mode, Mode::Normal));
+    assert!(installs.try_recv().is_err());
+    app.remote
+        .workspace
+        .as_mut()
+        .unwrap()
+        .root
+        .push_str("/different");
+    app.workspace_changed();
+    finish_project_check(&mut app);
+    assert!(matches!(app.mode, Mode::Confirm(_)));
+}
+
+#[test]
+fn project_downloads_cannot_install_if_saving_the_choice_fails() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let (mut app, _, installs) =
+        recommendation_workspace_with_policy("project-no-write", false, "ask");
+    app.set_lsp_project_directory(file.path().to_owned());
+    finish_project_check(&mut app);
+    app.answer_confirm(true);
+    assert!(message(&app).contains("Could not save"));
+    assert!(installs.try_recv().is_err());
 }
 
 #[test]
@@ -7077,6 +7180,54 @@ fn open_marked_remote_palette_files(app: &mut App, marked: &[&str], active: &str
 }
 
 #[test]
+fn open_picker_fetches_only_marked_files_across_host_folders() {
+    let (host, mut app) = test_workspace("open-picker-batch");
+    app.execute("file.open_prompt", vec![]).unwrap();
+    for (name, key) in [
+        ("README.md", KeyCode::Insert),
+        ("src/", KeyCode::Tab),
+        ("main.rs", KeyCode::Insert),
+    ] {
+        wait_until(
+            &mut app,
+            "missing host path",
+            |a| matches!(&a.mode,Mode::Palette(p) if p.rows.iter().any(|r|r.label.ends_with(name))),
+        );
+        let Mode::Palette(p) = &mut app.mode else {
+            panic!()
+        };
+        assert!(p.picker.unwrap().remote);
+        p.selected = p.rows.iter().position(|r| r.label.ends_with(name)).unwrap();
+        p.path_unhighlighted = false;
+        press(&mut app, key);
+    }
+    assert!(matches!(&app.mode,Mode::Palette(p) if p.marked_len()==2 && p.hidden_marks()==1));
+    host.fetch_started.store(false, Ordering::SeqCst);
+    press(&mut app, KeyCode::F(6));
+    press(&mut app, KeyCode::Char('a'));
+    assert!(
+        matches!(&app.mode,Mode::Palette(p) if p.review_message().is_some() && p.marked_len()==2)
+    );
+    assert!(!host.fetch_started.load(Ordering::SeqCst));
+    let readme = app.files_root().join("README.md");
+    let main = app.files_root().join("src/main.rs");
+    press(&mut app, KeyCode::Enter);
+    wait_until(&mut app, "missing editor tabs", |a| {
+        let pane = &a.panes[&a.focused_id()];
+        files_idle(a)
+            && pane.open_file_text(&readme).is_some()
+            && pane.open_file_text(&main).is_some()
+    });
+    assert_eq!(app.panes[&app.focused_id()].sub_tab_count(), 2);
+    app.add_paths_to_agent_draft(&[readme, main]).unwrap();
+    let shown = crate::tests::screen(&mut app);
+    assert!(
+        shown.contains("@file README.md") && shown.contains("@file src/main.rs"),
+        "{shown}"
+    );
+}
+
+#[test]
 fn a_remote_palette_batch_restores_the_selected_marked_file_after_fetches_finish() {
     let (host, mut app) = test_workspace("palette-batch-active");
     let main = open_main(&mut app);
@@ -7205,6 +7356,57 @@ fn a_database_in_a_remote_palette_batch_keeps_text_order_and_final_activation() 
                 .any(|path| robotou_core::same_file(path, &database))
     }));
     assert_eq!(app.panes[&app.focused_id()].location().unwrap().0, main);
+}
+
+#[test]
+fn agent_draft_image_uses_synced_copy_and_revokes_preview_on_disconnect() {
+    let (host, mut app) = test_workspace("agent-image-preview");
+    let bytes = robotou_server::pixels::png(&image::RgbImage::new(23, 18)).unwrap();
+    let path = app.files_root().join("sample.png");
+    std::fs::create_dir_all(app.files_root()).unwrap();
+    std::fs::write(host.root.join("sample.png"), "unrelated host change").unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(app
+        .add_paths_to_agent_draft(std::slice::from_ref(&path))
+        .is_err());
+    app.record_copy(&path, robotou_remote::Version::of(&bytes, Some(42)));
+    app.add_paths_to_agent_draft(&[path]).unwrap();
+    host.fetch_started.store(false, Ordering::SeqCst);
+    app.execute("agent.preview_last_reference", vec![]).unwrap();
+    assert!(app.inline_image.is_some());
+    let mut term = Terminal::new(TestBackend::new(90, 25)).unwrap();
+    term.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !app.poll_inline_image() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    term.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let shown = format!("{}", term.backend());
+    assert!(
+        shown.contains("23×18") || shown.contains("23x18"),
+        "{shown}"
+    );
+    assert!(!host.fetch_started.load(Ordering::SeqCst));
+    app.ssh_disconnect();
+    app.poll_inline_image();
+    assert!(app.inline_image.is_none());
+}
+
+#[test]
+fn preview_window_reads_only_the_host_file_and_revokes_on_disconnect() {
+    let (host, mut app) = test_workspace("window-pdf");
+    std::fs::write(host.root.join("paper.pdf"), b"%PDF-sample").unwrap();
+    let pdf = app.files_root().join("paper.pdf");
+    let read = app.preview_window_reader(&pdf).unwrap();
+    assert!(read(2).is_err());
+    assert_eq!(read(64).unwrap(), b"%PDF-sample");
+    assert!(!pdf.exists());
+    assert!(app
+        .preview_window_reader(&host.root.join("paper.pdf"))
+        .is_err());
+    app.ssh_disconnect();
+    assert!(read(64).is_err());
 }
 
 #[test]
@@ -7645,23 +7847,257 @@ fn the_agent_reads_and_edits_files_on_the_host() {
     assert!(!ok && text.contains("outside the project"), "{text}");
 }
 
+mod ssh_review {
+    use super::*;
+    use crate::agent_tests::{result_text, tool_reply, wait_for_text, wait_idle};
+    use robotou_agent::testing::{Fake, Reply};
+    use serde_json::{json, Value};
+
+    fn setup(name: &str) -> (Arc<DirFiles>, App, Fake) {
+        let (host, mut app) = test_workspace(name);
+        let fake = Fake::new();
+        app.panes.insert(
+            app.docks.agent,
+            Box::new(robotou_agent::AgentPane::with_factory(fake.factory(&[]))),
+        );
+        app.run_agent_command(
+            "agent.remote_mode",
+            vec!["dev:/home/deb/p".into(), "unix".into()],
+        )
+        .unwrap();
+        (host, app, fake)
+    }
+
+    fn ask(app: &mut App, fake: &Fake, calls: Vec<(&str, &str, Value)>) {
+        fake.push(tool_reply(calls));
+        fake.push(Reply::text(&["finished"]));
+        app.execute("agent.ask", vec!["change".into()]).unwrap();
+    }
+
+    fn edit() -> (&'static str, &'static str, Value) {
+        (
+            "one",
+            "edit_file",
+            json!({"path":"README.md","old_text":"remote readme","new_text":"new title"}),
+        )
+    }
+
+    fn create() -> (&'static str, &'static str, Value) {
+        (
+            "two",
+            "write_file",
+            json!({"path":"new.txt","content":"new file"}),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_review_rejects_a_different_ssh_link_even_at_the_same_generation() {
+        let (host, mut app, fake) = setup("command-review");
+        let (_server, first) = crate::agent_remote::server_for_tests();
+        let (_other, second) = crate::agent_remote::server_for_tests();
+        first.client().unwrap();
+        second.client().unwrap();
+        assert_eq!(first.generation(), second.generation());
+        *host.link.lock().unwrap() = Some(first);
+        ask(
+            &mut app,
+            &fake,
+            vec![("run", "run_command", json!({"command":"pwd"}))],
+        );
+        let card = wait_for_text(&mut app, "[Run once]");
+        assert!(
+            card.contains("SSH ·") && card.contains("$SHELL -lc"),
+            "{card}"
+        );
+        *host.link.lock().unwrap() = Some(second);
+        press(&mut app, KeyCode::Enter);
+        wait_idle(&mut app);
+        let results = result_text(&fake, 1);
+        assert!(
+            results[0].0 && results[0].1.contains("fresh review"),
+            "{results:?}"
+        );
+    }
+
+    #[test]
+    fn pending_and_rejected_reads_never_write_or_publish_a_cache_file() {
+        let (host, mut app, fake) = setup("pending-review");
+        host.hold_fetches.store(true, Ordering::SeqCst);
+        ask(&mut app, &fake, vec![edit()]);
+        wait_until(&mut app, "no review read", |_| {
+            host.fetch_started.load(Ordering::SeqCst)
+        });
+        let shown = screen_text_sized(&mut app, 150, 35);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Esc);
+        host.hold_fetches.store(false, Ordering::SeqCst);
+        assert!(
+            shown.contains("Reading the SSH") && !shown.contains("[Approve"),
+            "{shown}"
+        );
+        wait_until(&mut app, "cancelled read", |app| {
+            files_idle(app) && fake.requests().len() == 2
+        });
+        assert!(result_text(&fake, 1)[0].0);
+        assert_eq!(host.stores.load(Ordering::SeqCst), 0);
+        assert!(!app.files_root().join("README.md").exists());
+    }
+
+    #[test]
+    fn independent_files_recheck_host_and_create_only_after_confirmation() {
+        let (host, mut app, fake) = setup("review-batch");
+        ask(
+            &mut app,
+            &fake,
+            vec![
+                edit(),
+                create(),
+                (
+                    "three",
+                    "write_file",
+                    json!({"path":"skip.txt","content":"omitted"}),
+                ),
+            ],
+        );
+        let shown = wait_for_text(&mut app, "Review choices");
+        assert!(
+            shown.contains("-remote readme") && shown.contains("+new title"),
+            "{shown}"
+        );
+        assert!(!app.files_root().join("README.md").exists());
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Down);
+        assert!(screen_text_sized(&mut app, 150, 38).contains("New SSH file"));
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Enter);
+        assert!(screen_text_sized(&mut app, 150, 38).contains("SSH · dev:"));
+        std::fs::write(host.root.join("README.md"), "manual readme\n").unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        wait_until(&mut app, "batch results", |_| fake.requests().len() == 2);
+        let results = result_text(&fake, 1);
+        assert_eq!(
+            results.iter().map(|r| r.0).collect::<Vec<_>>(),
+            [true, false, true],
+            "{results:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(host.root.join("README.md")).unwrap(),
+            "manual readme\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(host.root.join("new.txt")).unwrap(),
+            "new file"
+        );
+        assert!(!host.root.join("skip.txt").exists());
+        assert_eq!(host.stores.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn new_path_race_and_reconnection_expire_the_approval() {
+        for reconnect in [false, true] {
+            if reconnect && !cfg!(target_os = "linux") {
+                continue;
+            }
+            let (host, mut app, fake) = setup("review-create");
+            ask(&mut app, &fake, vec![create()]);
+            wait_for_text(&mut app, "New SSH file");
+            if reconnect {
+                let generation = app.remote.connection.as_ref().unwrap().generation();
+                #[cfg(target_os = "linux")]
+                app.remote.connection.as_mut().unwrap().redial();
+                settle_connection_at(&mut app, Instant::now());
+                assert!(app.remote.connection.as_ref().unwrap().generation() > generation);
+                app.tick();
+            } else {
+                std::fs::write(host.root.join("new.txt"), "manual").unwrap();
+            }
+            press(&mut app, KeyCode::Enter);
+            wait_until(&mut app, "new file race", |_| fake.requests().len() == 2);
+            assert!(
+                result_text(&fake, 1)[0].0,
+                "reconnect={reconnect}, {:?}",
+                result_text(&fake, 1)
+            );
+            assert!(!app.files_root().join("new.txt").exists());
+            assert_eq!(host.stores.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn ssh_file_write_is_single_use_and_checks_the_live_buffer() {
+        for dirty in [false, true] {
+            let (host, mut app, fake) = setup("review-buffer");
+            let path = app.files_root().join("README.md");
+            if dirty {
+                app.open_file(path.clone());
+                wait_until(&mut app, "initial open", |app| {
+                    files_idle(app) && app.current_text(&path).is_some()
+                });
+            }
+            ask(&mut app, &fake, vec![edit()]);
+            let shown = wait_for_text(&mut app, "[Approve]");
+            assert!(!shown.contains("Approve all"));
+            press(&mut app, KeyCode::Char('a'));
+            if dirty {
+                app.open_file(path.clone());
+                press(&mut app, KeyCode::Char('x'));
+                app.focus = crate::app::Focus::Dock(crate::app::DockKind::Agent);
+            }
+            press(&mut app, KeyCode::Enter);
+            wait_until(&mut app, "review result", |_| fake.requests().len() == 2);
+            wait_idle(&mut app);
+            assert_eq!(result_text(&fake, 1)[0].0, dirty);
+            assert_eq!(
+                std::fs::read_to_string(host.root.join("README.md")).unwrap(),
+                if dirty {
+                    "remote readme\n"
+                } else {
+                    "new title\n"
+                }
+            );
+            if dirty {
+                assert!(app.current_text(&path).unwrap().contains('x'));
+            }
+        }
+    }
+
+    #[test]
+    fn offline_does_not_grant_a_write() {
+        let (host, mut app, fake) = setup("review-offline");
+        host.offline.store(true, Ordering::SeqCst);
+        ask(&mut app, &fake, vec![edit()]);
+        let shown = wait_for_text(&mut app, "SSH review unavailable");
+        assert!(!shown.contains("[Approve"));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Esc);
+        wait_until(&mut app, "rejection", |_| fake.requests().len() == 2);
+        assert_eq!(host.stores.load(Ordering::SeqCst), 0);
+    }
+}
+
 #[test]
-fn the_preview_says_when_the_hosts_text_is_not_here_yet() {
-    new_host("preview");
-    let mut app = remote_workspace_app(&scratch("local-p"), &scratch("cache-p"));
+fn ssh_review_never_authorizes_using_only_the_local_cache() {
+    let (_, mut app) = test_workspace("preview");
     let input = serde_json::json!({"path": "README.md", "content": "x"});
-    let lines = app.agent_preview("write_file", &input);
-    assert!(lines[0].contains("not read from the host yet"), "{lines:?}");
-    agent_call(
-        &mut app,
-        "read_file",
-        serde_json::json!({"path": "README.md"}),
-    );
-    let lines = app.agent_preview("write_file", &input);
-    assert!(
-        !lines[0].contains("not read from the host yet"),
-        "{lines:?}"
-    );
+    for cached in [false, true] {
+        if cached {
+            assert!(
+                agent_call(
+                    &mut app,
+                    "read_file",
+                    serde_json::json!({"path": "README.md"})
+                )
+                .0
+            );
+        }
+        let (_, review) = app.agent_preview("write_file", &input);
+        assert!(matches!(
+            review,
+            Some(robotou_core::pane::AgentFileReview::Unavailable(_))
+        ));
+    }
 }
 
 #[test]
@@ -9298,7 +9734,9 @@ impl OutageSshd {
         std::fs::write(
             &fixture.config,
             format!(
-                "Host outage-host\n\
+                "Host outage-direct\n\
+                   Port {sshd_port}\n\
+                 Host outage-host outage-direct\n\
                    HostName 127.0.0.1\n\
                    Port {}\n\
                    User {user}\n\
@@ -9390,6 +9828,44 @@ impl OutageSshd {
         }
         let _ = child.wait();
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn with_hosted_lost_reply(
+    saved: &str,
+    run: impl FnOnce(
+        std::sync::Arc<robotou_remote::HostLink>,
+        std::sync::Arc<robotou_remote::HostLink>,
+        &std::path::Path,
+    ),
+) {
+    let fixture = OutageSshd::start();
+    let open = |host| {
+        robotou_remote::connection::link_once(&fixture.ssh(), host)
+            .unwrap()
+            .0
+    };
+    // Only one client crosses the relay. Hold its reply once the explicit
+    // save reaches disk, then retire that connection before any bytes resume.
+    let desk = open("outage-host");
+    let peer = open("outage-direct");
+    let relay = &fixture.relay;
+    relay.hold_server_bytes_after(fixture.project.join("notes.txt"), saved.into());
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let until = Instant::now() + Duration::from_secs(15);
+            while !relay.control.state().hold_server_bytes && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let held = relay.control.state().hold_server_bytes;
+            relay.mend();
+            assert!(
+                held,
+                "did not observe a committed write before cutting the reply"
+            );
+        });
+        run(desk, peer, &fixture.project);
+    });
 }
 
 #[cfg(target_os = "linux")]
@@ -12358,6 +12834,112 @@ fn ending_a_connecting_host_session_cancels_its_sub_tab() {
 
 #[cfg(unix)]
 #[test]
+fn sessions_shared_name_keeps_the_attach_key_and_follows_another_client() {
+    use ratatui::crossterm::event::{KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
+    let (_link, client, run, _server) = host_with_server("sessions-shared-name");
+    let key = crate::remote::host_session_name("dev", "/home/deb/p", None);
+    let cwd = run.to_string_lossy();
+    client.attach(&key, &cwd, "sh", 24, 80).unwrap().detach();
+    let mut app = remote_workspace_app(&scratch("shared-local"), &scratch("shared-cache"));
+    app.execute("sessions.open", vec![]).unwrap();
+    let screen = |app: &mut App| screen_text_sized(app, 180, 32);
+    wait_until(&mut app, "missing terminal", |a| screen(a).contains(&key));
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+    let f2 = press(KeyCode::F(2));
+    let enter = press(KeyCode::Enter);
+    let esc = press(KeyCode::Esc);
+    app.handle_key(f2);
+    assert!(matches!(app.mode, Mode::SessionLabel(_)));
+    app.handle_paste("draft");
+    app.handle_paste("bad\nline");
+    app.handle_key(enter);
+    assert!(screen_text_sized(&mut app, 32, 11).contains("draft"));
+    assert!(screen(&mut app).contains("64 UTF-16"));
+    app.handle_key(esc);
+    assert!(client.list().unwrap()[0].display_name.is_empty());
+
+    app.open_context_menu((1, 1));
+    let Mode::Context(menu) = &mut app.mode else {
+        panic!()
+    };
+    menu.selected = menu
+        .items
+        .iter()
+        .position(|item| item.label == "Rename shared terminal…")
+        .unwrap();
+    app.handle_key(enter);
+    assert!(matches!(app.mode, Mode::SessionLabel(_)));
+    app.handle_paste("build 1");
+    app.handle_key(press(KeyCode::Left));
+    app.handle_paste("编译");
+    app.handle_key(ctrl('s'));
+    app.handle_key(KeyEvent::new_with_kind(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    ));
+    app.handle_key(esc);
+    assert!(matches!(app.mode, Mode::SessionLabel(_)));
+    wait_until(&mut app, "rename not published", |a| {
+        // The test buffer has a blank continuation cell after each wide glyph.
+        matches!(a.mode, Mode::Normal) && screen(a).replace(' ', "").contains("build编译1")
+    });
+    assert_eq!(client.list().unwrap()[0].name, key);
+    assert_eq!(client.list().unwrap()[0].display_name, "build 编译1");
+    let again = client.attach(&key, &cwd, "sh", 24, 80).unwrap();
+    assert_eq!(client.list().unwrap().len(), 1);
+    again.detach();
+
+    app.handle_key(f2);
+    app.handle_key(ctrl('u'));
+    app.handle_paste("local draft");
+    client.set_session_label(&key, "changed elsewhere").unwrap();
+    app.handle_key(enter);
+    wait_until(&mut app, "stale rename not rejected", |a| {
+        screen(a).contains("Reopen the editor")
+    });
+    assert!(screen(&mut app).contains("local draft"));
+    app.handle_key(esc);
+    wait_until(&mut app, "stale list", |a| {
+        screen(a).contains("changed elsewhere")
+    });
+
+    // Observe a remote change without F5, before the three-second fallback.
+    let since = Instant::now();
+    client.set_session_label(&key, "watch update").unwrap();
+    wait_until(&mut app, "watch did not refresh", |a| {
+        screen(a).contains("watch update")
+    });
+    assert!(since.elapsed() < Duration::from_secs(3));
+    app.handle_key(f2);
+    let click = |a: &mut App, label: &str| {
+        let screen = screen_text_sized(a, 34, 12);
+        let (row, column) = screen
+            .lines()
+            .enumerate()
+            .filter_map(|(y, line)| line.find(label).map(|x| (y, x)))
+            .last()
+            .unwrap_or_else(|| panic!("missing {label}:\n{screen}"));
+        let column = screen.lines().nth(row).unwrap()[..column].chars().count();
+        a.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: column as u16,
+            row: row as u16,
+            modifiers: KeyModifiers::NONE,
+        });
+    };
+    click(&mut app, "Clear name");
+    click(&mut app, "Save");
+    wait_until(&mut app, "reset did not finish", |a| {
+        matches!(a.mode, Mode::Normal)
+    });
+    assert!(client.list().unwrap()[0].display_name.is_empty());
+    client.kill(&key).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn the_sessions_tab_lists_the_workspaces_host_terminals_and_ends_one_after_asking() {
     use crate::remote::host_session_name;
     let (link, client, run, _server) = host_with_server("sessions-tab");
@@ -12624,7 +13206,12 @@ fn a_server_install_shows_its_progress_and_stops_from_the_jobs_list() {
     let until = Instant::now() + Duration::from_secs(20);
     let line = loop {
         let views = app.job_views();
-        if let Some(view) = views.iter().find(|v| v.phase.is_some()) {
+        // phase() clears the previous total. Wait for the separate progress() update
+        // before asserting the byte counts and percentage in the rendered line.
+        if let Some(view) = views
+            .iter()
+            .find(|v| v.phase.is_some() && v.total.is_some())
+        {
             break view.line();
         }
         assert!(Instant::now() < until, "no job: {views:?}");
@@ -12786,7 +13373,7 @@ fn install_upgrades_a_server_refuses_hosts_without_a_build_and_needs_a_connectio
     let asked = crate::confirm::asked(&app);
     assert!(
         asked.contains("Upgrade the robotou server on deb@dev?")
-            && asked.contains("its terminals end"),
+            && asked.contains("Existing sessions keep running"),
         "{asked}"
     );
     app.answer_confirm(false);
@@ -14448,6 +15035,32 @@ fn app_with_an_older_server(tag: &str, busy: bool) -> App {
 static ASKED_UPDATES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[test]
+fn server_upgrade_keeps_the_existing_link_and_sends_no_stop_or_reprobe() {
+    let (mut app, transport) = app_with(probe_report("server=/home/deb/.robotou/bin/robotou\n"));
+    app.remote.linker = Some(Arc::new(|_, _, _| Ok(Some(unreachable_link()))));
+    app.execute("ssh.connect", vec!["deb@dev".into()]).unwrap();
+    settle(&mut app);
+    let count = transport.destinations.lock().unwrap().len();
+    let link = app.remote.connection.as_ref().unwrap().link().unwrap();
+    let generation = link.generation();
+    app.remote.deploy.install = |job, _, _, _| {
+        assert!(job.upgrade);
+        Ok("updated".into())
+    };
+    app.execute("remote.server_install", Vec::new()).unwrap();
+    app.answer_confirm(true);
+    wait_for_message(&mut app, "Server updated on disk");
+    let conn = app.remote.connection.as_ref().unwrap();
+    assert!(matches!(
+        conn.state(),
+        robotou_remote::ConnectionState::Connected(_)
+    ));
+    assert!(Arc::ptr_eq(&link, &conn.link().unwrap()));
+    assert_eq!(generation, link.generation());
+    assert_eq!(count, transport.destinations.lock().unwrap().len());
+}
+
+#[test]
 fn after_connecting_an_older_server_is_offered_in_the_box_and_updated_once_agreed() {
     // `[update] server = "ask"`, the default: the folder opens and the box asks; nothing is
     // downloaded until the user agrees.
@@ -14489,7 +15102,7 @@ fn after_connecting_an_older_server_is_offered_in_the_box_and_updated_once_agree
     wait_until(&mut app, "the folder did not open", |app| {
         app.remote.workspace.is_some()
     });
-    assert!(crate::confirm::asked(&app).contains("terminals end"));
+    assert!(crate::confirm::asked(&app).contains("Existing sessions keep running"));
     press(&mut app, KeyCode::Char('n'));
     app.execute("remote.close", Vec::new()).unwrap();
     app.execute("remote.open", vec!["dev".into()]).unwrap();
@@ -14709,4 +15322,75 @@ fn remote_status_bar_shows_rtt_quality_degraded_place_menu_and_older_server_fall
         old_tip.contains("Host telemetry unavailable on this server"),
         "{old_tip}"
     );
+}
+
+#[test]
+fn quark_staged_folder_goes_to_the_open_ssh_workspace_only() {
+    let (host, mut app) = test_workspace("quark-workspace");
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("quark-docs");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("remote.txt"), "cloud").unwrap();
+    let cache = app.files_root();
+    app.import_staged(temp, source, robotou_core::workspace_fs::RelPath::root());
+    wait_until(&mut app, "Quark transfer", |app| !app.transfer_running());
+    let status = app
+        .last_transfer_status()
+        .unwrap_or_else(|| panic!("{}", message(&app)));
+    assert!(status.counts.copied > 0, "{status:?}");
+    assert_eq!(host_text(&host, "quark-docs/remote.txt"), "cloud");
+    assert!(!cache.join("quark-docs/remote.txt").exists());
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn with_quark_ssh_fixture(test: impl FnOnce(robotou_remote::OpenSsh, &std::path::Path)) {
+    let host = OutageSshd::start();
+    test(host.ssh(), &host.home);
+}
+
+#[test]
+fn desktop_paste_uploads_to_host_and_text_checks_destination_on_confirmation() {
+    let (host, mut app) = test_workspace("desktop-paste");
+    app.execute("panel.toggle_files", vec![]).unwrap();
+    wait_until(&mut app, "host tree not ready", |app| {
+        crate::tests::screen(app).contains("README.md")
+    });
+    let source = tempfile::tempdir().unwrap();
+    let tree = source.path().join("folder");
+    let note = source.path().join("extra note.txt");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(tree.join("a"), "inside").unwrap();
+    std::fs::write(&note, "note").unwrap();
+    let text = note.to_str().unwrap();
+    app.handle_paste(text);
+    assert!(crate::confirm::asked(&app).contains("deb@dev:"));
+    app.answer_confirm(false);
+    assert!(!app.transfer_running());
+    app.handle_paste(text);
+    let original = std::mem::replace(
+        &mut app.remote.workspace.as_mut().unwrap().destination,
+        "changed".into(),
+    );
+    app.answer_confirm(true);
+    assert!(!app.transfer_running());
+    app.remote.workspace.as_mut().unwrap().destination = original;
+    app.handle_paste(text);
+    app.answer_confirm(true);
+    wait_until(&mut app, "text paste did not upload", |app| {
+        !app.transfer_running() && host.root.join("extra note.txt").is_file()
+    });
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("extra note.txt")).unwrap(),
+        "note"
+    );
+    crate::file_actions::paste::fixture::FILES.set(vec![tree.clone()]);
+    app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+    wait_until(&mut app, "folder did not upload", |app| {
+        !app.transfer_running() && host.root.join("folder/a").is_file()
+    });
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("folder/a")).unwrap(),
+        "inside"
+    );
+    assert!(tree.join("a").exists() && note.exists());
 }

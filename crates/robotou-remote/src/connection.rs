@@ -398,6 +398,19 @@ impl Connection {
         self.attempt_now(false, true);
     }
 
+    /// Explicit user action only. Normal connect/check never replaces a healthy link.
+    #[cfg(target_os = "linux")]
+    pub fn redial(&mut self) {
+        if self.state == ConnectionState::Connecting {
+            return;
+        }
+        if let Some(link) = &self.link {
+            link.end_for_redial();
+        }
+        self.replacing_ended = self.generation > 0;
+        self.connect();
+    }
+
     /// Checks a connection that a service found ended. This is an automatic quick try, not a user
     /// command. A host that takes the login and drops the connection soon after, again and again,
     /// gets the pauses of an unreachable one.
@@ -765,6 +778,21 @@ mod tests {
 
     fn settle(conn: &mut Connection) {
         settle_at(conn, Instant::now());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_redial_replaces_the_generation_once_even_on_repeated_input() {
+        let fake = Fake::new(vec![ok(REPORT), ok(REPORT)]);
+        let mut conn = Connection::new("dev", fake.clone());
+        conn.connect();
+        settle(&mut conn);
+        let generation = conn.generation();
+        conn.redial();
+        conn.redial();
+        settle(&mut conn);
+        assert_eq!(fake.runs.lock().unwrap().len(), 2);
+        assert_eq!(conn.generation(), generation + 1);
     }
 
     #[test]

@@ -75,7 +75,7 @@ impl Provider {
 /// Thunderbird's client ID for Microsoft: public, in Thunderbird's own source, and used when no
 /// app registration of the user's own is given. Microsoft's sign-in page then names Thunderbird;
 /// a Microsoft 365 organisation may need its admin to allow Thunderbird.
-pub const THUNDERBIRD_MICROSOFT: &str = "9e5f94bc-e8a4-4e73-b8be-63364c29d753";
+pub use robotou_core::config::THUNDERBIRD_MICROSOFT;
 
 /// Where a provider signs in and hands out tokens (replaced in tests).
 #[derive(Debug, Clone)]

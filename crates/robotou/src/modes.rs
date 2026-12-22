@@ -25,6 +25,11 @@ pub enum Mode {
     HostPicker(HostPickerState),
     /// The ports popup: the host's listening ports and the forwards.
     Ports(crate::ports::PortsState),
+    Lsp(Box<crate::lsp::manage::Manager>),
+    SessionLabel(Box<crate::term_sessions::labels::Editor>),
+    Devices(Box<crate::device_sessions::Picker>),
+    Quark(Box<crate::quark::Picker>),
+    Usb(crate::usb::Picker),
     /// The right-click menu is open.
     Context(crate::context_menu::ContextMenu),
     /// The workspace picker is open.
@@ -39,6 +44,9 @@ pub enum Mode {
     TransferConfirm(crate::transfer_confirm::TransferConfirmState),
     /// The list of running jobs.
     Jobs(crate::jobs::JobsState),
+    SyncCenter(Box<crate::sync_hub::Center>),
+    #[cfg(target_os = "linux")]
+    Connections(Box<crate::connections::Center>),
     /// The upward host monitor telemetry detail card.
     Metrics(crate::host_metrics::MetricsCardState),
 }
@@ -52,11 +60,19 @@ impl Mode {
             Mode::Palette(_) => "PALETTE",
             Mode::HostPicker(_) => "PICK HOST",
             Mode::Ports(_) => "PORTS",
+            Mode::Lsp(_) => "LSP",
+            Mode::SessionLabel(_) => "Display name",
+            Mode::Devices(_) => "Telnet / Serial",
+            Mode::Quark(_) => "Quark Drive",
+            Mode::Usb(_) => "USB",
             Mode::Context(_) => "MENU",
             Mode::Workspaces(_) => "WORKSPACES",
             Mode::Password(_) => "PASSWORD",
             Mode::HostKey(_) => "HOST KEY",
             Mode::Confirm(_) | Mode::TransferConfirm(_) => "CONFIRM",
+            #[cfg(target_os = "linux")]
+            Mode::Connections(_) => "Connection center",
+            Mode::SyncCenter(_) => "Sync center",
             Mode::Jobs(_) => "JOBS",
             Mode::Metrics(_) => "MONITOR",
         }
@@ -68,6 +84,32 @@ impl Mode {
         let list = [("↑↓", "choose"), ("type", "filter"), ("Ctrl+U", "clear")];
         let mut keys = match self {
             Mode::Normal => return Vec::new(),
+            Mode::Lsp(state) => return state.keys(),
+            Mode::SessionLabel(editor) => return editor.keys(),
+            #[cfg(target_os = "linux")]
+            Mode::Context(menu) if menu.is_ssh_route() => {
+                return vec![
+                    ("↑↓", "choose"),
+                    ("Space", "Toggle interface"),
+                    ("Ctrl+S", "Apply to new SSH connections"),
+                    ("Esc", "cancel"),
+                ];
+            }
+            Mode::Context(menu) if menu.showing_more() => {
+                return vec![
+                    ("↑↓", "choose"),
+                    ("Enter", "run"),
+                    ("← / Esc", "Back to menu"),
+                ];
+            }
+            Mode::Context(menu) if !menu.alternate.is_empty() => {
+                return vec![
+                    ("↑↓", "choose"),
+                    ("Enter", "run"),
+                    ("→", "More actions"),
+                    ("Esc", "close"),
+                ];
+            }
             Mode::Context(_) => {
                 return vec![
                     ("↑↓", "choose"),
@@ -75,6 +117,48 @@ impl Mode {
                     ("letter", "run an entry"),
                     ("Esc", "close"),
                 ]
+            }
+            Mode::Palette(p) if p.review_index().is_some() => {
+                let mut keys = vec![("Esc", "Back")];
+                if p.marked_len() > 0 {
+                    keys.extend([
+                        ("↑↓", "choose"),
+                        ("a", "Add to Agent draft"),
+                        ("Delete", "Remove from selection"),
+                        ("Enter", "Open selected"),
+                    ]);
+                }
+                if p.can_undo_removal() {
+                    keys.push(("Ctrl+Z", "Undo removal"));
+                }
+                return keys;
+            }
+            Mode::Palette(p) if p.picker.is_some() => {
+                let mut keys = vec![
+                    ("↑↓", "choose"),
+                    ("Tab", "fill in"),
+                    ("Alt+↑", "Parent folder"),
+                    ("Enter", p.enter_label()),
+                ];
+                if p.folder_choice {
+                    keys.push(("Ctrl+Enter", "Select folder"));
+                }
+                if p.can_review() {
+                    keys.insert(0, ("F6", "Review selection"));
+                }
+                if p.opens_files() {
+                    keys.insert(1, ("Ins", "Mark file"));
+                    keys.insert(2, ("Shift+↑↓", "Mark range"));
+                }
+                keys.push((
+                    "Esc",
+                    if p.marked_len() > 0 {
+                        "Clear marks"
+                    } else {
+                        "close"
+                    },
+                ));
+                return keys;
             }
             Mode::Palette(_) => {
                 return vec![
@@ -91,15 +175,52 @@ impl Mode {
             Mode::HostKey(_) => {
                 return vec![("yes + Enter", "trust and connect"), ("Esc", "close")]
             }
+            #[cfg(target_os = "linux")]
+            Mode::Connections(center) => return center.keys(),
+            Mode::SyncCenter(_) => {
+                return vec![
+                    ("↑↓", "choose"),
+                    ("Enter", "open"),
+                    ("F5", "sync"),
+                    ("s", "settings"),
+                    ("h", "Sync history"),
+                    ("Esc", "close"),
+                ]
+            }
             Mode::Jobs(_) => return vec![("↑↓", "choose"), ("x", "stop it"), ("Esc", "close")],
             Mode::Metrics(_) => {
                 return vec![
                     ("←→", "choose"),
                     ("Enter", "run"),
-                    ("r", "refresh"),
+                    ("F5", "refresh"),
                     ("s", "settings"),
                     ("Esc", "close"),
                 ]
+            }
+            Mode::Confirm(state)
+                if matches!(state.then, crate::confirm::Then::ProjectDownloads(_)) =>
+            {
+                return vec![
+                    ("←→", "choose"),
+                    ("Enter", "press the chosen button"),
+                    ("Esc", "Later"),
+                ]
+            }
+            Mode::Confirm(state) if matches!(state.then, crate::confirm::Then::LspPackage(_)) => {
+                return vec![
+                    ("←→", "choose"),
+                    ("Enter", "press the chosen button"),
+                    ("Esc", "cancel"),
+                ]
+            }
+            Mode::Confirm(state) if matches!(state.then, crate::confirm::Then::AgentFiles(_)) => {
+                return vec![
+                    ("s", "Saved copy"),
+                    ("e", "Editor snapshot"),
+                    ("Tab", "choose"),
+                    ("Enter", "press the chosen button"),
+                    ("Esc", "cancel"),
+                ];
             }
             Mode::Confirm(state) if matches!(state.then, crate::confirm::Then::Quit) => {
                 return vec![
@@ -138,6 +259,34 @@ impl Mode {
                 ]
             }
             Mode::Ports(_) => vec![("Enter", "forward / stop"), ("type", "8080:3000")],
+            Mode::Devices(state) => return state.keys(),
+            Mode::Quark(state) => return state.keys(),
+            Mode::Usb(state) if state.sharing_active() => {
+                return vec![("Enter", "Stop sharing"), ("Esc", "close")]
+            }
+            Mode::Usb(state) if state.confirming_share() => {
+                return vec![("↑↓", "choose"), ("Enter", "confirm"), ("Esc", "cancel")]
+            }
+            Mode::Usb(state) if state.details => {
+                return vec![
+                    ("Enter", "choose"),
+                    ("F5", "refresh"),
+                    ("Esc", "back to the list"),
+                ]
+            }
+            Mode::Usb(state) => {
+                let mut hints = vec![("Enter", "Details"), ("F5", "refresh")];
+                hints.extend(list);
+                hints.push((
+                    "Esc",
+                    if state.query.is_empty() {
+                        "close"
+                    } else {
+                        "clear"
+                    },
+                ));
+                return hints;
+            }
             Mode::Workspaces(_) => {
                 vec![("Enter", "open"), ("F2", "rename"), ("Del", "remove")]
             }
@@ -325,22 +474,48 @@ impl App {
             .collect()
     }
 
-    /// Commands matching `query`, best first; the active tab's (or open box's) before the others, each group
-    /// in match order.
+    pub(crate) fn command_visible(&self, id: &str) -> bool {
+        if id == "agent.add_diff" {
+            return self.active_diff_editor().is_some();
+        }
+        if id == "sync.calendar_setup" {
+            return matches!(
+                self.modal,
+                Some(crate::app::Launcher::Addon("calendar" | "mail"))
+            );
+        }
+        if !crate::addons::command_visible(id) {
+            return false;
+        }
+        if let Some((addon, command)) = crate::addons::command(id) {
+            use robotou_addon_api::CommandTarget::*;
+            return match command.target {
+                Launcher { .. } | Overlay => true,
+                NoticeAndClose { .. } => false,
+                _ => self.focused_kind().scope() == Some(addon.as_str()),
+            };
+        }
+        true
+    }
+
+    /// Exact names win over fuzzy matches, then prefer actions in the active tab or box.
     pub fn palette_items(&self, query: &str) -> Vec<CommandSpec> {
         let tab = self.tab_commands();
-        let (mut ours, others): (Vec<CommandSpec>, Vec<CommandSpec>) = self
-            .registry
-            .fuzzy(query)
-            .into_iter()
-            .cloned()
-            .partition(|spec| tab.contains(&spec.id.0));
-        ours.extend(others);
-        ours
+        let mut matches = self.registry.fuzzy(query);
+        matches.retain(|spec| self.command_visible(spec.id.as_str()));
+        let q = query.trim();
+        matches.sort_by_cached_key(|spec| {
+            let exact = spec.id.as_str().eq_ignore_ascii_case(q)
+                || spec.title.eq_ignore_ascii_case(q)
+                || tr(&spec.title).eq_ignore_ascii_case(q);
+            (!exact, !tab.contains(&spec.id.0))
+        });
+        matches.into_iter().cloned().collect()
     }
 
     /// Keys of the host picker: type to filter, arrows to move, Enter connects, Esc closes.
     pub fn handle_host_picker_key(&mut self, key: KeyEvent) {
+        let key = robotou_core::suggest::form_key(key);
         let mut st = match std::mem::take(&mut self.mode) {
             Mode::HostPicker(state) => state,
             other => {

@@ -1,0 +1,768 @@
+use super::{icons, ime};
+use crate::{app::App, modes::Mode, ui};
+use cosmic_text::{
+    Attrs, Buffer as Text, Color as Ink, Family, FontSystem, Metrics, Shaping, SwashCache,
+};
+use ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    style::{Color, Modifier},
+};
+use robotou_core::{
+    graphics::{Graphic, Raster},
+    Hit,
+};
+use std::collections::HashMap;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+pub(super) const BG: u32 = 0x10161f;
+const BAR: u32 = 0x1b2736;
+const FG: u32 = 0xdbe6f3;
+const PALETTE: [u32; 16] = [
+    0x0b111b, 0xf77f82, 0x6cd9a9, 0xeac083, 0x72aff7, 0xc6a1f6, 0x72ccdc, 0xcedaea, 0x8194ab,
+    0xff9a8d, 0x81eac1, 0xffd593, 0x86caff, 0xdfb6ff, 0x9de8f1, 0xf4f8ff,
+];
+fn rgb(c: Color, default: u32) -> u32 {
+    match c {
+        Color::Reset => default,
+        Color::Rgb(r, g, b) => u32::from_be_bytes([0, r, g, b]),
+        Color::Indexed(i) if i >= 232 => 0x010101 * (8 + (i as u32 - 232) * 10),
+        Color::Indexed(i) if i >= 16 => {
+            let n = i - 16;
+            let level = |i: u8| if i == 0 { 0 } else { 55 + 40 * i };
+            u32::from_be_bytes([0, level(n / 36), level(n / 6 % 6), level(n % 6)])
+        }
+        Color::Indexed(i) => PALETTE[i as usize],
+        other => {
+            PALETTE[match other {
+                Color::Black => 0,
+                Color::Red => 1,
+                Color::Green => 2,
+                Color::Yellow => 3,
+                Color::Blue => 4,
+                Color::Magenta => 5,
+                Color::Cyan => 6,
+                Color::Gray => 7,
+                Color::DarkGray => 8,
+                Color::LightRed => 9,
+                Color::LightGreen => 10,
+                Color::LightYellow => 11,
+                Color::LightBlue => 12,
+                Color::LightMagenta => 13,
+                Color::LightCyan => 14,
+                _ => 15,
+            }]
+        }
+    }
+}
+pub(super) fn blend(a: u32, b: u32, alpha: u8) -> u32 {
+    let t = u32::from(alpha);
+    let s = 255 - t;
+    let mix = |mask| (((a & mask) * s + (b & mask) * t + mask) / 256) & mask;
+    if t == 255 {
+        b
+    } else if t == 0 {
+        a
+    } else {
+        mix(0xff00ff) | mix(0xff00)
+    }
+}
+pub(super) struct Canvas<'a> {
+    pixels: &'a mut [u32],
+    width: usize,
+    height: usize,
+    cw: usize,
+    ch: usize,
+}
+impl<'a> Canvas<'a> {
+    pub(super) fn new(pixels: &'a mut [u32], width: usize, (cw, ch): (u16, u16)) -> Self {
+        Self {
+            height: pixels.len() / width,
+            pixels,
+            width,
+            cw: cw as usize,
+            ch: ch as usize,
+        }
+    }
+    pub(super) fn rect(&mut self, x: usize, y: usize, w: usize, h: usize, c: u32) {
+        if x >= self.width {
+            return;
+        }
+        for j in y..(y + h).min(self.height) {
+            let i = j * self.width + x;
+            self.pixels[i..i + w.min(self.width - x)].fill(c);
+        }
+    }
+    fn pixel(&mut self, x: usize, y: usize, c: u32, a: u8) {
+        if x < self.width && y < self.height {
+            let p = &mut self.pixels[y * self.width + x];
+            *p = blend(*p, c, a);
+        }
+    }
+    // Keep the circle round even when grid cells are twice as tall as wide.
+    fn commit(&mut self, x: usize, y: usize, tint: u32, node: robotou_core::graphics::CommitNode) {
+        let unit = self.cw as f32;
+        let radius = if node.head { 0.46 } else { 0.34 } * unit;
+        let stroke = (unit / 6.).max(1.);
+        for j in 0..self.ch {
+            for i in 0..self.cw {
+                let dx = i as f32 + 0.5 - unit * 0.5;
+                let dy = j as f32 + 0.5 - self.ch as f32 * 0.5;
+                let distance = (dx * dx + dy * dy).sqrt();
+                let mut coverage = radius - distance;
+                if node.head {
+                    // A ring and a solid center, separated by a clear gap.
+                    coverage = coverage
+                        .min(distance - radius + stroke)
+                        .max(unit * 0.14 - distance);
+                }
+                if distance >= radius {
+                    if (node.above && dy < 0.) || (node.below && dy > 0.) {
+                        coverage = coverage.max(stroke * 0.5 - dx.abs());
+                    }
+                    if (node.left && dx < 0.) || (node.right && dx > 0.) {
+                        coverage = coverage.max(stroke * 0.5 - dy.abs());
+                    }
+                }
+                self.pixel(
+                    x + i,
+                    y + j,
+                    tint,
+                    ((coverage + 0.5).clamp(0., 1.) * 255.) as u8,
+                );
+            }
+        }
+    }
+    fn blocked(&self, menu: Option<Rect>, y: usize) -> std::ops::Range<usize> {
+        menu.filter(|r| (r.y as usize * self.ch..r.bottom() as usize * self.ch).contains(&y))
+            .map_or(0..0, |r| {
+                r.x as usize * self.cw..r.right() as usize * self.cw
+            })
+    }
+    fn raster(&mut self, area: Rect, width: u32, height: u32, pixels: &Raster, menu: Option<Rect>) {
+        let (w, h) = (width as usize, height as usize);
+        let (aw, ah) = (
+            area.width as usize * self.cw,
+            area.height as usize * self.ch,
+        );
+        let (bytes, channels, top, offset): (&[u8], usize, usize, usize) = match pixels {
+            Raster::Photo(rgb) => (rgb, 3, 0, ah.saturating_sub(h) / 2),
+            Raster::Page { rgba, top } | Raster::MailBody { rgba, top } => {
+                (rgba, 4, *top as usize, 0)
+            }
+        };
+        let x = area.x as usize * self.cw + aw.saturating_sub(w) / 2;
+        let y = area.y as usize * self.ch + offset;
+        let count = w.min(aw).min(self.width.saturating_sub(x));
+        if count == 0 {
+            return;
+        }
+        for row in 0..ah
+            .min(h.saturating_sub(top))
+            .min(self.height.saturating_sub(y))
+        {
+            let blocked = self.blocked(menu, y + row);
+            let start = (top + row) * w * channels;
+            let dest = (y + row) * self.width + x;
+            let src = &bytes[start..start + count * channels];
+            for (i, p) in src.chunks_exact(channels).enumerate() {
+                if !blocked.contains(&(x + i)) {
+                    let ink = u32::from_be_bytes([0, p[0], p[1], p[2]]);
+                    let dst = &mut self.pixels[dest + i];
+                    *dst = if channels == 3 {
+                        ink
+                    } else {
+                        blend(*dst, ink, p[3])
+                    };
+                }
+            }
+        }
+    }
+    fn image(&mut self, area: Rect, w: usize, h: usize, bytes: &[u8], menu: Option<Rect>) {
+        let x = area.x as usize * self.cw;
+        let y = area.y as usize * self.ch;
+        let dw = area.width as usize * self.cw;
+        let dh = area.height as usize * self.ch;
+        for j in 0..dh.min(self.height.saturating_sub(y)) {
+            let row = j * h / dh * w;
+            let blocked = self.blocked(menu, y + j);
+            for i in 0..dw.min(self.width.saturating_sub(x)) {
+                if blocked.contains(&(x + i)) {
+                    continue;
+                }
+                let at = (row + i * w / dw) * 4;
+                self.pixel(
+                    x + i,
+                    y + j,
+                    u32::from_be_bytes([0, bytes[at], bytes[at + 1], bytes[at + 2]]),
+                    bytes[at + 3],
+                );
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Dot {
+    x: u8,
+    y: u8,
+    alpha: u8,
+}
+pub(super) struct Painter {
+    fonts: FontSystem,
+    swash: SwashCache,
+    text: Text,
+    glyphs: HashMap<String, Vec<Dot>>,
+    masks: HashMap<String, tiny_skia::Pixmap>,
+    cw: usize,
+    bytes: usize,
+}
+impl Painter {
+    pub(super) fn new() -> Self {
+        let mut fonts = FontSystem::new();
+        let text = Text::new(&mut fonts, Metrics::new(15., 18.));
+        Self {
+            fonts,
+            text,
+            swash: SwashCache::new(),
+            glyphs: HashMap::new(),
+            masks: HashMap::new(),
+            cw: 0,
+            bytes: 0,
+        }
+    }
+    pub(super) fn glyph(
+        &mut self,
+        buf: &mut Canvas<'_>,
+        s: &str,
+        x: usize,
+        y: usize,
+        color: u32,
+        bold: bool,
+    ) {
+        if s == " " || s.is_empty() {
+            return;
+        }
+        if !self.glyphs.contains_key(s) {
+            if self.bytes > 8 * 1024 * 1024 || self.glyphs.len() >= 4096 {
+                self.glyphs.clear();
+                self.bytes = 0;
+                self.swash = SwashCache::new();
+            }
+            let w = buf.cw * s.width().clamp(1, 2);
+            let mut dots = vec![];
+            let mut line = self.text.borrow_with(&mut self.fonts);
+            line.set_text(
+                s,
+                &Attrs::new().family(Family::Monospace),
+                Shaping::Advanced,
+            );
+            line.shape_until_scroll(false);
+            let dx = line
+                .layout_runs()
+                .next()
+                .map_or(0, |run| ((w as f32 - run.line_w) / 2.).round() as i32);
+            line.draw(
+                &mut self.swash,
+                Ink::rgb(255, 255, 255),
+                |i, j, _, _, color| {
+                    let i = i + dx;
+                    if i >= 0 && j >= 0 && i < w as i32 && j < buf.ch as i32 {
+                        dots.push(Dot {
+                            x: i as u8,
+                            y: j as u8,
+                            alpha: color.a(),
+                        });
+                    }
+                },
+            );
+            self.bytes += dots.capacity() * std::mem::size_of::<Dot>() + s.len();
+            self.glyphs.insert(s.into(), dots);
+        }
+        for d in &self.glyphs[s] {
+            let px = x + usize::from(d.x);
+            let py = y + usize::from(d.y);
+            buf.pixel(px, py, color, d.alpha);
+            if bold && d.x as usize + 1 < buf.cw * 2 {
+                buf.pixel(px + 1, py, color, d.alpha / 2);
+            }
+        }
+    }
+    fn shape(
+        &mut self,
+        buf: &mut Canvas<'_>,
+        id: &str,
+        x: usize,
+        y: usize,
+        tint: u32,
+        graph: bool,
+    ) {
+        let key = if graph {
+            format!("g{id}")
+        } else {
+            id.to_owned()
+        };
+        let w = if graph { buf.cw } else { buf.ch - 2 };
+        let h = if graph { buf.ch } else { w };
+        let mask = self
+            .masks
+            .entry(key)
+            .or_insert_with(|| icons::shape(id, w as u32, h as u32));
+        for (i, p) in mask.pixels().iter().enumerate() {
+            if p.alpha() != 0 {
+                buf.pixel(x + i % w, y + i / w + usize::from(!graph), tint, p.alpha());
+            }
+        }
+    }
+
+    // A secondary surface borrows the font database, but changing its text size
+    // must not discard the workspace's shaped glyphs or icon masks.
+    pub(super) fn auxiliary<T>(&mut self, draw: impl FnOnce(&mut Self) -> T) -> T {
+        let glyphs = std::mem::take(&mut self.glyphs);
+        let masks = std::mem::take(&mut self.masks);
+        let bytes = std::mem::take(&mut self.bytes);
+        let cw = std::mem::take(&mut self.cw);
+        let swash = std::mem::replace(&mut self.swash, SwashCache::new());
+        let metrics = self.text.metrics();
+        let out = draw(self);
+        self.text.set_metrics(&mut self.fonts, metrics);
+        self.swash = swash;
+        self.cw = cw;
+        self.bytes = bytes;
+        self.masks = masks;
+        self.glyphs = glyphs;
+        out
+    }
+
+    pub(super) fn set_cell(&mut self, cw: usize, ch: usize) {
+        if self.cw != cw {
+            self.cw = cw;
+            self.bytes = 0;
+            self.glyphs.clear();
+            self.masks.clear();
+            self.swash = SwashCache::new();
+            self.text
+                .set_metrics(&mut self.fonts, Metrics::new(cw as f32 * 1.62, ch as f32));
+        }
+    }
+    pub(super) fn draw(
+        &mut self,
+        mut buf: Canvas<'_>,
+        grid: &Buffer,
+        app: &App,
+        scene: Vec<Graphic>,
+        cursor: Option<ime::Layout<'_>>,
+    ) {
+        let (cw, ch) = (buf.cw, buf.ch);
+        self.set_cell(cw, ch);
+        buf.pixels.fill(BG);
+        let area = grid.area;
+        let plain = matches!(app.mode, Mode::Normal);
+        let workspace = app.inline_image.is_none();
+        let modal = app
+            .modal
+            .map(|_| ui::modal_area(area, app.hint_row()).outer);
+        let mut decor = HashMap::new();
+        let mut nodes = HashMap::new();
+        let mut images = vec![];
+        let menu = if let Mode::Context(ctx) = &app.mode {
+            Some(ctx.area(area))
+        } else {
+            None
+        };
+        if (plain || menu.is_some()) && workspace {
+            for g in scene {
+                match g {
+                    Graphic::Icon {
+                        x,
+                        y,
+                        symbol,
+                        color,
+                    } if (modal.is_none()
+                        || (matches!(
+                            (app.modal, symbol),
+                            (Some(crate::app::Launcher::Db), "⛁" | "▦")
+                                | (Some(crate::app::Launcher::Otp), "⚷")
+                                | (Some(crate::app::Launcher::Mail), "✉")
+                        ) && modal.is_some_and(|area| area.contains((x, y).into()))))
+                        && grid.cell((x, y)).is_some_and(|c| c.symbol() == symbol) =>
+                    {
+                        decor.insert((x, y), (symbol.to_owned(), rgb(color, FG), false));
+                    }
+                    Graphic::Graph {
+                        x,
+                        y,
+                        glyph,
+                        color,
+                        node,
+                    } if grid
+                        .cell((x, y))
+                        .is_some_and(|c| c.symbol().starts_with(glyph)) =>
+                    {
+                        if let Some(node) = node {
+                            nodes.insert((x, y), (rgb(color, FG), node));
+                        } else {
+                            decor.insert((x, y), (glyph.to_string(), rgb(color, FG), true));
+                        }
+                    }
+                    Graphic::Raster {
+                        area: body,
+                        pixels: Raster::MailBody { .. },
+                        ..
+                    } => {
+                        if app.modal == Some(crate::app::Launcher::Mail)
+                            && modal.is_some_and(|rect| rect.intersection(body) == body)
+                        {
+                            images.push(g);
+                        }
+                    }
+                    Graphic::Image { .. } | Graphic::Raster { .. } if modal.is_none() => {
+                        images.push(g)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if workspace {
+            for (r, hit) in &app.hitmap.entries {
+                // Narrow launchers trim their left padding. Replace the
+                // actual symbol, never the first letter of the caption.
+                let x = r.x + u16::from(grid.cell((r.x, r.y)).is_some_and(|c| c.symbol() == " "));
+                let id = match hit {
+                    Hit::Launcher(id) => *id,
+                    Hit::DockToggle(id)
+                        if grid.cell((x, r.y)).is_some_and(|c| c.symbol() == "◇") =>
+                    {
+                        *id
+                    }
+                    Hit::AddonLauncher { addon, .. } => addon.as_str(),
+                    _ => continue,
+                };
+                if let Some(tint) = accent(id) {
+                    if let Some(cell) = grid.cell((x, r.y)) {
+                        let ink = if cell.bg == Color::Cyan {
+                            BG
+                        } else if cell.fg == Color::DarkGray {
+                            PALETTE[8]
+                        } else {
+                            tint
+                        };
+                        decor.insert((x, r.y), (id.to_owned(), ink, false));
+                    }
+                }
+            }
+            if let (Some(r), Some(launcher)) = (modal, app.modal) {
+                let id = launcher.label();
+                if let Some(tint) = accent(id) {
+                    if r.width > 6 && plain {
+                        decor.insert((r.x + 2, r.y), (id.into(), tint, false));
+                    }
+                }
+            }
+        }
+        for row in 0..area.height {
+            let y = row as usize * ch;
+            let base = if row == 0 || row + 2 >= area.height {
+                BAR
+            } else {
+                BG
+            };
+            if base != BG {
+                buf.rect(0, y, buf.width, ch, base);
+            }
+            // A wide glyph owns its trailing cells. Ratatui can leave the
+            // paragraph's background there, even under a differently styled span.
+            let mut painted_until = 0;
+            for col in 0..area.width {
+                if col < painted_until {
+                    continue;
+                }
+                let c = &grid[(col, row)];
+                let cells = if c.symbol().len() == 1 {
+                    1
+                } else {
+                    c.symbol().width().max(1)
+                };
+                painted_until = col.saturating_add(cells as u16);
+                let x = col as usize * cw;
+                let (mut fg, mut bg) = (
+                    rgb(c.fg, FG),
+                    match c.bg {
+                        Color::DarkGray => 0x2c3e55,
+                        _ => rgb(c.bg, base),
+                    },
+                );
+                if c.modifier.contains(Modifier::REVERSED) {
+                    std::mem::swap(&mut fg, &mut bg)
+                }
+                if c.modifier.contains(Modifier::DIM) {
+                    fg = blend(bg, fg, 150)
+                }
+                if bg != base {
+                    buf.rect(x, y, cw * cells, ch, bg);
+                }
+                if c.modifier.contains(Modifier::UNDERLINED) {
+                    buf.rect(x, y + ch - 2, cw * cells, 1, fg);
+                }
+                if c.modifier.contains(Modifier::CROSSED_OUT) {
+                    buf.rect(x, y + ch / 2, cw * cells, 1, fg);
+                }
+            }
+        }
+        for row in 0..area.height {
+            for col in 0..area.width {
+                let c = &grid[(col, row)];
+                if c.modifier.contains(Modifier::HIDDEN)
+                    || c.symbol() == " "
+                    || decor.contains_key(&(col, row))
+                    || nodes.contains_key(&(col, row))
+                {
+                    continue;
+                }
+                let mut fg = rgb(c.fg, FG);
+                if c.bg == Color::Gray && c.fg == Color::Red {
+                    fg = 0x9a243f;
+                }
+                let bg = match c.bg {
+                    Color::DarkGray => 0x2c3e55,
+                    _ => rgb(c.bg, BG),
+                };
+                if c.modifier.contains(Modifier::REVERSED) {
+                    fg = bg
+                }
+                if c.modifier.contains(Modifier::DIM) {
+                    fg = blend(bg, fg, 150)
+                }
+                let (x, y) = (col as usize * cw, row as usize * ch);
+                match c.symbol() {
+                    "│" => buf.rect(x + cw / 2, y, 1, ch, fg),
+                    "─" => buf.rect(x, y + ch / 2, cw, 1, fg),
+                    "▀" => buf.rect(x, y, cw, ch / 2, fg),
+                    "█" => buf.rect(x, y, cw, ch, fg),
+                    s => self.glyph(&mut buf, s, x, y, fg, c.modifier.contains(Modifier::BOLD)),
+                }
+            }
+        }
+        for ((col, row), (id, color, graph)) in decor {
+            if menu.is_some_and(|r| r.contains((col, row).into())) {
+                continue;
+            }
+            self.shape(
+                &mut buf,
+                &id,
+                col as usize * cw,
+                row as usize * ch,
+                color,
+                graph,
+            );
+        }
+        for ((col, row), (tint, node)) in nodes {
+            if menu.is_none_or(|r| !r.contains((col, row).into())) {
+                buf.commit(col as usize * cw, row as usize * ch, tint, node);
+            }
+        }
+        for image in images {
+            match image {
+                Graphic::Image {
+                    area,
+                    width,
+                    height,
+                    rgba,
+                } => buf.image(area, width as usize, height as usize, &rgba, menu),
+                Graphic::Raster {
+                    area,
+                    width,
+                    height,
+                    pixels,
+                } => buf.raster(area, width, height, &pixels, menu),
+                _ => {}
+            }
+        }
+        if plain {
+            if let (Some(rect), Some(pane)) =
+                (modal, app.modal_pane().and_then(|id| app.panes.get(&id)))
+            {
+                let x = (rect.x as usize + 2) * cw;
+                let y = rect.y as usize * ch;
+                if pane.launcher_badge().is_some_and(|n| n > 0) {
+                    buf.rect(x + ch - 5, y, 5, 5, 0xff7762);
+                }
+                if let Some(percent) = pane.countdown_percent() {
+                    buf.rect(
+                        x,
+                        y + ch - 2,
+                        ch * percent as usize / 100,
+                        2,
+                        if percent < 15 { 0xff7762 } else { 0x59e4ae },
+                    );
+                }
+            }
+        }
+        if let Some(img) = app.inline_image.as_ref().and_then(|v| v.desktop_image()) {
+            let (width, height, rgb) = img;
+            buf.raster(
+                Rect::new(0, 1, area.width, area.height.saturating_sub(2)),
+                width,
+                height,
+                &Raster::Photo(rgb),
+                None,
+            );
+        }
+        if let Some(cursor) = cursor {
+            self.draw_input(&mut buf, cursor);
+        }
+    }
+
+    fn draw_input(&mut self, buf: &mut Canvas<'_>, cursor: ime::Layout<'_>) {
+        let (cw, ch) = (buf.cw, buf.ch);
+        let y = usize::from(cursor.anchor.y) * ch;
+        let mut col = usize::from(cursor.start);
+        for g in cursor.text.graphemes(true) {
+            let width = ime::cells(g);
+            if (col + width) * cw > buf.width {
+                break;
+            }
+            let x = col * cw;
+            let selected = cursor.selection.contains(&(col as u16));
+            let bg = if selected { 0x365e87 } else { 0x233c56 };
+            buf.rect(x, y, width * cw, ch, bg);
+            self.glyph(buf, g, x, y, FG, false);
+            buf.rect(x, y + ch - 1, width * cw, 1, 0x91dbff);
+            col += width;
+        }
+        if cursor.show_caret {
+            buf.rect(usize::from(cursor.anchor.x) * cw, y, 2, ch, 0x91dbff);
+        }
+    }
+}
+fn accent(id: &str) -> Option<u32> {
+    Some(match id {
+        "term" => 0x7fecbd,
+        "agent" => 0xcc9ffe,
+        "git" => 0xf69674,
+        "files" => 0xe6bb61,
+        "db" => 0xb4a2ff,
+        "settings" => 0xb7c6d6,
+        "calendar" => 0xff967e,
+        "todo" => 0x63dfb2,
+        "mail" => 0x72bfff,
+        "otp" => 0xd5adff,
+        "quark" | "cloud" => 0x85dcfd,
+        "history" => 0xffab72,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn head_marker_is_round_and_stops_at_its_tip() {
+        let mut pixels = vec![BG; 9 * 18];
+        Canvas::new(&mut pixels, 9, (9, 18)).commit(
+            0,
+            0,
+            FG,
+            robotou_core::graphics::CommitNode {
+                head: true,
+                below: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(pixels[4], BG);
+        assert_ne!(pixels[17 * 9 + 4], BG);
+        assert_ne!(pixels[9 * 9 + 4], BG);
+        assert_ne!(pixels[9 * 9], BG);
+        assert_eq!(pixels[3 * 9 + 4], BG);
+    }
+
+    #[test]
+    fn preedit_marks_the_selected_cells_and_keeps_the_caret_at_the_anchor() {
+        let mut painter = Painter::new();
+        painter.set_cell(9, 18);
+        let mut pixels = vec![BG; 90 * 18];
+        let mut canvas = Canvas::new(&mut pixels, 90, (9, 18));
+        let input = ime::Preedit::new("中a\u{304}文".into(), Some((3, 6)));
+        let cursor = input.layout(ratatui::layout::Position::new(9, 0), 10);
+        painter.draw_input(&mut canvas, cursor);
+        assert!(painter.glyphs.contains_key("a\u{304}"));
+        assert!(pixels[..45].iter().all(|&p| p == BG));
+        assert_eq!(pixels[45], 0x233c56);
+        assert_eq!(pixels[63], 0x91dbff);
+        assert_eq!(pixels[66], 0x365e87);
+        assert_eq!(pixels[72], 0x233c56);
+        assert!(pixels[90 * 17 + 45..].iter().all(|&p| p == 0x91dbff));
+    }
+
+    #[test]
+    fn auxiliary_surface_preserves_workspace_glyph_cache() {
+        let mut painter = Painter::new();
+        painter.set_cell(12, 24);
+        let mut pixels = vec![0; 24 * 24];
+        painter.glyph(
+            &mut Canvas::new(&mut pixels, 24, (12, 24)),
+            "A",
+            0,
+            0,
+            FG,
+            false,
+        );
+        let before = (
+            painter.bytes,
+            painter.text.metrics(),
+            painter.glyphs["A"].as_ptr(),
+        );
+        painter.auxiliary(|p| {
+            p.set_cell(7, 14);
+            p.glyph(
+                &mut Canvas::new(&mut pixels, 24, (7, 14)),
+                "B",
+                0,
+                0,
+                FG,
+                false,
+            );
+            p.set_cell(9, 18);
+        });
+        assert_eq!(painter.cw, 12);
+        assert_eq!(
+            before,
+            (
+                painter.bytes,
+                painter.text.metrics(),
+                painter.glyphs["A"].as_ptr()
+            )
+        );
+    }
+
+    #[test]
+    fn photo_preserves_native_pixels_in_an_offset_pane_and_clips_the_menu() {
+        let mut frame = vec![0; 12 * 12];
+        let mut canvas = Canvas::new(&mut frame, 12, (2, 2));
+        let pixels = Raster::Photo(Arc::new(vec![255, 0, 0, 0, 255, 0]));
+        canvas.raster(
+            Rect::new(1, 1, 4, 4),
+            2,
+            1,
+            &pixels,
+            Some(Rect::new(3, 2, 1, 1)),
+        );
+        assert_eq!(frame[5 * 12 + 5], 0xff0000);
+        assert_eq!(frame.iter().filter(|v| **v != 0).count(), 1);
+    }
+    #[test]
+    fn document_skips_scrolled_rows_and_preserves_partial_last_row() {
+        let mut frame = vec![0; 4 * 6];
+        let mut canvas = Canvas::new(&mut frame, 4, (2, 2));
+        let pixels = Raster::Page {
+            rgba: Arc::new(vec![0, 0, 255, 255, 0, 255, 0, 255]),
+            top: 1,
+        };
+        canvas.raster(Rect::new(1, 1, 1, 2), 1, 2, &pixels, None);
+        assert_eq!(frame[2 * 4 + 2], 0xff00);
+        assert_eq!(frame.iter().filter(|v| **v != 0).count(), 1);
+    }
+}

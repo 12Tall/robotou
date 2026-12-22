@@ -5,16 +5,27 @@
 //! The network work runs on a [`worker::Worker`] thread per account, so the screen never waits.
 
 pub mod account;
+pub mod calendar;
 pub mod compose;
+pub mod contacts;
+mod http_policy;
 pub mod imap;
+pub mod junk;
 pub mod message;
 pub mod net;
 pub mod oauth;
+pub mod offline;
+pub mod outbox;
 pub mod page;
+pub mod rules;
+pub mod scheduler;
 pub mod smtp;
+pub mod sync;
+pub mod templates;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod thread;
+pub mod unsubscribe;
 pub mod vault;
 pub mod worker;
 

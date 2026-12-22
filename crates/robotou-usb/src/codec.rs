@@ -5,8 +5,6 @@ use serde::Deserialize;
 use serde_json::{Map, Number, Value};
 use std::fmt;
 use std::io::{Read, Write};
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 const HEADER_LEN: usize = 5;
 const KIND_CONTROL: u8 = 1;
@@ -14,7 +12,10 @@ const KIND_DATA: u8 = 2;
 const LEASE_HANDLE_LEN: usize = 16;
 
 #[cfg(test)]
-static PAYLOAD_ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    // A parallel handshake test must not count against the oversized-frame test.
+    static PAYLOAD_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Debug, Default)]
 pub struct FrameEncoder;
@@ -116,18 +117,18 @@ pub fn read_helper_frame(reader: &mut dyn Read) -> Result<HelperFrame, UsbError>
 
 fn allocate_payload(length: usize) -> Vec<u8> {
     #[cfg(test)]
-    PAYLOAD_ALLOCATIONS.fetch_add(1, Ordering::SeqCst);
+    PAYLOAD_ALLOCATIONS.set(PAYLOAD_ALLOCATIONS.get() + 1);
     vec![0_u8; length]
 }
 
 #[cfg(test)]
 pub(crate) fn reset_payload_allocation_count() {
-    PAYLOAD_ALLOCATIONS.store(0, Ordering::SeqCst);
+    PAYLOAD_ALLOCATIONS.set(0);
 }
 
 #[cfg(test)]
 pub(crate) fn payload_allocation_count() -> usize {
-    PAYLOAD_ALLOCATIONS.load(Ordering::SeqCst)
+    PAYLOAD_ALLOCATIONS.get()
 }
 
 fn checked_payload_len(header: &[u8]) -> Result<usize, UsbError> {

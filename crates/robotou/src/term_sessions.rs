@@ -5,6 +5,8 @@
 //! open. A job of the workspace that ends while the tab is not in front is told on the status
 //! line.
 
+pub(crate) mod labels;
+
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
@@ -27,11 +29,19 @@ const EVERY: Duration = Duration::from_secs(3);
 /// What one listing found: the kept shells here (or why not), and the host's sessions with
 /// the host's clock (`None`: no remote workspace).
 struct Listing {
+    generation: u64,
+    local_client: Option<robotou_server::Client>,
     local: Result<Vec<KeptSession>, String>,
     now: u64,
-    host: Option<Result<(u64, Vec<KeptSession>), String>>,
+    host: Option<Result<HostListing, String>>,
     /// The host's kept jobs; `None` when it has no robotou server.
     jobs: Option<Result<Vec<JobInfo>, String>>,
+}
+
+struct HostListing {
+    now: u64,
+    client: robotou_server::Client,
+    sessions: Vec<KeptSession>,
 }
 
 struct EndManyResult {
@@ -45,6 +55,7 @@ const NOTICE_EVERY: Duration = Duration::from_secs(10);
 /// The listing on its way, and when the last one was asked for.
 #[derive(Default)]
 pub struct SessionsState {
+    labels: labels::Watches,
     pending: Option<Receiver<Listing>>,
     asked: Option<Instant>,
     /// Asked again while a listing was on its way.
@@ -74,10 +85,7 @@ pub struct SessionsState {
 
 /// On the host, through its server: ends `end` (exact names), then its clock (this machine's
 /// when it does not say) and its kept terminals.
-fn host_sessions(
-    link: &robotou_remote::HostLink,
-    end: &[String],
-) -> std::io::Result<(u64, Vec<KeptSession>)> {
+fn host_sessions(link: &robotou_remote::HostLink, end: &[String]) -> std::io::Result<HostListing> {
     let list = |c: &robotou_server::Client| {
         for name in end {
             // Gone already is as good as ended.
@@ -87,18 +95,11 @@ fn host_sessions(
             0 => now_here(),
             now => now,
         };
-        let sessions = c
-            .list()?
-            .into_iter()
-            .map(|s| KeptSession {
-                name: s.name,
-                clients: s.clients,
-                activity: s.activity,
-                command: s.command,
-                dir: s.dir,
-            })
-            .collect();
-        Ok((now, sessions))
+        Ok(HostListing {
+            now,
+            client: c.clone(),
+            sessions: kept::list_on(c)?,
+        })
     };
     if end.is_empty() {
         link.with(list)
@@ -144,7 +145,29 @@ impl App {
         };
         match id {
             "sessions.open" => self.open_sessions(true),
+            "sessions.device_show" | "sessions.device_close" => {
+                let name = args.first().context(t!("which session?"))?;
+                let terminal = self
+                    .terminal_pane_mut()
+                    .context(t!("Terminal unavailable"))?;
+                if id == "sessions.device_close" {
+                    if terminal
+                        .device_sessions()
+                        .iter()
+                        .any(|(tab, _)| tab == name)
+                    {
+                        terminal.close_named(name);
+                    }
+                } else {
+                    terminal
+                        .show_device(name, false)
+                        .map_err(anyhow::Error::msg)?;
+                    self.focus_terminal_panel();
+                }
+                self.list_again_soon();
+            }
             "sessions.refresh" => self.refresh_sessions(),
+            "sessions.label_prompt" => self.edit_session_label()?,
             "sessions.show" => {
                 let (place, name) = target()?;
                 self.show_session(place, &name)?;
@@ -255,16 +278,23 @@ impl App {
         let end = std::mem::take(&mut self.sessions.end_on_host);
         let jobs_of = self.jobs_link();
         let others = self.sessions.others;
+        let generation = self.workspace_generation;
+        let previous = self.sessions.labels.local_client();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
+            let local_client = previous.filter(|c| !c.is_closed()).or_else(kept::client);
             let local = if !kept::available() {
                 Err(t!("no robotou server here: terminals end with robotou"))
-            } else {
+            } else if let Some(client) = &local_client {
                 let prefix = prefix.unwrap_or_default();
-                Ok(kept::list()
-                    .into_iter()
-                    .filter(|s| !prefix.is_empty() && s.name.starts_with(&prefix))
-                    .collect())
+                kept::list_on(client)
+                    .map(|mut rows| {
+                        rows.retain(|s| !prefix.is_empty() && s.name.starts_with(&prefix));
+                        rows
+                    })
+                    .map_err(|e| e.to_string())
+            } else {
+                Ok(Vec::new())
             };
             let host = host.map(|link| {
                 let link = link.ok_or_else(|| t!("no connection to the host's robotou server"))?;
@@ -275,6 +305,8 @@ impl App {
                 link.with(|c| c.jobs(workspace)).map_err(|e| e.to_string())
             });
             let _ = tx.send(Listing {
+                generation,
+                local_client,
                 local,
                 now: now_here(),
                 host,
@@ -287,12 +319,19 @@ impl App {
     /// Takes a listing that arrived and shows it; lists again every few seconds while the tab
     /// is open. True when the tab changed.
     pub(crate) fn poll_sessions(&mut self) -> bool {
-        let told =
-            self.poll_job_output() | self.poll_job_notices() | self.poll_told() | self.poll_ended();
+        let told = self.poll_session_label()
+            | self.poll_job_output()
+            | self.poll_job_notices()
+            | self.poll_told()
+            | self.poll_ended();
         let Some(id) = self.find_center_pane(&PaneKind::Sessions) else {
             self.sessions.pending = None;
+            self.sessions.labels = Default::default();
             return told;
         };
+        if self.sessions.labels.changed() {
+            self.refresh_sessions();
+        }
         let listing = match self.sessions.pending.as_ref().map(Receiver::try_recv) {
             Some(Ok(listing)) => listing,
             Some(Err(TryRecvError::Empty)) => return told,
@@ -309,6 +348,10 @@ impl App {
             }
         };
         self.sessions.pending = None;
+        if listing.generation != self.workspace_generation {
+            self.refresh_sessions();
+            return told;
+        }
         if let Some(Ok(jobs)) = &listing.jobs {
             self.note_job_ends(jobs);
             self.sessions.jobs = jobs.clone();
@@ -316,7 +359,14 @@ impl App {
         if self.sessions_in_front() {
             self.sessions.unseen = 0;
         }
+        let local = listing.local_client.clone();
+        let host = listing
+            .host
+            .as_ref()
+            .and_then(|h| h.as_ref().ok())
+            .map(|h| h.client.clone());
         let mut view = self.sessions_view(listing);
+        self.sessions.labels.update(&view, local, host);
         self.fill_usage(&mut view);
         self.deliver(id, &PaneEvent::Sessions(Arc::new(view)));
         if std::mem::take(&mut self.sessions.again) {
@@ -329,7 +379,7 @@ impl App {
     /// shows it here.
     fn sessions_view(&self, listing: Listing) -> SessionsView {
         let host_now = match &listing.host {
-            Some(Ok((now, _))) => *now,
+            Some(Ok(host)) => host.now,
             _ => listing.now,
         };
         let local_shown = self.local_sessions_shown();
@@ -358,8 +408,8 @@ impl App {
                 root = ws.root
             ));
             match listing.host {
-                Some(Ok((now, list))) => {
-                    for session in list {
+                Some(Ok(host)) => {
+                    for session in host.sessions {
                         let own =
                             crate::remote::host_session_extra(&ws.key, &ws.root, &session.name)
                                 .is_some();
@@ -374,7 +424,7 @@ impl App {
                         view.rows.push(SessionRow {
                             place: SessionPlace::Host,
                             shown_here,
-                            idle: now.saturating_sub(session.activity),
+                            idle: host.now.saturating_sub(session.activity),
                             old,
                             session,
                         });
@@ -557,6 +607,15 @@ impl App {
 
     /// `sessions.restart <id>`: starts an attached program again (a language server).
     fn restart_attached(&mut self, id: &str) -> anyhow::Result<()> {
+        if let Some(name) = id.strip_prefix("device\t") {
+            self.terminal_pane_mut()
+                .context(t!("Terminal unavailable"))?
+                .show_device(name, true)
+                .map_err(anyhow::Error::msg)?;
+            self.focus_terminal_panel();
+            self.list_again_soon();
+            return Ok(());
+        }
         let Some(("lsp", rest)) = id.split_once('\t') else {
             bail!(t!("only a language server can be restarted from here"));
         };
@@ -626,6 +685,25 @@ impl App {
                 },
                 restart: None,
             });
+        }
+        if let Some(terminal) = self.panes.get(&self.docks.terminal).and_then(|pane| {
+            (pane.as_ref() as &dyn std::any::Any).downcast_ref::<robotou_term::TerminalPane>()
+        }) {
+            rows.extend(
+                terminal
+                    .device_sessions()
+                    .into_iter()
+                    .map(|(name, open)| AttachedRow {
+                        kind: t!("Device terminal"),
+                        state: if open {
+                            t!("running")
+                        } else {
+                            t!("Disconnected")
+                        },
+                        restart: Some(format!("device\t{name}")),
+                        what: name,
+                    }),
+            );
         }
         rows.extend(self.remote.forwards.iter().map(|f| AttachedRow {
             kind: t!("port forward"),

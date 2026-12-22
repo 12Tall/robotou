@@ -19,6 +19,7 @@ use robotou_otp::Keyring;
 pub(super) enum AgentPanelAction {
     Handled,
     Unfocus,
+    Settings,
     LoadDraft(Box<ComposedDraft>),
     PassThrough,
 }
@@ -34,6 +35,7 @@ pub(super) struct MailAgentPanel {
     last_area: Rect,
     pub(super) approve_rect: Option<Rect>,
     pub(super) reject_rect: Option<Rect>,
+    settings_rect: Option<Rect>,
     load_draft_rect: Option<Rect>,
 }
 
@@ -54,6 +56,7 @@ impl MailAgentPanel {
 
     pub(super) fn new_bound(
         accounts: Vec<robotou_mail::account::Account>,
+        path: &std::path::Path,
         on_account_renewed: Option<AccountRenewedCallback>,
         keyring: Arc<Keyring>,
         generation: u64,
@@ -61,8 +64,8 @@ impl MailAgentPanel {
     ) -> Self {
         let config = MailAgentConfig::from_user_config()
             .expect("mail agent configuration was validated at startup");
-        let mut worker_backend = WorkerMailBackend::new(accounts, None)
-            .with_generation(Arc::clone(&keyring), generation);
+        let mut worker_backend =
+            WorkerMailBackend::bound(accounts, None, path, &keyring, generation);
         if let Some(cb) = on_account_renewed {
             worker_backend = worker_backend.with_on_account_renewed(cb);
         }
@@ -94,6 +97,7 @@ impl MailAgentPanel {
             last_area: Rect::default(),
             approve_rect: None,
             reject_rect: None,
+            settings_rect: None,
             load_draft_rect: None,
         }
     }
@@ -147,13 +151,13 @@ impl MailAgentPanel {
     pub(super) fn resume_pending_after_unlock(
         &mut self,
         accounts: Vec<robotou_mail::account::Account>,
+        path: &std::path::Path,
         on_account_renewed: Option<AccountRenewedCallback>,
         keyring: Arc<Keyring>,
         generation: u64,
         outcomes: MutationOutcomeTracker,
     ) {
-        let mut backend = WorkerMailBackend::new(accounts, None)
-            .with_generation(Arc::clone(&keyring), generation);
+        let mut backend = WorkerMailBackend::bound(accounts, None, path, &keyring, generation);
         if let Some(callback) = on_account_renewed {
             backend = backend.with_on_account_renewed(callback);
         }
@@ -167,6 +171,19 @@ impl MailAgentPanel {
         self.session.last_draft()
     }
 
+    /// A reader can use the unused height without hiding input, approvals or results.
+    pub(super) fn can_fold(&self) -> bool {
+        self.input.is_empty()
+            && matches!(self.session.status(), SessionStatus::Idle)
+            && self.session.items().is_empty()
+            && self.session.last_draft().is_none()
+            && self
+                .session
+                .mutation_outcome_tracker()
+                .snapshot()
+                .is_empty()
+    }
+
     pub(super) fn render(
         &mut self,
         area: Rect,
@@ -177,7 +194,18 @@ impl MailAgentPanel {
         self.last_area = local_rect(area, origin);
         self.approve_rect = None;
         self.reject_rect = None;
+        self.settings_rect = None;
         self.load_draft_rect = None;
+        if area.height == 1 && area.width >= 10 {
+            let style = Style::default().bg(Color::Rgb(30, 47, 65)).fg(Color::Cyan);
+            buf.set_style(area, style);
+            let settings = Rect::new(area.right() - 3, area.y, 3, 1);
+            self.settings_rect = Some(local_rect(settings, origin));
+            let label = format!(" ▸ {}   Ctrl+J", tr("Mail Agent"));
+            buf.set_stringn(area.x, area.y, label, usize::from(area.width - 3), style);
+            buf.set_string(settings.x, settings.y, " ⚙ ", style);
+            return;
+        }
         if area.height < 4 || area.width < 10 {
             return;
         }
@@ -194,6 +222,11 @@ impl MailAgentPanel {
         let mut header = format!("─ {} ─ [{}]", tr("Mail Agent"), status);
         if let Some(target) = self.session.target() {
             let folders = target.folders.join(", ");
+            if robotou_core::cells::width(&header) + robotou_core::cells::width(tr("Target")) + 6
+                > area.width as usize
+            {
+                header = format!("{} · {}", tr("Mail Agent"), status);
+            }
             header.push_str(&format!(
                 " [{}: {} / {}]",
                 tr("Target"),
@@ -201,6 +234,23 @@ impl MailAgentPanel {
                 folders
             ));
         }
+        let settings = if area.width as usize
+            >= robotou_core::cells::width(&header) + robotou_core::cells::width(tr("Settings")) + 4
+        {
+            format!("⚙ {}", tr("Settings"))
+        } else {
+            "⚙".into()
+        };
+        let w = robotou_core::cells::width(&settings) as u16;
+        let button = Rect::new(area.right() - w, area.y, w, 1);
+        self.settings_rect = Some(local_rect(button, origin));
+        buf.set_string(
+            button.x,
+            button.y,
+            settings,
+            Style::default().fg(Color::Cyan),
+        );
+        let header_room = area.width.saturating_sub(w + 1);
         let hint_width = robotou_core::cells::width(hint) as u16;
         if self.session.last_draft().is_some() {
             let chip = tr("[Ctrl+O] Load draft");
@@ -208,7 +258,7 @@ impl MailAgentPanel {
                 + robotou_core::cells::width(chip)
                 + robotou_core::cells::width(hint)
                 + 2
-                <= area.width as usize
+                <= header_room as usize
             {
                 header.push(' ');
                 let x = area.x + robotou_core::cells::width(&header) as u16;
@@ -220,10 +270,10 @@ impl MailAgentPanel {
             }
         }
         let header_width = robotou_core::cells::width(&header) as u16;
-        buf.set_line(area.x, area.y, &Line::styled(header, bold), area.width);
-        if header_width.saturating_add(hint_width).saturating_add(1) <= area.width {
+        buf.set_line(area.x, area.y, &Line::styled(header, bold), header_room);
+        if header_width.saturating_add(hint_width).saturating_add(1) <= header_room {
             buf.set_string(
-                area.right() - hint_width,
+                area.x + header_room - hint_width,
                 area.y,
                 hint,
                 Style::default().fg(Color::DarkGray),
@@ -300,16 +350,18 @@ impl MailAgentPanel {
                 origin,
             ));
         } else {
-            let available = area.width.saturating_sub(2) as usize;
-            let shown: String = self
-                .input
-                .chars()
-                .rev()
-                .take(available)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
+            // Reserve one cell for the caret, including when the input ends in CJK.
+            let mut room = usize::from(area.width.saturating_sub(2 + u16::from(active)));
+            let mut start = self.input.len();
+            for (index, ch) in self.input.char_indices().rev() {
+                let width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                if width > room {
+                    break;
+                }
+                room -= width;
+                start = index;
+            }
+            let shown = &self.input[start..];
             let mut spans = vec![Span::raw(format!("> {shown}"))];
             if active {
                 spans.push(robotou_core::caret::bar(Style::default()));
@@ -494,6 +546,9 @@ impl MailAgentPanel {
     pub(super) fn handle_mouse(&mut self, ev: MouseEvent) -> AgentPanelAction {
         let at = Position::new(ev.column, ev.row);
         if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
+            if self.settings_rect.is_some_and(|r| r.contains(at)) {
+                return AgentPanelAction::Settings;
+            }
             if self.approve_rect.is_some_and(|r| r.contains(at)) {
                 self.focused = true;
                 if let Some(id) = self.session.pending_action().map(|p| p.id.clone()) {

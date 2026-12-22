@@ -14,6 +14,52 @@ use serde::{Deserialize, Serialize};
 use crate::command::{CommandId, CommandSpec};
 use crate::lsp::{DocSync, FileEdits, Location, LspCall, LspPos, LspReply};
 
+/// A local approval belongs to the reviewed target and both sources of its text.
+/// Kept only while the tool call is pending, never sent to a provider or session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentFileReview {
+    /// A remote file cannot be approved until its checked read returns.
+    Fetching,
+    Remote {
+        file: PathBuf,
+        workspace_generation: u64,
+        stamp: [u8; 32],
+    },
+    Local {
+        file: PathBuf,
+        disk: Option<[u8; 32]>,
+        text: [u8; 32],
+    },
+    // Binds a single private action to its selected account or record version.
+    Personal([u8; 32]),
+    /// The target, connection and exact arguments shown on a command card.
+    Command([u8; 32]),
+    Unavailable(String),
+}
+
+/// A local write retained in memory only. Never serialize the snapshots into a session.
+#[derive(Clone)]
+pub struct AgentFileChange {
+    pub file: PathBuf,
+    pub path: String,
+    pub workspace_generation: u64,
+    /// Before and after, or a reason to leave this file alone.
+    pub versions: Result<(Arc<str>, Arc<str>), String>,
+    pub undone: bool,
+}
+
+impl AgentFileChange {
+    /// The expected text and replacement, in the direction shown to the user.
+    pub fn replacement(&self) -> Option<(&str, &str)> {
+        let (before, after) = self.versions.as_ref().ok()?;
+        Some(if self.undone {
+            (before, after)
+        } else {
+            (after, before)
+        })
+    }
+}
+
 /// Stable identifier of a pane inside a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PaneId(pub u64);
@@ -257,9 +303,41 @@ pub enum WorkspaceFileOperation {
     Delete(PathBuf),
 }
 
+/// A structured reference kept in an agent draft. Paths are workspace-relative, so spaces do not
+/// need command-line quoting and a reference cannot silently move to another workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentDraftReference {
+    /// A frozen excerpt or the complete text of a read-only diff tab.
+    Diff {
+        label: String,
+        text: Arc<str>,
+        workspace_generation: u64,
+    },
+    /// A deliberate, immutable quote of an unsaved editor buffer. Never persisted.
+    EditorSnapshot {
+        path: String,
+        text: Arc<str>,
+        workspace_generation: u64,
+    },
+    File {
+        path: String,
+        workspace_generation: u64,
+        len: u64,
+        modified: Option<u128>,
+        image: bool,
+    },
+    Selection {
+        label: String,
+        text: String,
+        workspace_generation: u64,
+    },
+}
+
 /// Events the app sends to a pane that are not raw key presses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaneEvent {
+    /// Attach without submitting the active chat.
+    AgentDraftAdd(Vec<AgentDraftReference>),
     /// Move to another sub-tab by a relative offset (negative = previous).
     SubTab(i32),
     /// Create a new sub-tab.
@@ -314,6 +392,7 @@ pub enum PaneEvent {
         chat_id: u64,
         call_id: String,
         lines: Vec<String>,
+        review: Option<AgentFileReview>,
     },
     /// The workspace's terminal sessions, for the Sessions tab.
     Sessions(Arc<crate::sessions::SessionsView>),
@@ -478,12 +557,22 @@ pub enum Request {
         /// The message as typed.
         text: String,
     },
+    /// Send text with structured references revalidated by the app at send time.
+    AgentSendWithReferences {
+        text: String,
+        references: Vec<AgentDraftReference>,
+    },
+    /// Open a reference from the active draft without sending it.
+    AgentReferencePreview(AgentDraftReference),
+    /// Only the originating chat can supply the confirmed selection.
+    AgentRestore { chat_id: u64 },
     /// The agent runs a tool call; the app answers with [`PaneEvent::AgentToolResult`].
     AgentTool {
         chat_id: u64,
         call_id: String,
         name: String,
         input: serde_json::Value,
+        review: Option<AgentFileReview>,
     },
     /// The agent asks what a call that needs approval would change; the app answers with
     /// [`PaneEvent::AgentPreview`].
@@ -635,6 +724,28 @@ impl Ctx {
         self.requests.push(Request::AgentSend { text: text.into() });
     }
 
+    /// Requests that the agent sends text together with structured draft references.
+    pub fn agent_send_with_references(
+        &mut self,
+        text: impl Into<String>,
+        references: Vec<AgentDraftReference>,
+    ) {
+        self.requests.push(Request::AgentSendWithReferences {
+            text: text.into(),
+            references,
+        });
+    }
+
+    /// Requests a read-only preview of one structured draft reference.
+    pub fn agent_reference_preview(&mut self, reference: AgentDraftReference) {
+        self.requests
+            .push(Request::AgentReferencePreview(reference));
+    }
+
+    pub fn restore_agent_files(&mut self, chat_id: u64) {
+        self.requests.push(Request::AgentRestore { chat_id });
+    }
+
     /// Requests that the app runs an agent tool call (see [`Request::AgentTool`]).
     pub fn agent_tool(
         &mut self,
@@ -642,8 +753,10 @@ impl Ctx {
         call_id: impl Into<String>,
         name: impl Into<String>,
         input: serde_json::Value,
+        review: Option<AgentFileReview>,
     ) {
         self.requests.push(Request::AgentTool {
+            review,
             chat_id,
             call_id: call_id.into(),
             name: name.into(),
@@ -780,8 +893,30 @@ pub fn is_text_field_key(key: &KeyEvent) -> bool {
     }
 }
 
+/// Read-only identity of the single message open in the mail reader.
+pub struct AgentMessage<'a> {
+    pub account: &'a str,
+    pub folder: &'a str,
+    pub epoch: u32,
+    pub uid: u32,
+    pub subject: &'a str,
+    pub body: &'a str,
+}
+
+/// The add-on owns account access and delivery. No credential or raw message
+/// object crosses the boundary into a workspace tool.
+pub trait AgentMailbox {
+    fn workspace_titles(&self, query: &str) -> Option<Vec<(u32, String, i64)>>;
+    fn workspace_body(&self, uid: Option<i64>) -> Option<AgentMessage<'_>>;
+    fn workspace_envelope(&self, to: &str) -> Option<(&str, u64, Vec<String>)>;
+    fn workspace_send(&self, to: &str, subject: &str, body: &str) -> Option<String>;
+}
+
 /// The contract every pane implements.
 pub trait Pane: std::any::Any {
+    fn agent_mailbox(&self) -> Option<&dyn AgentMailbox> {
+        None
+    }
     /// The kind of this pane.
     fn kind(&self) -> PaneKind;
     /// Title shown in the pane header.
@@ -845,6 +980,21 @@ pub trait Pane: std::any::Any {
         self.menu()
     }
 
+    /// Primary and secondary actions for right-click and Shift+F10. The full
+    /// context_menu remains available to the add-on action list and command checks.
+    fn context_menu_groups(&self) -> (Vec<MenuItem>, Vec<MenuItem>) {
+        (self.context_menu(), Vec::new())
+    }
+
+    /// HTML source and vault generation for a workspace preview.
+    fn rich_mail(&self) -> Option<(String, u64)> {
+        None
+    }
+
+    fn preview_selection(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// File-tree command targets, in visible order. Never includes the synthetic `..` row.
     fn file_selection(&self) -> Vec<PathBuf> {
         Vec::new()
@@ -867,7 +1017,9 @@ pub trait Pane: std::any::Any {
     fn menu(&self) -> Vec<MenuItem> {
         Vec::new()
     }
-    /// `(key, label)` pairs for the hint line.
+    /// `(key, label)` pairs for the hint line and shortcut reference.
+    /// Use `>command` for mapped actions and `>previous|next` for a pair.
+    /// Literal keys are for interactions handled directly by the pane.
     fn hints(&self) -> Vec<(String, String)> {
         Vec::new()
     }
@@ -884,6 +1036,22 @@ pub trait Pane: std::any::Any {
     ) -> Vec<std::sync::mpsc::Receiver<bool>> {
         Vec::new()
     }
+    /// Exact count for this pane's launcher. Unknown or private state has no badge.
+    /// Multiple views of the same data report the same total.
+    fn launcher_badge(&self) -> Option<u64> {
+        None
+    }
+    /// Fraction of a visible timer remaining, as a percentage. None hides the gauge.
+    fn countdown_percent(&self) -> Option<u8> {
+        None
+    }
+    /// Permit live updates only for the active workspace's chosen refresh owner.
+    fn set_live_refresh(&mut self, _enabled: bool) {}
+    /// Enable generic desktop alerts only for the active live-update owner.
+    fn set_desktop_notifications(&mut self, _enabled: bool) {}
+    /// A hidden preview can discard derived pixels while retaining its reading position.
+    /// Called before ticking previews, including those in parked workspaces.
+    fn set_preview_visible(&mut self, _visible: bool) {}
     /// Periodic update; returns true when the pane needs a redraw.
     fn tick(&mut self) -> bool {
         false
@@ -955,9 +1123,22 @@ pub trait Pane: std::any::Any {
     fn active_sub_tab(&self) -> usize {
         0
     }
+    /// Stable session id and whether the clicked terminal tab is active.
+    fn terminal_tab_at(&self, _column: u16) -> Option<(u64, bool)> {
+        None
+    }
+    /// File tab at a column in the editor strip, or the active file for keyboard menus.
+    /// Its stable identity lets a pending action survive focus changes without retargeting.
+    fn file_tab_at(&self, _column: Option<u16>) -> Option<(usize, u64)> {
+        None
+    }
     /// The selected text of the active editor buffer; `None` when nothing is selected or the
     /// pane is not an editor.
     fn selection_text(&self) -> Option<String> {
+        None
+    }
+    /// File and inclusive one-based line range of the active editor selection.
+    fn selection_lines(&self) -> Option<(PathBuf, usize, usize)> {
         None
     }
     /// The last `lines` lines of the active terminal session's screen and scrollback, oldest
@@ -995,6 +1176,26 @@ pub trait Pane: std::any::Any {
     }
     /// A monotonic edit epoch of an open file. It advances even when undo restores the same text.
     fn open_file_edit_epoch(&self, _path: &std::path::Path) -> Option<u64> {
+        None
+    }
+    /// Dirty editor buffers, including SSH copies, without allocating their text.
+    /// Each entry identifies the path, buffer, edit epoch and UTF-8 byte count.
+    fn unsaved_document_versions(&self) -> Vec<(PathBuf, u64, u64, usize)> {
+        Vec::new()
+    }
+    /// Copy only the dirty buffer explicitly chosen by identity and edit epoch.
+    fn unsaved_document_text(&self, _id: u64, _epoch: u64) -> Option<String> {
+        None
+    }
+    fn agent_file_changed(&mut self, _chat: u64, _change: AgentFileChange) {}
+    /// Consume a one-shot confirmation. Only the active chat may return changes.
+    fn take_agent_restore(&mut self, _chat: u64) -> Vec<AgentFileChange> {
+        Vec::new()
+    }
+    fn agent_restore_result(&mut self, _chat: u64, _file: &Path, _result: Result<(), String>) {}
+
+    /// Stable identity of the chat accepting references, independent of tab position.
+    fn agent_chat_id(&self) -> Option<u64> {
         None
     }
     /// Shareable local documents, without copying text: (path, buffer identity, epoch, bytes).

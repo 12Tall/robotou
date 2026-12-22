@@ -213,9 +213,9 @@ impl Launcher {
 
     /// In the order of the top row.
     pub const ALL: [Launcher; 4] = [
-        Launcher::Otp,
         Launcher::Db,
         Launcher::Mail,
+        Launcher::Otp,
         Launcher::Settings,
     ];
 
@@ -358,6 +358,7 @@ pub struct App {
     pub(crate) plugins: crate::plugins::Plugins,
     /// Key bindings.
     pub keymap: Keymap,
+    pub(crate) prefix: crate::key_prefix::Prefix,
     /// Normal input, the shortcut menu, the command line or the palette.
     pub mode: Mode,
     /// Transient message and when it was set.
@@ -410,6 +411,9 @@ pub struct App {
     pub(crate) jobs: Vec<robotou_core::jobs::JobWatch>,
     /// The app-owned recursive file transfer, if any.
     pub(crate) transfers: crate::transfer::app::TransferCoordinator,
+    #[cfg(target_os = "linux")]
+    pub(crate) usb_share: Option<crate::usb::share::Mapping>,
+    pub(crate) quark_mount: Option<crate::quark::mount::Mount>,
     /// Synchronizes editor dirty transitions with every local publication.
     pub(crate) local_publication_gate: crate::publication_gate::PublicationGate,
     /// The spinner's frame last drawn.
@@ -474,6 +478,7 @@ pub struct App {
     pub hover: Option<crate::tooltip::Hover>,
     /// `[ui] tooltips`.
     pub tooltips: bool,
+    pub(crate) launcher_order: Vec<String>,
     /// Something changed that the event loop would not redraw for (a tooltip went).
     pub redraw: bool,
     pub moving: Option<(robotou_core::hitmap::Hit, Option<robotou_core::hitmap::Hit>)>,
@@ -531,6 +536,9 @@ pub struct App {
     pub(crate) pending_web_previews: HashMap<PathBuf, u64>,
     pub(crate) pending_properties: Option<crate::file_actions::Properties>,
     /// A desktop open that is fetching or starting outside the UI thread.
+    pub(crate) preview_window: Option<crate::preview::Window>,
+    pub(crate) inline_image: Option<Box<crate::preview::inline::Viewer>>,
+    pub(crate) image_display: crate::preview::inline::graphics::Display,
     pub(crate) outside_job: Option<crate::preview::OutsideJob>,
     /// Read-only copies opened by desktop programs, kept until this workspace closes.
     pub(crate) outside_copies: Vec<tempfile::TempDir>,
@@ -542,12 +550,35 @@ pub struct App {
     pub(crate) remote_file_batches: crate::remote_files::RemoteFileBatches,
 }
 
+/// Preserve the saved split when the window grows again. Reserve half a
+/// narrow window for the central pane, up to 46 columns on larger screens.
+fn desktop_dock_widths(width: u16, left: u16, right: u16) -> (u16, u16) {
+    let budget = width - width.div_ceil(2).min(46);
+    let total = u32::from(left) + u32::from(right);
+    if total <= u32::from(budget) {
+        return (left, right);
+    }
+    let left = (u32::from(budget) * u32::from(left) / total) as u16;
+    (left, budget - left)
+}
+
+#[test]
+fn desktop_dock_widths_preserve_workspace_and_restore_saved_sizes() {
+    assert_eq!(desktop_dock_widths(150, 28, 40), (28, 40));
+    assert_eq!(desktop_dock_widths(74, 28, 40), (15, 22));
+    assert_eq!(desktop_dock_widths(73, 0, 40), (0, 36));
+    assert_eq!(desktop_dock_widths(73, 40, 0), (36, 0));
+    assert_eq!(desktop_dock_widths(0, 0, 0), (0, 0));
+    assert_eq!(desktop_dock_widths(1, 28, 40), (0, 0));
+    assert_eq!(desktop_dock_widths(80, u16::MAX, u16::MAX), (20, 20));
+}
+
 /// Where the parts of the body are drawn for one screen and tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Geometry {
     /// Everything between the tab bar and the status line.
     pub body: Rect,
-    /// The left column holding files and git. Zero width when neither is shown.
+    /// The left column, ending above any full-width Git panel.
     pub left: Rect,
     /// The agent column on the right. Zero width when hidden.
     pub right: Rect,
@@ -559,6 +590,50 @@ pub struct Geometry {
     pub files: Option<Rect>,
     /// The git panel, when shown.
     pub git: Option<Rect>,
+}
+
+#[test]
+fn wide_git_keeps_agent_full_height_and_preserves_space_above() {
+    for (height, expected) in [(16, 8), (40, 13)] {
+        let body = Rect::new(2, 1, 128, height);
+        let left = Rect::new(2, 1, 28, height);
+        let middle = Rect::new(30, 1, 60, height);
+        let agent = Rect::new(90, 1, 40, height);
+        let geo = wide_git_geometry(body, left, middle, agent, 13);
+        let git = geo.git.unwrap();
+        assert_eq!(git.width, 88);
+        assert_eq!(git.height, expected);
+        assert_eq!(git.y, geo.center.bottom());
+        assert_eq!(git.y, geo.files.unwrap().bottom());
+        assert_eq!(git.right(), geo.right.x);
+        assert_eq!(geo.right, agent);
+    }
+}
+
+fn wide_git_geometry(body: Rect, left: Rect, middle: Rect, right: Rect, height: u16) -> Geometry {
+    let height = height.clamp(4, body.height.saturating_sub(8).clamp(4, 60));
+    let git = Rect::new(
+        left.x,
+        body.bottom() - height,
+        middle.right() - left.x,
+        height,
+    );
+    let files = Rect {
+        height: body.height - height,
+        ..left
+    };
+    Geometry {
+        body,
+        left: files,
+        right,
+        center: Rect {
+            height: files.height,
+            ..middle
+        },
+        bottom: None,
+        files: Some(files),
+        git: Some(git),
+    }
 }
 
 impl App {
@@ -587,6 +662,7 @@ impl App {
             registry: build_registry(),
             plugins: crate::plugins::Plugins::default(),
             keymap,
+            prefix: Default::default(),
             mode: Mode::Normal,
             status: None,
             notices: Default::default(),
@@ -613,6 +689,9 @@ impl App {
             quit_armed: false,
             jobs: Vec::new(),
             transfers: crate::transfer::app::TransferCoordinator::default(),
+            #[cfg(target_os = "linux")]
+            usb_share: None,
+            quark_mount: None,
             local_publication_gate,
             jobs_frame: 0,
             workspace_switch_armed: false,
@@ -646,6 +725,7 @@ impl App {
             moving: None,
             hover: None,
             tooltips: true,
+            launcher_order: Vec::new(),
             redraw: false,
             press_target: None,
             last_click: None,
@@ -671,6 +751,9 @@ impl App {
             file_web: crate::file_web::wiring::FileWebCoordinator::default(),
             pending_web_previews: HashMap::new(),
             pending_properties: None,
+            preview_window: None,
+            inline_image: None,
+            image_display: Default::default(),
             outside_job: None,
             outside_copies: Vec::new(),
             show_pages: true,
@@ -910,6 +993,17 @@ impl App {
 
     /// Opens `launcher`'s box and gives it the focus.
     pub fn open_modal(&mut self, launcher: Launcher) {
+        if launcher == Launcher::Otp {
+            if self.desk.otp_elsewhere {
+                self.notify(t!("OTP is open in another window"));
+                return;
+            }
+            #[cfg(any(target_os = "linux", windows))]
+            if self.desk.secondary && self.desk.parked && !self.boxes.contains_key(&launcher) {
+                self.desk.request_otp = true;
+                return;
+            }
+        }
         self.ensure_box(launcher);
         if self.focus != Focus::Modal {
             self.modal_return = self.focus;
@@ -993,6 +1087,16 @@ impl App {
         launcher: &str,
         confirmed: bool,
     ) -> anyhow::Result<()> {
+        self.launch_addon(addon, launcher, confirmed, None)
+    }
+
+    pub(crate) fn launch_addon(
+        &mut self,
+        addon: &str,
+        launcher: &str,
+        confirmed: bool,
+        new_item: Option<&'static str>,
+    ) -> anyhow::Result<()> {
         let addon_id =
             crate::addons::id(addon).with_context(|| t!("no add-on named {addon}", addon))?;
         let (title, registered, known) = crate::addons::registry()
@@ -1028,14 +1132,30 @@ impl App {
         let title = robotou_core::i18n::tr(title);
         if !crate::addons::is_enabled(addon) {
             if !confirmed {
-                self.ask(robotou_core::Confirm {
+                let question = robotou_core::Confirm {
                     title: t!("Enable add-on {name}?", name = title),
                     message: t!("This add-on is disabled for this profile."),
                     items: vec![title.to_string()],
                     yes: t!("Enable"),
-                    command: "addon.launch".into(),
-                    args: vec![addon.to_string(), launcher.to_string()],
-                });
+                    command: new_item.unwrap_or("addon.launch").into(),
+                    args: if new_item.is_some() {
+                        Vec::new()
+                    } else {
+                        vec![addon.to_string(), launcher.to_string()]
+                    },
+                };
+                if let Some(command) = new_item {
+                    self.ask_then(
+                        question,
+                        crate::confirm::Then::NewItem {
+                            addon: addon.to_string(),
+                            launcher: launcher.to_string(),
+                            command,
+                        },
+                    );
+                } else {
+                    self.ask(question);
+                }
                 return Ok(());
             }
             crate::addons::persist_enablement(addon, true).map_err(anyhow::Error::msg)?;
@@ -1047,6 +1167,11 @@ impl App {
         let host = Self::host_addon_launcher(addon, launcher)
             .context(t!("Add-on unavailable: {addon}", addon))?;
         self.open_modal(host);
+        // Use the open form or selected calendar slot as-is. A normal launcher
+        // refresh would reset that selection before the form could use it.
+        if let Some(command) = new_item {
+            return self.open_addon_main(&addon_id, &descriptor.id, command, &[]);
+        }
         if let Some(command) = descriptor.layout.activate_command {
             self.run_addon_panel_command(addon, &descriptor.layout.panel, command, &[]);
         }
@@ -1169,16 +1294,39 @@ impl App {
         } else {
             0
         };
+        let desktop = robotou_core::graphics::cell_size().is_some();
+        let (left_w, right_w) = if desktop {
+            desktop_dock_widths(body.width, left_w, right_w)
+        } else {
+            (left_w, right_w)
+        };
         let [left, middle, right] = RLayout::horizontal([
             Constraint::Length(left_w),
             Constraint::Min(0),
             Constraint::Length(right_w),
         ])
         .areas(body);
+        // With no terminal below the editor, give history room for branch
+        // labels and commit titles. Leave the Agent column at full height.
+        if desktop
+            && tab.docks.files
+            && tab.docks.git
+            && !tab.docks.terminal
+            && body.height >= 16
+            && middle.right() - left.x >= 50
+        {
+            return wide_git_geometry(body, left, middle, right, sizes.git_height);
+        }
         let (center, bottom) = if tab.docks.terminal {
+            let height = if desktop {
+                sizes
+                    .bottom_height
+                    .min(middle.height - middle.height.div_ceil(2).min(8))
+            } else {
+                sizes.bottom_height
+            };
             let [center, bottom] =
-                RLayout::vertical([Constraint::Min(0), Constraint::Length(sizes.bottom_height)])
-                    .areas(middle);
+                RLayout::vertical([Constraint::Min(0), Constraint::Length(height)]).areas(middle);
             (center, Some(bottom))
         } else {
             (middle, None)
@@ -1266,23 +1414,23 @@ impl App {
             let boundary = Rect {
                 x: geo.left.right() - 1,
                 width: 1,
-                ..body
+                ..geo.left
             };
             out.push((DividerId::LeftWidth, boundary, body));
         }
         if let (Some(files), Some(git)) = (geo.files, geo.git) {
-            // The git panel's header row; it divides the part of the column above the db panel.
-            let boundary = Rect {
-                y: git.y,
-                height: 1,
-                ..geo.left
-            };
+            let boundary = Rect { height: 1, ..git };
             let area = Rect {
                 y: files.y,
                 height: git.bottom() - files.y,
-                ..geo.left
+                ..git
             };
-            out.push((DividerId::LeftSplit, boundary, area));
+            let divider = if git.width > files.width {
+                DividerId::GitHeight
+            } else {
+                DividerId::LeftSplit
+            };
+            out.push((divider, boundary, area));
         }
         if geo.right.width >= 2 && tab.docks.agent {
             // The centre column's right border.
@@ -1330,8 +1478,21 @@ impl App {
             );
         }
         let mut pane_requests = Vec::new();
+        let mail_box = self.boxes.get(&Launcher::Mail);
         for (id, pane) in &mut self.panes {
             let mut ctx = Ctx::new();
+            if pane.kind() == PaneKind::Mail {
+                pane.set_preview_visible(
+                    !self.desk.parked
+                        && self.modal == Some(Launcher::Mail)
+                        && mail_box.is_some_and(|b| b.layout.shows(*id)),
+                );
+            }
+            if pane.kind() == PaneKind::Preview {
+                pane.set_preview_visible(
+                    !self.desk.parked && self.ws.active_tab().layout.shows(*id),
+                );
+            }
             dirty |= pane.tick_ctx(&mut ctx);
             pane_requests.push((*id, ctx.take_requests()));
         }
@@ -1360,6 +1521,18 @@ impl App {
         dirty |= self.tell_on_a_thread(robotou_server::local::why_on_a_thread());
         dirty |= self.poll_palette();
         dirty |= self.poll_remote();
+        dirty |= self.poll_quark_mount();
+        #[cfg(target_os = "linux")]
+        {
+            dirty |= self.poll_usb_share();
+        }
+        dirty |= self.poll_quark();
+        if let Mode::Usb(state) = &mut self.mode {
+            if state.poll() | state.probe.poll(self.remote.connection.as_ref()) {
+                self.overlay_scrollbar_content.changed();
+                dirty = true;
+            }
+        }
         dirty |= self.poll_transfers();
         dirty |= self.poll_changes();
         dirty |= self.poll_finding();
@@ -1392,6 +1565,8 @@ impl App {
             dirty |= file_web.poll(&mut bridge, &mut ctx);
             self.process_requests(ctx.take_requests());
         }
+        dirty |= self.poll_inline_image();
+        dirty |= self.poll_preview_window();
         dirty |= self.poll_outside_open();
         dirty |= self.poll_jobs();
         dirty |= self.notices.expire(Instant::now());
@@ -1418,6 +1593,35 @@ impl App {
 
     /// Handles one key press according to the current mode.
     pub fn handle_key(&mut self, key: KeyEvent) {
+        if self.inline_image.is_none() {
+            let Some(key) = self
+                .prefix
+                .translate(key, &self.keymap, self.focused_kind().context())
+            else {
+                return;
+            };
+            self.dispatch_key(key);
+            return;
+        }
+        self.prefix.pending = false;
+        self.dispatch_key(key);
+    }
+
+    fn dispatch_key(&mut self, key: KeyEvent) {
+        if let Some(viewer) = &mut self.inline_image {
+            if self
+                .keymap
+                .lookup(&key, None)
+                .is_some_and(|b| matches!(b.command.as_str(), "app.detach" | "app.quit"))
+            {
+                self.inline_image = None;
+            } else {
+                if viewer.key(key) {
+                    self.inline_image = None;
+                }
+                return;
+            }
+        }
         if key.kind == KeyEventKind::Release {
             return;
         }
@@ -1436,13 +1640,21 @@ impl App {
             Mode::Palette(_) => self.handle_palette_key(key),
             Mode::HostPicker(_) => self.handle_host_picker_key(key),
             Mode::Ports(_) => self.handle_ports_key(key),
+            Mode::Lsp(_) => self.lsp_manager_key(key),
+            Mode::SessionLabel(_) => self.session_label_key(key),
+            Mode::Devices(_) => self.device_key(key, None),
+            Mode::Quark(_) => self.handle_quark_key(key),
+            Mode::Usb(_) => self.handle_usb_key(key),
             Mode::Workspaces(_) => self.handle_workspace_picker_key(key),
             Mode::Context(_) => self.handle_context_key(key),
             Mode::Password(_) => self.handle_password_key(key),
             Mode::HostKey(_) => self.handle_host_key_key(key),
             Mode::Confirm(_) => self.handle_confirm_key(key),
             Mode::TransferConfirm(_) => self.handle_transfer_confirm_key(key),
+            Mode::SyncCenter(_) => self.sync_center_key(key),
             Mode::Jobs(_) => self.handle_jobs_key(key),
+            #[cfg(target_os = "linux")]
+            Mode::Connections(_) => self.connection_key(key),
             Mode::Metrics(_) => self.handle_metrics_card_key(key),
         }
         self.note_editor_focus();
@@ -1517,8 +1729,35 @@ impl App {
 
     /// Pasted text goes to the focused editor as one insert, or to the focused terminal.
     pub fn handle_paste(&mut self, text: &str) {
+        self.prefix.pending = false;
+        if self.inline_image.is_some() {
+            return;
+        }
         self.recommendations.interrupt_review();
         self.changed = true;
+        if let Mode::Lsp(state) = &mut self.mode {
+            state.insert(text);
+            self.overlay_scrollbar_content.changed();
+            return;
+        }
+        if let Mode::SessionLabel(editor) = &mut self.mode {
+            editor.insert(text);
+            return;
+        }
+        if let Mode::Devices(state) = &mut self.mode {
+            state.paste(text);
+            return;
+        }
+        if let Mode::Quark(state) = &mut self.mode {
+            state.paste(text);
+            self.overlay_scrollbar_content.changed();
+            return;
+        }
+        if let Mode::Usb(state) = &mut self.mode {
+            state.paste(text);
+            self.overlay_scrollbar_content.changed();
+            return;
+        }
         if matches!(self.mode, Mode::Palette(_)) {
             self.paste_in_palette(text);
             return;
@@ -1541,6 +1780,12 @@ impl App {
             self.refresh_replace_open_epochs();
             return;
         }
+        if id == self.docks.files && self.focused_kind() == PaneKind::Files {
+            if let Err(err) = self.paste_file_text(text) {
+                self.alert(err.to_string());
+            }
+            return;
+        }
         if let Some(pane) = self.panes.get_mut(&id) {
             let command = match pane.kind() {
                 PaneKind::Editor | PaneKind::Sql | PaneKind::Settings => "editor.insert_text",
@@ -1557,7 +1802,7 @@ impl App {
 
     /// Whether the hint row is shown (`[ui] hints` is not "off").
     pub fn hint_row(&self) -> bool {
-        self.hint_learning.mode != crate::hintbar::HintsMode::Off
+        self.prefix.pending || self.hint_learning.mode != crate::hintbar::HintsMode::Off
     }
 
     pub fn handle_normal_key(&mut self, key: KeyEvent) {
@@ -1827,21 +2072,70 @@ impl App {
                 Request::Lsp(call) => self.request_lsp(call),
                 Request::LspSync(sync) => self.lsp.sync(sync),
                 Request::WorkspaceEdit(edits) => self.apply_workspace_edit(edits),
-                Request::AgentSend { text } => self.send_to_agent(text),
+                Request::AgentSend { text } => self.send_to_agent(text, Vec::new()),
+                Request::AgentSendWithReferences { text, references } => {
+                    self.send_to_agent(text, references)
+                }
+                Request::AgentReferencePreview(reference) => {
+                    self.preview_agent_reference(reference)
+                }
+                Request::AgentRestore { chat_id } => self.restore_agent_files(chat_id),
                 Request::AgentTool {
                     chat_id,
                     call_id,
                     name,
                     input,
-                } => self.run_agent_tool(chat_id, call_id, name, input),
+                    review,
+                } => {
+                    if name == "run_command" {
+                        self.run_reviewed_command(chat_id, call_id, &input, review);
+                        continue;
+                    }
+                    if robotou_agent::tools::personal_review(&name) || name == "personal_list" {
+                        self.personal_call(chat_id, call_id, &name, &input, review);
+                        continue;
+                    }
+                    if matches!(
+                        review,
+                        Some(robotou_core::pane::AgentFileReview::Remote { .. })
+                    ) {
+                        self.start_remote_review(chat_id, call_id, name, input, review);
+                        continue;
+                    }
+                    if self.remote.workspace.is_some()
+                        && matches!(name.as_str(), "edit_file" | "write_file")
+                        && review.is_none()
+                    {
+                        self.answer_agent(chat_id, call_id, false, t!("SSH review unavailable"));
+                        continue;
+                    }
+                    if let Some(review) = review {
+                        if !self.agent_review_current(&input, &review) {
+                            let reason = match review {
+                                robotou_core::pane::AgentFileReview::Unavailable(reason) => reason,
+                                _ => t!("File changed or unavailable. Request a fresh review."),
+                            };
+                            self.answer_agent(chat_id, call_id, false, reason);
+                            continue;
+                        }
+                    }
+                    self.run_agent_tool(chat_id, call_id, name, input);
+                }
                 Request::AgentPreview {
                     chat_id,
                     call_id,
                     name,
                     input,
                 } => {
-                    let lines = self.agent_preview(&name, &input);
+                    if self.remote.workspace.is_some()
+                        && matches!(name.as_str(), "edit_file" | "write_file")
+                    {
+                        self.start_remote_review(chat_id, call_id, name, input, None);
+                        continue;
+                    }
+                    let (lines, review) = self.agent_preview(&name, &input);
                     self.broadcast(&PaneEvent::AgentPreview {
+                        review,
                         chat_id,
                         call_id,
                         lines,
@@ -2391,7 +2685,9 @@ impl App {
         args: Vec<String>,
     ) -> anyhow::Result<()> {
         use robotou_addon_api::CommandTarget;
-        if descriptor.validator.is_some() && !crate::addons::is_enabled(addon.as_str()) {
+        if (descriptor.validator.is_some() || descriptor.target == CommandTarget::Overlay)
+            && !crate::addons::is_enabled(addon.as_str())
+        {
             let title = crate::addons::registry()
                 .lock()
                 .ok()
@@ -2406,6 +2702,29 @@ impl App {
             validate(&args).map_err(anyhow::Error::msg)?;
         }
         match descriptor.target {
+            CommandTarget::Overlay => {
+                if addon.as_str() != "quark" || descriptor.id != "drive.quark" {
+                    bail!(t!("Not available now"));
+                }
+                if !args.is_empty() {
+                    bail!(t!("Usage: quark"));
+                }
+                self.overlay_scrollbar_content.changed();
+                self.mode = Mode::Quark(Box::new(crate::quark::Picker::open(
+                    self.quark_mount.as_ref(),
+                )));
+            }
+            CommandTarget::NewItem { launcher } => {
+                if !args.is_empty() {
+                    bail!(t!("Not available now"));
+                }
+                self.launch_addon(
+                    addon.as_str(),
+                    launcher.as_str(),
+                    false,
+                    Some(descriptor.id),
+                )?;
+            }
             CommandTarget::Launcher {
                 launcher,
                 web_first,
@@ -2580,7 +2899,7 @@ impl App {
     }
 
     /// Runs a `git.*` command on the git dock, whether or not it has focus.
-    fn run_git_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
+    pub(crate) fn run_git_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
         let target = self.docks.git;
         let mut ctx = Ctx::new();
         let handled = self
@@ -2643,6 +2962,35 @@ impl App {
     }
 
     fn execute_inner(&mut self, id: &str, mut args: Vec<String>) -> anyhow::Result<()> {
+        if id == "settings.agent_from_mail" {
+            if matches!(self.mode, Mode::Normal)
+                && (self.modal.is_none() || self.focused_kind().scope() == Some("mail"))
+            {
+                self.run_settings_command("settings.agent", Vec::new())?;
+            } else {
+                self.notify(t!("Open Agent settings from Actions."));
+            }
+            return Ok(());
+        }
+        if id == "sync.offer_calendar" {
+            // Browser sign-in can finish while the user is working in another pane.
+            if matches!(self.mode, Mode::Normal) && self.focused_kind().scope() == Some("mail") {
+                self.ask(robotou_core::Confirm {
+                    title: t!("Set up Outlook Calendar sync?"),
+                    message: t!("Mail is connected. Calendar needs separate Microsoft permission. Check the account and choose what to sync."),
+                    items: Vec::new(),
+                    yes: t!("Set up sync"),
+                    command: "sync.calendar_setup".into(),
+                    args: Vec::new(),
+                });
+            } else {
+                self.notify(t!("Mail is connected. Open Calendar and press Shift+S then A to set up Outlook sync."));
+            }
+            return Ok(());
+        }
+        if self.desk.secondary && !self.desk.away() && crate::desk::main_window_only(id) {
+            bail!(t!("Switch projects in the main window"));
+        }
         if matches!(
             id,
             "editor.open_path" | "editor.open_at" | "editor.open_remote_copy"
@@ -2683,6 +3031,7 @@ impl App {
                     | "workspace.pick"
                     | "changes.show"
                     | "workspace.open_prompt"
+                    | "file.open_prompt"
                     | "workspace.parent_selected"
                     | "menu.main"
                     | "panel.hide_terminal"
@@ -2693,11 +3042,16 @@ impl App {
                     | "remote.diff"
                     | "remote.forward"
                     | "remote.ports"
+                    | "drive.quark"
+                    | "remote.usb"
+                    | "remote.usb.list"
                     | "remote.unforward"
                     | "remote.forwards"
                     | "ssh.connect"
                     | "ssh.disconnect"
                     | "ssh.status"
+                    | "ssh.route"
+                    | "ssh.redial"
                     | "subtab.prev"
                     | "subtab.next"
                     | "stack.prev"
@@ -2778,6 +3132,7 @@ impl App {
                 let confirmed = robotou_core::take_confirmed(&mut args);
                 self.close_focused(confirmed)?
             }
+            "pane.resize" if args.is_empty() => self.open_resize_menu()?,
             "pane.resize" => {
                 let dir = parse_direction(args.first().map(String::as_str))?;
                 self.resize_focused(dir)?;
@@ -2797,6 +3152,9 @@ impl App {
                 self.notify_terminal_assistance_focus();
             }
             "panel.toggle_agent" => self.toggle_dock(DockKind::Agent),
+            "agent.add_files" => self.add_files_to_agent_draft()?,
+            "agent.add_diff" => self.add_diff_to_agent_draft()?,
+            "agent.add_selection" => self.add_selection_to_agent_draft()?,
             "panel.hide_all" => self.hide_all_docks(),
             "subtab.prev" => self.step_subtab(-1),
             "subtab.next" => self.step_subtab(1),
@@ -2810,6 +3168,14 @@ impl App {
             }
             "editor.save_new" => self.save_new_file(&args)?,
             "subtab.new" => self.send_subtab(PaneEvent::NewSubTab),
+            "editor.file_tabs" => {
+                let at = self
+                    .pane_inner(self.focused_id())
+                    .map_or((1, 1), |r| (r.x, r.y));
+                if !self.file_tab_menu(at, None) {
+                    self.notify(t!("Not available now"));
+                }
+            }
             "subtab.close" => self.close_subtab()?,
             "pane.send_esc" => {
                 self.dispatch_to_pane(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -2836,6 +3202,27 @@ impl App {
             "files.path_menu" => self.path_menu((1, 2)),
             "file.preview" => self
                 .preview_file_command(&args)
+                .map_err(anyhow::Error::msg)?,
+            "file.preview_follow" => self.toggle_preview_follow().map_err(anyhow::Error::msg)?,
+            "file.preview_image" => self.preview_image(&args).map_err(anyhow::Error::msg)?,
+            "file.preview_rich" => {
+                if robotou_core::graphics::cell_size().is_none() {
+                    bail!(t!("Rich preview is available in the GUI window."));
+                }
+                if self.modal == Some(Launcher::Mail) && args.is_empty() {
+                    let (html, generation) = self
+                        .modal_pane()
+                        .and_then(|id| self.panes.get(&id)?.rich_mail())
+                        .ok_or_else(|| anyhow::anyhow!(t!("Open an HTML message first.")))?;
+                    self.close_modal();
+                    self.open_rich_html(t!("Mail"), html, generation);
+                } else {
+                    self.preview_rich_command(&args)
+                        .map_err(anyhow::Error::msg)?;
+                }
+            }
+            "file.preview_window" => self
+                .preview_window_command(&args)
                 .map_err(anyhow::Error::msg)?,
             "file.preview_web" => self
                 .preview_web_command(&args)
@@ -2990,6 +3377,7 @@ impl App {
             "workspace.pick" => self.open_workspace_picker(),
             "changes.show" => self.show_changes(),
             "workspace.open_prompt" => self.prompt_open_folder(),
+            "file.open_prompt" => self.open_palette(">open ./"),
             "workspace.parent_selected" => self.keep_workspace_parent_confirmation(),
             "workspace.parent" => self.workspace_parent(),
             "workspace.open" => {
@@ -3109,9 +3497,34 @@ impl App {
                     }
                 }
                 crate::addons::configure(text).map_err(anyhow::Error::msg)?;
+                if !crate::addons::usb_enabled() {
+                    if matches!(self.mode, Mode::Usb(_)) {
+                        self.mode = Mode::Normal;
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.usb_share = None;
+                    }
+                }
                 for (id, enabled) in before {
                     if enabled
-                        && matches!(id.as_str(), "todo" | "calendar")
+                        && id == "quark"
+                        && crate::addons::explicit_choice(text, &id).map_err(anyhow::Error::msg)?
+                            != Some(true)
+                    {
+                        if self.quark_mount.is_some()
+                            || matches!(&self.mode, Mode::Quark(p) if p.restoring())
+                        {
+                            self.notify(t!("Disable Quark Drive after unmounting or restart."));
+                        } else {
+                            if matches!(self.mode, Mode::Quark(_)) {
+                                self.mode = Mode::Normal;
+                            }
+                            crate::addons::set_runtime_enabled(&id, false)
+                                .map_err(anyhow::Error::msg)?;
+                        }
+                    } else if enabled
+                        && matches!(id.as_str(), "todo" | "calendar" | "memo")
                         && crate::addons::explicit_choice(text, &id).map_err(anyhow::Error::msg)?
                             == Some(false)
                     {
@@ -3156,6 +3569,16 @@ impl App {
             "remote.server_install" => self.remote_server_install(&args),
             "remote.server_remove" => self.remote_server_remove(args.first().map(String::as_str)),
             "remote.ports" => self.open_ports(),
+            "remote.usb" | "remote.usb.list" => {
+                if !crate::addons::usb_enabled() {
+                    bail!(t!("Enable USB mapping in Settings → Advanced features."));
+                }
+                if !args.is_empty() {
+                    bail!(t!("Usage: usb or remote usb list"));
+                }
+                self.overlay_scrollbar_content.changed();
+                self.mode = Mode::Usb(self.usb_picker());
+            }
             "ssh.connect" => match args.first() {
                 Some(destination) => {
                     self.ssh_connect(destination);
@@ -3163,13 +3586,23 @@ impl App {
                 None => self.open_host_picker(false),
             },
             "ssh.disconnect" => self.ssh_disconnect(),
+            #[cfg(target_os = "linux")]
+            "ssh.route" => self.ssh_route_menu(&args)?,
+            #[cfg(target_os = "linux")]
+            "ssh.redial" => self.confirm_redial(&mut args)?,
+            #[cfg(target_os = "linux")]
+            "session.connections" => self.open_connections(),
             "ssh.status" => {
                 let text = self
                     .remote
-                    .status(Instant::now())
+                    .connection_details(Instant::now())
+                    .map(|lines| lines.join("\n"))
                     .unwrap_or_else(|| t!("SSH: not connected"));
                 self.notify(text);
             }
+            #[cfg(any(target_os = "linux", windows))]
+            "session.popout" => self.toggle_project_window()?,
+            "session.manage" => self.management_menu(),
             "session.running" => self.running_menu(false),
             "session.activity" => self.running_menu(true),
             #[cfg(any(target_os = "linux", windows))]
@@ -3285,6 +3718,8 @@ impl App {
                     sessions = result.sessions_removed
                 ));
             }
+            #[cfg(any(target_os = "linux", windows))]
+            "app.quit" | "app.detach" if self.desk.secondary => self.desk.recall = true,
             // Keep the ordinary confirmed “leave terminals running” choice separate:
             // that closes this workspace, whereas a direct detach parks the entire desk.
             #[cfg(any(target_os = "linux", windows))]
@@ -3449,12 +3884,26 @@ impl App {
                 self.jump_to(PathBuf::from(path), pos);
             }
             "lsp.status" => self.lsp_command(&args)?,
+            "lsp.manage" => self.manage_lsp()?,
+            "lsp.project" => self.review_lsp_project()?,
             "jobs.list" => self.open_jobs(),
             "app.update" => self.update_command(args),
             "lsp.install_answer" => self.answer_lsp_install(&args)?,
             "problems.open" => self.open_problems(true),
-            "sync.settings" => self.run_settings_command("settings.show", vec!["sync".into()])?,
-            "sync.now" => self.sync_view.now = true,
+            "sync.calendar_setup" => {
+                robotou_core::take_confirmed(&mut args);
+                if !args.is_empty() {
+                    bail!(t!("Not available now"));
+                }
+                self.launch_addon("calendar", "calendar", false, Some("sync.calendar_setup"))?;
+            }
+            "sync.settings" => {
+                let field = crate::sync_hub::setup_field(&self.focused_kind()).unwrap_or("sync");
+                self.run_settings_command("settings.show", vec![field.into()])?;
+            }
+            "sync.center" => self.open_sync_center(),
+            "sync.now" => self.sync_view.request(crate::sync_hub::Request::All),
+            "sync.retry" => self.sync_view.request(crate::sync_hub::Request::Retry),
             "sync.history" => {
                 let history = if self.sync_view.history.is_empty() {
                     t!("No sync attempts yet.")
@@ -3471,6 +3920,9 @@ impl App {
             "ui.reload_status_metrics" => {
                 self.sync_view.reload = true;
                 if let Some(text) = args.first() {
+                    if let Ok(order) = crate::persist::ui_launcher_order(text) {
+                        self.launcher_order = order;
+                    }
                     if let Ok(config) = crate::persist::ui_status_metrics(text) {
                         self.apply_status_metrics_config(config);
                     }
@@ -3481,6 +3933,9 @@ impl App {
                 self.open_menu(index);
             }
             id if id.starts_with("debug.") => self.debug_command(id, &args),
+            "sessions.devices" | "sessions.telnet" | "sessions.serial" => {
+                self.open_devices(id, &args)?
+            }
             id if id.starts_with("sessions.") => self.sessions_command(id, &args)?,
             "nav.back" => self.nav_back(),
             "nav.forward" => self.nav_forward(),
@@ -3555,6 +4010,9 @@ impl App {
     }
 
     pub fn set_application_focused(&mut self, focused: bool) {
+        if !focused {
+            self.prefix.pending = false;
+        }
         if self.application_focused != focused {
             self.application_focused = focused;
             self.notify_terminal_assistance_focus();
@@ -3952,30 +4410,97 @@ impl App {
                 }
             }
             Focus::Dock(kind) => {
-                let sizes = &mut self.ws.docks;
-                match (kind, dir) {
-                    (DockKind::Files | DockKind::Git, Direction::Right) => {
-                        sizes.left_width = grow(sizes.left_width, DOCK_STEP, 10, 120)
-                    }
-                    (DockKind::Files | DockKind::Git, Direction::Left) => {
-                        sizes.left_width = grow(sizes.left_width, -DOCK_STEP, 10, 120)
-                    }
-                    (DockKind::Agent, Direction::Left) => {
-                        sizes.right_width = grow(sizes.right_width, DOCK_STEP, 10, 120)
-                    }
-                    (DockKind::Agent, Direction::Right) => {
-                        sizes.right_width = grow(sizes.right_width, -DOCK_STEP, 10, 120)
-                    }
-                    (DockKind::Terminal, Direction::Up) => {
-                        sizes.bottom_height = grow(sizes.bottom_height, DOCK_STEP, 3, 60)
-                    }
-                    (DockKind::Terminal, Direction::Down) => {
-                        sizes.bottom_height = grow(sizes.bottom_height, -DOCK_STEP, 3, 60)
-                    }
-                    _ => bail!(t!("nothing to resize in that direction")),
-                }
+                self.ws.docks = self.resized_dock(kind, dir)?;
             }
         }
+        Ok(())
+    }
+
+    fn resized_dock(
+        &self,
+        kind: DockKind,
+        dir: Direction,
+    ) -> anyhow::Result<robotou_core::DockSizes> {
+        let mut sizes = self.ws.docks;
+        if kind == DockKind::Git {
+            let geo = self.geometry(self.screen);
+            if let Some(git) = geo.git.filter(|g| g.width > geo.left.width) {
+                let step = match dir {
+                    Direction::Up => DOCK_STEP,
+                    Direction::Down => -DOCK_STEP,
+                    _ => bail!(t!("nothing to resize in that direction")),
+                };
+                let height = grow(git.height, step, 4, (geo.body.height - 8).min(60));
+                if height != git.height {
+                    sizes.git_height = height;
+                }
+                return Ok(sizes);
+            }
+        }
+        match (kind, dir) {
+            (DockKind::Files | DockKind::Git, Direction::Right) => {
+                sizes.left_width = grow(sizes.left_width, DOCK_STEP, 10, 120)
+            }
+            (DockKind::Files | DockKind::Git, Direction::Left) => {
+                sizes.left_width = grow(sizes.left_width, -DOCK_STEP, 10, 120)
+            }
+            (DockKind::Agent, Direction::Left) => {
+                sizes.right_width = grow(sizes.right_width, DOCK_STEP, 10, 120)
+            }
+            (DockKind::Agent, Direction::Right) => {
+                sizes.right_width = grow(sizes.right_width, -DOCK_STEP, 10, 120)
+            }
+            (DockKind::Terminal, Direction::Up) => {
+                sizes.bottom_height = grow(sizes.bottom_height, DOCK_STEP, 3, 60)
+            }
+            (DockKind::Terminal, Direction::Down) => {
+                sizes.bottom_height = grow(sizes.bottom_height, -DOCK_STEP, 3, 60)
+            }
+            _ => bail!(t!("nothing to resize in that direction")),
+        }
+        Ok(sizes)
+    }
+
+    fn open_resize_menu(&mut self) -> anyhow::Result<()> {
+        use crate::context_menu::ContextMenu;
+        let mut menu = ContextMenu {
+            question: Some(t!("Resize pane")),
+            at: self
+                .pane_inner(self.focused_id())
+                .map_or((1, 1), |r| (r.x, r.y)),
+            ..Default::default()
+        };
+        for (dir, name, label) in [
+            (Direction::Left, "left", "← Left"),
+            (Direction::Right, "right", "→ Right"),
+            (Direction::Up, "up", "↑ Up"),
+            (Direction::Down, "down", "↓ Down"),
+        ] {
+            let available = match self.focus {
+                Focus::Modal => bail!(t!("a box keeps its size")),
+                Focus::Dock(kind) => self
+                    .resized_dock(kind, dir)
+                    .is_ok_and(|sizes| sizes != self.ws.docks),
+                Focus::Center => {
+                    let tab = self.ws.active_tab();
+                    let mut layout = tab.layout.clone();
+                    layout.resize(tab.focus, dir, RESIZE_STEP) && layout != tab.layout
+                }
+            };
+            if available {
+                let command = format!("pane.resize {name}");
+                menu.keys.push(self.chord_of(&command));
+                menu.items.push(robotou_core::MenuItem {
+                    key: String::new(),
+                    label: label.into(),
+                    command: command.as_str().into(),
+                });
+            }
+        }
+        if menu.items.is_empty() {
+            bail!(t!("no split to resize that way"));
+        }
+        self.mode = Mode::Context(menu);
         Ok(())
     }
 
@@ -4020,9 +4545,35 @@ impl App {
     }
 
     fn show_keys(&mut self) {
-        let mut lines = Vec::new();
+        let kind = PaneKind::Placeholder("keys".into());
+        if self.focused_kind() == kind {
+            // Preserve the live filter and scroll position on a repeated shortcut.
+            return;
+        }
+        let context = crate::panes::keys::context_lines(self);
+        let mut lines = vec![t!("Global shortcuts")];
+        let prefix = crate::key_prefix::binding(&self.keymap, self.focused_kind().context());
+        if let Some(key) = prefix {
+            lines.push(t!(
+                "{key} then a key for Alt, ↑/↓ for PgUp/PgDn, [/] for tabs. Esc cancels.",
+                key
+            ));
+        }
+        for (command, label) in [
+            ("goto.file", t!("Search everywhere")),
+            ("palette.open", t!("Actions")),
+            ("keys.show", t!("Shortcuts")),
+            ("sync.now", t!("Sync now")),
+        ] {
+            let chord = self.chord_of(command);
+            if !chord.is_empty() {
+                lines.push(format!("{chord:<16} {label}"));
+            }
+        }
+        lines.push(String::new());
+        lines.extend(crate::panes::keys::common_lines());
         for (topic, bindings) in self.keymap.grouped_bindings() {
-            if bindings.is_empty() {
+            if bindings.iter().all(|b| b.command.as_str() == "pane.key") {
                 continue;
             }
             if !lines.is_empty() {
@@ -4030,6 +4581,9 @@ impl App {
             }
             lines.push(robotou_core::i18n::tr(topic).to_string());
             for b in bindings {
+                if b.command.as_str() == "pane.key" {
+                    continue;
+                }
                 let mut command = b.command.0.clone();
                 for arg in &b.args {
                     command.push(' ');
@@ -4040,25 +4594,38 @@ impl App {
                     .as_ref()
                     .map(|w| format!("  [{}]", w.0))
                     .unwrap_or_default();
-                lines.push(format!("{:<22} {command}{when}", b.chord.to_string()));
+                let key = crate::key_prefix::label(b.chord, prefix);
+                lines.push(format!("{key:<22} {command}{when}"));
             }
         }
         lines.push(String::new());
         lines.push(t!(
             "Mouse: click, wheel and drag work. Shift+drag selects text in most terminals."
         ));
-        let new = self.ws.alloc_pane_id();
-        let kind = PaneKind::Placeholder("keys".into());
-        self.panes.insert(
-            new,
-            make_pane(&kind, &serde_json::json!({ "lines": lines })),
-        );
-        let tab = self.ws.active_tab_mut();
-        let target = tab.focus;
-        if tab.layout.split(target, SplitDir::Right, new) {
-            tab.focus = new;
+        let existing = self
+            .ws
+            .active_tab()
+            .layout
+            .pane_ids()
+            .into_iter()
+            .find(|id| self.panes.get(id).is_some_and(|pane| pane.kind() == kind));
+        let id = existing.unwrap_or_else(|| self.ws.alloc_pane_id());
+        if existing.is_none() {
+            let tab = self.ws.active_tab_mut();
+            if !tab.layout.split(tab.focus, SplitDir::Right, id) {
+                return;
+            }
         }
-        self.focus = Focus::Center;
+        self.panes.insert(
+            id,
+            make_pane(
+                &kind,
+                &serde_json::json!({
+                    "lines": lines, "current": context
+                }),
+            ),
+        );
+        self.focus_pane(id);
     }
 }
 
@@ -4124,6 +4691,9 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("agent.ask", "Ask the agent")
             .slash("ask")
             .args("<text>"),
+        CommandSpec::new("agent.add_files", "Add selected files to Agent draft"),
+        CommandSpec::new("agent.add_diff", "Add diff or selection to Agent draft"),
+        CommandSpec::new("agent.add_selection", "Add editor selection to Agent draft"),
         CommandSpec::new("agent.new_chat", "New agent chat")
             .slash("agent new")
             .args("[provider]"),
@@ -4143,6 +4713,8 @@ fn build_registry() -> CommandRegistry {
             "Agent: copy the text selected in the messages",
         )
         .slash("agent copy"),
+        CommandSpec::new("agent.history", "Agent: review local file changes")
+            .slash("agent history"),
         CommandSpec::new("agent.log", "Agent: action log of this chat").slash("agent log"),
         CommandSpec::new("agent.compare", "Agent: same task on every provider")
             .slash("agent compare")
@@ -4182,11 +4754,26 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("term.prev", "Previous terminal session").slash("term prev"),
         CommandSpec::new("term.close", "Close terminal session").slash("term close"),
         CommandSpec::new("term.scroll_bottom", "Terminal: scroll to bottom"),
+        CommandSpec::new("file.open_prompt", "Open file…"),
         CommandSpec::new("editor.open", "Open file")
             .slash("open")
             .args("<path>"),
         CommandSpec::new("file.preview", "Preview file as text")
             .slash("file preview")
+            .args("[path]"),
+        CommandSpec::new(
+            "file.preview_follow",
+            "Toggle preview following file selection",
+        )
+        .slash("file preview_follow"),
+        CommandSpec::new("file.preview_image", "Preview image in terminal")
+            .slash("file preview_image")
+            .args("[path]"),
+        CommandSpec::new("file.preview_rich", "Preview in workspace")
+            .slash("file preview_rich")
+            .args("[path]"),
+        CommandSpec::new("file.preview_window", "Preview in separate window")
+            .slash("file preview_window")
             .args("[path]"),
         CommandSpec::new("file.preview_web", "Preview in web view")
             .slash("file preview_web")
@@ -4196,12 +4783,13 @@ fn build_registry() -> CommandRegistry {
             .args("[path]"),
         CommandSpec::new("editor.next_tab", "Editor: next tab"),
         CommandSpec::new("editor.prev_tab", "Editor: previous tab"),
+        CommandSpec::new("editor.file_tabs", "File tabs…").slash("editor tabs"),
         CommandSpec::new("editor.close_tab", "Editor: close tab").slash("editor close"),
         CommandSpec::new("goto.file", "Search everywhere: files, recent, actions"),
         CommandSpec::new("project.find", "Find a text in the project's files")
             .slash("project find")
             .args("[--regex] <text>"),
-        CommandSpec::new("project.replace", "Replace a text in the project's files")
+        CommandSpec::new("project.replace", "Replace in files")
             .slash("project replace")
             .args("[--regex] <text> --with <new text>"),
         CommandSpec::new("editor.save", "Save file").slash("editor save"),
@@ -4341,6 +4929,10 @@ fn build_registry() -> CommandRegistry {
             .args("[alias or user@host]"),
         CommandSpec::new("ssh.disconnect", "SSH: disconnect").slash("ssh disconnect"),
         CommandSpec::new("ssh.status", "SSH: connection status").slash("ssh status"),
+        #[cfg(target_os = "linux")]
+        CommandSpec::new("ssh.route", "SSH network interfaces…")
+            .slash("ssh route")
+            .args("[system | use <interface>…]"),
         CommandSpec::new("plugins.list", "Plugins: list").slash("plugin list"),
         CommandSpec::new("plugins.builtin", "Plugins: manage built-in plugins")
             .slash("plugin builtin"),
@@ -4362,6 +4954,14 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("session.save", "Save session")
             .slash("session save")
             .args("[session]"),
+        #[cfg(any(target_os = "linux", windows))]
+        CommandSpec::new("session.popout", "Show project in a separate window")
+            .slash("session popout"),
+        CommandSpec::new("session.manage", "Manage sessions…").slash("session manage"),
+        #[cfg(target_os = "linux")]
+        CommandSpec::new("session.connections", "Connection center").slash("session connections"),
+        #[cfg(target_os = "linux")]
+        CommandSpec::new("ssh.redial", "Reconnect SSH…").slash("ssh reconnect"),
         CommandSpec::new("session.running", "Running sessions").slash("session running"),
         CommandSpec::new("session.activity", "Workspace activity").slash("session activity"),
         #[cfg(any(target_os = "linux", windows))]
@@ -4390,11 +4990,20 @@ fn build_registry() -> CommandRegistry {
             "Remote: ports on the host — forward one here, or stop a forward",
         )
         .slash("ports"),
+        CommandSpec::new("remote.usb", "USB mapping: inspect local devices").slash("usb"),
+        CommandSpec::new("remote.usb.list", "List local USB devices").slash("remote usb list"),
         CommandSpec::new(
             "sessions.open",
             "Sessions: the workspace's terminal sessions and kept jobs, here and on the host",
         )
         .slash("sessions"),
+        CommandSpec::new("sessions.devices", "Telnet / Serial").slash("sessions devices"),
+        CommandSpec::new("sessions.telnet", "New Telnet session")
+            .slash("telnet")
+            .args("[host [port]]"),
+        CommandSpec::new("sessions.serial", "New serial session")
+            .slash("serial")
+            .args("[device [baud]]"),
         CommandSpec::new("sessions.job_rename", "Sessions: rename a kept job")
             .slash("sessions rename")
             .args("<job> <name>"),
@@ -4425,12 +5034,18 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("nav.forward", "Navigate forward"),
         CommandSpec::new("problems.open", "Show problems").slash("problems"),
         CommandSpec::new("sync.settings", "Automatic sync settings"),
+        CommandSpec::new("sync.calendar_setup", "Set up Outlook Calendar sync"),
+        CommandSpec::new("sync.center", "Sync center").slash("sync center"),
         CommandSpec::new("sync.now", "Sync selected modules now"),
+        CommandSpec::new("sync.retry", "Retry failed sync modules"),
         CommandSpec::new("sync.history", "Sync history"),
         CommandSpec::new("messages.show", "Show the last messages").slash("messages"),
         CommandSpec::new("messages.dismiss", "Dismiss the first notification"),
-        CommandSpec::new("menu.bar", "Open a menu of the top row (0 File … 5 Help)")
-            .args("[number]"),
+        CommandSpec::new(
+            "menu.bar",
+            "Open a menu of the top row (0 File … 6 Sessions)",
+        )
+        .args("[number]"),
         CommandSpec::new("debug.start", "Debug: start a program")
             .slash("debug")
             .args("<program> [args…]"),
@@ -4445,6 +5060,8 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("problems.next", "Next problem"),
         CommandSpec::new("problems.prev", "Previous problem"),
         CommandSpec::new("lsp.status", "Language servers").slash("lsp"),
+        CommandSpec::new("lsp.manage", "Manage language servers").slash("lsp manage"),
+        CommandSpec::new("lsp.project", "Project language server downloads").slash("lsp project"),
         CommandSpec::new("jobs.list", "Jobs running: progress, stop one").slash("jobs"),
         CommandSpec::new(
             "git.history",

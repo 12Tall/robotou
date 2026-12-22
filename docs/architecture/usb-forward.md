@@ -1,6 +1,17 @@
 # USB forwarding architecture
 
-USB forwarding is designed for a Linux device owner and a Linux SSH host. It moves the whole USB device with the kernel USB/IP drivers and installed `usbip` tools; the device is unavailable to local applications while attached remotely.
+## Available sharing modes
+
+The Linux picker currently offers USB serial streams and read-only mounted drives over
+a pinned robotou SSH channel. The client confirms the physical device and destination,
+then rechecks the device before serving the remote helper. A serial peer receives a PTY.
+A drive peer mounts a snapshot of visible names via FUSE and requests file ranges by index.
+Local access stays available. Stopping sharing or losing the connection ends the stream.
+These modes need matching robotou helpers and use no privileged USB driver operations.
+
+## Planned whole-device forwarding
+
+Whole-device USB forwarding is designed for a Linux device owner and a Linux SSH host. It moves the whole USB device with the kernel USB/IP drivers and installed `usbip` tools; the device is unavailable to local applications while attached remotely.
 
 ## Decisions
 
@@ -22,6 +33,42 @@ USB forwarding is designed for a Linux device owner and a Linux SSH host. It mov
 
 The accepted crash guarantee is bounded restoration after crashes of the normal UI, SSH process, server relay, or helper worker, plus same-boot journal recovery. It cannot promise immediate restoration after power loss, a wedged kernel, or simultaneous loss of every privileged restorer.
 
+## Current transport and activation boundary
+
+The USB picker runs a read-only `__usb-probe` on Linux servers advertising
+`usb-probe-v1`. It uses an ordinary process on the connected workspace link.
+The client and generation are captured together. Changing connections discards
+the result. Tool presence says nothing about elevation or driver readiness.
+
+The internal Linux exporter pins a sysfs object, checks its configuration and
+prepares a connected IPv4 loopback pair. The temporary listener closes before
+negotiation. The [Linux USB/IP import exchange](https://docs.kernel.org/usb/usbip_protocol.html)
+is limited to one bus ID. The data channel checks its lease and the original
+connection before delivery. It returns credit after consuming each server chunk.
+
+The exporter rechecks the selected device and sends one `import_offer` control
+frame on a fresh channel. The 4 KiB control limit applies. The importer checks
+the protocol version, independently supplied session ID and lease handle before
+writing the USB/IP request. The offer contains the fields needed to reproduce
+the 320-byte reply. It excludes serial numbers, boot identity and kernel object IDs.
+After this first frame the channel accepts only data for that lease. The importer
+compares each reply fragment against the expected bytes, including padding.
+Only a complete match creates the second loopback pair. Both sides share a
+bounded relay. A lost connection shuts down its own endpoint, while a different
+lease cannot read from or shut down that endpoint.
+
+The transport tests exercise a server process channel and a separate isolated
+SSH connection. The SSH test drives the importer through a test-only loopback
+listener. Device information, the handshake and data cross the same SSH link.
+The stream owner must bound blocking reads and writes. The importer checks
+the deadline between frames and before releasing the negotiated endpoint.
+The privileged helper entry point remains disabled. Both kernel endpoints and
+sysfs are simulated. No driver changes or user-facing attach operation are enabled.
+Activation still requires journaled handoff, both guardians, restoration,
+independent review and two-host hardware validation. The channel checks its
+deadline between chunks and during credit waits. It cannot interrupt an
+in-progress shared writer call, so guardian expiry must remain independent.
+
 ## Pass 1 boundary
 
 Pass 1 supplies only the model and read-only seams:
@@ -34,3 +81,18 @@ Pass 1 supplies only the model and read-only seams:
 - Remote host profiles accept validated, normalized, duplicate-free `usb = ["vvvv:pppp"]` selectors. These selectors are approval to try later, not permission to steal or force a device.
 
 There is deliberately no bind/unbind, module loading, sudo/root launch, helper process, TCP endpoint, exporter/importer, guardian, journal, manager, picker, command, auto-attach, or UI mutation path in Pass 1. Those remain unavailable until later passes implement and test the complete safety transaction.
+
+## Local driver guardian boundary
+
+The Linux journal now supports one guarded device on a dedicated control stream.
+The guardian holds the exporter and device locks, persists bind and restore intents,
+and verifies independent driver observations before releasing the journal.
+A renewable five-second monotonic deadline, stop, broken control stream or invalid
+frame initiates local settlement and restoration. Only matching session, handle,
+lease and increasing counters renew the deadline.
+
+Recovery checks the same boot and caller under lock. It requires proven ownership
+before any restore, and exact original bindings before deleting the record.
+A replacement device, an unsettled command or conflicting evidence keeps the journal.
+This boundary has a simulated driver backend only. A production driver adapter,
+privileged process wiring, socket handoff and the remote guardian are still pending.

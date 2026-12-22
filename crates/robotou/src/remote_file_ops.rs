@@ -47,6 +47,8 @@ pub(crate) enum FetchPurpose {
     },
     /// A SQLite database for the DB box.
     Database,
+    /// Neither pass publishes a copy until the confirmed version has been checked.
+    Review(Box<crate::agent_remote::ReviewRead>),
     /// An agent tool call that needs the file first.
     Agent {
         chat_id: u64,
@@ -106,7 +108,7 @@ pub(crate) struct FileWebPreviewPermit {
 }
 
 impl FileWebPreviewPermit {
-    pub(crate) fn read(&self, path: &ScopedPath, limit: u64) -> Result<FileWebPreviewRead, String> {
+    fn check_path(&self, path: &ScopedPath) -> Result<(), String> {
         if self.state.workspace_generation == 0
             || self.state.session_generation == 0
             || !self.state.active.load(Ordering::Acquire)
@@ -124,6 +126,36 @@ impl FileWebPreviewPermit {
         if !self.parent.is_root() && !is_under(&relative, &self.parent) && relative != self.parent {
             return Err("the host preview asset is outside the permitted parent".into());
         }
+        Ok(())
+    }
+    pub(crate) fn active(&self) -> bool {
+        self.state.active.load(Ordering::Acquire)
+    }
+    pub(crate) fn image_frame(
+        &self,
+        path: &ScopedPath,
+        view: robotou_server::pixels::View,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Option<(robotou_server::pixels::Frame, Version)>, String> {
+        self.check_path(path)?;
+        if self
+            .files
+            .scoped_stat(path)
+            .map_err(|e| e.to_string())?
+            .is_some_and(|m| m.size <= 2 << 20)
+        {
+            return Ok(None);
+        }
+        let result = self
+            .files
+            .scoped_image(path, view, &|| cancel() || !self.active())
+            .map_err(|e| e.to_string())?;
+        self.check_path(path)?;
+        Ok(result)
+    }
+
+    pub(crate) fn read(&self, path: &ScopedPath, limit: u64) -> Result<FileWebPreviewRead, String> {
+        self.check_path(path)?;
         let fetched = self
             .files
             .scoped_fetch(path, limit)
@@ -1132,14 +1164,29 @@ impl RemoteFileOps {
         let generation = self.pending_generation(&path).unwrap_or(0);
         let permit = self.reserve(vec![HeldPath::file(rel.clone())], None, RunningKind::Fetch)?;
         let files = Arc::clone(&self.files);
-        spawn_finished(permit, move || Finished::Fetch {
-            path,
-            purpose,
-            generation,
-            result: files.fetch(&rel, limit).map_err(|error| FetchError {
-                message: robotou_core::t!("cannot open {rel}: {e}", rel = rel.as_str(), e = error),
-                kind: error.kind(),
-            }),
+        spawn_finished(permit, move || {
+            let result = if matches!(purpose, FetchPurpose::Review(_)) {
+                // A failed path check is never evidence that a new file can be created.
+                files
+                    .check_inside(&rel, true)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))
+                    .and_then(|()| files.fetch(&rel, limit))
+            } else {
+                files.fetch(&rel, limit)
+            };
+            Finished::Fetch {
+                path,
+                purpose,
+                generation,
+                result: result.map_err(|error| FetchError {
+                    message: robotou_core::t!(
+                        "cannot open {rel}: {e}",
+                        rel = rel.as_str(),
+                        e = error
+                    ),
+                    kind: error.kind(),
+                }),
+            }
         });
         Ok(())
     }

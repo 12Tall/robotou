@@ -22,10 +22,14 @@ fail() {
 }
 
 case "$(uname -s)/$(uname -m)" in
-    Linux/x86_64 | Linux/amd64) target="x86_64-unknown-linux-gnu" ;;
-    Linux/aarch64 | Linux/arm64) target="aarch64-unknown-linux-musl" ;;
+    Linux/x86_64 | Linux/amd64) arch=x86_64 ;;
+    Linux/aarch64 | Linux/arm64) arch=aarch64 ;;
     *) fail "no build is published for $(uname -s) $(uname -m); build from source with cargo" ;;
 esac
+target="$arch-unknown-linux-gnu"
+if ! getconf GNU_LIBC_VERSION >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; then
+    target="$arch-unknown-linux-musl"
+fi
 asset="robotou-$target.tar.gz"
 archive="${1:-}"
 
@@ -76,6 +80,10 @@ else
         fail "cannot reach GitHub (without internet: sh install.sh robotou-$target.tar.gz)"
     tag="$(printf '%s' "$release" | tr ',{}' '\n\n\n' | awk -F '"' '$2 == "tag_name" {print $4; exit}')"
     printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || fail "invalid stable release tag"
+    # Older arm64 releases only have a static build.
+    if [ "$arch" = aarch64 ] && ! printf '%s' "$release" | grep -qF "\"$asset\""; then
+        asset=robotou-aarch64-unknown-linux-musl.tar.gz
+    fi
     expected="$(printf '%s' "$release" | tr ',{}' '\n\n\n' | awk -v name="\"name\": *\"$asset\"" '
         $0 ~ name { found = 1 }
         found && /"digest"/ { sub(/.*"sha256:/, ""); sub(/".*/, ""); print; exit }
@@ -100,6 +108,50 @@ cp "$fresh" "$dir/.robotou.new"
 chmod 755 "$dir/.robotou.new"
 mv -f "$dir/.robotou.new" "$dir/robotou"
 echo "installed $("$dir/robotou" --version) to $dir/robotou"
+
+# The desktop session may never source the user's shell profile. Resolve a relative
+# install directory now and pass the absolute executable as one desktop Exec argument.
+install_desktop() (
+    data=${XDG_DATA_HOME:-"$HOME/.local/share"}
+    case "$data" in /*) ;; *) data="$HOME/.local/share" ;; esac
+    apps="$data/applications"
+    icons="$data/icons/hicolor/256x256/apps"
+    binary="$(CDPATH='' cd -- "$dir" && pwd -P)" || exit 1
+    case "$binary" in *[[:cntrl:]]*) exit 1 ;; esac
+    # Escape Exec quotes first, then backslashes in the Desktop Entry string.
+    escaped=$(printf '%s/robotou\n' "$binary" | sed 's/[\\"$`]/\\&/g; s/\\/\\\\/g; s/%/%%/g')
+    # GIO checks argv[0] for existence before expanding literal %% field codes.
+    prefix=''
+    case "$binary" in *%*) prefix='/usr/bin/env ' ;; esac
+    mkdir -p "$apps" "$icons" || exit 1
+    entry=$(mktemp "$apps/.robotou.XXXXXX") || exit 1
+    image=''
+    trap 'rm -f "$entry" "${image:-}"' EXIT
+    image=$(mktemp "$icons/.robotou.XXXXXX") || exit 1
+    cp "$icon" "$image" || exit 1
+    cat >"$entry" <<EOF || exit 1
+[Desktop Entry]
+Type=Application
+Name=robotou
+Comment=Open your coding workspace
+Comment[zh_CN]=打开编程工作区
+Exec=$prefix"$escaped"
+Icon=robotou
+Terminal=false
+StartupWMClass=robotou
+Categories=Development;IDE;
+EOF
+    chmod 644 "$entry" "$image" && mv -f "$image" "$icons/robotou.png" &&
+        mv -f "$entry" "$apps/robotou.desktop" || exit 1
+    echo "installed desktop entry to $apps/robotou.desktop"
+)
+icon="$(dirname "$fresh")/assets/icon/robotou.png"
+case "$asset" in
+    *-linux-gnu.tar.gz)
+        if [ "${ROBOTOU_NO_DESKTOP:-}" != 1 ] && [ -f "$icon" ]; then
+            install_desktop || echo "note: could not install the desktop entry; run $dir/robotou"
+        fi ;;
+esac
 
 # Puts $dir on PATH for new shells: one marked line in the shell's startup file, added once.
 # ROBOTOU_NO_MODIFY_PATH=1 leaves the startup files alone.

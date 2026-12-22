@@ -1,8 +1,8 @@
 ---
 source: crates/robotou/src/tests.rs
-expression: "screen_at(&mut app, 100)"
+expression: value
 ---
-" File Edit View Go Run Help │  ⚷ OTP   ⛁ DB   ✉ Mail   ⚙ Settings       files   git   term   agent  "
+" File Edit Sessions View Go Run Help │ ⛁ DB ✉ Mail ⚷ OTP            files git term agent ⚙ Settings "
 " files ────── +  +/  ⟳  .* ┐ editor × │ editor × ───────────────────────────────────────────────────"
 "   ..┌ ⛁ DB · Esc closes ─────────────────────────────────────────────────────────────────────┐     "
 " ▾ 🗁 │ db ────────────────── + ┐ console × ───────────────────────────────────────── ▶  ▶▶  ■ │     "
@@ -29,6 +29,6 @@ expression: "screen_at(&mut app, 100)"
 "     └────────────────────────────────────────────────────────────────────────────────────────┘     "
 "                           │                                                                        "
 "                           │                                                                        "
-"  Ctrl+Enter run  Ctrl+Shift+Enter run all  Alt+L log  Ctrl+Shift+N search  Ctrl+Shift+A all actions"
+"  Ctrl+Enter run  Ctrl+Shift+Enter run all  Alt+L log  Alt+N search  Alt+A all actions              "
 " ⌂ local │ ⊘ 0  ⚠ 0  DB › console · Use sql connect <path> or sql create <new-path>.                "
-" ⌂ local                                                                                            "
+" Alt+K Shortcuts                                                                                    "

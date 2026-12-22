@@ -9,6 +9,10 @@ use std::path::PathBuf;
 /// Environment variable that, when set and not empty, overrides every robotou folder.
 pub const HOME_ENV: &str = "ROBOTOU_HOME";
 
+/// Public Microsoft OAuth registration used by Mail and Outlook Calendar by default.
+/// Each module requests its own scopes and maintains its own authorization.
+pub const THUNDERBIRD_MICROSOFT: &str = "9e5f94bc-e8a4-4e73-b8be-63364c29d753";
+
 /// The two kinds of folder robotou keeps.
 #[derive(Clone, Copy)]
 enum Kind {

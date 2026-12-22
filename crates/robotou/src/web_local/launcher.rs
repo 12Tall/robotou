@@ -36,9 +36,6 @@ impl Platform {
 }
 
 /// Optional caller-owned environment overrides.
-///
-/// Mail can retain `ROBOTOU_MAIL_WEB_HEADLESS` and `ROBOTOU_MAIL_WEB_GUI`; FileWeb should pass
-/// [`EnvOverrides::NONE`] so Mail-only environment variables do not affect it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnvOverrides<'a> {
     pub force_headless: Option<&'a str>,
@@ -49,11 +46,6 @@ impl EnvOverrides<'static> {
     pub const NONE: Self = Self {
         force_headless: None,
         force_gui: None,
-    };
-
-    pub const MAIL: Self = Self {
-        force_headless: Some("ROBOTOU_MAIL_WEB_HEADLESS"),
-        force_gui: Some("ROBOTOU_MAIL_WEB_GUI"),
     };
 }
 
@@ -121,7 +113,7 @@ pub fn launch_app_window(url: &str) -> LaunchMode {
     )
 }
 
-/// Injectable launcher used by Mail and FileWeb adapters.
+/// Injectable launcher used by FileWeb.
 pub fn launch_app_window_with(
     url: &str,
     gui_available: bool,
@@ -430,16 +422,19 @@ mod tests {
     }
 
     #[test]
-    fn mail_overrides_are_opt_in() {
+    fn headless_override_is_opt_in() {
         let env = |key: &str| match key {
             "DISPLAY" => Some(":0".into()),
-            "ROBOTOU_MAIL_WEB_HEADLESS" => Some("1".into()),
+            "TEST_FORCE_HEADLESS" => Some("1".into()),
             _ => None,
         };
         assert!(detect_gui_available_with(env));
         assert!(!detect_gui_available_with_overrides(
             Platform::Unix,
-            EnvOverrides::MAIL,
+            EnvOverrides {
+                force_headless: Some("TEST_FORCE_HEADLESS"),
+                ..EnvOverrides::NONE
+            },
             env
         ));
     }

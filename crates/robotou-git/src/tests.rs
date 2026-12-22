@@ -463,7 +463,7 @@ fn changes_keys_navigate_fold_and_switch_views() {
 }
 
 #[test]
-fn ctrl_k_prefills_the_command_line_and_ctrl_shift_k_or_alt_k_pushes() {
+fn ctrl_k_prefills_the_command_line_and_only_ctrl_shift_k_pushes() {
     let mut pane = GitPane::preloaded(Path::new("/repo"), sample_commits(), sample_changes());
     let mut ctx = Ctx::new();
     let handled = pane.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL), &mut ctx);
@@ -475,13 +475,14 @@ fn ctrl_k_prefills_the_command_line_and_ctrl_shift_k_or_alt_k_pushes() {
             args: vec!["git commit ".into()],
         }]
     );
-    for (code, modifiers) in [
-        (
-            KeyCode::Char('K'),
-            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-        ),
-        (KeyCode::Char('k'), KeyModifiers::ALT),
-    ] {
+    assert_eq!(
+        pane.handle_key(key(KeyCode::Char('k'), KeyModifiers::ALT), &mut ctx),
+        Handled::No
+    );
+    assert!(ctx.take_requests().is_empty());
+    {
+        let code = KeyCode::Char('K');
+        let modifiers = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
         let mut ctx = Ctx::new();
         assert_eq!(
             pane.handle_key(key(code, modifiers), &mut ctx),

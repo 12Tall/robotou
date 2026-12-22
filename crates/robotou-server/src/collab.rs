@@ -1,6 +1,6 @@
 //! In-memory collaborative drafts for scoped host text files.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,6 +17,7 @@ pub const MAX_TEXT: usize = 128 * 1024;
 
 const MAX_DOCUMENTS: usize = 64;
 const MAX_DEVICES: usize = 64;
+const MAX_RECEIPTS: usize = 128;
 const MAX_ROOT_BYTES: usize = 32 * 1024;
 const MAX_PATH_BYTES: usize = 32 * 1024;
 const MAX_SESSION_CHARS: usize = 64;
@@ -39,6 +40,23 @@ pub struct Request {
 pub struct Version {
     pub generation: [u8; 16],
     pub epoch: u64,
+}
+
+/// One random ID per write, independent of the user-visible device label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tracking {
+    Apply([u8; 16]),
+    Lookup([u8; 16]),
+}
+
+// Retain the original acknowledgement, never another copy of the text.
+struct Receipt {
+    id: [u8; 16],
+    device: String,
+    base_epoch: u64,
+    epoch: u64,
+    dirty: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +89,7 @@ struct DocumentState {
     dirty: bool,
     conflicted: bool,
     devices: HashMap<String, Instant>,
+    receipts: VecDeque<Receipt>,
     last_active: Instant,
 }
 
@@ -83,7 +102,7 @@ pub(crate) struct Hub {
 }
 
 impl Hub {
-    pub(crate) fn handle(&self, req: Request) -> io::Result<Snapshot> {
+    pub(crate) fn handle(&self, req: Request, tracking: Option<Tracking>) -> io::Result<Snapshot> {
         let closed = self
             .closed
             .read()
@@ -92,6 +111,13 @@ impl Hub {
             return Err(io::ErrorKind::ConnectionAborted.into());
         }
         validate_request(&req)?;
+        if let Some(mode) = tracking {
+            if req.known.is_none()
+                || matches!(mode, Tracking::Apply(_)) != (req.edit.is_some() || req.save)
+            {
+                return Err(invalid("invalid collaboration receipt request"));
+            }
+        }
 
         let key = Key {
             root: normalized_root(&req.root)?,
@@ -147,7 +173,25 @@ impl Hub {
             return Err(invalid("unknown collaboration epoch"));
         }
 
-        touch_device(&mut state, req.device, now)?;
+        if let Some(Tracking::Lookup(id)) = tracking {
+            // A delayed acknowledgement advances the client to the original
+            // accepted epoch only. Later changes arrive via normal version checks.
+            let receipt = state
+                .receipts
+                .iter()
+                .find(|r| r.id == id && r.device == req.device && r.base_epoch == known.epoch)
+                .ok_or_else(|| invalid("unknown collaboration receipt"))?;
+            let mut result = snapshot(&state, None, false);
+            result.version.epoch = receipt.epoch;
+            result.dirty = receipt.dirty;
+            return Ok(result);
+        }
+        if let Some(Tracking::Apply(id)) = tracking {
+            if state.receipts.iter().any(|r| r.id == id) {
+                return Err(invalid("duplicate collaboration write"));
+            }
+        }
+        touch_device(&mut state, req.device.clone(), now)?;
         if known.epoch < state.epoch || state.conflicted {
             return Ok(snapshot(&state, Some(state.text.clone()), false));
         }
@@ -164,26 +208,37 @@ impl Hub {
             }
         }
 
-        if !req.save {
-            return Ok(snapshot(&state, None, false));
-        }
-
-        let mut upload = ScopedUpload::start(&key.root, &key.path, WriteBase::Version(state.base))?;
-        upload.write(state.text.as_bytes())?;
-        // Only a real edit makes a draft dirty. A rejected save of an unchanged
-        // view must not pin the obsolete disk version in the daemon.
-        match upload.commit() {
-            Ok(version) => {
-                state.base = version;
-                self.mark_clean(&mut state);
-                Ok(snapshot(&state, None, false))
+        if req.save {
+            let mut upload =
+                ScopedUpload::start(&key.root, &key.path, WriteBase::Version(state.base))?;
+            upload.write(state.text.as_bytes())?;
+            match upload.commit() {
+                Ok(version) => {
+                    state.base = version;
+                    self.mark_clean(&mut state);
+                }
+                Err(NotWritten::Conflict(_)) => {
+                    // Only pin a draft when it contains an actual edit.
+                    state.conflicted = state.dirty;
+                    return Ok(snapshot(&state, None, true));
+                }
+                Err(NotWritten::Failed(error)) => return Err(error),
             }
-            Err(NotWritten::Conflict(_)) => {
-                state.conflicted = state.dirty;
-                Ok(snapshot(&state, None, true))
-            }
-            Err(NotWritten::Failed(error)) => Err(error),
         }
+        if let Some(Tracking::Apply(id)) = tracking {
+            let receipt = Receipt {
+                id,
+                device: req.device,
+                base_epoch: known.epoch,
+                epoch: state.epoch,
+                dirty: state.dirty,
+            };
+            if state.receipts.len() == MAX_RECEIPTS {
+                state.receipts.pop_front();
+            }
+            state.receipts.push_back(receipt);
+        }
+        Ok(snapshot(&state, None, false))
     }
 
     pub(crate) fn close_if_clean(&self) -> bool {
@@ -366,6 +421,7 @@ fn load_document(key: &Key, previous_generation: Option<[u8; 16]>) -> io::Result
         dirty: false,
         conflicted: false,
         devices: HashMap::new(),
+        receipts: VecDeque::new(),
         last_active: Instant::now(),
     })
 }
@@ -383,6 +439,7 @@ fn refresh_clean_document(key: &Key, state: &mut DocumentState) -> io::Result<()
     state.text = text;
     state.base = base;
     state.devices.clear();
+    state.receipts.clear();
     Ok(())
 }
 
@@ -469,6 +526,7 @@ mod tests {
             dirty: false,
             conflicted: false,
             devices: HashMap::new(),
+            receipts: VecDeque::new(),
             last_active: Instant::now(),
         }
     }

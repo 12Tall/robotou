@@ -53,6 +53,30 @@ pub(crate) struct PendingOpen {
     terminals: Vec<String>,
 }
 
+#[cfg(target_os = "linux")]
+impl PendingOpen {
+    fn route(&self) -> robotou_remote::route::Workspace {
+        let typed = self.root.as_deref().unwrap_or_default();
+        let path = host_folder(typed, "~");
+        let mut scope = robotou_remote::route::Workspace::new(&self.destination, &self.key, &path);
+        if typed.as_bytes().get(1) == Some(&b':') {
+            scope.add_path(&self.key, &host_folder(&windows_typed(typed), "~"));
+        }
+        scope
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn add_home_alias(scope: &mut robotou_remote::route::Workspace, key: &str, root: &str, home: &str) {
+    let home = home.trim_end_matches('/');
+    if let Some(rest) = root
+        .strip_prefix(home)
+        .filter(|r| r.is_empty() || r.starts_with('/'))
+    {
+        scope.add_path(key, &format!("~{rest}"));
+    }
+}
+
 /// A root listing in progress. The current workspace is left alone until it succeeds.
 struct OpeningWorkspace {
     request: u64,
@@ -86,11 +110,13 @@ pub(crate) const QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs
 
 /// The remote workspace that is open.
 pub struct RemoteWorkspace {
+    #[cfg(target_os = "linux")]
+    route: robotou_remote::route::Workspace,
     pub destination: String,
     /// The server executable this workspace was opened through.
     server: Option<String>,
     /// The shared server connection last handled by the app.
-    generation: u64,
+    pub(crate) generation: u64,
     /// Retry unsent copies once saves using the ended connection have all reported.
     retry_unsent: bool,
     /// The profile id, or the destination: names the cache and the session.
@@ -176,7 +202,8 @@ impl RemoteState {
         let ssh = robotou_remote::OpenSsh::new(robotou_remote::SshOptions {
             askpass: askpass.clone(),
             ..robotou_remote::SshOptions::default()
-        });
+        })
+        .for_workspaces();
         RemoteState {
             hosts: Vec::new(),
             ssh_aliases: robotou_remote::hosts::user_ssh_config_hosts,
@@ -233,6 +260,23 @@ impl RemoteState {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn set_route(&mut self, scope: Option<robotou_remote::route::Workspace>) {
+        self.ssh.workspace_route = scope.clone();
+        if let Some(mut ssh) = self.transport.open_ssh().cloned() {
+            ssh.workspace_route = scope;
+            self.transport = Arc::new(ssh);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn workspace_route(&self) -> Option<robotou_remote::route::Workspace> {
+        self.workspace
+            .as_ref()
+            .map(|ws| ws.route.clone())
+            .or_else(|| self.pending_open.as_ref().map(PendingOpen::route))
+    }
+
     /// The picker's entries: profiles first, then SSH config aliases no profile uses.
     pub fn choices(&self) -> Vec<HostChoice> {
         let mut out: Vec<HostChoice> = self
@@ -254,6 +298,33 @@ impl RemoteState {
             }
         }
         out
+    }
+
+    pub(crate) fn connected_host(&self) -> Option<(&str, &robotou_remote::Capabilities)> {
+        let conn = self.connection.as_ref()?;
+        let ConnectionState::Connected(caps) = conn.state() else {
+            return None;
+        };
+        Some((conn.destination(), caps))
+    }
+
+    pub(crate) fn connection_details(&self, now: Instant) -> Option<Vec<String>> {
+        use robotou_remote::probe::SshRoute;
+        let mut lines = vec![self.status(now)?];
+        if let Some((_, caps)) = self.connected_host() {
+            if let Some(name) = &caps.network.interface {
+                lines.push(t!("Local interface · {name}", name));
+            }
+            let note = match caps.network.ssh_route {
+                SshRoute::Configured => None,
+                SshRoute::Preferred => Some(t!("Used the remembered IPv6 address")),
+                SshRoute::Learned => Some(t!("Saved IPv6 for the next connection")),
+                SshRoute::Fallback => Some(t!("IPv6 failed. Used the original SSH destination.")),
+                SshRoute::Cooling => Some(t!("Skipped a recently unreachable IPv6 address")),
+            };
+            lines.extend(note);
+        }
+        Some(lines)
     }
 
     /// The status-line text for the connection, e.g. `SSH dev: connected · Linux x86_64 · …`.
@@ -342,6 +413,11 @@ impl RemoteState {
         self.deploy.open_after = None;
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn listing_workspace(&self) -> bool {
+        self.opening.is_some() || self.deploy.open_after.is_some()
+    }
+
     pub(crate) fn opening_outstanding(&self) -> bool {
         self.pending_open.is_some() || self.opening.is_some() || self.deploy.open_after.is_some()
     }
@@ -374,6 +450,17 @@ impl RemoteState {
         let Some(workspace) = self.workspace.as_ref() else {
             return;
         };
+        // Another folder on this host may use a different route. Never
+        // adopt its socket, including when its directory listing failed.
+        #[cfg(target_os = "linux")]
+        if self
+            .ssh
+            .workspace_route
+            .as_ref()
+            .is_some_and(|s| !s.same_folder(&workspace.route))
+        {
+            return;
+        }
         let Some(link) = workspace.host_link() else {
             return;
         };
@@ -934,11 +1021,21 @@ impl App {
         let connected = self.remote.connection.as_ref().is_some_and(|c| {
             c.destination() == destination && matches!(c.state(), ConnectionState::Connected(_))
         });
+        // Never reuse a live socket from another workspace on the same host.
+        #[cfg(target_os = "linux")]
+        let connected = connected
+            && (self.remote.transport.open_ssh().is_none()
+                || self
+                    .remote
+                    .ssh
+                    .workspace_route
+                    .as_ref()
+                    .is_some_and(|s| s.same_folder(&pending.route())));
         if connected {
             if let Some(connection) = self.remote.connection.as_mut() {
                 connection.set_auto_reconnect(true);
             }
-        } else if !self.ssh_connect(&destination) {
+        } else if !self.connect_for_folder(&destination, Some(&pending)) {
             return false;
         }
         self.remote.pending_open = Some(pending);
@@ -972,6 +1069,10 @@ impl App {
     /// Connects to `destination`, replacing (and cancelling) any earlier connection. A remote
     /// workspace on another host is closed. Returns false when that workspace refused to close.
     pub(crate) fn ssh_connect(&mut self, destination: &str) -> bool {
+        self.connect_for_folder(destination, None)
+    }
+
+    fn connect_for_folder(&mut self, destination: &str, _pending: Option<&PendingOpen>) -> bool {
         self.remote.cancel_opening();
         let workspace_stays = self
             .remote
@@ -986,6 +1087,15 @@ impl App {
         }
         if !workspace_stays {
             self.stop_forwards();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let scope = _pending.map(PendingOpen::route).or_else(|| {
+                workspace_stays
+                    .then(|| self.remote.workspace_route())
+                    .flatten()
+            });
+            self.remote.set_route(scope);
         }
         let mut conn = self.new_connection(destination);
         conn.connect();
@@ -1188,6 +1298,15 @@ impl App {
             self.commit_host_folder_session(change)
                 .map_err(|error| error.to_string())?;
         }
+        #[cfg(target_os = "linux")]
+        let route = {
+            let mut scope = robotou_remote::route::Workspace::new(&destination, &key, &root);
+            if let Some((_, caps)) = self.remote.connected_host() {
+                add_home_alias(&mut scope, &key, &root, &caps.home);
+            }
+            self.remote.set_route(Some(scope.clone()));
+            scope
+        };
         let renamed = self.commit_open_copies_takeover(takeover);
         let previous = match self.remote.workspace.take() {
             Some(mut ws) => {
@@ -1264,6 +1383,8 @@ impl App {
         self.workspace_changed();
         self.desk.cache = Some(cache_owner);
         self.remote.workspace = Some(RemoteWorkspace {
+            #[cfg(target_os = "linux")]
+            route,
             destination: destination.to_string(),
             server,
             generation,
@@ -2098,6 +2219,8 @@ mod tests {
         }
         let cache = crate::test_temp::dir("terminal-command");
         RemoteWorkspace {
+            #[cfg(target_os = "linux")]
+            route: robotou_remote::route::Workspace::new("deb@dev", key, root),
             destination: "deb@dev".into(),
             server: None,
             generation: 0,

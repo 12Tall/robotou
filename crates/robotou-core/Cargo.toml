@@ -5,6 +5,9 @@ edition.workspace = true
 description = "Pane API, layout tree, commands, keymap and session model for robotou"
 publish = false
 
+[features]
+wayland-clipboard = ["arboard/wayland-data-control"]
+
 [dependencies]
 arboard.workspace = true
 libc.workspace = true

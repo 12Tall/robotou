@@ -2,6 +2,7 @@
 
 mod addons;
 mod agent;
+mod agent_personal;
 mod agent_remote;
 mod agent_tools;
 mod app;
@@ -10,9 +11,14 @@ mod changes;
 mod cmdbar;
 mod completions;
 mod confirm;
+#[cfg(target_os = "linux")]
+mod connections;
 mod context_menu;
 mod debug;
 mod desk;
+#[cfg(feature = "desktop")]
+mod desktop;
+mod device_sessions;
 #[cfg(any(target_os = "linux", windows))]
 mod drafts;
 mod file_actions;
@@ -21,14 +27,16 @@ mod file_web;
 mod find_files;
 mod hintbar;
 mod host_metrics;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 mod instance;
 mod jobs;
+mod key_prefix;
 mod live;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 mod live_ipc;
 mod logging;
 mod lsp;
+mod memo;
 mod mentions;
 mod menubar;
 mod modes;
@@ -82,6 +90,7 @@ mod lsp_tests;
 mod otp_tests;
 #[cfg(test)]
 mod plugin_tests;
+mod quark;
 #[cfg(test)]
 mod remote_tests;
 #[cfg(test)]
@@ -90,6 +99,7 @@ mod sql_tests;
 mod test_temp;
 #[cfg(test)]
 mod tests;
+mod usb;
 #[cfg(test)]
 mod usb_messages;
 #[cfg(test)]
@@ -117,6 +127,7 @@ const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--v
 
   <folder>          open this folder, with its own session (default: the last workspace)
   --session <name>  session to load and save
+  ROBOTOU_DISPLAY   gui or tui to override automatic desktop selection
   --fresh           ignore the saved session and start a new workspace
   --resident        start a persistent workspace; Ctrl+Alt+D detaches the display
   --resume          reconnect to this profile's persistent workspace
@@ -611,6 +622,34 @@ fn run_session_cli(command: SessionCommand) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if args.len() == 1 && args[0] == "__ssh_route_v1" {
+        if robotou_remote::route::helper().is_err() {
+            eprintln!("robotou-route-unreachable");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if args.first().is_some_and(|arg| arg == "__preview_window_v1") {
+        anyhow::ensure!(args.len() == 2, "invalid window helper arguments");
+        return preview::run_windows(&args[1]);
+    }
+    if args
+        .first()
+        .is_some_and(|arg| matches!(arg.as_str(), "__quark_mount_v1" | "__quark_mount_rw_v2"))
+    {
+        anyhow::ensure!(args.len() == 1, "invalid Quark helper arguments");
+        return quark::mount::helper(args[0] == "__quark_mount_rw_v2").map_err(Into::into);
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 1 {
+        match args[0].as_str() {
+            "__usb-drive-v1" => return quark::mount::usb_drive().map_err(Into::into),
+            "__usb-serial-v1" => return usb::share::serial_helper().map_err(Into::into),
+            _ => {}
+        }
+    }
     // Reserved USB helpers are dispatched before askpass or any ordinary startup work. A
     // malformed reserved invocation is still consumed here and never becomes a workspace path.
     if let Some(result) = robotou_usb::helper::dispatch_internal(&args) {
@@ -632,11 +671,21 @@ fn main() -> Result<()> {
         completions::hidden(&args[1..]);
         return Ok(());
     }
+    if args.first().is_some_and(|a| a == "server") && args.get(1).is_some_and(|a| a == "delta-v1") {
+        return robotou_remote::deploy::serve_delta(&args[2..]).map_err(Into::into);
+    }
     // Messages of the command line are in robotou's language too.
     persist::set_language(&persist::user_config_text());
     // `robotou server …`: the server that keeps terminals running (see `robotou_server`).
     if args.first().is_some_and(|a| a == "server") {
         std::process::exit(robotou_server::cli::main(&args[1..]));
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    if args
+        .first()
+        .is_some_and(|arg| arg == resident::popout::FLAG)
+    {
+        return resident::popout::client(&args[1..]);
     }
     #[cfg(any(target_os = "linux", windows))]
     if args.first().is_some_and(|arg| arg == resident::WORKER) {
@@ -803,13 +852,16 @@ fn start(
     if session_path(&next.session).is_none() {
         bail!(t!("invalid session name: {name}", name = next.session));
     }
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     let instance = if instance::enabled() {
         match instance::Instance::claim(
             &next,
             opts.session.is_some(),
             initial_remote.as_ref(),
+            #[cfg(any(target_os = "linux", windows))]
             owner.is_some(),
+            #[cfg(target_os = "macos")]
+            false,
         )? {
             Some(owner) => Some(owner),
             None => return Ok(()),
@@ -877,10 +929,16 @@ fn start(
     let headless = owner.is_some();
     #[cfg(not(any(target_os = "linux", windows)))]
     let headless = false;
-    let mut display = (!headless).then(term_setup::enter).transpose()?;
+    #[cfg(feature = "desktop")]
+    let graphical = !headless && desktop::wanted();
+    #[cfg(not(feature = "desktop"))]
+    let graphical = false;
+    let mut display = (!headless && !graphical)
+        .then(term_setup::enter)
+        .transpose()?;
     let mut desk = desk::Desk::default();
     desk.start_sync();
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     {
         desk.instance = instance;
     }
@@ -900,6 +958,19 @@ fn start(
     }
     workspaces::remember(workspaces::Place::Local(app.files_root()));
     let result = match display.as_mut() {
+        #[cfg(feature = "desktop")]
+        None if graphical => match desktop::run(&mut app, &mut desk) {
+            Err(error)
+                if std::env::var("ROBOTOU_DISPLAY").as_deref() != Ok("gui")
+                    && std::io::stdin().is_terminal()
+                    && std::io::stdout().is_terminal() =>
+            {
+                eprintln!("Desktop unavailable ({error:#}), using TUI");
+                let (mut term, _guard) = term_setup::enter()?;
+                run::run(&mut term, &mut app, &mut desk)
+            }
+            result => result,
+        },
         Some((terminal, _)) => run::run(terminal, &mut app, &mut desk),
         #[cfg(any(target_os = "linux", windows))]
         None => owner.expect("headless owner").serve(&mut app, &mut desk),

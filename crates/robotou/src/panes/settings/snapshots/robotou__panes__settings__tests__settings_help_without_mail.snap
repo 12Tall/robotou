@@ -2,25 +2,25 @@
 source: crates/robotou/src/panes/settings/tests.rs
 expression: screen(&mut p)
 ---
-Settings   changes apply after restarting robotou
-/ Search settings · [ ] Sections
+Settings   changes apply after restarting robotou                                                                        [ Export settings ]
+Ctrl+F Search settings · [ ] Sections
 › Appearance and language │  Appearance and language                                                                                       █
   Keys                    │  language               ▾ auto (default)              Language of robotou's text: auto, en, zh-CN              █
   Agent                   │  hints                  ▾ smart (default)             Key hints row: smart (learns), always or off             █
-  Files                   │  scrollbars             ▾ auto (default)              Vertical scrollbars when content does not fit: auto or o…│
-  Terminal                │  tooltips               [x] on (default)              Tooltips when the pointer rests on a button, tab or stat…│
-  Updates                 │  Keys                                                                                                          │
-  Web                     │  preset                 ▾ jetbrains (default)         Key preset: jetbrains (default) or vscode                │
+  Files                   │  scrollbars             ▾ auto (default)              Vertical scrollbars when content does not fit: auto or o…█
+  Terminal                │  tooltips               [x] on (default)              Tooltips when the pointer rests on a button, tab or stat…█
+  Updates                 │  Keys                                                                                                          █
+  Web                     │  preset                 ▾ jetbrains (default)         Key preset: jetbrains (default), vscode or mac           │
   File previews           │  Agent                                                                                                         │
   Vault                   │  provider               ▾ claude (default)            The agent's provider: claude, ollama, …                  │
   Automatic sync          │  effort                 ▾ medium (default)            How hard the agent thinks: low to max                    │
   Status bar              │  max_tool_rounds        25 (default)                  Most tool rounds the agent takes for one reply           │
   Language servers        │  show_pages             [x] on (default)              Show web pages the agent reads                           │
   Add-ons                 │    Set up an agent provider…                                                                                   │
-  Plugins                 │  Files                                                                                                         │
-  Remote hosts            │  icons                  [x] on (default)              Icons before names in the files tree                     │
-  As text                 │  watch                  [x] on (default)              The files tree follows changes on disk and on the host   │
-                          │  Terminal                                                                                                      │
+  Advanced features       │  Files                                                                                                         │
+  Plugins                 │  icons                  [x] on (default)              Icons before names in the files tree                     │
+  Remote hosts            │  watch                  [x] on (default)              The files tree follows changes on disk and on the host   │
+  As text                 │  Terminal                                                                                                      │
                           │  keep_running           [x] on (default)              Keep shells running after robotou quits                  │
                           │  suggestions            [x] on (default)              Shell-confirmed terminal suggestions and command recordi…│
                           │  history_exclude        — (default)                   Command globs never kept in robotou terminal history     │

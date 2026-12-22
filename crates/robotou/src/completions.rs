@@ -169,7 +169,6 @@ pub fn command(args: &[String]) -> Result<(), String> {
 }
 
 pub fn hidden(args: &[String]) {
-    let deadline = Instant::now() + REQUEST_BUDGET;
     robotou_core::i18n::set(robotou_core::i18n::system());
     let (groups, args) = match args.first().map(String::as_str) {
         Some("--groups") => (true, &args[1..]),
@@ -189,7 +188,7 @@ pub fn hidden(args: &[String]) {
         return;
     }
     let context = CompletionContext::at(words, position);
-    let data = runtime_data(words, position, &context, deadline);
+    let data = runtime_data(words, position, &context);
     for candidate in candidates_with_context(words, position, &context, &data) {
         if !(safe(&candidate.value) && safe(&candidate.description)) {
             continue;
@@ -212,7 +211,7 @@ fn safe(text: &str) -> bool {
         && (!text.starts_with('-') || text.starts_with("--") || matches!(text, "-h" | "-V"))
 }
 
-fn bounded_text(path: &Path, limit: u64) -> Option<String> {
+pub(crate) fn bounded_text(path: &Path, limit: u64) -> Option<String> {
     use std::io::Read as _;
 
     let metadata = std::fs::metadata(path).ok()?;
@@ -235,12 +234,10 @@ enum PathRequest {
     Programs,
 }
 
-fn runtime_data(
-    words: &[String],
-    position: usize,
-    context: &CompletionContext,
-    deadline: Instant,
-) -> CompletionData {
+fn runtime_data(words: &[String], position: usize, context: &CompletionContext) -> CompletionData {
+    // Only charge the data sources for their own work, not cold-start locale
+    // initialization or parsing the command line.
+    let deadline = Instant::now() + REQUEST_BUDGET;
     enum Part {
         Language(robotou_core::i18n::Lang),
         Sessions(Vec<SavedSession>),
@@ -370,9 +367,8 @@ fn runtime_data(
     let mut data = CompletionData::default();
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
-        }
+        // Each source sends at most one result. A zero timeout still drains
+        // ready results if the main thread was descheduled during startup.
         match rx.recv_timeout(left) {
             Ok(Part::Language(language)) => robotou_core::i18n::set(language),
             Ok(Part::Sessions(v)) => data.sessions = v,
@@ -882,7 +878,7 @@ impl CompletionContext {
         self.family == Family::Server
             && matches!(
                 self.subcommand.as_deref(),
-                Some("attach" | "kill" | "interrupt")
+                Some("attach" | "kill" | "interrupt" | "label" | "watch-label")
             )
             && matches!(self.cursor_role(), Role::Positional(0))
     }
@@ -894,11 +890,14 @@ impl CompletionContext {
     }
 }
 
-const SERVER_COMMANDS: [(&str, &str); 11] = [
+const SERVER_COMMANDS: [(&str, &str); 14] = [
     ("run", "run the server"),
     ("attach", "attach to a terminal"),
     ("stdio", "relay standard input and output"),
     ("list", "list terminals"),
+    ("labels", "list terminal display names"),
+    ("label", "set a terminal display name from stdin"),
+    ("watch-label", "follow a terminal display name"),
     ("kill", "end a terminal"),
     ("interrupt", "interrupt a terminal"),
     ("jobs", "list jobs"),
@@ -910,7 +909,7 @@ const SERVER_COMMANDS: [(&str, &str); 11] = [
 
 fn server_positional_max(command: Option<&str>) -> usize {
     match command {
-        Some("attach" | "kill" | "interrupt" | "logs") | None => 1,
+        Some("attach" | "kill" | "interrupt" | "label" | "watch-label" | "logs") | None => 1,
         _ => 0,
     }
 }
@@ -1203,7 +1202,7 @@ fn server_candidates(context: &CompletionContext, data: &CompletionData) -> Vec<
         Role::Positional(0)
             if matches!(
                 context.subcommand.as_deref(),
-                Some("attach" | "kill" | "interrupt")
+                Some("attach" | "kill" | "interrupt" | "label" | "watch-label")
             ) =>
         {
             data.terminals
@@ -2039,6 +2038,8 @@ mod tests {
         assert!(values(&["server", ""], 1).contains(&"stdio".into()));
         assert_eq!(values(&["server", "attach", ""], 2), ["term one"]);
         assert_eq!(values(&["server", "kill", ""], 2), ["term one"]);
+        assert_eq!(values(&["server", "label", ""], 2), ["term one"]);
+        assert_eq!(values(&["server", "watch-label", ""], 2), ["term one"]);
         assert_eq!(values(&["server", "interrupt", ""], 2), ["term one"]);
         assert_eq!(values(&["server", "logs", ""], 2), ["job-1"]);
         assert!(!values(&["server", "attach", "-"], 2).contains(&"--cwd".into()));

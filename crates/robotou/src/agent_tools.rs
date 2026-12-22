@@ -7,6 +7,8 @@
 //! Every answer goes back to the agent pane as `PaneEvent::AgentToolResult`. The pure helpers here
 //! (path rules, numbering, listing, searching, marker parsing) need no app and are unit tested.
 
+mod history;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -17,8 +19,10 @@ use robotou_agent::diff;
 use robotou_agent::tools::truncate_result;
 use robotou_agent::tools::{DEFAULT_COMMAND_TIMEOUT_SECS, MAX_COMMAND_TIMEOUT_SECS};
 use robotou_browser::{Fetcher, Response};
+use robotou_core::pane::AgentFileReview;
 use robotou_core::{Ctx, Diagnostic, PageLoad, PaneEvent, PaneId, PaneKind, Severity, SplitDir};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::app::{App, DockKind, Focus};
 
@@ -52,6 +56,33 @@ pub enum AgentJob {
         call_id: String,
         rx: Receiver<ReadAnswer>,
     },
+}
+
+pub(crate) fn file_diff_preview(
+    name: &str,
+    input: &Value,
+    old: &str,
+    unsaved: bool,
+) -> Result<Vec<String>, String> {
+    let path = str_arg(input, "path")?;
+    let new = if name == "write_file" {
+        str_arg(input, "content")?.to_owned()
+    } else {
+        let old_text = str_arg(input, "old_text")?;
+        let new_text = str_arg(input, "new_text")?;
+        let count = old.matches(old_text).count();
+        if count != 1 {
+            return Err(format!(
+                "old_text occurs {count} times in {path}; it must occur exactly once"
+            ));
+        }
+        old.replacen(old_text, new_text, 1)
+    };
+    let mut lines = diff::file_preview(old, &new);
+    if unsaved {
+        lines.insert(0, robotou_core::t!("Includes unsaved edits"));
+    }
+    Ok(lines)
 }
 
 /// The path of `rel` under `root`, or an error when it leaves the root. `writing` also refuses
@@ -302,6 +333,13 @@ impl App {
             return;
         }
         let root = self.files_root();
+        let snapshot = if chat_id < crate::plugin_requests::PLUGIN_CHAT
+            && matches!(name.as_str(), "edit_file" | "write_file")
+        {
+            self.capture_agent_change(&root, &name, &input)
+        } else {
+            None
+        };
         let answer = match name.as_str() {
             "read_file" => self.read_file_tool(&root, &input),
             "list_dir" => return self.list_tool(chat_id, call_id, &input),
@@ -359,6 +397,17 @@ impl App {
             }
             other => (false, format!("unknown tool: {other}")),
         };
+        if let (true, Some(change)) = (answer.0, snapshot) {
+            if let Some(agent) = self.panes.get_mut(&self.docks.agent) {
+                agent.agent_file_changed(chat_id, change);
+            }
+        }
+        if answer.0
+            && matches!(name.as_str(), "write_file" | "edit_file")
+            && self.ws.active_tab().docks.git
+        {
+            let _ = self.run_git_command("git.refresh", Vec::new());
+        }
         self.answer_agent(chat_id, call_id, answer.0, answer.1);
     }
 
@@ -753,42 +802,72 @@ impl App {
         self.focus = Focus::Dock(DockKind::Agent);
     }
 
-    /// `run_command` previews are made by the agent pane itself.
-    pub(crate) fn agent_preview(&self, name: &str, input: &Value) -> Vec<String> {
+    /// Read the local disk and buffer together so the diff and the check use the same text.
+    fn reviewed_text(&self, file: &Path) -> Result<(String, Option<AgentFileReview>), String> {
+        use robotou_editor::buffer::{read_text, OpenError};
+        if self.remote.workspace.is_some() {
+            // SSH writes require a checked, asynchronous read, even for cached files.
+            return Err(robotou_core::t!("SSH review unavailable"));
+        }
+        let disk = match read_text(file, READ_BYTES) {
+            Ok(data) => Some(data),
+            Err(OpenError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        let version = disk.as_ref().map(|s| Sha256::digest(s.as_bytes()).into());
+        let text = self
+            .panes
+            .values()
+            .find_map(|p| p.open_file_text(file))
+            .or(disk)
+            .unwrap_or_default();
+        let review = AgentFileReview::Local {
+            file: file.to_path_buf(),
+            disk: version,
+            text: Sha256::digest(text.as_bytes()).into(),
+        };
+        Ok((text, Some(review)))
+    }
+
+    pub(crate) fn agent_review_current(&self, input: &Value, review: &AgentFileReview) -> bool {
+        if self.remote.workspace.is_some() || matches!(review, AgentFileReview::Unavailable(_)) {
+            return false;
+        }
+        str_arg(input, "path")
+            .and_then(|path| self.resolve_tool_path(&self.files_root(), path, true))
+            .and_then(|file| self.reviewed_text(&file))
+            .is_ok_and(|(_, current)| current.as_ref() == Some(review))
+    }
+
+    /// Preview the same target that the app will use for execution.
+    pub(crate) fn agent_preview(
+        &self,
+        name: &str,
+        input: &Value,
+    ) -> (Vec<String>, Option<AgentFileReview>) {
+        if name == "run_command" {
+            return self.command_review(input);
+        }
+        if robotou_agent::tools::personal_review(name) {
+            return self.personal_preview(name, input);
+        }
         let root = self.files_root();
+        let mut review = None;
         let lines = match name {
-            "write_file" => {
-                let (Ok(path), Ok(content)) = (str_arg(input, "path"), str_arg(input, "content"))
-                else {
-                    return vec!["invalid input".to_string()];
-                };
-                match self.resolve_tool_path(&root, path, true) {
-                    Ok(file) => {
-                        diff::preview(&self.current_text(&file).unwrap_or_default(), content)
-                    }
-                    Err(e) => vec![e],
-                }
-            }
-            "edit_file" => {
-                let (Ok(path), Ok(old_text), Ok(new_text)) = (
-                    str_arg(input, "path"),
-                    str_arg(input, "old_text"),
-                    str_arg(input, "new_text"),
-                ) else {
-                    return vec!["invalid input".to_string()];
-                };
-                match self.resolve_tool_path(&root, path, true) {
-                    Ok(file) => {
-                        let old = self.current_text(&file).unwrap_or_default();
-                        let count = old.matches(old_text).count();
-                        if count == 1 {
-                            diff::preview(&old, &old.replacen(old_text, new_text, 1))
-                        } else {
-                            vec![format!("old_text occurs {count} times in {path}; it must occur exactly once")]
-                        }
-                    }
-                    Err(e) => vec![e],
-                }
+            "write_file" | "edit_file" => {
+                let result = (|| {
+                    let path = str_arg(input, "path")?;
+                    let file = self.resolve_tool_path(&root, path, true)?;
+                    let (old, baseline) = self.reviewed_text(&file)?;
+                    let unsaved = matches!(&baseline, Some(AgentFileReview::Local { disk: Some(disk), text, .. }) if disk != text);
+                    let lines = file_diff_preview(name, input, &old, unsaved)?;
+                    review = baseline;
+                    Ok(lines)
+                })();
+                result.unwrap_or_else(|err: String| {
+                    review = Some(AgentFileReview::Unavailable(err.clone()));
+                    vec![err]
+                })
             }
             "web_search" => {
                 vec!["sends the query to the search engine set in [browser] search_url".to_string()]
@@ -817,17 +896,12 @@ impl App {
             }
             _ => Vec::new(),
         };
-        let mut lines = if lines.is_empty() {
+        let lines = if lines.is_empty() {
             vec!["(no change)".to_string()]
         } else {
             lines
         };
-        if matches!(name, "write_file" | "edit_file") {
-            if let Some(note) = self.remote_preview_note(input) {
-                lines.insert(0, note);
-            }
-        }
-        lines
+        (lines, review)
     }
 
     /// Reads the answers of the jobs that finished, and delivers them. Called from `tick`.
@@ -961,6 +1035,53 @@ mod tests {
             robotou_core::same_file(&open[0], &root.join("code/b.txt")),
             "{open:?}"
         );
+    }
+
+    #[test]
+    fn review_distinguishes_creation_empty_files_and_unreadable_content() {
+        let root = dir("review-creation");
+        let app = App::new_with_root(&root);
+        let file = root.join("a.txt");
+        let input = serde_json::json!({"path": "a.txt", "content": "new"});
+        let (_, missing) = app.agent_preview("write_file", &input);
+        let missing = missing.unwrap();
+        assert!(app.agent_review_current(&input, &missing));
+        fs::write(&file, "").unwrap();
+        assert!(!app.agent_review_current(&input, &missing));
+        let (_, empty) = app.agent_preview("write_file", &input);
+        let empty = empty.unwrap();
+        assert!(app.agent_review_current(&input, &empty));
+        let other = serde_json::json!({"path": "b.txt", "content": "new"});
+        fs::write(root.join("b.txt"), "").unwrap();
+        assert!(!app.agent_review_current(&other, &empty));
+        fs::write(&file, [0xff]).unwrap();
+        assert!(!app.agent_review_current(&input, &empty));
+        let (_, invalid) = app.agent_preview("write_file", &input);
+        assert!(matches!(invalid, Some(AgentFileReview::Unavailable(_))));
+        assert!(!app.agent_review_current(&input, &invalid.unwrap()));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn review_checks_the_editor_even_when_disk_is_unchanged() {
+        let root = dir("review-buffer");
+        let file = root.join("a.txt");
+        fs::write(&file, "pin\nkeep\n").unwrap();
+        let mut app = App::new_with_root(&root);
+        let snapshot = app.ws.alloc_pane_id();
+        app.panes.insert(
+            snapshot,
+            Box::new(EditDuringReplace {
+                path: file.clone(),
+                first_read: AtomicBool::new(true),
+            }),
+        );
+        let input = serde_json::json!({"path": "a.txt", "old_text": "keep", "new_text": "edit"});
+        let (lines, review) = app.agent_preview("edit_file", &input);
+        assert_eq!(lines[0], "Includes unsaved edits");
+        assert!(!app.agent_review_current(&input, &review.unwrap()));
+        assert_eq!(fs::read_to_string(file).unwrap(), "pin\nkeep\n");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

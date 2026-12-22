@@ -1,4 +1,6 @@
 use super::*;
+mod extended;
+mod feed;
 mod recovery;
 
 fn db() -> Result<Connection> {
@@ -272,5 +274,28 @@ fn edits_during_confirmation_are_not_uploaded() -> Result<()> {
         )?,
         0
     );
+    Ok(())
+}
+
+#[test]
+fn protected_new_task_never_reports_a_clean_sync() -> Result<()> {
+    let db = db()?;
+    new_task(&db)?;
+    db.execute(
+        "INSERT INTO task_timing(task_id,rule) VALUES(2,'daily')",
+        [],
+    )?;
+    for ui in [None, Some(&Consent(true) as &dyn Dialog)] {
+        assert!(run(
+            &db,
+            "list",
+            &mut |r| {
+                assert_eq!(r.method, "GET");
+                Ok((200, json!({"value":[]})))
+            },
+            true,
+            ui
+        )?);
+    }
     Ok(())
 }

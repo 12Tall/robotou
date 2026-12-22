@@ -27,6 +27,13 @@ Both scripts:
 `ROBOTOU_INSTALL_DIR=<folder>` installs elsewhere. `ROBOTOU_NO_MODIFY_PATH=1` leaves PATH,
 startup files and completion alone.
 
+On Linux with glibc, the GNU package supports the desktop and the terminal.
+The installer adds `applications/robotou.desktop` and `icons/hicolor/256x256/apps/robotou.png`
+under `$XDG_DATA_HOME` (default `~/.local/share`). Search for **robotou** in the application menu.
+The launcher uses the full executable path. Run the installer again if you move the binary.
+Set `ROBOTOU_NO_DESKTOP=1` to leave both files untouched. The static musl packages include the
+terminal and SSH server and skip desktop integration. Updates keep the installed libc variant.
+
 Update later with `robotou update`, or **Help › Check for updates…**. That window lists what
 changed before you install.
 
@@ -40,7 +47,7 @@ the newest build is.
 | robotou itself | at most once a day, at start (release builds only) | Only the newest build's name is fetched, and the status line says when a newer one is out. **Help › Check for updates** lists what changed, and installs only when you agree. | `[update] check = false` turns the check off. `auto = true` installs without asking. |
 | A host's robotou server | connecting to a host that has none, or one too old for this robotou | The confirm box asks before anything is uploaded. | — |
 | A host's robotou server | connecting to a host whose server is older than the newest build | The confirm box offers the upgrade, and the folder opens either way. Answering no leaves it alone until robotou restarts. | `[update] server = "ask"` (default), `"always"` (upgrade without asking when the server runs no terminals), or `"never"` |
-| A language server | opening a file whose language has no server on PATH | The box asks: **Install** this one, **Always** (later ones too, without asking), or **Never** (stop asking for this language). | `[lsp] install = "ask"` (default), `"always"` or `"never"`; `[lsp.<language>] install = false` |
+| A language server | discovery of missing servers in a project | **Allow** or **Do not download** saves the project choice. **Later** defers it. Change it with `lsp project`. | `[lsp] install = "ask"` (default), `"always"` or `"never"`; `[lsp.<language>] install = false` |
 
 All of these settings live in **Settings**, or in the `config.toml` in robotou's config folder.
 
@@ -67,9 +74,10 @@ From the [latest stable release](https://github.com/12Tall/robotou/releases/late
 
   | Platform | Archive |
   | --- | --- |
-  | Linux x86_64 | `robotou-x86_64-unknown-linux-gnu.tar.gz` |
-  | Linux x86_64, any distribution | `robotou-x86_64-unknown-linux-musl.tar.gz` |
-  | Linux arm64 | `robotou-aarch64-unknown-linux-musl.tar.gz` |
+  | Linux x86_64 desktop and terminal | `robotou-x86_64-unknown-linux-gnu.tar.gz` |
+  | Linux arm64 desktop and terminal | `robotou-aarch64-unknown-linux-gnu.tar.gz` |
+  | Linux x86_64 static terminal and server | `robotou-x86_64-unknown-linux-musl.tar.gz` |
+  | Linux arm64 static terminal and server | `robotou-aarch64-unknown-linux-musl.tar.gz` |
   | Windows x86_64 | `robotou-x86_64-pc-windows-msvc.zip` |
 
 - `SHA256SUMS`;
@@ -176,6 +184,7 @@ These are the versions robotou installs, so a copy of them behaves the same as r
 | marksman | 2026-02-08 | markdown | a release download (below) |
 | clangd | 23.1.0 | c, cpp | a release download (below) |
 | lua-language-server | 3.19.2 | lua | a release download (below) |
+| PowerShellEditorServices | 4.7.0 | powershell | a release download (below) |
 | jdtls | — | java | not installed by robotou |
 | omnisharp | — | csharp | not installed by robotou |
 | zls | 0.17.0 | zig | a release download (below) |
@@ -207,6 +216,7 @@ The release downloads, by platform (robotou checks each against its SHA-256):
 - **marksman** 2026-02-08: [Linux x86_64](https://github.com/artempyanykh/marksman/releases/download/2026-02-08/marksman-linux-x64) · [Linux arm64](https://github.com/artempyanykh/marksman/releases/download/2026-02-08/marksman-linux-arm64) · [Windows x86_64](https://github.com/artempyanykh/marksman/releases/download/2026-02-08/marksman.exe) · [Windows arm64](https://github.com/artempyanykh/marksman/releases/download/2026-02-08/marksman.exe) · [macOS arm64](https://github.com/artempyanykh/marksman/releases/download/2026-02-08/marksman-macos)
 - **clangd** 23.1.0: [Linux x86_64](https://github.com/clangd/clangd/releases/download/23.1.0/clangd-linux-23.1.0.zip) · [Windows x86_64](https://github.com/clangd/clangd/releases/download/23.1.0/clangd-windows-23.1.0.zip) · [macOS arm64](https://github.com/clangd/clangd/releases/download/23.1.0/clangd-mac-23.1.0.zip)
 - **lua-language-server** 3.19.2: [Linux x86_64](https://github.com/LuaLS/lua-language-server/releases/download/3.19.2/lua-language-server-3.19.2-linux-x64.tar.gz) · [Linux arm64](https://github.com/LuaLS/lua-language-server/releases/download/3.19.2/lua-language-server-3.19.2-linux-arm64.tar.gz) · [Windows x86_64](https://github.com/LuaLS/lua-language-server/releases/download/3.19.2/lua-language-server-3.19.2-win32-x64.zip) · [macOS arm64](https://github.com/LuaLS/lua-language-server/releases/download/3.19.2/lua-language-server-3.19.2-darwin-arm64.tar.gz)
+- **PowerShellEditorServices** 4.7.0: [Linux x86_64](https://github.com/PowerShell/PowerShellEditorServices/releases/download/v4.7.0/PowerShellEditorServices.zip) · [Linux arm64](https://github.com/PowerShell/PowerShellEditorServices/releases/download/v4.7.0/PowerShellEditorServices.zip) · [Windows x86_64](https://github.com/PowerShell/PowerShellEditorServices/releases/download/v4.7.0/PowerShellEditorServices.zip) · [Windows arm64](https://github.com/PowerShell/PowerShellEditorServices/releases/download/v4.7.0/PowerShellEditorServices.zip) · [macOS arm64](https://github.com/PowerShell/PowerShellEditorServices/releases/download/v4.7.0/PowerShellEditorServices.zip)
 - **zls** 0.17.0: [Windows arm64](https://github.com/zigtools/zls/releases/download/0.17.0/zls-aarch64-windows.zip)
 <!-- end generated -->
 

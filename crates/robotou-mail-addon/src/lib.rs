@@ -1,4 +1,4 @@
-//! Bundled Mail add-on: terminal UI, loopback Web UI, and Mail-scoped agent.
+//! Bundled Mail add-on: workspace UI and Mail-scoped agent.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -12,7 +12,6 @@ use robotou_core::Pane;
 
 pub mod agent;
 pub mod tui;
-pub mod web;
 
 #[derive(Default)]
 struct MailLifecycle;
@@ -82,6 +81,16 @@ pub fn register(registry: &mut Registry) -> Result<(), robotou_addon_api::Regist
                 aliases: vec!["mail"],
             }],
             commands: vec![
+                CommandDescriptor {
+                    id: "mail.new",
+                    title: "New email",
+                    args: None,
+                    slash: Some("mail new"),
+                    target: CommandTarget::NewItem {
+                        launcher: mail.clone(),
+                    },
+                    validator: None,
+                },
                 CommandDescriptor {
                     id: "panel.toggle_mail",
                     title: "Open or close the Mail box: accounts, folders and messages",
@@ -172,26 +181,6 @@ pub fn register(registry: &mut Registry) -> Result<(), robotou_addon_api::Regist
                     args: None,
                     slash: None,
                     target: CommandTarget::AllViews,
-                    validator: None,
-                },
-                CommandDescriptor {
-                    id: "mail.web",
-                    title: "Open Web Mail",
-                    args: None,
-                    slash: None,
-                    target: CommandTarget::PanelAction {
-                        launcher: mail.clone(),
-                    },
-                    validator: None,
-                },
-                CommandDescriptor {
-                    id: "mail.web_opened",
-                    title: "Mail opened in web window",
-                    args: None,
-                    slash: None,
-                    target: CommandTarget::NoticeAndClose {
-                        message: "Mail opened in web window",
-                    },
                     validator: None,
                 },
             ],

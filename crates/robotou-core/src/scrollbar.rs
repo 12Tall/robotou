@@ -94,10 +94,14 @@ pub enum ScrollbarPart {
     WorkspacePicker,
     HostPicker,
     PortPicker,
+    QuarkPicker,
+    LspPicker,
+    UsbPicker,
+    DevicePicker,
 }
 
 impl ScrollbarPart {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 35] = [
         Self::Files,
         Self::GitLog,
         Self::GitChanges,
@@ -129,6 +133,10 @@ impl ScrollbarPart {
         Self::WorkspacePicker,
         Self::HostPicker,
         Self::PortPicker,
+        Self::QuarkPicker,
+        Self::LspPicker,
+        Self::UsbPicker,
+        Self::DevicePicker,
     ];
 }
 
@@ -455,7 +463,7 @@ mod tests {
     #[test]
     fn every_scrolling_part_obeys_the_same_fit_input_and_off_rules() {
         set_enabled(true);
-        assert_eq!(ScrollbarPart::ALL.len(), 31);
+        assert_eq!(ScrollbarPart::ALL.len(), 35);
         for part in ScrollbarPart::ALL {
             let area = Rect::new(2, 3, 12, 5);
             assert!(

@@ -1,6 +1,8 @@
-//! Non-modal background detection. Only a typed confirm continuation can turn
-//! a reviewed batch into installs; the scan by itself never starts a server.
+//! Background discovery. Only a confirmed batch or a saved project decision
+//! may queue an installation. Explicit scans stay read-only.
+mod project;
 use super::*;
+use project::{Decision, Project};
 use robotou_lsp::manager::recommend::project_languages;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -11,7 +13,7 @@ struct Target {
     generation: u64,
     installer: (u64, bool),
     root: PathBuf,
-    host: Option<String>,
+    host: Option<(String, String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -26,6 +28,7 @@ enum Intent {
     Scan,
     Review,
     Approved,
+    Project,
 }
 
 struct Pending {
@@ -39,13 +42,14 @@ struct Pending {
 pub(crate) struct Recommendations {
     scanned: Option<(u64, (u64, bool))>,
     pending: Option<Pending>,
+    project: Project,
 }
 
 impl Recommendations {
     /// New user input must not be captured by a late review dialog.
     pub(crate) fn interrupt_review(&mut self) {
         if let Some(pending) = &mut self.pending {
-            if pending.intent == Intent::Review {
+            if matches!(pending.intent, Intent::Review | Intent::Project) {
                 pending.intent = Intent::Scan;
             }
         }
@@ -62,23 +66,31 @@ impl App {
                 .remote
                 .workspace
                 .as_ref()
-                .map(|ws| ws.destination.clone()),
+                .map(|ws| (ws.destination.clone(), ws.key.clone(), ws.root.clone())),
         }
     }
 
     fn scan_project(&mut self, intent: Intent, approved: Option<Batch>) {
         self.recommendations.scanned = Some((self.workspace_generation, self.lsp.install_target()));
+        let target = self.scan_target();
+        if intent == Intent::Background {
+            self.recommendations.project.load(&target);
+        }
         let probe = self
             .lsp
             .recommendation_probe()
             .filter(|_| self.lsp.install_target().1 == self.remote.workspace.is_some());
         let Some(probe) = probe else {
-            if intent != Intent::Background {
+            if intent == Intent::Project {
+                self.show_project_choice(Batch {
+                    target,
+                    languages: Vec::new(),
+                });
+            } else if intent != Intent::Background {
                 self.notify(t!("No project language servers to recommend."));
             }
             return;
         };
-        let target = self.scan_target();
         let (tx, result) = mpsc::channel();
         let files = self.listed_files();
         std::thread::spawn(move || {
@@ -118,6 +130,8 @@ impl App {
 
     fn discard_project_check(&mut self) -> bool {
         self.recommendations.scanned = None;
+        self.recommendations.project.waiting.clear();
+        self.recommendations.project.decision = Decision::Ask;
         if self
             .take_project_check()
             .is_some_and(|p| p.intent == Intent::Approved)
@@ -142,7 +156,7 @@ impl App {
             }
         }
         let Some(pending) = &self.recommendations.pending else {
-            return false;
+            return self.check_waiting_project();
         };
         let result = match pending.result.try_recv() {
             Err(TryRecvError::Empty) => return false,
@@ -172,11 +186,34 @@ impl App {
                 .as_ref()
                 .is_some_and(|probe| probe.eligible(language))
         });
+        if pending.intent == Intent::Project {
+            if matches!(self.mode, crate::modes::Mode::Normal) && self.modal.is_none() {
+                self.show_project_choice(Batch {
+                    target: pending.target,
+                    languages,
+                });
+            }
+            return true;
+        }
+        if pending.intent == Intent::Background && self.project_lsp_enabled() {
+            match self.recommendations.project.decision {
+                Decision::Deny | Decision::Later => return false,
+                Decision::Ask => {
+                    self.recommendations.project.waiting.extend(languages);
+                    return self.check_waiting_project();
+                }
+                Decision::Allow => {}
+            }
+        }
         if languages.is_empty() {
             if pending.intent != Intent::Background {
                 report(self, t!("No project language servers to recommend."));
             }
-        } else if pending.intent == Intent::Approved {
+        } else if pending.intent == Intent::Approved
+            || (pending.intent == Intent::Background
+                && self.project_lsp_enabled()
+                && self.recommendations.project.decision == Decision::Allow)
+        {
             for language in languages {
                 self.lsp.install(language);
             }

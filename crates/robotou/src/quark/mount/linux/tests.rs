@@ -1,0 +1,378 @@
+use super::super::{exchange, Drive, Entry, Error, Result as DriveResult, Source};
+use super::*;
+use std::io::BufReader;
+use std::os::unix::net::UnixStream;
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc,
+};
+use std::time::Instant;
+
+#[derive(Default)]
+struct Fake(AtomicUsize);
+fn entry(name: &str, id: &str, dir: bool) -> Entry {
+    Entry {
+        version: String::new(),
+        name: name.into(),
+        id: id.into(),
+        dir,
+        size: if dir { 0 } else { 6 },
+    }
+}
+fn root() -> Entry {
+    entry("相册", "private_cloud_folder", true)
+}
+impl Drive for Fake {
+    fn browse(&self, id: &str, _: &AtomicBool, _: Instant) -> DriveResult<Vec<Entry>> {
+        assert_eq!(id, "private_cloud_folder");
+        Ok(vec![entry("样例.bin", "private_cloud_id", false)])
+    }
+    fn download(&self, item: &Entry, path: &Path, _: &AtomicBool, _: Instant) -> DriveResult<()> {
+        assert_eq!(item.id, "private_cloud_id");
+        self.0.fetch_add(1, Ordering::SeqCst);
+        fs::write(path.join(&item.name), b"abc\0ef").unwrap();
+        Ok(())
+    }
+}
+
+#[test]
+fn quark_full_duplex_reads_only_requested_ranges_and_reuses_one_client_copy() {
+    let drive = Arc::new(Fake::default());
+    let provider = drive.clone();
+    let (client, mut server) = UnixStream::pair().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (ready, ack) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        exchange(
+            client.try_clone().unwrap(),
+            client,
+            &*provider,
+            root(),
+            &AtomicBool::new(false),
+            false,
+            |_| ready.send(()).unwrap(),
+        )
+    });
+    server.write_all(HELLO).unwrap();
+    let mut reader = BufReader::new(server.try_clone().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(!line.contains("private_cloud"));
+    let nodes = manifest(line.as_bytes()).unwrap();
+    assert_eq!(drive.0.load(Ordering::SeqCst), 0);
+    let (tx, rx) = mpsc::sync_channel(1);
+    let view = View {
+        writable: false,
+        nodes,
+        rx,
+        since: SystemTime::now(),
+    };
+    assert_eq!(view.children(1).collect::<Vec<_>>(), [(2, "样例.bin")]);
+    assert_eq!(view.attr(1).unwrap().perm, 0o500);
+    assert_eq!(view.attr(2).unwrap().perm, 0o400);
+    assert!(OPTIONS.contains(&MountOption::RO) && OPTIONS.contains(&MountOption::NoExec));
+    server.write_all(READY).unwrap();
+    ack.recv_timeout(Duration::from_secs(3)).unwrap();
+    let input = std::thread::spawn(move || {
+        for _ in 0..2 {
+            tx.send(frame(&mut reader).unwrap()).unwrap();
+        }
+    });
+    assert_eq!(view.range(&mut server, 2, 2, 2).unwrap(), b"c\0");
+    assert_eq!(view.range(&mut server, 2, 0, 100).unwrap(), b"abc\0ef");
+    assert!(view.range(&mut server, 2, 6, 1).unwrap().is_empty());
+    assert_eq!(view.range(&mut server, 99, 0, 1), Err(libc::ENOENT));
+    assert_eq!(view.range(&mut server, 1, 0, 1), Err(libc::EISDIR));
+    assert_eq!(view.range(&mut server, 2, -1, 1), Err(libc::EINVAL));
+    input.join().unwrap();
+    assert_eq!(drive.0.load(Ordering::SeqCst), 1);
+    server.shutdown(std::net::Shutdown::Both).unwrap();
+    assert_eq!(worker.join().unwrap(), Err(Error::Mount));
+}
+
+#[test]
+fn quark_mount_rejects_out_of_scope_requests_before_download() {
+    let drive = Fake::default();
+    let stop = AtomicBool::new(false);
+    let (mut source, _) = Source::inventory(&drive, root(), &stop).unwrap();
+    for (ino, offset, size) in [
+        (0u32, 0u64, 2u32),
+        (1, 0, 1),
+        (3, 0, 2),
+        (2, 7, 3),
+        (2, 0, CHUNK + 1),
+    ] {
+        let mut bytes = [0; 16];
+        bytes[..4].copy_from_slice(&ino.to_be_bytes());
+        bytes[4..12].copy_from_slice(&offset.to_be_bytes());
+        bytes[12..].copy_from_slice(&size.to_be_bytes());
+        assert_eq!(source.read(&drive, &stop, bytes), Err(Error::Protocol));
+    }
+    assert_eq!(drive.0.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn quark_mount_point_refuses_data_links_and_busy_directories() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("point");
+    let guard = prepare(home.path(), &path).unwrap();
+    assert!(prepare(home.path(), &path).is_err());
+    drop(guard);
+    let link = home.path().join("link");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    assert!(prepare(home.path(), &link).is_err());
+    fs::write(path.join("keep"), "ok").unwrap();
+    assert!(prepare(home.path(), &path).is_err());
+    assert_eq!(fs::read(path.join("keep")).unwrap(), b"ok");
+}
+
+#[test]
+fn quark_manifest_and_response_lengths_are_bounded_and_eof_releases_reads() {
+    let row = r#"[{"parent":1,"dir":true,"name":"root","size":0},{"parent":1,"dir":false,"name":"ok","size":1}]"#;
+    assert!(manifest(row.as_bytes()).is_err());
+    let valid = format!("{row}\n");
+    for invalid_line in [
+        valid.replace("ok", ".."),
+        valid.replace("1,\"dir\":false", "2,\"dir\":false"),
+        valid.replace("ok", "a/b"),
+    ] {
+        assert!(manifest(invalid_line.as_bytes()).is_err());
+    }
+    assert!(frame(&mut &(CHUNK + 1).to_be_bytes()[..]).is_err());
+    assert!(frame(&mut &[0, 0, 0, 3, 1][..]).is_err());
+    let (tx, rx) = mpsc::channel();
+    drop(tx);
+    let view = View {
+        writable: false,
+        nodes: manifest(valid.as_bytes()).unwrap(),
+        rx,
+        since: SystemTime::now(),
+    };
+    assert_eq!(view.range(&mut Vec::new(), 2, 0, 1), Err(libc::EIO));
+}
+
+#[test]
+#[ignore = "requires the built robotou, a loopback sshd and /dev/fuse"]
+fn quark_real_ssh_mount_lazily_reads_then_detaches_when_cancelled() {
+    use std::process::Stdio;
+    crate::remote_tests::with_quark_ssh_fixture(|ssh, home| {
+        let mut child = super::super::ssh_command(&ssh, "outage-host", false)
+            .unwrap()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let point = home.join("Robotou-Quark");
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = stop.clone();
+        let provider = Arc::new(Fake::default());
+        let drive = provider.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = super::super::serve(&mut child, &*drive, root(), &cancel, false, |_| {
+                tx.send(()).unwrap()
+            });
+            let status = child.wait().unwrap();
+            (result, status)
+        });
+        rx.recv_timeout(Duration::from_secs(12)).unwrap();
+        assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+        let path = point.join("样例.bin");
+        assert_eq!(fs::read(&path).unwrap(), b"abc\0ef");
+        assert!(fs::write(&path, "deny").is_err());
+        assert_eq!(provider.0.load(Ordering::SeqCst), 1);
+        stop.store(true, Ordering::Release);
+        let (result, status) = worker.join().unwrap();
+        assert_eq!(result, Err(Error::Interrupted));
+        assert!(status.success());
+        assert!(fs::read_dir(&point).unwrap().next().is_none());
+    });
+}
+
+fn exercise_writable_mount(mut cmd: std::process::Command, home: &Path) {
+    use super::super::store::tests as cloud;
+    use std::io::{Seek, SeekFrom};
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let point = home.join("Robotou-Quark");
+    let stop = Arc::new(AtomicBool::new(false));
+    let cancel = stop.clone();
+    let provider = Arc::new(cloud::Memory::with_root());
+    let drive = provider.clone();
+    let (tx, rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let result = super::super::serve(&mut child, &*drive, cloud::root(), &cancel, true, |_| {
+            tx.send(()).unwrap()
+        });
+        let status = child.wait().unwrap();
+        (result, status)
+    });
+    rx.recv_timeout(Duration::from_secs(12)).unwrap();
+    let existing = point.join("data");
+    let mut file = File::options().write(true).open(&existing).unwrap();
+    file.seek(SeekFrom::Start(1)).unwrap();
+    file.write_all(b"X").unwrap();
+    assert_eq!(fs::read(&existing).unwrap(), b"aXc");
+    assert_eq!(provider.bytes("data").unwrap(), b"abc");
+    file.sync_all().unwrap();
+    drop(file);
+    assert_eq!(provider.bytes("data").unwrap(), b"aXc");
+    assert!(provider.archived(b"abc"));
+    fs::write(&existing, b"version2").unwrap();
+    assert_eq!(fs::read(&existing).unwrap(), b"version2");
+    assert_eq!(provider.bytes("data").unwrap(), b"version2");
+    assert!(provider.archived(b"aXc"));
+    // Exercise both actual robotou save paths, including the server's sibling temp file.
+    robotou_core::workspace_fs::write_local(&existing, b"workspace save", true).unwrap();
+    assert_eq!(provider.bytes("data").unwrap(), b"workspace save");
+    assert!(provider.archived(b"version2"));
+    {
+        use robotou_server::{files::Upload, proto::WriteBase};
+        let mut upload = Upload::start(existing.to_str().unwrap(), WriteBase::Any).unwrap();
+        upload.write(b"server save").unwrap();
+        upload.commit().unwrap();
+    }
+    assert_eq!(fs::read(&existing).unwrap(), b"server save");
+    assert!(provider.archived(b"workspace save"));
+    assert_eq!(fs::read_dir(&point).unwrap().count(), 1);
+    let upper = point.join("DATA");
+    fs::rename(&existing, &upper).unwrap();
+    assert!(!existing.exists());
+    assert_eq!(fs::read(&upper).unwrap(), b"server save");
+    assert_eq!(provider.bytes("DATA").unwrap(), b"server save");
+    let existing = upper;
+    let named = point.join("改名后.txt");
+    fs::rename(&existing, &named).unwrap();
+    assert!(!existing.exists());
+    assert_eq!(fs::read(&named).unwrap(), b"server save");
+    fs::write(&named, b"after rename").unwrap();
+    assert_eq!(provider.bytes("改名后.txt").unwrap(), b"after rename");
+    fs::remove_file(&named).unwrap();
+    assert!(provider.archived(b"after rename"));
+    assert!(!existing.exists());
+    let folder = point.join("new");
+    fs::create_dir(&folder).unwrap();
+    let file = folder.join("测试.txt");
+    fs::write(&file, b"new file").unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"new file");
+    let upper = point.join("NEW");
+    fs::rename(&folder, &upper).unwrap();
+    assert!(!folder.exists());
+    assert_eq!(fs::read(upper.join("测试.txt")).unwrap(), b"new file");
+    let folder = upper;
+    let renamed = point.join("改名后的目录");
+    fs::create_dir(&renamed).unwrap();
+    assert_eq!(
+        fs::rename(&renamed, &folder).unwrap_err().raw_os_error(),
+        Some(libc::ENOTEMPTY)
+    );
+    assert!(fs::rename(folder.join("测试.txt"), &renamed).is_err());
+    assert!(fs::rename(&renamed, folder.join("测试.txt")).is_err());
+    fs::rename(&folder, &renamed).unwrap();
+    assert!(!folder.exists());
+    let folder = renamed;
+    let file = folder.join("测试.txt");
+    assert_eq!(fs::read(&file).unwrap(), b"new file");
+    assert!(fs::rename(&file, folder.join("Robotou-Recovery")).is_err());
+    assert!(fs::remove_dir(&folder).is_err());
+    let target = point.join("收件箱");
+    fs::create_dir(&target).unwrap();
+    let incoming = target.join("测试.txt");
+    fs::write(&incoming, b"old target").unwrap();
+    fs::rename(&file, &incoming).unwrap();
+    assert!(!file.exists());
+    assert!(provider.archived(b"old target"));
+    assert_eq!(fs::read(&incoming).unwrap(), b"new file");
+    let moved = folder.join("改名并移动.txt");
+    fs::rename(&incoming, &moved).unwrap();
+    assert!(!incoming.exists());
+    assert_eq!(fs::read(&moved).unwrap(), b"new file");
+    let nested = target.join("嵌套");
+    fs::create_dir(&nested).unwrap();
+    fs::rename(&folder, &nested).unwrap();
+    assert!(!folder.exists());
+    let moved = nested.join("改名并移动.txt");
+    fs::write(&moved, b"after move").unwrap();
+    assert_eq!(fs::read(&moved).unwrap(), b"after move");
+    assert!(provider.archived(b"new file"));
+    assert!(fs::rename(&target, nested.join("cycle")).is_err());
+    fs::remove_file(&moved).unwrap();
+    assert!(provider.archived(b"after move"));
+    fs::remove_dir(&nested).unwrap();
+    fs::remove_dir(&target).unwrap();
+    let kept = point.join("kept");
+    fs::create_dir(&kept).unwrap();
+    fs::write(kept.join("note.md"), b"kept contents").unwrap();
+    fs::remove_file(kept.join("note.md")).unwrap();
+    fs::rename(&kept, point.join("renamed")).unwrap();
+    stop.store(true, Ordering::Release);
+    let (result, status) = worker.join().unwrap();
+    assert_eq!(result, Err(Error::Interrupted));
+    assert!(status.success());
+    assert!(fs::read_dir(point).unwrap().next().is_none());
+
+    // Restore the file deleted via FUSE after the local or SSH helper has detached.
+    use super::super::recovery;
+    let stop = AtomicBool::new(false);
+    let path = vec![(cloud::root().id, cloud::root().name)];
+    let page = recovery::history(&*provider, &stop, &path, "").unwrap();
+    let note = page
+        .items
+        .iter()
+        .find(|b| b.item.name == "note.md")
+        .unwrap();
+    let original = recovery::original(&*provider, &stop, &path, note.clone())
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.folder.last().unwrap().1, "renamed");
+    let restored =
+        recovery::restore(&*provider, &stop, &original.folder, &original.backup).unwrap();
+    let check = tempfile::tempdir().unwrap();
+    provider
+        .download(&restored, check.path(), &stop, Instant::now())
+        .unwrap();
+    assert_eq!(
+        fs::read(check.path().join("note.md")).unwrap(),
+        b"kept contents"
+    );
+    let backup = page
+        .items
+        .iter()
+        .find(|b| b.item.name == "改名并移动.txt")
+        .unwrap();
+    // Its parents were removed after deletion. Never recreate them automatically.
+    assert!(recovery::original(&*provider, &stop, &path, backup.clone())
+        .unwrap()
+        .is_none());
+    recovery::restore(&*provider, &stop, &path, backup).unwrap();
+    assert_eq!(provider.bytes("改名并移动.txt").unwrap(), b"after move");
+    assert!(provider.archived(b"new file"));
+}
+
+#[test]
+#[ignore = "requires the built robotou and Linux /dev/fuse"]
+fn quark_real_writable_local_mount() {
+    let home = tempfile::tempdir().unwrap();
+    let mut cmd = std::process::Command::new(std::env::var_os("ROBOTOU_TEST_EXE").unwrap());
+    cmd.arg("__quark_mount_rw_v2")
+        .env("HOME", home.path())
+        .current_dir(home.path());
+    exercise_writable_mount(cmd, home.path());
+}
+
+#[test]
+#[ignore = "requires a loopback sshd, the built robotou and Linux /dev/fuse"]
+fn quark_real_writable_ssh_mount() {
+    crate::remote_tests::with_quark_ssh_fixture(|ssh, home| {
+        exercise_writable_mount(
+            super::super::ssh_command(&ssh, "outage-host", true).unwrap(),
+            home,
+        );
+    });
+}

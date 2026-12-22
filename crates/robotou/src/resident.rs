@@ -25,6 +25,9 @@ use crate::desk::Desk;
 use crate::run::{self, Step};
 use crate::{live_ipc as ipc, term_setup, ui, Parsed};
 
+mod images;
+pub(crate) mod popout;
+
 // The reserved folder prefix keeps this endpoint disjoint from named editing peers.
 const ENDPOINT: &str = "folder-resident-display-v1";
 pub(crate) const WORKER: &str = "--internal-resident-owner";
@@ -52,6 +55,8 @@ enum Reply {
         attached: bool,
         sessions: usize,
         pid: u32,
+        #[serde(default)]
+        pixels: bool,
     },
     Refused(String),
 }
@@ -59,6 +64,7 @@ enum Reply {
 #[derive(Serialize, Deserialize)]
 enum Frame {
     Paint(String),
+    Image(images::Part),
     Detached,
     Closed,
 }
@@ -91,7 +97,7 @@ pub(crate) fn launch(args: &[String]) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    let result = display(&mut client);
+    let result = display(&mut client, true);
     // A detached owner must outlive this client. Never kill it on transport loss.
     let _ = child.try_wait();
     result
@@ -128,7 +134,7 @@ pub(crate) fn launch(args: &[String]) -> Result<()> {
         .spawn()?;
     let mut client = ipc::accept_child(&listener, &mut child)?;
     drop(listener);
-    display(&mut client)
+    display(&mut client, true)
 }
 
 pub(crate) fn worker(args: &[String]) -> Result<()> {
@@ -182,21 +188,22 @@ pub(crate) fn connect(attach: bool) -> Result<()> {
     }
     let mut stream =
         ipc::connect(&profile()?, ENDPOINT).context("no resident workspace for this profile")?;
-    ipc::send(
-        &mut stream,
-        &if attach { Hello::Attach } else { Hello::Status },
-    )?;
-    if attach {
-        return display(&mut stream);
-    }
+    ipc::send(&mut stream, &Hello::Status)?;
     let Reply::Status {
         attached,
         sessions,
         pid,
+        pixels,
     } = ipc::recv(&mut stream)?
     else {
         bail!("invalid resident status");
     };
+    if attach {
+        drop(stream);
+        let mut stream = ipc::connect(&profile()?, ENDPOINT)?;
+        ipc::send(&mut stream, &Hello::Attach)?;
+        return display(&mut stream, pixels);
+    }
     println!(
         "robotou: {} · {sessions} session(s) · pid {pid}",
         if attached { "attached" } else { "detached" }
@@ -204,7 +211,7 @@ pub(crate) fn connect(attach: bool) -> Result<()> {
     Ok(())
 }
 
-fn display(stream: &mut ipc::Stream) -> Result<()> {
+fn display(stream: &mut ipc::Stream, pixels: bool) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     match ipc::recv(stream)? {
         Reply::Ready => {}
@@ -217,22 +224,35 @@ fn display(stream: &mut ipc::Stream) -> Result<()> {
         let (w, h) = terminal::size()?;
         // The first response is always a full paint. Do not read any user input first.
         let mut event = Some(Event::Resize(w, h));
+        let mut incoming = images::Incoming::default();
+        let mut caps = crate::preview::inline::graphics::Display::default();
         loop {
-            ipc::send(stream, &event)?;
+            if pixels {
+                if matches!(event, Some(Event::Resize(..) | Event::FocusGained)) {
+                    caps = crate::preview::inline::graphics::Display::detect();
+                }
+                ipc::send(stream, &images::Input::Pixels { caps, event })?;
+            } else {
+                ipc::send(stream, &event)?;
+            }
+            let mut more = false;
             match ipc::recv(stream).context(
                 "display disconnected; check robotou --resident-status before reconnecting",
             )? {
-                Frame::Paint(text) => {
-                    if !text.is_empty() {
-                        let mut out = io::stdout().lock();
-                        out.write_all(text.as_bytes())?;
-                        out.flush()?;
-                    }
+                Frame::Paint(text) => incoming.text(&mut io::stdout().lock(), &text)?,
+                Frame::Image(part) => {
+                    more = incoming.image(&mut io::stdout().lock(), part, caps)?
                 }
                 Frame::Closed => break false,
                 Frame::Detached => break true,
             }
-            event = run::input()?;
+            event = if more {
+                crossterm::event::poll(Duration::ZERO)?
+                    .then(crossterm::event::read)
+                    .transpose()?
+            } else {
+                run::input()?
+            };
         }
     };
     if detached {
@@ -260,6 +280,7 @@ impl Owner {
                 attached,
                 sessions: app.desk.tabs.len(),
                 pid: std::process::id(),
+                pixels: true,
             },
             Hello::Attach if attached => {
                 Reply::Refused("resident workspace already has a display".into())
@@ -304,8 +325,11 @@ impl Owner {
         ipc::send(stream, &Reply::Ready)?;
         let mut screen = None;
         let mut area = Rect::default();
+        let mut outgoing = images::Outgoing::default();
         loop {
-            let input: Option<Event> = ipc::recv(stream)?;
+            let (caps, input) = ipc::recv::<images::Input>(stream)?.split();
+            let remeasure = app.image_display != caps;
+            app.image_display = caps;
             if let Some(Event::Resize(w, h)) = input {
                 area = viewport(w, h)?;
                 screen = None;
@@ -324,7 +348,8 @@ impl Owner {
                 return Ok(End::Detached);
             }
             let _ = self.accept(app, true);
-            let text = if changed || screen.is_none() {
+            app.image_display = caps;
+            let text = if remeasure || changed || screen.is_none() {
                 let display = match &mut screen {
                     Some(display) => display,
                     None => screen.insert(Display::new(area)?),
@@ -333,7 +358,8 @@ impl Owner {
             } else {
                 String::new()
             };
-            ipc::send(stream, &Frame::Paint(text))?;
+            let frame = outgoing.frame(text, app.image_paint(area.width, area.height))?;
+            ipc::send(stream, &frame)?;
         }
     }
 }

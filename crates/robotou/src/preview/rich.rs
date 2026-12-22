@@ -1,0 +1,999 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Style};
+use robotou_core::{t, Ctx, Handled, Pane, PaneKind};
+
+use super::{hosts::ReadFile, FILE_LIMIT};
+
+const MAX_PIXELS: usize = 16_000_000;
+const MAX_HEADER: u64 = 8192;
+const SMALL_PAGE: usize = 4 * 1024 * 1024;
+const WARM_TAB: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Html,
+    Pdf,
+}
+
+impl Kind {
+    fn for_path(path: &Path) -> Result<Self, String> {
+        match path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "html" | "htm" | "xhtml" => Ok(Self::Html),
+            "pdf" => Ok(Self::Pdf),
+            _ => Err(t!("Choose an HTML, PDF, PNG, JPEG or GIF file.")),
+        }
+    }
+
+    fn argument(self) -> &'static str {
+        match self {
+            Self::Html => "html",
+            Self::Pdf => "pdf",
+        }
+    }
+}
+
+struct Picture {
+    width: u32,
+    height: u32,
+    pages: usize,
+    rgba: Arc<Vec<u8>>,
+}
+
+struct Snapshot {
+    request: (u32, u32, usize),
+    rx: Receiver<Result<Picture, String>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Snapshot {
+    fn start(kind: Kind, data: Arc<[u8]>, request: (u32, u32, usize)) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            // Coalesce intermediate geometry updates during a window drag.
+            std::thread::sleep(Duration::from_millis(150));
+            if stopped.load(Ordering::Acquire) {
+                return;
+            }
+            let result = rasterize(kind, data, request, &stopped);
+            let _ = tx.send(result);
+        });
+        Self {
+            request,
+            rx,
+            cancel,
+        }
+    }
+
+    fn stop(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+// Areas are relative to the pane like mouse events, even in a split layout.
+struct Button {
+    columns: std::ops::Range<u16>,
+    key: KeyCode,
+}
+
+pub(super) struct RichPane {
+    title: String,
+    path: Option<PathBuf>,
+    kind: Kind,
+    load: Option<Receiver<Result<Vec<u8>, String>>>,
+    data: Option<Arc<[u8]>>,
+    snapshot: Option<Snapshot>,
+    picture: Option<Picture>,
+    rendered_request: Option<(u32, u32, usize)>,
+    buttons: Vec<Button>,
+    page_count: usize,
+    error: Option<String>,
+    page: usize,
+    scroll: u32,
+    visible_pixels: u32,
+    mail_generation: Option<u64>,
+    hidden_since: Option<Instant>,
+}
+
+impl RichPane {
+    fn loading(title: String, path: PathBuf, kind: Kind, read: ReadFile) -> Self {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = read(FILE_LIMIT).map_err(|error| match error.kind() {
+                std::io::ErrorKind::FileTooLarge => t!("Rich preview is limited to 16 MiB."),
+                _ => t!("Cannot read this file for rich preview."),
+            });
+            let _ = tx.send(result);
+        });
+        Self {
+            title,
+            path: Some(path),
+            kind,
+            load: Some(rx),
+            data: None,
+            snapshot: None,
+            picture: None,
+            rendered_request: None,
+            buttons: Vec::new(),
+            page_count: 0,
+            error: None,
+            page: 1,
+            scroll: 0,
+            visible_pixels: 1,
+            mail_generation: None,
+            hidden_since: None,
+        }
+    }
+
+    fn html(title: String, html: String) -> Self {
+        let mut pane = Self {
+            title,
+            path: None,
+            kind: Kind::Html,
+            load: None,
+            data: None,
+            snapshot: None,
+            picture: None,
+            rendered_request: None,
+            buttons: Vec::new(),
+            page_count: 0,
+            error: None,
+            page: 1,
+            scroll: 0,
+            visible_pixels: 1,
+            mail_generation: None,
+            hidden_since: None,
+        };
+        if html.len() as u64 > FILE_LIMIT {
+            pane.error = Some(t!("Rich preview is limited to 16 MiB."));
+        } else {
+            pane.data = Some(Arc::from(html.into_bytes()));
+        }
+        pane
+    }
+
+    fn check_lock(&mut self) -> bool {
+        if self
+            .mail_generation
+            .is_some_and(|g| !robotou_vault::Keyring::shared().is_generation_unlocked(g))
+        {
+            self.invalidate();
+            self.mail_generation = None;
+            self.data = None;
+            self.error = Some(t!("Mail preview locked. Reopen the message."));
+            return true;
+        }
+        false
+    }
+    fn request(&mut self, width: u32, height: u32) {
+        if self.error.is_some() {
+            return;
+        }
+        // PDF rasterization depends only on width. Resizing the terminal dock
+        // changes the visible rows without invalidating the page.
+        let height = if self.kind == Kind::Pdf {
+            64
+        } else {
+            height.clamp(64, 4096)
+        };
+        let request = (width.clamp(64, 4096), height, self.page);
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.request == request)
+            || self.rendered_request == Some(request)
+        {
+            return;
+        }
+        let Some(data) = self.data.as_ref().map(Arc::clone) else {
+            return;
+        };
+        if let Some(snapshot) = self.snapshot.take() {
+            snapshot.stop();
+        }
+        self.picture = None;
+        self.rendered_request = None;
+        self.error = None;
+        self.snapshot = Some(Snapshot::start(self.kind, data, request));
+    }
+
+    fn discard_pixels(&mut self) {
+        if let Some(snapshot) = self.snapshot.take() {
+            snapshot.stop();
+        }
+        self.picture = None;
+        self.buttons.clear();
+        self.rendered_request = None;
+    }
+
+    fn invalidate(&mut self) {
+        self.discard_pixels();
+        self.error = None;
+        self.scroll = 0;
+    }
+
+    fn max_scroll(&self) -> u32 {
+        self.picture.as_ref().map_or(0, |picture| {
+            picture.height.saturating_sub(self.visible_pixels)
+        })
+    }
+
+    fn scroll_by(&mut self, pixels: i64) {
+        self.scroll = (i64::from(self.scroll).saturating_add(pixels))
+            .clamp(0, i64::from(self.max_scroll())) as u32;
+    }
+
+    fn controls(&mut self, area: Rect, buf: &mut Buffer) {
+        use unicode_width::UnicodeWidthStr;
+        self.buttons.clear();
+        let compact = area.width < 58;
+        let ready = self.picture.is_some();
+        let max_scroll = self.max_scroll();
+        let mut x = 0;
+        let mut add = |label: String, key: Option<KeyCode>, enabled: bool| {
+            let len = label.width() as u16;
+            if x + len > area.width {
+                return;
+            }
+            let mut style = Style::default().fg(Color::Gray);
+            if let Some(key) = key {
+                style = if enabled {
+                    Style::default()
+                        .bg(Color::Rgb(32, 53, 72))
+                        .fg(Color::LightCyan)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                if enabled {
+                    self.buttons.push(Button {
+                        columns: x..x + len,
+                        key,
+                    });
+                }
+            }
+            buf.set_string(area.x + x, area.y, label, style);
+            x += len + 1;
+        };
+        if self.kind == Kind::Pdf {
+            let pages = if self.page_count == 0 {
+                "…".into()
+            } else {
+                self.page_count.to_string()
+            };
+            add(
+                if compact {
+                    " ← ".into()
+                } else {
+                    format!(" ← {} ", t!("Previous page"))
+                },
+                Some(KeyCode::Left),
+                ready && self.page > 1,
+            );
+            add(format!("{}/{}", self.page, pages), None, true);
+            add(
+                if compact {
+                    " → ".into()
+                } else {
+                    format!(" {} → ", t!("Next page"))
+                },
+                Some(KeyCode::Right),
+                ready && self.page < self.page_count,
+            );
+        }
+        add(
+            if compact {
+                " F5 ".into()
+            } else {
+                format!(" F5 {} ", t!("Render again"))
+            },
+            Some(KeyCode::F(5)),
+            self.data.is_some() && self.snapshot.is_none(),
+        );
+        if max_scroll > 0 {
+            add(" ↑ ".into(), Some(KeyCode::PageUp), self.scroll > 0);
+            add(
+                " ↓ ".into(),
+                Some(KeyCode::PageDown),
+                self.scroll < max_scroll,
+            );
+        }
+    }
+
+    fn turn(&mut self, delta: isize) {
+        let pages = self.picture.as_ref().map_or(0, |picture| picture.pages);
+        if self.kind != Kind::Pdf || pages == 0 {
+            return;
+        }
+        let page = (self.page as isize + delta).clamp(1, pages as isize) as usize;
+        if page != self.page {
+            self.page = page;
+            self.invalidate();
+        }
+    }
+}
+
+#[cfg(feature = "mail")]
+pub(crate) fn mail_body(
+    html: String,
+    generation: u64,
+) -> Box<dyn robotou_core::graphics::HtmlBody> {
+    // A fixed-width newsletter should reflow inside a split mail reader.
+    let mut html = html;
+    html.push_str("<style>body{overflow-wrap:anywhere} img,table,pre{max-width:100%!important} img{height:auto!important} pre{white-space:pre-wrap}</style>");
+    let mut pane = RichPane::html(String::new(), html);
+    pane.mail_generation = Some(generation);
+    Box::new(pane)
+}
+
+#[cfg(feature = "mail")]
+impl robotou_core::graphics::HtmlBody for RichPane {
+    fn tick(&mut self) -> bool {
+        Pane::tick(self)
+    }
+
+    fn paint(&mut self, area: Rect, first: usize) -> robotou_core::graphics::HtmlFrame {
+        use robotou_core::graphics::HtmlFrame;
+        let Some((cw, ch)) = robotou_core::graphics::cell_size() else {
+            return HtmlFrame::Failed;
+        };
+        if self.check_lock() || self.error.is_some() {
+            return HtmlFrame::Failed;
+        }
+        let width = u32::from(area.width) * u32::from(cw);
+        let height = u32::from(area.height) * u32::from(ch);
+        self.request(width, height);
+        let Some(pic) = &self.picture else {
+            return HtmlFrame::Loading;
+        };
+        let pos = robotou_core::ScrollPosition::new(pic.height as usize, height as usize, first);
+        robotou_core::graphics::raster(
+            area,
+            pic.width,
+            pic.height,
+            robotou_core::graphics::Raster::MailBody {
+                rgba: Arc::clone(&pic.rgba),
+                top: pos.first as u32,
+            },
+        );
+        HtmlFrame::Ready(pos)
+    }
+}
+
+impl Drop for RichPane {
+    fn drop(&mut self) {
+        if let Some(snapshot) = &self.snapshot {
+            snapshot.stop();
+        }
+    }
+}
+
+impl Pane for RichPane {
+    fn kind(&self) -> PaneKind {
+        PaneKind::Preview
+    }
+
+    fn title(&self) -> String {
+        format!("{} · {}", self.title, t!("rich preview"))
+    }
+
+    fn render(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        _focused: bool,
+        _scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
+    ) {
+        self.buttons.clear();
+        if area.is_empty() {
+            return;
+        }
+        self.check_lock();
+        let Some((cell_width, cell_height)) = robotou_core::graphics::cell_size() else {
+            buf.set_stringn(
+                area.x,
+                area.y,
+                t!("Rich preview is available in the GUI window."),
+                usize::from(area.width),
+                Style::default().fg(Color::Yellow),
+            );
+            return;
+        };
+        let body = Rect::new(
+            area.x,
+            area.y + 1,
+            area.width,
+            area.height.saturating_sub(1),
+        );
+        if body.is_empty() {
+            return;
+        }
+        let width = u32::from(area.width) * u32::from(cell_width);
+        let height = u32::from(body.height) * u32::from(cell_height);
+        self.visible_pixels = height.max(1);
+        self.hidden_since = None;
+        self.request(width, height);
+        if self.picture.is_some() {
+            self.scroll = self.scroll.min(self.max_scroll());
+        }
+        self.controls(area, buf);
+        let area = body;
+        if let Some(error) = &self.error {
+            buf.set_stringn(
+                area.x,
+                area.y,
+                error,
+                usize::from(area.width),
+                Style::default().fg(Color::Red),
+            );
+            return;
+        }
+        let Some(picture) = &self.picture else {
+            buf.set_stringn(
+                area.x,
+                area.y,
+                t!("Rendering rich preview…"),
+                usize::from(area.width),
+                Style::default(),
+            );
+            return;
+        };
+        robotou_core::graphics::raster(
+            area,
+            picture.width,
+            picture.height,
+            robotou_core::graphics::Raster::Page {
+                rgba: Arc::clone(&picture.rgba),
+                top: self.scroll,
+            },
+        );
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, _ctx: &mut Ctx) -> Handled {
+        let line = robotou_core::graphics::cell_size().map_or(24, |(_, height)| u32::from(height));
+        match key.code {
+            KeyCode::Up => self.scroll_by(-i64::from(line)),
+            KeyCode::Down => self.scroll_by(i64::from(line)),
+            KeyCode::Home => self.scroll_by(-i64::MAX),
+            KeyCode::End => self.scroll_by(i64::MAX),
+            KeyCode::PageUp if self.scroll == 0 && self.kind == Kind::Pdf => self.turn(-1),
+            KeyCode::PageDown if self.scroll == self.max_scroll() && self.kind == Kind::Pdf => {
+                self.turn(1)
+            }
+            KeyCode::PageUp => self.scroll_by(-i64::from(
+                self.visible_pixels.saturating_sub(line).max(line),
+            )),
+            KeyCode::PageDown => self.scroll_by(i64::from(
+                self.visible_pixels.saturating_sub(line).max(line),
+            )),
+            KeyCode::Left | KeyCode::Char('[') => self.turn(-1),
+            KeyCode::Right | KeyCode::Char(']') => self.turn(1),
+            KeyCode::F(5) if self.data.is_some() && self.snapshot.is_none() => self.invalidate(),
+            _ => return Handled::No,
+        }
+        Handled::Yes
+    }
+
+    fn handle_mouse(&mut self, event: MouseEvent, ctx: &mut Ctx) -> Handled {
+        let line = robotou_core::graphics::cell_size().map_or(24, |(_, height)| u32::from(height));
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left) if event.row == 0 => {
+                if let Some(key) = self
+                    .buttons
+                    .iter()
+                    .find(|b| b.columns.contains(&event.column))
+                    .map(|b| b.key)
+                {
+                    return self.handle_key(key.into(), ctx);
+                }
+            }
+            MouseEventKind::ScrollUp => self.scroll_by(-i64::from(line * 3)),
+            MouseEventKind::ScrollDown => self.scroll_by(i64::from(line * 3)),
+            _ => return Handled::No,
+        }
+        Handled::Yes
+    }
+
+    fn set_preview_visible(&mut self, visible: bool) {
+        if visible {
+            self.hidden_since = None;
+            return;
+        }
+        // Keep small finished pages warm for rapid tab switches. Never start
+        // or finish a renderer in the background just to populate the cache.
+        if let Some(picture) = &self.picture {
+            let since = self.hidden_since.get_or_insert_with(Instant::now);
+            if picture.rgba.len() <= SMALL_PAGE && since.elapsed() < WARM_TAB {
+                return;
+            }
+        }
+        self.discard_pixels();
+    }
+
+    fn tick(&mut self) -> bool {
+        if self.check_lock() {
+            return true;
+        }
+        let mut changed = false;
+        let loaded = self.load.as_ref().map(Receiver::try_recv);
+        match loaded {
+            Some(Ok(Ok(data))) => {
+                self.data = Some(Arc::from(data));
+                self.load = None;
+                changed = true;
+            }
+            Some(Ok(Err(error))) => {
+                self.error = Some(error);
+                self.load = None;
+                changed = true;
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.error = Some(t!("Cannot read this file for rich preview."));
+                self.load = None;
+                changed = true;
+            }
+            Some(Err(TryRecvError::Empty)) => {}
+            None => {}
+        }
+        let rendered = self
+            .snapshot
+            .as_ref()
+            .map(|snapshot| (snapshot.request, snapshot.rx.try_recv()));
+        match rendered {
+            Some((request, Ok(Ok(picture)))) => {
+                self.page_count = picture.pages;
+                self.picture = Some(picture);
+                self.rendered_request = Some(request);
+                self.snapshot = None;
+                self.scroll = self.scroll.min(self.max_scroll());
+                changed = true;
+            }
+            Some((request, Ok(Err(error)))) => {
+                self.error = Some(error);
+                self.rendered_request = Some(request);
+                self.snapshot = None;
+                changed = true;
+            }
+            Some((request, Err(TryRecvError::Disconnected))) => {
+                self.error = Some(t!("Rich preview renderer stopped."));
+                self.rendered_request = Some(request);
+                self.snapshot = None;
+                changed = true;
+            }
+            Some((_, Err(TryRecvError::Empty))) => {}
+            None => {}
+        }
+        changed
+    }
+
+    fn hints(&self) -> Vec<(String, String)> {
+        let mut hints = vec![
+            ("↑/↓".into(), t!("Scroll document")),
+            ("F5".into(), t!("Render again")),
+        ];
+        if self.kind == Kind::Pdf {
+            hints.insert(0, ("←/→".into(), t!("Change page")));
+        }
+        hints
+    }
+
+    fn status(&self) -> Option<String> {
+        if self.kind == Kind::Pdf {
+            let pages = self.page_count;
+            Some(format!(
+                "{} {}/{} · {}",
+                t!("page"),
+                self.page,
+                pages.max(self.page),
+                t!("←/→ change page · ↑/↓ scroll · F5 reload")
+            ))
+        } else {
+            Some(t!("read only · ↑/↓ scroll · F5 reload"))
+        }
+    }
+
+    fn open_file_paths(&self) -> Vec<PathBuf> {
+        self.path.iter().cloned().collect()
+    }
+
+    fn active_file_operations(&self) -> Vec<PathBuf> {
+        if self.load.is_some() {
+            self.open_file_paths()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn prepare_close(&mut self) {
+        if let Some(snapshot) = self.snapshot.take() {
+            snapshot.stop();
+        }
+    }
+}
+
+fn python() -> Command {
+    #[cfg(target_os = "linux")]
+    let command = "/usr/bin/python3";
+    #[cfg(windows)]
+    let command = "python.exe";
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let command = "python3";
+    let command = std::env::var_os("ROBOTOU_PREVIEW_PYTHON")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| command.into());
+    let mut child = Command::new(command);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        child.creation_flags(0x08000000);
+    }
+    child.args(["-I", "-u", "-c", include_str!("rich.py")]);
+    child
+}
+
+fn rasterize(
+    kind: Kind,
+    data: Arc<[u8]>,
+    request: (u32, u32, usize),
+    cancel: &AtomicBool,
+) -> Result<Picture, String> {
+    let mut child = python()
+        .args([
+            kind.argument(),
+            &request.0.to_string(),
+            &request.1.to_string(),
+            &request.2.to_string(),
+        ])
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| t!("Rich preview needs Python 3 and a desktop renderer."))?;
+    let mut stdin = child.stdin.take().unwrap();
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        let _ = stdin.write_all(&data);
+    });
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read_picture(stdout));
+    });
+    loop {
+        if cancel.load(Ordering::Acquire) || started.elapsed() > Duration::from_secs(35) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(t!("Rich preview stopped."));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let output = rx
+                    .recv_timeout(Duration::from_secs(1))
+                    .map_err(|_| t!("Rich preview renderer stopped."))?;
+                if !status.success() {
+                    return Err(match kind {
+                        Kind::Html => t!("Cannot render HTML. Check WebKitGTK 4.1 or PyQt6."),
+                        Kind::Pdf => t!("Cannot render PDF. Check Poppler or pypdfium2."),
+                    });
+                }
+                let picture = output?;
+                if kind == Kind::Pdf && picture.width.abs_diff(request.0) > 1 {
+                    let height =
+                        (request.0 as u64 * picture.height as u64 / picture.width as u64).max(1);
+                    if height * request.0 as u64 > MAX_PIXELS as u64 {
+                        return Err(t!("Rich preview returned too many pixels."));
+                    }
+                    let original = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
+                        picture.width,
+                        picture.height,
+                        &picture.rgba[..],
+                    )
+                    .unwrap();
+                    let resized = image::imageops::resize(
+                        &original,
+                        request.0,
+                        height as u32,
+                        image::imageops::FilterType::Triangle,
+                    );
+                    return Ok(Picture {
+                        width: request.0,
+                        height: height as u32,
+                        rgba: Arc::new(resized.into_raw()),
+                        pages: picture.pages,
+                    });
+                }
+                return Ok(picture);
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => return Err(t!("Rich preview renderer stopped.")),
+        }
+    }
+}
+
+// Validate dimensions before allocating. Stream straight into the vector
+// shared with the desktop painter, avoiding a second copy of the entire page.
+fn read_picture(input: impl Read) -> Result<Picture, String> {
+    let invalid = || t!("Rich preview returned invalid pixels.");
+    let mut reader = BufReader::new(input);
+    let mut line = Vec::new();
+    reader
+        .by_ref()
+        .take(MAX_HEADER)
+        .read_until(b'\n', &mut line)
+        .map_err(|_| invalid())?;
+    if line.last() != Some(&b'\n') {
+        return Err(invalid());
+    }
+    let header: serde_json::Value = serde_json::from_slice(&line).map_err(|_| invalid())?;
+    let number = |name| {
+        header[name]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|v| *v > 0)
+            .ok_or_else(|| t!("Rich preview returned invalid pixels."))
+    };
+    let width = number("width")?;
+    let height = number("height")?;
+    let pages = header["pages"].as_u64().unwrap_or(0) as usize;
+    let len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| (pixels <= MAX_PIXELS).then_some(pixels))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| t!("Rich preview returned too many pixels."))?;
+    let mut rgba = vec![0; len];
+    reader.read_exact(&mut rgba).map_err(|_| invalid())?;
+    if !reader.fill_buf().map_err(|_| invalid())?.is_empty() {
+        return Err(invalid());
+    }
+    Ok(Picture {
+        width,
+        height,
+        pages,
+        rgba: Arc::new(rgba),
+    })
+}
+
+impl crate::app::App {
+    pub(crate) fn preview_rich_command(&mut self, args: &[String]) -> Result<(), String> {
+        let (path, _) = self.selected_preview_path(args)?;
+        #[cfg(feature = "desktop")]
+        if robotou_core::links::terminal_image(&path) {
+            return self.open_image_tab(path);
+        }
+        let kind = Kind::for_path(&path)?;
+        let read = self.preview_window_reader(&path)?;
+        let data = if kind == Kind::Html {
+            self.panes
+                .values()
+                .find_map(|pane| pane.open_file_text(&path))
+        } else {
+            None
+        };
+        let title = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let pane = match data {
+            Some(html) => {
+                let mut pane = RichPane::html(title, html);
+                pane.path = Some(path);
+                pane
+            }
+            None => RichPane::loading(title, path, kind, read),
+        };
+        self.open_in_stack(Box::new(pane));
+        Ok(())
+    }
+
+    pub fn open_rich_html(&mut self, title: String, html: String, generation: u64) {
+        let mut pane = RichPane::html(title, html);
+        pane.mail_generation = Some(generation);
+        self.open_in_stack(Box::new(pane));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn renderer_frame_has_exactly_one_bounded_rgba_image() {
+        let frame = |w: u32, h: u32, n: usize| {
+            let mut b = serde_json::json!({"width":w,"height":h,"pages":3})
+                .to_string()
+                .into_bytes();
+            b.push(10);
+            b.resize(b.len() + n, 255);
+            read_picture(&b[..])
+        };
+        assert_eq!(frame(2, 1, 8).unwrap().pages, 3);
+        assert!(frame(2, 1, 7).is_err());
+        assert!(frame(1, 1, 8).is_err());
+        assert!(frame(0, 1, 0).is_err());
+        assert!(frame(u32::MAX, u32::MAX, 0).is_err());
+        assert!(read_picture(std::io::repeat(b'x')).is_err());
+        assert!(read_picture(&b"{\"width\":4001,\"height\":4000}\n"[..]).is_err());
+    }
+    #[test]
+    fn pdf_navigation_bounds_and_invalidation() {
+        let mut pane = RichPane::html("document".into(), "".into());
+        pane.kind = Kind::Pdf;
+        pane.picture = Some(Picture {
+            width: 1,
+            height: 2,
+            pages: 2,
+            rgba: Arc::new(vec![255; 8]),
+        });
+        pane.scroll_by(1000);
+        assert_eq!(pane.scroll, 1);
+        pane.turn(-1);
+        assert_eq!(pane.page, 1);
+        pane.turn(1);
+        assert_eq!(pane.page, 2);
+        assert_eq!(pane.scroll, 0);
+        assert!(pane.picture.is_none());
+    }
+
+    #[test]
+    fn page_controls_follow_the_pane_and_ignore_disabled_buttons() {
+        use ratatui::crossterm::event::KeyModifiers;
+        for width in [24, 90] {
+            let mut pane = RichPane::html("test".into(), String::new());
+            pane.kind = Kind::Pdf;
+            pane.page_count = 2;
+            pane.picture = Some(Picture {
+                width: 1,
+                height: 4,
+                pages: 2,
+                rgba: Arc::new(vec![0; 16]),
+            });
+            let area = Rect::new(19, 5, width, 6);
+            let mut buf = Buffer::empty(area);
+            pane.controls(area, &mut buf);
+            assert!(!pane.buttons.iter().any(|b| b.key == KeyCode::Left));
+            let next = pane
+                .buttons
+                .iter()
+                .find(|b| b.key == KeyCode::Right)
+                .unwrap()
+                .columns
+                .start;
+            let click = MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: next,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            };
+            let mut ctx = Ctx::new();
+            pane.handle_mouse(MouseEvent { row: 1, ..click }, &mut ctx);
+            assert_eq!(pane.page, 1);
+            pane.handle_mouse(click, &mut ctx);
+            pane.handle_mouse(click, &mut ctx);
+            assert_eq!(pane.page, 2);
+            assert!(pane.picture.is_none());
+            pane.controls(area, &mut buf);
+            assert!(!pane.buttons.iter().any(|b| b.key == KeyCode::Right));
+        }
+    }
+    #[test]
+    fn expired_mail_cancels_pending_render_and_clears_pixels_and_controls() {
+        let mut pane = RichPane::html("mail".into(), "<p>sample</p>".into());
+        pane.mail_generation = Some(u64::MAX);
+        pane.picture = Some(Picture {
+            width: 1,
+            height: 1,
+            pages: 1,
+            rgba: Arc::new(vec![255; 4]),
+        });
+        let area = Rect::new(0, 0, 80, 4);
+        pane.controls(area, &mut Buffer::empty(area));
+        assert!(!pane.buttons.is_empty());
+        let (sender, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        pane.snapshot = Some(Snapshot {
+            request: (80, 64, 1),
+            rx,
+            cancel: cancel.clone(),
+        });
+        assert!(pane.tick());
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(sender.send(Err(String::new())).is_err());
+        assert!(pane.buttons.is_empty());
+        assert!(pane.picture.is_none() && pane.data.is_none());
+        assert!(pane.error.is_some());
+        pane.handle_key(KeyCode::F(5).into(), &mut Ctx::new());
+        assert!(pane.error.is_some() && pane.snapshot.is_none());
+    }
+
+    #[test]
+    fn hidden_pages_expire_without_resetting_page_or_scroll() {
+        let mut pane = RichPane::html("sample".into(), "test".into());
+        pane.kind = Kind::Pdf;
+        pane.page = 2;
+        pane.scroll = 20;
+        pane.rendered_request = Some((64, 64, 2));
+        pane.picture = Some(Picture {
+            width: 64,
+            height: 128,
+            pages: 3,
+            rgba: Arc::new(vec![255; 64 * 128 * 4]),
+        });
+        pane.set_preview_visible(false);
+        assert!(pane.picture.is_some());
+        pane.set_preview_visible(true);
+        assert!(pane.hidden_since.is_none());
+        pane.hidden_since = Some(Instant::now() - WARM_TAB);
+        pane.set_preview_visible(false);
+        assert!(pane.picture.is_none() && pane.rendered_request.is_none());
+        assert_eq!((pane.page, pane.scroll), (2, 20));
+        pane.set_preview_visible(true);
+        let (tx, rx) = mpsc::channel();
+        pane.snapshot = Some(Snapshot {
+            request: (1024, 64, 2),
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        tx.send(Ok(Picture {
+            width: 1024,
+            height: 1025,
+            pages: 3,
+            rgba: Arc::new(vec![0; 1024 * 1025 * 4]),
+        }))
+        .unwrap();
+        assert!(pane.tick());
+        assert_eq!(pane.scroll, 20);
+        pane.set_preview_visible(false);
+        assert!(pane.picture.is_none());
+        assert!(pane.data.is_some());
+    }
+
+    #[test]
+    fn hidden_pending_page_cannot_deliver_late_pixels() {
+        let mut pane = RichPane::html("sample".into(), "test".into());
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        pane.snapshot = Some(Snapshot {
+            request: (80, 64, 1),
+            rx,
+            cancel: cancel.clone(),
+        });
+        pane.set_preview_visible(false);
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(tx.send(Err("late".into())).is_err());
+        assert!(!pane.tick());
+    }
+
+    #[test]
+    fn pdf_height_only_resize_keeps_the_same_render() {
+        let mut pane = RichPane::html("test".into(), String::new());
+        pane.kind = Kind::Pdf;
+        pane.rendered_request = Some((800, 64, 1));
+        pane.picture = Some(Picture {
+            width: 1,
+            height: 1,
+            pages: 1,
+            rgba: Arc::new(vec![0; 4]),
+        });
+        pane.request(800, 300);
+        pane.request(800, 600);
+        assert!(pane.snapshot.is_none() && pane.picture.is_some());
+    }
+}

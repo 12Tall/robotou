@@ -869,6 +869,18 @@ impl Client {
         self.typed(Op::Collaborate { request })
     }
 
+    /// A receipt lookup is never downgraded to an ordinary document poll.
+    pub fn collaborate_tracked(
+        &self,
+        request: crate::collab::Request,
+        tracking: crate::collab::Tracking,
+    ) -> io::Result<crate::collab::Snapshot> {
+        if !self.can(crate::proto::CAN_COLLAB_RECEIPTS) || !self.can(crate::proto::CAN_COLLAB) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        self.typed(Op::CollaborateTracked { request, tracking })
+    }
+
     /// Whether the server supports live host telemetry ([`Op::Metrics`]).
     pub fn supports_metrics(&self) -> bool {
         self.can(CAN_METRICS)
@@ -901,6 +913,28 @@ impl Client {
         let started = Instant::now();
         let metrics: HostMetrics = self.typed(Op::Metrics)?;
         Ok(Some((metrics, started.elapsed())))
+    }
+
+    /// Change only the label of an existing session. An empty value restores its default.
+    pub fn set_session_label(&self, name: &str, label: &str) -> io::Result<()> {
+        if !self.can(crate::proto::CAN_SESSION_LABELS) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        self.request(Op::SetSessionLabel {
+            name: name.into(),
+            label: label.into(),
+        })
+        .map(drop)
+    }
+
+    /// A dedicated control channel. Each data frame is a JSON string, including the initial
+    /// snapshot. Intermediate updates can coalesce. Close the channel to unsubscribe.
+    pub fn watch_session_label(&self, name: &str) -> io::Result<Channel> {
+        if !self.can(crate::proto::CAN_SESSION_LABELS) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        self.open(Op::WatchSessionLabel { name: name.into() })
+            .map(|(channel, _)| channel)
     }
 
     /// The sessions running.
@@ -1096,6 +1130,30 @@ impl Client {
             root: root.into(),
             path: path.into(),
         })
+    }
+
+    pub fn scoped_image(
+        &self,
+        root: &str,
+        path: &str,
+        view: crate::pixels::View,
+        cancel: &dyn Fn() -> bool,
+    ) -> io::Result<(crate::pixels::Frame, FileVersion)> {
+        self.require_scoped_files()?;
+        view.validate()?;
+        if !self.can(crate::pixels::CAP) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let (channel, reply) = self.open(Op::ScopedImage {
+            root: root.into(),
+            path: path.into(),
+            view,
+        })?;
+        let opened: crate::pixels::Opened =
+            serde_json::from_value(reply).map_err(io::Error::other)?;
+        let shape = view.shape(opened.source)?;
+        let bytes = read_cancellable(&channel, crate::pixels::MAX_WIRE, path, cancel)?;
+        Ok((crate::pixels::unpack(&bytes, shape)?, opened.version))
     }
 
     /// Reads a confined regular file and returns the version of exactly the returned bytes.
@@ -1338,8 +1396,21 @@ impl Client {
 }
 
 fn read_bounded_channel(channel: &Channel, limit: u64, path: &str) -> io::Result<Vec<u8>> {
+    read_cancellable(channel, limit, path, &|| false)
+}
+
+fn read_cancellable(
+    channel: &Channel,
+    limit: u64,
+    path: &str,
+    cancel: &dyn Fn() -> bool,
+) -> io::Result<Vec<u8>> {
     let mut data = Vec::new();
     loop {
+        if cancel() {
+            let _ = channel.close();
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         match channel.recv()? {
             Some(ChannelEvent::Data(bytes)) => {
                 data.extend_from_slice(&bytes);
@@ -1769,7 +1840,10 @@ impl Channel {
         }
     }
 
-    fn send_interruptibly(
+    /// Check cancellation while waiting for channel credit and between
+    /// chunks. A false return can mean a partial write. The caller must then
+    /// abandon the stream, never replay the bytes on another connection.
+    pub fn send_interruptibly(
         &self,
         bytes: &[u8],
         mut keep_waiting: impl FnMut() -> bool,

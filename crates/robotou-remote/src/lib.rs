@@ -2,6 +2,7 @@
 //! re-implements SSH, so the user's config, `known_hosts`, agent and jump hosts apply unchanged.
 //! Work that waits on the network runs on worker threads and reports through [`Connection::poll`].
 
+mod address;
 pub mod askpass;
 pub mod backend;
 pub mod connection;
@@ -13,11 +14,14 @@ pub mod login;
 pub mod lsp_install;
 pub mod probe;
 pub mod quote;
+#[cfg(target_os = "linux")]
+pub mod route;
 pub mod scoped_files;
 pub mod server_files;
 pub mod server_process;
 pub mod sftp;
 pub mod ssh;
+pub mod usb;
 pub mod windows;
 
 pub use askpass::{Askpass, CodeAsked, NewKey, Wanted};

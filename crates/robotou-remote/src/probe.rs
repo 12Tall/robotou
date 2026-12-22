@@ -12,11 +12,36 @@ use robotou_core::t;
 use crate::quote::sh_quote;
 use crate::ssh::{SshError, Transport};
 
+/// Local connection history. The remote report cannot set this value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SshRoute {
+    #[default]
+    Configured,
+    Learned,
+    Preferred,
+    Fallback,
+    Cooling,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Network {
+    /// Address of the host side of this SSH connection, when reported.
+    pub ssh_address: Option<std::net::IpAddr>,
+    pub ssh_route: SshRoute,
+    /// One stable IPv6 address discovered inside the authenticated session.
+    pub workspace_ipv6: Option<std::net::Ipv6Addr>,
+    /// The selected client interface, when explicitly bound.
+    pub interface: Option<String>,
+    #[cfg(target_os = "linux")]
+    pub endpoint: Option<crate::route::Endpoint>,
+}
+
 /// What the probe found on a host.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Capabilities {
     /// The host's own name, `uname -n`, so a test can tell which machine answered.
     pub hostname: String,
+    pub network: Box<Network>,
     /// `uname -s`, e.g. `Linux`.
     pub os: String,
     /// `uname -m`, e.g. `x86_64`.
@@ -41,9 +66,18 @@ impl Capabilities {
         self.os == "Windows"
     }
 
+    pub fn address_family(&self) -> Option<&'static str> {
+        self.network
+            .ssh_address
+            .map(|ip| if ip.is_ipv6() { "IPv6" } else { "IPv4" })
+    }
+
     /// A one-line summary for the status line, e.g. `Linux x86_64 · robotou server · git · sftp`.
     pub fn summary(&self) -> String {
         let mut parts = vec![format!("{} {}", self.os, self.arch)];
+        if let Some(family) = self.address_family() {
+            parts.push(family.into());
+        }
         if self.server.is_some() {
             parts.push("robotou server".into());
         }
@@ -67,8 +101,31 @@ pub(crate) const END: &str = "robotou-probe-end";
 /// shell, so the same login carries on as the protocol (see [`crate::login`]): the shell's own
 /// standard input is kept for it, and nothing the probe runs can read it or write after the end
 /// marker.
-fn script(serve: bool) -> String {
+fn script(serve: bool, learn: bool) -> String {
     let keep = if serve { "exec 3<&0 </dev/null\n" } else { "" };
+    let network = if learn {
+        r#"if [ -n "$SSH_CONNECTION" ] && command -v awk >/dev/null 2>&1; then
+  if command -v ip >/dev/null 2>&1; then
+    ip -o addr show 2>/dev/null | awk -v local_ip="$addr" '
+      $3 == "inet" || $3 == "inet6" {
+        split($4, a, "/")
+        if (a[1] == local_ip) device = $1
+        if ($3 != "inet6" || $0 !~ / scope global( |$)/) next
+        if ($0 ~ / (temporary|tentative|deprecated|dadfailed)( |$)/) next
+        iface[++n] = $1
+        ip[n] = a[1]
+      }
+      END {
+        for (i = 1; i <= n; i++) if (iface[i] == device) print "workspace_ipv6=" ip[i]
+        for (i = 1; i <= n; i++) if (iface[i] != device) print "workspace_ipv6=" ip[i]
+      }'
+  elif command -v ifconfig >/dev/null 2>&1; then
+    ifconfig -a 2>/dev/null | awk '$1 == "inet6" && !/temporary|tentative|deprecated/ { print "workspace_ipv6=" $2 }'
+  fi
+fi"#
+    } else {
+        ""
+    };
     let start = if serve {
         "\nif [ -n \"$srv\" ]; then exec \"$srv\" server stdio <&3 3<&-; fi"
     } else {
@@ -81,6 +138,10 @@ echo "os=$(uname -s)"
 echo "arch=$(uname -m)"
 echo "home=$HOME"
 echo "shell=$SHELL"
+case "$SSH_CONNECTION" in
+  *" "*) addr=${{SSH_CONNECTION% *}}; addr=${{addr##* }}; echo "ssh_address=$addr" ;;
+esac
+{network}
 if command -v git >/dev/null 2>&1; then echo "git=$(command -v git)"; fi
 srv=
 for p in "$HOME/.robotou/bin/robotou" "$(command -v robotou 2>/dev/null)"; do
@@ -98,12 +159,16 @@ echo {END}{start}"#
 
 /// The remote command line of the probe.
 pub fn command() -> String {
-    format!("sh -c {}", sh_quote(&script(false)))
+    format!("sh -c {}", sh_quote(&script(false, false)))
 }
 
 /// The remote command line of the probe that goes on as the robotou server it found.
 pub fn serving_command() -> String {
-    format!("sh -c {}", sh_quote(&script(true)))
+    workspace_command(false)
+}
+
+pub(crate) fn workspace_command(learn: bool) -> String {
+    format!("sh -c {}", sh_quote(&script(true, learn)))
 }
 
 /// Reads the probe's report. Lines outside the markers (a login banner, say) are ignored; a
@@ -128,6 +193,17 @@ pub fn parse(stdout: &str) -> Result<Capabilities, String> {
         let value = value.to_string();
         match key {
             "hostname" => caps.hostname = value,
+            "ssh_address" => caps.network.ssh_address = value.parse().ok(),
+            "workspace_ipv6" => {
+                if let Ok(ip) = value.parse::<std::net::Ipv6Addr>() {
+                    if crate::address::usable(ip)
+                        && (caps.network.workspace_ipv6.is_none()
+                            || caps.network.ssh_address == Some(ip.into()))
+                    {
+                        caps.network.workspace_ipv6 = Some(ip);
+                    }
+                }
+            }
             "os" => caps.os = value,
             "arch" => caps.arch = value,
             "home" => caps.home = value,

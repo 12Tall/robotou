@@ -142,6 +142,17 @@ impl Clipboard {
         })
     }
 
+    /// Files copied in a desktop file manager. Never interpret arbitrary
+    /// clipboard text as permission to read a local file.
+    pub fn file_list(&mut self) -> Vec<std::path::PathBuf> {
+        self.with(|inner| {
+            inner
+                .system()
+                .and_then(|clipboard| clipboard.get().file_list().ok())
+                .unwrap_or_default()
+        })
+    }
+
     /// The clipboard text: the system clipboard when it holds text, else the in-memory copy.
     /// `None` when nothing has been copied.
     pub fn get(&mut self) -> Option<String> {

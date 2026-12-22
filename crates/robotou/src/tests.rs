@@ -252,7 +252,7 @@ fn palette_labels(app: &App) -> Vec<String> {
     palette(app).rows.iter().map(|r| r.label.clone()).collect()
 }
 
-/// Opens the palette on actions (`>`), as Ctrl+Shift+A does.
+/// Opens the palette on actions (`>`), as Alt+A does.
 fn open_actions(app: &mut App) {
     app.execute("palette.open", Vec::new()).unwrap();
 }
@@ -421,6 +421,280 @@ fn goto_file_filters_and_opens_the_match() {
     let first = &palette(&app).rows[0];
     assert_eq!(first.group, crate::palette::Group::Recent);
     assert_eq!(first.label, "main.rs");
+}
+
+fn wait_for_picker(app: &mut App) {
+    let start = Instant::now();
+    while palette(app).loading {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "path listing timed out"
+        );
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn picker_review_handles_hidden_overflow_and_preserves_filter_and_selection() {
+    let root = tempfile::tempdir().unwrap();
+    for n in 0..16 {
+        std::fs::write(root.path().join(format!("笔记 {n:02}.txt")), "kept").unwrap();
+    }
+    let mut app = App::new_with_root(root.path());
+    app.execute("file.open_prompt", vec![]).unwrap();
+    wait_for_picker(&mut app);
+    for _ in 0..16 {
+        press(&mut app, KeyCode::Insert, KeyModifiers::NONE);
+    }
+    type_text(&mut app, "15");
+    wait_for_picker(&mut app);
+    let original = (
+        palette(&app).text(),
+        palette(&app).cursor,
+        palette(&app).selected,
+    );
+    assert_eq!(palette(&app).hidden_marks(), 15);
+    draw(&mut app);
+    let button = crate::palette_view::review_button(app.palette_targets.0, palette(&app));
+    click(&mut app, button.x + 1, button.y);
+    assert_eq!(palette(&app).review_index(), Some(15));
+    draw_sized(&mut app, 48, 13);
+    assert!(app.palette_scrollbar.is_some());
+    assert_eq!(app.palette_targets.1.last().unwrap().1, 15);
+    press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Delete, KeyModifiers::NONE);
+    draw_sized(&mut app, 48, 13);
+    let rect = app.palette_targets.1[0].0;
+    click(&mut app, rect.x + 2, rect.y);
+    assert_eq!(palette(&app).marked_len(), 14);
+    press(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert!(palette(&app).marked_paths()[0].ends_with("01.txt"));
+    app.paste_in_palette("ignore");
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(
+        (
+            palette(&app).text(),
+            palette(&app).cursor,
+            palette(&app).selected
+        ),
+        original
+    );
+    assert_eq!(palette(&app).marked_len(), 15);
+    assert_eq!(palette(&app).hidden_marks(), 14);
+    press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let pane = &app.panes[&app.focused_id()];
+    assert_eq!(pane.sub_tab_count(), 15);
+    assert!(pane.location().unwrap().0.ends_with("笔记 01.txt"));
+    let removed = root.path().join("笔记 00.txt");
+    assert!(pane.open_file_text(&removed).is_none());
+    assert_eq!(std::fs::read_to_string(removed).unwrap(), "kept");
+}
+
+#[test]
+fn picker_review_adds_to_agent_atomically_and_preserves_the_draft() {
+    let root = tempfile::tempdir().unwrap();
+    for name in ["a.txt", "b.txt", "c.png"] {
+        std::fs::write(root.path().join(name), "sample").unwrap();
+    }
+    let mut app = App::new_with_root(root.path());
+    app.execute("agent.prefill", vec!["keep my text".into()])
+        .unwrap();
+    app.execute("file.open_prompt", vec![]).unwrap();
+    wait_for_picker(&mut app);
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Insert, KeyModifiers::NONE);
+    }
+    type_text(&mut app, "c.png");
+    wait_for_picker(&mut app);
+    assert_eq!(palette(&app).hidden_marks(), 2);
+    press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
+    std::fs::remove_file(root.path().join("b.txt")).unwrap();
+    press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+    assert_eq!(palette(&app).review_index(), Some(1));
+    assert_eq!(
+        palette(&app).review_message(),
+        Some("File missing. Restore it or remove it from the selection.")
+    );
+    assert_eq!(palette(&app).marked_len(), 3);
+    assert!(!screen_sized(&mut app, 150, 40).contains("@file a.txt"));
+    press(&mut app, KeyCode::Delete, KeyModifiers::NONE);
+    assert!(palette(&app).review_message().is_none());
+    draw_sized(&mut app, 150, 40);
+    let (button, _, _) = crate::palette_view::review::buttons(app.palette_targets.0)
+        .into_iter()
+        .find(|(_, _, key)| key.code == KeyCode::Char('a'))
+        .unwrap();
+    click(&mut app, button.x + 1, button.y);
+    assert!(matches!(app.mode, Mode::Normal));
+    assert_eq!(app.focus, Focus::Dock(DockKind::Agent));
+    let shown = screen_sized(&mut app, 150, 40);
+    for text in ["keep my text", "@file a.txt", "@image c.png"] {
+        assert!(shown.contains(text), "{shown}");
+    }
+    assert!(!shown.contains("@file b.txt"));
+    assert!(app
+        .panes
+        .values()
+        .all(|pane| pane.open_file_text(&root.path().join("a.txt")).is_none()));
+}
+
+#[test]
+fn agent_file_versions_cancel_restores_review_and_blocks_repeats_and_tiny_screens() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("draft.txt");
+    std::fs::write(&path, "saved").unwrap();
+    let mut app = App::new_with_root(root.path());
+    app.open_file(path.clone());
+    type_text(&mut app, "local");
+    app.execute("file.open_prompt", vec![]).unwrap();
+    wait_for_picker(&mut app);
+    press(&mut app, KeyCode::Insert, KeyModifiers::NONE);
+    press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+    draw_sized(&mut app, 80, 24);
+    let mut held = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE);
+    held.kind = ratatui::crossterm::event::KeyEventKind::Repeat;
+    app.handle_key(held);
+    press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Confirm(_)));
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(palette(&app).review_index(), Some(0));
+    assert_eq!(palette(&app).marked_len(), 1);
+    press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+    draw_sized(&mut app, 9, 6);
+    press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Confirm(_)));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(palette(&app).marked_len(), 1);
+    press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+    let dialog = draw_sized(&mut app, 46, 16);
+    let (x, y) = (0..16)
+        .find_map(|y| {
+            let line: String = (0..46).map(|x| dialog[(x, y)].symbol()).collect();
+            line.find("E Editor text").map(|x| (x as u16, y))
+        })
+        .expect("narrow layout exposes editor button");
+    click(&mut app, x + 1, y);
+    assert_eq!(app.focus, Focus::Dock(DockKind::Agent));
+    assert!(screen_sized(&mut app, 150, 40).contains("@editor draft.txt"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "saved");
+}
+
+#[test]
+fn empty_picker_review_does_not_run_input_or_repeat_delete() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("only.txt"), "kept").unwrap();
+    let mut app = App::new_with_root(root.path());
+    app.execute("file.open_prompt", vec![]).unwrap();
+    wait_for_picker(&mut app);
+    press(&mut app, KeyCode::Insert, KeyModifiers::NONE);
+    press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
+    let mut held = KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE);
+    held.kind = ratatui::crossterm::event::KeyEventKind::Repeat;
+    app.handle_palette_key(held);
+    assert_eq!(palette(&app).marked_len(), 1);
+    press(&mut app, KeyCode::Delete, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+    assert_eq!(palette(&app).marked_len(), 0);
+    for (w, h) in [
+        (1, 1),
+        (3, 6),
+        (9, 9),
+        (32, 10),
+        (71, 12),
+        (72, 12),
+        (100, 30),
+    ] {
+        draw_sized(&mut app, w, h);
+    }
+    press(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+    press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
+    assert_eq!(palette(&app).marked_len(), 1);
+    assert_eq!(palette(&app).review_index(), None);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(palette(&app).marked_len(), 0);
+}
+
+#[test]
+fn open_picker_mouse_range_crosses_folders_only_by_navigation() {
+    let root = tempfile::tempdir().unwrap();
+    let docs = root.path().join("Design notes");
+    std::fs::create_dir(&docs).unwrap();
+    for path in [
+        root.path().join("first.txt"),
+        docs.join("first.txt"),
+        docs.join("second.txt"),
+        docs.join("未选.txt"),
+    ] {
+        std::fs::write(path, "test").unwrap();
+    }
+    let mut app = App::new_with_root(root.path());
+    app.execute("file.open_prompt", vec![]).unwrap();
+    wait_for_picker(&mut app);
+    let hit = |app: &mut App, i: usize, mods: KeyModifiers, dx: u16| {
+        draw(app);
+        let (r, _) = app
+            .palette_targets
+            .1
+            .iter()
+            .find(|(_, index)| *index == i)
+            .unwrap();
+        let mut ev = mouse(MouseEventKind::Down(MouseButton::Left), r.x + dx, r.y);
+        ev.modifiers = mods;
+        app.handle_mouse_at(ev, Instant::now());
+    };
+    hit(&mut app, 1, KeyModifiers::NONE, 2);
+    assert_eq!(palette(&app).marked_len(), 1);
+    hit(&mut app, 0, KeyModifiers::NONE, 6);
+    wait_for_picker(&mut app);
+    assert_eq!(palette(&app).hidden_marks(), 1);
+    hit(&mut app, 0, KeyModifiers::CONTROL, 7);
+    hit(&mut app, 1, KeyModifiers::SHIFT, 7);
+    assert_eq!(palette(&app).marked_len(), 3);
+    draw_sized(&mut app, 52, 14);
+    assert_eq!(palette(&app).hidden_marks(), 1);
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let pane = &app.panes[&app.focused_id()];
+    assert_eq!(pane.sub_tab_count(), 3);
+    assert!(pane
+        .open_file_text(&root.path().join("first.txt"))
+        .is_some());
+    assert!(pane.open_file_text(&docs.join("first.txt")).is_some());
+    assert!(pane.open_file_text(&docs.join("未选.txt")).is_none());
+}
+
+#[test]
+fn open_picker_marks_survive_filter_and_tab_but_escape_clears_before_close() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tmp.path().join("folder")).unwrap();
+    for f in ["alpha space.md", "beta.md", "gamma.md"] {
+        std::fs::write(tmp.path().join(f), "").unwrap();
+    }
+    let mut app = App::new_with_root(tmp.path());
+    app.execute("file.open_prompt", vec![]).unwrap();
+    wait_for_picker(&mut app);
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+    assert_eq!(palette(&app).marked_len(), 1);
+    press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+    assert_eq!(palette(&app).marked_len(), 2);
+    type_text(&mut app, "gam");
+    wait_for_picker(&mut app);
+    assert_eq!(palette(&app).hidden_marks(), 2);
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    wait_for_picker(&mut app);
+    assert_eq!(palette(&app).marked_len(), 2);
+    let typed = palette(&app).text();
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(palette(&app).marked_len(), 0);
+    assert_eq!(palette(&app).text(), typed);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Normal));
 }
 
 #[test]
@@ -1109,11 +1383,7 @@ fn esc_goes_to_the_pane_and_opens_nothing() {
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(matches!(app.mode, Mode::Normal));
     // The palette is a key away; Esc closes it.
-    press(
-        &mut app,
-        KeyCode::Char('a'),
-        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-    );
+    press(&mut app, KeyCode::Char('a'), KeyModifiers::ALT);
     assert_eq!(palette(&app).text(), ">");
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(matches!(app.mode, Mode::Normal));
@@ -1275,17 +1545,39 @@ fn closing_the_last_center_pane_is_refused() {
 #[test]
 fn alt_f12_focuses_then_hides_then_shows_terminal() {
     let mut app = App::new_default();
-    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Char('4'), KeyModifiers::ALT);
     assert_eq!(app.focus, Focus::Dock(DockKind::Terminal));
     assert!(app.ws.active_tab().docks.terminal);
 
-    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Char('4'), KeyModifiers::ALT);
     assert!(!app.ws.active_tab().docks.terminal);
     assert_eq!(app.focus, Focus::Center);
 
-    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Char('4'), KeyModifiers::ALT);
     assert!(app.ws.active_tab().docks.terminal);
     assert_eq!(app.focus, Focus::Dock(DockKind::Terminal));
+}
+
+#[test]
+fn agent_settings_button_opens_provider_configuration_and_returns_to_agent() {
+    let mut app = App::new_default();
+    press(&mut app, KeyCode::Char('0'), KeyModifiers::ALT);
+    let id = app.focused_id();
+    let tools = app.panes[&id].toolbar();
+    let index = tools
+        .iter()
+        .position(|t| t.command == "settings.agent")
+        .unwrap();
+    draw_sized(&mut app, 140, 40);
+    let area = rect_of(&app, &Hit::Tool(id, index));
+    let (x, y) = (area.x, area.y);
+    click(&mut app, x, y);
+    assert_eq!(app.modal, Some(Launcher::Settings));
+    assert!(screen_sized(&mut app, 140, 40).contains("Set up an agent provider"));
+    press(&mut app, KeyCode::Char('p'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(app.focused_id(), id);
 }
 
 #[test]
@@ -1597,8 +1889,8 @@ fn run_in_terminal_shows_the_dock_and_types_the_command() {
 #[test]
 fn terminal_commands_reach_the_dock_while_it_is_hidden() {
     let mut app = App::new_default();
-    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
-    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Char('4'), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Char('4'), KeyModifiers::ALT);
     assert!(!app.ws.active_tab().docks.terminal, "the dock is hidden");
     open_actions(&mut app);
     type_text(&mut app, "term new build");
@@ -1619,7 +1911,7 @@ fn terminal_commands_reach_the_dock_while_it_is_hidden() {
 #[test]
 fn paste_goes_to_the_focused_terminal() {
     let mut app = App::new_default();
-    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Char('4'), KeyModifiers::ALT);
     app.handle_paste("pasted text");
     assert!(screen(&mut app).contains("pasted text"));
 }
@@ -1627,14 +1919,14 @@ fn paste_goes_to_the_focused_terminal() {
 #[test]
 fn esc_goes_straight_to_the_terminal() {
     let mut app = App::new_default();
-    press(&mut app, KeyCode::F(12), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Char('4'), KeyModifiers::ALT);
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(matches!(app.mode, Mode::Normal), "nothing opened");
     assert!(status_text(&app).is_none());
 }
 
 #[test]
-fn menu_keys_are_single_letters() {
+fn menu_keys_are_mnemonics_or_valid_shortcuts() {
     use robotou_core::Pane;
     let editor = robotou_editor::EditorPane::new();
     let terminal = robotou_term::TerminalPane::new_detached();
@@ -1649,7 +1941,11 @@ fn menu_keys_are_single_letters() {
         .chain(crate::panes::sql::SqlPane::from_state(&serde_json::Value::Null).menu())
     {
         assert!(
-            item.key.len() == 1 && "bcdimnopruxy".contains(&item.key),
+            if item.key.len() == 1 {
+                "bcdimnopruvxy".contains(&item.key)
+            } else {
+                robotou_core::keymap::Chord::parse(&item.key).is_ok()
+            },
             "key {}",
             item.key
         );
@@ -1674,12 +1970,12 @@ fn the_palette_runs_the_focused_editor_s_save() {
 }
 
 #[test]
-fn terminal_menu_r_prefills_the_rename_command_line() {
+fn terminal_menu_f2_prefills_the_rename_command_line() {
     let mut app = App::new_default();
     app.execute("term.new", vec!["first".into()]).unwrap();
     draw(&mut app);
     press(&mut app, KeyCode::F(10), KeyModifiers::SHIFT);
-    press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::F(2), KeyModifiers::NONE);
     assert_eq!(palette(&app).text(), ">rename ");
     type_text(&mut app, "logs");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
@@ -1780,11 +2076,7 @@ fn an_open_editor_find_bar_dispatches_bindings_before_editing() {
         .unwrap();
     press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
 
-    press(
-        &mut app,
-        KeyCode::Char('a'),
-        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-    );
+    press(&mut app, KeyCode::Char('a'), KeyModifiers::ALT);
     assert!(matches!(app.mode, Mode::Palette(_)));
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
 
@@ -2057,7 +2349,6 @@ fn root_ratio(app: &App) -> f32 {
 }
 
 /// The text of the first row of `buf` that contains `needle`, as the cell where it starts.
-#[cfg(feature = "mail")]
 fn find_text_after(buf: &Buffer, needle: &str, min_x: u16, min_y: u16) -> Option<(u16, u16)> {
     let area = buf.area;
     for y in min_y..area.height {
@@ -2405,6 +2696,67 @@ fn presses_further_apart_than_400_ms_are_not_a_double_click() {
     press_at(&mut app, edge.x, 5, t);
     press_at(&mut app, edge.x, 5, t + Duration::from_millis(401));
     assert_eq!(app.ws.docks.left_width, 40);
+}
+
+// Both pickers use app overlays, so their bars are outside scrollbars_drawn.
+fn check_device_picker_scrollbar() -> robotou_core::ScrollbarPart {
+    let mut app = App::new_default();
+    app.execute("sessions.serial", vec![]).unwrap();
+    screen_sized(&mut app, 48, 10);
+    let bar = app.overlay_scrollbar.expect("serial form overflows");
+    let part = robotou_core::ScrollbarPart::DevicePicker;
+    let region = robotou_core::ScrollbarRegion::new(part, app.overlay_scrollbar_content.get(), bar);
+    let left = MouseButton::Left;
+    app.handle_mouse(mouse(MouseEventKind::Down(left), bar.thumb.x, bar.thumb.y));
+    assert_eq!(
+        app.overlay_scrollbar_drag,
+        robotou_core::scrollbar::ScrollDrag::start(region, bar.thumb.y)
+    );
+    let end = bar.track.bottom() - 1;
+    app.handle_mouse(mouse(MouseEventKind::Drag(left), bar.track.x, end));
+    app.handle_mouse(mouse(MouseEventKind::Up(left), bar.track.x, end));
+    screen_sized(&mut app, 48, 10);
+    assert_eq!(
+        app.overlay_scrollbar.unwrap().position.first,
+        bar.position.last()
+    );
+    assert!(matches!(&app.mode,Mode::Devices(p) if p.selected+1==bar.position.total));
+    assert!(app.overlay_scrollbar_drag.is_none());
+    part
+}
+
+fn check_lsp_picker_scrollbar() -> robotou_core::ScrollbarPart {
+    use robotou_core::scrollbar::ScrollDrag;
+
+    let workspace = Fixture::new();
+    let manager =
+        robotou_lsp::LspManager::new(robotou_lsp::LspConfig::defaults(), workspace.root());
+    let mut app = App::new_default().with_lsp(manager);
+    app.execute("lsp.manage", vec![]).unwrap();
+    screen_sized(&mut app, 48, 10);
+    let bar = app.overlay_scrollbar.expect("the server list overflows");
+    let part = robotou_core::ScrollbarPart::LspPicker;
+    let region = robotou_core::ScrollbarRegion::new(part, app.overlay_scrollbar_content.get(), bar);
+    let left = MouseButton::Left;
+    app.handle_mouse(mouse(MouseEventKind::Down(left), bar.thumb.x, bar.thumb.y));
+    let expected = ScrollDrag::start(region, bar.thumb.y).unwrap();
+    assert_eq!(app.overlay_scrollbar_drag, Some(expected));
+
+    let bottom = bar.track.bottom() - 1;
+    app.handle_mouse(mouse(MouseEventKind::Drag(left), bar.track.x, bottom));
+    app.handle_mouse(mouse(MouseEventKind::Up(left), bar.track.x, bottom));
+    screen_sized(&mut app, 48, 10);
+    assert_eq!(
+        app.overlay_scrollbar.unwrap().position.first,
+        bar.position.last()
+    );
+    assert!(matches!(&app.mode, Mode::Lsp(state) if state.selected + 1 == bar.position.total));
+    assert!(app.overlay_scrollbar_drag.is_none());
+
+    app.scrollbars = false;
+    screen_sized(&mut app, 48, 10);
+    assert!(app.overlay_scrollbar.is_none());
+    part
 }
 
 #[test]
@@ -2954,12 +3306,24 @@ fn real_pane_scrollbar_matrix_keeps_mouse_scroll_after_redraw() {
             robotou_core::ScrollbarPart::PortPicker,
             "the port picker is an app overlay",
         ),
+        (
+            robotou_core::ScrollbarPart::QuarkPicker,
+            "the Quark picker is an app overlay tested in quark::tests",
+        ),
+        (
+            robotou_core::ScrollbarPart::UsbPicker,
+            "the USB picker is an app overlay tested in usb::tests",
+        ),
     ];
     assert!(excluded.iter().all(|(_, reason)| !reason.is_empty()));
     #[cfg_attr(feature = "mail", allow(unused_mut))]
     let mut covered: std::collections::HashSet<_> = cases
         .iter()
         .map(|(_, _, _, part)| *part)
+        .chain([
+            check_lsp_picker_scrollbar(),
+            check_device_picker_scrollbar(),
+        ])
         .chain(excluded.iter().map(|(part, _)| *part))
         .collect();
     // Without the Mail add-on there is no Mail reader to exercise.
@@ -3639,7 +4003,7 @@ fn right_click(app: &mut App, column: u16, row: u16) {
 }
 
 #[test]
-fn right_click_opens_the_pane_menu_at_the_pointer_and_its_letters_run_entries() {
+fn right_click_opens_the_pane_menu_at_the_pointer_and_its_shortcuts_run_entries() {
     let mut app = App::new_default();
     app.execute("subtab.new", Vec::new()).unwrap();
     type_text(&mut app, "hello world");
@@ -3656,8 +4020,8 @@ fn right_click_opens_the_pane_menu_at_the_pointer_and_its_letters_run_entries() 
     let shown = screen(&mut app);
     assert!(shown.contains("select all") && !shown.contains("all actions…"));
 
-    // `a` selects all; typing then replaces it.
-    press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+    // Ctrl+A selects all; typing then replaces it.
+    press(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
     assert!(matches!(app.mode, Mode::Normal));
     type_text(&mut app, "replaced");
     let shown = screen(&mut app);
@@ -4585,7 +4949,81 @@ fn workspace_parent_reports_a_top_or_an_unknown_root() {
 }
 
 #[test]
-fn the_file_menu_of_the_top_row_has_the_workspace_entries() {
+fn quick_new_commands_stay_in_their_addon_window() {
+    let mut app = App::new_default();
+    app.open_menu(0);
+    let Mode::Context(menu) = &app.mode else {
+        panic!("File menu missing")
+    };
+    for name in ["mail", "calendar", "todo"] {
+        let id = format!("{name}.new");
+        let included = name != "mail" || cfg!(feature = "mail");
+        assert!(!menu.items.iter().any(|item| item.command.as_str() == id));
+        assert!(!app
+            .palette_items("")
+            .iter()
+            .any(|item| item.id.as_str() == id));
+        assert_eq!(app.registry.get(&id).is_some(), included);
+        if included {
+            assert_eq!(
+                app.registry
+                    .find_slash(&format!("{name} new"))
+                    .unwrap()
+                    .id
+                    .as_str(),
+                id
+            );
+        }
+    }
+}
+
+#[cfg(feature = "mail")]
+#[test]
+fn quick_new_in_mail_actions_opens_the_mail_composer() {
+    let mut app = App::new_default();
+    app.execute(
+        "mail.open_folder",
+        vec!["me@example.com".into(), "INBOX".into()],
+    )
+    .unwrap();
+    let reader = app.focused_id();
+    app.panes.insert(
+        reader,
+        Box::new(robotou_mail_addon::tui::MailPane::reading_for_test(
+            "example".into(),
+        )),
+    );
+    app.close_modal();
+    draw(&mut app);
+    let rect = rect_of(
+        &app,
+        &Hit::AddonLauncher {
+            addon: "mail".into(),
+            launcher: "mail".into(),
+        },
+    );
+    let at = (rect.x + 1, rect.y);
+    assert!(!app.tooltip_at(at).unwrap().join(" ").contains("New email"));
+    click(&mut app, at.0, at.1);
+    draw(&mut app);
+    let button = rect_of(&app, &Hit::AddonActions);
+    click(&mut app, button.x, button.y);
+    let Mode::Context(menu) = &app.mode else {
+        panic!("mail actions")
+    };
+    assert_eq!(menu.items[0].command.as_str(), "mail.new");
+    assert!(menu
+        .items
+        .iter()
+        .any(|item| item.command.as_str() == "sync.calendar_setup"));
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.focused_id(), reader);
+    assert!(screen(&mut app).contains("New message from"));
+    assert_eq!(app.boxes[&Launcher::Mail].pane_ids().len(), 2);
+}
+
+#[test]
+fn the_file_menu_keeps_file_actions_and_sessions_owns_the_project_commands() {
     let mut app = App::new_default();
     screen(&mut app);
     let menu = rect_of(&app, &Hit::Menu(0));
@@ -4595,7 +5033,11 @@ fn the_file_menu_of_the_top_row_has_the_workspace_entries() {
     };
     let commands: Vec<&str> = open.items.iter().map(|i| i.command.as_str()).collect();
     assert!(commands.contains(&"workspace.open_prompt"), "{commands:?}");
-    assert!(commands.contains(&"workspace.pick"), "{commands:?}");
+    assert!(commands.contains(&"editor.save"));
+    assert!(commands
+        .iter()
+        .all(|cmd| !cmd.starts_with("session")
+            && !matches!(*cmd, "workspace.pick" | "workspace.prune")));
     assert!(commands.contains(&"remote.open"), "{commands:?}");
     assert!(
         !commands.contains(&"remote.close"),
@@ -4611,9 +5053,46 @@ fn the_file_menu_of_the_top_row_has_the_workspace_entries() {
             .execute(command, Vec::new())
             .unwrap_or_else(|e| panic!("{command}: {e}"));
     }
-    // `r` picks the recent workspaces.
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('i'), KeyModifiers::ALT);
+    let Mode::Context(sessions) = &app.mode else {
+        panic!("no Sessions menu")
+    };
+    assert_eq!(sessions.bar, Some(6));
+    for id in [
+        "workspace.pick",
+        "session.running",
+        "session.activity",
+        "session.manage",
+        "session.new_prompt",
+        "sessions.open",
+        "sessions.devices",
+    ] {
+        assert!(
+            sessions.items.iter().any(|row| row.command.as_str() == id),
+            "{id}"
+        );
+    }
+    assert_eq!(sessions.keys[0], "Alt+O");
+    // 'r' picks the recent workspaces.
     press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
     assert!(matches!(app.mode, Mode::Workspaces(_)));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    let menu = rect_of(&app, &Hit::Menu(6));
+    click(&mut app, menu.x + 1, menu.y);
+    assert!(matches!(&app.mode, Mode::Context(m) if m.bar == Some(6)));
+    app.execute("session.manage", vec![]).unwrap();
+    let Mode::Context(manage) = &app.mode else {
+        panic!("missing session management")
+    };
+    for id in [
+        "session.save_prompt",
+        "session.rename_prompt",
+        "session.delete_prompt",
+        "workspace.prune",
+    ] {
+        assert!(manage.items.iter().any(|row| row.command.as_str() == id));
+    }
 }
 
 #[test]
@@ -4684,7 +5163,12 @@ fn a_narrow_top_row_folds_the_menus_into_the_menu_symbol() {
             .to_string()
     };
     let top = top_at(&mut app, 100);
-    assert!(top.contains("Help") && top.contains("⚙ Settings"), "{top}");
+    assert!(
+        top.contains("Edit Sessions View") && top.contains("⚷ OTP") && top.contains("⚙ Settings"),
+        "{top}"
+    );
+    #[cfg(feature = "mail")]
+    assert!(top.contains("✉ Mail"), "{top}");
     let top = top_at(&mut app, 80);
     assert!(top.starts_with(" ≡ ") && !top.contains("File"), "{top}");
     assert!(top.contains("⚷ OTP") && top.contains("⚙ Settings"), "{top}");
@@ -4693,19 +5177,22 @@ fn a_narrow_top_row_folds_the_menus_into_the_menu_symbol() {
     // to letters from the right; none is cut.
     let top = top_at(&mut app, 60);
     #[cfg(feature = "mail")]
-    assert!(top.contains("⛁ DB   ✉   ⚙ "), "{top}");
+    assert!(
+        top.contains("⛁ DB   ✉ Mail   ⚷ ") && top.ends_with("⚙"),
+        "{top}"
+    );
     #[cfg(not(feature = "mail"))]
-    assert!(top.contains("⛁ DB   ⚙ "), "{top}");
-    assert!(top.ends_with("agent"), "{top}");
+    assert!(top.contains("⛁ DB   ⚷ OTP") && top.ends_with("⚙"), "{top}");
+    assert!(top.contains("agent") && top.ends_with("⚙"), "{top}");
     let top = top_at(&mut app, 45);
     assert!(!top.contains("OTP") && top.contains(" ⚷ "), "{top}");
     #[cfg(feature = "mail")]
-    assert!(top.ends_with(" a") && !top.contains("agent"), "{top}");
+    assert!(top.contains(" a   ⚙") && !top.contains("agent"), "{top}");
     #[cfg(not(feature = "mail"))]
-    assert!(top.ends_with("agent"), "{top}");
+    assert!(top.contains("agent") && top.ends_with("⚙"), "{top}");
     assert!(top.contains("files"), "{top}");
     let toggle = rect_of(&app, &Hit::DockToggle("agent"));
-    assert_eq!(toggle.right(), 45, "with the space after the last word");
+    assert!(toggle.right() <= rect_of(&app, &Hit::Launcher("settings")).x);
     let top = top_at(&mut app, 40);
     let last = top.split_whitespace().last().unwrap();
     assert_eq!(last.chars().count(), 1, "whole letters only: {top}");
@@ -4855,25 +5342,20 @@ fn ctrl_space_relists_palette_paths() {
 #[cfg(feature = "mail")]
 struct RecordingMailPanel {
     commands: Arc<Mutex<Vec<String>>>,
-    web_opens: bool,
 }
 
 #[cfg(feature = "mail")]
 impl Pane for RecordingMailPanel {
+    fn launcher_badge(&self) -> Option<u64> {
+        Some(134)
+    }
+
     fn kind(&self) -> PaneKind {
         PaneKind::MailPanel
     }
 
     fn title(&self) -> String {
         "recording Mail panel".into()
-    }
-
-    fn context_menu(&self) -> Vec<robotou_core::MenuItem> {
-        vec![robotou_core::MenuItem {
-            key: "W".into(),
-            label: "Open Web Mail".into(),
-            command: "mail.web".into(),
-        }]
     }
 
     fn render(
@@ -4885,23 +5367,14 @@ impl Pane for RecordingMailPanel {
     ) {
     }
 
-    fn run_command(&mut self, id: &str, _args: &[String], ctx: &mut Ctx) -> bool {
+    fn run_command(&mut self, id: &str, _args: &[String], _ctx: &mut Ctx) -> bool {
         self.commands.lock().unwrap().push(id.to_string());
-        if id == "mail.web" {
-            if self.web_opens {
-                ctx.run("mail.web_opened", Vec::new());
-            } else {
-                ctx.notify("Web Mail unavailable: test fallback; using the terminal view");
-            }
-            true
-        } else {
-            false
-        }
+        false
     }
 }
 
 #[cfg(feature = "mail")]
-fn app_with_recording_mail_panel(web_opens: bool) -> (App, Arc<Mutex<Vec<String>>>) {
+fn app_with_recording_mail_panel() -> (App, Arc<Mutex<Vec<String>>>) {
     crate::addons::set_runtime_enabled("mail", true).unwrap();
     let mut app = App::new_default();
     let commands = Arc::new(Mutex::new(Vec::new()));
@@ -4909,7 +5382,6 @@ fn app_with_recording_mail_panel(web_opens: bool) -> (App, Arc<Mutex<Vec<String>
         app.docks.mail,
         Box::new(RecordingMailPanel {
             commands: Arc::clone(&commands),
-            web_opens,
         }),
     );
     (app, commands)
@@ -4917,7 +5389,22 @@ fn app_with_recording_mail_panel(web_opens: bool) -> (App, Arc<Mutex<Vec<String>
 
 #[cfg(feature = "mail")]
 #[test]
-fn every_mail_activation_stays_in_the_tui_until_an_explicit_web_action() {
+fn launcher_badge_caps_the_full_and_compact_mail_labels() {
+    let (mut app, commands) = app_with_recording_mail_panel();
+    for width in [200, 80] {
+        let screen = screen_at(&mut app, width);
+        let row = screen.lines().next().unwrap();
+        assert!(row.contains("99+") && !row.contains("134"), "{row}");
+        if width == 200 {
+            assert!(row.contains("Mail 99+"), "{row}");
+        }
+    }
+    assert!(commands.lock().unwrap().is_empty());
+}
+
+#[cfg(feature = "mail")]
+#[test]
+fn every_mail_activation_stays_in_the_workspace() {
     for route in [
         "mail.open",
         "/mail",
@@ -4926,7 +5413,7 @@ fn every_mail_activation_stays_in_the_tui_until_an_explicit_web_action() {
         "View -> Mail",
         "Alt+7",
     ] {
-        let (mut app, commands) = app_with_recording_mail_panel(true);
+        let (mut app, commands) = app_with_recording_mail_panel();
         match route {
             "mail.open" => app.execute("mail.open", Vec::new()).unwrap(),
             "/mail" => {
@@ -4958,29 +5445,14 @@ fn every_mail_activation_stays_in_the_tui_until_an_explicit_web_action() {
             "{route} launched a browser"
         );
         assert_eq!(app.modal, Some(Launcher::Mail), "{route}");
-        draw(&mut app);
-        let rect = rect_of(&app, &Hit::Pane(app.focused_id()));
-        right_click(&mut app, rect.x + 2, rect.y + 2);
-        assert!(matches!(app.mode, Mode::Context(_)), "{route}");
-        assert!(commands.lock().unwrap().is_empty());
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(*commands.lock().unwrap(), ["mail.web"], "{route}");
-        assert_eq!(app.modal, None);
-        assert_eq!(status_text(&app), Some("Mail opened in web window"));
+        for retired in ["mail.web", "mail.web_opened"] {
+            assert!(crate::addons::command(retired).is_none());
+            assert!(app.registry.get(retired).is_none());
+            // Unknown IDs may be offered to the focused panel, which rejects them.
+            assert!(app.execute(retired, Vec::new()).is_err());
+        }
+        assert_eq!(app.modal, Some(Launcher::Mail));
     }
-
-    let (mut app, commands) = app_with_recording_mail_panel(false);
-    assert!(app.execute("mail.web", Vec::new()).is_err());
-    app.execute("mail.open", Vec::new()).unwrap();
-    assert!(commands.lock().unwrap().is_empty());
-    app.open_context_menu_by_key();
-    press(&mut app, KeyCode::Char('W'), KeyModifiers::SHIFT);
-    assert_eq!(*commands.lock().unwrap(), ["mail.web"]);
-    assert_eq!(app.modal, Some(Launcher::Mail));
-    assert_eq!(
-        status_text(&app),
-        Some("Web Mail unavailable: test fallback; using the terminal view")
-    );
 }
 
 #[cfg(feature = "mail")]
@@ -5347,8 +5819,7 @@ fn disabled_mail_uses_inert_opaque_panes_and_reenables_without_losing_state() {
         crate::addons::mail_kind("panel")
     );
 
-    // Showing the disabled TUI pane and asking it for Web Mail are inert: no Mail pane (and thus
-    // no worker, remembered-secret recall, or loopback server owner) is constructed.
+    // A disabled launcher must not construct a Mail pane or start workers.
     app.open_modal(Launcher::Mail);
     let panel = app.docks.mail;
     let mut ctx = robotou_core::Ctx::new();
@@ -6876,8 +7347,7 @@ fn mail_modal_dispatches_f6_to_its_measured_regions_without_claiming_shift_f6() 
     assert!(wide.contains("reader body remains visible"), "{wide}");
     assert!(wide.contains("Mail Agent"), "{wide}");
 
-    // Actual App keymap dispatch leaves plain F6 to the Mail pane. Shift+F6 remains the existing
-    // global/editor rename binding and is deliberately not advertised by Mail.
+    // Actual App keymap dispatch leaves F6 to the Mail pane.
     press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
     type_text(&mut app, "agent-focus-proof");
     let focused_agent = screen_sized(&mut app, 180, 50);
@@ -7098,6 +7568,67 @@ fn mail_app_cjk_agent_controls_click_their_visible_display_cells() {
 
 #[cfg(feature = "mail")]
 #[test]
+fn mail_app_context_menu_executes_reader_commands() {
+    let mut app = App::new_default();
+    app.execute(
+        "mail.open_folder",
+        vec!["fixture@example.com".into(), "INBOX".into()],
+    )
+    .unwrap();
+    let mail = app.focused_id();
+    app.panes.insert(
+        mail,
+        Box::new(robotou_mail_addon::tui::MailPane::reading_for_test(
+            "reader".into(),
+        )),
+    );
+    draw_sized(&mut app, 80, 24);
+    press(&mut app, KeyCode::F(10), KeyModifiers::SHIFT);
+    let Mode::Context(menu) = &mut app.mode else {
+        panic!("missing message menu")
+    };
+    assert!(menu
+        .items
+        .iter()
+        .any(|i| i.command.as_str() == "mail.export 1"));
+    assert_eq!(menu.items.len(), 6);
+    assert_eq!(menu.items.last().unwrap().command.as_str(), "context.more");
+    let main = menu.items.clone();
+    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+    for (enter, back) in [
+        (KeyCode::Right, KeyCode::Left),
+        (KeyCode::Enter, KeyCode::Esc),
+    ] {
+        press(&mut app, enter, KeyModifiers::NONE);
+        let Mode::Context(menu) = &app.mode else {
+            panic!("missing secondary actions")
+        };
+        assert!(menu
+            .items
+            .iter()
+            .any(|i| i.command.as_str() == "mail.categories"));
+        assert_eq!(menu.items.last().unwrap().command.as_str(), "context.back");
+        press(&mut app, back, KeyModifiers::NONE);
+        let Mode::Context(menu) = &app.mode else {
+            panic!("missing parent menu")
+        };
+        assert_eq!(menu.items, main);
+        assert_eq!(menu.selected, main.len() - 1);
+    }
+    let Mode::Context(menu) = &mut app.mode else {
+        unreachable!()
+    };
+    menu.selected = menu
+        .items
+        .iter()
+        .position(|i| i.command.as_str() == "mail.delete")
+        .unwrap();
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(screen_sized(&mut app, 80, 24).contains("Delete this message"));
+}
+
+#[cfg(feature = "mail")]
+#[test]
 fn mail_app_compact_selector_and_hidden_hints_keep_questions_visible() {
     let mut app = App::new_default();
     app.hint_learning.mode = crate::hintbar::HintsMode::Off;
@@ -7116,7 +7647,7 @@ fn mail_app_compact_selector_and_hidden_hints_keep_questions_visible() {
     screen_sized(&mut app, 80, 24);
     press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
     press(&mut app, KeyCode::F(6), KeyModifiers::NONE);
-    press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Delete, KeyModifiers::NONE);
     let asked = screen_sized(&mut app, 80, 24);
     assert!(
         asked.contains("Delete this message from fixture@example.com?"),
@@ -7268,9 +7799,26 @@ fn otp_addon_disabled_is_inert_and_enabling_restores_the_legacy_pane() {
 
 #[test]
 fn the_otp_box_screen() {
-    let mut app = App::new_default();
-    app.execute("otp.open", Vec::new()).unwrap();
+    // The snapshot always shows a new vault, even when the developer has one.
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_test_otp(dir.path().join("otp/codes.json"));
     assert_build_snapshot("the_otp_box_screen", screen(&mut app));
+}
+
+fn open_test_otp(path: PathBuf) -> App {
+    let mut app = App::new_default();
+    let otp = app.ws.alloc_pane_id();
+    app.panes.insert(
+        otp,
+        Box::new(robotou_otp_addon::tui::OtpPane::with(
+            Some(path),
+            robotou_otp::Cost::MIN,
+            robotou_core::clipboard::Clipboard::internal_only(),
+        )),
+    );
+    app.boxes.insert(Launcher::Otp, BoxArea::leaf(otp));
+    app.execute("otp.open", Vec::new()).unwrap();
+    app
 }
 
 fn app_with_synthetic_otp() -> (tempfile::TempDir, App, PathBuf) {
@@ -7294,22 +7842,25 @@ where
     vault.entries.push(entry);
     vault.save().unwrap();
 
-    let mut app = App::new_default();
-    let otp = app.ws.alloc_pane_id();
-    app.panes.insert(
-        otp,
-        Box::new(robotou_otp_addon::tui::OtpPane::with(
-            Some(path.clone()),
-            robotou_otp::Cost::MIN,
-            robotou_core::clipboard::Clipboard::internal_only(),
-        )),
-    );
-    app.boxes.insert(Launcher::Otp, BoxArea::leaf(otp));
-    app.execute("otp.open", Vec::new()).unwrap();
+    let mut app = open_test_otp(path.clone());
     type_text(&mut app, "long passphrase");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     wait_for(&mut app, |app| screen(app).contains("Example (alice)"));
     (dir, app, path)
+}
+
+#[test]
+fn otp_double_click_copies_from_the_visible_row_in_the_modal() {
+    let (_dir, mut app, _) = app_with_synthetic_otp();
+    let buffer = draw(&mut app);
+    let (_, header) = find_text(&buffer, "Copy code").unwrap();
+    let (x, y) = find_text_after(&buffer, "Example (alice)", 0, header + 1).unwrap();
+    let now = Instant::now();
+    press_at(&mut app, x, y, now);
+    app.handle_mouse_at(mouse(MouseEventKind::Up(MouseButton::Left), x, y), now);
+    assert!(!screen(&mut app).contains("copied the code"));
+    press_at(&mut app, x, y, now + Duration::from_millis(120));
+    assert!(screen(&mut app).contains("copied the code of Example (alice)"));
 }
 
 #[test]
@@ -7528,13 +8079,13 @@ fn files_keys_and_context_menu_open_project_search_and_replace() {
             if menu {
                 app.open_context_menu_by_key();
                 assert!(
-                    matches!(&app.mode, Mode::Context(m) if m.items.iter().any(|item| item.key == key.to_string()))
+                    matches!(&app.mode, Mode::Context(m) if m.items.iter().any(|item| item.key == if key == 'R' {"Alt+Shift+R"} else {"Ctrl+Shift+F"}))
                 );
             }
             let mods = if key == 'R' {
-                KeyModifiers::SHIFT
+                KeyModifiers::ALT | KeyModifiers::SHIFT
             } else {
-                KeyModifiers::NONE
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
             };
             press(&mut app, KeyCode::Char(key), mods);
             assert_eq!(palette(&app).query(), prefix);
@@ -7941,6 +8492,127 @@ fn the_git_item_names_the_branch() {
 }
 
 #[test]
+fn resize_action_lists_only_possible_moves_and_honors_custom_shortcuts() {
+    let mut app = App::new_default();
+    app.focus_pane(app.docks.files);
+    app.keymap
+        .merge_toml("[[bind]]\nkey='alt+7'\ncommand='pane.resize right'")
+        .unwrap();
+    let initial = app.ws.docks;
+    app.execute("pane.resize", vec![]).unwrap();
+    let Mode::Context(menu) = &app.mode else {
+        panic!()
+    };
+    assert_eq!(menu.items.len(), 2);
+    assert_eq!(menu.keys, ["Ctrl+Alt+Shift+Left", "Alt+7"]);
+    assert_eq!(app.ws.docks, initial);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(app.ws.docks, initial);
+    app.execute("pane.resize", vec![]).unwrap();
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let resized = app.ws.docks;
+    assert!(resized.left_width > initial.left_width);
+    app.ws.docks = initial;
+    press(&mut app, KeyCode::Char('7'), KeyModifiers::ALT);
+    assert_eq!(app.ws.docks, resized);
+    app.ws.docks.left_width = 120;
+    app.execute("pane.resize", vec![]).unwrap();
+    assert!(
+        matches!(&app.mode,Mode::Context(menu) if menu.items.len()==1 && menu.items[0].command.as_str()=="pane.resize left")
+    );
+}
+
+#[test]
+fn unbound_shortcuts_never_borrow_a_different_palette_mode() {
+    for (preset, search, actions, symbol) in [
+        ("jetbrains", "alt+n", "alt+a", "Alt+Shift+N"),
+        ("vscode", "ctrl+p", "ctrl+shift+p", "Ctrl+Shift+O"),
+    ] {
+        let mut app = App::new_default();
+        app.keymap = Keymap::preset(preset).unwrap();
+        app.keymap.unbind(search, None);
+        app.keymap.unbind(actions, None);
+        assert_eq!(app.chord_of("palette.open"), "");
+        assert_eq!(app.chord_of("palette.open @"), symbol);
+        assert_eq!(app.chord_of("project.find"), "Ctrl+Shift+F");
+        let (hints, keep) = crate::hintbar::english(&app);
+        assert_eq!(keep, 0);
+        assert!(hints
+            .iter()
+            .all(|h| !matches!(h.label.as_str(), "search" | "all actions")));
+        app.open_menu(3);
+        let Mode::Context(menu) = &app.mode else {
+            panic!()
+        };
+        assert_eq!(&menu.keys[..3], &["", "", symbol]);
+    }
+}
+
+#[test]
+fn preferred_shortcuts_agree_in_the_menu_hints_and_dispatch() {
+    let mut app = App::new_default();
+    app.execute("subtab.new", vec![]).unwrap();
+    app.keymap
+        .merge_toml(
+            r#"
+        [[bind]]
+        key = "alt+9"
+        command = "goto.file"
+        [[bind]]
+        key = "alt+8"
+        command = "goto.file"
+        when = "editor"
+        [[bind]]
+        key = "ctrl+z"
+        command = "keys.show"
+        [[bind]]
+        key = "alt+right"
+        command = "sync.now"
+        [[bind]]
+        key = "alt+7"
+        command = "subtab.next"
+    "#,
+        )
+        .unwrap();
+    let (hints, _) = crate::hintbar::english(&app);
+    assert!(hints
+        .iter()
+        .any(|h| h.key == "Alt+8" && h.label == "search"));
+    assert!(hints.iter().any(|h| h.key == "Alt+Left/Alt+7"));
+    assert!(hints.iter().all(|h| h.label != "undo"));
+    app.open_menu(3);
+    let Mode::Context(menu) = &app.mode else {
+        panic!()
+    };
+    assert_eq!(menu.keys[0], "Alt+8");
+    press(&mut app, KeyCode::Char('8'), KeyModifiers::ALT);
+    assert_eq!(palette(&app).text(), "");
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    app.focus_pane(app.docks.files);
+    assert_eq!(app.chord_of("goto.file"), "Alt+9");
+}
+
+#[test]
+fn shortcuts_reveal_hidden_pane_actions_without_saving_the_live_filter() {
+    let mut app = App::new_default();
+    app.execute("subtab.new", vec![]).unwrap();
+    app.hint_learning.mode = crate::hintbar::HintsMode::Off;
+    let show = |app: &mut App| press(app, KeyCode::Char('k'), KeyModifiers::ALT);
+    show(&mut app);
+    assert!(screen(&mut app).contains("Shortcuts for this pane"));
+    press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+    app.handle_paste("undo");
+    show(&mut app);
+    let pane = &app.panes[&app.focused_id()];
+    assert!(pane.wants_esc());
+    let saved = pane.save_state();
+    assert!(saved.get("current").is_none() && saved.get("query").is_none());
+    assert!(!saved.to_string().contains("Shortcuts for this pane"));
+    assert!(screen(&mut app).contains("Ctrl+Z"));
+}
+
+#[test]
 fn hints_show_the_bound_key_and_known_ones_give_their_place() {
     use crate::hintbar::{english, HintAction, KNOWN, KNOWN_GLOBAL};
     let file = TempFile::new("hint.rs", "fn main() {}\n");
@@ -7967,11 +8639,7 @@ fn hints_show_the_bound_key_and_known_ones_give_their_place() {
     // Search leaves after KNOWN_GLOBAL uses of its key.
     for _ in 0..KNOWN_GLOBAL {
         assert!(find(&app, "search").is_some());
-        press(
-            &mut app,
-            KeyCode::Char('N'),
-            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-        );
+        press(&mut app, KeyCode::Char('n'), KeyModifiers::ALT);
         app.mode = Mode::Normal;
     }
     assert!(find(&app, "search").is_none());
@@ -8489,7 +9157,8 @@ fn the_top_row_is_clicked_where_it_is_drawn() {
             };
             assert_eq!(shown, expected, "{hit:?} at {width} columns");
         }
-        let menus: Vec<Rect> = (0..crate::menubar::MENUS.len())
+        let menus: Vec<Rect> = crate::menubar::ORDER
+            .into_iter()
             .filter(|_| width >= crate::menubar::WORDS_FROM)
             .map(|i| rect_of(&app, &Hit::Menu(i)))
             .collect();
@@ -9260,4 +9929,265 @@ fn app_folder_transfer_conflicts_apply_all_cancel_and_summary_are_exact() {
         app.answer_confirm(true);
         assert!(app.quit);
     }
+}
+
+#[test]
+fn file_tab_context_uses_clicked_file_and_keyboard_uses_active_file() {
+    let a = TempFile::new("tabs-a", "alpha");
+    let b = TempFile::new("tabs-b", "beta");
+    let mut app = App::new_default();
+    for file in [&a, &b] {
+        app.execute(
+            "editor.open",
+            vec![file.path.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+    }
+    type_text(&mut app, "changed");
+    let (x, y) = find_text(&draw(&mut app), "tabs-a").unwrap();
+    right_click(&mut app, x, y);
+    let Mode::Context(menu) = &app.mode else {
+        panic!("no file menu")
+    };
+    assert_eq!(menu.dimmed, [false, false, true, false, false]);
+    press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+    let question = crate::confirm::asked(&app);
+    assert!(question.contains("tabs-b") && !question.contains("tabs-a"));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(app.focused_sub_tab_count(), 2);
+    draw_sized(&mut app, 50, 14);
+    press(&mut app, KeyCode::F(10), KeyModifiers::SHIFT);
+    press(&mut app, KeyCode::Char('t'), KeyModifiers::NONE);
+    let Mode::Context(menu) = &app.mode else {
+        panic!("no file menu")
+    };
+    assert_eq!(menu.dimmed, [false, false, false, true, false]);
+    press(&mut app, KeyCode::Char('l'), KeyModifiers::NONE);
+    let question = crate::confirm::asked(&app);
+    assert!(question.contains("tabs-a") && !question.contains("tabs-b"));
+    draw(&mut app);
+    let (x, y) = crate::confirm::yes_button(&app);
+    click(&mut app, x, y);
+    assert_eq!(app.focused_sub_tab_count(), 1);
+    assert!(screen(&mut app).contains("changed"));
+}
+
+#[test]
+fn terminal_right_click_closes_only_the_clicked_tab() {
+    let mut app = App::new_default();
+    for name in ["first-job", "second-job"] {
+        app.execute("term.new", vec![name.into()]).unwrap();
+    }
+    let (x, y) = find_text(&draw(&mut app), "first-job").unwrap();
+    right_click(&mut app, x, y);
+    let Mode::Context(menu) = &app.mode else {
+        panic!("no terminal tab menu")
+    };
+    assert!(menu.items[0]
+        .command
+        .as_str()
+        .starts_with("term.close_tab "));
+    assert!(menu.keys.is_empty());
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(app.focused_sub_tab_count(), 2);
+    draw(&mut app);
+    right_click(&mut app, x, y);
+    let (mx, my) = find_text(&draw(&mut app), "Close terminal session").unwrap();
+    click(&mut app, mx, my);
+    assert_eq!(app.focused_sub_tab_count(), 1);
+    assert!(screen(&mut app).contains("second-job"));
+}
+
+#[test]
+fn launcher_order_changes_live_with_settings_last_and_menu_arrows_in_visual_order() {
+    let mut app = App::new_default();
+    let top = screen(&mut app);
+    let top = top.lines().next().unwrap();
+    assert!(top.contains("File Edit Sessions View Go Run Help"), "{top}");
+    assert!(top.find("DB").unwrap() < top.find("OTP").unwrap());
+    assert!(top.trim_matches('"').trim_end().ends_with("Settings"));
+    app.execute(
+        "ui.reload_status_metrics",
+        vec!["[ui]\nlauncher_order='otp db mail'".into()],
+    )
+    .unwrap();
+    let top = screen(&mut app);
+    let top = top.lines().next().unwrap();
+    assert!(top.find("OTP").unwrap() < top.find("DB").unwrap());
+    assert!(top.trim_matches('"').trim_end().ends_with("Settings"));
+    for bad in ["otp OTP", "settings", "db,mail"] {
+        assert!(
+            crate::persist::ui_launcher_order(&format!("[ui]\nlauncher_order='{bad}'")).is_err()
+        );
+    }
+    app.open_menu(1);
+    for i in [6, 2, 3, 4, 5, 0] {
+        press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        assert!(
+            matches!(&app.mode,Mode::Context(menu) if menu.bar==Some(i) && menu.at.0==rect_of(&app,&Hit::Menu(i)).x)
+        );
+    }
+}
+
+#[test]
+fn kitty_addon_badge_tracks_the_modal_and_falls_back_to_text() {
+    use crate::preview::inline::graphics::{Display, Protocol};
+    let mut app = App::new_default();
+    app.execute("otp.open", Vec::new()).unwrap();
+    draw(&mut app);
+    assert!(app.image_paint(100, 30).is_none());
+    app.image_display = Display {
+        protocol: Protocol::Kitty,
+        cell: (9, 18),
+    };
+    let tile = app.image_paint(100, 30).unwrap();
+    assert_eq!((tile.placement.width, tile.placement.height), (18, 18));
+    assert!(tile.data.starts_with("iVBOR"));
+    assert!(app.image_paint(20, 5).is_none());
+    app.close_modal();
+    assert!(app.image_paint(100, 30).is_none());
+}
+
+#[test]
+fn root_creation_from_the_files_prompt_writes_the_typed_name() {
+    for (command, name, folder) in [
+        ("files.new_folder_prompt", "新目录", true),
+        ("files.new_file_prompt", "new note.txt", false),
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        let mut app = App::new_with_root(project.path());
+        app.execute(command, vec![]).unwrap();
+        assert!(matches!(app.mode, Mode::Palette(_)));
+        for ch in name.chars() {
+            press(&mut app, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let path = project.path().join(name);
+        let start = Instant::now();
+        while !path.exists() {
+            app.tick();
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{}",
+                screen(&mut app)
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(path.is_dir(), folder);
+        assert_eq!(path.is_file(), !folder);
+    }
+}
+
+#[test]
+fn desktop_paste_copies_files_and_folders_and_keeps_local_sources() {
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    let tree = from.path().join("资料");
+    let note = from.path().join("new note.txt");
+    std::fs::create_dir_all(tree.join("nested")).unwrap();
+    std::fs::write(tree.join("nested/data"), "nested").unwrap();
+    std::fs::write(&note, "original").unwrap();
+    for terminal in [false, true] {
+        let out = to
+            .path()
+            .join(if terminal { "terminal" } else { "desktop" });
+        std::fs::create_dir(&out).unwrap();
+        let mut app = App::new_with_root(&out);
+        app.focus_pane(app.docks.files);
+        if terminal {
+            let uri = url::Url::from_file_path(&note).unwrap();
+            app.handle_paste(&format!("copy\r\n{uri}\r\n{}\r\n", tree.display()));
+        } else {
+            app.open_context_menu((1, 1));
+            let Mode::Context(menu) = &app.mode else {
+                panic!()
+            };
+            let at = menu
+                .items
+                .iter()
+                .position(|item| item.command.as_str() == "files.paste")
+                .unwrap();
+            assert!(!menu.dimmed[at]);
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            crate::file_actions::paste::fixture::FILES.set(vec![note.clone(), tree.clone()]);
+            press(&mut app, KeyCode::Char('v'), KeyModifiers::CONTROL);
+        }
+        let start = Instant::now();
+        while app.transfer_running() {
+            app.tick();
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            std::fs::read_to_string(out.join("new note.txt")).unwrap(),
+            "original"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("资料/nested/data")).unwrap(),
+            "nested"
+        );
+        assert!(note.exists() && tree.exists());
+        for invalid in [
+            "--overwrite",
+            "file://remote/share/name",
+            "../bad",
+            "https://example.com",
+            "",
+        ] {
+            assert!(app.paste_file_text(invalid).is_err());
+        }
+    }
+}
+
+#[test]
+fn mac_prefix_uses_active_bindings_in_menus_and_keyboard_and_mouse_dispatch() {
+    let mut app = app_with_user_tabs();
+    app.keymap = crate::persist::preset_keymap("[keys]\npreset = 'mac'").0;
+    assert_eq!(app.chord_of("goto.file"), "F12 N");
+    assert_eq!(app.chord_of("keys.show"), "F12 K");
+    assert_eq!(app.chord_of("sync.now"), "F12 S");
+    app.open_menu(3);
+    let Mode::Context(menu) = &app.mode else {
+        panic!()
+    };
+    assert_eq!(&menu.keys[..3], &["F12 N", "F12 A", "F12 Shift+N"]);
+    app.handle_key(KeyCode::Esc.into());
+    app.handle_key(KeyCode::F(12).into());
+    assert!(screen_sized(&mut app, 36, 12).contains("Cancel shortcut"));
+    app.handle_key(KeyCode::Esc.into());
+    assert!(!app.prefix.pending);
+    app.handle_key(KeyCode::F(12).into());
+    type_text(&mut app, "]");
+    assert_eq!(active_name(&app), "notes");
+    app.handle_key(KeyCode::F(12).into());
+    screen_sized(&mut app, 120, 24);
+    let rect = app.hint_targets.iter().find(|(_, action)| {
+        matches!(action, crate::hintbar::HintAction::Keys(keys) if keys[0].code == KeyCode::Char('['))
+    }).unwrap().0;
+    click(&mut app, rect.x, rect.y);
+    assert_eq!(active_name(&app), "code");
+    app.handle_key(KeyCode::F(12).into());
+    type_text(&mut app, "a");
+    assert_eq!(palette(&app).text(), ">");
+}
+
+#[test]
+fn mac_prefix_respects_overrides_focus_and_literal_input() {
+    let mut app = App::new_default();
+    app.keymap = Keymap::preset("mac").unwrap();
+    app.keymap.merge_toml("[[bind]]\nkey='f12'\ncommand='goto.file'\n[[bind]]\nkey='f7'\ncommand='keys.prefix'\n[[bind]]\nkey='alt+n'\ncommand='palette.open'").unwrap();
+    assert_eq!(app.chord_of("goto.file"), "F12");
+    assert_eq!(app.chord_of("palette.open"), "F7 N");
+    app.handle_key(KeyCode::F(7).into());
+    app.set_application_focused(false);
+    assert!(!app.prefix.pending);
+    app.set_application_focused(true);
+    app.handle_key(KeyCode::F(7).into());
+    type_text(&mut app, "n");
+    assert_eq!(palette(&app).text(), ">");
+    type_text(&mut app, "å");
+    app.handle_key(KeyCode::F(7).into());
+    app.handle_paste("中文");
+    assert!(!app.prefix.pending);
+    assert_eq!(palette(&app).text(), ">å中文");
 }

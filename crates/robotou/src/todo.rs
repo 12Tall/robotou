@@ -1,7 +1,7 @@
 //! Personal tasks, not the source-comment TODO scanner.
 mod details;
 pub(crate) mod timing;
-use crate::personal::{changed, Action, Board, Field, Form, Key, Row};
+use crate::personal::{changed, Action, Board, Draft, Field, Form, Key, Row};
 use anyhow::{ensure, Context, Result};
 use chrono::{Datelike, Local, NaiveDate};
 use ratatui::crossterm::event::KeyCode;
@@ -28,6 +28,52 @@ const VIEWS: [&str; 7] = [
 ];
 const FORMAT: &str = "Title | YYYY-MM-DD | 1-3 | tags · Enter / Esc";
 
+struct TaskFields<'a> {
+    title: &'a str,
+    due: Option<String>,
+    p: i64,
+    tags: &'a str,
+}
+
+impl<'a> TaskFields<'a> {
+    fn parse(text: &'a str) -> Result<Self> {
+        let mut parts = text.split('|').map(str::trim);
+        let title = parts.next().unwrap_or_default();
+        let due = parts
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(str::parse::<NaiveDate>)
+            .transpose()?;
+        // SQLite compares ISO dates as text; keep the year fixed-width.
+        ensure!(
+            due.is_none_or(|d| (1..=9999).contains(&d.year())),
+            "{}",
+            tr(FORMAT)
+        );
+        let due = due.map(|d| d.to_string());
+        let p = parts
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("2")
+            .parse::<i64>()?;
+        let tags = parts.next().unwrap_or_default();
+        ensure!(
+            !title.is_empty()
+                && parts.next().is_none()
+                && (1..=3).contains(&p)
+                && !text.chars().any(char::is_control),
+            "{}",
+            tr(FORMAT)
+        );
+        Ok(Self {
+            title,
+            due,
+            p,
+            tags,
+        })
+    }
+}
+
 impl Tasks {
     fn list(&self, db: &Connection, today: NaiveDate) -> Result<Vec<Row>> {
         self.list_at(db, today, Local::now().time())
@@ -44,10 +90,11 @@ impl Tasks {
             "WITH visible AS (
                 SELECT t.*, COALESCE(pi.list_name,i.list_name,'') AS list_name,
                     COALESCE(i.note,'') AS note, i.parent_id, p.title AS parent_title,
-                    s.clock,s.rule,s.lead,s.snooze,s.notified,
+                    s.clock,s.rule,s.lead,s.snooze,s.notified,a.at_utc,
                     (t.due<?2 OR (t.due=?2 AND s.clock<?8)) AS late
                 FROM tasks t LEFT JOIN task_info i ON i.task_id=t.id
                 LEFT JOIN task_timing s ON s.task_id=t.id
+                LEFT JOIN task_alarm a ON a.task_id=t.id
                 LEFT JOIN tasks p ON p.id=i.parent_id LEFT JOIN task_info pi ON pi.task_id=p.id
                 WHERE t.done=(?1=3) AND CASE ?1
                     WHEN 1 THEN t.due=?2 WHEN 2 THEN late WHEN 4 THEN t.due=?3
@@ -56,7 +103,7 @@ impl Tasks {
             )
             SELECT id,revision,title,due,priority,tags,done,list_name,note,parent_title,
                 (SELECT COUNT(*) FROM task_info WHERE parent_id=visible.id),
-                clock, rule, lead, snooze, COALESCE(late,0),COALESCE(notified,0)
+                clock, rule, lead, snooze, COALESCE(late,0),COALESCE(notified,0),at_utc
             FROM visible
             ORDER BY CASE WHEN ?7 THEN list_name END COLLATE NOCASE,
                 CASE WHEN ?7 THEN COALESCE(parent_id,id) END,
@@ -91,20 +138,24 @@ impl Tasks {
             {
                 return Ok(None);
             }
-            let mark = if r.get::<_, bool>(6)? {
+            let done = r.get::<_, bool>(6)?;
+            let late = r.get::<_, bool>(15)?;
+            let mark = if done {
                 "✓"
-            } else if r.get::<_, bool>(15)? {
+            } else if late {
                 "!"
             } else {
                 "·"
             };
             let mut label = format!("{mark} P{p} ");
+            let due_start = label.len();
             if !due.is_empty() {
                 label.push_str(&format!("{due} "));
                 if let Some(clock) = r.get::<_, Option<String>>(11)? {
                     label.push_str(&format!("{clock} "));
                 }
             }
+            let title_start = label.len();
             if parent.is_some() {
                 label.push_str("  ↳ ");
             }
@@ -124,6 +175,14 @@ impl Tasks {
                 ));
             } else if r.get::<_, i64>(16)? == 1 {
                 label.push_str(" ⏰");
+            } else if let Some(at) = r
+                .get::<_, Option<i64>>(17)?
+                .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+            {
+                label.push_str(&format!(
+                    " ⏰ {}",
+                    at.with_timezone(&Local).format("%Y-%m-%d %H:%M")
+                ));
             } else if r.get::<_, i64>(16)? == 0 && r.get::<_, Option<i64>>(13)?.is_some() {
                 label.push_str(" •");
             }
@@ -136,6 +195,7 @@ impl Tasks {
             if let Some(parent) = parent {
                 label.push_str(&format!(" ← {parent}"));
             }
+            let title_end = label.len();
             if !tags.is_empty() {
                 label.push_str(&format!("  {tags}"));
             }
@@ -143,6 +203,13 @@ impl Tasks {
                 label.push_str(&format!("  · {note}"));
             }
             Ok(Some(Row {
+                task: Some(crate::personal::TaskColumns {
+                    priority: p,
+                    done,
+                    late,
+                    due: due_start..title_start,
+                    title: title_start..title_end,
+                }),
                 date: None,
                 schedule: None,
                 key: Some(Key(r.get(0)?, r.get(1)?)),
@@ -161,6 +228,9 @@ impl Board for Tasks {
     const ICON: &'static str = "☑";
     const OPEN: &'static str = "Todo: personal tasks";
     const COMMAND: &'static str = "todo.open";
+    const NEW: &'static str = "todo.new";
+    const NEW_TITLE: &'static str = "New task";
+    const NEW_SLASH: &'static str = "todo new";
     const TABS: &'static [&'static str] = &[
         "1 Open",
         "2 Today",
@@ -171,29 +241,38 @@ impl Board for Tasks {
         "7 Reminders",
     ];
     const CONTROLS: &'static [(KeyCode, &'static str)] = &[
-        (KeyCode::Char('f'), "f Filter"),
-        (KeyCode::Char('u'), "u Sync"),
+        (KeyCode::Char('f'), "Ctrl+F Filter"),
         (KeyCode::Char('s'), "s Sort"),
         (KeyCode::Char('g'), "g Group"),
         (KeyCode::Char('d'), "d Details"),
         (KeyCode::Char('t'), "t Timing"),
         (KeyCode::Char('z'), "z Snooze"),
         (KeyCode::Char('+'), "+ Subtask"),
-        (KeyCode::Char('m'), "m Mark"),
-        (KeyCode::Char('a'), "a All"),
+        (KeyCode::Char(' '), "Space Mark"),
+        (KeyCode::Char('a'), "Ctrl+A All"),
     ];
     const FIELDS: &'static [Field] = &[Field::Title, Field::Due, Field::Priority, Field::Tags];
     fn view(&self) -> usize {
         self.view
     }
+    fn initial(&self, _: Option<NaiveDate>, _: Option<u32>) -> Draft {
+        let today = Local::now().date_naive();
+        match self.view {
+            1 => Draft::task(today),
+            4 => Draft::task(today + chrono::Days::new(1)),
+            _ => Draft::new(String::new()),
+        }
+    }
     fn filter(&mut self) -> Option<&mut String> {
         Some(&mut self.filter)
+    }
+    fn filtered(&self) -> bool {
+        !self.filter.is_empty()
     }
     const BATCH: bool = true;
     fn completed_view(&self) -> bool {
         self.view == 3
     }
-    const FORMAT: &'static str = FORMAT;
     const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS tasks(
         id INTEGER PRIMARY KEY AUTOINCREMENT,revision INTEGER NOT NULL DEFAULT 1,
         title TEXT NOT NULL,due TEXT,priority INTEGER NOT NULL CHECK(priority BETWEEN 1 AND 3),
@@ -207,10 +286,19 @@ impl Board for Tasks {
             task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
             clock TEXT,rule TEXT NOT NULL DEFAULT 'once',lead INTEGER CHECK(lead BETWEEN 0 AND 1439),
             snooze INTEGER,notified INTEGER NOT NULL DEFAULT 0 CHECK(notified BETWEEN 0 AND 2));
-        CREATE TRIGGER IF NOT EXISTS task_reschedule AFTER UPDATE OF due ON tasks
+        CREATE TABLE IF NOT EXISTS task_alarm(
+            task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,at_utc INTEGER NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS task_alarm_clear AFTER DELETE ON task_timing BEGIN
+            DELETE FROM task_alarm WHERE task_id=OLD.task_id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS task_reschedule_v2 AFTER UPDATE OF due ON tasks
         WHEN NEW.due IS NOT OLD.due BEGIN
-            UPDATE task_timing SET snooze=NULL,notified=0 WHERE task_id=NEW.id;
-            DELETE FROM task_timing WHERE task_id=NEW.id AND NEW.due IS NULL;
+            UPDATE task_timing SET snooze=NULL,notified=0 WHERE task_id=NEW.id
+                AND NOT EXISTS(SELECT 1 FROM task_alarm WHERE task_id=NEW.id);
+            DELETE FROM task_timing WHERE task_id=NEW.id AND NEW.due IS NULL
+                AND NOT EXISTS(SELECT 1 FROM task_alarm WHERE task_id=NEW.id);
+            UPDATE task_timing SET clock=NULL,rule='once',lead=NULL
+                WHERE task_id=NEW.id AND NEW.due IS NULL;
         END";
     fn header(&self) -> String {
         let sort = if self.grouped {
@@ -234,35 +322,16 @@ impl Board for Tasks {
     fn rows(&self, db: &Connection, _: &Path) -> Result<Vec<Row>> {
         self.list(db, Local::now().date_naive())
     }
+    fn validate_new(text: &str) -> Result<()> {
+        TaskFields::parse(text).map(drop)
+    }
     fn save(&self, db: &Connection, key: Option<Key>, text: &str) -> Result<()> {
-        let mut parts = text.split('|').map(str::trim);
-        let title = parts.next().unwrap_or_default();
-        let due = parts
-            .next()
-            .filter(|s| !s.is_empty())
-            .map(str::parse::<NaiveDate>)
-            .transpose()?;
-        // SQLite compares ISO dates as text; keep the year fixed-width.
-        ensure!(
-            due.is_none_or(|d| (1..=9999).contains(&d.year())),
-            "{}",
-            tr(FORMAT)
-        );
-        let due = due.map(|d| d.to_string());
-        let p = parts
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("2")
-            .parse::<i64>()?;
-        let tags = parts.next().unwrap_or_default();
-        ensure!(
-            !title.is_empty()
-                && parts.next().is_none()
-                && (1..=3).contains(&p)
-                && !text.chars().any(char::is_control),
-            "{}",
-            tr(FORMAT)
-        );
+        let TaskFields {
+            title,
+            due,
+            p,
+            tags,
+        } = TaskFields::parse(text)?;
         let affected = match key {
             None => db.execute(
                 "INSERT INTO tasks(title,due,priority,tags) VALUES(?,?,?,?)",
@@ -313,7 +382,7 @@ impl Board for Tasks {
                     reset_selection: false,
                 });
             }
-            KeyCode::Char(' ') => {
+            KeyCode::Char('D') => {
                 if let Some((db, key)) = selected {
                     timing::toggle(db, key)?;
                 }
@@ -333,7 +402,7 @@ impl Board for Tasks {
 mod tests {
     #[test]
     fn planner_keeps_its_keys_when_storage_is_unavailable() {
-        crate::personal::tests::unavailable::<Tasks>(KeyCode::Char(' '), KeyCode::Left);
+        crate::personal::tests::unavailable::<Tasks>(KeyCode::Char('D'), KeyCode::Left);
     }
     #[test]
     fn planner_unhandled_keys_pass_through_without_reload() {
@@ -416,7 +485,7 @@ mod tests {
         let row = tasks.list(&db, now)?.remove(0);
         assert!(row.label.contains("#dev") && row.label.contains("P1"));
         let key = row.key.unwrap();
-        tasks.action(KeyCode::Char(' '), Some((&db, key)))?;
+        tasks.action(KeyCode::Char('D'), Some((&db, key)))?;
         assert!(tasks.save(&db, Some(key), "stale").is_err());
         assert!(tasks.delete(&db, key).is_err());
         assert!(tasks.list(&db, now)?.is_empty());

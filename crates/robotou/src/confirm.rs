@@ -157,15 +157,26 @@ pub(crate) fn clamped_scroll(requested: u16, content_rows: u16, viewport_rows: u
 pub enum Then {
     /// Run the command with [`CONFIRMED`] added.
     Run,
+    /// Continue the requested form after enabling its add-on.
+    NewItem {
+        addon: String,
+        launcher: String,
+        command: &'static str,
+    },
     /// Quit with an extra option to leave resumable terminals running.
     Quit,
+    /// Choose a source for unsaved files without submitting the chat.
+    AgentFiles(Box<crate::agent::DraftBatch>),
     /// Open another workspace.
     Switch(Switch),
     InstallServer(Box<crate::remote_server::InstallJob>),
     InstallRecommendations(Box<crate::lsp::recommend::Batch>),
+    LspPackage(crate::lsp::manage::Change),
+    ProjectDownloads(Box<crate::lsp::recommend::Batch>),
     SaveNew(crate::file_actions::NewFile),
     MoveCut(Box<crate::file_actions::MovePlan>),
     CopyRemote(Box<crate::file_actions::CopyPlan>),
+    PasteUpload(Box<crate::file_actions::paste::Upload>),
     #[cfg(any(target_os = "linux", windows))]
     Drafts(crate::drafts::Approval),
     /// Nothing: the box only tells something, with one button that closes it.
@@ -176,6 +187,8 @@ pub enum Then {
 enum Choice {
     Cancel,
     Keep,
+    Saved,
+    Deny,
     Yes,
 }
 
@@ -228,6 +241,8 @@ impl ConfirmState {
         match self.then {
             Then::Info => &[Choice::Yes],
             Then::Quit => &[Choice::Cancel, Choice::Keep, Choice::Yes],
+            Then::AgentFiles(_) => &[Choice::Cancel, Choice::Saved, Choice::Yes],
+            Then::ProjectDownloads(_) => &[Choice::Cancel, Choice::Deny, Choice::Yes],
             _ => &[Choice::Cancel, Choice::Yes],
         }
     }
@@ -270,8 +285,13 @@ fn place(screen: Rect, state: &ConfirmState) -> Placed {
         .iter()
         .map(|&choice| {
             let label = match choice {
+                Choice::Cancel if matches!(state.then, Then::ProjectDownloads(_)) => {
+                    tr("Later").to_string()
+                }
                 Choice::Cancel => tr("Cancel").to_string(),
+                Choice::Deny => tr("Do not download").to_string(),
                 Choice::Keep => tr("Keep running").to_string(),
+                Choice::Saved => tr("S Saved copy").to_string(),
                 Choice::Yes => state.confirm.yes.clone(),
             };
             (choice, label)
@@ -341,7 +361,9 @@ pub fn render(frame: &mut Frame, screen: Rect, state: &ConfirmState) {
         } else {
             Style::default()
         };
-        if choice == Choice::Yes && !state.info() {
+        if matches!(state.then, Then::AgentFiles(_)) && choice != Choice::Cancel {
+            style = style.fg(Color::LightCyan);
+        } else if choice == Choice::Yes && !state.info() {
             style = style.fg(Color::Red);
         }
         frame.render_widget(
@@ -392,6 +414,49 @@ impl App {
         // shortcut down must leave the default Cancel choice in place.
         if key.kind == KeyEventKind::Repeat
             && matches!(state.confirm.command.as_str(), "app.quit" | "app.detach")
+        {
+            return;
+        }
+        if matches!(state.then, Then::AgentFiles(_)) {
+            if key.kind != KeyEventKind::Press
+                || key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                return;
+            }
+            match key.code {
+                KeyCode::Char('s' | 'S') => return self.choose_confirm(Choice::Saved),
+                KeyCode::Char('e' | 'E') => return self.choose_confirm(Choice::Yes),
+                KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Enter
+                | KeyCode::Esc => {}
+                _ => return,
+            }
+        }
+        // A late project prompt must never turn typing or a held key into consent.
+        if matches!(state.then, Then::ProjectDownloads(_) | Then::LspPackage(_))
+            && (key.kind == KeyEventKind::Repeat
+                || !matches!(
+                    key.code,
+                    KeyCode::Tab
+                        | KeyCode::BackTab
+                        | KeyCode::Up
+                        | KeyCode::Down
+                        | KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::PageUp
+                        | KeyCode::PageDown
+                        | KeyCode::Enter
+                        | KeyCode::Esc
+                ))
         {
             return;
         }
@@ -499,6 +564,30 @@ impl App {
             return;
         };
         self.changed = true;
+        if let Then::AgentFiles(batch) = state.then {
+            self.finish_agent_file_choice(
+                *batch,
+                match choice {
+                    Choice::Saved => Some(false),
+                    Choice::Yes => Some(true),
+                    _ => None,
+                },
+            );
+            return;
+        }
+        if let Then::LspPackage(change) = state.then {
+            self.decide_lsp_package(change, choice == Choice::Yes);
+            return;
+        }
+        if let Then::ProjectDownloads(batch) = state.then {
+            let answer = match choice {
+                Choice::Yes => Some(true),
+                Choice::Deny => Some(false),
+                _ => None,
+            };
+            self.decide_project_downloads(*batch, answer);
+            return;
+        }
         if choice == Choice::Cancel {
             // Nothing is left half-agreed.
             self.quit_armed = false;
@@ -514,12 +603,27 @@ impl App {
                 args.push(CONFIRMED.to_string());
                 self.run_command(state.confirm.command.as_str(), args);
             }
+            Then::NewItem {
+                addon,
+                launcher,
+                command,
+            } => {
+                if let Err(error) = self.launch_addon(&addon, &launcher, true, Some(command)) {
+                    self.alert(error.to_string());
+                }
+            }
             Then::Switch(to) => {
                 self.workspace_switch_armed = true;
                 self.switch_workspace(to);
             }
             Then::InstallServer(job) => self.start_server_install(*job),
             Then::InstallRecommendations(batch) => self.install_recommendations(*batch),
+            Then::LspPackage(_) | Then::ProjectDownloads(_) | Then::AgentFiles(_) => unreachable!(),
+            Then::PasteUpload(plan) => {
+                if let Err(err) = self.confirm_paste_upload(*plan) {
+                    self.alert(err.to_string());
+                }
+            }
             Then::CopyRemote(approved) => {
                 if let Err(err) = self.confirm_remote_copy(*approved) {
                     self.alert(err.to_string());

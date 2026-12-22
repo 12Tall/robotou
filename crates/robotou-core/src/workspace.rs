@@ -86,6 +86,8 @@ pub struct DockSizes {
     pub right_width: u16,
     /// Height of the terminal dock at the bottom of the centre column.
     pub bottom_height: u16,
+    /// Height of history when it spans the file tree and the main view.
+    pub git_height: u16,
     /// Share of the left column given to the files panel; git gets the rest.
     pub left_split: f32,
 }
@@ -96,6 +98,7 @@ impl Default for DockSizes {
             left_width: 28,
             right_width: 40,
             bottom_height: 12,
+            git_height: 13,
             left_split: 0.5,
         }
     }

@@ -1,10 +1,18 @@
 //! Read-only file previews made by converters installed beside the file.
 
 mod hosts;
+pub(crate) mod inline;
 mod kinds;
 mod outside;
 mod pane;
+mod rich;
+#[cfg(feature = "mail")]
+pub(crate) use rich::mail_body;
 mod tools;
+mod window;
+#[cfg(windows)]
+pub(crate) use window::run_windows;
+pub(crate) use window::Window;
 
 use std::collections::HashMap;
 use std::path::Path;

@@ -8,7 +8,7 @@ use crate::net::{Security, Server};
 use crate::oauth::Provider;
 
 /// How an account signs in.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Auth {
     /// A password or app password (IMAP LOGIN, SMTP AUTH PLAIN/LOGIN).
@@ -40,7 +40,7 @@ impl std::fmt::Debug for Auth {
 }
 
 /// One mail account.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
     /// The address mail is sent from.
     pub address: String,

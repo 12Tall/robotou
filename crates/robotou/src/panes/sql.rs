@@ -38,6 +38,34 @@ use robotou_sql::history::{self, History};
 use robotou_sql::{split, Cell, Event, OpenMode, QueryResult, Worker};
 use serde_json::{json, Value};
 
+/// Both SQL forms start below the pane's one-line toolbar. Keep keyboard
+/// focus, completion anchors and pane-relative clicks on the same row.
+#[derive(Debug, Default, Clone, Copy)]
+struct FormLayout {
+    header: usize,
+    skip: usize,
+    height: usize,
+}
+
+impl FormLayout {
+    fn new(header: usize, focus: usize, height: u16) -> Self {
+        let height = usize::from(height);
+        Self {
+            header,
+            skip: (header + focus + 1).saturating_sub(height),
+            height,
+        }
+    }
+
+    fn field_at(self, row: u16) -> Option<usize> {
+        let y = usize::from(row).checked_sub(1)?;
+        if y >= self.height {
+            return None;
+        }
+        (y + self.skip).checked_sub(self.header)
+    }
+}
+
 /// Rows `sql_query` returns when the call does not say, and at most.
 const AGENT_ROWS: usize = 50;
 const AGENT_MAX_ROWS: usize = 500;
@@ -207,6 +235,10 @@ pub struct SqlPane {
     confirm_write: bool,
     decision: Decision,
     result: Option<QueryResult>,
+    last_query_error: Option<String>,
+    // Desktop-only estimates, sampled once per result. Zero in widths.1 means automatic.
+    auto_widths: Vec<u16>,
+    auto_padding: u16,
     result_content: robotou_core::scrollbar::ScrollContent,
     result_kind: ResultKind,
     results_focus: bool,
@@ -216,8 +248,8 @@ pub struct SqlPane {
     left: usize,
     col: usize,
     /// Column widths (the header and its gap) the user set by dragging a header's right edge,
-    /// for the columns they were set for: a result with other columns starts again from
-    /// [`COLUMN_WIDTH`], while paging or sorting a table keeps them.
+    /// for the columns they were set for: a result with other columns starts again with
+    /// automatic widths, while paging or sorting a table keeps them.
     widths: (Vec<String>, Vec<u16>),
     /// A header's right edge being dragged: the column, where the drag started, its width then.
     resizing: Option<(usize, u16, u16)>,
@@ -358,6 +390,9 @@ impl SqlPane {
             confirm_write: false,
             decision: Decision::default(),
             result: None,
+            last_query_error: None,
+            auto_widths: Vec::new(),
+            auto_padding: 0,
             result_content: robotou_core::scrollbar::ScrollContent::new(),
             result_kind: ResultKind::Query,
             results_focus: false,
@@ -445,7 +480,10 @@ impl SqlPane {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        pane.console = Some(format!("{name}: {}", table.unwrap_or("console")));
+        pane.console = Some(format!(
+            "{name}: {}",
+            table.unwrap_or_else(|| tr("console"))
+        ));
         // The panel has the tree; the console is the draft and the results.
         pane.tree.open = false;
         pane.tree.focus = false;
@@ -806,7 +844,7 @@ impl SqlPane {
             }
         }
         if let Err(err) = self.load_page(view, true) {
-            self.message = format!("Error: {err:#}");
+            self.message = t!("Error: {err}", err = format!("{err:#}"));
         }
     }
 
@@ -951,6 +989,13 @@ impl SqlPane {
     }
 
     fn replace_result(&mut self, result: Option<QueryResult>) {
+        self.last_query_error = None;
+        self.auto_padding = 0;
+        self.auto_widths = result
+            .as_ref()
+            .filter(|_| robotou_core::graphics::cell_size().is_some())
+            .map(draw::preferred_widths)
+            .unwrap_or_default();
         self.result = result;
         self.result_content.changed();
     }
@@ -1207,7 +1252,39 @@ impl SqlPane {
             Some(result) if self.widths.0 == result.columns => self.widths.1.get(column).copied(),
             _ => None,
         };
-        set.unwrap_or(COLUMN_WIDTH).clamp(1, room)
+        set.filter(|&w| w != 0)
+            .or_else(|| self.auto_widths.get(column).map(|w| w + self.auto_padding))
+            .unwrap_or(COLUMN_WIDTH)
+            .clamp(1, room)
+    }
+
+    // Share spare room without displacing columns or changing a user-dragged width.
+    fn fit_desktop_columns(&mut self) {
+        if self.auto_widths.is_empty() || self.resizing.is_some() {
+            return;
+        }
+        let manual = self
+            .result
+            .as_ref()
+            .is_some_and(|r| self.widths.0 == r.columns);
+        let mut free = self.result_area.width;
+        let mut count = 0;
+        for (i, &natural) in self.auto_widths.iter().enumerate() {
+            let fixed = if manual { self.widths.1[i] } else { 0 };
+            let width = if fixed == 0 {
+                count += 1;
+                natural
+            } else {
+                fixed
+            };
+            let Some(rest) = free.checked_sub(width) else {
+                self.auto_padding = 0;
+                return;
+            };
+            free = rest;
+        }
+        self.left = 0;
+        self.auto_padding = free.checked_div(count).unwrap_or_default().min(6);
     }
 
     /// Sets column `column`'s width, its gap included.
@@ -1216,10 +1293,7 @@ impl SqlPane {
             return;
         };
         if self.widths.0 != result.columns {
-            self.widths = (
-                result.columns.clone(),
-                vec![COLUMN_WIDTH; result.columns.len()],
-            );
+            self.widths = (result.columns.clone(), vec![0; result.columns.len()]);
         }
         let room = self.result_area.width.max(MIN_COLUMN_WIDTH);
         if let Some(w) = self.widths.1.get_mut(column) {
@@ -2047,7 +2121,7 @@ impl SqlPane {
 
     fn report(&mut self, result: Result<()>, ctx: &mut Ctx) {
         if let Err(err) = result {
-            self.message = format!("Error: {err:#}");
+            self.message = t!("Error: {err}", err = format!("{err:#}"));
             ctx.notify(self.message.clone());
         }
     }
@@ -2528,12 +2602,18 @@ impl Pane for SqlPane {
         commands()
     }
     fn hints(&self) -> Vec<(String, String)> {
+        if let Some(form) = &self.wizard {
+            return form.hints();
+        }
+        if self.params.is_some() {
+            return crate::hintbar::pairs(&[("Tab", "next field"), ("Enter", "run")]);
+        }
         if self.panel {
             return [
                 ("Enter", "open in a console"),
                 ("→/←", "expand/collapse"),
                 ("n", "new connection"),
-                ("r", "refresh"),
+                ("F5", "refresh"),
                 ("Delete", "remove"),
             ]
             .into_iter()
@@ -3146,7 +3226,13 @@ impl Pane for SqlPane {
             }
             return Handled::Yes;
         }
-        if self.params.is_some() || self.cell_edit.is_some() {
+        if let Some(form) = &mut self.params {
+            if ev.kind == MouseEventKind::Down(MouseButton::Left) {
+                form.click(ev.row);
+            }
+            return Handled::Yes;
+        }
+        if self.cell_edit.is_some() {
             return Handled::Yes;
         }
         if let Some((column, from, width)) = self.resizing {
@@ -3595,6 +3681,7 @@ impl SqlPane {
                     self.message
                         .push_str(tr("; the statements before it ran and are not undone"));
                 }
+                self.last_query_error = Some(self.message.clone());
                 self.end_batch();
                 return;
             }

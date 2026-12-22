@@ -91,7 +91,7 @@ fn chrome() -> BTreeSet<String> {
     ] {
         add(scope.title());
     }
-    for (_, _, what) in crate::palette::SETTINGS {
+    for (_, _, what) in crate::palette::search::EXTRA_SETTINGS {
         add(what);
     }
     // Add-on descriptors are localization source keys even when a contribution is not currently
@@ -130,6 +130,8 @@ fn chrome() -> BTreeSet<String> {
             ..HostPickerState::default()
         }),
         Mode::Ports(crate::ports::PortsState::default()),
+        Mode::Quark(Box::default()),
+        Mode::Usb(crate::usb::Picker::default()),
         Mode::Ports(crate::ports::PortsState::choosing(
             robotou_remote::forward::ForwardRule::parse("8080").unwrap(),
         )),
@@ -297,67 +299,6 @@ fn every_piece_of_chrome_is_translated_into_chinese() {
         missing.len(),
         missing.join("\n")
     );
-}
-
-#[cfg(feature = "mail")]
-#[test]
-fn every_web_mail_key_is_translated_with_the_same_placeholders() {
-    fn placeholders(text: &str) -> BTreeSet<&str> {
-        let mut out = BTreeSet::new();
-        let mut rest = text;
-        while let Some(open) = rest.find('{') {
-            rest = &rest[open + 1..];
-            let Some(close) = rest.find('}') else { break };
-            out.insert(&rest[..close]);
-            rest = &rest[close + 1..];
-        }
-        out
-    }
-
-    let keys = robotou_mail_addon::web::web_i18n::KEYS;
-    assert!(
-        keys.len() > 150,
-        "Web Mail has a substantial restricted dictionary"
-    );
-    let unique: BTreeSet<&str> = keys.iter().copied().collect();
-    assert_eq!(
-        unique.len(),
-        keys.len(),
-        "Web Mail keys must not be duplicated"
-    );
-    for &lang in &Lang::ALL[1..] {
-        let catalog = catalog(lang);
-        for key in keys {
-            let translated = catalog
-                .get(key)
-                .unwrap_or_else(|| panic!("{} Web Mail key is missing: {key:?}", lang.code()));
-            assert_eq!(
-                placeholders(key),
-                placeholders(translated),
-                "{} placeholders differ for {key:?}",
-                lang.code()
-            );
-        }
-    }
-
-    // This sidecar is not scanned by the Rust literal collector above, so independently ensure
-    // every literal t('English key') call in the actual shipped HTML belongs to the dictionary.
-    let html = include_str!("../../robotou-mail-addon/src/web/app.html");
-    for (at, _) in html.match_indices("t('") {
-        if at > 0 {
-            let previous = html.as_bytes()[at - 1];
-            if previous.is_ascii_alphanumeric() || previous == b'_' {
-                continue;
-            }
-        }
-        let after = &html[at + 3..];
-        let end = after.find('\'').expect("terminated Web translation key");
-        let key = &after[..end];
-        assert!(
-            unique.contains(key),
-            "Web Mail key is not exported: {key:?}"
-        );
-    }
 }
 
 #[test]

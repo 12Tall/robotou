@@ -44,6 +44,10 @@ pub enum StatusItem {
     Cursor,
     Language,
     Jobs,
+    Sync,
+    SyncRetry,
+    SyncSetup,
+    Keys,
     Metrics,
 }
 
@@ -179,6 +183,86 @@ impl App {
         self.mode = Mode::Context(menu);
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ssh_route_menu(&mut self, args: &[String]) -> anyhow::Result<()> {
+        use robotou_remote::route;
+        let mut names = match args {
+            [] => route::selected()?,
+            [op] if op == "system" => {
+                route::save(&[])?;
+                self.notify(t!("New SSH connections will use the system route"));
+                return Ok(());
+            }
+            [op, names @ ..] if op == "use" && !names.is_empty() => {
+                route::save(names)?;
+                self.notify(t!(
+                    "New SSH connections will only use {names}",
+                    names = names.join(", ")
+                ));
+                return Ok(());
+            }
+            [op, _, names @ ..] if op == "toggle" => names.to_vec(),
+            _ => anyhow::bail!(t!("Usage: ssh route [system | use <interface>…]")),
+        };
+        let toggled = args.get(1);
+        if let Some(name) = toggled {
+            if names.contains(name) {
+                names.retain(|s| s != name);
+            } else {
+                names.push(name.clone());
+            }
+        }
+        let mut items = Vec::new();
+        let mut selected = 0;
+        let list = names.join(" ");
+        let interfaces = route::interfaces(&names);
+        let width = interfaces
+            .iter()
+            .map(|(name, _)| name.len())
+            .max()
+            .unwrap_or(0);
+        for (name, online) in interfaces {
+            if toggled == Some(&name) {
+                selected = items.len();
+            }
+            let mark = if names.contains(&name) { "[x]" } else { "[ ]" };
+            let kind = tr(route::interface_kind(&name));
+            let state = if online { "" } else { tr("offline") };
+            items.push(MenuItem {
+                label: format!("{mark} {name:<width$}  {kind}  {state}")
+                    .trim_end()
+                    .to_owned(),
+                key: String::new(),
+                command: format!("ssh.route toggle {name} {list}").into(),
+            });
+        }
+        let (label, command) = match names.as_slice() {
+            [] => (t!("Use system routing"), "ssh.route system".to_owned()),
+            [name] => (t!("Use only {name}", name), format!("ssh.route use {list}")),
+            _ => (
+                t!("Balance across {count} interfaces", count = names.len()),
+                format!("ssh.route use {list}"),
+            ),
+        };
+        items.push(MenuItem {
+            label,
+            key: "Ctrl+S".into(),
+            command: command.into(),
+        });
+        self.open_status_menu(
+            t!("SSH · select local interfaces"),
+            items,
+            Vec::new(),
+            (1, 0),
+        );
+        let hint = crate::ui::regions(self.screen, self.hint_row()).hint;
+        if let Mode::Context(menu) = &mut self.mode {
+            menu.at.1 = menu.at.1.saturating_sub(hint.height);
+            menu.selected = selected;
+        }
+        Ok(())
+    }
+
     /// A click on the status bar does what its item stands for. Returns whether there was one.
     pub(crate) fn click_status(&mut self, ev: MouseEvent) -> bool {
         let Some(item) = self
@@ -203,6 +287,11 @@ impl App {
             StatusItem::Place if self.remote.workspace.is_some() => {
                 let items = vec![
                     entry(tr("Switch workspace…").to_string(), "workspace.pick"),
+                    entry(tr("SSH: connection status").to_string(), "ssh.status"),
+                    #[cfg(target_os = "linux")]
+                    entry(tr("SSH network interfaces…").to_string(), "ssh.route"),
+                    #[cfg(target_os = "linux")]
+                    entry(tr("Connection center").to_string(), "session.connections"),
                     entry(tr("Ports: forward one here…").to_string(), "remote.ports"),
                     entry(tr("Terminal on the host").to_string(), "remote.terminal"),
                     entry(tr("Close remote workspace").to_string(), "remote.close"),
@@ -214,6 +303,10 @@ impl App {
                     entry(tr("Switch workspace…").to_string(), "workspace.pick"),
                     entry(tr("Open remote workspace…").to_string(), "remote.open"),
                     entry(tr("Connect to SSH host…").to_string(), "ssh.connect"),
+                    #[cfg(target_os = "linux")]
+                    entry(tr("SSH network interfaces…").to_string(), "ssh.route"),
+                    #[cfg(target_os = "linux")]
+                    entry(tr("Connection center").to_string(), "session.connections"),
                 ];
                 self.open_status_menu(tr("Workspace").to_string(), items, Vec::new(), at);
             }
@@ -262,16 +355,28 @@ impl App {
                     .and_then(|(path, _)| self.lsp.key_for_path(&path))
                     .is_some();
                 let items = vec![
+                    entry(tr("Manage language servers").to_string(), "lsp.manage"),
                     entry(tr("Show language server status").to_string(), "lsp.status"),
                     entry(
                         tr("Restart language server").to_string(),
                         "lsp.status restart",
                     ),
                 ];
-                let dimmed = vec![false, !can_restart];
+                let dimmed = vec![false, false, !can_restart];
                 self.open_status_menu(tr("Language server").to_string(), items, dimmed, at);
             }
+            StatusItem::Sync => self.run_command(
+                if self.sync_view.running {
+                    "sync.history"
+                } else {
+                    "sync.now"
+                },
+                Vec::new(),
+            ),
             StatusItem::Jobs => self.open_jobs(),
+            StatusItem::SyncRetry => self.run_command("sync.retry", Vec::new()),
+            StatusItem::SyncSetup => self.run_command("sync.settings", Vec::new()),
+            StatusItem::Keys => self.run_command("keys.show", Vec::new()),
             StatusItem::Metrics => self.open_metrics_card(at),
         }
     }
@@ -431,11 +536,33 @@ fn render_row1(
             item: None,
         });
     }
-    if app.sync_view.running {
+    let sync = &app.sync_view;
+    if sync.running || sync.configured {
+        let label = if let Some((done, total)) = sync.progress {
+            format!("{} {done}/{total}", tr("Syncing"))
+        } else if sync.running {
+            tr("Syncing").to_owned()
+        } else {
+            tr("Sync now").to_owned()
+        };
         left.push(Piece {
-            text: format!(" ↻ {} ", tr("Syncing")),
+            text: format!(" ↻ {label} "),
             style: strong,
-            item: None,
+            item: Some(StatusItem::Sync),
+        });
+        let count = sync.failed_modules().count();
+        if sync.progress.is_none() && count > 0 {
+            left.push(Piece {
+                text: format!(" {} ({count}) ", tr("Retry failed")),
+                style: strong.bg(Color::Yellow),
+                item: Some(StatusItem::SyncRetry),
+            });
+        }
+    } else if crate::sync_hub::setup_field(&app.focused_kind()).is_some() {
+        left.push(Piece {
+            text: format!(" ↻ {} ", tr("Set up sync")),
+            style: strong,
+            item: Some(StatusItem::SyncSetup),
         });
     }
     let remote = app.remote.status(now);
@@ -448,7 +575,30 @@ fn render_row1(
     }
     let connection = remote.as_deref().map(|r| r.trim_start_matches("SSH "));
     let place = match (&app.remote.workspace, &connection) {
-        (Some(_), Some(status)) => format!(" ⇄ {status} "),
+        (Some(ws), Some(status)) => {
+            let compact = app.remote.connected_host().and_then(|(dest, caps)| {
+                let family = caps.address_family()?;
+                if dest != ws.destination
+                    || app.remote.opening_outstanding()
+                    || !app.remote.forwards.is_empty()
+                {
+                    return None;
+                }
+                let mut tail = format!(" · {family}");
+                if let Some(name) = &caps.network.interface {
+                    tail.push_str(&format!(" · {name}"));
+                }
+                let room = usize::from(area.width)
+                    .saturating_sub(left.iter().map(Piece::width).sum::<usize>());
+                if caps.network.ssh_route == robotou_remote::probe::SshRoute::Fallback && room >= 48
+                {
+                    tail.push_str(&format!(" · {}", tr("SSH fallback")));
+                }
+                let budget = (room * 2 / 3).saturating_sub(tail.width() + 4).max(3);
+                Some(format!(" ⇄ {}{tail} ", cut_to(dest, budget)))
+            });
+            compact.unwrap_or_else(|| format!(" ⇄ {status} "))
+        }
         (Some(ws), None) => format!(" ⇄ {} ", ws.destination),
         (None, Some(status)) => format!(" ⌂ {} · SSH {status} ", tr("local")),
         (None, None) => format!(" ⌂ {} ", tr("local")),
@@ -492,7 +642,7 @@ fn render_row1(
         left.push(sep());
         left.push(Piece {
             text,
-            style: bar,
+            style: bar.fg(robotou_git::branch_color(&badge.branch)),
             item: Some(StatusItem::Git),
         });
     }
@@ -680,7 +830,12 @@ fn render_row2(
         .snapshot
         .as_ref()
         .filter(|s| s.remote == is_remote);
-    let mut left_text = if let Some(ws) = &app.remote.workspace {
+    let duplicate_local = !is_remote
+        && snap.and_then(|s| s.metrics.hostname.as_deref()).is_none()
+        && targets.iter().any(|(_, item)| *item == StatusItem::Place);
+    let mut left_text = if duplicate_local {
+        String::new()
+    } else if let Some(ws) = &app.remote.workspace {
         match snap.and_then(|s| s.metrics.hostname.as_deref()) {
             Some(host) if host != ws.destination => format!(" ⇄ {} ({host}) ", ws.destination),
             _ => format!(" ⇄ {} ", ws.destination),
@@ -711,7 +866,7 @@ fn render_row2(
     let metrics_w = segments_width(&segments, compact);
 
     // If left_text was cleared but segments shrank enough to fit a minimal left label, restore it.
-    if left_text.is_empty() && metrics_w + 8 <= total {
+    if !duplicate_local && left_text.is_empty() && metrics_w + 8 <= total {
         let short = if let Some(ws) = &app.remote.workspace {
             format!(" ⇄ {} ", ws.destination)
         } else {
@@ -720,11 +875,27 @@ fn render_row2(
         left_text = cut_to(&short, total.saturating_sub(metrics_w + 1));
     }
 
+    // Never give up telemetry or a distinct host name to show a second local badge.
+    if duplicate_local && metrics_w + 8 <= total {
+        let key = app.chord_of("keys.show");
+        let label = format!(" {key} {} ", tr("Shortcuts"));
+        if !key.is_empty() && label.width() + metrics_w < total {
+            left_text = label;
+        }
+    }
     let left_w = left_text.width();
     let pad = total.saturating_sub(left_w + metrics_w);
 
     let mut spans = Vec::new();
-    if !left_text.is_empty() {
+    if duplicate_local && left_w > 0 {
+        let rect = Rect::new(area.x, area.y, left_w as u16, 1);
+        targets.push((rect, StatusItem::Keys));
+        let hovered = hovered_at.is_some_and(|(x, y)| contains(rect, x, y));
+        spans.push(Span::styled(
+            left_text,
+            if hovered { HOVER_STYLE } else { bar2 },
+        ));
+    } else if !left_text.is_empty() {
         spans.push(Span::styled(left_text, bar2.fg(Color::DarkGray)));
     }
     if pad > 0 {

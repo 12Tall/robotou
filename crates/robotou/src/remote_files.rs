@@ -2405,6 +2405,10 @@ impl App {
             .as_ref()
             .and_then(|ws| ws.file_ops.pending_generation(path))
             .is_some_and(|saved| saved > generation);
+        if let Purpose::Review(read) = purpose {
+            self.finish_remote_review(path, *read, result, saved_after_start);
+            return false;
+        }
         if let Purpose::Agent {
             chat_id,
             call_id,
@@ -2521,12 +2525,14 @@ impl App {
                 self.notify(message);
                 false
             }
-            Purpose::Agent { .. } | Purpose::Follow { .. } => unreachable!("handled above"),
+            Purpose::Review(_) | Purpose::Agent { .. } | Purpose::Follow { .. } => {
+                unreachable!("handled above")
+            }
         }
     }
 
     /// Installs fetched bytes only on the app thread, after newer local saves have been checked.
-    fn cache_fetched(
+    pub(crate) fn cache_fetched(
         &self,
         path: &Path,
         fetched: robotou_remote::Fetched,

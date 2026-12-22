@@ -146,17 +146,17 @@ fn empty_slot_does_not_edit_or_complete_the_first_task_on_the_day() -> Result<()
     ));
     paint(&mut p, 64, 16);
     p.handle_mouse(click(5, 8), &mut Ctx::new());
-    p.input(KeyCode::Char(' ').into());
+    p.input(KeyCode::Char('D').into());
     assert_eq!(
         db.query_row("SELECT done FROM tasks", [], |r| r.get::<_, i64>(0))?,
         0
     );
     p.apply(KeyCode::Char('o'))?;
     paint(&mut p, 64, 24);
-    assert!(!p
-        .hits
-        .iter()
-        .any(|(_, h)| matches!(h, view::Hit::Dialog(KeyCode::Char('e' | ' ' | 'x')))));
+    assert!(!p.hits.iter().any(|(_, h)| matches!(
+        h,
+        view::Hit::Dialog(KeyCode::Enter | KeyCode::Char('D') | KeyCode::Delete)
+    )));
     p.apply(KeyCode::Esc)?;
     p.apply(KeyCode::Enter)?;
     assert!(

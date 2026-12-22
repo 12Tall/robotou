@@ -18,19 +18,14 @@ pub(crate) enum Step {
 /// Process at most one input before settling a pending switch. Never send queued
 /// input to a second workspace in the same iteration.
 pub(crate) fn advance(app: &mut App, desk: &mut Desk, input: Option<Event>) -> Step {
-    let mut dirty = true;
-    match input {
-        Some(Event::Key(key)) => app.handle_key(key),
-        Some(Event::Paste(text)) => app.handle_paste(&text),
-        Some(Event::Mouse(ev)) => {
-            app.handle_mouse(ev);
-            dirty = ev.kind != MouseEventKind::Moved || std::mem::take(&mut app.redraw);
-        }
-        Some(Event::Resize(..)) => {}
-        Some(Event::FocusLost) => app.set_application_focused(false),
-        Some(Event::FocusGained) => app.set_application_focused(true),
-        None => dirty = false,
-    }
+    #[cfg(any(target_os = "linux", windows))]
+    let mut dirty = if app.desk.away() {
+        crate::resident::popout::primary_input(app, input)
+    } else {
+        apply_input(app, input)
+    };
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let mut dirty = apply_input(app, input);
     // Detach must win over a simultaneous IPC switch. The next tick will run
     // with the display marked detached and reject the incoming open request.
     #[cfg(any(target_os = "linux", windows))]
@@ -42,6 +37,10 @@ pub(crate) fn advance(app: &mut App, desk: &mut Desk, input: Option<Event>) -> S
             dirty |= hub.poll(app);
         }
         dirty |= app.tick_slot();
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            dirty |= desk.poll_windows(app, dirty);
+        }
     }
     let previous = app.desk.id;
     let closing = app.quit;
@@ -64,6 +63,22 @@ pub(crate) fn advance(app: &mut App, desk: &mut Desk, input: Option<Event>) -> S
     }
 }
 
+pub(crate) fn apply_input(app: &mut App, input: Option<Event>) -> bool {
+    match input {
+        Some(Event::Key(key)) => app.handle_key(key),
+        Some(Event::Paste(text)) => app.handle_paste(&text),
+        Some(Event::Mouse(ev)) => {
+            app.handle_mouse(ev);
+            return ev.kind != MouseEventKind::Moved || std::mem::take(&mut app.redraw);
+        }
+        Some(Event::Resize(..)) => {}
+        Some(Event::FocusLost) => app.set_application_focused(false),
+        Some(Event::FocusGained) => app.set_application_focused(true),
+        None => return false,
+    }
+    true
+}
+
 pub(crate) fn input() -> std::io::Result<Option<Event>> {
     event::poll(Duration::from_millis(50))?
         .then(event::read)
@@ -73,6 +88,7 @@ pub(crate) fn input() -> std::io::Result<Option<Event>> {
 pub fn run(terminal: &mut Term, app: &mut App, desk: &mut Desk) -> Result<()> {
     let mut dirty = true;
     let mut terminal_title = String::new();
+    let mut layer = crate::preview::inline::graphics::Layer::default();
     desk.sync(app);
     loop {
         let workspace = crate::workspace_title(&app.workspace_place());
@@ -81,7 +97,17 @@ pub fn run(terminal: &mut Term, app: &mut App, desk: &mut Desk) -> Result<()> {
             terminal_title = workspace;
         }
         if dirty {
+            if app.inline_image.is_some() || app.modal.is_some() {
+                app.image_display = crate::preview::inline::graphics::Display::detect();
+            }
+            // The TUI diff must be written after the previous placement is erased.
+            let size = terminal.size()?;
+            let paint = app.image_paint(size.width, size.height);
+            layer.clear_before(&mut std::io::stdout(), paint.as_ref().map(|p| p.placement))?;
             terminal.draw(|frame| ui::render(frame, app))?;
+            if let Some(image) = paint {
+                layer.draw(&mut std::io::stdout(), &image)?;
+            }
         }
         dirty = match advance(app, desk, input()?) {
             Step::Exit => return Ok(()),

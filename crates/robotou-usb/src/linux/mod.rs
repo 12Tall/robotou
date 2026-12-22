@@ -1,11 +1,16 @@
 //! Linux USB inventory and fixed privileged process backends.
 
 mod command;
+pub mod export;
+pub mod import;
 pub mod journal;
 mod launcher;
 pub mod locks;
 pub(crate) mod process;
 mod sysfs;
+mod transport;
+
+pub use transport::UsbPump;
 
 pub(crate) use command::resolve_system_tool;
 pub use command::{

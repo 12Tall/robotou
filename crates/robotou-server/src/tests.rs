@@ -905,6 +905,73 @@ fn one_server_per_place_and_stop_ends_it() {
 }
 
 #[test]
+fn upgrade_reuses_a_busy_daemon_and_releases_it_after_the_last_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let place = Place::at(dir.path().join("run"));
+    let (tx, rx) = channel();
+    let thread = {
+        let p = place.clone();
+        std::thread::spawn(move || serve(&p, Duration::from_millis(350), || tx.send(()).unwrap()))
+    };
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let client = Client::connect(&place).unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let terminal = client
+        .attach("existing", &cwd, shell_and_sum().0, 24, 80)
+        .unwrap();
+    for _ in 0..5 {
+        assert_eq!(crate::stdio::workspace_place(&place).unwrap(), place);
+    }
+    drop(terminal);
+    drop(client);
+    std::thread::sleep(Duration::from_millis(850));
+    assert!(crate::daemon::holds(&place));
+    assert!(place.running_beside().is_empty());
+    let reconnected = Client::connect(&place).unwrap();
+    assert_eq!(reconnected.list().unwrap()[0].name, "existing");
+    let terminal = reconnected
+        .attach("existing", &cwd, shell_and_sum().0, 24, 80)
+        .unwrap();
+    terminal.input(shell_and_sum().1).unwrap();
+    read_until(&terminal, "42").unwrap();
+    reconnected.kill("existing").unwrap();
+    drop(terminal);
+    drop(reconnected);
+    wait_for("idle daemon kept running after upgrade", || {
+        thread.is_finished()
+    });
+    thread.join().unwrap().unwrap();
+    assert!(!crate::daemon::holds(&place));
+    assert!(!place.token_path().exists());
+    #[cfg(unix)]
+    assert!(!place.socket_path().exists());
+}
+
+#[test]
+fn upgrade_uses_one_sibling_for_an_incompatible_server_without_stopping_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = Place::at(dir.path().join("run"));
+    let old = old_server(&main, 2);
+    let beside = crate::stdio::workspace_place(&main).unwrap();
+    assert_eq!(beside, main.protocol_sibling());
+    let (tx, rx) = channel();
+    let sibling = {
+        let p = beside.clone();
+        std::thread::spawn(move || serve(&p, Duration::from_secs(10), || tx.send(()).unwrap()))
+    };
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(crate::stdio::workspace_place(&main).unwrap(), beside);
+    assert_eq!(crate::legacy::sessions(&main).unwrap(), 2);
+    assert!(Client::connect(&beside).unwrap().list().unwrap().is_empty());
+    crate::legacy::stop(&main).unwrap();
+    old.join().unwrap();
+    assert_eq!(crate::stdio::workspace_place(&main).unwrap(), beside);
+    Client::connect(&beside).unwrap().stop().unwrap();
+    sibling.join().unwrap().unwrap();
+    assert_eq!(crate::stdio::workspace_place(&main).unwrap(), main);
+}
+
+#[test]
 fn an_idle_server_goes_by_itself() {
     let dir = tempfile::tempdir().unwrap();
     let place = Place::at(dir.path().join("run"));
@@ -3317,4 +3384,180 @@ fn shell_home_owners_are_kept_when_attachment_closes_without_exit() {
         Instant::now() + Duration::from_secs(1),
         |_| Ok(None),
     );
+}
+
+#[test]
+fn terminal_labels_notify_two_clients_without_retargeting_or_polluting_the_pty() {
+    use crate::ChannelEvent;
+    let server = TestServer::start();
+    let terminal = attach(&server, "stable");
+    let a = server.client();
+    let b = server.client();
+    assert!(a.can(crate::proto::CAN_SESSION_LABELS));
+    let first = a.watch_session_label("stable").unwrap();
+    let second = b.watch_session_label("stable").unwrap();
+    let expect = |ch: &crate::Channel, want: &str| {
+        let frame = ch.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            frame,
+            Some(ChannelEvent::Data(serde_json::to_vec(want).unwrap()))
+        );
+    };
+    expect(&first, "");
+    expect(&second, "");
+    a.set_session_label("stable", " 编译 1 ").unwrap();
+    expect(&first, "编译 1");
+    expect(&second, "编译 1");
+    let rows = b.list().unwrap();
+    assert_eq!(rows[0].name, "stable");
+    assert_eq!(rows[0].display_name, "编译 1");
+    assert_eq!(rows[0].clients, 1);
+    assert!(a.set_session_label("missing", "no").is_err());
+    assert!(a.set_session_label("stable", "bad\nlabel").is_err());
+    assert!(a.set_session_label("stable", &"🐱".repeat(33)).is_err());
+    let fresh = server.client().watch_session_label("stable").unwrap();
+    expect(&fresh, "编译 1");
+    fresh.close().unwrap();
+    b.set_session_label("stable", "").unwrap();
+    expect(&first, "");
+    expect(&second, "");
+    terminal.input(shell_and_sum().1).unwrap();
+    assert!(!read_until(&terminal, "42").unwrap().contains("编译"));
+    a.set_session_label("stable", "old").unwrap();
+    expect(&first, "old");
+    a.kill("stable").unwrap();
+    assert!(matches!(
+        first.recv_timeout(Duration::from_secs(8)),
+        Ok(Some(ChannelEvent::Closed(_)))
+    ));
+    let _replacement = attach(&server, "stable");
+    assert_eq!(a.list().unwrap()[0].display_name, "");
+}
+
+#[test]
+fn terminal_labels_restore_only_the_same_workspace_and_can_be_cleared() {
+    let server = TestServer::start();
+    let client = server.client();
+    let first = attach(&server, "build");
+    client.set_session_label("build", "编译").unwrap();
+    client.set_session_label("build", "编译 2").unwrap();
+    let exit = |term: Attached| {
+        term.input(b"exit\r").unwrap();
+        wait_for("expected shell exit", || client.list().unwrap().is_empty());
+    };
+    exit(first);
+    let other = tempfile::tempdir().unwrap();
+    let second = client
+        .attach(
+            "build",
+            &other.path().to_string_lossy(),
+            shell_and_sum().0,
+            24,
+            80,
+        )
+        .unwrap();
+    assert_eq!(client.list().unwrap()[0].display_name, "");
+    client.set_session_label("build", "unrelated").unwrap();
+    exit(second);
+    let third = attach(&server, "build");
+    assert_eq!(client.list().unwrap()[0].display_name, "编译 2");
+    let watch = client.watch_session_label("build").unwrap();
+    assert_eq!(
+        watch.recv_timeout(Duration::from_secs(3)).unwrap(),
+        Some(crate::ChannelEvent::Data(
+            serde_json::to_vec("编译 2").unwrap()
+        ))
+    );
+    client.set_session_label("build", "").unwrap();
+    exit(third);
+    let _last = attach(&server, "build");
+    assert_eq!(client.list().unwrap()[0].display_name, "");
+}
+
+#[test]
+fn terminal_label_write_failure_does_not_publish_or_prevent_attachment() {
+    let server = TestServer::start();
+    std::fs::write(server.place.dir().join("workspace-labels-v1"), b"blocked").unwrap();
+    let _term = attach(&server, "build");
+    let client = server.client();
+    assert!(client.set_session_label("build", "new").is_err());
+    assert_eq!(client.list().unwrap()[0].display_name, "");
+}
+
+#[test]
+fn label_protocol_keeps_older_lists_and_public_cli_arities() {
+    let old: crate::SessionInfo =
+        serde_json::from_str(r#"{"name":"t","clients":0,"activity":0,"command":"sh","dir":"."}"#)
+            .unwrap();
+    assert!(old.display_name.is_empty());
+    assert!(serde_json::to_value(old)
+        .unwrap()
+        .get("display_name")
+        .is_none());
+    assert!(crate::cli::validate_args(&["labels".into()]).is_ok());
+    for cmd in ["label", "watch-label"] {
+        assert!(crate::cli::validate_args(&[cmd.into(), "t".into()]).is_ok());
+        assert!(crate::cli::validate_args(&[cmd.into()]).is_err());
+    }
+}
+
+#[test]
+fn terminal_image_tiles_use_scoped_reads_and_versioned_binary_channels() {
+    use crate::pixels::{self, View};
+    let server = TestServer::start();
+    let client = server.client();
+    assert!(client.can(pixels::CAP));
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let image = image::RgbImage::from_fn(1200, 720, |x, y| {
+        image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+    });
+    let bytes = pixels::png(&image).unwrap();
+    std::fs::write(dir.path().join("test.png"), &bytes).unwrap();
+    let mut view = View {
+        width: 700,
+        height: 560,
+        zoom: 1000,
+        center: Some((800, 400)),
+    };
+    let (frame, version) = client
+        .scoped_image(&root, "test.png", view, &|| false)
+        .unwrap();
+    assert_eq!(version.hash, crate::proto::fnv1a(&bytes));
+    assert_eq!(frame.shape.origin, (450, 120));
+    assert_eq!(frame.rgb.dimensions(), (700, 560));
+    for (x, y) in [(0, 0), (511, 511), (512, 512), (699, 559)] {
+        assert_eq!(frame.rgb[(x, y)], image[(450 + x, 120 + y)]);
+    }
+    view.zoom = 0;
+    let (fit, _) = client
+        .scoped_image(&root, "test.png", view, &|| false)
+        .unwrap();
+    assert_eq!(fit.rgb.dimensions(), (700, 420));
+    assert!(client
+        .scoped_image(&root, "../test.png", view, &|| false)
+        .is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.path().join("test.png"), dir.path().join("link.png"))
+            .unwrap();
+        assert!(client
+            .scoped_image(&root, "link.png", view, &|| false)
+            .is_err());
+    }
+    let err = client
+        .scoped_image(&root, "test.png", view, &|| true)
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    std::fs::write(dir.path().join("test.png"), b"truncated").unwrap();
+    assert!(client
+        .scoped_image(&root, "test.png", view, &|| false)
+        .is_err());
+    assert!(client.scoped_stat(&root, "test.png").unwrap().is_some());
 }

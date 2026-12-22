@@ -43,6 +43,12 @@ fn dock_size(value: i32, lo: u16, hi: u16) -> u16 {
 impl App {
     /// Handles a mouse event using the current time for double clicks.
     pub fn handle_mouse(&mut self, ev: MouseEvent) {
+        if let Some(viewer) = &mut self.inline_image {
+            if viewer.mouse(ev) {
+                self.inline_image = None;
+            }
+            return;
+        }
         if self.desk_mouse(ev) {
             return;
         }
@@ -52,9 +58,19 @@ impl App {
     /// Handles a mouse event; `now` is the time of the event, taken as an argument so that
     /// double clicks can be tested.
     pub fn handle_mouse_at(&mut self, ev: MouseEvent, now: Instant) {
+        if self.prefix.pending && ev.kind != MouseEventKind::Moved {
+            if ev.kind == MouseEventKind::Down(MouseButton::Left) && self.click_hint(ev) {
+                return;
+            }
+            self.prefix.pending = false;
+        }
         let input = matches!(
             ev.kind,
-            MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            MouseEventKind::Down(_)
+                | MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+                | MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight
         );
         let outer = input && !self.handling_input();
         if outer {
@@ -91,8 +107,17 @@ impl App {
             self.handle_transfer_confirm_mouse(ev, self.screen);
             return;
         }
+        if matches!(self.mode, Mode::SyncCenter(_)) {
+            self.sync_center_mouse(ev);
+            return;
+        }
         if matches!(self.mode, Mode::Jobs(_)) {
             self.handle_jobs_mouse(ev);
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if matches!(self.mode, Mode::Connections(_)) {
+            self.connection_mouse(ev);
             return;
         }
         if matches!(self.mode, Mode::Metrics(_)) {
@@ -132,6 +157,16 @@ impl App {
             }
             return;
         }
+        if let Mode::SessionLabel(editor) = &mut self.mode {
+            if ev.kind == MouseEventKind::Down(MouseButton::Left) {
+                if !contains(crate::confirm::dialog_area(self.screen), ev.column, ev.row) {
+                    self.click_hint(ev);
+                } else if let Some(key) = editor.click(self.screen, ev.column, ev.row) {
+                    self.handle_key(key);
+                }
+            }
+            return;
+        }
         if ev.kind == MouseEventKind::Down(MouseButton::Left) && self.click_hint(ev) {
             return;
         }
@@ -149,8 +184,73 @@ impl App {
         }
         if !matches!(self.mode, Mode::Normal) {
             match ev.kind {
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    if matches!(self.mode, Mode::Devices(_)) =>
+                {
+                    if let Mode::Devices(state) = &mut self.mode {
+                        state.choose(if ev.kind == MouseEventKind::ScrollUp {
+                            state.selected.saturating_sub(1)
+                        } else {
+                            state.selected + 1
+                        });
+                    }
+                }
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    if matches!(self.mode, Mode::Quark(_)) =>
+                {
+                    if let Mode::Quark(state) = &mut self.mode {
+                        state.scroll(ev.kind == MouseEventKind::ScrollUp);
+                    }
+                }
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    if matches!(self.mode, Mode::Lsp(_)) =>
+                {
+                    if let Mode::Lsp(state) = &mut self.mode {
+                        state.choose(if ev.kind == MouseEventKind::ScrollUp {
+                            state.selected.saturating_sub(1)
+                        } else {
+                            state.selected + 1
+                        });
+                    }
+                }
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    if matches!(self.mode, Mode::Usb(_)) =>
+                {
+                    if let Mode::Usb(state) = &mut self.mode {
+                        state.choose(if ev.kind == MouseEventKind::ScrollUp {
+                            state.cursor().saturating_sub(1)
+                        } else {
+                            state.cursor().saturating_add(1)
+                        });
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Right) if matches!(self.mode, Mode::Quark(_)) => {
+                    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+                    if let Mode::Quark(state) = &mut self.mode {
+                        if let Some(i) = ui::popup_row_at(
+                            ui::popup_area(self.screen),
+                            state.cursor(),
+                            state.rows().len(),
+                            ev.column,
+                            ev.row,
+                        )
+                        .filter(|&i| state.can_delete(i))
+                        {
+                            state.choose(i);
+                            self.handle_quark_key(KeyEvent::new(
+                                KeyCode::Delete,
+                                KeyModifiers::NONE,
+                            ));
+                        }
+                    }
+                }
                 MouseEventKind::Down(MouseButton::Left) if self.overlay_bar_down(ev) => {}
-                MouseEventKind::Down(MouseButton::Left) => self.click_in_overlay(ev),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if matches!(self.mode, Mode::Quark(_) | Mode::Devices(_) | Mode::Usb(_)) {
+                        self.register_click(ev.column, ev.row, now);
+                    }
+                    self.click_in_overlay(ev)
+                }
                 MouseEventKind::Drag(MouseButton::Left) => self.overlay_bar_drag(ev.row),
                 MouseEventKind::Up(MouseButton::Left) => self.overlay_scrollbar_drag = None,
                 _ => {}
@@ -166,13 +266,31 @@ impl App {
                 self.drag = None;
                 self.scrollbar_drag = None;
                 self.moving = None;
-                // The pane that got the press gets the release: a terminal ends its selection
-                // there, and a program that asked for the mouse is told the button is up.
-                if let Some(id) = self.press_target.take() {
+                let source = self.press_target.take();
+                let dropped_on_agent = source == Some(self.docks.files)
+                    && matches!(
+                        self.hitmap.hit(ev.column, ev.row),
+                        Some(Hit::Pane(id)) if *id == self.docks.agent
+                    );
+                if dropped_on_agent {
+                    let mut ctx = Ctx::new();
+                    if let Some(pane) = self.panes.get_mut(&self.docks.files) {
+                        pane.run_command("files.cancel_drag", &[], &mut ctx);
+                    }
+                    self.process_pane_requests(self.docks.files, ctx.take_requests());
+                    if let Err(error) = self.add_files_to_agent_draft() {
+                        self.notify(error.to_string());
+                    }
+                } else if let Some(id) = source {
+                    // The pane that got the press gets the release: a terminal ends its selection
+                    // there, and a program that asked for the mouse is told the button is up.
                     self.forward(id, ev, false);
                 }
             }
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => self.mouse_scroll(ev),
+            MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollDown
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight => self.mouse_scroll(ev),
             _ => {}
         }
     }
@@ -233,6 +351,7 @@ impl App {
             Some(Hit::AddonLauncher { addon, launcher }) => {
                 self.toggle_addon_launcher(&addon, &launcher);
             }
+            Some(Hit::AddonActions) => self.open_addon_actions((ev.column, ev.row + 1)),
             Some(Hit::Backdrop) => self.close_modal(),
             Some(Hit::MainMenu) => self.open_main_menu((ev.column, ev.row + 1)),
             Some(Hit::Menu(index)) => self.open_menu(index),
@@ -389,6 +508,10 @@ impl App {
     /// there), then opens the pane's right-click menu at the pointer.
     fn mouse_right(&mut self, ev: MouseEvent) {
         let (id, tab) = match self.hitmap.hit(ev.column, ev.row) {
+            Some(Hit::AddonActions) => {
+                self.open_addon_actions((ev.column, ev.row + 1));
+                return;
+            }
             Some(Hit::Pane(id)) => (*id, false),
             Some(Hit::StackTab(id) | Hit::StackClose(id)) => (*id, true),
             _ => return,
@@ -408,6 +531,14 @@ impl App {
             if self.bar_at(id, ev.column, ev.row).is_some() {
                 return;
             }
+            if let Some(inner) = self.pane_inner(id) {
+                if ev.row == inner.y
+                    && (self.terminal_tab_menu((ev.column, ev.row), ev.column - inner.x)
+                        || self.file_tab_menu((ev.column, ev.row), Some(ev.column - inner.x)))
+                {
+                    return;
+                }
+            }
             self.forward(id, ev, false);
         }
         self.open_context_menu((ev.column, ev.row));
@@ -423,10 +554,10 @@ impl App {
             .is_some_and(|inner| contains(inner, ev.column, ev.row))
         {
             if let Some(region) = self.bar_at(id, ev.column, ev.row) {
-                let delta = if ev.kind == MouseEventKind::ScrollUp {
-                    -3
-                } else {
-                    3
+                let delta = match ev.kind {
+                    MouseEventKind::ScrollUp => -3,
+                    MouseEventKind::ScrollDown => 3,
+                    _ => return,
                 };
                 let first = (region.bar.position.first as isize + delta)
                     .clamp(0, region.bar.position.last() as isize)
@@ -516,6 +647,11 @@ impl App {
                 let height = i32::from(area.bottom()) - i32::from(row);
                 self.ws.docks.bottom_height = dock_size(height, 3, 60);
             }
+            DividerId::GitHeight => {
+                let height = area.bottom().saturating_sub(row);
+                self.ws.docks.git_height =
+                    height.clamp(4, area.height.saturating_sub(8).clamp(4, 60));
+            }
             DividerId::LeftSplit => {
                 self.ws.docks.left_split =
                     share(row, area.y, area.height).clamp(MIN_RATIO, MAX_RATIO);
@@ -533,6 +669,7 @@ impl App {
             DividerId::LeftWidth => self.ws.docks.left_width = defaults.left_width,
             DividerId::RightWidth => self.ws.docks.right_width = defaults.right_width,
             DividerId::BottomHeight => self.ws.docks.bottom_height = defaults.bottom_height,
+            DividerId::GitHeight => self.ws.docks.git_height = defaults.git_height,
             DividerId::LeftSplit => self.ws.docks.left_split = defaults.left_split,
         }
     }
@@ -628,22 +765,72 @@ impl App {
     /// A click in the palette runs the row under it; one outside closes the palette.
     fn click_in_palette(&mut self, ev: MouseEvent) {
         let (area, targets) = &self.palette_targets;
+        use crate::palette_view::{action_button, action_label, parent_button};
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        if let Mode::Palette(st) = &mut self.mode {
+            if st.review_index().is_some() {
+                if let Some((_, _, key)) = crate::palette_view::review::buttons(*area)
+                    .into_iter()
+                    .find(|(r, _, _)| contains(*r, ev.column, ev.row))
+                {
+                    self.handle_palette_key(key);
+                } else if let Some((rect, i)) = targets
+                    .iter()
+                    .find(|(r, _)| contains(*r, ev.column, ev.row))
+                {
+                    if *i < st.marked_len() {
+                        st.select_review(*i);
+                        if ev.column - rect.x < 5 {
+                            self.handle_palette_key(KeyCode::Delete.into());
+                        }
+                    }
+                } else if !contains(*area, ev.column, ev.row) {
+                    self.handle_palette_key(KeyCode::Esc.into());
+                }
+                return;
+            }
+            if st.picker.is_some() {
+                if contains(
+                    crate::palette_view::review_button(*area, st),
+                    ev.column,
+                    ev.row,
+                ) {
+                    self.handle_palette_key(KeyCode::F(6).into());
+                    return;
+                }
+                if let Some(label) = action_label(st) {
+                    if contains(action_button(*area, label), ev.column, ev.row) {
+                        let key = if st.folder_choice {
+                            KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)
+                        } else if st.marked_len() > 0 {
+                            KeyCode::Enter.into()
+                        } else {
+                            KeyCode::Insert.into()
+                        };
+                        self.handle_palette_key(key);
+                        return;
+                    }
+                }
+                if contains(parent_button(*area), ev.column, ev.row) {
+                    self.handle_palette_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+                    return;
+                }
+            }
+        }
         let row = targets
             .iter()
             .find(|(rect, _)| contains(*rect, ev.column, ev.row))
-            .map(|(_, i)| *i);
+            .map(|(rect, i)| (*i, ev.column - rect.x < 4));
         let inside = contains(*area, ev.column, ev.row);
         let Mode::Palette(state) = std::mem::take(&mut self.mode) else {
             return;
         };
         match row {
-            Some(i) => {
-                let mut state = state;
-                state.selected = i;
-                state.path_unhighlighted = false;
-                state.arrowed = true;
-                self.run_palette_row(state, i);
+            Some((i, checkbox)) if i < state.rows.len() => {
+                let checkbox = checkbox && state.picker.is_some();
+                self.click_palette_row(state, i, checkbox, ev.modifiers);
             }
+            Some(_) => self.mode = Mode::Palette(state),
             None if inside => self.mode = Mode::Palette(state),
             None => {}
         }
@@ -659,6 +846,10 @@ impl App {
             let part = match self.mode {
                 Mode::HostPicker(_) => robotou_core::ScrollbarPart::HostPicker,
                 Mode::Ports(_) => robotou_core::ScrollbarPart::PortPicker,
+                Mode::Quark(_) => robotou_core::ScrollbarPart::QuarkPicker,
+                Mode::Lsp(_) => robotou_core::ScrollbarPart::LspPicker,
+                Mode::Devices(_) => robotou_core::ScrollbarPart::DevicePicker,
+                Mode::Usb(_) => robotou_core::ScrollbarPart::UsbPicker,
                 _ => robotou_core::ScrollbarPart::WorkspacePicker,
             };
             let region =
@@ -678,6 +869,10 @@ impl App {
         let part = match self.mode {
             Mode::HostPicker(_) => robotou_core::ScrollbarPart::HostPicker,
             Mode::Ports(_) => robotou_core::ScrollbarPart::PortPicker,
+            Mode::Quark(_) => robotou_core::ScrollbarPart::QuarkPicker,
+            Mode::Lsp(_) => robotou_core::ScrollbarPart::LspPicker,
+            Mode::Devices(_) => robotou_core::ScrollbarPart::DevicePicker,
+            Mode::Usb(_) => robotou_core::ScrollbarPart::UsbPicker,
             _ => robotou_core::ScrollbarPart::WorkspacePicker,
         };
         let region =
@@ -693,6 +888,10 @@ impl App {
         let wanted = first.saturating_add(shown.saturating_sub(1));
         let forwards = self.forward_rows();
         match &mut self.mode {
+            Mode::Devices(state) => state.choose(wanted),
+            Mode::Quark(state) => state.choose(wanted),
+            Mode::Lsp(state) => state.choose(wanted),
+            Mode::Usb(state) => state.choose(wanted),
             Mode::Workspaces(state) => {
                 state.selected = wanted.min(state.matches().len().saturating_sub(1));
             }
@@ -715,7 +914,70 @@ impl App {
     /// A click while a picker is open closes it; one on a row picks that row.
     fn click_in_overlay(&mut self, ev: MouseEvent) {
         let area = ui::popup_area(self.screen);
+        if matches!(&self.mode, Mode::Quark(state) if state.qr_active()) {
+            return;
+        }
         match std::mem::take(&mut self.mode) {
+            Mode::Devices(state) if contains(area, ev.column, ev.row) => {
+                use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+                let index =
+                    ui::popup_row_at(area, state.selected, state.rows().len(), ev.column, ev.row);
+                self.mode = Mode::Devices(state);
+                if let Some(i) = index.filter(|_| self.clicks == 1) {
+                    self.device_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), Some(i));
+                }
+            }
+            Mode::Quark(state) if state.restoring() => self.mode = Mode::Quark(state),
+            Mode::Quark(mut state) if contains(area, ev.column, ev.row) => {
+                use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+                let index =
+                    ui::popup_row_at(area, state.cursor(), state.rows().len(), ev.column, ev.row);
+                let code = index.and_then(|i| {
+                    if let Some(activate) = state.setup_click(i, self.clicks) {
+                        return activate.then_some(KeyCode::Enter);
+                    }
+                    // A double-click on a backup must not also confirm its move.
+                    if (state.previewing_restore() || state.confirming_delete()) && self.clicks > 1
+                    {
+                        return None;
+                    }
+                    if state.confirming_delete() && i > 1 {
+                        return None;
+                    }
+                    state.choose(i);
+                    let checkbox = ev.column - area.x <= 3;
+                    if state.on_backup_row()
+                        && (checkbox || ev.modifiers.contains(KeyModifiers::CONTROL))
+                    {
+                        Some(KeyCode::Char(' '))
+                    } else {
+                        Some(KeyCode::Enter)
+                    }
+                });
+                self.mode = Mode::Quark(state);
+                if let Some(code) = code {
+                    self.handle_quark_key(KeyEvent::new(code, KeyModifiers::NONE));
+                }
+            }
+            Mode::Lsp(mut state) if contains(area, ev.column, ev.row) => {
+                if let Some(index) =
+                    ui::popup_row_at(area, state.selected, state.rows().len(), ev.column, ev.row)
+                {
+                    state.choose(index);
+                }
+                self.mode = Mode::Lsp(state);
+            }
+            Mode::Usb(mut state) if contains(area, ev.column, ev.row) => {
+                let row =
+                    ui::popup_row_at(area, state.cursor(), state.rows().len(), ev.column, ev.row);
+                if let Some(index) = row {
+                    state.choose(index);
+                }
+                self.mode = Mode::Usb(state);
+                if row.is_some() && self.clicks == 1 {
+                    self.handle_usb_key(ratatui::crossterm::event::KeyCode::Enter.into());
+                }
+            }
             Mode::Workspaces(state) => {
                 let matches = state.matches();
                 let row = ui::popup_row_at(area, state.selected, matches.len(), ev.column, ev.row);

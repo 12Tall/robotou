@@ -35,6 +35,16 @@ pub const CAN_KEEP_PROCESS: &str = "keep-process";
 /// [`Welcome::can`]: the host can install a pinned language server in its data folder.
 pub const CAN_LSP_INSTALL: &str = "lsp-install";
 
+/// Kept terminals have a separate, mutable display name and a control stream.
+pub const CAN_SESSION_LABELS: &str = "session-labels-v1";
+
+/// Shared by the server and the display-name editor. Empty resets the label.
+pub fn valid_session_label(label: &str) -> bool {
+    label.encode_utf16().nth(64).is_none() && !label.chars().any(|c| {
+        c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}')
+    })
+}
+
 /// [`Welcome::can`]: there is [`Op::Metrics`].
 pub const CAN_METRICS: &str = "metrics";
 
@@ -42,12 +52,18 @@ pub const CAN_METRICS: &str = "metrics";
 pub const CAN_SCOPED_FILES: &str = "scoped-files";
 /// A versioned draft can outlive any of its editing clients.
 pub const CAN_COLLAB: &str = "collab-v1";
+/// The host can confirm an earlier edit/save without resending it.
+pub const CAN_COLLAB_RECEIPTS: &str = "collab-receipts-v1";
 
 /// Optional: Attach can negotiate shell integration and a local launch environment.
 pub const CAN_SHELL_INTEGRATION: &str = "shell-integration-v1";
 
 /// Optional: integrated probes are admitted atomically only for an exclusive attachment.
 pub const CAN_PROBE_ADMISSION: &str = "probe-admission";
+
+/// The Linux executable understands the read-only USB capability probe.
+/// This does not advertise permission or support for attaching a device.
+pub const CAN_USB_PROBE: &str = "usb-probe-v1";
 
 /// What is between the paths of [`Op::FsWalk`]'s joined answer. No path holds it: they are relative
 /// and have no empty part.
@@ -62,8 +78,11 @@ pub const CAN: &[&str] = &[
     CAN_KEEP_PROCESS,
     CAN_LSP_INSTALL,
     CAN_METRICS,
+    CAN_SESSION_LABELS,
     CAN_SCOPED_FILES,
+    crate::pixels::CAP,
     CAN_COLLAB,
+    CAN_COLLAB_RECEIPTS,
 ];
 
 /// A whole environment, for a program to run as if the client had started it. It can hold keys:
@@ -403,10 +422,18 @@ pub enum Op {
     Metrics,
     /// Exchange one versioned draft with the host; never implies a disk write unless requested.
     Collaborate { request: crate::collab::Request },
+    CollaborateTracked {
+        request: crate::collab::Request,
+        tracking: crate::collab::Tracking,
+    },
     /// Where each of `names` is on the server's `PATH`: an object of the ones found.
     Which { names: Vec<String> },
     /// The sessions running.
     List,
+    /// Set a live terminal's display name. Empty clears it. Never changes the attach key.
+    SetSessionLabel { name: String, label: String },
+    /// Each Data frame is a JSON string: initial display name, then changes (empty on reset).
+    WatchSessionLabel { name: String },
     /// Show the session `name` on a new channel, making it (running `shell` in `cwd`) when it is
     /// not there. The reply is [`Opened`]; the channel's first data is the current screen. Data
     /// sent on the channel is typed into the session; closing it stops showing it.
@@ -637,6 +664,12 @@ pub enum Op {
         root: String,
         path: String,
         limit: u64,
+    },
+    /// One bounded set of visible image tiles, using the same scope as ScopedRead.
+    ScopedImage {
+        root: String,
+        path: String,
+        view: crate::pixels::View,
     },
     /// Makes one confined directory. Existing directories are successful and distinguished from
     /// newly created ones; an existing non-directory is an error.
@@ -898,6 +931,9 @@ impl Reply {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub name: String,
+    /// For display only. Control operations continue to use `name`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
     /// Connections showing it now.
     pub clients: u32,
     /// When it last printed something, in seconds since the epoch.

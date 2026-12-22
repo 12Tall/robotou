@@ -207,6 +207,36 @@ fn local_http_checks_conditional_writes_204_and_refused_redirects() -> Result<()
 }
 
 #[test]
+fn an_empty_gone_response_expires_only_a_calendar_continuation() -> Result<()> {
+    fn gone(
+        _: ureq::http::Request<ureq::SendBody>,
+        _: ureq::middleware::MiddlewareNext,
+    ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+        Ok(ureq::http::Response::builder()
+            .status(410)
+            .header("Location", "https://example.invalid/")
+            .body(ureq::Body::builder().data(Vec::new()))
+            .unwrap())
+    }
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .middleware(gone)
+            .build(),
+    );
+    let mut peer = Graph {
+        account: "fixture".into(),
+        start: "2026-01-01".parse()?,
+        end: "2027-01-01".parse()?,
+        transport: |r| microsoft(&agent, "fixture", r),
+    };
+    assert!(peer.changes(&format!("{DELTA}?$deltatoken=old"))?.is_none());
+    assert!(peer.changes("").is_err());
+    assert!(peer.fetch("event", true).is_err());
+    Ok(())
+}
+
+#[test]
 fn graph_http_client_rejects_other_hosts_and_redirects_before_sending() -> Result<()> {
     let agent = agent();
     assert_eq!(agent.config().max_redirects(), 0);
@@ -230,4 +260,44 @@ fn graph_http_client_rejects_other_hosts_and_redirects_before_sending() -> Resul
         assert_eq!(result.unwrap_err().to_string(), "invalid Graph target");
     }
     Ok(())
+}
+
+#[test]
+fn calendar_defaults_to_the_mail_registration_and_honors_overrides() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("outlook-client-id");
+    let build = "01234567-89ab-4cde-8fab-0123456789ab";
+    let calendar = |configured| sync_client(&path, Calendar::ID, configured, None);
+    assert_eq!(calendar(None)?.as_deref(), Some(THUNDERBIRD_MICROSOFT));
+    assert!(!path.exists());
+    assert_eq!(calendar(Some(build))?.as_deref(), Some(build));
+    assert!(calendar(Some("invalid")).is_err());
+    set_client(&path, THUNDERBIRD_MICROSOFT)?;
+    assert_eq!(
+        calendar(Some(build))?.as_deref(),
+        Some(THUNDERBIRD_MICROSOFT)
+    );
+    set_client(&path, build)?;
+    assert_eq!(calendar(None)?.as_deref(), Some(build));
+    set_client(&path, "clear")?;
+    assert_eq!(calendar(None)?.as_deref(), Some(THUNDERBIRD_MICROSOFT));
+    assert_eq!(sync_client(&path, "todo", None, None)?, None);
+    assert_eq!(
+        sync_client(&path, "todo", None, Some(build))?.as_deref(),
+        Some(build)
+    );
+    std::fs::write(&path, "invalid")?;
+    assert!(calendar(None).is_err());
+    Ok(())
+}
+
+#[test]
+fn device_sign_in_names_the_public_registration_only_when_used() {
+    let code = "TEST-ONLY";
+    let public = sign_in_message(&THUNDERBIRD_MICROSOFT.to_ascii_uppercase(), code);
+    assert!(public.contains("Mozilla Thunderbird"));
+    assert!(public.ends_with("https://microsoft.com/devicelogin\nTEST-ONLY"));
+    let custom = sign_in_message("01234567-89ab-4cde-8fab-0123456789ab", code);
+    assert!(!custom.contains("Thunderbird"));
+    assert!(custom.ends_with("https://microsoft.com/devicelogin\nTEST-ONLY"));
 }

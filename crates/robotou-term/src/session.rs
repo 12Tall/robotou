@@ -23,6 +23,8 @@ use robotou_core::t;
 
 use crate::history::{WorkspaceHistory, WorkspaceIdentity};
 
+pub mod device;
+
 /// The program name that stands for a session on the host: `[robotou:host, <session>, <cwd>]`.
 pub const HOST_PROGRAM: &str = "robotou:host";
 
@@ -962,6 +964,7 @@ struct SyncStream {
     frame: Vec<u8>,
     started: Option<Instant>,
     queries: CursorQueryTracker,
+    graphics: crate::graphics::GraphicsState,
 }
 
 /// Incrementally recognizes DSR 6 across reads and synchronized-output timeout flushes.
@@ -1243,12 +1246,80 @@ fn process_output(
     bytes: &[u8],
     now: Instant,
 ) -> (bool, Vec<u8>) {
+    if robotou_core::graphics::cell_size().is_none() || !sync_lock(sync).graphics.needs_scan(bytes)
+    {
+        return process_text_output(parser, sync, bytes, now);
+    }
+    let parts = sync_lock(sync).graphics.scan(bytes);
+    let mut changed = false;
+    let mut answers = Vec::new();
+    for part in parts {
+        match part {
+            crate::graphics::StreamPart::Bytes(bytes) => {
+                let (part_changed, part_answers) = process_text_output(parser, sync, &bytes, now);
+                changed |= part_changed;
+                answers.extend(part_answers);
+            }
+            crate::graphics::StreamPart::Command(command) => {
+                let mut sync = sync_lock(sync);
+                let parser = lock(parser);
+                answers.extend(sync.graphics.command(&parser, &command));
+                changed = true;
+            }
+        }
+    }
+    (changed, answers)
+}
+
+fn process_text_output(
+    parser: &Mutex<Parser>,
+    sync: &Mutex<SyncStream>,
+    bytes: &[u8],
+    now: Instant,
+) -> (bool, Vec<u8>) {
     let mut sync = sync_lock(sync);
+    sync.graphics.observe(bytes);
     let batches = sync.push(bytes, now);
     process_visible_locked(&mut lock(parser), &mut sync.queries, batches)
 }
 
 fn process_shell_output(
+    parser: &Mutex<Parser>,
+    sync: &Mutex<SyncStream>,
+    integration: &Mutex<ProbeState>,
+    bytes: &[u8],
+    now: Instant,
+) -> (bool, Vec<u8>) {
+    if robotou_core::graphics::cell_size().is_none() || !sync_lock(sync).graphics.needs_scan(bytes)
+    {
+        let result = process_shell_text(parser, sync, integration, bytes, now);
+        update_probe_modes(parser, integration);
+        return result;
+    }
+    let stream = sync_lock(sync).graphics.scan(bytes);
+    let mut changed = false;
+    let mut answers = Vec::new();
+    for item in stream {
+        match item {
+            crate::graphics::StreamPart::Bytes(bytes) => {
+                let (part_changed, part_answers) =
+                    process_shell_text(parser, sync, integration, &bytes, now);
+                changed |= part_changed;
+                answers.extend(part_answers);
+            }
+            crate::graphics::StreamPart::Command(command) => {
+                let mut sync = sync_lock(sync);
+                let parser = lock(parser);
+                answers.extend(sync.graphics.command(&parser, &command));
+                changed = true;
+            }
+        }
+    }
+    update_probe_modes(parser, integration);
+    (changed, answers)
+}
+
+fn process_shell_text(
     parser: &Mutex<Parser>,
     sync: &Mutex<SyncStream>,
     integration: &Mutex<ProbeState>,
@@ -1266,12 +1337,12 @@ fn process_shell_output(
     for part in parts {
         match part {
             OscPart::Bytes(bytes) => {
-                let (part_changed, part_answers) = process_output(parser, sync, &bytes, now);
+                let (part_changed, part_answers) = process_text_output(parser, sync, &bytes, now);
                 changed |= part_changed;
                 answers.extend(part_answers);
             }
             OscPart::PromptEnd(bytes) => {
-                let (part_changed, part_answers) = process_output(parser, sync, &bytes, now);
+                let (part_changed, part_answers) = process_text_output(parser, sync, &bytes, now);
                 changed |= part_changed;
                 answers.extend(part_answers);
                 let spec = {
@@ -1298,7 +1369,7 @@ fn process_shell_output(
                         pending.saw_command_start = true;
                     }
                 }
-                let (part_changed, part_answers) = process_output(parser, sync, &bytes, now);
+                let (part_changed, part_answers) = process_text_output(parser, sync, &bytes, now);
                 changed |= part_changed;
                 answers.extend(part_answers);
             }
@@ -1324,7 +1395,6 @@ fn process_shell_output(
             }
         }
     }
-    update_probe_modes(parser, integration);
     (changed, answers)
 }
 
@@ -1526,7 +1596,7 @@ fn set_parser_size(parser: &mut Parser, size: Size) -> bool {
     true
 }
 
-fn new_parser(size: Size) -> Parser {
+pub(crate) fn new_parser(size: Size) -> Parser {
     vt100::Parser::new_with_callbacks(
         nonzero(size.0),
         nonzero(size.1),
@@ -1948,12 +2018,14 @@ struct OnHost {
 
 /// A shell (or a detached stand-in) with its screen and state.
 pub struct TermSession {
+    pub(crate) tab_id: u64,
     /// Name shown on the sub-tab.
     pub name: String,
     pub(crate) scroll_content: robotou_core::scrollbar::ScrollContent,
     /// Directory the session was started in.
     pub cwd: PathBuf,
     pty: Option<Pty>,
+    device: Option<device::Link>,
     #[cfg(test)]
     test_input: Option<std::sync::mpsc::Sender<LocalWrite>>,
     host: Option<OnHost>,
@@ -1974,6 +2046,8 @@ pub struct TermSession {
     /// The local session its shell is kept in (see [`crate::kept`]).
     pub kept: Option<String>,
 }
+
+static NEXT_TAB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl TermSession {
     /// Starts `program` in a new PTY of `size`, in `cwd`.
@@ -2163,9 +2237,11 @@ impl TermSession {
             Arc::clone(&integration),
         );
         Ok(TermSession {
+            tab_id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
             name: name.to_string(),
             scroll_content: robotou_core::scrollbar::ScrollContent::new(),
             cwd: cwd.to_path_buf(),
+            device: None,
             pty: Some(Pty {
                 master: pair.master,
                 input,
@@ -2261,9 +2337,11 @@ impl TermSession {
             detached,
         });
         let mut term = TermSession {
+            tab_id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
             name: name.to_string(),
             scroll_content: robotou_core::scrollbar::ScrollContent::new(),
             cwd: cwd.to_path_buf(),
+            device: None,
             pty: None,
             #[cfg(test)]
             test_input: None,
@@ -2290,9 +2368,11 @@ impl TermSession {
         let data_dir = robotou_core::config::data_dir()
             .unwrap_or_else(|| std::env::temp_dir().join("robotou"));
         TermSession {
+            tab_id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
             name: name.to_string(),
             scroll_content: robotou_core::scrollbar::ScrollContent::new(),
             cwd: cwd.to_path_buf(),
+            device: None,
             pty: None,
             #[cfg(test)]
             test_input: None,
@@ -2437,6 +2517,11 @@ impl TermSession {
         f(parser.screen())
     }
 
+    /// A cheap render snapshot of this session's Kitty image placements.
+    pub(crate) fn graphics_snapshot(&self) -> crate::graphics::GraphicsSnapshot {
+        sync_lock(&self.sync).graphics.snapshot()
+    }
+
     /// True when the child process has closed its output.
     pub fn exited(&self) -> bool {
         self.exited.load(Ordering::Relaxed)
@@ -2508,6 +2593,9 @@ impl TermSession {
         }
         self.suspend_assistance();
         self.size = size;
+        if let Some(link) = &self.device {
+            link.resize(size);
+        }
         if let Some(host) = &self.host {
             host.shared.resize(size);
             return;
@@ -2555,6 +2643,12 @@ impl TermSession {
         kind: UserInputKind,
         focused_normal_screen: bool,
     ) -> Result<(), String> {
+        if let Some(link) = &self.device {
+            if kind == UserInputKind::Programmatic {
+                return Err(t!("Shell commands cannot run in a device session."));
+            }
+            return link.send(bytes);
+        }
         let probe = {
             let mut state = probe_lock(&self.integration);
             state.set_focused(focused_normal_screen);
@@ -3042,6 +3136,7 @@ impl TermSession {
     /// Stops the child process (for a session on the host: stops showing it, and the host keeps
     /// it). Calling it again does nothing harmful.
     pub fn kill(&mut self) {
+        self.device.take();
         if let Some(host) = self.host.take() {
             host.shared.close(HostClose::Normal, None, None);
         }

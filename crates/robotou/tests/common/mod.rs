@@ -94,9 +94,12 @@ impl App {
         let temp_dir = home.join("tmp");
         std::fs::create_dir_all(&temp_dir).expect("create child temporary directory");
         cmd.cwd(project);
+        // This harness reads a VT screen even when run from a desktop session.
+        cmd.env("ROBOTOU_DISPLAY", "tui");
         cmd.env("TERM", "xterm-256color");
         cmd.env_remove(robotou_core::config::HOME_ENV);
         cmd.env_remove("ROBOTOU_SERVER_DIR");
+        cmd.env_remove("ROBOTOU_SINGLE_INSTANCE");
         cmd.env_remove("ROBOTOU_DRAFT_KEY_FILE");
         cmd.env_remove("ROBOTOU_REMOTE_DRAFTS");
         cmd.env(robotou_core::config::HOME_ENV, home);

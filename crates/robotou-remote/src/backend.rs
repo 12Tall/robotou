@@ -158,6 +158,16 @@ pub trait RemoteFiles: FileSystemBackend {
         Err(scoped_host_too_old())
     }
 
+    /// None requests the legacy bounded file path. Never fall back on access errors.
+    fn scoped_image(
+        &self,
+        _path: &ScopedPath,
+        _view: robotou_server::pixels::View,
+        _cancel: &dyn Fn() -> bool,
+    ) -> Result<Option<(robotou_server::pixels::Frame, Version)>, ScopedError> {
+        Ok(None)
+    }
+
     /// Makes one confined directory, distinguishing an existing directory from a new one.
     fn scoped_create_dir(&self, _path: &ScopedPath) -> Result<ScopedMkdir, ScopedError> {
         Err(scoped_host_too_old())

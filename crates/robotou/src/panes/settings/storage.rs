@@ -39,6 +39,7 @@ impl FileKind {
                 crate::preview::Settings::from_toml(text).map_err(anyhow::Error::msg)?;
                 robotou_remote::hosts::profiles_from_toml(text).map_err(anyhow::Error::msg)?;
                 crate::persist::files_icons(text).map_err(anyhow::Error::msg)?;
+                crate::persist::ui_launcher_order(text).map_err(anyhow::Error::msg)?;
                 crate::persist::ui_hints(text).map_err(anyhow::Error::msg)?;
                 crate::persist::ui_scrollbars(text).map_err(anyhow::Error::msg)?;
                 crate::persist::ui_tooltips(text).map_err(anyhow::Error::msg)?;
@@ -57,7 +58,7 @@ impl FileKind {
 }
 
 /// None distinguishes a missing file from an existing empty file.
-fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+pub(super) fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),

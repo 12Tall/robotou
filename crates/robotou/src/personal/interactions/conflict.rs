@@ -9,8 +9,7 @@ fn concurrent_edit_keeps_both_versions_only_after_explicit_save() -> Result<()> 
         .save(&other, None, "Plan | 2027-03-05 | 1 | #team")?;
     p.refresh();
     let key = p.rows[0].key;
-    p.input(KeyCode::Char('e').into());
-    p.input(KeyCode::Tab.into());
+    p.input(KeyCode::Enter.into());
     p.popup_paste(" local", &mut Ctx::new());
     p.board.save(&other, key, "Plan remote")?;
     for _ in 0..2 {
@@ -45,7 +44,7 @@ fn deleted_calendar_series_stays_deleted_on_retry_and_escape() -> Result<()> {
     p.board.save(&other, None, "2028-03-05 | Review | weekly")?;
     p.refresh();
     let key = p.rows[p.selected].key.unwrap();
-    p.input(KeyCode::Char('e').into());
+    p.input(KeyCode::Enter.into());
     p.board.delete(&other, key)?;
     p.input(KeyCode::Enter.into());
     p.input(KeyCode::Enter.into());
@@ -65,7 +64,7 @@ fn abandoning_a_prepared_copy_reloads_the_winning_revision() -> Result<()> {
     let other = open(home.path(), Tasks::SCHEMA)?;
     p.board.save(&other, None, "Plan")?;
     p.refresh();
-    p.input(KeyCode::Char('e').into());
+    p.input(KeyCode::Enter.into());
     p.board.save(&other, p.rows[0].key, "New plan")?;
     for code in [KeyCode::Enter, KeyCode::F(4), KeyCode::Esc] {
         p.input(code.into());
@@ -86,7 +85,7 @@ fn linked_task_conflict_copy_never_writes_an_event() -> Result<()> {
     let mut p = Planner::<Calendar>::new(Some(home.path().join("calendar")));
     p.board.focus_date("2027-01-02".parse()?);
     p.refresh();
-    p.input(KeyCode::Char('e').into());
+    p.input(KeyCode::Enter.into());
     tasks.delete(&other, tasks.rows(&other, &dir)?[0].key.unwrap())?;
     p.input(KeyCode::Enter.into());
     paint(&mut p, 35, 12);

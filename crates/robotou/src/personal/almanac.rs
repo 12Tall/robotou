@@ -109,14 +109,23 @@ impl Labels {
     }
 }
 
-pub(super) fn labels(date: NaiveDate) -> Labels {
+// Keep the lunar date and the observances separate. A narrow cell can show
+// one name while the heading still shows the lunar date and all observances.
+pub(crate) struct DayInfo {
+    pub lunar: String,
+    pub cell: String,
+    pub names: Vec<&'static str>,
+    pub festival: bool,
+    pub term: bool,
+}
+
+pub(crate) fn day_info(date: NaiveDate) -> DayInfo {
     let moon = lunar(date);
     let mut names = festivals(date, moon);
     let festival = !names.is_empty();
     let term = solar_terms::name(date);
     names.extend(term);
-    let kind = china_schedule::kind(date);
-    let (mut cell, mut detail) = match moon {
+    let (mut cell, lunar) = match moon {
         Some(d) if current() == Lang::ZhCn => {
             let month = format!(
                 "{}{}",
@@ -136,6 +145,26 @@ pub(super) fn labels(date: NaiveDate) -> Labels {
     };
     if let Some(name) = names.first() {
         cell = name.to_string();
+    }
+    DayInfo {
+        lunar,
+        cell,
+        names,
+        festival,
+        term: term.is_some(),
+    }
+}
+
+pub(super) fn labels(date: NaiveDate) -> Labels {
+    let DayInfo {
+        lunar: mut detail,
+        cell,
+        names,
+        festival,
+        term,
+    } = day_info(date);
+    let kind = china_schedule::kind(date);
+    if !names.is_empty() {
         if !detail.is_empty() {
             detail.push_str(" · ");
         }
@@ -154,7 +183,7 @@ pub(super) fn labels(date: NaiveDate) -> Labels {
         cell,
         detail,
         festival,
-        term: term.is_some(),
+        term,
         kind,
     }
 }

@@ -6,21 +6,72 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A terminal workspace (TUI) for coding, AI agents and SQL, written in Rust.
+A desktop and terminal workspace for coding, AI agents and SQL, written in Rust.
 
 > Status: early. Milestones 1–7, SQLite and the settings editor are implemented. See the
 > [roadmap](docs/roadmap.md) for remaining work and validation.
 
 ## Available now
 
+- Right-click a file tab to close it, other files, tabs to its left or right, or all files in that editor. Press **Shift+F10** then **t** for the active file.
+- Paste files and folders from your desktop into Files with **Ctrl+V** or **Paste**. SSH workspaces upload them automatically.
 - Workspace tabs, split panes, dock panels, mouse support and saved sessions.
+- The [Mac key preset](docs/usage.md#mac-keyboards-and-ssh) uses F12 followed by a letter for Alt shortcuts or ↑/↓ for paging.
+- [Choose Outlook or Local only](docs/usage.md#choosing-an-event-calendar) in the event form. The selected day's agenda shows upload status alongside each event.
+- [Search files, actions and settings](docs/usage.md#the-palette) with **Alt+N**, or actions with **Alt+A**.
+  Find actions by English or Chinese title, command ID or shortcut.
+- Open Mail, Calendar or Todo, then click **Actions** or press **Alt+A** to create an item.
+- Right-click a session tab to manage it. Use the gear in the Agent panel to configure providers.
+- Run `remote server install` to upgrade without stopping active terminals. Supported hosts can receive incremental uploads.
+- [SSH workspaces](docs/usage.md#workspace-ipv6) learn a remote IPv6 address on login and try it first on reconnect. Network failures fall back to the original SSH destination.
+- On Linux, [choose SSH interfaces](docs/usage.md#linux-ssh-interfaces) with `ssh route`. Use **Sessions → Connection center** to check active connections, override the default for a workspace, or reconnect after confirmation.
+- Enable **Quark Drive** or **USB mapping** separately in **Settings → Advanced features**. Both are hidden by default.
+- On Linux, USB mapping shares a serial port or a mounted drive with a trusted Linux SSH host. Drive access is read-only.
+- Use **Tab / Shift+Tab** to follow the on-screen field order. In fields with suggestions,
+  **Ctrl+Space** shows matches, **↑↓** selects, **Tab** completes and **Esc** closes the list.
+- New tasks in Today and Tomorrow inherit the due date. Pick Today, Tomorrow or In a week
+  directly on tasks and new calendar events.
+- Paste a list into Todo or Calendar, one item per line. Try `09:30 Team meeting`
+  on a selected day. Review the preview and press **Ctrl+S** to save all or **Esc** to cancel.
 - Multi-file editor with syntax highlighting, find/replace, system clipboard and LSP integration.
+- Press **F2** on a running terminal in Sessions to change its shared display name.
+  The server restores it for the same launch folder and terminal ID after restart.
 - Shell terminal tabs and a Git panel with log, diffs, stage/unstage, commit and push.
 - Multi-provider AI chats, context mentions and approval-gated editing, command and network tools.
 - Text browser with page tabs, history, forms and Agent web tools (no JavaScript).
 - SQLite workspace with read-only-by-default connections, SQL editing, schema browsing and capped results.
 - 2FA codes (TOTP, HOTP, Steam) in an encrypted vault that is also an Ente Auth export; imports Ente's plain and encrypted exports.
+  Double-click an entry or press **Ctrl+C** to copy the code without advancing HOTP.
 - Mail over IMAP and SMTP: several accounts in an encrypted vault, password or Microsoft/Google sign-in; read, write, reply, forward.
+- [Local mail rules](docs/usage.md#automatic-rules-for-new-inbox-mail) support batch previews and per-session opt-in for new mail.
+- Use **File → Open file…** or **Open folder…** for the [path pickers](docs/usage.md#file-and-folder-pickers).
+  **Alt+↑** goes up. **Ctrl+Enter** selects a folder as the workspace.
+  [Mark files across directories](docs/usage.md#open-multiple-files) with checkboxes or **Insert** and press **Enter** to open them together.
+  Press **F6** to [review every marked path](docs/architecture/desktop-picker-review.png), **Delete** to unmark it and **Ctrl+Z** to undo.
+  In the review, press **a** to add the batch to the [active Agent draft](docs/architecture/desktop-picker-agent.png) without sending. Use **F6** to page through references.
+  For unsaved edits, [choose a version](docs/architecture/desktop-picker-versions.png) with **s** for saved files or **e** for an editor snapshot. **Esc** cancels the batch.
+- Click [`@image`](docs/architecture/desktop-agent-image-draft.png) in a draft to view a local or synced image. Sending shares metadata only.
+  In a read-only Git diff, press **a** to [quote the selection](docs/architecture/desktop-agent-diff-draft.png) or the entire diff, up to 200 KiB.
+- [Review multiple files](docs/architecture/desktop-agent-batch.png) from one Agent reply. Press **Space** to mark a file and **Enter** to review your choices.
+  On the [confirmation screen](docs/architecture/desktop-agent-batch-confirm.png), **Ctrl+S** applies marked changes and rejects the rest.
+  Press **d** to see the full diff. [SSH reviews](docs/architecture/desktop-agent-ssh-review.png) read the host file first and recheck it before applying your choice.
+- Right-click Agent and choose **Local file changes** or run `agent history` to [review undo and redo](docs/architecture/desktop-agent-history.png).
+  Mark files with **Space**, check with **Enter** and confirm with **Ctrl+S**. New files are kept.
+- [Review a command](docs/architecture/desktop-agent-command-review.png) before it runs locally or over SSH.
+  **d** opens the full request. **Enter** runs it once. **Esc** rejects it. Use **Agent → Action history** to check the exit code.
+- Open **View → Memos** for a [local preview](docs/architecture/desktop-memo-list.png). Press **Space** to expand it.
+  Press **a** to add the memo ID to an Agent draft or **Enter** for the [Linux editor](docs/architecture/desktop-memo.png).
+  Use **Ctrl+M** for source and **Ctrl+S** to save to local SQLite. Inline and display LaTeX work offline.
+- The workspace Agent can find titles and dates in Mail, Calendar, Todo and Memos.
+  Each body read, change and outgoing message needs [individual approval](docs/architecture/desktop-personal-review.png).
+- **View → [Sync center](docs/architecture/desktop-sync.png)** shows recent results. Press **F5** to sync one selected module.
+- Press **Alt+S** to [sync selected modules](docs/usage.md#automatic-sync-experimental) in Mail, Calendar and Todo.
+  Click **Retry failed** in the status bar to retry just the modules that failed.
+- Mail and OTP stay open when idle. Press **L** in OTP to lock codes separately. Right-click selected entries to export.
+  In Mail, press **Shift+F10** for common actions and **→** for more.
+  Export a single message from the reader or the list’s **More actions** menu.
+  Mail exports are unencrypted. OTP exports use the vault passphrase.
+- Use **Export settings** in Settings to transfer saved configuration. Review inline values before sharing the unencrypted ZIP.
 - Validated configuration editor with save/discard prompts and external-change detection; restart to apply.
 
 See [usage and configuration](docs/usage.md) and the
@@ -38,7 +89,10 @@ cargo run -- ~/src/app  # open a folder, with its own session
 
 A plain run opens the last workspace; Alt+O (or the `≡` menu) opens another folder, a host or a
 recent workspace. Switch live sessions with Alt+Shift+PageUp/PageDown; Alt+Q closes only the
-current one. Linux and Windows users can opt into single-instance routing with `ROBOTOU_SINGLE_INSTANCE=1`.
+current one. **Alt+I** opens Sessions. On Linux, Windows and macOS, launches share a main window
+per user and profile by default. Set `ROBOTOU_SINGLE_INSTANCE=0` to run independently.
+Use **Sessions → Show project in a separate window** to move a live workspace to a new
+terminal. Close that terminal to keep the workspace running or choose **Return to main window**.
 On Linux and Windows, `robotou --resident` keeps the workspaces in memory after Ctrl+Alt+D detaches
 the display. Reconnect with `robotou --resume`; check with `robotou --resident-status`.
 
@@ -52,9 +106,33 @@ name create independent sessions. Also set `ROBOTOU_REMOTE_DRAFTS=1` to include
 unsaved remote file edits. Recovered copies save locally only, never to the host.
 See [Workspaces](docs/usage.md#workspaces) for behavior and limits.
 
-Git features require `git` on PATH; language servers must be
-installed separately. Agent network providers require their configured credentials.
+Git features require `git` on PATH. Agent network providers require their configured credentials.
+Robotou [detects languages](docs/usage.md#language-servers) from the project and open files.
+It uses servers on the project host's PATH and can offer to install supported missing servers.
+PowerShell scripts require PowerShell 7 (`pwsh`) on that host.
 SQLite is bundled; source builds require a C toolchain as well as Rust.
+
+## Desktop workspace
+
+The default build includes the experimental desktop window. Interactive launches prefer it when a display is available.
+Set `ROBOTOU_DISPLAY=tui` to stay in the terminal or `ROBOTOU_DISPLAY=gui` to require a window.
+For a terminal build with mail, use `cargo build --no-default-features --features mail`.
+
+When the system tray is available, closing the window hides it. Launch again or use the tray to restore the workspace.
+Use Quit to close the active project. A [desktop calendar](docs/usage.md#desktop-calendar) stays visible behind windows.
+It shows Chinese lunar dates, festivals and solar terms offline. Enabling Calendar adds event markers and today's titles. Set `calendar_wallpaper = false` under `[desktop]` to hide it.
+
+Open Sessions with Alt+I, Terminal with Alt+4, and actions with Alt+A.
+Drag files to the built-in Agent or add an editor selection from its context menu.
+On a [file review](docs/architecture/desktop-agent.png), press Enter to approve once or Esc to reject. A local edit needs a fresh review if its file or editor text changes while you decide.
+Press Alt+9 to see [Git history](docs/architecture/desktop-git.png) below Files and the editor when space permits. Opening the terminal moves Git back to the left.
+The Linux [mail reader](docs/architecture/desktop-mail-body.png) renders HTML inline and blocks remote pictures. Press **h** to switch to text.
+Press **o** to preview an HTML message in a workspace tab. Only account sign-in opens the system browser from Mail.
+Click the folded Mail Agent or press **Ctrl+J** to expand it. In [narrow windows](docs/architecture/desktop-mail-body-compact.png), click a tab or press **F6** to switch regions.
+Use **Preview in workspace** for PNG, JPEG, GIF, HTML, PDF or an HTML email.
+Image tabs support zoom and drag. The PDF toolbar supports mouse and keyboard navigation.
+Hidden image tabs release decoded pixels and reload on return. HTML previews select an available renderer on demand.
+See [preview setup](docs/usage.md#desktop-window) and the [desktop plan](docs/architecture/desktop.md).
 
 ## Local checks
 
@@ -114,6 +192,10 @@ shell's startup file (`~/.zshrc`, `~/.bashrc`, fish's `conf.d`, else `~/.profile
 ```sh
 curl -fsSL https://raw.githubusercontent.com/12Tall/robotou/main/install.sh | sh
 ```
+
+The Linux GNU package adds **robotou** to the application menu. Open it there or run
+`robotou` from your project. Without a display it opens in the terminal.
+Set `ROBOTOU_NO_DESKTOP=1` for installation without a launcher or icon.
 
 Windows (x86_64, PowerShell), into `%LOCALAPPDATA%\Programs\robotou`, added to your PATH:
 

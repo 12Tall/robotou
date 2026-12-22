@@ -38,7 +38,7 @@ impl Field {
             Self::Priority => "Priority",
             Self::Due => "Due date",
             Self::Clock => "Due time",
-            Self::TaskAlert => "Alert (min)",
+            Self::TaskAlert => "Reminder",
             Self::Snooze => "Snooze",
             Self::Start => "Start",
             Self::End => "End",
@@ -49,6 +49,29 @@ impl Field {
     }
     pub(super) fn selectable(self) -> bool {
         !matches!(self, Self::Title | Self::Note)
+    }
+    pub(super) fn known_values(self, draft: &Draft, rows: &[Row]) -> Vec<String> {
+        match (self, &draft.form) {
+            (Self::List, super::Form::Details(lists)) => lists.clone(),
+            (Self::Tags, _) => {
+                let mut tags = std::collections::BTreeSet::new();
+                for row in rows {
+                    if matches!(row.schedule, Some(super::Schedule::Event { .. })) {
+                        continue;
+                    }
+                    if let Some((_, value)) = row.draft.rsplit_once('|') {
+                        if !value.trim().is_empty() {
+                            tags.insert(value.trim());
+                            if tags.len() == 64 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                tags.into_iter().map(str::to_owned).collect()
+            }
+            _ => Vec::new(),
+        }
     }
     fn options(self) -> &'static [(&'static str, &'static str)] {
         match self {
@@ -141,36 +164,13 @@ impl Picker {
                     .map(|(id, label, _)| (id.to_string(), tr(label).to_owned())),
             );
         }
-        if field == Field::List {
-            let super::Form::Details(lists) = &draft.form else {
-                return None;
-            };
-            if lists.is_empty() {
+        if matches!(field, Field::List | Field::Tags) {
+            let values = field.known_values(draft, rows);
+            if values.is_empty() {
                 return None;
             }
             options.push((String::new(), tr("Clear").to_owned()));
-            options.extend(lists.iter().map(|s| (s.clone(), s.clone())));
-        }
-        if field == Field::Tags {
-            let mut tags = std::collections::BTreeSet::new();
-            for row in rows {
-                if matches!(row.schedule, Some(super::Schedule::Event { .. })) {
-                    continue;
-                }
-                if let Some((_, value)) = row.draft.rsplit_once('|') {
-                    if !value.trim().is_empty() {
-                        tags.insert(value.trim());
-                        if tags.len() == 64 {
-                            break;
-                        }
-                    }
-                }
-            }
-            if tags.is_empty() {
-                return None;
-            }
-            options.push((String::new(), tr("Clear").to_owned()));
-            options.extend(tags.into_iter().map(|s| (s.to_owned(), s.to_owned())));
+            options.extend(values.into_iter().map(|value| (value.clone(), value)));
         }
         // Keep non-preset values such as an existing 37-minute reminder.
         if !options.is_empty() && !raw.is_empty() && !options.iter().any(|(value, _)| value == raw)
@@ -261,10 +261,10 @@ impl Picker {
                 KeyCode::Up | KeyCode::Left | KeyCode::BackTab => {
                     self.selected = (self.selected + options.len() - 1) % options.len()
                 }
-                KeyCode::Down | KeyCode::Right | KeyCode::Tab => {
+                KeyCode::Down | KeyCode::Right => {
                     self.selected = (self.selected + 1) % options.len()
                 }
-                KeyCode::Enter => return Some(options[self.selected].0.clone()),
+                KeyCode::Enter | KeyCode::Tab => return Some(options[self.selected].0.clone()),
                 _ => {}
             },
             Pick::Key(key) => match key {

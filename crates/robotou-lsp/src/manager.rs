@@ -7,6 +7,7 @@
 //! arrive through the client's reader thread and are read in [`LspManager::poll`].
 
 use std::borrow::Cow;
+mod packages;
 pub mod recommend;
 
 use std::collections::{HashMap, HashSet};
@@ -25,6 +26,43 @@ use crate::client::{Client, ClientId, Incoming, PendingKind, RpcError};
 use crate::config::{find_root, language_for_document, language_for_path, language_id, LspConfig};
 use crate::convert::{apply_change, char_pos_to_wire, path_to_uri, uri_to_path, Encoding};
 use crate::translate::{self, TextOf};
+
+// A managed PowerShell server is a script, not an executable. Never pass
+// a bare -File argument: PowerShell would search the project directory.
+fn launch_server(
+    spawn: &mut Spawner,
+    powershell: bool,
+    windows: bool,
+    id: ClientId,
+    argv: &[String],
+    cwd: &Path,
+    events: Sender<(ClientId, Incoming)>,
+) -> io::Result<Client> {
+    if !powershell {
+        return spawn(id, argv, cwd, events);
+    }
+    let path = argv[0].as_bytes();
+    let absolute = if windows {
+        path.starts_with(br"\\")
+            || matches!(path, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+    } else {
+        path.starts_with(b"/")
+    };
+    if !absolute {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let mut args = ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File"]
+        .map(String::from)
+        .to_vec();
+    args.extend_from_slice(argv);
+    spawn(id, &args, cwd, events).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            io::Error::other(t!("PowerShell 7 (pwsh) is required on the project host"))
+        } else {
+            err
+        }
+    })
+}
 
 /// How long a server gets to exit after `shutdown` and `exit` before it is killed.
 pub const STOP_GRACE: Duration = Duration::from_secs(1);
@@ -209,6 +247,8 @@ pub struct LspManager {
     automatic_installs: HashSet<Key>,
     /// One background installation per destination, shared by languages using one package.
     installing: HashMap<InstallKey, Installation>,
+    removing: HashMap<InstallKey, packages::Removal>,
+    lookup: Option<packages::Lookup>,
     /// Jobs started since [`LspManager::take_jobs`] was last called.
     new_jobs: Vec<robotou_core::jobs::JobWatch>,
     /// Only observations from this host, never local PATH or local installations.
@@ -257,6 +297,8 @@ impl LspManager {
             install_asked: HashSet::new(),
             automatic_installs: HashSet::new(),
             installing: HashMap::new(),
+            removing: HashMap::new(),
+            lookup: None,
             new_jobs: Vec::new(),
             remote_states: HashMap::new(),
             deferred: HashSet::new(),
@@ -335,6 +377,7 @@ impl LspManager {
     /// A pending workspace open may replace this host. Keep polling clients but defer
     /// automatic installs until the app knows which workspace will remain active.
     pub fn poll_with_install_target(&mut self, ready: bool) -> Vec<LspReply> {
+        self.poll_packages();
         self.poll_installations();
         while let Ok(result) = self.spawns_rx.try_recv() {
             self.finish_remote_spawn(result);
@@ -421,10 +464,14 @@ impl LspManager {
                 return;
             }
         };
-        let key = InstallKey {
-            server: spec.server,
-            folder: spec.folder(),
-        };
+        let key = InstallKey::from(&spec);
+        if self.removing.contains_key(&key) {
+            self.out.push(LspReply::Error {
+                message: t!("Package operation in progress"),
+            });
+            return;
+        }
+        self.lookup = None;
         if let Some(installation) = self.installing.get_mut(&key) {
             installation.languages.insert(language.to_string());
             return;
@@ -483,10 +530,8 @@ impl LspManager {
 
     /// Cancels the installation serving `language`.
     pub fn cancel_install(&mut self, language: &str) {
-        if let Some(install) = self
-            .installing
-            .values()
-            .find(|install| install.languages.contains(language))
+        if let Some(install) =
+            crate::install::spec(language).and_then(|s| self.installing.get(&s.into()))
         {
             install.cancel.store(true, Ordering::Relaxed);
         }
@@ -494,6 +539,7 @@ impl LspManager {
 
     /// Removes robotou's copy of a server where this workspace runs. PATH is never touched.
     pub fn uninstall(&mut self, language: &str) -> io::Result<()> {
+        self.prepare_uninstall(language)?;
         let spec = crate::install::spec(language).ok_or_else(|| {
             io::Error::other(t!("no installer is known for {language}", language))
         })?;
@@ -502,10 +548,7 @@ impl LspManager {
                 io::Error::other(t!("no connection to the host's robotou server"))
             })?;
             (remote.uninstall)(language)?;
-            self.remote_states.retain(|other, _| {
-                !crate::install::spec(other)
-                    .is_some_and(|s| s.server == spec.server && s.folder() == spec.folder())
-            });
+            self.forget_package(&spec.into());
             return Ok(());
         }
         crate::install::uninstall(spec)
@@ -551,8 +594,16 @@ impl LspManager {
                             ),
                         };
                         if matches!(location, InstalledAt::Remote(_)) {
-                            self.remote_states
-                                .insert(language.clone(), CatalogState::Installed);
+                            for alias in crate::install::shared_languages(spec) {
+                                if self
+                                    .config
+                                    .server(alias)
+                                    .is_some_and(|s| !s.command_overridden)
+                                {
+                                    self.remote_states
+                                        .insert(alias.to_owned(), CatalogState::Installed);
+                                }
+                            }
                         }
                         self.out.push(LspReply::Status {
                             message: t!(
@@ -608,21 +659,31 @@ impl LspManager {
         &self,
         data: Option<&Path>,
     ) -> Vec<(String, Vec<String>, CatalogState)> {
+        self.catalog_states(data, true)
+    }
+
+    /// Package presence is independent of a running process.
+    pub fn packages(&self) -> Vec<(String, Vec<String>, CatalogState)> {
+        let data = self
+            .remote
+            .is_none()
+            .then(crate::install::host_root)
+            .and_then(Result::ok);
+        self.catalog_states(data.as_deref(), false)
+    }
+
+    fn catalog_states(
+        &self,
+        data: Option<&Path>,
+        show_running: bool,
+    ) -> Vec<(String, Vec<String>, CatalogState)> {
         self.config
             .languages()
             .map(|(language, command)| {
-                let state = if self.servers.iter().any(|(key, server)| {
-                    key.0 == language
-                        && server.state == ServerState::Running
-                        && self.is_remote_key(key) == self.remote.is_some()
-                }) {
-                    CatalogState::Running
-                } else if self
-                    .installing
-                    .values()
-                    .any(|install| install.languages.contains(language))
-                {
+                let state = if self.package_installing(language) {
                     CatalogState::Installing
+                } else if show_running && self.package_running(language) {
+                    CatalogState::Running
                 } else if self.remote.is_some() {
                     self.remote_states
                         .get(language)
@@ -709,6 +770,8 @@ impl LspManager {
         for (_, install) in self.installing.drain() {
             install.cancel.store(true, Ordering::Relaxed);
         }
+        self.removing.clear();
+        self.lookup = None;
         self.install_asked.clear();
         self.automatic_installs.clear();
         self.remote_states.clear();
@@ -933,6 +996,7 @@ impl LspManager {
             Some(server) => server,
             None => return false,
         };
+        let powershell = language == "powershell" && !server.command_overridden;
         let mut argv = server.command.clone();
         let id = self.next_client;
         self.next_client += 1;
@@ -940,13 +1004,13 @@ impl LspManager {
             (*root == key.1).then(|| (Arc::clone(spawner), installer.clone()))
         });
         if !server.command_overridden && remote.is_none() {
-            if let (Some(data), Some(spec)) = (
-                crate::install::host_root().ok(),
-                crate::install::spec(&language),
-            ) {
-                if let Some(program) =
-                    crate::install::resolve_executable(std::ffi::OsStr::new(&argv[0]), &data, spec)
-                {
+            if let Some(spec) = crate::install::spec(&language) {
+                let name = std::ffi::OsStr::new(&argv[0]);
+                let resolved = match crate::install::host_root() {
+                    Ok(data) => crate::install::resolve_executable(name, &data, spec),
+                    Err(_) => crate::install::on_path(name),
+                };
+                if let Some(program) = resolved {
                     argv[0] = program.to_string_lossy().into_owned();
                 }
             }
@@ -973,6 +1037,9 @@ impl LspManager {
             let recovery = self.remote_recovery;
             let private = !server.command_overridden;
             std::thread::spawn(move || {
+                let windows = installer
+                    .as_ref()
+                    .is_some_and(|host| host.platform.windows());
                 let resolved = match installer {
                     Some(installer) => (installer.resolve)(&language, &argv[0], private),
                     None => Ok(Some(argv[0].clone())),
@@ -980,8 +1047,14 @@ impl LspManager {
                 let spawned = match resolved {
                     Ok(Some(program)) => {
                         argv[0] = program;
-                        spawner.lock().unwrap_or_else(PoisonError::into_inner)(
-                            id, &argv, &cwd, events,
+                        launch_server(
+                            &mut spawner.lock().unwrap_or_else(PoisonError::into_inner),
+                            powershell,
+                            windows,
+                            id,
+                            &argv,
+                            &cwd,
+                            events,
                         )
                     }
                     Ok(None) => Err(io::Error::from(io::ErrorKind::NotFound)),
@@ -998,7 +1071,15 @@ impl LspManager {
             });
             return true;
         }
-        match (self.spawner)(id, &argv, &key.1, self.events_tx.clone()) {
+        match launch_server(
+            &mut self.spawner,
+            powershell,
+            cfg!(windows),
+            id,
+            &argv,
+            &key.1,
+            self.events_tx.clone(),
+        ) {
             Ok(client) => {
                 self.install_client(key, id, client);
                 true
@@ -1105,7 +1186,7 @@ impl LspManager {
                 .config
                 .server(language)
                 .is_some_and(|server| server.install && !server.command_overridden);
-            if may_install {
+            if may_install && crate::install::spec(language).is_some() {
                 match self.config.install_policy() {
                     crate::config::InstallPolicy::Always => {
                         self.automatic_installs.insert(key.clone());
@@ -1483,5 +1564,61 @@ fn read_text<'a>(docs: &'a HashMap<PathBuf, Doc>, path: &Path) -> Option<Cow<'a,
     match docs.get(path) {
         Some(doc) => Some(Cow::Borrowed(doc.text.as_str())),
         None => std::fs::read_to_string(path).ok().map(Cow::Owned),
+    }
+}
+
+#[cfg(test)]
+mod powershell_tests {
+    use super::*;
+
+    #[test]
+    fn only_wrap_resolved_default_scripts_for_the_target_platform() {
+        let (tx, rx) = channel();
+        let mut spawn: Spawner = Box::new(move |_, argv, _, _| {
+            tx.send(argv.to_vec()).unwrap();
+            Err(io::ErrorKind::NotFound.into())
+        });
+        let mut run = |name: &str, windows, default| {
+            launch_server(
+                &mut spawn,
+                default,
+                windows,
+                1,
+                &[name.into(), "-Stdio".into()],
+                Path::new("."),
+                channel().0,
+            )
+            .err()
+            .unwrap()
+            .kind()
+        };
+        let unix = "/host path/Start-EditorServices.ps1";
+        let win = r"C:\Host Path\Start-EditorServices.ps1";
+        for (path, windows) in [
+            ("Start-EditorServices.ps1", false),
+            ("./script.ps1", false),
+            (win, false),
+            (unix, true),
+        ] {
+            assert_eq!(run(path, windows, true), io::ErrorKind::NotFound);
+        }
+        assert!(rx.try_recv().is_err());
+        for (path, windows) in [(unix, false), (win, true)] {
+            assert_eq!(run(path, windows, true), io::ErrorKind::Other);
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                [
+                    "pwsh",
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-File",
+                    path,
+                    "-Stdio"
+                ]
+            );
+        }
+        assert_eq!(run("custom", false, false), io::ErrorKind::NotFound);
+        assert_eq!(rx.try_recv().unwrap(), ["custom", "-Stdio"]);
     }
 }

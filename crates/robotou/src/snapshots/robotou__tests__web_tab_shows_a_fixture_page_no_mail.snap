@@ -2,7 +2,7 @@
 source: crates/robotou/src/tests.rs
 expression: value
 ---
-" File Edit View Go Run Help │  ⚷ OTP   ⛁ DB   ⚙ Settings                files   git   term   agent  "
+" File Edit Sessions View Go Run Help │  ⛁ DB   ⚷ OTP       files   git   term   agent   ⚙ Settings  "
 " files ────── +  +/  ⟳  .* ┐ editor × │ browser × ───────────────────────────────────────── ←  →  ⟳ "
 "   ..                      │  Fixture ×                                                           + "
 " ▾ 🗁 project               │  ◀ ▶ ⟳ http://127.0.0.1:PORT/                                         "
@@ -29,6 +29,6 @@ expression: value
 "                           │                                                                        "
 "                           │                                                                        "
 "                           │                                                                        "
-"  Ctrl+L address  f hints  Tab select  Enter follow  Ctrl+Shift+N search  Ctrl+Shift+A all actions  "
+"  Ctrl+L address  f hints  Tab select  Enter follow  b back  Alt+N search  Alt+A all actions        "
 " ⌂ local │ ⊘ 0  ⚠ 0  code › browser · line 1/8                                                      "
-" ⌂ local                                                                                            "
+" Alt+K Shortcuts                                                                                    "

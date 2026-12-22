@@ -3,24 +3,7 @@
 use super::*;
 use chrono::Timelike;
 
-fn weekday(date: NaiveDate) -> String {
-    date.format("%A").to_string().to_ascii_lowercase()
-}
-
-fn recurrence(rule: &str, start: NaiveDate, zone: &str) -> Value {
-    let pattern = match rule {
-        "daily" => json!({"type":"daily","interval":1}),
-        "weekly" => {
-            json!({"type":"weekly","interval":1,"daysOfWeek":[weekday(start)],"firstDayOfWeek":"monday"})
-        }
-        "monthly" => json!({"type":"absoluteMonthly","interval":1,"dayOfMonth":start.day()}),
-        "yearly" => {
-            json!({"type":"absoluteYearly","interval":1,"month":start.month(),"dayOfMonth":start.day()})
-        }
-        _ => return Value::Null,
-    };
-    json!({"pattern":pattern,"range":{"type":"noEnd","startDate":start.to_string(),"recurrenceTimeZone":zone}})
-}
+mod rule;
 
 fn timestamp(value: NaiveDateTime, zone: &str) -> Value {
     json!({"dateTime":value.format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":zone})
@@ -28,21 +11,30 @@ fn timestamp(value: NaiveDateTime, zone: &str) -> Value {
 
 pub(super) fn encode(spec: &str) -> Result<Value> {
     let event = Event::parse(spec)?;
-    let (start, zone) = match event.repeat.as_str() {
-        "once" => (event.start.naive_utc(), "UTC"),
-        rule => match zones::wire_zone(event.start) {
-            Some(zone) => (event.start.naive_local(), zone),
-            // With no matching fixed Graph zone, UTC is lossless for
-            // daily/weekly repeats, but not if it shifts the month-day.
-            None if matches!(rule, "daily" | "weekly")
-                || event.start.date_naive() == event.start.naive_utc().date() =>
-            {
-                (event.start.naive_utc(), "UTC")
-            }
-            None => anyhow::bail!(Skip("zone_rules")),
-        },
+    let (start, end, zone) = if event.repeat.once() {
+        (
+            event.start.naive_utc(),
+            event
+                .finish(event.start)
+                .context(Skip("zone_rules"))?
+                .naive_utc(),
+            "UTC",
+        )
+    } else {
+        let (start, zone) = if let Some(zone) = event.zone {
+            (event.start.naive_local(), zones::wire_name(zone))
+        } else if let Some(zone) = zones::wire_zone(event.start) {
+            (event.start.naive_local(), zone)
+        } else {
+            ensure!(
+                event.start.date_naive() == event.start.naive_utc().date()
+                    || event.repeat.can_shift_date(),
+                Skip("zone_rules")
+            );
+            (event.start.naive_utc(), "UTC")
+        };
+        (start, start + event.duration, zone)
     };
-    let end = start + event.duration;
     ensure!(
         (1..=9999).contains(&start.year()) && (1..=9999).contains(&end.year()),
         "date outside Outlook range"
@@ -54,7 +46,7 @@ pub(super) fn encode(spec: &str) -> Result<Value> {
         .collect();
     let mut data = json!({"subject":event.title, "isAllDay":event.all_day,
         "start":timestamp(start,zone),"end":timestamp(end,zone),"categories":categories,
-        "isReminderOn":event.alert.is_some(),"recurrence":recurrence(&event.repeat,start.date(),zone)});
+        "isReminderOn":event.alert.is_some(),"recurrence":rule::encode(&event.repeat,start.date(),zone)});
     if let Some(minutes) = event.alert {
         data["reminderMinutesBeforeStart"] = json!(minutes);
     }
@@ -71,38 +63,7 @@ fn time(value: &Value, all_day: bool) -> Result<DateTime<FixedOffset>> {
     if all_day {
         return Ok(t.and_utc().fixed_offset());
     }
-    zones::offset(zone, t.year())?
-        .from_local_datetime(&t)
-        .single()
-        .context(Skip("zone_rules"))
-}
-
-fn repeat(item: &Value, start: NaiveDate) -> Result<&'static str> {
-    let rec = &item["recurrence"];
-    match required(item, "type")? {
-        "singleInstance" if rec.is_null() => return Ok("once"),
-        "seriesMaster" => {}
-        _ => anyhow::bail!(Skip("recurrence")),
-    }
-    let range = &rec["range"];
-    let pattern = &rec["pattern"];
-    ensure!(
-        range["type"] == "noEnd"
-            && range["startDate"] == start.to_string()
-            && pattern["interval"] == 1,
-        Skip("range")
-    );
-    match required(pattern, "type")? {
-        "daily" => Ok("daily"),
-        "weekly" if pattern["daysOfWeek"] == json!([weekday(start)]) => Ok("weekly"),
-        "absoluteMonthly" if pattern["dayOfMonth"] == start.day() => Ok("monthly"),
-        "absoluteYearly"
-            if pattern["dayOfMonth"] == start.day() && pattern["month"] == start.month() =>
-        {
-            Ok("yearly")
-        }
-        _ => anyhow::bail!(Skip("recurrence")),
-    }
+    zones::local(zone, t)
 }
 
 fn category(label: &str) -> Option<&'static (&'static str, &'static str, Color)> {
@@ -149,12 +110,20 @@ pub(super) fn decode_fields(item: &Value) -> Result<String> {
     let start = time(&item["start"], all_day)?;
     let end = time(&item["end"], all_day)?;
     ensure!(end > start, Skip("duration"));
-    let start = if !all_day && item["type"] == "seriesMaster" {
+    let (start, zone) = if !all_day && item["type"] == "seriesMaster" {
         zones::series_start(item, start)?
     } else {
-        start
+        (start, None)
     };
-    let rule = repeat(item, start.date_naive())?;
+    let duration = if let Some(zone) = zone {
+        let wall_end = end.with_timezone(&zone).naive_local();
+        ensure!(named_time(zone, wall_end) == Some(end), Skip("zone_rules"));
+        wall_end - start.naive_local()
+    } else {
+        end - start
+    };
+    ensure!(duration > TimeDelta::zero(), Skip("duration"));
+    let repeat = rule::decode(item, start.date_naive())?;
     let alert = if item["isReminderOn"]
         .as_bool()
         .context("missing reminder state")?
@@ -174,11 +143,12 @@ pub(super) fn decode_fields(item: &Value) -> Result<String> {
     ensure!(owned.next().is_none(), Skip("category"));
     let event = Event {
         start,
-        duration: end - start,
+        duration,
+        zone,
         all_day,
         category,
         title: subject.to_owned(),
-        repeat: rule.to_owned(),
+        repeat,
         alert,
     };
     // Reuse the same range, duration and reminder limits as the editor.

@@ -42,10 +42,21 @@ pub(super) fn details(db: &Connection, Key(id, rev): Key) -> Result<Action> {
     if child {
         return Ok(Action::Edit(Form::ChildNote, note));
     }
-    let mut q = db.prepare(
-        "SELECT DISTINCT list_name FROM task_info JOIN tasks ON id=task_id
-                            WHERE list_name<>'' ORDER BY list_name COLLATE NOCASE",
+    // Empty linked lists must also be selectable. Profiles that have never
+    // used Microsoft To Do don't have the binding tables.
+    let linked: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='todo_lists')",
+        [],
+        |r| r.get(0),
     )?;
+    let mut sql = String::from(
+        "SELECT DISTINCT list_name FROM task_info JOIN tasks ON id=task_id WHERE list_name<>''",
+    );
+    if linked {
+        sql.push_str(" UNION SELECT name FROM todo_lists WHERE enabled AND name<>''");
+    }
+    sql.push_str(" ORDER BY list_name COLLATE NOCASE");
+    let mut q = db.prepare(&sql)?;
     let lists = q
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<String>>>()?;

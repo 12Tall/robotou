@@ -28,14 +28,17 @@ const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// The release target of this platform, the one in the asset names; `None` where no binary is
 /// published.
 pub fn target() -> Option<&'static str> {
-    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        Some("x86_64-unknown-linux-gnu")
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        Some("aarch64-unknown-linux-musl")
-    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        Some("x86_64-pc-windows-msvc")
-    } else {
-        None
+    match (
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        cfg!(target_env = "musl"),
+    ) {
+        ("linux", "x86_64", false) => Some("x86_64-unknown-linux-gnu"),
+        ("linux", "aarch64", false) => Some("aarch64-unknown-linux-gnu"),
+        ("linux", "x86_64", true) => Some("x86_64-unknown-linux-musl"),
+        ("linux", "aarch64", true) => Some("aarch64-unknown-linux-musl"),
+        ("windows", "x86_64", _) => Some("x86_64-pc-windows-msvc"),
+        _ => None,
     }
 }
 

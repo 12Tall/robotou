@@ -6,6 +6,8 @@
 //! descriptor must retain that device/inode identity. The remaining replacement window requires
 //! write access to the already-verified root-owned `0700` directory, which only root has.
 
+pub mod guardian;
+
 use crate::{
     BootIdentityValue, DriverSnapshot, GenerationCoverage, JournalId, JournalStore, LeaseKey, OpId,
     SessionId, UsbError, UsbErrorKind,
@@ -1116,6 +1118,7 @@ use std::os::fd::IntoRawFd;
 
 #[cfg(test)]
 mod tests {
+    mod guardian_tests;
     use super::*;
     use crate::{
         BusId, DescriptorEvidence, DeviceIncarnation, KernelObjectIdentity, OperationId, UsbId,

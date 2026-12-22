@@ -46,6 +46,7 @@ pub(crate) struct TransferCoordinator {
 }
 
 struct ActiveTransfer {
+    staging: Option<tempfile::TempDir>,
     relay: Option<relay::Relay>,
     job: TransferJobRef,
     workspace_generation: u64,
@@ -220,6 +221,7 @@ impl TransferCoordinator {
             );
         });
         self.active = Some(ActiveTransfer {
+            staging: None,
             relay,
             job,
             workspace_generation,
@@ -476,6 +478,33 @@ fn reconcile_remote_completion(
 }
 
 impl App {
+    pub(crate) fn import_staged(
+        &mut self,
+        temp: tempfile::TempDir,
+        source: PathBuf,
+        destination: RelPath,
+    ) {
+        if self.transfer_running() {
+            return self.notify(robotou_core::t!("another transfer is still running"));
+        }
+        let Some(pane) = self.panes.get_mut(&self.docks.files).and_then(|pane| {
+            (pane.as_mut() as &mut dyn std::any::Any).downcast_mut::<robotou_files::FilesPane>()
+        }) else {
+            return self.notify(robotou_core::t!("Select a destination folder."));
+        };
+        // A just-opened SSH pane may not yet have seen its first tick.
+        pane.set_workspace_generation(self.workspace_generation);
+        match pane.prepare_import(source, destination) {
+            Err(err) => self.notify(err),
+            Ok(request) => {
+                self.start_transfer(request);
+                if let Some(active) = self.transfers.active.as_mut() {
+                    active.staging = Some(temp);
+                }
+            }
+        }
+    }
+
     pub(crate) fn start_transfer(&mut self, request: TransferRequest) {
         let remote = self.remote.workspace.is_some();
         let mut coordinator = std::mem::take(&mut self.transfers);

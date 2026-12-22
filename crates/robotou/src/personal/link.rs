@@ -15,7 +15,7 @@ fn enabled() -> Result<()> {
     Ok(())
 }
 
-fn store(root: Option<&Path>, editing: bool) -> Result<Connection> {
+pub(super) fn store(root: Option<&Path>, editing: bool) -> Result<Connection> {
     // Recheck on commit: Todo might have been disabled while editing.
     enabled()?;
     let profile = root.and_then(Path::parent).context("No local profile")?;
@@ -24,7 +24,7 @@ fn store(root: Option<&Path>, editing: bool) -> Result<Connection> {
         ensure!(
             path.join("local.sqlite3").is_file(),
             "{}",
-            tr("Todo unavailable; press r to retry")
+            tr("Todo unavailable; press F5 to retry")
         );
     }
     open(&path, Tasks::SCHEMA)
@@ -44,24 +44,22 @@ impl<B: Board> Planner<B> {
         let (key, mut draft) = if code == KeyCode::Char('+') {
             enabled()?;
             let date = row.and_then(|r| r.date).unwrap_or(anchor);
-            let mut text = Draft::new(String::new());
-            text.right = format!(" | {date}");
-            (None, text)
+            (None, Draft::task(date))
         } else {
             let Some(row) = row else { return Ok(false) };
             let Some(Schedule::Due(Some(key))) = row.schedule else {
                 return Ok(false);
             };
             match code {
-                KeyCode::Char(' ') => {
+                KeyCode::Char('D') => {
                     let db = store(self.root.as_deref(), true)?;
                     Tasks::default().action(code, Some((&db, key)))?;
                     self.refresh();
                     return Ok(true);
                 }
-                KeyCode::Char('e') | KeyCode::Enter => {
+                KeyCode::Enter => {
                     enabled()?;
-                    (Some(key), Draft::new(row.draft.clone()))
+                    (Some(key), Draft::editing(row.draft.clone(), Tasks::FIELDS)?)
                 }
                 _ => return Ok(false),
             }

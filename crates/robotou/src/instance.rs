@@ -1,4 +1,4 @@
-//! Optional same-user, per-profile Linux and Windows instance routing. Only typed open requests cross
+//! Default same-user, per-profile desktop instance routing. Only typed open requests cross
 //! this endpoint. Never forward keys, commands, credentials or an instruction to reset data.
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,10 +10,11 @@ use serde::{Deserialize, Serialize};
 use crate::app::App;
 use crate::live_ipc as ipc;
 use crate::modes::Mode;
+#[cfg(any(target_os = "linux", windows))]
 use crate::resident::Attachment;
 use crate::workspaces::{self, SessionLock, Switch};
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests;
 
 // Reserved folder names cannot be named live peers.
@@ -45,10 +46,12 @@ struct Pending {
 enum Availability {
     Ready,
     Busy,
+    #[cfg(any(target_os = "linux", windows))]
     Detached,
 }
 
 fn availability(app: &App) -> Availability {
+    #[cfg(any(target_os = "linux", windows))]
     if matches!(
         app.desk.display,
         Attachment::Detached | Attachment::Detaching
@@ -74,7 +77,7 @@ pub(crate) fn enabled() -> bool {
         .parse::<toml::Table>()
         .ok()
         .and_then(|config| config.get("workspace")?.get("single_instance")?.as_bool())
-        == Some(true)
+        .unwrap_or(true)
 }
 
 impl Instance {
@@ -181,6 +184,7 @@ impl Intent {
     fn apply(self, app: &mut App, pending: Pending) -> Result<()> {
         for state in [pending.accepted, availability(app)] {
             match state {
+                #[cfg(any(target_os = "linux", windows))]
                 Availability::Detached => {
                     bail!("resident workspace is detached; use robotou --resume")
                 }

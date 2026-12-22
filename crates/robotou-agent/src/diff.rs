@@ -83,6 +83,19 @@ pub fn preview(old: &str, new: &str) -> Vec<String> {
     out
 }
 
+/// Show the final line ending even when line-based comparison would hide it.
+pub fn file_preview(old: &str, new: &str) -> Vec<String> {
+    let mut lines = preview(old, new);
+    if old.ends_with('\n') != new.ends_with('\n') {
+        lines.push(if new.ends_with('\n') {
+            robotou_core::t!("File ends with a newline")
+        } else {
+            robotou_core::t!("File has no final newline")
+        });
+    }
+    lines
+}
+
 /// Zero-based line of char index `at` in `text`.
 fn line_of(text: &str, at: usize) -> usize {
     text.chars().take(at).filter(|c| *c == '\n').count()

@@ -4,6 +4,9 @@
 //! highlighted row; a command that needs arguments asks for them in the same box; `>` followed
 //! by a whole command line (`>session save work`) runs that line. Esc closes it.
 
+mod review;
+pub(crate) mod search;
+
 use std::path::{Path, PathBuf};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -59,12 +62,15 @@ pub struct PaletteState {
     host_choices: Option<Vec<HostChoice>>,
     /// Local path work for command arguments. The palette keeps its own rows and drawing.
     path_suggestions: SuggestionList,
+    pub(crate) picker: Option<robotou_core::suggest::picker::Picker>,
+    pub(crate) folder_choice: bool,
     path_context: Option<PathContext>,
     marking: Box<PaletteMarking>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct PaletteMarking {
+    review: Option<review::Review>,
     kind: Option<MarkKind>,
     files: Vec<String>,
     anchor: Option<String>,
@@ -75,12 +81,12 @@ struct PathContext {
     head: String,
     before: String,
     typed: String,
-    mark_files: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MarkKind {
     PaletteFiles,
+    OpenFiles,
     Uploads,
 }
 
@@ -109,6 +115,101 @@ struct ValueArgument {
 }
 
 impl PaletteState {
+    pub(crate) fn picker_path(&self) -> String {
+        self.path_context
+            .as_ref()
+            .map(|p| p.typed.clone())
+            .unwrap_or_else(|| {
+                fragment_words(&self.query())
+                    .into_iter()
+                    .skip(3)
+                    .map(|w| w.value)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+    }
+
+    pub(crate) fn enter_label(&self) -> &'static str {
+        if self.marked_len() > 0 && self.opens_files() {
+            "Open selected"
+        } else if self.marked_len() > 0 {
+            "run"
+        } else if !self.arrowed && self.typed_wins {
+            "Use typed path"
+        } else if self
+            .rows
+            .get(self.selected)
+            .is_some_and(|row| row.path_folder)
+        {
+            "Enter folder"
+        } else if self
+            .path_context
+            .as_ref()
+            .is_some_and(|p| p.head.trim() == "open")
+        {
+            "open"
+        } else {
+            "run"
+        }
+    }
+
+    /// Choose a workspace without first having to descend into the selected directory.
+    fn folder_command(&self) -> Option<String> {
+        if !self.folder_choice || self.loading {
+            return None;
+        }
+        if !self.path_unhighlighted {
+            if let Some(Row {
+                action: Action::Fill(line),
+                path_folder: true,
+                ..
+            }) = self.rows.get(self.selected)
+            {
+                return line.strip_prefix('>').map(str::to_owned);
+            }
+        }
+        (!self.picker_path().is_empty()).then(|| self.query())
+    }
+
+    /// Navigate lexically. Do not resolve a remote path against the local machine.
+    fn parent_line(&self) -> Option<String> {
+        let picker = self.picker?;
+        let typed = self.picker_path();
+        let separator = if !picker.remote && cfg!(windows) && typed.contains('\\') {
+            '\\'
+        } else {
+            '/'
+        };
+        let dir = typed.rsplit_once(separator).map_or("", |(dir, _)| dir);
+        let parent = if dir.is_empty() && typed.starts_with(separator)
+            || dir == "~"
+            || (dir.len() == 2 && dir.ends_with(':'))
+        {
+            format!("{dir}{separator}")
+        } else if dir.is_empty() || dir == "." || dir.rsplit(separator).next() == Some("..") {
+            if picker.remote {
+                return None;
+            }
+            if dir.is_empty() || dir == "." {
+                format!("..{separator}")
+            } else {
+                format!("{dir}{separator}..{separator}")
+            }
+        } else if let Some((base, _)) = dir.rsplit_once(separator) {
+            format!("{base}{separator}")
+        } else {
+            format!(".{separator}")
+        };
+        let head = if let Some(context) = &self.path_context {
+            format!("{}{}", context.head, context.before)
+        } else {
+            let query = self.query();
+            let words = fragment_words(&query);
+            format!("{} ", &query[..words.get(2)?.range.end])
+        };
+        Some(format!(">{head}{}", quote_arg(&parent)))
+    }
+
     /// A palette holding `text`, with the cursor at its end.
     pub fn with_text(text: &str) -> PaletteState {
         let text: Vec<char> = text.chars().collect();
@@ -149,6 +250,28 @@ impl PaletteState {
         }
     }
 
+    pub(crate) fn markable(&self, index: usize) -> bool {
+        self.mark_value(index).is_some()
+    }
+
+    pub(crate) fn opens_files(&self) -> bool {
+        self.marking.kind == Some(MarkKind::OpenFiles)
+    }
+
+    pub(crate) fn marked_paths(&self) -> &[String] {
+        &self.marking.files
+    }
+
+    pub(crate) fn hidden_marks(&self) -> usize {
+        if self.marked_len() == 0 {
+            return 0;
+        }
+        let visible = (0..self.rows.len())
+            .filter(|i| self.row_is_marked(*i))
+            .count();
+        self.marked_len().saturating_sub(visible)
+    }
+
     pub fn marked_len(&self) -> usize {
         self.marking.files.len()
     }
@@ -164,12 +287,18 @@ impl PaletteState {
             (Some(MarkKind::PaletteFiles), Action::File(path)) if !row.path_folder => {
                 Some(path.to_string_lossy().into_owned())
             }
+            (Some(MarkKind::OpenFiles), Action::Line(_))
+                if row.group == Group::Values && !row.path_folder =>
+            {
+                Some(row.label.clone())
+            }
             (Some(MarkKind::Uploads), _) if row.group == Group::Values => Some(row.label.clone()),
             _ => None,
         }
     }
 
     fn clear_marks(&mut self) {
+        self.marking.review = None;
         self.marking.files.clear();
         self.marking.anchor = None;
     }
@@ -191,6 +320,32 @@ impl PaletteState {
         self.marking.anchor = Some(value);
     }
 
+    /// With a batch in progress, a click can never submit that batch.
+    pub(crate) fn mark_click(&mut self, index: usize, checkbox: bool, mods: KeyModifiers) -> bool {
+        if !self.opens_files() && self.marking.kind != Some(MarkKind::Uploads) {
+            return false;
+        }
+        let shift = mods.contains(KeyModifiers::SHIFT);
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let from = if self.path_unhighlighted {
+            index
+        } else {
+            self.selected
+        };
+        self.selected = index;
+        self.path_unhighlighted = false;
+        self.arrowed = true;
+        if shift {
+            self.extend_marks(from);
+            return true;
+        }
+        if ctrl || checkbox || self.marked_len() > 0 {
+            self.toggle_selected_mark();
+            return true;
+        }
+        false
+    }
+
     fn extend_marks(&mut self, from: usize) {
         let to = self.selected;
         let from = self
@@ -205,9 +360,7 @@ impl PaletteState {
                     .map(|(index, _)| index)
             })
             .unwrap_or(from);
-        if self.marking.anchor.is_none() {
-            self.marking.anchor = self.mark_value(from);
-        }
+        self.marking.anchor = self.mark_value(from);
         let (start, end) = if from <= to { (from, to) } else { (to, from) };
         for index in start..=end {
             if let Some(value) = self.mark_value(index) {
@@ -218,9 +371,17 @@ impl PaletteState {
         }
     }
 
+    fn active_mark(&self) -> Option<String> {
+        if let Some(at) = self.review_index() {
+            return self.marking.files.get(at).cloned();
+        }
+        self.mark_value(self.selected)
+            .filter(|_| !self.path_unhighlighted)
+    }
+
     fn marked_with_active_last(&self) -> Vec<String> {
         let mut marked = self.marking.files.clone();
-        if let Some(selected) = self.mark_value(self.selected) {
+        if let Some(selected) = self.active_mark() {
             if let Some(at) = marked.iter().position(|value| value == &selected) {
                 marked.remove(at);
                 marked.push(selected);
@@ -325,8 +486,10 @@ pub enum Action {
     GotoLine(String),
     /// Goes to a place in a file (a symbol).
     Jump(PathBuf, LspPos),
-    /// Opens `config.toml` in the Settings tab at a setting: `(section, key)`.
-    Setting(&'static str, &'static str),
+    /// Selects a form row without changing its value.
+    Setting(String),
+    /// Dispatch through the same path as the active key binding, including its arguments.
+    Shortcut(KeyEvent),
 }
 
 /// One row of the palette.
@@ -392,6 +555,9 @@ impl App {
         st.loading = false;
         st.notice = None;
         st.path_context = None;
+        st.picker = None;
+        st.folder_choice = false;
+        let previous_kind = st.marking.kind.take();
         let query = st.query();
         match st.scope() {
             Scope::Help => st.rows = help_rows(),
@@ -412,20 +578,14 @@ impl App {
             Scope::Symbols => self.symbol_rows(st, &query),
             Scope::Everything => self.everything_rows(st, &query),
         }
-        let mark_kind = if st.scope() == Scope::Everything {
-            Some(MarkKind::PaletteFiles)
-        } else if st
-            .path_context
-            .as_ref()
-            .is_some_and(|context| context.mark_files)
-        {
-            Some(MarkKind::Uploads)
-        } else {
-            None
-        };
-        if st.marking.kind != mark_kind {
+        if matches!(st.scope(), Scope::Everything | Scope::Commands) && st.signature.is_none() {
+            self.prefer_shortcut(&mut st.rows, query.trim());
+        }
+        if st.scope() == Scope::Everything {
+            st.marking.kind = Some(MarkKind::PaletteFiles);
+        }
+        if st.marking.kind != previous_kind {
             st.clear_marks();
-            st.marking.kind = mark_kind;
         }
     }
 
@@ -438,14 +598,9 @@ impl App {
             (Some(name), None) => name.clone(),
             (None, _) => String::new(),
         };
-        let title = if spec.id.as_str() == "project.replace" {
-            "Replace in files"
-        } else {
-            &spec.title
-        };
         Row {
             group,
-            label: tr(title).to_string(),
+            label: tr(&spec.title).to_string(),
             detail,
             key: self.chord_of(&spec.id.0),
             path_folder: false,
@@ -461,6 +616,9 @@ impl App {
     fn recent_row(&self, item: &Recent) -> Option<Row> {
         match item {
             Recent::Command { id, line } => {
+                if !self.command_visible(id) {
+                    return None;
+                }
                 let spec = self.registry.get(id)?;
                 let mut row = self.command_row(spec, Group::Recent);
                 if !line.is_empty() {
@@ -509,6 +667,7 @@ impl App {
         let q = query.trim().to_lowercase();
         let recent: Vec<Recent> = self.recent().to_vec();
         let mut recent_files = Vec::new();
+        let mut recent_commands = Vec::new();
         for item in &recent {
             let Some(row) = self.recent_row(item) else {
                 continue;
@@ -517,6 +676,8 @@ impl App {
             if q.is_empty() || fuzzy_contains(&hay, &q) {
                 if let Recent::File(path) = item {
                     recent_files.push(path.clone());
+                } else if let Action::Command { id, .. } = &row.action {
+                    recent_commands.push(id.clone());
                 }
                 st.rows.push(row);
             }
@@ -542,23 +703,15 @@ impl App {
         }
         if !q.is_empty() {
             let specs = self.palette_items(query);
-            for spec in specs.iter().take(MAX_COMMANDS_AMONG_ALL) {
+            for spec in specs
+                .iter()
+                .filter(|spec| !recent_commands.contains(&spec.id.0))
+                .take(MAX_COMMANDS_AMONG_ALL)
+            {
                 st.rows.push(self.command_row(spec, Group::Commands));
             }
-            for &(section, key, what) in SETTINGS {
-                let name = setting_name(section, key);
-                let hay = format!("{name} {}", tr(what)).to_lowercase();
-                if fuzzy_contains(&hay, &q) {
-                    st.rows.push(Row {
-                        group: Group::Settings,
-                        label: name,
-                        detail: tr(what).to_string(),
-                        key: String::new(),
-                        path_folder: false,
-                        action: Action::Setting(section, key),
-                    });
-                }
-            }
+            search::append_settings(&mut st.rows, &q);
+            search::prefer_exact(&mut st.rows, &q);
         }
     }
 
@@ -660,7 +813,11 @@ impl App {
             let past_name = words.len() > used || query.ends_with(char::is_whitespace);
             // Past the name of a command that takes arguments: values for them. Words after
             // one that takes none are still a search (`split right`).
-            if past_name && !longer && (spec.args.is_some() || spec.raw) {
+            if past_name
+                && !longer
+                && (spec.args.is_some() || spec.raw)
+                && self.command_visible(spec.id.as_str())
+            {
                 let name = words[..used].join(" ");
                 st.signature = Some(match (spec.id.as_str(), &spec.args) {
                     ("project.find", _) => t!("Type the text to find and press Enter."),
@@ -679,7 +836,9 @@ impl App {
         // A command with words after it (`find two`), to run as a line: first when nothing
         // else matches, else last (`split right` is Split right, not `split` with `right`).
         let as_line = match self.registry.resolve(&words, scope) {
-            Resolved::Found { spec, words: used } if words.len() > used && !longer => {
+            Resolved::Found { spec, words: used }
+                if words.len() > used && !longer && self.command_visible(spec.id.as_str()) =>
+            {
                 let mut row = self.command_row(spec, Group::Commands);
                 row.detail = q.to_string();
                 row.action = Action::Line(q.to_string());
@@ -704,7 +863,7 @@ impl App {
         }
         // A name typed out in full (`split`, or the focused pane's `save`) comes first.
         if let Resolved::Found { spec, words: used } = self.registry.resolve(&words, scope) {
-            if used == words.len() && !words.is_empty() {
+            if used == words.len() && !words.is_empty() && self.command_visible(spec.id.as_str()) {
                 let spec = spec.clone();
                 specs.retain(|s| s.id != spec.id);
                 specs.insert(0, spec);
@@ -722,6 +881,11 @@ impl App {
 
     /// Values for the argument being typed after command `id`, which took `used` words.
     fn value_rows(&mut self, st: &mut PaletteState, id: &str, query: &str, used: usize) {
+        st.marking.kind = match id {
+            "editor.open" => Some(MarkKind::OpenFiles),
+            "files.upload" => Some(MarkKind::Uploads),
+            _ => None,
+        };
         let rest_at = rest_start(query, used);
         let head = query[..rest_at].to_string();
         let rest = &query[rest_at..];
@@ -731,10 +895,15 @@ impl App {
                 head,
                 before: path.before,
                 typed: path.typed.clone(),
-                mark_files: id == "files.upload",
             });
             let on_host = self.remote.workspace.is_some()
                 && matches!(path.source, PathSource::Workspace | PathSource::Sql);
+            st.picker = Some(robotou_core::suggest::picker::Picker {
+                remote: on_host,
+                folders_only: path.folders_only,
+            });
+            st.folder_choice = id == "workspace.open";
+            st.loading = true;
             if on_host {
                 st.path_suggestions.workspace_path(
                     &path.typed,
@@ -761,6 +930,13 @@ impl App {
                 .iter()
                 .any(|h| h.destination == rest.trim() || h.profile.as_deref() == Some(rest.trim()));
             st.typed_wins = host_typed || known;
+            if host_typed {
+                st.folder_choice = true;
+                st.picker = Some(robotou_core::suggest::picker::Picker {
+                    remote: true,
+                    folders_only: true,
+                });
+            }
             let (values, whole_folder) = self.remote_open_completions(choices, &head, rest, spaced);
             st.path_unhighlighted |= whole_folder;
             st.rows = values
@@ -805,7 +981,6 @@ impl App {
                 before: argument.before,
                 typed: typed.clone(),
                 // Known values (sessions, hosts, ...) are never files to mark.
-                mark_files: false,
             });
             let host_user = (id == "ssh.connect")
                 .then(|| typed.rsplit_once('@').map(|(user, _)| format!("{user}@")))
@@ -947,7 +1122,9 @@ impl App {
                     .iter()
                     .flat_map(|job| [job.id.clone(), job.name.clone()]),
             ),
-            "menu.bar" => values.extend((0..=5).map(|number| number.to_string())),
+            "menu.bar" => {
+                values.extend((0..crate::menubar::MENUS.len()).map(|number| number.to_string()))
+            }
             "sql.sort" if !before.is_empty() => values.extend(["asc", "desc"].map(str::to_string)),
             "sql.copy" | "sql.export" if before.is_empty() => {
                 values.extend(["csv", "json", "md", "sql"].map(str::to_string))
@@ -1018,10 +1195,13 @@ impl App {
         candidates: Vec<Candidate>,
         whole: bool,
     ) {
+        st.loading = false;
         st.path_unhighlighted |= whole;
+        // An exact file is still a checkbox target, even when no completion is needed.
+        let show_exact_file = st.opens_files();
         st.rows = candidates
             .into_iter()
-            .filter(|candidate| candidate.value != typed)
+            .filter(|candidate| candidate.value != typed || (show_exact_file && !candidate.folder))
             .take(MAX_ROWS)
             .map(|candidate| {
                 let quoted = quote_arg(&candidate.value);
@@ -1042,24 +1222,39 @@ impl App {
             .collect();
     }
 
+    fn marked_file_path(remote: bool, st: &PaletteState, name: &str, root: &Path) -> PathBuf {
+        if !st.opens_files() {
+            return PathBuf::from(name);
+        }
+        if remote {
+            root.join(name)
+        } else {
+            root.join(robotou_core::cmdline::expand_home(name))
+        }
+    }
+
     /// Runs row `index`, or with no rows, what is typed.
     pub(crate) fn run_palette_row(&mut self, mut st: PaletteState, index: usize) {
         if !st.marking.files.is_empty() {
             let marked = st.marked_with_active_last();
             match st.marking.kind {
-                Some(MarkKind::PaletteFiles) => {
+                Some(MarkKind::PaletteFiles | MarkKind::OpenFiles) => {
                     self.mode = Mode::Normal;
-                    let paths: Vec<PathBuf> = marked.into_iter().map(PathBuf::from).collect();
+                    let root = self.files_root();
+                    let remote = self.remote.workspace.is_some();
+                    let resolve = |name: &String| Self::marked_file_path(remote, &st, name, &root);
+                    let paths: Vec<PathBuf> = marked.iter().map(resolve).collect();
                     for path in &paths {
                         self.remember_recent(Recent::File(path.clone()));
                     }
                     // On a host the tabs keep the order of marking and the selected file is
                     // activated after all have arrived; here it is simply opened last.
                     let in_mark_order: Vec<PathBuf> =
-                        st.marking.files.iter().map(PathBuf::from).collect();
+                        st.marking.files.iter().map(resolve).collect();
                     let active = st
-                        .mark_value(st.selected)
-                        .map(PathBuf::from)
+                        .active_mark()
+                        .as_ref()
+                        .map(resolve)
                         .filter(|selected| in_mark_order.contains(selected));
                     if !self.open_remote_file_batch(&in_mark_order, active.as_deref()) {
                         for path in paths {
@@ -1146,10 +1341,44 @@ impl App {
                 ];
                 self.run_command("lsp.jump", args);
             }
-            Action::Setting(section, key) => {
+            Action::Setting(name) => {
                 self.mode = Mode::Normal;
-                self.open_setting(section, key);
+                self.run_command("settings.show", vec![name]);
             }
+            Action::Shortcut(key) => {
+                self.mode = Mode::Normal;
+                self.handle_normal_key(key);
+            }
+        }
+    }
+
+    /// Mouse navigation follows the same fill path as Tab, even with hidden marks.
+    pub(crate) fn click_palette_row(
+        &mut self,
+        mut st: PaletteState,
+        index: usize,
+        checkbox: bool,
+        mods: KeyModifiers,
+    ) {
+        let Some(row) = st.rows.get(index) else {
+            self.mode = Mode::Palette(st);
+            return;
+        };
+        if row.path_folder
+            && st.picker.is_some()
+            && !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+        {
+            st.selected = index;
+            st.path_unhighlighted = false;
+            self.fill_palette_row(&mut st);
+            self.mode = Mode::Palette(st);
+        } else if st.mark_click(index, checkbox, mods) {
+            self.mode = Mode::Palette(st);
+        } else {
+            st.selected = index;
+            st.path_unhighlighted = false;
+            st.arrowed = true;
+            self.run_palette_row(st, index);
         }
     }
 
@@ -1194,6 +1423,37 @@ impl App {
                 return;
             }
         };
+        if st.review_index().is_some()
+            || (st.can_review() && key.code == KeyCode::F(6) && key.modifiers.is_empty())
+        {
+            if key.code == KeyCode::Char('a')
+                && key.modifiers.is_empty()
+                && st.can_review()
+                && key.kind == ratatui::crossterm::event::KeyEventKind::Press
+            {
+                let root = self.files_root();
+                let remote = self.remote.workspace.is_some();
+                let paths: Vec<_> = st
+                    .marked_paths()
+                    .iter()
+                    .map(|name| Self::marked_file_path(remote, &st, name, &root))
+                    .collect();
+                if let Err((index, error)) = self.add_paths_to_agent_draft(&paths) {
+                    st.review_error(index, error.to_string());
+                    self.mode = Mode::Palette(st);
+                } else if let Mode::Confirm(state) = &mut self.mode {
+                    if let crate::confirm::Then::AgentFiles(batch) = &mut state.then {
+                        batch.review = Some(st);
+                    }
+                }
+            } else if st.review_key(key) {
+                let selected = st.selected;
+                self.run_palette_row(st, selected);
+            } else {
+                self.mode = Mode::Palette(st);
+            }
+            return;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -1201,6 +1461,20 @@ impl App {
         let count = st.rows.len();
         let mut edited = false;
         match key.code {
+            KeyCode::Enter if ctrl && st.folder_choice => {
+                if key.kind == ratatui::crossterm::event::KeyEventKind::Press {
+                    if let Some(line) = st.folder_command() {
+                        self.run_cmdline(&line);
+                        return;
+                    }
+                }
+            }
+            KeyCode::Up if alt && st.picker.is_some() => {
+                if let Some(line) = st.parent_line() {
+                    st.set_text(&line);
+                    self.refresh_palette(&mut st);
+                }
+            }
             KeyCode::Esc if !st.marking.files.is_empty() => st.clear_marks(),
             KeyCode::Esc => return,
             KeyCode::Insert | KeyCode::Char(' ')
@@ -1208,6 +1482,10 @@ impl App {
                     && (key.code == KeyCode::Insert || ctrl)
                     && count > 0 =>
             {
+                if key.kind != ratatui::crossterm::event::KeyEventKind::Press {
+                    self.mode = Mode::Palette(st);
+                    return;
+                }
                 st.toggle_selected_mark();
                 st.selected = (st.selected + 1) % count;
                 st.path_unhighlighted = false;
@@ -1228,7 +1506,11 @@ impl App {
                 self.fill_palette_row(&mut st);
             }
             KeyCode::Up | KeyCode::BackTab if count > 0 => {
-                let from = st.selected;
+                let from = if st.path_unhighlighted && shift {
+                    count - 1
+                } else {
+                    st.selected
+                };
                 st.selected = if st.path_unhighlighted {
                     count - 1
                 } else {
@@ -1241,7 +1523,11 @@ impl App {
                 }
             }
             KeyCode::Down if count > 0 => {
-                let from = st.selected;
+                let from = if st.path_unhighlighted && shift {
+                    0
+                } else {
+                    st.selected
+                };
                 st.selected = if st.path_unhighlighted {
                     0
                 } else {
@@ -1299,6 +1585,10 @@ impl App {
         let Mode::Palette(mut st) = std::mem::take(&mut self.mode) else {
             return;
         };
+        if st.review_index().is_some() {
+            self.mode = Mode::Palette(st);
+            return;
+        }
         for c in text
             .chars()
             .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
@@ -1313,6 +1603,10 @@ impl App {
     /// Moves the palette's highlight by `delta` rows (the wheel).
     pub(crate) fn scroll_palette(&mut self, delta: isize) {
         if let Mode::Palette(st) = &mut self.mode {
+            if let Some(at) = st.review_index() {
+                st.select_review(at.saturating_add_signed(delta));
+                return;
+            }
             let count = st.rows.len();
             if count > 0 {
                 st.selected = st.selected.saturating_add_signed(delta).min(count - 1);
@@ -1328,6 +1622,10 @@ impl App {
             self.palette_files = None;
             self.palette_remote_dirs = None;
             self.palette_symbols = None;
+            return false;
+        }
+        // Defer worker results until the original picker is visible again.
+        if matches!(&self.mode,Mode::Palette(st) if st.review_index().is_some()) {
             return false;
         }
         let path_answer = match &mut self.mode {
@@ -1369,9 +1667,19 @@ impl App {
             if let Mode::Palette(mut st) = std::mem::take(&mut self.mode) {
                 let (selected, arrowed, path_unhighlighted) =
                     (st.selected, st.arrowed, st.path_unhighlighted);
+                let choice = st
+                    .rows
+                    .get(selected)
+                    .filter(|_| arrowed)
+                    .map(|row| row.action.clone());
                 self.refresh_palette(&mut st);
-                if arrowed && selected < st.rows.len() {
-                    st.selected = selected;
+                if let Some(action) = choice {
+                    // A file listing can arrive after the user chose a command or a setting.
+                    st.selected = st
+                        .rows
+                        .iter()
+                        .position(|row| row.action == action)
+                        .unwrap_or_else(|| selected.min(st.rows.len().saturating_sub(1)));
                     st.arrowed = true;
                 }
                 st.path_unhighlighted |= path_unhighlighted;
@@ -1382,113 +1690,6 @@ impl App {
     }
 }
 
-/// The settings the palette finds: `(section, key, what it does)`. Each opens the settings
-/// form at its row.
-pub const SETTINGS: &[(&str, &str, &str)] = &[
-    (
-        "ui",
-        "language",
-        "Language of robotou's text: auto, en, zh-CN",
-    ),
-    (
-        "ui",
-        "hints",
-        "Key hints row: smart (learns), always or off",
-    ),
-    (
-        "ui",
-        "tooltips",
-        "Tooltips when the pointer rests on a button, tab or status item",
-    ),
-    (
-        "ui",
-        "status_metrics",
-        "Show live host telemetry on the second row of the status bar",
-    ),
-    (
-        "ui",
-        "status_metrics_interval",
-        "Host telemetry refresh interval in seconds (1 to 60)",
-    ),
-    (
-        "ui",
-        "status_metrics_cpu",
-        "Show target host CPU usage in the status bar",
-    ),
-    (
-        "ui",
-        "status_metrics_mem",
-        "Show target host memory usage in the status bar",
-    ),
-    (
-        "ui",
-        "status_metrics_io",
-        "Show target host disk read/write rate in the status bar",
-    ),
-    (
-        "ui",
-        "status_metrics_net",
-        "Show target host network RX/TX rate in the status bar",
-    ),
-    (
-        "ui",
-        "status_metrics_battery",
-        "Show battery level when a battery is present",
-    ),
-    (
-        "ui",
-        "status_metrics_rtt",
-        "Show remote connection latency and quality on remote workspaces",
-    ),
-    (
-        "keys",
-        "preset",
-        "Key preset: jetbrains (default) or vscode",
-    ),
-    (
-        "agent",
-        "provider",
-        "The agent's provider: claude, ollama, …",
-    ),
-    ("agent", "effort", "How hard the agent thinks: low to max"),
-    (
-        "agent",
-        "max_tool_rounds",
-        "Most tool rounds the agent takes for one reply",
-    ),
-    ("agent", "show_pages", "Show web pages the agent reads"),
-    ("browser", "search_url", "Address the browser searches with"),
-    ("update", "check", "Look for a newer build once a day"),
-    ("update", "auto", "Install a newer build by itself"),
-    ("files", "icons", "Icons before names in the files tree"),
-    (
-        "files",
-        "watch",
-        "The files tree follows changes on disk and on the host",
-    ),
-    (
-        "terminal",
-        "keep_running",
-        "Keep shells running after robotou quits",
-    ),
-    ("vault", "remember", "Remember the 2FA and mail passphrase"),
-    (
-        "lsp",
-        "",
-        "Language servers: their commands, or enabled = false",
-    ),
-    ("remote", "hosts", "Remote hosts: id, destination, root"),
-];
-
-/// How a setting is written: `section.key`, or `[section]` for a whole section.
-fn setting_name(section: &str, key: &str) -> String {
-    if key.is_empty() {
-        format!("[{section}]")
-    } else {
-        format!("{section}.{key}")
-    }
-}
-
 /// Indexes of `names` matching `query` fuzzily, best first; all of them in order for none.
 fn fuzzy_order(names: &[String], query: &str) -> Vec<usize> {
     if query.is_empty() {
@@ -1496,18 +1697,6 @@ fn fuzzy_order(names: &[String], query: &str) -> Vec<usize> {
     }
     let paths: Vec<PathBuf> = names.iter().map(PathBuf::from).collect();
     goto_matches(&paths, query)
-}
-
-impl App {
-    /// Opens the settings form in the Settings tab at the setting.
-    fn open_setting(&mut self, section: &str, key: &str) {
-        let name = if key.is_empty() {
-            section.to_string()
-        } else {
-            format!("{section}.{key}")
-        };
-        self.run_command("settings.show", vec![name]);
-    }
 }
 
 /// The `?` rows: what each prefix looks for.
@@ -1602,7 +1791,13 @@ fn path_argument(id: &str, rest: &str) -> Option<PathArgument> {
         source,
     };
     match id {
-        "editor.open" | "file.preview" | "file.preview_web" | "file.open_outside" => {
+        "editor.open"
+        | "file.preview"
+        | "file.preview_image"
+        | "file.preview_rich"
+        | "file.preview_window"
+        | "file.preview_web"
+        | "file.open_outside" => {
             let typed = decoded(rest);
             let path_like = Path::new(&typed).is_absolute()
                 || typed.starts_with('~')
@@ -1887,6 +2082,39 @@ mod path_tests {
     }
 
     #[test]
+    fn choosing_a_folder_and_navigating_up_preserve_scope_and_spaces() {
+        let mut state = PaletteState::with_text(">remote open lab \"/my docs/notes/\"");
+        state.picker = Some(robotou_core::suggest::picker::Picker {
+            remote: true,
+            folders_only: true,
+        });
+        state.folder_choice = true;
+        let parent = state.parent_line().unwrap();
+        assert_eq!(
+            parent,
+            format!(">remote open lab {}", quote_arg("/my docs/"))
+        );
+        assert_eq!(state.folder_command(), Some(state.query()));
+        let mut folder = path_row("child dir/", true);
+        folder.action = Action::Fill(">remote open lab \"child dir/\"".into());
+        state.rows.push(folder);
+        assert_eq!(
+            state.folder_command().unwrap(),
+            "remote open lab \"child dir/\""
+        );
+        state.path_unhighlighted = true;
+        assert_eq!(state.folder_command(), Some(state.query()));
+        state.loading = true;
+        assert_eq!(state.folder_command(), None);
+        state.path_context = Some(PathContext {
+            head: "open ".into(),
+            before: "".into(),
+            typed: "./".into(),
+        });
+        assert_eq!(state.parent_line(), None);
+    }
+
+    #[test]
     fn path_policies_keep_local_and_host_commands_separate() {
         assert_eq!(
             path_argument("workspace.open", "folder").unwrap().source,
@@ -1911,7 +2139,13 @@ mod path_tests {
     #[test]
     fn preview_paths_complete_like_open_paths() {
         let open = path_argument("editor.open", "./docs/report.pdf");
-        for id in ["file.preview", "file.preview_web", "file.open_outside"] {
+        for id in [
+            "file.preview",
+            "file.preview_image",
+            "file.preview_window",
+            "file.preview_web",
+            "file.open_outside",
+        ] {
             assert_eq!(path_argument(id, "./docs/report.pdf"), open, "{id}");
         }
         assert!(path_argument("file.preview", "report.pdf").is_none());
@@ -1942,7 +2176,6 @@ mod path_tests {
             head: "files upload ".into(),
             before: "--overwrite ".into(),
             typed: String::new(),
-            mark_files: true,
         });
         state.rows = vec![
             path_row("folder/", true),

@@ -143,20 +143,7 @@ pub(crate) fn start_with_setup(
     // following named window uses this same path when replacing its local root.
     let saved_session = load_named_file(session_name);
     let language_notice = set_language(&config_text);
-    let mut notice: Option<String> = None;
-    let (mut keymap, preset_notice) = preset_keymap(&config_text);
-    if preset_notice.is_some() {
-        notice = preset_notice;
-    }
-    if let Some(path) = user_keymap_path().filter(|p| p.exists()) {
-        let merged = fs::read_to_string(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|text| keymap.merge_toml(&text).map_err(|e| e.to_string()));
-        if let Err(err) = merged {
-            tracing::warn!("keymap.toml ignored: {err}");
-            notice = Some(t!("keymap.toml ignored: {err}", err));
-        }
-    }
+    let (keymap, mut notice) = configured_keymap(&config_text);
 
     // Before the app is made: its tree follows changes only when this is set by then.
     let watch_notice = match files_watch(&config_text) {
@@ -241,8 +228,12 @@ pub(crate) fn start_with_setup(
         root.clone(),
         crate::remote::local_lsp_spawner(local_link),
     ));
+    if let Some(data) = robotou_core::config::data_dir() {
+        app.set_lsp_project_directory(data.join("lsp-projects"));
+    }
     // The agent reads its providers and `[agent]` section from the same config file.
     let config_text = user_config_text();
+    app.launcher_order = ui_launcher_order(&config_text).unwrap_or_default();
     let mut remote_notice = None;
     match robotou_remote::hosts::profiles_from_toml(&config_text) {
         Ok(hosts) => app.remote.hosts = hosts,
@@ -415,6 +406,30 @@ pub fn terminal_keep_running(text: &str) -> Result<Option<bool>, String> {
     }
 }
 
+/// Unavailable add-ons retain their position across builds and profiles.
+pub fn ui_launcher_order(text: &str) -> Result<Vec<String>, String> {
+    let value: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    let Some(value) = value.get("ui").and_then(|ui| ui.get("launcher_order")) else {
+        return Ok(Vec::new());
+    };
+    let invalid = || t!("Use unique launcher IDs separated by spaces. Settings stays last.");
+    parse_launcher_order(value.as_str().ok_or_else(invalid)?)
+}
+
+pub(crate) fn parse_launcher_order(value: &str) -> Result<Vec<String>, String> {
+    let invalid = || t!("Use unique launcher IDs separated by spaces. Settings stays last.");
+    let mut order = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for id in value.split_whitespace() {
+        let id = id.to_ascii_lowercase();
+        if id == "settings" || crate::addons::id(&id).is_none() || !seen.insert(id.clone()) {
+            return Err(invalid());
+        }
+        order.push(id);
+    }
+    Ok(order)
+}
+
 /// `[ui] hints` of a `config.toml` text: smart (the default), always or off.
 pub fn ui_hints(text: &str) -> Result<crate::hintbar::HintsMode, String> {
     let value: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
@@ -513,6 +528,20 @@ pub fn files_watch(text: &str) -> Result<Option<bool>, String> {
     }
 }
 
+pub(crate) fn configured_keymap(config: &str) -> (Keymap, Option<String>) {
+    let (mut keymap, mut notice) = preset_keymap(config);
+    if let Some(path) = user_keymap_path().filter(|p| p.exists()) {
+        let merged = fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| keymap.merge_toml(&text).map_err(|e| e.to_string()));
+        if let Err(err) = merged {
+            tracing::warn!("keymap.toml ignored: {err}");
+            notice = Some(t!("keymap.toml ignored: {err}", err));
+        }
+    }
+    (keymap, notice)
+}
+
 /// The key table `[keys] preset` of `config.toml` names, and a notice when it names none known
 /// (the JetBrains table is used then).
 pub fn preset_keymap(config_toml: &str) -> (Keymap, Option<String>) {
@@ -537,7 +566,7 @@ pub fn preset_keymap(config_toml: &str) -> (Keymap, Option<String>) {
             (
                 defaults,
                 Some(t!(
-                    "unknown key preset {name}: use jetbrains or vscode",
+                    "unknown key preset {name}: use jetbrains, vscode or mac",
                     name
                 )),
             )

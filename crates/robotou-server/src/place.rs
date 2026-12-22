@@ -54,6 +54,11 @@ impl Place {
         Place::at(self.dir.join(format!("{BESIDE}{can:08x}")))
     }
 
+    /// Remote workspaces share one sibling per protocol, including when capabilities change.
+    pub(crate) fn protocol_sibling(&self) -> Place {
+        Place::at(self.dir.join(format!("{BESIDE}v{}", crate::proto::VERSION)))
+    }
+
     /// The places beside this one where a server runs, of whatever robotou.
     pub fn running_beside(&self) -> Vec<Place> {
         std::fs::read_dir(&self.dir)

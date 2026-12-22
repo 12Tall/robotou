@@ -231,6 +231,12 @@ pub enum LeaseNotice {
 )]
 pub enum ControlFrame {
     Hello(Hello),
+    #[cfg(target_os = "linux")]
+    ImportOffer {
+        protocol: u16,
+        session_id: SessionId,
+        offer: crate::linux::import::ImportOffer,
+    },
     Operation(Operation),
     Result(ResultEnvelope),
     Renew(Renew),
@@ -247,6 +253,15 @@ pub enum HelperFrame {
 impl ControlFrame {
     pub fn validate(&self) -> Result<(), UsbError> {
         match self {
+            #[cfg(target_os = "linux")]
+            Self::ImportOffer {
+                protocol, offer, ..
+            } => {
+                if *protocol != HELPER_PROTOCOL {
+                    return Err(protocol_error("unsupported USB import offer version"));
+                }
+                offer.validate()?;
+            }
             Self::Hello(value) => {
                 if value.protocol != HELPER_PROTOCOL
                     || value.capabilities.protocol != HELPER_PROTOCOL

@@ -1,0 +1,304 @@
+import { Editor, InputRule, Mark } from '@tiptap/core';
+import { StarterKit } from '@tiptap/starter-kit';
+import { Markdown } from '@tiptap/markdown';
+import { BlockMath, InlineMath, Mathematics } from '@tiptap/extension-mathematics';
+import { TextSelection } from '@tiptap/pm/state';
+import katex from 'katex';
+
+const KATEX = { output: 'mathml', trust: false, throwOnError: false, maxSize: 8, maxExpand: 400 };
+const TEXT = {
+  zh: { title: '无标题备忘', body: '写点什么…  支持 Markdown 与 $公式$', save: '保存', saving: '保存中…', dirty: '● 未保存', clean: '✓ 已保存',
+    failed: '保存失败', apply: '应用', cancel: '取消', remove: '删除', inline: '行内公式', block: '块级公式', dollar: '公式中不能包含 $',
+    unsafe: '含可视模式无法完整保留的语法，已保持源码模式', keys: 'Ctrl+S 保存 · Ctrl+M 源码 · Esc 关闭', source: 'Markdown 源码', field: '输入 LaTeX，例如 \\frac{a}{b}' },
+  en: { title: 'Untitled memo', body: 'Write something…  Markdown and $math$ supported', save: 'Save', saving: 'Saving…', dirty: '● Unsaved', clean: '✓ Saved',
+    failed: 'Save failed', apply: 'Apply', cancel: 'Cancel', remove: 'Delete', inline: 'Inline formula', block: 'Block formula', dollar: 'A formula cannot contain $',
+    unsafe: 'Visual mode cannot fully preserve this syntax; staying in source mode', keys: 'Ctrl+S save · Ctrl+M source · Esc close', source: 'Markdown source', field: 'Enter LaTeX, e.g. \\frac{a}{b}' },
+};
+const TOOLS = [
+  { id: 'undo', glyph: '↶', zh: '撤销 Ctrl+Z', en: 'Undo Ctrl+Z', run: c => c.undo() },
+  { id: 'redo', glyph: '↷', zh: '重做 Ctrl+Shift+Z', en: 'Redo Ctrl+Shift+Z', run: c => c.redo() },
+  null,
+  { id: 'bold', glyph: 'B', zh: '加粗 Ctrl+B', en: 'Bold Ctrl+B', run: c => c.toggleBold(), on: ['bold'] },
+  { id: 'italic', glyph: 'I', zh: '斜体 Ctrl+I', en: 'Italic Ctrl+I', run: c => c.toggleItalic(), on: ['italic'] },
+  { id: 'code', glyph: '`c`', zh: '行内代码 Ctrl+E', en: 'Inline code Ctrl+E', run: c => c.toggleCode(), on: ['code'] },
+  null,
+  ...[1, 2, 3].map(level => ({ id: `h${level}`, glyph: `H${level}`, zh: `${level} 级标题`, en: `Heading ${level}`,
+    run: c => c.toggleHeading({ level }), on: ['heading', { level }] })),
+  null,
+  { id: 'bullet', glyph: '•≡', zh: '无序列表', en: 'Bullet list', run: c => c.toggleBulletList(), on: ['bulletList'] },
+  { id: 'ordered', glyph: '1≡', zh: '有序列表', en: 'Ordered list', run: c => c.toggleOrderedList(), on: ['orderedList'] },
+  { id: 'codeblock', glyph: '{ }', zh: '代码块', en: 'Code block', run: c => c.toggleCodeBlock(), on: ['codeBlock'] },
+  null,
+  { id: 'math-inline', glyph: '$x$', zh: '行内公式', en: 'Inline formula', math: 'inline' },
+  { id: 'math-block', glyph: '$$', zh: '块级公式', en: 'Block formula', math: 'block' },
+  null,
+  { id: 'source', glyph: 'MD', zh: '切换源码 Ctrl+M', en: 'Toggle source Ctrl+M' },
+];
+const CSS = `
+:root{color-scheme:dark;--bg:#101822;--panel:#192431;--line:#2a394a;--text:#d9e4ec;--dim:#8296a8;--accent:#7de2ca;--bad:#ff9a8f}
+*{box-sizing:border-box}[hidden]{display:none!important}html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;background:var(--bg);color:var(--text);font:14px/1.7 'JetBrains Mono','Noto Sans Mono CJK SC',ui-monospace,monospace}
+button,input,textarea{font:inherit;color:inherit}
+button{border:1px solid transparent;border-radius:4px;background:none;padding:2px 8px;cursor:pointer;color:var(--dim)}
+button:hover:not(:disabled){color:var(--text);background:#223142}button:disabled{opacity:.35;cursor:default}
+button:focus-visible{outline:1px solid var(--accent)}button[aria-pressed=true]{color:var(--accent);border-color:#3b6d68;background:#1d3339}
+header{display:flex;gap:12px;align-items:center;padding:12px 18px 8px}header::before{content:'▍';color:var(--accent)}
+#title{flex:1;min-width:0;border:0;outline:0;background:none;font-size:18px;font-weight:700}::placeholder{color:#5b6e80;opacity:1}
+#save,.apply{color:var(--bg)!important;background:var(--accent)!important;font-weight:700;padding:3px 14px}
+nav{display:flex;flex-wrap:wrap;gap:2px;align-items:center;padding:5px 14px;background:var(--panel);border-block:1px solid var(--line)}
+nav i{width:1px;height:16px;margin:0 6px;background:var(--line)}#bold{font-weight:800}#italic{font-style:italic}#source{margin-left:auto}
+.formula{display:grid;grid-template-columns:1fr auto;gap:8px 12px;padding:10px 18px;background:#152030;border-bottom:1px solid var(--line)}
+.formula label{color:var(--accent);font-size:12px;grid-column:1/-1}.formula textarea{resize:vertical;min-height:34px;padding:4px 10px;background:var(--bg);border:1px solid var(--line);border-radius:4px;outline:0}
+.formula textarea:focus{border-color:var(--accent)}.formula div{display:flex;gap:4px;align-items:start}
+.formula output{grid-column:1/-1;min-height:28px;max-height:140px;overflow:auto;white-space:normal}.formula output.bad{color:var(--bad);font-size:12px}
+main{flex:1;min-height:0;display:flex}.stage{flex:1;min-width:0;overflow:auto}
+.tiptap{min-height:100%;max-width:860px;margin:auto;padding:20px 28px 48px;outline:0;caret-color:var(--accent);overflow-wrap:anywhere}
+.stage.empty .tiptap::before{content:attr(data-placeholder);float:left;height:0;color:#5b6e80;pointer-events:none}
+.tiptap>*{margin:0 0 .75em}.tiptap h1,.tiptap h2,.tiptap h3,.tiptap h4{line-height:1.35;margin:1.1em 0 .5em;color:#f1f7fa}.tiptap>:first-child{margin-top:0}
+.tiptap h1{font-size:1.6em}.tiptap h2{font-size:1.35em}.tiptap h3{font-size:1.15em;color:var(--accent)}
+.tiptap ul,.tiptap ol{padding-left:1.8em}.tiptap li p{margin:.15em 0}.tiptap li::marker{color:var(--accent)}
+.tiptap code{background:#223142;color:var(--accent);padding:1px 5px;border-radius:3px}
+.tiptap pre{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:12px 14px;overflow:auto}.tiptap pre code{background:none;color:var(--text);padding:0}
+.tiptap blockquote{border-left:2px solid var(--accent);padding-left:14px;color:var(--dim)}.tiptap hr{border:0;border-top:1px solid var(--line);margin:1.4em 0}
+.lnk{color:var(--accent);text-decoration:underline dotted}::selection{background:#31596199}
+.tiptap-mathematics-render{cursor:pointer;border-radius:4px;padding:0 3px;white-space:normal}.tiptap-mathematics-render:hover,.ProseMirror-selectednode{background:#223b43}
+.tiptap [data-type=block-math]{text-align:center;padding:10px;overflow-x:auto}math{font-family:'STIX Two Math','Latin Modern Math','Noto Sans Math',math;font-size:1.15em}annotation{display:none}
+#raw{flex:1;border:0;outline:0;resize:none;background:var(--bg);padding:20px 28px;tab-size:4;caret-color:var(--accent)}
+footer{display:flex;gap:16px;padding:5px 18px;background:var(--panel);border-top:1px solid var(--line);color:var(--dim);font-size:12px}
+footer .note{flex:1;min-width:0;overflow-wrap:anywhere}footer .bad{color:var(--bad)}footer .dirty{color:#f2cc82}`;
+
+const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
+const csp = el('meta', { httpEquiv: 'Content-Security-Policy',
+  content: "img-src 'none'; media-src 'none'; font-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" });
+document.head.append(csp, el('style', { textContent: CSS }));
+const title = el('input', { id: 'title', type: 'text', autocomplete: 'off', spellcheck: false });
+const saveButton = el('button', { id: 'save', type: 'button' });
+const nav = el('nav');
+const label = el('label', { htmlFor: 'formula' });
+const field = el('textarea', { id: 'formula', rows: 1, spellcheck: false });
+const [applyButton, cancelButton, removeButton] = ['apply', 'cancel', 'remove'].map(className => el('button', { type: 'button', className }));
+const preview = el('output');
+const panel = el('section', { className: 'formula', hidden: true }, label, field, el('div', {}, applyButton, cancelButton, removeButton), preview);
+const stage = el('div', { className: 'stage' });
+const area = el('textarea', { id: 'raw', hidden: true, spellcheck: false });
+const state = el('span'), notice = el('span', { className: 'note' }), keys = el('span');
+notice.setAttribute('role', 'status');
+document.body.append(el('header', {}, title, saveButton), nav, panel, el('main', {}, stage, area), el('footer', {}, state, notice, keys));
+
+let T = TEXT.en, zh = false, editor = null, source = false, valid = false, crlf = false, formula = null;
+let titleRaw = '', titleBase = '', rawBase = '', baseDoc = null, srcText = '', srcBase = '';
+let failedSave = false;
+let saved = { title: '', body: '' }, pending = null, again = false;
+window.memoDirty = false;
+
+// Links stay in the document model but never become navigable anchors.
+const InertLink = Mark.create({
+  name: 'link', inclusive: false,
+  addAttributes: () => ({ href: { default: '' }, title: { default: null }, auto: { default: false } }),
+  parseHTML: () => [],
+  renderHTML: ({ mark }) => ['span', { class: 'lnk', title: String(mark.attrs.href) }, 0],
+  markdownTokenName: 'link',
+  parseMarkdown: (token, h) => h.applyMark('link', h.parseInline(token.tokens || []),
+    { href: token.href, title: token.title || null, auto: !String(token.raw).startsWith('[') }),
+  renderMarkdown: (node, h) => {
+    const { href = '', title: hint, auto } = node.attrs || {}, text = h.renderChildren(node);
+    return auto ? text : `[${text}](${href}${hint ? ` "${hint}"` : ''})`;
+  },
+});
+const InlineFormula = InlineMath.extend({
+  markdownTokenizer: { name: 'inlineMath', level: 'inline', start: src => src.indexOf('$'), tokenize: src => {
+    const m = /^\$([^\s$](?:[^$]*[^\s$])?)\$(?![\d$])/.exec(src);
+    return m ? { type: 'inlineMath', raw: m[0], latex: m[1] } : undefined;
+  } },
+  addInputRules() {
+    return [new InputRule({ find: /(^|[^$\\])\$([^\s$](?:[^$\n]*[^\s$])?)\$$/, handler: ({ state: s, range, match }) => {
+      if (match[0].includes('%leaf%')) return null;
+      s.tr.replaceWith(range.from + match[1].length, range.to, this.type.create({ latex: match[2] }));
+    } })];
+  },
+});
+const BlockFormula = BlockMath.extend({
+  addInputRules() {
+    return [new InputRule({ find: /^\$\$([^$\n]+)\$\$$/, handler: ({ state: s, range, match }) => {
+      const tr = s.tr, at = tr.doc.resolve(range.from), latex = match[1].trim();
+      if (!latex || latex.includes('%leaf%') || at.parent.type.name !== 'paragraph' || at.end() !== range.to) return null;
+      if (!at.node(-1).canReplaceWith(at.index(-1), at.indexAfter(-1), this.type)) return null;
+      const start = at.before(), node = this.type.create({ latex });
+      tr.replaceWith(start, at.after(), [node, tr.doc.type.schema.nodes.paragraph.create()]);
+      tr.setSelection(TextSelection.create(tr.doc, start + node.nodeSize + 1));
+    } })];
+  },
+});
+const Formulas = Mathematics.extend({
+  addExtensions() {
+    const { inlineOptions, blockOptions, katexOptions } = this.options;
+    return [BlockFormula.configure({ ...blockOptions, katexOptions: { ...katexOptions, displayMode: true } }), InlineFormula.configure({ ...inlineOptions, katexOptions })];
+  },
+});
+const extensions = () => [StarterKit.configure({ link: false, underline: false }), InertLink, Markdown, Formulas.configure({
+  katexOptions: KATEX,
+  inlineOptions: { onClick: (node, pos) => openFormula('inline', pos, node.attrs.latex) },
+  blockOptions: { onClick: (node, pos) => openFormula('block', pos, node.attrs.latex) },
+})];
+
+// Compares meaningful characters so unsupported syntax is never silently dropped.
+const signature = s => (s.replace(/^[\s>]*(?:[-+*]\s+)*\d+[.)]\s/gm, '').replace(/&nbsp;/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+  .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&').match(/\\\$|[\p{L}\p{N}[\]|!<]/gu) || []).join('');
+const faithful = (src, out) => !/^---\n[\s\S]*?\n---(?:\n|$)/.test(src) && signature(src) === signature(out);
+const eol = s => crlf ? s.replace(/\r?\n/g, '\r\n') : s;
+const blank = () => { const d = editor.state.doc; return d.childCount === 1 && d.firstChild.type.name === 'paragraph' && !d.firstChild.content.size; };
+function visualBody() {
+  if (editor.state.doc.eq(baseDoc)) return rawBase;
+  if (blank()) return '';
+  const md = editor.getMarkdown().replace(/(?:\n(?:&nbsp;|\u00a0|[ \t])*)+$/, '');
+  return eol(md + (/\n$/.test(rawBase) ? '\n' : ''));
+}
+const body = () => !source ? visualBody() : area.value === srcBase ? srcText : eol(area.value);
+const snapshot = () => ({ title: title.value === titleBase ? titleRaw : title.value, body: body() });
+const note = (text = '', bad = false) => { notice.textContent = text; notice.classList.toggle('bad', bad); };
+const fill = text => { srcText = text; area.value = text; srcBase = area.value; };
+
+function pasteMarkdown(text, _context, plain) {
+  if (plain) return null;
+  try {
+    const src = text.replace(/\r\n?/g, '\n'), json = editor.markdown.parse(src);
+    if (!faithful(src, editor.markdown.serialize(json))) return null;
+    const doc = editor.schema.nodeFromJSON(json), size = doc.content.size;
+    return size ? doc.slice(doc.firstChild.isTextblock ? 1 : 0, doc.lastChild.isTextblock ? size - 1 : size) : null;
+  } catch { return null; }
+}
+function loadVisual(text) {
+  const src = text.replace(/\r\n?/g, '\n');
+  const make = content => new Editor({ element: stage, extensions: extensions(), content, contentType: 'markdown',
+    editorProps: { attributes: { 'data-placeholder': T.body, 'aria-label': T.body, spellcheck: 'false' }, clipboardTextParser: pasteMarkdown },
+    onUpdate: ({ editor: e }) => { if (e === editor) refresh(); },
+    onTransaction: ({ editor: e, transaction: tr }) => {
+      if (e !== editor) return;
+      if (formula?.pos != null && tr.docChanged) { const r = tr.mapping.mapResult(formula.pos); if (r.deleted) closeFormula(); else formula.pos = r.pos; }
+      updateTools();
+    } });
+  let ok = true;
+  editor?.destroy(); editor = null; stage.replaceChildren();
+  try { editor = make(src); } catch { stage.replaceChildren(); editor = make(''); ok = false; }
+  // Let the trailing-paragraph plugin settle before recording the untouched document.
+  editor.view.dispatch(editor.state.tr.setMeta('addToHistory', false).setMeta('preventUpdate', true));
+  baseDoc = editor.state.doc; rawBase = text;
+  try { return ok && faithful(src, editor.getMarkdown()); } catch { return false; }
+}
+function updateTools() {
+  if (!editor) return;
+  for (const t of TOOLS) {
+    if (!t) continue;
+    if (t.run) t.button.disabled = source || !t.run(editor.can().chain()).run();
+    if (t.math) t.button.disabled = source || editor.isActive('codeBlock');
+    if (t.on || t.id === 'source') t.button.setAttribute('aria-pressed', String(t.on ? !source && editor.isActive(...t.on) : source));
+  }
+  stage.classList.toggle('empty', blank());
+}
+function refresh() {
+  if (!editor) return;
+  const now = snapshot();
+  window.memoDirty = failedSave || now.title !== saved.title || now.body !== saved.body ||
+    (formula !== null && field.value !== formula.initial);
+  state.textContent = pending ? T.saving : window.memoDirty ? T.dirty : saved.title ? T.clean : T.title;
+  state.classList.toggle('dirty', window.memoDirty);
+  stage.hidden = source; area.hidden = !source;
+  updateTools();
+}
+function renderPreview() {
+  preview.classList.remove('bad'); preview.replaceChildren();
+  if (!field.value.trim()) return;
+  try { katex.render(field.value, preview, { ...KATEX, throwOnError: true, displayMode: formula?.kind === 'block' }); }
+  catch (e) { preview.classList.add('bad'); preview.textContent = String(e?.message || e); }
+}
+function openFormula(kind, pos = null, latex = '') {
+  if (source) return;
+  formula = { kind, pos, initial: latex }; label.textContent = T[kind]; field.value = latex; field.rows = kind === 'block' ? 3 : 1;
+  removeButton.hidden = pos == null; panel.hidden = false; renderPreview(); field.focus(); field.select();
+}
+function newFormula(kind) {
+  const { node, from, to } = editor.state.selection;
+  if (node && /^(inline|block)Math$/.test(node.type.name)) openFormula(node.type.name.replace('Math', ''), from, node.attrs.latex);
+  else openFormula(kind, null, editor.state.doc.textBetween(from, to, ' ').replace(/\$/g, ''));
+}
+function closeFormula(focus = false) { formula = null; panel.hidden = true; if (focus) { editor?.commands.focus(); refresh(); } }
+function applyFormula() {
+  if (!formula) return true;
+  const { kind, pos } = formula, type = `${kind}Math`;
+  const latex = kind === 'inline' ? field.value.trim().replace(/\s*\n\s*/g, ' ') : field.value.trim();
+  if (latex.includes('$')) { preview.classList.add('bad'); preview.textContent = T.dollar; field.focus(); return false; }
+  closeFormula(true);
+  if (pos == null) {
+    if (latex) editor.chain().focus().insertContent([{ type, attrs: { latex } }, ...(kind === 'block' ? [{ type: 'paragraph' }] : [])]).run();
+    return true;
+  }
+  const node = editor.state.doc.nodeAt(pos);
+  if (node?.type.name === type && node.attrs.latex !== latex) editor.commands.command(({ tr }) => {
+    if (latex) tr.setNodeMarkup(pos, undefined, { ...node.attrs, latex }, node.marks); else tr.delete(pos, pos + node.nodeSize);
+    return true;
+  });
+  return true;
+}
+function toggleSource() {
+  if (!editor || !applyFormula()) return;
+  const text = body(); note();
+  if (!source) { fill(text); source = valid = true; }
+  else if (valid && text === srcText) source = false;
+  else { valid = loadVisual(text); source = !valid; if (!valid) note(T.unsafe, true); }
+  refresh(); if (source) area.focus(); else editor.commands.focus();
+}
+function save() {
+  if (!editor || !applyFormula()) return;
+  if (pending) { again = true; return; }
+  note(); pending = snapshot(); refresh();
+  try { window.webkit.messageHandlers.save.postMessage(JSON.stringify(pending)); } catch (e) { window.savedMemo(false, String(e?.message || e)); }
+}
+window.savedMemo = (ok, message) => {
+  if (!pending) return;
+  failedSave = !ok;
+  if (ok) saved = pending;
+  const retry = ok && again;
+  pending = null; again = false;
+  note(message ? String(message) : ok ? '' : T.failed, !ok); refresh();
+  if (retry && window.memoDirty) save();
+};
+window.startMemo = data => {
+  zh = !!data?.zh; T = zh ? TEXT.zh : TEXT.en; document.documentElement.lang = zh ? 'zh-CN' : 'en';
+  title.placeholder = T.title; title.setAttribute('aria-label', T.title); area.setAttribute('aria-label', T.source); field.placeholder = T.field;
+  saveButton.textContent = T.save; applyButton.textContent = T.apply; cancelButton.textContent = T.cancel; removeButton.textContent = T.remove; keys.textContent = T.keys;
+  for (const t of TOOLS) if (t) { t.button.title = zh ? t.zh : t.en; t.button.setAttribute('aria-label', t.button.title); }
+  pending = null; again = false; closeFormula(); note();
+  titleRaw = String(data?.title ?? ''); title.value = titleRaw; titleBase = title.value;
+  const text = String(data?.body ?? ''); crlf = text.includes('\r\n');
+  valid = loadVisual(text); source = !valid; fill(text);
+  if (!valid) note(T.unsafe, true);
+  saved = snapshot(); refresh();
+  if (!titleRaw) title.focus(); else if (source) area.focus(); else editor.commands.focus('start');
+};
+
+for (const t of TOOLS) {
+  if (!t) { nav.append(el('i')); continue; }
+  t.button = el('button', { id: t.id, type: 'button', textContent: t.glyph });
+  t.button.addEventListener('mousedown', e => e.preventDefault());
+  t.button.addEventListener('click', () => { if (!editor) return; if (t.run) t.run(editor.chain().focus()).run(); else if (t.math) newFormula(t.math); else toggleSource(); });
+  nav.append(t.button);
+}
+title.addEventListener('keydown', e => {
+  if (e.key !== 'Enter' || e.isComposing || !editor) return;
+  e.preventDefault();
+  if (source) area.focus(); else editor.commands.focus('start');
+});
+title.addEventListener('input', refresh); area.addEventListener('input', refresh); field.addEventListener('input', () => { renderPreview(); refresh(); });
+saveButton.addEventListener('click', save); applyButton.addEventListener('click', applyFormula);
+cancelButton.addEventListener('click', () => closeFormula(true)); removeButton.addEventListener('click', () => { field.value = ''; applyFormula(); });
+field.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); applyFormula(); } });
+for (const type of ['dragover', 'drop']) window.addEventListener(type, e => { if (e.dataTransfer?.types.includes('Files')) { e.preventDefault(); e.stopPropagation(); } }, true);
+window.addEventListener('keydown', e => {
+  if (e.isComposing || e.keyCode === 229) return;
+  const key = e.key.toLowerCase(), ctrl = e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey;
+  if (!(ctrl && (key === 's' || key === 'm')) && key !== 'escape') return;
+  e.preventDefault(); e.stopPropagation();
+  if (e.repeat) return;
+  if (key === 's') save(); else if (key === 'm') toggleSource(); else if (formula) closeFormula(true);
+  else window.webkit?.messageHandlers?.close?.postMessage('close');
+}, true);

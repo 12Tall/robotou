@@ -25,11 +25,11 @@ pub(super) struct Menu {
 impl<B: Board> Planner<B> {
     pub(super) fn toggle_command(&self) -> Command {
         (
-            KeyCode::Char(' '),
+            KeyCode::Char('D'),
             if self.board.completed_view() {
-                "Space Reopen"
+                "D Reopen"
             } else {
-                "Space Toggle"
+                "D Done"
             },
         )
     }
@@ -39,14 +39,14 @@ impl<B: Board> Planner<B> {
         let own = row.is_some_and(|r| r.key.is_some());
         let linked = self.board.task_anchor().is_some() && crate::addons::is_enabled("todo");
         let due = linked && matches!(row.and_then(|r| r.schedule), Some(Schedule::Due(Some(_))));
-        let mut commands = vec![(KeyCode::Char('n'), "n New")];
+        let mut commands = vec![(KeyCode::Char('n'), "n New"), (KeyCode::F(5), "F5 Sync")];
         if B::BATCH && own {
             commands.push(self.toggle_command());
         }
         for &(key, label) in B::CONTROLS {
             // Todo row actions need a task. Filtering, sorting and grouping
             // remain accessible even when a filter returns no matches.
-            if B::BATCH && !own && !matches!(key, KeyCode::Char('f' | 's' | 'g' | 'u')) {
+            if B::BATCH && !own && !matches!(key, KeyCode::Char('f' | 's' | 'g')) {
                 continue;
             }
             if self.board.completed_view() && matches!(key, KeyCode::Char('t' | 'z')) {
@@ -58,15 +58,15 @@ impl<B: Board> Planner<B> {
             commands.push((KeyCode::Char('+'), "+ Task"));
         }
         if due {
-            commands.push((KeyCode::Char(' '), "Space Done"));
+            commands.push((KeyCode::Char('D'), "D Done"));
         }
         if own || due {
-            commands.push((KeyCode::Char('e'), "e Edit"));
+            commands.push((KeyCode::Enter, "Enter Edit"));
         }
         if own {
-            commands.push((KeyCode::Char('x'), "x Delete"));
+            commands.push((KeyCode::Delete, "Del Delete"));
         }
-        commands.push((KeyCode::Char('r'), "r Reload"));
+        commands.push((KeyCode::Char('S'), "Shift+S Sync options"));
         commands
     }
 

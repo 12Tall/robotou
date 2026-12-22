@@ -255,12 +255,32 @@ impl SqlPane {
         // The panel has no draft beside its tree, so no line between them.
         let text_width = content.width;
         for (row, node) in nodes.iter().enumerate().skip(self.tree.top).take(height) {
-            let (text, mut style) =
+            let (mut text, mut style) =
                 row_text(&self.conns, &self.saved, &self.tree, node, self.active);
-            if row == self.tree.selected && self.tree.focus && focused {
-                style = style.bg(Color::DarkGray);
-            }
             let y = area.y + (row - self.tree.top) as u16;
+            let desktop = robotou_core::graphics::cell_size().is_some();
+            if row == self.tree.selected && self.tree.focus && focused {
+                style = style.bg(if desktop {
+                    Color::Rgb(34, 60, 83)
+                } else {
+                    Color::DarkGray
+                });
+            }
+            if desktop && text_width >= 10 {
+                let icon = match node {
+                    Node::Conn(_) => Some(("⛁", Color::Cyan)),
+                    Node::Table(_, _) => Some(("▦", Color::Blue)),
+                    _ => None,
+                };
+                if let Some((symbol, color)) = icon {
+                    // Keep the disclosure triangle and connection status in their original cells.
+                    if let Some((at, _)) = text.char_indices().nth(4) {
+                        text.insert_str(at, "  ");
+                        text.insert_str(at, symbol);
+                        robotou_core::graphics::icon(content.x + 4, y, symbol, color);
+                    }
+                }
+            }
             Paragraph::new(text)
                 .style(style)
                 .render(Rect::new(content.x, y, text_width, 1), buf);
@@ -332,7 +352,7 @@ impl SqlPane {
             KeyCode::Char('n') if self.panel => {
                 ctx.run("sql.open_console", vec!["--new".to_string()]);
             }
-            KeyCode::Char('r') if self.panel => {
+            KeyCode::F(5) if self.panel => {
                 let c = match node {
                     Some(Node::Conn(c) | Node::Table(c, _) | Node::Column(c, _, _)) => Some(c),
                     _ => None,

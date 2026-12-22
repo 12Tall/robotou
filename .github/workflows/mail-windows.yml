@@ -14,7 +14,8 @@ on:
       - crates/robotou-mail/src/worker.rs
       - crates/robotou-mail-addon/src/agent.rs
       - crates/robotou-mail-addon/src/tui/**
-      - crates/robotou-mail-addon/src/web/**
+      - crates/robotou-mail-addon/src/lib.rs
+      - crates/robotou-mail/src/page.rs
   workflow_dispatch:
 
 permissions:
@@ -29,11 +30,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
       - uses: Swatinem/rust-cache@v2
-      - name: Test mail accounts, Agent, search, transport failures and Web Mail
+      - name: Test mail accounts, Agent, search, transport failures and the workspace reader
         shell: bash
         run: |
           set -euo pipefail
@@ -56,18 +54,16 @@ jobs:
             tui::tests::gmail_is_not_offered_or_submitted_as_a_new_account
             tui::tests::microsoft_sign_in_goes_through_the_browser_and_keeps_the_refresh_token
             tui::tests::without_a_client_id_microsoft_uses_thunderbirds_and_a_pasted_address_finishes
-            tui::tests::web_explicit_lock_invalidates_the_shared_tui_generation
-            tui::tests::lock_r2a::web_activity_survives_the_original_deadline_then_idle_keeps_a_locked_service
-            web::tests::all_folder_search_does_not_compare_uids_across_mailboxes_on_date_ties
-            web::tests::web_explicit_lock_invalidates_generation_before_a_blocked_read_finishes
-            web::tests::web_explicit_lock_holds_remembered_credentials_and_retains_locked_shell
-            web::tests::web_send_returns_structured_sent_copy_unknown_success
-            web::tests::spa_recovery_is_bounded_and_requires_a_confirmed_session
-            web::tests::spa_distinguishes_sent_copy_uncertainty_from_an_unknown_send
-            web::tests::spa_characterizes_dirty_draft_navigation_and_lock_clearing
-            web::tests::spa_bulk_actions_follow_the_loaded_selection
-            web::tests::app_page_captures_each_selected_locale_without_changing_global_language
-            i18n_tests::every_web_mail_key_is_translated_with_the_same_placeholders
+            tui::tests::lock_r2a::terminal_mail_survives_idle_and_manual_otp_lock
+            tui::tests::lock_drops_dirty_composer_content_from_the_tui
+            tui::tests::pending_agent_approval_survives_tui_lock_and_can_be_approved_after_unlock
+            tui::tests::reading_never_launches_a_browser_for_html_or_text
+            tui::tests::removed_shortcut_preserves_text_input
+            tui::tests::context_export_reads_selected_messages_without_marking_read
+            tui::export::tests::mboxrd_quoting_round_trips_from_lines_and_existing_quotes
+            page::tests::inline_body_budget_includes_repeated_images
+            page::tests::html_holds_its_own_pictures_and_text_mail_has_none
+            tests::every_mail_activation_stays_in_the_workspace
           )
           results=$(mktemp)
           cargo test --locked -p robotou-mail -p robotou-mail-addon -p robotou --lib --bin robotou \

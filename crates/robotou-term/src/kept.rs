@@ -34,7 +34,7 @@ fn server() -> Option<&'static Server> {
 }
 
 /// The server's client, when it runs. Asking does not start it.
-fn client() -> Option<Client> {
+pub fn client() -> Option<Client> {
     Client::connect(&server()?.place).ok()
 }
 
@@ -177,18 +177,23 @@ pub fn current_dir(name: &str) -> Option<String> {
 
 /// The kept sessions running here (every workspace's); none when the server does not run.
 pub fn list() -> Vec<KeptSession> {
-    client()
-        .and_then(|client| client.list().ok())
-        .unwrap_or_default()
+    client().and_then(|c| list_on(&c).ok()).unwrap_or_default()
+}
+
+/// Keep the listing and any subsequent display-name updates on the same connection.
+pub fn list_on(client: &Client) -> std::io::Result<Vec<KeptSession>> {
+    Ok(client
+        .list()?
         .into_iter()
         .map(|s| KeptSession {
             name: s.name,
+            display_name: s.display_name,
             clients: s.clients,
             activity: s.activity,
             command: s.command,
             dir: s.dir,
         })
-        .collect()
+        .collect())
 }
 
 fn session(name: &str) -> Option<KeptSession> {

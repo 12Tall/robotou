@@ -16,10 +16,14 @@ use std::sync::{
 
 enum Screen {
     Start,
+    Linked,
     Client(String),
     Waiting(String),
     Question(String, mpsc::Sender<bool>),
     Done(String),
+    Enrolled(String),
+    Settings,
+    Quick(crate::sync_hub::Outcome),
 }
 
 struct Worker {
@@ -51,6 +55,9 @@ impl Dialog for Worker {
     }
     fn finish(&self, message: String) -> Result<()> {
         self.show(Screen::Done(message))
+    }
+    fn enrolled(&self, message: String) -> Result<()> {
+        self.show(Screen::Enrolled(message))
     }
 }
 
@@ -90,6 +97,51 @@ impl SyncPanel {
             reviewed: false,
         }
     }
+    pub(crate) fn setup(&mut self) {
+        if self.root.join(automatic::FILE).is_file() {
+            self.replace(Screen::Linked);
+        } else {
+            self.action = automatic::Action::Enroll;
+            if let Err(err) = self.start(None) {
+                self.replace(Screen::Done(err.to_string()));
+            }
+        }
+    }
+
+    /// Only an existing grant may take the one-step path. A missing grant
+    /// opens the sign-in choices without initiating a device login.
+    pub(crate) fn quick(&mut self) -> Result<()> {
+        if self.rx.is_some() || !self.root.join(automatic::FILE).is_file() {
+            return Ok(());
+        }
+        let (tx, rx) = mpsc::channel();
+        let root = self.root.clone();
+        let module = self.module;
+        let cancel = self.cancelled.clone();
+        std::thread::Builder::new()
+            .name(format!("{module}-quick"))
+            .spawn(move || {
+                let outcome = automatic::background_at(root, module, &cancel)
+                    .unwrap_or(crate::sync_hub::Outcome::Failed);
+                let _ = tx.send(Screen::Quick(outcome));
+            })?;
+        self.rx = Some(rx);
+        self.wait();
+        Ok(())
+    }
+
+    pub(crate) fn quick_result(&self) -> Option<String> {
+        use crate::sync_hub::Outcome;
+        if let Screen::Quick(result) = self.screen {
+            Some(match result {
+                Outcome::Failed => tr("Sync failed. Press F5 to retry.").to_owned(),
+                _ => result.label(),
+            })
+        } else {
+            None
+        }
+    }
+
     fn replace(&mut self, screen: Screen) {
         self.screen = screen;
         self.buttons.clear();
@@ -115,11 +167,12 @@ impl SyncPanel {
         let path = robotou_core::config::config_dir()
             .context("no profile directory")?
             .join("outlook-client-id");
-        let saved = saved_client(&path)?;
-        let configured = saved
-            .as_deref()
-            .or(option_env!("ROBOTOU_OUTLOOK_CLIENT_ID"));
-        let Some(client) = choose_client(configured, || Ok(manual.unwrap_or_default().to_owned()))?
+        let Some(client) = sync_client(
+            &path,
+            self.module,
+            option_env!("ROBOTOU_OUTLOOK_CLIENT_ID"),
+            manual,
+        )?
         else {
             self.replace(Screen::Client(String::new()));
             return Ok(());
@@ -157,16 +210,26 @@ impl SyncPanel {
     fn wait(&mut self) {
         self.replace(Screen::Waiting(tr("Syncing…").to_owned()));
     }
+    pub(crate) fn wants_settings(&self) -> bool {
+        matches!(self.screen, Screen::Settings)
+    }
     pub(crate) fn tick(&mut self) -> bool {
         let Some(rx) = &self.rx else {
             return false;
         };
         match rx.try_recv() {
             Ok(next) => {
-                if matches!(next, Screen::Done(_)) {
+                if matches!(
+                    next,
+                    Screen::Done(_) | Screen::Enrolled(_) | Screen::Quick(_)
+                ) {
                     self.rx = None;
                 }
-                self.replace(next);
+                if matches!(next, Screen::Quick(crate::sync_hub::Outcome::Authorize)) {
+                    self.replace(Screen::Start);
+                } else {
+                    self.replace(next);
+                }
                 true
             }
             Err(mpsc::TryRecvError::Empty) => false,
@@ -203,7 +266,9 @@ impl SyncPanel {
             _ => {}
         }
         let result = match (&mut self.screen, key.code) {
-            (Screen::Start, KeyCode::Char('a' | 'A' | 'x' | 'X')) => {
+            (Screen::Linked, KeyCode::Char('y' | 'Y')) if self.reviewed => self.quick(),
+            (Screen::Linked, KeyCode::Char('n' | 'N') | KeyCode::Enter) => return true,
+            (Screen::Linked | Screen::Start, KeyCode::Char('a' | 'A' | 'x' | 'X')) => {
                 self.action = if matches!(key.code, KeyCode::Char('a' | 'A')) {
                     automatic::Action::Enroll
                 } else {
@@ -239,7 +304,11 @@ impl SyncPanel {
                 self.wait();
                 Ok(())
             }
-            (Screen::Done(_), KeyCode::Enter) => return true,
+            (Screen::Enrolled(_) | Screen::Linked, KeyCode::Char('s' | 'S')) => {
+                self.replace(Screen::Settings);
+                Ok(())
+            }
+            (Screen::Done(_) | Screen::Enrolled(_), KeyCode::Enter) => return true,
             _ => Ok(()),
         };
         if let Err(err) = result {
@@ -273,13 +342,16 @@ impl SyncPanel {
         }
         use robotou_core::cells::{rows, width};
         let text = match &self.screen {
+            Screen::Linked => tr("Sync the previously linked calendar now? It may belong to a different account. Saved upload settings apply.").into(),
+            Screen::Quick(_) => self.quick_result().unwrap_or_default(),
             Screen::Start => format!("{}\n{}",tr("Sign in to Microsoft for this sync only?"),tr("A: Set up automatic sync · X: Forget saved authorization")) ,
             Screen::Client(id) => format!(
                 "{}\n{}\n{id}▏",
                 tr("Use only a Microsoft app authorized for robotou. Do not enter a client secret."),
                 tr("Application (client) ID for this run (Enter to cancel):")
             ),
-            Screen::Question(s, _) | Screen::Waiting(s) | Screen::Done(s) => s.clone(),
+            Screen::Question(s, _) | Screen::Waiting(s) | Screen::Done(s) | Screen::Enrolled(s) => s.clone(),
+            Screen::Settings => tr("Automatic sync").into(),
         };
         let lines: Vec<String> = text
             .lines()
@@ -333,7 +405,7 @@ impl SyncPanel {
             }
         };
         match self.screen {
-            Screen::Question(..) | Screen::Start => {
+            Screen::Question(..) | Screen::Start | Screen::Linked => {
                 if self.reviewed {
                     button("Y Yes", KeyCode::Char('y'));
                 } else {
@@ -344,7 +416,10 @@ impl SyncPanel {
             Screen::Client(_) => button("Enter", KeyCode::Enter),
             _ => {}
         }
-        if matches!(self.screen, Screen::Start) {
+        if matches!(self.screen, Screen::Enrolled(_) | Screen::Linked) {
+            button("S Settings", KeyCode::Char('s'));
+        }
+        if matches!(self.screen, Screen::Start | Screen::Linked) {
             button("A Auto", KeyCode::Char('a'));
             button("X Forget", KeyCode::Char('x'));
         }
@@ -355,6 +430,51 @@ impl SyncPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn calendar_setup_checks_the_previous_link_and_offers_timer_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(automatic::FILE), b"fixture").unwrap();
+        let mut panel = SyncPanel::new(dir.path().to_owned());
+        panel.setup();
+        assert!(matches!(panel.screen, Screen::Linked));
+        assert!(panel.rx.is_none());
+        assert!(panel.key(KeyCode::Enter.into()));
+        let (tx, rx) = mpsc::channel();
+        panel.rx = Some(rx);
+        tx.send(Screen::Enrolled("Linked".into())).unwrap();
+        assert!(panel.tick());
+        assert!(panel.rx.is_none());
+        render(&mut panel, 40, 8);
+        assert!(!panel.key(KeyCode::Char('s').into()));
+        assert!(panel.wants_settings());
+    }
+
+    #[test]
+    fn quick_sync_never_starts_login_and_returns_only_finished_results() {
+        use crate::sync_hub::Outcome;
+        let dir = tempfile::tempdir().unwrap();
+        let mut panel = SyncPanel::new(dir.path().to_owned());
+        panel.quick().unwrap();
+        assert!(panel.rx.is_none() && matches!(panel.screen, Screen::Start));
+        for result in [Outcome::Authorize, Outcome::Synced] {
+            let (tx, rx) = mpsc::channel();
+            panel.rx = Some(rx);
+            panel.wait();
+            panel.quick().unwrap();
+            assert!(!panel.tick());
+            tx.send(Screen::Quick(result)).unwrap();
+            assert!(panel.tick());
+            assert!(panel.rx.is_none());
+            assert!(!panel.tick());
+            if matches!(result, Outcome::Authorize) {
+                assert!(matches!(panel.screen, Screen::Start));
+                assert!(panel.quick_result().is_none());
+            } else {
+                assert_eq!(panel.quick_result().as_deref(), Some(tr("Synced")));
+            }
+        }
+    }
+
     fn render(p: &mut SyncPanel, width: u16, height: u16) {
         let area = Rect::new(7, 4, width, height);
         p.draw(area, &mut Buffer::empty(area));

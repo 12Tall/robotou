@@ -970,11 +970,7 @@ impl FilesPane {
                     );
                 }
             }
-            KeyCode::Char('f') if key.modifiers.is_empty() => ctx.run("project.find", Vec::new()),
-            KeyCode::Char('R') if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
-                ctx.run("project.replace", Vec::new());
-            }
-            KeyCode::F(5) | KeyCode::Char('r') => self.refresh(),
+            KeyCode::F(5) => self.refresh(),
             KeyCode::Char('u') => self.upload_prompt(ctx),
             KeyCode::Char('d') => self.download_prompt(ctx),
             KeyCode::Char('h') => self.toggle_hidden(ctx),
@@ -990,8 +986,33 @@ impl FilesPane {
 }
 
 impl FilesPane {
+    /// Reserve a transfer for a staged cloud selection, using the same
+    /// destination and conflict policy as a local upload.
+    pub fn prepare_import(
+        &mut self,
+        source: PathBuf,
+        destination: RelPath,
+    ) -> Result<TransferRequest, String> {
+        if self
+            .upload_dir()
+            .and_then(|dir| RelPath::from_local(self.root(), &dir).ok())
+            != Some(destination.clone())
+        {
+            return Err(t!("the selected entries changed; open the prompt again"));
+        }
+        self.prepare_transfer(
+            TransferOperation::Upload {
+                sources: vec![source],
+                destination,
+            },
+            TransferCollisionPolicy::Ask,
+            Vec::new(),
+            None,
+        )
+    }
+
     /// The folder an upload goes to: the selected folder, or the selected file's.
-    fn upload_dir(&self) -> Option<PathBuf> {
+    pub fn upload_dir(&self) -> Option<PathBuf> {
         if self.parent_selected() {
             return None;
         }
@@ -1031,13 +1052,11 @@ impl FilesPane {
         let Some(upload_dir) = self.upload_dir() else {
             return ctx.notify(t!("select a file or a folder"));
         };
-        let dir = RelPath::from_local(self.root(), &upload_dir)
-            .map(|d| d.to_string())
-            .unwrap_or_default();
-        let dir = if dir.is_empty() {
-            dir
-        } else {
-            format!("{dir}/")
+        let dir = match RelPath::from_local(self.root(), &upload_dir) {
+            // Display renders the root as ".", which is not a valid path component.
+            Ok(dir) if dir.is_root() => String::new(),
+            Ok(dir) => format!("{dir}/"),
+            Err(error) => return ctx.notify(error.to_string()),
         };
         ctx.run("cmdline.prefill", vec![format!("{start}{dir}")]);
     }
@@ -2012,7 +2031,10 @@ impl Pane for FilesPane {
         focused: bool,
         scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
     ) {
-        let height = area.height.max(1) as usize;
+        if area.is_empty() {
+            return;
+        }
+        let height = usize::from(area.height);
         self.page_height = height;
         let rows = self.rows();
         let index = self.index_in(&rows);
@@ -2081,6 +2103,9 @@ impl Pane for FilesPane {
             put(&mut x, marker, fold);
             if icons::shown() && !self.is_parent_row(row) {
                 let (icon, colour) = icons::icon(&row.name, row.is_dir, row.expanded);
+                if x.saturating_add(1) < content.right() {
+                    robotou_core::graphics::icon(x, y, icon, colour);
+                }
                 put(&mut x, &format!("{icon} "), Style::default().fg(colour));
             }
             put(&mut x, &row.name, self.row_style(row));
@@ -2304,6 +2329,14 @@ impl Pane for FilesPane {
         Some(vec![path, state])
     }
 
+    fn preview_selection(&self) -> Option<PathBuf> {
+        if self.marks.is_empty() {
+            self.selected_file()
+        } else {
+            None
+        }
+    }
+
     fn file_selection(&self) -> Vec<PathBuf> {
         if !self.marks.is_empty() {
             self.work_paths()
@@ -2332,29 +2365,49 @@ impl Pane for FilesPane {
                 entries.extend([
                     ("o", "open", "files.open_selected"),
                     ("p", "preview as text", "files.preview"),
+                    ("", "Preview image in terminal", "file.preview_image"),
+                ]);
+                if robotou_core::graphics::cell_size().is_some()
+                    && (robotou_core::links::terminal_image(&self.selected)
+                        || self
+                            .selected
+                            .extension()
+                            .and_then(|v| v.to_str())
+                            .is_some_and(|ext| {
+                                matches!(
+                                    ext.to_ascii_lowercase().as_str(),
+                                    "html" | "htm" | "xhtml" | "pdf"
+                                )
+                            }))
+                {
+                    entries.push(("", "Preview in workspace", "file.preview_rich"));
+                }
+                entries.extend([
+                    ("", "Preview in separate window", "file.preview_window"),
                     ("P", "preview in web view", "files.preview_web"),
                 ]);
             }
             if !root {
-                entries.push(("t", "cut", "files.cut"));
-                entries.push(("y", "copy", "files.copy"));
+                entries.push(("a", "Add to Agent draft", "agent.add_files"));
+                entries.push(("Ctrl+X", "cut", "files.cut"));
+                entries.push(("Ctrl+C", "copy", "files.copy"));
             }
             if folder && !marked {
-                entries.push(("v", "paste", "files.paste"));
+                entries.push(("Ctrl+V", "paste", "files.paste"));
             }
             entries.push(("c", "Copy path  ›", "files.path_menu"));
             if !root {
                 if !marked {
-                    entries.push(("e", "rename… (F2)", "files.rename_prompt"));
+                    entries.push(("F2", "rename… (F2)", "files.rename_prompt"));
                 }
                 entries.push(("m", "move to…", "files.move_prompt"));
                 entries.push(("d", "download the file or folder", "files.download_prompt"));
             }
             if root {
                 entries.extend([
-                    ("f", "Find in files", "project.find"),
-                    ("R", "Replace in files", "project.replace"),
-                    ("r", "refresh", "files.refresh"),
+                    ("Ctrl+Shift+F", "Find in files", "project.find"),
+                    ("Alt+Shift+R", "Replace in files", "project.replace"),
+                    ("F5", "refresh", "files.refresh"),
                     ("-", "Collapse all folders", "files.collapse_all"),
                     (
                         ".",
@@ -2377,10 +2430,10 @@ impl Pane for FilesPane {
                 ]);
             }
             if !marked {
-                entries.push(("i", "Properties", "files.properties"));
+                entries.push(("Alt+Enter", "Properties", "files.properties"));
             }
             if !root {
-                entries.push(("x", "delete… (Delete twice)", "files.delete"));
+                entries.push(("Delete", "delete… (Delete twice)", "files.delete"));
             }
         }
         entries
@@ -2425,7 +2478,10 @@ impl Pane for FilesPane {
             ]
         };
         here.iter()
-            .chain(&[("f", "Find in files"), ("R", "Replace in files")])
+            .chain(&[
+                ("Ctrl+Shift+F", "Find in files"),
+                ("Alt+Shift+R", "Replace in files"),
+            ])
             .map(|(key, label)| (key.to_string(), label.to_string()))
             .collect()
     }
@@ -2486,6 +2542,7 @@ impl Pane for FilesPane {
 
     fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
         match id {
+            "files.cancel_drag" => self.dragging = None,
             "files.refresh" => self.refresh(),
             "files.open_selected" => {
                 if let Some(path) = self.selected_file() {
@@ -2804,9 +2861,8 @@ mod tests {
         }
         assert_eq!(pane.menu()[0].command.as_str(), "workspace.parent");
         assert_eq!(pane.menu().len(), 1);
-        for (key, command) in [('f', "project.find"), ('R', "project.replace")] {
-            assert!(matches!(press(&mut pane, KeyCode::Char(key)).as_slice(),
-                [Request::Run { command: id, args }] if id.as_str() == command && args.is_empty()));
+        for key in ['f', 'R'] {
+            assert!(press(&mut pane, KeyCode::Char(key)).is_empty());
         }
         assert_eq!(pane.save_state()["selected"], "");
 
@@ -3184,7 +3240,7 @@ mod tests {
         let project = Project::new("refresh");
         let mut pane = ready(FilesPane::new(&project.0));
         std::fs::write(project.0.join("NEW.txt"), "").unwrap();
-        press(&mut pane, KeyCode::Char('r'));
+        press(&mut pane, KeyCode::F(5));
         assert!(pane.tree.rows().iter().any(|r| r.name == "NEW.txt"));
         std::fs::write(project.0.join("LATER.txt"), "").unwrap();
         assert!(pane.run_command("files.refresh", &[], &mut Ctx::new()));
@@ -3363,6 +3419,22 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn root_creation_prompts_do_not_insert_dot_components() {
+        let project = Project::new("create-root");
+        let mut pane = ready(FilesPane::new(&project.0));
+        for selected in [project.0.clone(), project.0.join("README.md")] {
+            pane.selected = selected;
+            for (key, kind) in [('n', "new_file"), ('N', "new_folder")] {
+                let expected = format!("files {kind} ");
+                assert_eq!(prefilled(&press(&mut pane, KeyCode::Char(key))), expected);
+                let mut ctx = Ctx::new();
+                assert!(pane.run_command(&format!("files.{kind}_prompt"), &[], &mut ctx));
+                assert_eq!(prefilled(&ctx.take_requests()), expected);
+            }
+        }
     }
 
     #[test]
@@ -4225,6 +4297,8 @@ mod tests {
             mouse(MouseEventKind::Down(MouseButton::Right), file),
             &mut Ctx::new(),
         );
+        assert_eq!(pane.preview_selection(), Some(project.0.join("README.md")));
+        assert!(has(&pane, "file.preview_window"));
         assert!(has(&pane, "files.preview_web") && has(&pane, "files.delete"));
         assert!(!has(&pane, "files.new_file_prompt"));
         pane.handle_mouse(
@@ -4233,6 +4307,8 @@ mod tests {
         );
         assert_eq!(pane.file_selection(), std::slice::from_ref(&project.0));
         assert!(has(&pane, "files.new_file_prompt") && !has(&pane, "files.delete"));
+        assert_eq!(pane.preview_selection(), None);
+        assert!(!has(&pane, "file.preview_window"));
         assert!(!has(&pane, "files.preview_web"));
         assert!(pane.run_command("files.toggle_dotfiles", &[], &mut Ctx::new()));
         pane.toggle_hidden(&mut Ctx::new());

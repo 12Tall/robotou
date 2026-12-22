@@ -92,10 +92,7 @@ fn an_open_sql_form_dispatches_bindings_before_draft_keys() {
     app.keymap
         .merge_toml("[[bind]]\nkey='ctrl+y'\ncommand='palette.open'")
         .unwrap();
-    app.handle_key(KeyEvent::new(
-        KeyCode::Char('a'),
-        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-    ));
+    app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT));
     assert!(matches!(app.mode, crate::modes::Mode::Palette(_)));
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
@@ -848,6 +845,58 @@ fn mouse_at(p: &mut SqlPane, kind: MouseEventKind, column: u16, row: u16, double
 }
 
 #[test]
+fn desktop_columns_fit_unicode_and_keep_dragged_widths_on_resize() {
+    let mut p = SqlPane::from_state(&Value::Null);
+    let result = QueryResult {
+        columns: vec!["id".into(), "项目".into(), "owner".into()],
+        rows: vec![vec![Cell::Integer(1), text("桌面工作区"), Cell::Null]],
+        truncated: false,
+        affected_rows: 0,
+        elapsed: Duration::ZERO,
+    };
+    let widths = draw::preferred_widths(&result);
+    assert_eq!(widths, [5, 13, 8]);
+    p.replace_result(Some(result));
+    p.auto_widths = widths;
+    p.result_area.width = 26;
+    p.fit_desktop_columns();
+    assert_eq!(p.column_at(17), Some((1, true)));
+    assert_eq!(p.column_at(18), Some((2, false)));
+    p.set_column_width(0, 6);
+    p.col = 2;
+    p.fit_desktop_columns();
+    p.follow_column();
+    assert_eq!(p.left, 1);
+    assert_eq!(p.column_width(1), 13);
+    p.result_area.width = 35;
+    p.fit_desktop_columns();
+    assert_eq!(p.left, 0);
+    assert_eq!(p.column_width(0), 6);
+    assert_eq!(p.column_width(1), 17);
+    assert_eq!(p.column_at(34), Some((2, true)));
+    p.replace_result(None);
+    assert!(p.auto_widths.is_empty());
+    assert_eq!(p.auto_padding, 0);
+}
+
+#[test]
+fn desktop_auto_widths_bound_samples_and_cell_size() {
+    let mut result = QueryResult {
+        columns: vec!["v".into()],
+        rows: vec![vec![Cell::Null]; 24],
+        truncated: false,
+        affected_rows: 0,
+        elapsed: Duration::ZERO,
+    };
+    result.rows.push(vec![text(&"大".repeat(100))]);
+    assert_eq!(draw::preferred_widths(&result), [5]);
+    result.rows.remove(0);
+    assert_eq!(draw::preferred_widths(&result), [32]);
+    result.columns.clear();
+    assert!(draw::preferred_widths(&result).is_empty());
+}
+
+#[test]
 fn result_columns_resize_and_cells_answer_the_mouse() {
     let left = MouseEventKind::Down(MouseButton::Left);
     let long = "x".repeat(100);
@@ -1558,7 +1607,7 @@ fn a_failing_statement_is_underlined_where_sqlite_found_the_error() {
         "{}",
         p.message
     );
-    // F2 (next problem) goes to it from elsewhere in the draft, Shift+F2 too.
+    // F8 (next problem) goes to it from elsewhere in the draft, Shift+F8 too.
     let cursor = |p: &SqlPane| p.editor.active_buffer().unwrap().cursor;
     p.editor
         .run_command("editor.goto_line", &["1".into()], &mut Ctx::new());
@@ -1574,6 +1623,8 @@ fn a_failing_statement_is_underlined_where_sqlite_found_the_error() {
     wait(&mut p);
     assert_eq!(marks(&p).len(), 1);
     assert_eq!(marks(&p)[0].0, 2);
+    assert_eq!(p.last_query_error.as_ref(), Some(&p.message));
+    assert!(p.result.is_some(), "retain the earlier statement's result");
 
     // Editing the draft removes it.
     p.results_focus = false;
@@ -1590,7 +1641,9 @@ fn a_failing_statement_is_underlined_where_sqlite_found_the_error() {
     assert_eq!(marks(&p), [(3, 14, 18, "no such table: gone".to_string())]);
 
     // A success clears it; an error outside the draft (a data view page) marks nothing.
+    assert!(p.last_query_error.is_some() && p.result.is_none());
     p.execute_sql("SELECT 2".into(), ResultKind::Query).unwrap();
+    assert!(p.last_query_error.is_none());
     wait(&mut p);
     assert!(marks(&p).is_empty());
     p.command("sql.data", &["people".into()]).unwrap();

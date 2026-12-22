@@ -6,17 +6,43 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 name=robotou-x86_64-unknown-linux-gnu
-mkdir -p "$work/copy/$name"
-cp "$root/target/debug/robotou" "$work/copy/$name/"
-(cd "$work/copy" && tar czf "$name.tar.gz" "$name" && sha256sum "$name.tar.gz" >SHA256SUMS)
+binary=${ROBOTOU_TEST_EXE:-"$root/target/debug/robotou"}
+sh "$root/ci/package-linux.sh" x86_64-unknown-linux-gnu "$binary" "$work/copy"
+(cd "$work/copy" && sha256sum "$name.tar.gz" >SHA256SUMS)
 run() {
     env -i PATH=/usr/bin:/bin HOME="$work/home" ROBOTOU_INSTALL_DIR="$1" ROBOTOU_NO_MODIFY_PATH=1 \
+        XDG_DATA_HOME="$work/data home" ROBOTOU_NO_DESKTOP="${2:-0}" \
         sh "$root/install.sh" "$work/copy/$name.tar.gz"
 }
 mkdir -p "$work/home"
 run "$work/good" | tee "$work/good.log"
 grep -q "checked $name.tar.gz against" "$work/good.log"
 "$work/good/robotou" --version
+entry="$work/data home/applications/robotou.desktop"
+icon="$work/data home/icons/hicolor/256x256/apps/robotou.png"
+cmp "$icon" "$root/assets/icon/robotou.png"
+grep -Fx "Exec=\"$work/good/robotou\"" "$entry"
+if [ "${ROBOTOU_TEST_GUI:-}" = 1 ]; then
+    ROBOTOU_TEST_DESKTOP="$entry" sh "$root/ci/desktop-linux.sh" "$work/good/robotou"
+fi
+special="$work/"'bin 100% $test "quoted"'
+run "$special" >"$work/reinstall.log"
+if command -v desktop-file-validate >/dev/null; then
+    desktop-file-validate "$entry"
+fi
+if command -v gio >/dev/null; then
+    # Exercise real desktop argument parsing without launching a personal workspace.
+    mv "$special/robotou" "$special/real"
+    printf '%s\n' '#!/bin/sh' 'test "$#" = 0 && echo ok >"$HOME/started"' >"$special/robotou"
+    chmod +x "$special/robotou"
+    env -i PATH=/usr/bin:/bin HOME="$work/home" gio launch "$entry"
+    for n in 1 2 3 4 5; do [ -f "$work/home/started" ] && break; sleep 1; done
+    grep -qx ok "$work/home/started"
+fi
+cp "$entry" "$work/before"
+run "$work/headless" 1 >"$work/headless.log"
+cmp "$entry" "$work/before"
+echo "desktop launcher, reinstall and opt-out: ok"
 # A sum that cannot match. (Editing the real one flakes: it may already have the new digit.)
 printf '%064d  %s.tar.gz\n' 0 "$name" >"$work/copy/SHA256SUMS"
 if run "$work/bad" >"$work/bad.log" 2>&1; then
@@ -45,4 +71,31 @@ chmod +x "$work/bin/curl"
 env -i PATH="$work/bin:/usr/bin:/bin" HOME="$work/home" ROBOTOU_INSTALL_DIR="$work/stable" \
     ROBOTOU_NO_MODIFY_PATH=1 FIXTURE="$work/copy/$name.tar.gz" sh "$root/install.sh"
 "$work/stable/robotou" --version
+test -f "$work/home/.local/share/applications/robotou.desktop"
 echo "stable install: ok"
+
+# Use a tiny stand-in to test asset selection independently of the runner's CPU and libc.
+cat >"$work/bin/uname" <<'EOF'
+#!/bin/sh
+case "$1" in -s) echo Linux ;; -m) echo "$ARCH" ;; esac
+EOF
+printf '%s\n' '#!/bin/sh' 'test "$LIBC" = gnu' >"$work/bin/getconf"
+printf '%s\n' '#!/bin/sh' 'echo "$LIBC"' >"$work/bin/ldd"
+chmod +x "$work/bin/"*
+check_asset() {
+    target="$1-unknown-linux-$3"
+    home="$work/$1-$2-$3"
+    mkdir -p "$home"
+    sh "$root/ci/package-linux.sh" "$target" /usr/bin/true "$work/copy"
+    env -i PATH="$work/bin:/usr/bin:/bin" HOME="$home" ARCH="$1" LIBC="$2" \
+        ROBOTOU_NO_MODIFY_PATH=1 FIXTURE="$work/copy/robotou-$target.tar.gz" \
+        sh "$root/install.sh" >"$home/log"
+    test -x "$home/.local/bin/robotou"
+    launcher="$home/.local/share/applications/robotou.desktop"
+    if [ "$3" = gnu ]; then test -f "$launcher"; else test ! -e "$launcher"; fi
+}
+check_asset aarch64 gnu gnu
+check_asset aarch64 gnu musl  # older releases
+check_asset aarch64 musl musl
+check_asset x86_64 musl musl
+echo "Linux CPU and libc selection: ok"

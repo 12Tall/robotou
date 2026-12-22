@@ -16,6 +16,7 @@ pub mod cmdline;
 pub mod command;
 pub mod config;
 pub mod debug;
+pub mod graphics;
 pub mod hitmap;
 pub mod i18n;
 pub mod jobs;
@@ -58,9 +59,9 @@ pub use lsp::{
 };
 pub use marking::Marking;
 pub use pane::{
-    is_text_field_key, take_confirmed, Confirm, Ctx, DirtyPathHook, Handled, MenuItem, PageLoad,
-    PageSnapshot, Pane, PaneEvent, PaneId, PaneKind, Request, SqlSnapshot, Tool,
-    WorkspaceFileOperation, CONFIRMED,
+    is_text_field_key, take_confirmed, AgentDraftReference, Confirm, Ctx, DirtyPathHook, Handled,
+    MenuItem, PageLoad, PageSnapshot, Pane, PaneEvent, PaneId, PaneKind, Request, SqlSnapshot,
+    Tool, WorkspaceFileOperation, CONFIRMED,
 };
 pub use scrollbar::{ScrollPosition, Scrollbar, ScrollbarPart, ScrollbarRegion};
 pub use session::{PaneRecord, SessionError, SessionFile};

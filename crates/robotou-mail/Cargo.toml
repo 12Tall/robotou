@@ -19,15 +19,18 @@ imap-proto = "0.16"
 mail-parser = "1"
 mail-builder = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17.14"
+httparse = "1.10.1"
 webpki-roots = "1"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10.4"
+iana-time-zone = "0.1"
 zeroize = { version = "1", features = ["serde"] }
 unicode-segmentation = "1.13.3"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+tempfile.workspace = true
 
 [features]
 # Scripted servers for the tests of crates that use this one.
 testing = []
-
-[dev-dependencies]
-tempfile.workspace = true

@@ -259,6 +259,14 @@ impl Layout {
         a.remove_inner(id) || b.remove_inner(id)
     }
 
+    /// True for the selected pane of each leaf, excluding hidden stack tabs.
+    pub fn shows(&self, id: PaneId) -> bool {
+        match self {
+            Layout::Leaf { pane, .. } => *pane == id,
+            Layout::Split { a, b, .. } => a.shows(id) || b.shows(id),
+        }
+    }
+
     /// True when `id` is a pane of this tree, shown or in a stack.
     pub fn contains(&self, id: PaneId) -> bool {
         match self {
@@ -483,6 +491,17 @@ mod tests {
 
     fn p(n: u64) -> PaneId {
         PaneId(n)
+    }
+
+    #[test]
+    fn shows_only_the_selected_tab_in_each_split() {
+        let mut layout = Layout::leaf(p(1));
+        assert!(layout.split(p(1), SplitDir::Right, p(2)));
+        assert!(layout.stack_onto(p(2), p(3)));
+        assert!(layout.shows(p(1)) && layout.shows(p(3)));
+        assert!(layout.contains(p(2)) && !layout.shows(p(2)));
+        layout.show(p(2));
+        assert!(layout.shows(p(1)) && layout.shows(p(2)) && !layout.shows(p(3)));
     }
 
     #[test]

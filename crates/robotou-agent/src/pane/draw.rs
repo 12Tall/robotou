@@ -14,7 +14,7 @@ use robotou_core::i18n::pad;
 use robotou_core::t;
 use serde_json::Value;
 use std::collections::BTreeSet;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{AgentPane, CardAction, Hit};
 use crate::chat::{CardState, Chat, ViewItem};
@@ -70,21 +70,47 @@ pub(super) fn render(
     ])
     .areas(area);
     draw_strip(pane, strip_area, buf);
-    draw_model_row(pane, model_area, buf);
+    let empty_desktop = pane.chats[pane.active].view.is_empty()
+        && robotou_core::graphics::cell_size().is_some()
+        && rest.height >= 8;
+    let note = draw_model_row(pane, model_area, buf, empty_desktop);
     if rest.is_empty() {
         return;
     }
     let chat = &pane.chats[pane.active];
     let rows = input_rows(&chat.input, width.saturating_sub(2).max(1));
     let cursor_row = row_of(&rows, chat.cursor);
-    let input_h = rows
-        .len()
-        .clamp(1, INPUT_MAX_ROWS)
-        .min(usize::from(rest.height).saturating_sub(1).max(1));
-    let [full_msg_area, input_area] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(input_h as u16)]).areas(rest);
+    let input_h = if chat.run.batch.is_some() {
+        1
+    } else {
+        rows.len()
+            .clamp(1, INPUT_MAX_ROWS)
+            .min(usize::from(rest.height).saturating_sub(1).max(1))
+    };
+    // Leave room for the conversation even with a large batch attached.
+    let reference_h = chat.draft_references.len().min(6).min(
+        usize::from(rest.height)
+            .saturating_sub(input_h)
+            .saturating_sub(1),
+    );
+    let [full_msg_area, references_area, input_area] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(reference_h as u16),
+        Constraint::Length(input_h as u16),
+    ])
+    .areas(rest);
 
-    let (lines, buttons) = view_lines(chat, width, pane.frame, &pane.expanded);
+    let (lines, buttons) = if empty_desktop {
+        (desktop_welcome(width, note.as_deref()), Vec::new())
+    } else {
+        view_lines(
+            chat,
+            width,
+            pane.frame,
+            &pane.expanded,
+            pane.host.as_ref().map(|(host, _)| host.as_str()),
+        )
+    };
     let height = usize::from(full_msg_area.height);
     let needed = reserved
         || robotou_core::Scrollbar::new(
@@ -139,8 +165,20 @@ pub(super) fn render(
         })
         .collect();
 
+    draw_references(pane, references_area, area, buf);
     let chat = &pane.chats[pane.active];
-    draw_input(chat, &rows, cursor_row, input_h, input_area, buf, focused);
+    if let Some(batch) = &chat.run.batch {
+        let hint = if batch.confirming {
+            t!("Ctrl+S confirm · Esc back")
+        } else if !super::batch::selectable(chat, batch) {
+            format!("↑↓ {} · Esc {}", t!("choose"), t!("Back"))
+        } else {
+            t!("↑↓ · Space mark · Enter review")
+        };
+        Paragraph::new(Span::styled(hint, accent())).render(input_area, buf);
+    } else {
+        draw_input(chat, &rows, cursor_row, input_h, input_area, buf, focused);
+    }
     let first = pane
         .max_scroll
         .saturating_sub(chat.scroll.min(pane.max_scroll));
@@ -153,6 +191,87 @@ pub(super) fn render(
         buf,
     ) {
         scrollbars.push(region);
+    }
+}
+
+fn draw_references(pane: &mut AgentPane, area: Rect, pane_area: Rect, buf: &mut Buffer) {
+    if area.is_empty() {
+        return;
+    }
+    let chat = &mut pane.chats[pane.active];
+    let count = chat.draft_references.len();
+    let header = u16::from(count > usize::from(area.height) && area.height > 1);
+    let size = usize::from(area.height - header);
+    chat.reference_rows = size;
+    let first = chat.reference_first.min(count.saturating_sub(1)) / size * size;
+    chat.reference_first = first;
+    if header > 0 {
+        let label = format!(
+            "‹  {}–{}/{}  ›  F6",
+            first + 1,
+            (first + size).min(count),
+            count
+        );
+        Paragraph::new(Span::styled(label, accent()))
+            .render(Rect::new(area.x, area.y, area.width, 1), buf);
+        let x = area.x - pane_area.x;
+        for (start, end, back) in [(0, 3, true), (3, area.width, false)] {
+            pane.hits.push(Hit {
+                x0: x + start,
+                x1: x + end.min(area.width),
+                row: area.y - pane_area.y,
+                action: CardAction::PageReferences(back),
+            });
+        }
+    }
+    for (offset, reference) in chat
+        .draft_references
+        .iter()
+        .skip(first)
+        .take(size)
+        .enumerate()
+    {
+        let index = first + offset;
+        let label = match reference {
+            robotou_core::AgentDraftReference::File { path, image, .. } => {
+                format!("@{} {}", if *image { "image" } else { "file" }, path)
+            }
+            robotou_core::AgentDraftReference::EditorSnapshot { path, .. } => {
+                format!("@editor {path}")
+            }
+            robotou_core::AgentDraftReference::Diff { label, .. } => format!("@diff {label}"),
+            robotou_core::AgentDraftReference::Selection { label, .. } => {
+                format!("@selection {label}")
+            }
+        };
+        let y = area.y + header + offset as u16;
+        let label = if size == 1 && header == 0 && count > 1 {
+            format!("{}/{} F6 {label}", index + 1, count)
+        } else {
+            label
+        };
+        let available = usize::from(area.width).saturating_sub(4);
+        let shown = robotou_core::suggest::picker::abbreviate(&label, available);
+        Paragraph::new(Line::from(vec![
+            Span::styled("◆ ", accent()),
+            Span::styled(shown.clone(), Style::default().fg(Color::Cyan)),
+            Span::styled(" ×", Style::default().fg(Color::Red)),
+        ]))
+        .render(Rect::new(area.x, y, area.width, 1), buf);
+        let x0 = area.x.saturating_sub(pane_area.x) + 2;
+        let remove_x = x0 + shown.width() as u16 + 1;
+        pane.hits.push(Hit {
+            x0,
+            x1: remove_x,
+            row: y - pane_area.y,
+            action: CardAction::PreviewReference(index),
+        });
+        pane.hits.push(Hit {
+            x0: remove_x,
+            x1: remove_x.saturating_add(1),
+            row: y - pane_area.y,
+            action: CardAction::RemoveReference(index),
+        });
     }
 }
 
@@ -172,7 +291,12 @@ fn draw_strip(pane: &mut AgentPane, area: Rect, buf: &mut Buffer) {
 /// `◆ claude · claude-opus-5-5 · effort medium`, then the model that served the last turn when it
 /// differs, and a red note when the provider cannot be used. In a narrow dock the row is compact:
 /// `◆ claude-opus-5-5 · med`.
-fn draw_model_row(pane: &AgentPane, area: Rect, buf: &mut Buffer) {
+fn draw_model_row(
+    pane: &AgentPane,
+    area: Rect,
+    buf: &mut Buffer,
+    move_note: bool,
+) -> Option<String> {
     let chat = &pane.chats[pane.active];
     let mut spans = vec![
         Span::styled("◆ ", accent()),
@@ -205,10 +329,44 @@ fn draw_model_row(pane: &AgentPane, area: Rect, buf: &mut Buffer) {
     if usize::from(area.width) < spans_width(&spans) {
         spans = compact_row(chat);
     }
-    if let Some(note) = note {
-        spans.push(Span::styled(note, red));
+    if let Some(note) = note.as_ref().filter(|_| !move_note) {
+        spans.push(Span::styled(note.as_str(), red));
     }
     Paragraph::new(Line::from(spans)).render(area, buf);
+    note
+}
+
+fn desktop_welcome(width: usize, note: Option<&str>) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut paragraph = |text: &str, style: Style| {
+        lines.push(Line::default());
+        lines.extend(
+            markdown::plain(text, width, Span::raw(""))
+                .into_iter()
+                .map(|line| line.style(style)),
+        );
+    };
+    paragraph(&t!("Drag files here to add them to your draft."), accent());
+    paragraph(
+        &t!("Ask about this project. Enter sends, Shift+Enter adds a line."),
+        dim(),
+    );
+    paragraph(
+        &format!(
+            "{}\n@selection @problems @terminal",
+            t!("Mentions: @file <path>")
+        ),
+        dim(),
+    );
+    paragraph(&t!("Mail · Calendar · Todo · Memos"), accent());
+    paragraph(&t!("Titles and dates are available automatically. Reading a body, saving changes or sending mail asks each time."),dim());
+    if let Some(note) = note {
+        let note = note
+            .trim()
+            .replace(" `settings providers`", "\n`settings providers`");
+        paragraph(&note, Style::default().fg(Color::Yellow));
+    }
+    lines
 }
 
 /// The narrow form of the model row: the model and the effort abbreviated.
@@ -241,8 +399,19 @@ fn view_lines(
     width: usize,
     frame: usize,
     expanded: &BTreeSet<String>,
+    host: Option<&str>,
 ) -> (Vec<Line<'static>>, Buttons) {
     let mut buttons = Vec::new();
+    if let Some(batch) = chat
+        .run
+        .batch
+        .as_ref()
+        .filter(|b| b.history_preview.is_some())
+    {
+        let mut out = Vec::new();
+        batch_rows(chat, batch, None, width, &mut out, &mut buttons);
+        return (out, buttons);
+    }
     if chat.view.is_empty() {
         let lines = vec![
             Line::from(Span::styled(
@@ -339,16 +508,70 @@ fn view_lines(
                 lines,
                 state,
             } => match state {
+                CardState::Pending if chat.run.batch.is_some() => continue,
                 CardState::Pending => {
                     let at = out.len();
-                    let card = approval_card(label, lines, width, call_id);
+                    let file = chat
+                        .run
+                        .calls
+                        .iter()
+                        .find(|call| call.id == *call_id)
+                        .filter(|_| host.is_some() || robotou_core::graphics::cell_size().is_some())
+                        .and_then(|call| {
+                            let title = match call.name.as_str() {
+                                "edit_file" => t!("Review edit"),
+                                "write_file" => t!("Review file write"),
+                                _ => return None,
+                            };
+                            let path = call.input.get("path")?.as_str()?;
+                            let place = host.map_or_else(|| t!("Local"), str::to_owned);
+                            Some((title, format!("{place} · {path}")))
+                        });
+                    let mode = chat
+                        .call_index(call_id)
+                        .map(|i| {
+                            let call = &chat.run.calls[i];
+                            if call.name == "run_command" {
+                                ApprovalMode::Command(call.once_ready(host.is_some()) == Some(true))
+                            } else if crate::tools::personal_review(&call.name) {
+                                ApprovalMode::Personal
+                            } else if let Some(ready) = call.once_ready(host.is_some()) {
+                                ApprovalMode::Ssh(ready)
+                            } else {
+                                ApprovalMode::Regular
+                            }
+                        })
+                        .unwrap_or(ApprovalMode::Regular);
+                    let card = approval_card(label, lines, width, call_id, file, mode);
                     for (row, x0, x1, action) in card.buttons {
                         buttons.push((at + row, x0, x1, action));
                     }
                     out.extend(card.lines);
                 }
-                CardState::Approved | CardState::ApprovedAll | CardState::Rejected => {
+                CardState::Approved
+                | CardState::ApprovedAll
+                | CardState::Rejected
+                | CardState::CommandExit(_)
+                | CardState::CommandUnconfirmed
+                | CardState::Failed => {
                     let (mark, word, style) = match state {
+                        CardState::CommandExit(code) => {
+                            let word = t!("Exit code {code}", code);
+                            if *code == 0 {
+                                ("✓", word, Style::default().fg(Color::Green))
+                            } else {
+                                ("✗", word, Style::default().fg(Color::Red))
+                            }
+                        }
+                        CardState::CommandUnconfirmed => (
+                            "?",
+                            t!("Status unknown"),
+                            Style::default().fg(Color::Yellow),
+                        ),
+                        CardState::Approved if label.starts_with("run_command ") => {
+                            ("…", t!("Awaiting result"), accent())
+                        }
+                        CardState::Failed => ("✗", t!("failed"), Style::default().fg(Color::Red)),
                         CardState::Rejected => {
                             ("✗", t!("rejected"), Style::default().fg(Color::Red))
                         }
@@ -361,11 +584,16 @@ fn view_lines(
                         ),
                         _ => ("✓", t!("approved"), Style::default().fg(Color::Green)),
                     };
-                    buttons.push((out.len(), 0, width, CardAction::Expand(call_id.clone())));
-                    out.push(Line::from(Span::styled(
-                        format!("  {mark} {label} ({word})"),
-                        style,
-                    )));
+                    let summary = if let Some(command) = label.strip_prefix("run_command ") {
+                        let command = safe_chars(command).collect::<String>();
+                        format!("  {mark} {word} · {command}")
+                    } else {
+                        format!("  {mark} {label} ({word})")
+                    };
+                    for row in card_rows(&summary, width.max(1)) {
+                        buttons.push((out.len(), 0, width, CardAction::Expand(call_id.clone())));
+                        out.push(Line::from(Span::styled(row, style)));
+                    }
                     if expanded.contains(call_id) {
                         out.extend(call_details(chat, call_id, width));
                     }
@@ -377,14 +605,216 @@ fn view_lines(
                 } else {
                     ("· ", dim())
                 };
-                out.push(Line::from(Span::styled(format!("{mark}{text}"), style)));
+                for row in card_rows(&format!("{mark}{text}"), width.max(1)) {
+                    out.push(Line::from(Span::styled(row, style)));
+                }
             }
             ViewItem::Usage { text } => {
                 out.push(Line::from(Span::styled(format!("  {text}"), dim())));
             }
         }
     }
+    if let Some(batch) = &chat.run.batch {
+        batch_rows(chat, batch, host, width, &mut out, &mut buttons);
+    }
     (out, buttons)
+}
+
+fn batch_rows(
+    chat: &Chat,
+    batch: &crate::chat::FileBatch,
+    host: Option<&str>,
+    width: usize,
+    out: &mut Vec<Line<'static>>,
+    buttons: &mut Buttons,
+) {
+    use super::batch::Action;
+    let calls = &chat.run.calls;
+    let history = batch.history_preview.is_some();
+    let width = width.clamp(6, CARD_WIDTH);
+    let total = if history {
+        chat.changes.len()
+    } else {
+        calls.len()
+    };
+    let selected = batch.marked.len();
+    let rejected = total - selected;
+    let path = |i: usize| {
+        if history {
+            chat.changes[i].path.as_str()
+        } else {
+            calls[i].input["path"].as_str().unwrap_or_default()
+        }
+    };
+    let direction = |i: usize| {
+        let item = &chat.changes[i];
+        if item.versions.is_err() {
+            t!("Keep file")
+        } else if item.undone {
+            t!("Redo")
+        } else {
+            t!("Undo")
+        }
+    };
+    let summary = if history {
+        let redo = batch
+            .marked
+            .iter()
+            .filter(|&&i| chat.changes[i].undone)
+            .count();
+        let undo = selected - redo;
+        t!(
+            "Undo {undo} · Redo {redo} · Keep {rejected}",
+            undo,
+            redo,
+            rejected
+        )
+    } else {
+        t!("Apply {selected} · Reject {rejected}", selected, rejected)
+    };
+    if !batch.confirming {
+        let (preview, kind) = if let Some(preview) = &batch.history_preview {
+            (preview.as_slice(), direction(batch.cursor))
+        } else {
+            let current = &calls[batch.cursor];
+            let kind = if current.name == "edit_file" {
+                t!("Review edit")
+            } else {
+                t!("Review file write")
+            };
+            (chat.preview_lines(&current.id).unwrap_or_default(), kind)
+        };
+        let title = format!("{}  {}/{}", kind, batch.cursor + 1, total);
+        let place = host.map_or_else(|| t!("Local"), |host| format!("SSH · {host}"));
+        let target = format!("{place} · {}", path(batch.cursor));
+        out.extend(preview_rows(
+            "",
+            preview,
+            width,
+            Some((title, target)),
+            false,
+        ));
+        out.push(Line::from(Span::styled(
+            format!("╰{}╯", "─".repeat(width - 2)),
+            accent(),
+        )));
+    }
+    let heading = if batch.confirming {
+        t!("Confirm decisions")
+    } else if history {
+        t!("Local file changes")
+    } else {
+        t!("File review")
+    };
+    out.push(Line::from(Span::styled(heading, accent())));
+    if let Some(host) = host.filter(|_| batch.confirming) {
+        for row in card_rows(&format!("SSH · {host}"), width) {
+            out.push(Line::from(Span::styled(row, accent())));
+        }
+    }
+    let (start, end) = if batch.confirming {
+        (0, total)
+    } else {
+        let start = batch.cursor.saturating_sub(2).min(total.saturating_sub(5));
+        (start, total.min(start + 5))
+    };
+    for i in start..end {
+        let marked = batch.marked.contains(&i);
+        let focus = i == batch.cursor && !batch.confirming;
+        let style = if focus {
+            Style::default().fg(Color::Black).bg(Color::Cyan)
+        } else if marked {
+            Style::default().fg(Color::Green)
+        } else if history && (batch.confirming || chat.changes[i].versions.is_err()) {
+            dim()
+        } else if batch.confirming {
+            Style::default().fg(Color::Red)
+        } else {
+            Style::default()
+        };
+        let prefix = if history {
+            if batch.confirming {
+                if marked {
+                    direction(i)
+                } else {
+                    t!("Keep file")
+                }
+            } else if chat.changes[i].versions.is_err() {
+                format!(" −  {}", t!("Keep file"))
+            } else {
+                format!("{} {}", if marked { "[x]" } else { "[ ]" }, direction(i))
+            }
+        } else if batch.confirming {
+            if marked {
+                t!("Apply")
+            } else {
+                t!("Reject")
+            }
+        } else if marked {
+            "[x]".into()
+        } else {
+            "[ ]".into()
+        };
+        let mut rows = card_rows(&format!(" {prefix} {}", path(i)), width);
+        if !batch.confirming {
+            if rows.len() > 1 {
+                rows[0] = format!("{}…", cells::cut(&rows[0], width - 1));
+                rows.truncate(1);
+            }
+            let jump = CardAction::Batch(chat.id, Action::Focus(i));
+            let mark = CardAction::Batch(chat.id, Action::Toggle);
+            buttons.push((out.len(), 0, 4, if focus { mark } else { jump.clone() }));
+            buttons.push((out.len(), 4, width, jump));
+        }
+        out.extend(
+            rows.into_iter()
+                .map(|row| Line::from(Span::styled(row, style))),
+        );
+    }
+    out.push(Line::from(Span::styled(summary, accent())));
+    let mut button = |label: String, action: Action, color: Color| {
+        let text = cells::cut(&format!("[{label}]"), width);
+        buttons.push((
+            out.len(),
+            0,
+            cells::width(&text),
+            CardAction::Batch(chat.id, action),
+        ));
+        out.push(Line::from(Span::styled(
+            text,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        )));
+    };
+    if batch.confirming {
+        // The confirmation must never replace the review button under the pointer.
+        button(t!("Back"), Action::Back, Color::Cyan);
+        button(
+            t!("Confirm decisions"),
+            Action::Confirm,
+            if selected == 0 {
+                Color::Red
+            } else {
+                Color::Green
+            },
+        );
+    } else {
+        if !history || chat.changes[batch.cursor].versions.is_ok() {
+            button(t!("Full diff"), Action::Diff, Color::Cyan);
+            button(t!("Toggle file"), Action::Toggle, Color::Green);
+        }
+        if !history || selected > 0 {
+            button(t!("Review choices"), Action::Review, Color::Cyan);
+        }
+        button(
+            if history {
+                t!("Back")
+            } else {
+                t!("Individual cards")
+            },
+            Action::Back,
+            Color::Yellow,
+        );
+    }
 }
 
 /// The plain text of a line, as drawn.
@@ -482,6 +912,22 @@ struct Card {
     buttons: Vec<(usize, usize, usize, CardAction)>,
 }
 
+pub(super) fn safe_chars(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars()
+        .flat_map(|c| match c {
+            '\t' => [Some(' '); 4],
+            '\u{200b}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}' => [Some('\u{fffd}'), None, None, None],
+            c if c.is_control() => [Some('\u{fffd}'), None, None, None],
+            c => [Some(c), None, None, None],
+        })
+        .flatten()
+}
+
 /// `text` as it is to be approved, in rows of `width` cells: nothing is cut off at the side.
 /// Characters that take no room or turn the text's direction are shown as `U+FFFD`, since they
 /// could make it read as something else.
@@ -489,18 +935,7 @@ fn card_rows(text: &str, width: usize) -> Vec<String> {
     let mut rows = Vec::new();
     let mut row = String::new();
     let mut used = 0;
-    let shown = text.chars().flat_map(|c| match c {
-        '\t' => [Some(' '); 4],
-        '\u{200b}'
-        | '\u{200e}'
-        | '\u{200f}'
-        | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{2069}'
-        | '\u{feff}' => [Some('\u{fffd}'), None, None, None],
-        c if c.is_control() => [Some('\u{fffd}'), None, None, None],
-        c => [Some(c), None, None, None],
-    });
-    for c in shown.flatten() {
+    for c in safe_chars(text) {
         let w = c.width().unwrap_or(0);
         if used + w > width && !row.is_empty() {
             row.push_str(&" ".repeat(width.saturating_sub(used)));
@@ -515,32 +950,67 @@ fn card_rows(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-/// Draws the approval card of call `call_id`: the diff or command in `preview`, wrapped, and cut to
-/// [`CARD_LINES`] rows, then the buttons. Keys work on the same card.
-fn approval_card(label: &str, preview: &[String], width: usize, call_id: &str) -> Card {
-    let box_w = width.clamp(20, CARD_WIDTH);
+fn card_body(text: &str, style: Style, inner: usize) -> Line<'static> {
+    let border = Style::default().fg(Color::Cyan);
+    Line::from(vec![
+        Span::styled("│ ", border),
+        Span::styled(fit(text, inner), style),
+        Span::styled(" │", border),
+    ])
+}
+
+/// Shared path and wrapped diff for a single approval or a focused batch entry.
+fn preview_rows(
+    label: &str,
+    preview: &[String],
+    width: usize,
+    file: Option<(String, String)>,
+    single: bool,
+) -> Vec<Line<'static>> {
+    let box_w = width.clamp(6, CARD_WIDTH);
+    let label = file.as_ref().map_or(label, |(title, _)| title.as_str());
+    let desktop = robotou_core::graphics::cell_size().is_some();
     let inner = box_w - 4;
     let border = Style::default().fg(Color::Cyan);
-    let title = fit(&format!(" {label} "), box_w.saturating_sub(4));
+    let title = if desktop {
+        cells::cut(&format!(" {label} "), box_w - 4)
+    } else {
+        fit(&format!(" {label} "), box_w - 4)
+    };
     let fill = box_w.saturating_sub(cells::width(&title) + 3);
     let mut lines = vec![Line::from(Span::styled(
         format!("╭─{title}{}╮", "─".repeat(fill)),
         border,
     ))];
-    let body = |text: &str, style: Style| -> Line<'static> {
-        Line::from(vec![
-            Span::styled("│ ", border),
-            Span::styled(fit(text, inner), style),
-            Span::styled(" │", border),
-        ])
-    };
-    if preview.is_empty() {
-        lines.push(body("…", dim()));
+    if let Some((_, target)) = file {
+        for line in card_rows(&target, inner) {
+            lines.push(card_body(&line, accent(), inner));
+        }
+        let added = preview.iter().filter(|line| line.starts_with('+')).count();
+        let removed = preview.iter().filter(|line| line.starts_with('-')).count();
+        if added + removed > 0 {
+            let counts = format!("+{added}  −{removed}");
+            lines.push(card_body(
+                &counts,
+                Style::default().add_modifier(Modifier::BOLD),
+                inner,
+            ));
+        }
     }
-    let mut left = CARD_LINES;
+    if preview.is_empty() {
+        lines.push(card_body("…", dim(), inner));
+    }
+    let mut left = if single { usize::MAX } else { CARD_LINES };
     let mut more = 0;
     for line in preview {
         let style = match line.chars().next() {
+            _ if single => Style::default(),
+            Some('+') if desktop => Style::default()
+                .fg(Color::Rgb(120, 226, 165))
+                .bg(Color::Rgb(20, 50, 43)),
+            Some('-') if desktop => Style::default()
+                .fg(Color::Rgb(255, 147, 143))
+                .bg(Color::Rgb(60, 33, 42)),
             Some('+') => Style::default().fg(Color::Green),
             Some('-') => Style::default().fg(Color::Red),
             Some('@') => Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM),
@@ -558,15 +1028,62 @@ fn approval_card(label: &str, preview: &[String], width: usize, call_id: &str) -
         }
     }
     if more > 0 {
-        lines.push(body(&format!("(+{more} more lines)"), dim()));
+        lines.push(card_body(&t!("(+{more} more lines)", more), dim(), inner));
     }
-    let row = lines.len();
+    lines
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApprovalMode {
+    Regular,
+    Personal,
+    Ssh(bool),
+    Command(bool),
+}
+
+fn approval_card(
+    label: &str,
+    preview: &[String],
+    width: usize,
+    call_id: &str,
+    file: Option<(String, String)>,
+    mode: ApprovalMode,
+) -> Card {
+    let box_w = width.clamp(6, CARD_WIDTH);
+    let desktop = robotou_core::graphics::cell_size().is_some();
+    let inner = box_w - 4;
+    let border = Style::default().fg(Color::Cyan);
+    let command = matches!(mode, ApprovalMode::Command(_));
+    let title = if command {
+        t!("Command review")
+    } else {
+        label.to_owned()
+    };
+    let mut lines = preview_rows(
+        &title,
+        preview,
+        width,
+        file,
+        command || mode == ApprovalMode::Personal,
+    );
+    let finish_row = |mut spans: Vec<Span<'static>>, used: usize| {
+        spans.push(Span::raw(" ".repeat((box_w - 1).saturating_sub(used))));
+        spans.push(Span::styled("│", border));
+        Line::from(spans)
+    };
     let mut spans = vec![Span::styled("│ ", border)];
     let mut x = 2;
     let mut buttons = Vec::new();
     let options = [
         (
-            format!("[{}]", t!("Approve")),
+            format!(
+                "[{}]",
+                if command {
+                    t!("Run once")
+                } else {
+                    t!("Approve")
+                }
+            ),
             Color::Green,
             CardAction::Approve(call_id.to_string()),
         ),
@@ -581,9 +1098,24 @@ fn approval_card(label: &str, preview: &[String], width: usize, call_id: &str) -
             CardAction::ApproveAll(call_id.to_string()),
         ),
     ];
-    for (text, color, action) in options {
-        let len = Span::raw(text.as_str()).width();
-        buttons.push((row, x, x + len, action));
+    for (text, color, action) in options
+        .into_iter()
+        .take(if mode != ApprovalMode::Regular { 2 } else { 3 })
+        .skip(usize::from(matches!(
+            mode,
+            ApprovalMode::Command(false) | ApprovalMode::Ssh(false)
+        )))
+    {
+        let text = cells::cut(&text, inner);
+        let len = cells::width(&text);
+        if x > 2
+            && (x + len > box_w - 2 || (desktop && matches!(action, CardAction::ApproveAll(_))))
+        {
+            lines.push(finish_row(spans, x));
+            spans = vec![Span::styled("│ ", border)];
+            x = 2;
+        }
+        buttons.push((lines.len(), x, x + len, action));
         spans.push(Span::styled(
             text,
             Style::default().fg(color).add_modifier(Modifier::BOLD),
@@ -591,12 +1123,24 @@ fn approval_card(label: &str, preview: &[String], width: usize, call_id: &str) -
         spans.push(Span::raw(" "));
         x += len + 1;
     }
-    let hint = format!("  {}", t!("r: reason"));
-    let used = x + Span::raw(hint.as_str()).width();
-    spans.push(Span::styled(hint, dim()));
-    spans.push(Span::raw(" ".repeat((box_w - 1).saturating_sub(used))));
-    spans.push(Span::styled("│", border));
-    lines.push(Line::from(spans));
+    let hint = if mode == ApprovalMode::Command(true) {
+        format!("d · {}", t!("Command details"))
+    } else if mode != ApprovalMode::Regular {
+        t!("This action only")
+    } else if desktop {
+        t!("for this tool in this chat")
+    } else {
+        t!("r: reason")
+    };
+    if x + 2 + cells::width(&hint) < box_w {
+        spans.push(Span::styled(format!("  {hint}"), dim()));
+        lines.push(finish_row(spans, x + 2 + cells::width(&hint)));
+    } else {
+        lines.push(finish_row(spans, x));
+        for row in markdown::plain(&hint, inner, Span::raw("")) {
+            lines.push(card_body(&line_text(&row), dim(), inner));
+        }
+    }
     lines.push(Line::from(Span::styled(
         format!("╰{}╯", "─".repeat(box_w - 2)),
         border,
@@ -699,6 +1243,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn narrow_desktop_wraps_the_setup_instructions() {
+        let lines = desktop_welcome(26, Some("Set a key using `settings providers`"));
+        assert!(lines.iter().all(|line| line.width() <= 26));
+        let words = lines.iter().map(line_text).collect::<Vec<_>>().join(" ");
+        assert!(words.contains("@terminal"));
+        assert!(lines
+            .iter()
+            .any(|line| line_text(line).contains("`settings providers`")));
+    }
+
+    #[test]
     fn input_rows_wrap_lines_and_keep_newlines() {
         assert_eq!(input_rows("", 4), vec![(0, 0)]);
         assert_eq!(input_rows("abcdef\ngh", 4), vec![(0, 4), (4, 6), (7, 9)]);
@@ -716,9 +1271,33 @@ mod tests {
     }
 
     #[test]
+    fn narrow_notice_keeps_the_file_name_after_the_conflict_message() {
+        let mut chat = Chat::new("test".into(), "local".into(), "test".into(), None);
+        chat.view.push(ViewItem::Notice {
+            text: "文件或编辑器有变化 · 已跳过 · folder/long-name.txt".into(),
+            error: true,
+        });
+        let (lines, _) = view_lines(&chat, 22, 0, &BTreeSet::new(), None);
+        assert!(lines.len() > 1);
+        assert!(lines.iter().all(|line| line.width() <= 22));
+        let joined = lines.iter().map(line_text).collect::<String>();
+        assert!(
+            joined.trim_end().ends_with("folder/long-name.txt"),
+            "{joined:?}"
+        );
+    }
+
+    #[test]
     fn a_card_shows_long_lines_whole_and_hidden_characters() {
         let command = format!("echo hi{}; rm -rf x\u{202e}y 日本", " ".repeat(120));
-        let card = approval_card("run", std::slice::from_ref(&command), 60, "c1");
+        let card = approval_card(
+            "run",
+            std::slice::from_ref(&command),
+            60,
+            "c1",
+            None,
+            ApprovalMode::Regular,
+        );
         let text: Vec<String> = card
             .lines
             .iter()
@@ -730,16 +1309,61 @@ mod tests {
         for line in &card.lines {
             assert_eq!(width(line), width(&card.lines[0]), "{all}");
         }
-        let long = approval_card("run", &["x".repeat(56 * (CARD_LINES + 3))], 60, "c1");
+        let long = approval_card(
+            "run",
+            &["x".repeat(56 * (CARD_LINES + 3))],
+            60,
+            "c1",
+            None,
+            ApprovalMode::Regular,
+        );
         let note = &long.lines[CARD_LINES + 1];
         assert!(note.spans[1].content.contains("(+3 more lines)"));
+    }
+
+    #[test]
+    fn narrow_approval_keeps_the_action_hits_on_the_visible_rows() {
+        use robotou_core::i18n::{with_lang, Lang};
+        for lang in [Lang::En, Lang::ZhCn] {
+            with_lang(lang, || {
+                for width in [18, 22, 26, 32, 40] {
+                    let card = approval_card(
+                        "edit_file",
+                        &["-x".into(), "+y".into()],
+                        width,
+                        "call",
+                        Some(("Review".into(), "local · long/path/to/文档.txt".into())),
+                        ApprovalMode::Regular,
+                    );
+                    assert!(card.lines.iter().all(|line| line.width() == width));
+                    for ((y, x0, x1, _), label) in
+                        card.buttons
+                            .iter()
+                            .zip([t!("Approve"), t!("Reject"), t!("Approve all")])
+                    {
+                        let text = line_text(&card.lines[*y]);
+                        let button = format!("[{label}]");
+                        let prefix = text.split_once(&button).unwrap().0;
+                        assert_eq!(*x0, cells::width(prefix));
+                        assert_eq!(*x1, x0 + cells::width(&button));
+                    }
+                }
+            });
+        }
     }
 
     #[test]
     fn card_buttons_take_clicks_where_their_translated_labels_are_drawn() {
         use robotou_core::i18n::{with_lang, Lang};
         with_lang(Lang::ZhCn, || {
-            let card = approval_card("编辑文件", &["x".to_string()], 60, "c1");
+            let card = approval_card(
+                "编辑文件",
+                &["x".to_string()],
+                60,
+                "c1",
+                None,
+                ApprovalMode::Regular,
+            );
             let row = card.buttons[0].0;
             let text: String = card.lines[row]
                 .spans

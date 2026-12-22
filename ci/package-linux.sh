@@ -1,0 +1,19 @@
+#!/bin/sh
+# Shared by release builds and local offline installation tests.
+set -eu
+target=${1:?usage: package-linux.sh TARGET BINARY OUTPUT_DIRECTORY}
+binary=${2:?missing robotou executable}
+output=${3:?missing output directory}
+root=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
+case "$target" in
+    x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|x86_64-unknown-linux-musl|aarch64-unknown-linux-musl) ;;
+    *) echo "unsupported target: $target" >&2; exit 1 ;;
+esac
+name=robotou-$target
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$output" "$work/$name/assets/icon"
+cp "$binary" "$work/$name/robotou"
+cp "$root/README.md" "$root/README.zh-CN.md" "$work/$name/"
+cp "$root/assets/icon/robotou.png" "$work/$name/assets/icon/"
+tar czf "$output/$name.tar.gz" -C "$work" "$name"

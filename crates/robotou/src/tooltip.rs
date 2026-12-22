@@ -125,6 +125,15 @@ impl App {
         false
     }
 
+    fn with_shortcut(&self, text: String, command: &str) -> String {
+        let key = self.chord_of(command);
+        if key.is_empty() {
+            text
+        } else {
+            format!("{text}  ({key})")
+        }
+    }
+
     /// Rich multi-line tooltip for each status-bar item.
     fn status_tooltip(&self, item: StatusItem) -> Vec<String> {
         match item {
@@ -136,14 +145,11 @@ impl App {
                         dest = ws.destination,
                         root = ws.root
                     ));
-                    if let Some(status) = self.remote.status(Instant::now()) {
-                        lines.push(status);
-                    }
                 } else {
                     lines.push(t!("Workspace: {place}", place = self.ws.target.label()));
-                    if let Some(status) = self.remote.status(Instant::now()) {
-                        lines.push(status);
-                    }
+                }
+                if let Some(details) = self.remote.connection_details(Instant::now()) {
+                    lines.extend(details);
                 }
                 lines.push(tr("Click opens workspace menu").to_string());
                 lines
@@ -229,6 +235,26 @@ impl App {
                 lines.push(tr("Click opens language server menu").to_string());
                 lines
             }
+            StatusItem::Sync => {
+                let (label, command) = if self.sync_view.running {
+                    ("Sync history", "sync.history")
+                } else {
+                    ("Sync selected modules now", "sync.now")
+                };
+                vec![self.with_shortcut(tr(label).into(), command)]
+            }
+            StatusItem::SyncSetup => {
+                vec![self.with_shortcut(
+                    tr("Select modules in Settings → Automatic sync").into(),
+                    "sync.settings",
+                )]
+            }
+            StatusItem::SyncRetry => {
+                let mut lines =
+                    vec![self.with_shortcut(tr("Retry failed sync modules").into(), "sync.retry")];
+                lines.extend(self.sync_view.failed_modules().map(str::to_owned));
+                lines
+            }
             StatusItem::Jobs => {
                 let views = self.job_views();
                 let mut lines = vec![t!("Running jobs: {count}", count = views.len())];
@@ -238,6 +264,7 @@ impl App {
                 lines.push(tr("Click opens jobs menu").to_string());
                 lines
             }
+            StatusItem::Keys => vec![tr("Show all keys").into()],
             StatusItem::Metrics => self.metrics_tooltip_lines(),
         }
     }
@@ -245,14 +272,6 @@ impl App {
     /// The lines of the tooltip for what is at `at`, if it has one.
     pub(crate) fn tooltip_at(&self, at: (u16, u16)) -> Option<Vec<String>> {
         let (x, y) = at;
-        let with_key = |text: String, command: &str| {
-            let key = self.chord_of(command);
-            if key.is_empty() {
-                text
-            } else {
-                format!("{text}  ({key})")
-            }
-        };
         if let Some((_, item)) = self.status_targets.iter().find(|(r, _)| contains(*r, x, y)) {
             return Some(self.status_tooltip(*item));
         }
@@ -272,7 +291,7 @@ impl App {
                     command.push(' ');
                     command.push_str(arg);
                 }
-                let mut lines = vec![with_key(tr(&tool.tip).to_string(), &command)];
+                let mut lines = vec![self.with_shortcut(tr(&tool.tip).to_string(), &command)];
                 if !tool.enabled {
                     lines.push(tr("Not available now").to_string());
                 }
@@ -291,7 +310,7 @@ impl App {
                     tr("Click shows it, middle click closes it; drag it to move it").to_string(),
                 ]);
             }
-            Hit::StackClose(_) => with_key(tr("Close pane").to_string(), "pane.close"),
+            Hit::StackClose(_) => self.with_shortcut(tr("Close pane").to_string(), "pane.close"),
             Hit::DockToggle(name) => {
                 let command = format!("panel.toggle_{name}");
                 let command = match *name {
@@ -299,7 +318,7 @@ impl App {
                     _ => command,
                 };
                 let title = self.registry.get(&command)?.title.clone();
-                with_key(tr(&title).to_string(), &command)
+                self.with_shortcut(tr(&title).to_string(), &command)
             }
             Hit::Divider(_) => tr("Drag to resize; double click resets").to_string(),
             Hit::Pane(id) => {
@@ -329,6 +348,7 @@ impl App {
                     .find(|item| item.id.as_str() == launcher)?;
                 return Some(vec![tr(contribution.title).to_string()]);
             }
+            Hit::AddonActions => tr("Actions").to_string(),
             Hit::Backdrop => tr("Click closes the box").to_string(),
             Hit::MainMenu | Hit::Menu(_) => return None,
         };

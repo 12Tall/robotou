@@ -11,12 +11,15 @@ robotou-git = { path = "../robotou-git" }
 robotou-server = { path = "../robotou-server" }
 ratatui.workspace = true
 portable-pty.workspace = true
+serial2 = { version = "0.2.39", features = ["unix"] }
 vt100.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 base64 = "0.22"
+flate2.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 sha2.workspace = true
 getrandom = "0.2"
 

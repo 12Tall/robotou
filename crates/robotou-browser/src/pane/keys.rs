@@ -16,6 +16,7 @@ const HINT_KEYS: &[u8] = b"asdfghjkl";
 const MAX_DIGITS: usize = 7;
 
 pub(super) fn popup_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+    let key = robotou_core::suggest::form_key(key);
     if p.active_tab().dropdown.is_open() {
         let action = p.active_tab_mut().dropdown.choice_key(&key);
         p.accept_choice(action);
@@ -65,7 +66,7 @@ pub(super) fn popup_paste(p: &mut BrowserPane, text: &str) -> Handled {
 }
 
 pub(super) fn handle_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
-    page_key(p, key, ctx)
+    page_key(p, robotou_core::suggest::form_key(key), ctx)
 }
 
 fn insert_text(edit: &mut LineEdit, text: &str) {
@@ -261,6 +262,25 @@ fn page_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         p.focus_address();
         return Handled::Yes;
     }
+    if robotou_core::keymap::control(&key, 'c') {
+        p.copy_url(ctx);
+        return Handled::Yes;
+    }
+    if robotou_core::keymap::control(&key, 's') {
+        p.save_body(ctx);
+        return Handled::Yes;
+    }
+    let find = robotou_core::keymap::control(&key, 'f');
+    if find {
+        let tab = p.active_tab_mut();
+        tab.find = Some(Find {
+            query: LineEdit::default(),
+            editing: true,
+            matches: Vec::new(),
+            current: 0,
+        });
+        return Handled::Yes;
+    }
     if ctrl || alt {
         return Handled::No;
     }
@@ -295,8 +315,8 @@ fn page_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
                 None => ctx.notify(t!("no link [{n}] on this page", n)),
             }
         }
-        KeyCode::Up | KeyCode::Char('k') => p.scroll_by(-1),
-        KeyCode::Down | KeyCode::Char('j') => p.scroll_by(1),
+        KeyCode::Up => p.scroll_by(-1),
+        KeyCode::Down => p.scroll_by(1),
         KeyCode::PageUp => p.scroll_by(-page),
         KeyCode::PageDown => p.scroll_by(page),
         KeyCode::Char(' ') if p.selected_is_control() => {
@@ -304,9 +324,8 @@ fn page_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
                 p.activate(item, false, ctx);
             }
         }
-        KeyCode::Char(' ') => p.scroll_by(if shift { -page } else { page }),
-        KeyCode::Home | KeyCode::Char('g') => p.set_scroll(0),
-        KeyCode::End | KeyCode::Char('G') => {
+        KeyCode::Home => p.set_scroll(0),
+        KeyCode::End => {
             let end = p.max_scroll();
             p.set_scroll(end);
         }
@@ -315,8 +334,8 @@ fn page_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         }
         KeyCode::Left if p.selected_is(FieldKind::Select) => p.step_select(-1),
         KeyCode::Right if p.selected_is(FieldKind::Select) => p.step_select(1),
-        KeyCode::Left | KeyCode::Char('h') => p.hscroll_by(-1),
-        KeyCode::Right | KeyCode::Char('l') => p.hscroll_by(1),
+        KeyCode::Left => p.hscroll_by(-1),
+        KeyCode::Right => p.hscroll_by(1),
         KeyCode::Tab => p.cycle_selection(true),
         KeyCode::BackTab => p.cycle_selection(false),
         KeyCode::Enter => {
@@ -325,33 +344,12 @@ fn page_key(p: &mut BrowserPane, key: KeyEvent, ctx: &mut Ctx) -> Handled {
             }
         }
         KeyCode::Char('f') => p.start_hints(ctx),
-        KeyCode::Char('t') => {
-            let home = p.home_url();
-            p.open_tab(home, false);
-        }
-        KeyCode::Char('x') => {
-            let i = p.active;
-            p.close_tab(i);
-        }
-        KeyCode::Char('[') => p.step_tab(-1),
-        KeyCode::Char(']') => p.step_tab(1),
-        KeyCode::Char('b') | KeyCode::Backspace => p.go(-1, ctx),
+        KeyCode::Char('b') => p.go(-1, ctx),
         KeyCode::Char('B') => p.go(1, ctx),
-        KeyCode::Char('r') => p.reload(),
-        KeyCode::Char('y') => p.copy_url(ctx),
-        KeyCode::Char('s') => p.save_body(ctx),
-        KeyCode::Char('o') => p.focus_address(),
-        KeyCode::Char('/') => {
-            let tab = p.active_tab_mut();
-            tab.find = Some(Find {
-                query: LineEdit::default(),
-                editing: true,
-                matches: Vec::new(),
-                current: 0,
-            });
-        }
-        KeyCode::Char('n') => find_step(p, 1),
-        KeyCode::Char('N') => find_step(p, -1),
+        KeyCode::F(5) => p.reload(),
+
+        KeyCode::F(3) if !shift => find_step(p, 1),
+        KeyCode::F(3) if shift => find_step(p, -1),
         KeyCode::Esc if p.active_tab().find.is_some() => p.active_tab_mut().find = None,
         _ => return Handled::No,
     }

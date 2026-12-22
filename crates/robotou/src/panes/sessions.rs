@@ -37,6 +37,12 @@ enum Item {
     Attached(AttachedRow),
 }
 
+fn device(row: &AttachedRow) -> bool {
+    row.restart
+        .as_deref()
+        .is_some_and(|id| id.starts_with("device\t"))
+}
+
 impl Item {
     /// What stays the same while the row changes, to keep the highlight on it.
     fn key(&self) -> String {
@@ -58,6 +64,7 @@ impl Item {
 /// What `x` asked to end, waiting for `y`.
 #[derive(Debug, Clone)]
 enum Confirm {
+    Device(String),
     Session(SessionRow),
     Job(JobRow),
     Many {
@@ -174,7 +181,14 @@ impl SessionsPane {
             .rows
             .iter()
             .filter(|r| r.place == place)
-            .filter(|r| self.passes(&[&r.session.name, &r.session.command, &r.session.dir]))
+            .filter(|r| {
+                self.passes(&[
+                    &r.session.name,
+                    &r.session.display_name,
+                    &r.session.command,
+                    &r.session.dir,
+                ])
+            })
             .collect()
     }
 
@@ -243,6 +257,13 @@ impl SessionsPane {
 
     fn selected(&self) -> Option<Item> {
         self.items().get(self.cursor.selected).cloned()
+    }
+
+    pub(crate) fn selected_terminal(&self) -> Option<SessionRow> {
+        match self.selected()? {
+            Item::Session(row) => Some(row),
+            _ => None,
+        }
     }
 
     fn markable_keys(&self) -> Vec<String> {
@@ -382,6 +403,8 @@ impl SessionsPane {
     fn answer(&mut self, confirm: Confirm, key: &KeyEvent, ctx: &mut Ctx) {
         let yes = key.code == KeyCode::Char('y') && key.modifiers == KeyModifiers::NONE;
         match (confirm, yes) {
+            (Confirm::Device(name), true) => ctx.run("sessions.device_close", vec![name]),
+            (Confirm::Device(_), false) => (),
             (Confirm::Session(row), true) => ctx.run(
                 "sessions.end",
                 vec![row.place.word().into(), row.session.name.clone()],
@@ -458,6 +481,11 @@ fn confirm_lines(confirm: &Confirm, lines: &mut Vec<Line<'static>>) {
         .fg(Color::Yellow)
         .add_modifier(Modifier::BOLD);
     let (question, name, detail) = match confirm {
+        Confirm::Device(name) => (
+            tr("End this session? y ends it, other keys keep it").to_string(),
+            name.clone(),
+            t!("Device terminal"),
+        ),
         Confirm::Session(row) => {
             let detail = if row.session.dir.is_empty() {
                 t!("running {command}", command = row.session.command)
@@ -518,8 +546,8 @@ fn mark_line(mut line: Line<'static>, marked: bool) -> Line<'static> {
 }
 
 /// One session, the short facts first so a narrow tab still shows them: a dot (green: shown
-/// here; yellow: only in another terminal; grey: in none), who shows it, how long it has been
-/// idle, the program in front, then its name and folder.
+/// here; yellow: only in another terminal; grey: in none), optional shared name,
+/// who shows it, idle time, foreground program, stable name and folder.
 fn session_line(row: &SessionRow, width: usize) -> Line<'static> {
     let dim = Style::default().fg(Color::DarkGray);
     let (dot, color) = match (&row.shown_here, row.elsewhere()) {
@@ -544,6 +572,15 @@ fn session_line(row: &SessionRow, width: usize) -> Line<'static> {
         Span::raw(format!("{}  ", pad(&row.session.name, width))),
         Span::styled(row.session.dir.clone(), dim),
     ];
+    if !row.session.display_name.is_empty() {
+        spans.insert(
+            1,
+            Span::styled(
+                format!("{}  ", row.session.display_name),
+                Style::default().fg(Color::Green),
+            ),
+        );
+    }
     if row.old {
         spans.push(Span::styled(
             format!("  {}", tr("old name: nothing reattaches it")),
@@ -729,9 +766,14 @@ impl Pane for SessionsPane {
         if self.cursor.handle_key(&key, count) {
             return Handled::Yes;
         }
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        if robotou_core::keymap::control(&key, 'c') {
+            return self.on_job('c', ctx);
+        }
+        let find = robotou_core::keymap::control(&key, 'f');
+        if !find
+            && key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
             return Handled::No;
         }
@@ -742,6 +784,7 @@ impl Pane for SessionsPane {
                     vec![row.place.word().into(), row.session.name],
                 ),
                 Some(Item::Job(job)) => ctx.run("sessions.job_show", vec![job.id]),
+                Some(Item::Attached(row)) if device(&row)=>ctx.run("sessions.device_show",vec![row.what]),
                 Some(Item::Attached(row)) => {
                     ctx.notify(t!("{kind}: {state}", kind = row.kind, state = row.state))
                 }
@@ -753,7 +796,7 @@ impl Pane for SessionsPane {
                 }
                 self.cursor.selected = (self.cursor.selected + 1).min(count.saturating_sub(1));
             }
-            KeyCode::Char('x') | KeyCode::Delete if !self.marks.is_empty() => {
+            KeyCode::Char('x') if !self.marks.is_empty() => {
                 let items = self.marked_items();
                 let keys = self.marked_keys();
                 self.confirm = Some(Confirm::Many {
@@ -762,18 +805,19 @@ impl Pane for SessionsPane {
                     items,
                 });
             }
-            KeyCode::Char('x') | KeyCode::Delete => match self.selected() {
+            KeyCode::Char('x') => match self.selected() {
                 Some(Item::Session(row)) => self.confirm = Some(Confirm::Session(row)),
                 Some(Item::Job(job)) if job.running => self.confirm = Some(Confirm::Job(job)),
                 Some(Item::Job(job)) => {
                     ctx.notify(t!("{name} has ended: f forgets it", name = job.name))
                 }
+                Some(Item::Attached(row)) if device(&row)=>self.confirm=Some(Confirm::Device(row.what)),
                 Some(Item::Attached(_)) => ctx.notify(tr(
                     "it ends with the connection; R restarts a language server, and each has its own command (lsp, debug, ports)",
                 )),
                 None => {}
             },
-            KeyCode::Char('/') => {
+            _ if find => {
                 self.filtering = true;
                 self.cursor.selected = 0;
             }
@@ -804,17 +848,19 @@ impl Pane for SessionsPane {
                     "R restarts a language server: choose one under Attached",
                 )),
             },
-            KeyCode::Char('n') => match self.selected() {
+            KeyCode::F(2) if key.kind == ratatui::crossterm::event::KeyEventKind::Press => match self.selected() {
+                Some(Item::Session(_)) => ctx.run("sessions.label_prompt", vec![]),
                 Some(Item::Job(job)) => ctx.run(
                     "cmdline.prefill",
                     vec!["sessions rename".into(), job.id, String::new()],
                 ),
                 _ => ctx.notify(tr("that is for a job: choose one under Jobs on the host")),
             },
-            KeyCode::Char(c @ ('i' | 'a' | 'c' | 'f')) => return self.on_job(c, ctx),
+            KeyCode::Char(c @ ('i' | 'a' | 'f')) => return self.on_job(c, ctx),
             KeyCode::Char('F') => ctx.run("sessions.job_forget", vec!["--finished".into()]),
+            KeyCode::Char('n') => ctx.run("sessions.devices", Vec::new()),
             KeyCode::Char('o') => ctx.run("sessions.others", Vec::new()),
-            KeyCode::Char('r') => ctx.run("sessions.refresh", Vec::new()),
+            KeyCode::F(5) => ctx.run("sessions.refresh", Vec::new()),
             _ => return Handled::No,
         }
         Handled::Yes
@@ -833,10 +879,11 @@ impl Pane for SessionsPane {
                     menu.push(menu_item("f", "forget", "list.key_f"));
                 }
                 menu.push(menu_item("a", "run again", "list.key_a"));
-                menu.push(menu_item("n", "rename…", "list.key_n"));
-                menu.push(menu_item("c", "copy command", "list.key_c"));
+                menu.push(menu_item("F2", "rename…", "list.key_n"));
+                menu.push(menu_item("Ctrl+C", "copy command", "list.key_c"));
             }
             Some(Item::Session(_)) => {
+                menu.push(menu_item("F2", "Rename shared terminal…", "list.key_n"));
                 menu.push(menu_item("i", "interrupt (Ctrl+C)", "list.key_i"));
                 menu.push(menu_item("d", "detach other terminals", "list.key_d"));
             }
@@ -844,11 +891,11 @@ impl Pane for SessionsPane {
                 if row.restart.is_some() {
                     menu.push(menu_item("R", "restart", "list.key_R"));
                 }
-                menu.push(menu_item("c", "copy", "list.key_c"));
+                menu.push(menu_item("Ctrl+C", "copy", "list.key_c"));
             }
             None => {}
         }
-        menu.push(menu_item("/", "filter…", "list.key_/"));
+        menu.push(menu_item("Ctrl+F", "filter…", "list.key_/"));
         menu.push(menu_item("s", "sort jobs", "list.key_s"));
         menu.push(menu_item(
             "F",
@@ -856,12 +903,22 @@ impl Pane for SessionsPane {
             "list.key_F",
         ));
         menu.push(menu_item("w", "other workspaces' jobs", "list.key_o"));
-        menu.push(menu_item("r", "refresh", "sessions.refresh"));
+        menu.push(menu_item("n", "Telnet / Serial", "sessions.devices"));
+        menu.push(menu_item("F5", "refresh", "sessions.refresh"));
         menu
     }
 
     fn run_command(&mut self, id: &str, _args: &[String], ctx: &mut Ctx) -> bool {
+        if matches!(id, "list.key_/" | "list.key_c") {
+            let letter = if id == "list.key_/" { 'f' } else { 'c' };
+            self.handle_key(
+                KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL),
+                ctx,
+            );
+            return true;
+        }
         let key = match id {
+            "list.key_n" => KeyCode::F(2),
             OPEN => KeyCode::Enter,
             "list.end" => KeyCode::Char('x'),
             _ => match id.strip_prefix("list.key_").and_then(|k| k.chars().next()) {
@@ -950,6 +1007,11 @@ impl Pane for SessionsPane {
                         .iter()
                         .flatten()
                         .any(|j| j.id == job.id && j.running),
+                    Some(Confirm::Device(name)) => self
+                        .view
+                        .attached
+                        .iter()
+                        .any(|row| device(row) && &row.what == name),
                     Some(Confirm::Many { .. }) => true,
                     None => true,
                 };
@@ -990,22 +1052,31 @@ impl Pane for SessionsPane {
             (None, Some(Item::Session(_))) => &[
                 ("Space", "mark"),
                 ("Enter", "show"),
+                ("F2", "shared name"),
                 ("x", "end…"),
                 ("i", "interrupt"),
                 ("d", "detach others"),
-                ("/", "filter"),
-                ("r", "refresh"),
+                ("Ctrl+F", "filter"),
+                ("F5", "refresh"),
             ],
-            (None, Some(Item::Attached(_))) => &[("R", "restart"), ("c", "copy"), ("/", "filter")],
+            (None, Some(Item::Attached(row))) if device(&row) => &[
+                ("Enter", "show"),
+                ("R", "Reconnect"),
+                ("x", "Close terminal"),
+                ("F5", "refresh"),
+            ],
+            (None, Some(Item::Attached(_))) => {
+                &[("R", "restart"), ("Ctrl+C", "copy"), ("Ctrl+F", "filter")]
+            }
             (None, Some(Item::Job(job))) if job.running => &[
                 ("Space", "mark"),
                 ("Enter", "output"),
                 ("x", "end…"),
                 ("i", "interrupt"),
                 ("a", "run again"),
-                ("n", "rename"),
+                ("F2", "rename"),
                 ("s", "sort"),
-                ("/", "filter"),
+                ("Ctrl+F", "filter"),
                 ("o", "all workspaces"),
             ],
             (None, Some(Item::Job(_))) => &[
@@ -1014,18 +1085,20 @@ impl Pane for SessionsPane {
                 ("a", "run again"),
                 ("f", "forget"),
                 ("F", "forget finished"),
-                ("n", "rename"),
+                ("F2", "rename"),
                 ("s", "sort"),
-                ("/", "filter"),
+                ("Ctrl+F", "filter"),
             ],
             _ => &[
                 ("Enter", "show"),
                 ("x", "end…"),
-                ("r", "refresh"),
+                ("F5", "refresh"),
                 ("↑↓", "move"),
             ],
         };
         keys.iter()
+            .copied()
+            .chain(self.confirm.is_none().then_some(("n", "Telnet / Serial")))
             .map(|(key, label)| (key.to_string(), label.to_string()))
             .collect()
     }
@@ -1042,6 +1115,7 @@ mod tests {
             place,
             session: KeptSession {
                 name: name.into(),
+                display_name: String::new(),
                 clients,
                 activity: 0,
                 command: "bash".into(),
@@ -1080,6 +1154,27 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn sessions_show_and_filter_the_label_but_keep_the_original_key() {
+        let mut pane = pane();
+        let mut item = row(SessionPlace::Local, "stable", false, 0);
+        item.session.display_name = "构建 Kit".into();
+        pane.view = Arc::new(SessionsView {
+            rows: vec![item],
+            local_heading: "Local".into(),
+            ..Default::default()
+        });
+        pane.filter = "kit".into();
+        let (lines, at) = pane.lines();
+        assert_eq!(at.len(), 1);
+        let text = lines[at[0]].to_string();
+        assert!(text.trim_start().starts_with("○ 构建 Kit") && text.contains("stable"));
+        assert_eq!(
+            Item::Session(pane.view.rows[0].clone()).key(),
+            "s local stable"
+        );
     }
 
     #[test]
@@ -1180,6 +1275,47 @@ mod tests {
         assert_eq!(pane.cursor.selected, 0);
     }
 
+    #[test]
+    fn device_rows_show_reconnect_and_confirm_close_without_running_job_commands() {
+        let mut pane = SessionsPane::with_clipboard(Clipboard::internal_only());
+        let name = "Serial · Console".to_owned();
+        let id = format!("device\t{name}");
+        let view = SessionsView {
+            attached: vec![AttachedRow {
+                kind: "Device terminal".into(),
+                what: name.clone(),
+                state: "disconnected".into(),
+                restart: Some(id.clone()),
+            }],
+            ..SessionsView::default()
+        };
+        let mut ctx = Ctx::new();
+        pane.handle_event(&PaneEvent::Sessions(Arc::new(view)), &mut ctx);
+        for code in [
+            KeyCode::Char('n'),
+            KeyCode::Enter,
+            KeyCode::Char('R'),
+            KeyCode::Char('x'),
+            KeyCode::Char('n'),
+        ] {
+            pane.handle_key(key(code), &mut ctx);
+        }
+        assert_eq!(
+            runs(&mut ctx),
+            [
+                ("sessions.devices".into(), vec![]),
+                ("sessions.device_show".into(), vec![name.clone()]),
+                ("sessions.restart".into(), vec![id])
+            ]
+        );
+        pane.handle_key(key(KeyCode::Char('x')), &mut ctx);
+        pane.handle_key(key(KeyCode::Char('y')), &mut ctx);
+        assert_eq!(
+            runs(&mut ctx),
+            [("sessions.device_close".into(), vec![name])]
+        );
+    }
+
     fn job(id: &str, running: bool) -> JobRow {
         JobRow {
             id: id.into(),
@@ -1253,7 +1389,10 @@ mod tests {
             ]
         );
         // Its command is copied.
-        pane.handle_key(key(KeyCode::Char('c')), &mut ctx);
+        pane.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut ctx,
+        );
         assert_eq!(pane.clipboard.get().as_deref(), Some("make j1"));
     }
 
@@ -1409,10 +1548,7 @@ mod tests {
             .merge_toml("[[bind]]\nkey='ctrl+y'\ncommand='palette.open'")
             .unwrap();
 
-        app.handle_key(KeyEvent::new(
-            KeyCode::Char('a'),
-            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-        ));
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT));
         assert!(matches!(app.mode, crate::modes::Mode::Palette(_)));
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
@@ -1473,10 +1609,13 @@ mod tests {
     }
 
     #[test]
-    fn typing_after_a_slash_filters_every_group_and_esc_clears_it() {
+    fn typing_after_ctrl_f_filters_every_group_and_esc_clears_it() {
         let mut pane = with_jobs();
         let mut ctx = Ctx::new();
-        pane.handle_key(key(KeyCode::Char('/')), &mut ctx);
+        pane.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            &mut ctx,
+        );
         for c in "J2".chars() {
             pane.handle_key(key(KeyCode::Char(c)), &mut ctx);
         }
@@ -1530,7 +1669,7 @@ mod tests {
         pane.handle_key(key(KeyCode::Char('i')), &mut ctx);
         pane.handle_key(key(KeyCode::Char('d')), &mut ctx);
         pane.cursor.selected = 2;
-        pane.handle_key(key(KeyCode::Char('n')), &mut ctx);
+        pane.handle_key(key(KeyCode::F(2)), &mut ctx);
         pane.cursor.selected = 4;
         pane.handle_key(key(KeyCode::Char('R')), &mut ctx);
         let session = || vec!["local".to_string(), "robotou-12345678-1".to_string()];

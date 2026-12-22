@@ -45,7 +45,7 @@ impl Source {
     }
 }
 
-fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+pub(super) fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let meta = std::fs::metadata(path)?;
     if meta.len() > limit {
         return Err(io::Error::new(
@@ -53,7 +53,15 @@ fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
             format!("{} is over the {} MiB limit", path.display(), limit >> 20),
         ));
     }
-    std::fs::read(path)
+    use std::io::Read;
+    let mut data = Vec::new();
+    std::fs::File::open(path)?
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut data)?;
+    if data.len() as u64 > limit {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    Ok(data)
 }
 
 impl crate::app::App {
@@ -66,7 +74,7 @@ impl crate::app::App {
         }
     }
 
-    fn preview_path(&self, args: &[String]) -> Result<PathBuf, String> {
+    pub(super) fn preview_path(&self, args: &[String]) -> Result<PathBuf, String> {
         if !args.is_empty() {
             let path = PathBuf::from(args.join(" "));
             return Ok(if path.is_absolute() {

@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Robotou · 项目会话体验草案</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#163a38;background:#f3f5f1;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1170px;margin:auto;padding:32px 4vw}
+header,.bar,.tabs,footer,.row,nav,.title,.bottom{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,.row,.bottom{justify-content:space-between}
+b.brand{letter-spacing:2px;font-size:14px}
+small,.muted{color:#53706e}
+.tag{padding:3px 10px;border:1px solid #c6d3cc;border-radius:12px;font-size:12px}
+h1{font-size:clamp(25px,4vw,38px);letter-spacing:-1px;margin:25px 0 3px}
+p{margin:6px 0 18px}
+button,input{font:inherit;color:inherit}
+button{cursor:pointer;background:none;border:1px solid transparent;border-radius:6px;padding:6px 11px}
+button:hover{background:#dce6e0}button:focus-visible,input:focus{outline:3px solid #eba740;outline-offset:1px}
+nav{margin:18px 0 13px}nav button{background:white;border-color:#c5d4cb;font-size:14px}
+nav button.primary{background:#145b53;color:white}nav button.primary:hover{background:#0c4941}
+#stage{container-type:inline-size;max-width:100%;margin:auto}
+#stage.narrow{max-width:515px}
+.screen{overflow:hidden;position:relative;background:#101d27;color:#c0ced9;font:14px/1.6 ui-monospace,Consolas,monospace;border-radius:11px;box-shadow:0 12px 30px #18382d20;border:1px solid #233b4c}
+.title{background:#233644;padding:8px 15px;color:#c5d1db;font-size:12px}
+.lights{display:inline-block;background:#82c9bc;border-radius:50%;width:9px;height:9px;margin:0 30px 0 4px;box-shadow:14px 0 #e6be74,28px 0 #889aa8}
+.bar{padding:4px 10px;gap:16px;color:#8298a8;font-weight:bold;flex-wrap:nowrap}
+.screen button{padding:3px 9px;color:#dfecf4;border-radius:4px;white-space:nowrap}
+.screen button:hover{background:#324858}
+.screen button.accent,.screen button[aria-expanded=true]{color:#09252b;background:#6ad5c6}
+.tabs{background:#192c3b;gap:4px;padding:6px 10px}
+.tabs button{padding:4px 10px;color:#a7bdcc}
+.tabs button.active{background:#385963;color:#d6fff9;border-bottom:2px solid #7be1ce}
+#menu{position:absolute;top:76px;right:12px;z-index:2;background:#1c313f;padding:11px;border:1px solid #65928f;border-radius:6px;box-shadow:0 14px 24px #0006;width:min(360px,94%)}
+#menu button{display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;gap:7px}
+#menu button span{overflow:hidden;text-overflow:ellipsis}
+#menu small,.screen small{color:#99b4c4}
+#menu input{background:#0d1c27;padding:4px 8px;width:100%;border:1px solid #4c7584;border-radius:4px;margin:1px 0 7px}
+hr{border:0;border-top:1px solid #3a566a;margin:8px 0}
+.workspace{display:grid;grid-template-columns:22% 1fr;min-height:325px}
+aside{border-right:1px solid #284354;background:#14232f;padding:17px;overflow:hidden}
+.code{padding:18px;min-width:0;overflow:hidden}
+pre{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.8}
+.green{color:#80dcc9}.gold{color:#edc67e}.dim{color:#89a7b7}.purple{color:#bea1f6}
+.bottom{background:#223b4b;padding:7px 13px;font-size:13px}
+#pop{margin-top:14px;border-color:#a87a3c}
+#pop .title{justify-content:space-between}
+#pop .code{padding:10px 16px}
+#pop .accent{background:#edc67e}
+#feedback{padding:14px 0;min-height:55px;font-weight:600}
+footer{border-top:1px solid #c5d4cb;gap:25px;padding-top:14px;font-size:13px}
+footer strong{margin-right:5px}
+[hidden]{display:none!important}
+@container(max-width:740px){.wide{display:none}#menu{left:3%;right:auto}.workspace{grid-template-columns:1fr}aside{display:none}.code{font-size:13px;padding:12px}.bar{gap:6px}.tabs{gap:2px}.tabs button{padding:4px 5px}#pop .title{gap:6px}}
+@media(max-width:550px){main{padding:18px 12px}nav{gap:6px}nav button{font-size:13px;padding:5px 8px}footer{gap:7px}}
+</style>
+<main>
+<header><b class="brand">ROBOTOU</b><span class="tag">UX 草案 · 示例数据</span></header>
+<h1>一个主窗口，随时切换项目</h1>
+<p class="muted">先点项目标签，再打开「会话」。试试把后端移到独立窗口，然后收回，看看任务和未保存标记的变化。</p>
+<nav><button class="primary" id="launch">模拟再次启动 · 后端</button><button id="move">弹出当前项目 ↗</button><button id="width">窄窗口</button><button id="reset">重置演示</button></nav>
+<div id="stage">
+<section class="screen">
+<div class="title"><i class="lights"></i><span id="title"></span></div>
+<div class="bar"><span class="wide">文件　编辑　视图　转到　运行　帮助</span><button id="trigger" style="margin-left:auto" class="accent" aria-expanded="false" aria-controls="menu">会话 ▾</button><small class="wide">Alt+I</small><span class="dim">⚙ 设置</span></div>
+<div class="tabs" id="tabs"></div>
+<div class="workspace"><aside id="tree"></aside><div class="code" id="editor"></div></div>
+<div class="bottom"><span id="state" class="green"></span><span>Alt+O 切换项目　 Alt+2 终端</span></div>
+<section id="menu" hidden aria-label="会话菜单">
+<input id="filter" placeholder="搜索项目或主机…" aria-label="搜索项目或主机" autocomplete="off">
+<div id="choices"></div>
+<hr>
+<button id="toggle">在独立窗口中显示 <small>↗</small></button>
+<button id="terminal">当前项目的终端 <small>Alt+2</small></button>
+<button id="dismiss">返回 <small>Esc</small></button>
+</section>
+</section>
+<section class="screen" id="pop" hidden><div class="title"><span id="ptitle"></span><div><button id="back" class="accent">收回主窗口</button> <button id="close" aria-label="关闭独立窗口">✕</button></div></div><div class="code" id="pbody"></div></section>
+</div>
+<div id="feedback" aria-live="polite">主窗口内有 3 个项目。星号表示未保存，圆点表示任务正在运行。</div>
+<footer><span><strong>Alt+O</strong>查找项目</span><span><strong>Alt+Shift+PgUp / PgDn</strong>切换</span><span><strong>Alt+W</strong>保留原关闭标签行为</span></footer>
+<p><small>本页仅演示交互。独立窗口在下方模拟，不会启动程序、访问文件、连接网络或改变配置。</small></p>
+</main>
+<script>
+const $=id=>document.getElementById(id)
+const projects=[
+ {name:"商城",flag:" *",path:"~/work/store",file:"Cart.tsx",tree:"src / cart",body:'<span class="purple">export function</span> <span class="green">Cart</span>() {\n    <span class="purple">return</span> &lt;Panel title=<span class="gold">"购物车"</span>&gt;\n        &lt;OrderList /&gt;\n    &lt;/Panel&gt;\n}',status:"未保存 · 光标 4:8",shell:"npm run dev    ·    本地服务运行中"},
+ {name:"后端",flag:" ●",path:"dev@box:/srv/api",file:"main.rs",tree:"src / api",body:'<span class="purple">async fn</span> <span class="green">main</span>() {\n    <span class="purple">let</span> api = Router::new();\n    api.serve().await\n}',status:"SSH 已连接 · 1 个任务",shell:"cargo test    ·    正在运行  #24"},
+ {name:"文档",flag:"",path:"~/work/docs",file:"guide.md",tree:"docs",body:'<span class="green"># 快速开始</span>\n\n选择项目，打开当前工作区。\n\n<span class="gold">## 切换项目</span>\n工作区会保留上次编辑位置。',status:"已保存",shell:"等待输入"}
+]
+let active=0,external=-1,last=1
+const say=s=>$('feedback').textContent=s
+function hide(){ $('menu').hidden=true;$('trigger').setAttribute('aria-expanded','false') }
+function select(i){hide();if(external===i){$('back').focus();say('项目已弹出，定位到原窗口，不再创建副本。');return}
+ if(i!==active){last=active;active=i}render();say('已切换到「'+projects[i].name+'」。其他项目保留草稿、终端和任务。')}
+function addRow(target,i){
+ const p=projects[i],b=document.createElement('button');b.onclick=()=>select(i)
+ b.className=i===active?'active':''; b.title=p.path
+ b.innerHTML='<span>'+(i===external?'↗ ':'')+p.name+p.flag+'</span>'+(target==='choices'?'<small>'+p.path+'</small>':'')
+ $(target).append(b)
+}
+function filter(){const q=$('filter').value.toLowerCase();$('choices').replaceChildren()
+ projects.forEach((p,i)=>{if((p.name+p.path).toLowerCase().includes(q))addRow('choices',i)})
+ if(!$('choices').children.length)$('choices').textContent='未找到项目，请修改搜索词'}
+function code(p){return '<span class="green">'+p.file+p.flag+'</span><pre>'+p.body+'</pre><hr><span class="dim">终端　</span><span class="gold">'+p.shell+'</span>'}
+function render(){
+ const p=projects[active];$('tabs').replaceChildren();projects.forEach((_,i)=>addRow('tabs',i));$('title').textContent='robotou  /  '+p.path
+ $('tree').innerHTML='<span class="green">'+p.name+'</span><pre>▾ '+p.tree+'\n  '+p.file+p.flag+'\n  README.md</pre>'
+ $('editor').innerHTML=code(p);$('state').textContent=p.status
+ $('pop').hidden=external<0
+ if(external>=0){let x=projects[external];$('ptitle').textContent='↗ '+x.name+' · '+x.status;$('pbody').innerHTML=code(x)}
+ $('move').textContent=external<0?'弹出当前项目 ↗':'收回「'+projects[external].name+'」'
+ $('toggle').textContent=external<0?'在独立窗口中显示 ↗':'收回「'+projects[external].name+'」';filter()
+}
+function show(){if(!$('menu').hidden){hide();return}$('menu').hidden=false;$('trigger').setAttribute('aria-expanded','true');$('filter').value='';filter();$('filter').focus()}
+function collect(keep){const prev=external;external=-1;hide();if(!keep){last=active;active=prev}render();$('tabs').children[active].focus();say('项目已回到主窗口，未结束终端或后台任务。')}
+function move(){hide();if(external>=0){collect(false);return} external=active;active=last;render();$('back').focus();say('独立窗口已接管「'+projects[external].name+'」。主窗口回到上一项目。')}
+$('trigger').onclick=show;$('filter').oninput=filter;$('dismiss').onclick=()=>{hide();$('trigger').focus()}
+$('toggle').onclick=$('move').onclick=move;$('back').onclick=()=>collect(false);$('close').onclick=()=>collect(true)
+$('terminal').onclick=()=>{hide();say(projects[active].name+' · '+projects[active].shell)}
+$('launch').onclick=()=>{select(1);say('启动请求已转到现有的「后端」，仍然只有 3 个项目。')}
+$('width').onclick=()=>{$('width').textContent=$('stage').classList.toggle('narrow')?'恢复宽窗':'窄窗口'}
+$('reset').onclick=()=>{active=0;last=1;external=-1;hide();render();say('已重置示例。')}
+document.addEventListener('keydown',e=>{
+ if(e.altKey&&['o','i'].includes(e.key.toLowerCase())){e.preventDefault();show();return}
+ if(!$('menu').hidden){
+  const list=[...$('menu').querySelectorAll('input,button')]
+  if(e.key==='Escape')$('dismiss').click()
+  if(e.key==='Enter'&&e.target===$('filter')){$('choices').querySelector('button')?.click()}
+  if(['ArrowDown','ArrowUp'].includes(e.key)){e.preventDefault();list[(list.indexOf(e.target)+(e.key==='ArrowDown'?1:-1)+list.length)%list.length].focus()}
+ }else if(e.altKey&&e.shiftKey&&['PageDown','PageUp'].includes(e.key)){e.preventDefault();let i=active;do{i=(i+(e.key==='PageDown'?1:2))%3}while(i===external);select(i)}
+})
+render()
+</script></html>

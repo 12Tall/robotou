@@ -464,10 +464,10 @@ fn the_agent_gets_the_tools_of_enabled_plugins_and_mcp_servers() {
     assert!(ok && text == "sum 5.5", "{text}");
     let (ok, text) = tool_call(&mut app, "mcp__calc__fail", json!({}));
     assert!(!ok && text == "it failed", "{text}");
-    assert!(
-        app.agent_preview("mcp__calc__add", &json!({"a": 1, "b": 2}))[0]
-            .contains("add of MCP server calc"),
-    );
+    assert!(app
+        .agent_preview("mcp__calc__add", &json!({"a": 1, "b": 2}))
+        .0[0]
+        .contains("add of MCP server calc"),);
 
     // A plugin's tools only once it is enabled; it is started for them.
     assert!(!tool_names().contains(&"plugin__tooly__echo".to_string()));

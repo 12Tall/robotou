@@ -113,12 +113,17 @@ fn render_modal(
     let ModalArea { outer, inner } = modal_area(screen, app.hint_row());
     hits.push(body, Hit::Backdrop);
     frame.render_widget(Clear, outer);
-    let title = format!(
+    let mut title = format!(
         " {} {} · {} ",
         launcher.symbol(),
         tr(launcher.word()),
         tr("Esc closes")
     );
+    if matches!(launcher, crate::app::Launcher::Addon(_))
+        && title.width() + tr("Actions").width() + 7 > outer.width as usize
+    {
+        title = format!(" {} {} ", launcher.symbol(), tr(launcher.word()));
+    }
     frame.render_widget(
         Block::bordered()
             .title(title)
@@ -126,6 +131,21 @@ fn render_modal(
         outer,
     );
     hits.push(outer, Hit::Pane(focused));
+    if matches!(launcher, crate::app::Launcher::Addon(_)) && outer.width >= 8 {
+        let label = format!(" {} ▾ ", tr("Actions"));
+        let text = if label.width() + tr(launcher.word()).width() + 8 <= outer.width as usize {
+            label.as_str()
+        } else {
+            " ⋯ "
+        };
+        let width = text.width() as u16;
+        let button = Rect::new(outer.right() - width - 1, outer.y, width, 1);
+        frame.render_widget(
+            Paragraph::new(text).style(Style::default().fg(Color::Black).bg(Color::Cyan)),
+            button,
+        );
+        hits.push(button, Hit::AddonActions);
+    }
     let panes = box_panes(app);
     let alone = panes.len() == 1;
     let mut caret = None;
@@ -185,6 +205,11 @@ fn render_modal(
 /// Draws one frame. Also records the screen size, which focus movement uses.
 pub fn render(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
+    #[cfg(any(target_os = "linux", windows))]
+    if app.desk.away() {
+        crate::resident::popout::placeholder(frame, app);
+        return;
+    }
     if app.screen != area {
         match &mut app.mode {
             Mode::Confirm(state) => state.on_resize(area),
@@ -192,6 +217,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             _ => {}
         }
         app.screen = area;
+    }
+    if let Some(viewer) = &mut app.inline_image {
+        viewer.render(frame, app.image_display);
+        return;
     }
     app.settle_modal();
     robotou_core::scrollbar::set_enabled(app.scrollbars);
@@ -283,8 +312,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     let mut words = Vec::new();
     for (rect, hit) in render_tab_bar(frame, r.tabs, app) {
-        if let Hit::Menu(_) = hit {
-            words.push(rect.x);
+        if let Hit::Menu(index) = hit {
+            words.resize(crate::menubar::MENUS.len(), 0);
+            words[index] = rect.x;
         }
         hits.push(rect, hit);
     }
@@ -316,6 +346,47 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     app.overlay_scrollbar = match &app.mode {
         Mode::HostPicker(state) => render_host_picker(frame, area, state),
         Mode::Ports(state) => render_ports(frame, area, app, state),
+        Mode::Lsp(state) => render_popup(
+            frame,
+            area,
+            "Manage language servers",
+            &state.header(),
+            &state.rows(),
+            state.selected,
+        ),
+        Mode::Devices(state) => render_popup(
+            frame,
+            area,
+            "Telnet / Serial",
+            &state.header(),
+            &state.rows(),
+            state.selected,
+        ),
+        Mode::SessionLabel(editor) => {
+            editor.render(frame, area);
+            None
+        }
+        Mode::Quark(state) if state.draw_login_qr(frame, area) => None,
+        Mode::Quark(state) => render_popup(
+            frame,
+            area,
+            "Quark Drive",
+            &state.header(),
+            &state.rows(),
+            state.cursor(),
+        ),
+        Mode::Usb(state) => render_popup(
+            frame,
+            area,
+            if state.sharing_active() || state.details {
+                "USB sharing"
+            } else {
+                "Local USB devices"
+            },
+            &state.query,
+            &state.rows(),
+            state.cursor(),
+        ),
         Mode::Workspaces(state) => render_workspace_picker(frame, area, state),
         Mode::Context(menu) => {
             crate::context_menu::render(frame, area, menu);
@@ -338,8 +409,17 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             crate::transfer_confirm::render(frame, area, state);
             None
         }
+        Mode::SyncCenter(center) => {
+            center.render(frame, area, &app.sync_view);
+            None
+        }
         Mode::Jobs(state) => {
             crate::jobs::render(frame, area, app, state);
+            None
+        }
+        #[cfg(target_os = "linux")]
+        Mode::Connections(center) => {
+            center.render(frame, area, app);
             None
         }
         Mode::Metrics(state) => {
@@ -569,11 +649,42 @@ fn launcher_style(open: bool, enabled: bool) -> Style {
     }
 }
 
+/// Prefer the main view to the panel, without summing mirrored views.
+fn launcher_count(
+    app: &App,
+    addon: &str,
+    launcher: &robotou_addon_api::LauncherDescriptor,
+) -> String {
+    let mut count = None;
+    for pane in app.panes.values() {
+        if let robotou_core::PaneKind::Addon { addon: id, view } =
+            crate::addons::canonical_kind(pane.kind())
+        {
+            if id.as_str() != addon {
+                continue;
+            }
+            if view == launcher.layout.main {
+                count = pane.launcher_badge();
+                break;
+            }
+            if view == launcher.layout.panel {
+                count = pane.launcher_badge();
+            }
+        }
+    }
+    match count {
+        Some(n @ 1..=99) => format!(" {n}"),
+        Some(100..) => " 99+".into(),
+        _ => String::new(),
+    }
+}
+
 /// Draws the tab bar and returns the rectangle of every tab label and dock toggle.
 fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> {
     let mut tabs = Vec::new();
     if area.width >= crate::menubar::WORDS_FROM {
-        for (index, (word, _)) in crate::menubar::MENUS.iter().enumerate() {
+        for index in crate::menubar::ORDER {
+            let word = crate::menubar::MENUS[index].0;
             let lead = if index == 0 { " " } else { "" };
             tabs.push((
                 format!("{lead}{}", tr(word)),
@@ -596,12 +707,17 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
             let enabled = crate::addons::is_enabled(descriptor.id.as_str());
             // Optional planners are discoverable through the menu, slash commands
             // and Settings without using space on the title bar until opted in.
-            if !enabled && matches!(descriptor.id.as_str(), "todo" | "calendar") {
+            if !enabled && matches!(descriptor.id.as_str(), "todo" | "calendar" | "memo") {
                 continue;
             }
             let open = app.addon_launcher_open(descriptor.id.as_str(), launcher.id.as_str());
+            let count = if enabled {
+                launcher_count(app, descriptor.id.as_str(), &launcher)
+            } else {
+                String::new()
+            };
             tabs.push((
-                format!(" {} {} ", descriptor.icon, tr(launcher.title)),
+                format!(" {} {}{count} ", descriptor.icon, tr(launcher.title)),
                 launcher_style(open, enabled),
                 Some(Hit::AddonLauncher {
                     addon: descriptor.id.to_string(),
@@ -611,23 +727,30 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
         }
     }
     use crate::app::Launcher;
-    for launcher in [Launcher::Db, Launcher::Settings] {
-        tabs.push((
+    let builtin = |launcher: Launcher| {
+        (
             format!(" {} {} ", launcher.symbol(), tr(launcher.word())),
             launcher_style(app.launcher_open(launcher), true),
             Some(Hit::Launcher(launcher.label())),
-        ));
-    }
+        )
+    };
+    tabs.push(builtin(Launcher::Db));
     tabs[first_launcher..].sort_by_key(|(_, _, hit)| {
         let label = match hit {
             Some(Hit::Launcher(name)) => *name,
             Some(Hit::AddonLauncher { launcher, .. }) => launcher.as_str(),
             _ => return usize::MAX,
         };
-        Launcher::ALL
+        app.launcher_order
             .iter()
-            .position(|entry| entry.label() == label)
-            .unwrap_or(usize::MAX)
+            .position(|id| id == label)
+            .unwrap_or_else(|| {
+                app.launcher_order.len()
+                    + Launcher::ALL
+                        .iter()
+                        .position(|entry| entry.label() == label)
+                        .unwrap_or(Launcher::ALL.len())
+            })
     });
     // The tab strip only when there is more than the code tab to choose from.
     let visible = app.ws.visible_indices();
@@ -660,18 +783,44 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
             Style::default().fg(Color::DarkGray)
         };
         docks.push((
-            format!(" {} ", kind.label()),
+            if robotou_core::graphics::cell_size().is_some() && area.width >= 120 {
+                format!(
+                    " ◇ {} ",
+                    match kind.label() {
+                        "files" => robotou_core::t!("Files"),
+                        "git" => "Git".into(),
+                        "term" => robotou_core::t!("Terminal"),
+                        "agent" => robotou_core::t!("Agent"),
+                        other => other.into(),
+                    }
+                )
+            } else {
+                format!(" {} ", kind.label())
+            },
             style,
             Some(Hit::DockToggle(kind.label())),
         ));
     }
 
+    // Keep Settings at the far edge after all optional launchers and panel toggles.
+    docks.push(builtin(Launcher::Settings));
     let width_of = |tabs: &[Label], docks: &[Label]| -> usize {
         tabs.iter()
             .chain(docks)
             .map(|(text, _, _)| text.width() + 1)
             .sum()
     };
+    // Keep the launcher names readable beside Sessions. Labels already have a gap.
+    if area.width >= crate::menubar::WORDS_FROM && width_of(&tabs, &docks) > area.width as usize {
+        for (label, _, hit) in &mut tabs[first_launcher..] {
+            if matches!(hit, Some(Hit::Launcher(_) | Hit::AddonLauncher { .. })) {
+                *label = label.trim().to_owned();
+            }
+        }
+        for (label, _, _) in &mut docks {
+            *label = label.trim().to_owned();
+        }
+    }
     // Too wide: the tabs other than the active one shrink to their numbers, from the right,
     // one at a time until the row fits.
     for at in (0..tabs.len()).rev() {
@@ -684,6 +833,9 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
                 tabs[at].0 = format!(" {number} ");
             }
         }
+    }
+    if width_of(&tabs, &docks) > area.width as usize {
+        docks.last_mut().unwrap().0 = format!(" {} ", Launcher::Settings.symbol());
     }
     // Still too wide: the launchers keep only their symbols, from the right (their tooltips name
     // them).
@@ -709,7 +861,11 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
                     })
                     .map(|descriptor| descriptor.icon)
                 {
-                    tabs[at].0 = format!(" {icon} ");
+                    let count = crate::addons::launcher(addon, launcher)
+                        .filter(|_| crate::addons::is_enabled(addon))
+                        .map(|l| launcher_count(app, addon, &l))
+                        .unwrap_or_default();
+                    tabs[at].0 = format!(" {icon}{count} ");
                 }
             }
             _ => {}
@@ -717,14 +873,25 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
     }
     // Still too wide: the panel words shrink to their first letter, from the right (their
     // tooltips name them), and a word that does not fit even so is left out rather than cut.
-    for at in (0..docks.len()).rev() {
+    for at in (0..docks.len() - 1).rev() {
         if width_of(&tabs, &docks) <= area.width as usize {
             break;
         }
-        let first: String = docks[at].0.trim().chars().take(1).collect();
+        let first: String = docks[at]
+            .0
+            .trim()
+            .trim_start_matches("◇ ")
+            .chars()
+            .take(1)
+            .collect();
         docks[at].0 = format!(" {first} ");
     }
-    while width_of(&tabs, &docks) > area.width as usize && docks.pop().is_some() {}
+    while docks.len() > 1 && width_of(&tabs, &docks) > area.width as usize {
+        docks.remove(docks.len() - 2);
+    }
+    while tabs.len() > first_launcher && width_of(&tabs, &docks) > area.width as usize {
+        tabs.pop();
+    }
     let used = width_of(&tabs, &docks);
     let pad = (area.width as usize).saturating_sub(used);
 

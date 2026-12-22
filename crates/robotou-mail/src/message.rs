@@ -231,6 +231,18 @@ fn mailboxes(list: Option<AddressList>) -> Vec<Mailbox> {
     .unwrap_or_default()
 }
 
+/// Use only top-level envelope headers, even when opening a full message.
+pub(crate) fn contact_headers(raw: &[u8]) -> Vec<Mailbox> {
+    let Some(m) = MessageParser::default().parse_headers(raw) else {
+        return vec![];
+    };
+    [m.from(), m.reply_to(), m.to(), m.cc()]
+        .into_iter()
+        .flat_map(mailboxes)
+        .take(64)
+        .collect()
+}
+
 /// Reads a whole message (RFC 5322 bytes).
 pub fn parse(raw: &[u8]) -> Message {
     let Some(m) = MessageParser::default().parse(raw) else {

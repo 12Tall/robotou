@@ -87,7 +87,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build robotou, static
         run: |
-          cargo build --release --locked --bin robotou --target ${{ matrix.target }}
+          cargo build --release --locked -p robotou --bin robotou --no-default-features --features mail --target ${{ matrix.target }}
           file target/${{ matrix.target }}/release/robotou | tee /dev/stderr | grep -q 'static'
           target/${{ matrix.target }}/release/robotou --version
       - name: The terminal server's tests, on musl
@@ -117,6 +117,13 @@ jobs:
         run: cargo test -p robotou-remote --test real_tools -- --ignored --exact rust_analyzer_answers_through_the_server
       - name: Terminal smoke test
         run: cargo test -p robotou --test pty_smoke -- --ignored
+      - name: Linux desktop test tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq desktop-file-utils libglib2.0-bin dbus-x11 xvfb xauth \
+            python3-xlib python3-pil python3-gi python3-dbus gir1.2-gtk-3.0 gir1.2-ibus-1.0 ibus \
+            python3-gi-cairo gir1.2-webkit2-4.1 sway grim wtype wl-clipboard fonts-noto-cjk
       - name: Offline install from a copied archive
         shell: bash
         run: |
@@ -124,7 +131,8 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then
             powershell -NoProfile -ExecutionPolicy Bypass -File ci/offline-install.ps1
           else
-            sh ci/offline-install.sh
+            cargo build -p robotou-mail-addon --example desktop_mail_fixture
+            ROBOTOU_MAIL_FIXTURE=target/debug/examples/desktop_mail_fixture ROBOTOU_TEST_GUI=1 sh ci/offline-install.sh
           fi
       - name: Terminal server (kept shells)
         run: cargo test -p robotou --test server -- --ignored

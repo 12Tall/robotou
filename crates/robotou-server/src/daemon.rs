@@ -650,8 +650,17 @@ fn subscribe_to_session(
     })
 }
 
+#[derive(Default)]
+struct SessionLabel {
+    text: String,
+    closed: bool,
+    // Queue at most one wake-up per watcher. Never block on a slow peer under a session lock.
+    watchers: HashMap<u64, SyncSender<()>>,
+}
+
 struct Session {
     name: String,
+    label: Mutex<SessionLabel>,
     cwd: PathBuf,
     shell: String,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
@@ -736,6 +745,7 @@ impl Session {
         spawn_session_writer(writer, writes, Arc::downgrade(&input), Arc::clone(&screen));
         Ok(Session {
             name: name.to_string(),
+            label: Mutex::default(),
             cwd: cwd.to_path_buf(),
             shell,
             master: Mutex::new(Some(pair.master)),
@@ -808,6 +818,7 @@ impl Session {
         let pid = lock(&self.child).process_id();
         SessionInfo {
             name: self.name.clone(),
+            display_name: lock(&self.label).text.clone(),
             clients: u32::try_from(lock(&self.screen).subscribers.len()).unwrap_or(u32::MAX),
             activity: self.activity.load(Ordering::Relaxed),
             command: front_command(self).unwrap_or_else(|| shell_name(&self.shell)),
@@ -1351,6 +1362,10 @@ impl Server {
             integration,
             environment,
         )?);
+        // Restore before publishing the session to list/attach/watch clients.
+        if let Some(label) = crate::labels::load(&self.place, &session.cwd, name) {
+            lock(&session.label).text = label;
+        }
         let reader = lock(&session.master)
             .as_ref()
             .expect("a new session has its PTY")
@@ -1396,6 +1411,9 @@ fn watch_exit(server: &Server, session: &Arc<Session>) {
             .is_some_and(|s| Arc::ptr_eq(s, session))
         {
             sessions.remove(&session.name);
+            let mut label = lock(&session.label);
+            label.closed = true;
+            label.watchers.clear();
         }
     }
     // Ended because the server stops: its clients are hung up and see a lost connection (for
@@ -1428,6 +1446,8 @@ struct Conn {
     write: Mutex<()>,
     channels: Mutex<HashMap<u32, Chan>>,
     next_channel: AtomicU32,
+    image_busy: AtomicBool,
+    image_cache: Mutex<Option<ImageCache>>,
     /// The client takes long answers in parts.
     parts: AtomicBool,
 }
@@ -1669,6 +1689,8 @@ fn serve_client(server: &Arc<Server>, stream: Stream) {
         write: Mutex::new(()),
         channels: Mutex::new(HashMap::new()),
         next_channel: AtomicU32::new(1),
+        image_busy: AtomicBool::new(false),
+        image_cache: Mutex::new(None),
         parts: AtomicBool::new(false),
     });
     let id = server.next_id.fetch_add(1, Ordering::Relaxed);
@@ -1827,7 +1849,10 @@ fn welcome(server: &Server, conn: &Conn) -> bool {
                 .filter(|capability| {
                     !matches!(
                         **capability,
-                        crate::proto::CAN_SCOPED_FILES | crate::proto::CAN_COLLAB
+                        crate::proto::CAN_SCOPED_FILES
+                            | crate::pixels::CAP
+                            | crate::proto::CAN_COLLAB
+                            | crate::proto::CAN_COLLAB_RECEIPTS
                     ) || crate::scoped_files::supported()
                 })
                 .copied()
@@ -1835,6 +1860,7 @@ fn welcome(server: &Server, conn: &Conn) -> bool {
                     crate::proto::CAN_SHELL_INTEGRATION,
                     crate::proto::CAN_PROBE_ADMISSION,
                 ])
+                .chain(cfg!(target_os = "linux").then_some(crate::proto::CAN_USB_PROBE))
                 .map(str::to_string)
                 .collect(),
         },
@@ -1848,7 +1874,12 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
         Op::Info => conn.reply(&Reply::ok(rid, crate::host::info())),
         Op::Collaborate { request } => {
             let drafts = server.drafts.clone();
-            in_background(conn, rid, move || drafts.handle(request));
+            in_background(conn, rid, move || drafts.handle(request, None));
+            Ok(())
+        }
+        Op::CollaborateTracked { request, tracking } => {
+            let drafts = server.drafts.clone();
+            in_background(conn, rid, move || drafts.handle(request, Some(tracking)));
             Ok(())
         }
         Op::Metrics => {
@@ -1856,6 +1887,58 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             conn.reply(&Reply::ok(rid, metrics))
         }
         Op::Which { names } => conn.reply(&Reply::ok(rid, crate::host::which_all(&names))),
+        Op::SetSessionLabel { name, label } => {
+            if !crate::proto::valid_session_label(&label) {
+                return conn.reply(&Reply::error(rid, "invalid", "invalid terminal label"));
+            }
+            let session = lock(&server.sessions).get(&name).cloned();
+            let Some(session) = session else {
+                return conn.reply(&Reply::error(rid, "missing", format!("no session {name}")));
+            };
+            let mut current = lock(&session.label);
+            if current.closed {
+                drop(current);
+                return conn.reply(&Reply::error(rid, "missing", format!("no session {name}")));
+            }
+            let label = label.trim();
+            // Serialize persistence with updates and explicit removal. A failed
+            // write must never replace the last acknowledged name or notify peers.
+            if let Err(e) = crate::labels::save(&server.place, &session.cwd, &name, label) {
+                drop(current);
+                return conn.reply(&Reply::error(rid, "io", e.to_string()));
+            }
+            if current.text != label {
+                current.text = label.to_owned();
+                for notify in current.watchers.values() {
+                    let _ = notify.try_send(());
+                }
+            }
+            drop(current);
+            conn.reply(&Reply::ok(rid, ()))
+        }
+        Op::WatchSessionLabel { name } => {
+            let id = server.next_id.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = sync_channel(1);
+            let _ = tx.try_send(());
+            let session = lock(&server.sessions).get(&name).map(|s| {
+                lock(&s.label).watchers.insert(id, tx);
+                Arc::downgrade(s)
+            });
+            let Some(session) = session else {
+                return conn.reply(&Reply::error(rid, "missing", format!("no session {name}")));
+            };
+            let window = Arc::new(Window::default());
+            let channel = conn.open_channel(Chan::Download(Arc::clone(&window)));
+            if let Err(e) = conn.reply(&Reply::ok(rid, serde_json::json!({"channel":channel}))) {
+                if let Some(s) = session.upgrade() {
+                    lock(&s.label).watchers.remove(&id);
+                }
+                return Err(e);
+            }
+            let conn = Arc::clone(conn);
+            std::thread::spawn(move || send_labels(&conn, channel, &window, session, id, rx));
+            Ok(())
+        }
         Op::List => {
             let mut list: Vec<SessionInfo> =
                 lock(&server.sessions).values().map(|s| s.info()).collect();
@@ -2242,6 +2325,39 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             });
             Ok(())
         }
+        Op::ScopedImage { root, path, view } => {
+            if let Err(err) = view.validate() {
+                return conn.reply(&io_error(rid, &err));
+            }
+            if conn.image_busy.swap(true, Ordering::AcqRel) {
+                return conn.reply(&io_error(rid, &io::Error::other("image preview busy")));
+            }
+            let conn = Arc::clone(conn);
+            std::thread::spawn(move || {
+                let result = (|| -> io::Result<_> {
+                    let (data, version) =
+                        crate::scoped_files::read(&root, &path, crate::pixels::MAX_SOURCE)?;
+                    let image = preview_source(&conn, data)?;
+                    let frame = crate::pixels::render(&image, view)?;
+                    drop(image);
+                    Ok((crate::pixels::pack(&frame)?, frame.shape.source, version))
+                })();
+                conn.image_busy.store(false, Ordering::Release);
+                match result {
+                    Ok((data, source, version)) => {
+                        send_scoped_bytes(&conn, rid, data, |channel| crate::pixels::Opened {
+                            channel,
+                            source,
+                            version,
+                        })
+                    }
+                    Err(err) => {
+                        let _ = conn.reply(&io_error(rid, &err));
+                    }
+                }
+            });
+            Ok(())
+        }
         Op::ScopedRead { root, path, limit } => {
             let conn = Arc::clone(conn);
             std::thread::spawn(move || scoped_download(&conn, rid, &root, &path, limit));
@@ -2432,6 +2548,18 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             let session = lock(&server.sessions).get(&name).cloned();
             match session {
                 Some(session) => {
+                    // Explicit kill retires the ID. A normal shell exit or
+                    // daemon restart preserves its workspace name.
+                    let mut label = lock(&session.label);
+                    if !label.closed && !label.text.is_empty() {
+                        if let Err(e) = crate::labels::save(&server.place, &session.cwd, &name, "")
+                        {
+                            drop(label);
+                            return conn.reply(&Reply::error(rid, "io", e.to_string()));
+                        }
+                    }
+                    label.closed = true;
+                    drop(label);
                     session.kill();
                     conn.reply(&Reply::ok(rid, ()))
                 }
@@ -2441,6 +2569,42 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
         // Handled by the connection's loop.
         Op::Stop | Op::StopDiscardDrafts | Op::Bye => conn.reply(&Reply::ok(rid, ())),
     }
+}
+
+fn send_labels(
+    conn: &Conn,
+    channel: u32,
+    window: &Window,
+    session: Weak<Session>,
+    id: u64,
+    rx: Receiver<()>,
+) {
+    let mut last = None;
+    while !window.is_closed() {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => break,
+        }
+        let Some(text) = session.upgrade().map(|s| lock(&s.label).text.clone()) else {
+            break;
+        };
+        if last.as_ref() == Some(&text) {
+            continue;
+        }
+        let body = serde_json::to_vec(&text).expect("a string is JSON");
+        if !matches!(window.take(body.len(), Some(STUCK_CLIENT)), Taken::Yes)
+            || conn.send(&Frame::data(channel, &body)).is_err()
+        {
+            break;
+        }
+        last = Some(text);
+    }
+    if let Some(s) = session.upgrade() {
+        lock(&s.label).watchers.remove(&id);
+    }
+    conn.drop_channel(channel);
+    let _ = conn.send(&Frame::close(channel, &Closed::default()));
 }
 
 fn send_terminal_credit(conn: &Conn, channel: u32, credits: &Receiver<u32>) {
@@ -2969,6 +3133,52 @@ fn download(conn: &Arc<Conn>, rid: u64, path: &str, limit: u64) {
     }
 }
 
+// At most one decoded source per connection. Each pan revalidates scope and
+// compares the entire bounded snapshot before reusing it, even on a hash collision.
+struct ImageCache {
+    bytes: Vec<u8>,
+    image: Arc<image::RgbImage>,
+    touched: Instant,
+}
+fn preview_source(conn: &Arc<Conn>, data: Vec<u8>) -> io::Result<Arc<image::RgbImage>> {
+    const TTL: Duration = Duration::from_secs(20);
+    {
+        let mut slot = lock(&conn.image_cache);
+        if let Some(cached) = slot.as_mut() {
+            if cached.bytes == data {
+                cached.touched = Instant::now();
+                return Ok(Arc::clone(&cached.image));
+            }
+        }
+    }
+    let image = Arc::new(crate::pixels::decode(&data)?);
+    if data.len() + image.len() <= 128 << 20 {
+        let previous = lock(&conn.image_cache).replace(ImageCache {
+            bytes: data,
+            image: Arc::clone(&image),
+            touched: Instant::now(),
+        });
+        if previous.is_none() {
+            let weak = Arc::downgrade(conn);
+            std::thread::spawn(move || {
+                let mut wait = TTL;
+                loop {
+                    std::thread::sleep(wait);
+                    let Some(conn) = weak.upgrade() else { return };
+                    let mut slot = lock(&conn.image_cache);
+                    let Some(entry) = slot.as_ref() else { return };
+                    wait = TTL.saturating_sub(entry.touched.elapsed());
+                    if wait.is_zero() {
+                        *slot = None;
+                        return;
+                    }
+                }
+            });
+        }
+    }
+    Ok(image)
+}
+
 /// `ScopedRead`: sends bytes whose version was computed after a stable no-follow bounded read.
 fn scoped_download(conn: &Arc<Conn>, rid: u64, root: &str, path: &str, limit: u64) {
     let (data, version) = match crate::scoped_files::read(root, path, limit) {
@@ -2978,9 +3188,21 @@ fn scoped_download(conn: &Arc<Conn>, rid: u64, root: &str, path: &str, limit: u6
             return;
         }
     };
+    send_scoped_bytes(conn, rid, data, |channel| crate::proto::ScopedReadOpened {
+        channel,
+        version,
+    });
+}
+
+fn send_scoped_bytes<T: serde::Serialize>(
+    conn: &Arc<Conn>,
+    rid: u64,
+    data: Vec<u8>,
+    open: impl FnOnce(u32) -> T,
+) {
     let window = Arc::new(Window::default());
     let channel = conn.open_channel(Chan::Download(Arc::clone(&window)));
-    let opened = crate::proto::ScopedReadOpened { channel, version };
+    let opened = open(channel);
     if conn.reply(&Reply::ok(rid, opened)).is_err() {
         conn.drop_channel(channel);
         return;

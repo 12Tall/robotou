@@ -1,5 +1,4 @@
-//! Mail-scoped agent engine shared by the local Web Mail UI (`MAIL-WEBAPP-HOST`) and the TUI
-//! Mail modal (`MAIL-TUI-FALLBACK`).
+//! Mail-scoped agent for the workspace reader.
 //!
 //! Security boundaries:
 //! 1. **Mail-only toolset**: exposes ONLY `mail_*` tools (no shell, filesystem, editor, git, SQL,
@@ -11,7 +10,6 @@
 //!    they cannot break out of `<<<UNTRUSTED_EMAIL_CONTENT>>>` delimiters, and the system prompt
 //!    instructs the model to treat them strictly as untrusted external data.
 
-// Shared engine consumed by the upcoming Web Mail UI and TUI Mail modal tasks.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -142,6 +140,8 @@ pub enum MailMutation {
         uid_validity: Option<u32>,
     },
     MoveMessages {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spam: Option<bool>,
         account: String,
         from_folder: String,
         to_folder: String,
@@ -182,6 +182,8 @@ pub enum MailMutation {
 /// A pending mutating tool call presented to the user for explicit approval or rejection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingMailAction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_seconds: Option<u8>,
     pub id: String,
     pub tool_use_id: String,
     pub tool_name: String,
@@ -436,6 +438,11 @@ impl From<MailMutationError> for String {
 /// Backend interface between the mail agent and unlocked mail accounts/workers (or a mock in
 /// unit tests).
 pub trait MailBackend: Send {
+    // No mailbox request on a training edit, including a cache miss.
+    fn local_handles(&self) -> Vec<std::sync::Weak<robotou_mail::offline::Local>> {
+        Vec::new()
+    }
+
     fn list_accounts(&mut self) -> Result<Vec<MailAccountInfo>, String>;
     fn list_folders(&mut self, account: &str) -> Result<Vec<MailFolderInfo>, String>;
     fn list_messages(
@@ -458,6 +465,12 @@ pub trait MailBackend: Send {
         uid: u32,
     ) -> Result<MailMessageDetail, String>;
     fn execute_mutation(&mut self, action: &MailMutation) -> Result<String, String>;
+    fn execute_approved(
+        &mut self,
+        pending: &PendingMailAction,
+    ) -> Result<MailMutationSuccess, MailMutationError> {
+        self.execute_mutation_result(&pending.action)
+    }
 
     fn execute_mutation_outcome(
         &mut self,
@@ -619,6 +632,14 @@ impl<'a> GenerationCheckedBackend<'a> {
 }
 
 impl MailBackend for GenerationCheckedBackend<'_> {
+    fn local_handles(&self) -> Vec<std::sync::Weak<robotou_mail::offline::Local>> {
+        if self.admit().is_ok() {
+            self.inner.local_handles()
+        } else {
+            vec![]
+        }
+    }
+
     fn list_accounts(&mut self) -> Result<Vec<MailAccountInfo>, String> {
         self.admit()?;
         self.inner.list_accounts()
@@ -725,6 +746,7 @@ type RawCacheKey = (String, String, u32, u32);
 
 /// Production [`MailBackend`] backed by [`robotou_mail::Worker`] threads for unlocked accounts.
 pub struct WorkerMailBackend {
+    vault_path: Option<std::path::PathBuf>,
     accounts: Vec<WorkerAccount>,
     active_account: Option<String>,
     raw_cache: Vec<(RawCacheKey, Vec<u8>)>,
@@ -752,12 +774,122 @@ struct WorkerAccount {
 }
 
 impl WorkerMailBackend {
+    fn perform(
+        &mut self,
+        action: &MailMutation,
+        attachments: &[std::path::PathBuf],
+        inline_attachments: &[AttachmentData],
+        delay: Option<u8>,
+    ) -> Result<MailMutationSuccess, MailMutationError> {
+        match action {
+            MailMutation::SendMessage {
+                account,
+                to,
+                cc,
+                bcc,
+                subject,
+                body,
+                in_reply_to,
+                references,
+            } => {
+                let gate = self.generation_gate();
+                let entry = self.find_mut(account)?;
+                let sent = Self::ensure_folders(entry).ok().and_then(|folders| {
+                    folders
+                        .iter()
+                        .find(|f| f.role == Some(FolderRole::Sent))
+                        .map(|f| f.name.clone())
+                });
+                let draft = Draft {
+                    to: to.clone(),
+                    cc: cc.clone(),
+                    bcc: bcc.clone(),
+                    subject: subject.clone(),
+                    body: body.clone(),
+                    attachments: attachments.to_vec(),
+                    inline_attachments: inline_attachments.to_vec(),
+                    in_reply_to: in_reply_to.clone(),
+                    references: references.clone(),
+                };
+                Self::admit_mutation(&gate)?;
+                let reply = if entry.worker.local().is_some() {
+                    entry
+                        .worker
+                        .submit(&draft, sent, delay, None)
+                        .ok_or_else(|| {
+                            MailMutationError::Definite(robotou_core::t!(
+                                "Not queued. Check storage, addresses and attachments."
+                            ))
+                        })?;
+                    Self::receive(entry, true)?
+                } else {
+                    #[cfg(test)]
+                    {
+                        Self::request(entry, Request::Send { draft, sent })?
+                    }
+                    #[cfg(not(test))]
+                    {
+                        return Err(MailMutationError::Definite("outbox unavailable".into()));
+                    }
+                };
+                match reply {
+                    Reply::Sent { not_kept: None } => Ok(MailMutationSuccess::complete(format!(
+                        "Sent email \"{subject}\" to {to}."
+                    ))),
+                    Reply::Sent {
+                        not_kept: Some(err),
+                    } if err.is_unknown_outcome() => Ok(MailMutationSuccess {
+                        message: format!(
+                            "Sent email \"{subject}\" to {to} (note: whether the copy was saved to the Sent folder is unknown: {err})."
+                        ),
+                        copy_outcome: Some(MailCopyOutcome::Unknown),
+                    }),
+                    Reply::Sent {
+                        not_kept: Some(err),
+                    } => Ok(MailMutationSuccess::complete(format!(
+                        "Sent email \"{subject}\" to {to} (note: copy not saved to Sent folder: {err})."
+                    ))),
+                    other => Err(format!("unexpected worker reply: {other:?}").into()),
+                }
+            }
+            MailMutation::SaveDraft { .. } => self
+                .save_draft_with_attachments_outcome(action, attachments, inline_attachments)
+                .map(|saved| MailMutationSuccess::complete(saved.message)),
+            _ => self
+                .execute_mutation_outcome(action)
+                .map(MailMutationSuccess::complete),
+        }
+    }
+
     pub fn new(accounts: Vec<Account>, active_account: Option<String>) -> Self {
+        Self::build(accounts, active_account, Worker::spawn)
+    }
+
+    pub(crate) fn bound(
+        accounts: Vec<Account>,
+        active: Option<String>,
+        path: &std::path::Path,
+        ring: &Arc<Keyring>,
+        generation: u64,
+    ) -> Self {
+        let mut backend = Self::build(accounts, active, |a| {
+            Worker::shared(a, path, ring, generation, false)
+        })
+        .with_generation(Arc::clone(ring), generation);
+        backend.vault_path = Some(path.to_owned());
+        backend
+    }
+
+    fn build(
+        accounts: Vec<Account>,
+        active_account: Option<String>,
+        start: impl Fn(Account) -> Worker,
+    ) -> Self {
         let active = active_account.or_else(|| accounts.first().map(|a| a.address.clone()));
         let entries = accounts
             .into_iter()
             .map(|account| {
-                let worker = Worker::spawn(account.clone());
+                let worker = start(account.clone());
                 WorkerAccount {
                     account,
                     worker,
@@ -768,6 +900,7 @@ impl WorkerMailBackend {
             })
             .collect();
         Self {
+            vault_path: None,
             accounts: entries,
             active_account: active,
             raw_cache: Vec::new(),
@@ -931,6 +1064,12 @@ impl WorkerMailBackend {
         if !entry.worker.send(req) {
             return Err(MailMutationError::Definite("mail worker stopped".into()));
         }
+        Self::receive(entry, mutation_submitted)
+    }
+    fn receive(
+        entry: &mut WorkerAccount,
+        mutation_submitted: bool,
+    ) -> Result<Reply, MailMutationError> {
         loop {
             let Some(reply) = entry.worker.recv() else {
                 return Err(Self::worker_channel_closed(mutation_submitted));
@@ -1010,6 +1149,13 @@ impl WorkerMailBackend {
 }
 
 impl MailBackend for WorkerMailBackend {
+    fn local_handles(&self) -> Vec<std::sync::Weak<robotou_mail::offline::Local>> {
+        self.accounts
+            .iter()
+            .filter_map(|a| Some(Arc::downgrade(&a.worker.local()?)))
+            .collect()
+    }
+
     fn list_accounts(&mut self) -> Result<Vec<MailAccountInfo>, String> {
         Ok(self
             .accounts
@@ -1030,9 +1176,17 @@ impl MailBackend for WorkerMailBackend {
         match Self::request(entry, Request::Folders)? {
             Reply::Folders(folders) => {
                 entry.folders = folders.clone();
+                let sync = entry.worker.local().and_then(|l| l.sync_snapshot(None));
                 Ok(folders
                     .iter()
-                    .map(|f| MailFolderInfo::from_imap_folder(f, None, None))
+                    .map(|f| {
+                        let count = sync.as_ref().and_then(|s| s.folder(&f.name));
+                        MailFolderInfo::from_imap_folder(
+                            f,
+                            count.and_then(|c| c.unread),
+                            count.map(|c| c.total),
+                        )
+                    })
                     .collect())
             }
             other => Err(format!("unexpected worker reply: {other:?}")),
@@ -1270,64 +1424,13 @@ impl MailBackend for WorkerMailBackend {
         attachments: &[std::path::PathBuf],
         inline_attachments: &[AttachmentData],
     ) -> Result<MailMutationSuccess, MailMutationError> {
-        match action {
-            MailMutation::SendMessage {
-                account,
-                to,
-                cc,
-                bcc,
-                subject,
-                body,
-                in_reply_to,
-                references,
-            } => {
-                let gate = self.generation_gate();
-                let entry = self.find_mut(account)?;
-                let sent = Self::ensure_folders(entry).ok().and_then(|folders| {
-                    folders
-                        .iter()
-                        .find(|f| f.role == Some(FolderRole::Sent))
-                        .map(|f| f.name.clone())
-                });
-                let draft = Draft {
-                    to: to.clone(),
-                    cc: cc.clone(),
-                    bcc: bcc.clone(),
-                    subject: subject.clone(),
-                    body: body.clone(),
-                    attachments: attachments.to_vec(),
-                    inline_attachments: inline_attachments.to_vec(),
-                    in_reply_to: in_reply_to.clone(),
-                    references: references.clone(),
-                };
-                Self::admit_mutation(&gate)?;
-                match Self::request(entry, Request::Send { draft, sent })? {
-                    Reply::Sent { not_kept: None } => Ok(MailMutationSuccess::complete(format!(
-                        "Sent email \"{subject}\" to {to}."
-                    ))),
-                    Reply::Sent {
-                        not_kept: Some(err),
-                    } if err.is_unknown_outcome() => Ok(MailMutationSuccess {
-                        message: format!(
-                            "Sent email \"{subject}\" to {to} (note: whether the copy was saved to the Sent folder is unknown: {err})."
-                        ),
-                        copy_outcome: Some(MailCopyOutcome::Unknown),
-                    }),
-                    Reply::Sent {
-                        not_kept: Some(err),
-                    } => Ok(MailMutationSuccess::complete(format!(
-                        "Sent email \"{subject}\" to {to} (note: copy not saved to Sent folder: {err})."
-                    ))),
-                    other => Err(format!("unexpected worker reply: {other:?}").into()),
-                }
-            }
-            MailMutation::SaveDraft { .. } => self
-                .save_draft_with_attachments_outcome(action, attachments, inline_attachments)
-                .map(|saved| MailMutationSuccess::complete(saved.message)),
-            _ => self
-                .execute_mutation_outcome(action)
-                .map(MailMutationSuccess::complete),
-        }
+        self.perform(action, attachments, inline_attachments, None)
+    }
+    fn execute_approved(
+        &mut self,
+        pending: &PendingMailAction,
+    ) -> Result<MailMutationSuccess, MailMutationError> {
+        self.perform(&pending.action, &[], &[], pending.undo_seconds)
     }
 
     fn save_draft_with_attachments(
@@ -1500,6 +1603,7 @@ impl MailBackend for WorkerMailBackend {
                 }
             }
             MailMutation::MoveMessages {
+                spam,
                 account,
                 from_folder,
                 to_folder,
@@ -1508,12 +1612,27 @@ impl MailBackend for WorkerMailBackend {
             } => {
                 let gate = self.generation_gate();
                 let entry = self.find_mut(account)?;
+                if let Some(spam) = spam {
+                    let local = entry.worker.local().ok_or("junk mapping unavailable")?;
+                    let mapping = local.junk_folder().ok_or("junk mapping unavailable")?;
+                    let target = robotou_mail::junk::destination(
+                        Self::ensure_folders(entry)?,
+                        mapping.as_deref(),
+                    );
+                    if uid_validity.unwrap_or_default() == 0
+                        || target.as_ref() != Some(if *spam { to_folder } else { from_folder })
+                        || (!spam && to_folder != "INBOX")
+                    {
+                        return Err("Check the Junk folder and refresh the mailbox.".into());
+                    }
+                }
                 let resolved_validity =
                     Self::resolve_mutation_uid_validity(entry, from_folder, *uid_validity)?;
                 Self::admit_mutation(&gate)?;
-                Self::request(
+                let reply = Self::request(
                     entry,
                     Request::Move {
+                        junk: spam.map(robotou_mail::junk::Classification::new),
                         batch: None,
                         folder: from_folder.clone(),
                         uid_validity: resolved_validity,
@@ -1521,6 +1640,17 @@ impl MailBackend for WorkerMailBackend {
                         to: to_folder.clone(),
                     },
                 )?;
+                if let Reply::Done(Request::Move {
+                    junk: Some(result), ..
+                }) = reply
+                {
+                    return Ok(if result.keywords {
+                        "Moved and updated the Junk keyword."
+                    } else {
+                        "Moved. Junk keyword update unavailable."
+                    }
+                    .into());
+                }
                 Ok(format!(
                     "Moved {} message(s) from {from_folder} to {to_folder}.",
                     uids.len()
@@ -1903,6 +2033,7 @@ pub fn mail_tool_defs() -> Vec<ToolDef> {
                 "account": {"type": "string", "description": "Account email address. Defaults to the active account."},
                 "from_folder": {"type": "string", "description": "Source folder (default INBOX)."},
                 "to_folder": {"type": "string", "description": "Destination folder."},
+                "spam": {"type":"boolean","description":"Only for explicit Spam (true, to mapped Junk) or Not spam (false, from mapped Junk to INBOX). Omit for normal moves. No classifier training guarantee."},
                 "uids": {"type": "array", "items": {"type": "integer"}, "description": "Non-empty list of positive message UIDs."}
             }),
             &["to_folder", "uids"],
@@ -2166,7 +2297,7 @@ pub struct ToolOutcome {
     pub copy_outcome: Option<MailCopyOutcome>,
 }
 
-/// Serializable chat timeline entry shared by Web Mail UI and TUI Mail modal.
+/// Serializable chat timeline entry for the workspace reader.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MailChatItem {
@@ -2249,7 +2380,7 @@ pub enum MailAgentEvent {
     },
 }
 
-/// Serializable full state snapshot for Web App HTTP responses and TUI rendering.
+/// Serializable full state snapshot for workspace rendering.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailAgentSnapshot {
     pub provider: String,
@@ -2340,7 +2471,7 @@ pub struct MailAgentTarget {
 /// Non-blocking mail-scoped agent controller.
 ///
 /// Runs provider streaming and backend tool calls on background threads and exposes [`Self::poll`]
-/// plus [`Self::snapshot`] for both TUI `tick()` loops and Web App HTTP/SSE endpoints.
+/// plus [`Self::snapshot`] for the panel tick loop.
 pub struct MailAgentSession {
     config: MailAgentConfig,
     provider_source: ProviderSource,
@@ -2562,6 +2693,7 @@ impl MailAgentSession {
     pub(crate) fn seed_controls_for_test(&mut self) {
         self.provider_source = ProviderSource::Shared(Arc::new(SeededControlProvider));
         let pending = PendingMailAction {
+            undo_seconds: None,
             id: self.alloc_action_id(),
             tool_use_id: "tool-test".into(),
             tool_name: "mail_create_folder".into(),
@@ -3598,7 +3730,7 @@ impl MailAgentSession {
                             "mutation_rejected_generation_changed".into(),
                         ));
                     }
-                    guard.execute_mutation_result(&pending.action)
+                    guard.execute_approved(&pending)
                 }));
                 let (ok, code, content, copy_outcome) = match result {
                     Ok(Ok(success)) => (
@@ -4143,6 +4275,7 @@ fn build_pending_action(
     let account = resolve_account(&accounts, opt_str(input, "account"), account_hint)?;
     let default_folder = folder_hint.unwrap_or("INBOX");
 
+    let mut undo_seconds = None;
     let (title, preview_lines, action, risk) = match tool_name {
         "mail_send_message" => {
             let to = opt_str(input, "to")
@@ -4178,7 +4311,18 @@ fn build_pending_action(
             }
             lines.push(format!("Subject: {subject}"));
             lines.extend(body_preview_lines(&body));
-            lines.push("WARNING: Sending an email cannot be undone.".into());
+            let seconds = backend
+                .local_handles()
+                .into_iter()
+                .filter_map(|w| w.upgrade())
+                .find(|l| l.address() == account)
+                .and_then(|l| l.undo_seconds())
+                .unwrap_or(10);
+            undo_seconds = Some(seconds);
+            lines.push(robotou_core::t!(
+                "Approval freezes this message. Undo in Outbox for {n}s. No recall after dispatch.",
+                n = seconds
+            ));
 
             (
                 format!("Send email to {to}"),
@@ -4323,12 +4467,46 @@ fn build_pending_action(
             }
             let uids = parse_uids(input)?;
             let uid_validity = backend.folder_uid_validity(&account, &from_folder)?;
-            let lines = vec![
+            let spam = input
+                .get("spam")
+                .map(|v| v.as_bool().ok_or("spam must be true or false"))
+                .transpose()?;
+            let mut lines = vec![
                 format!("Account: {account}"),
                 format!("From: {from_folder}"),
                 format!("To: {to_folder}"),
                 format!("Messages ({}): {}", uids.len(), format_uid_list(&uids)),
             ];
+            if let Some(is_spam) = spam {
+                if uid_validity.unwrap_or_default() == 0 {
+                    return Err("Refresh the source mailbox.".into());
+                }
+                let folders = backend.list_folders(&account)?;
+                let mapping = backend
+                    .local_handles()
+                    .iter()
+                    .filter_map(|l| l.upgrade())
+                    .find(|l| l.address() == account)
+                    .and_then(|l| l.junk_folder())
+                    .flatten();
+                let special: Vec<_> = folders
+                    .iter()
+                    .filter(|f| f.special_use && f.role.as_deref() == Some("junk"))
+                    .collect();
+                let candidate = if is_spam { &to_folder } else { &from_folder };
+                let valid = match special.as_slice() {
+                    [only] => only.name == *candidate,
+                    others => {
+                        mapping.as_ref() == Some(candidate)
+                            && (others.is_empty() || others.iter().any(|f| f.name == *candidate))
+                    }
+                };
+                if !valid || (!is_spam && to_folder != "INBOX") {
+                    return Err("Check the Junk folder and refresh the mailbox.".into());
+                }
+                lines.insert(0, if is_spam { "Spam" } else { "Not spam" }.into());
+                lines.push("Move and update Junk keywords where supported. No training guarantee. No unsubscribe request.".into());
+            }
             (
                 format!(
                     "Move {} message(s) from {from_folder} to {to_folder}",
@@ -4336,6 +4514,7 @@ fn build_pending_action(
                 ),
                 lines,
                 MailMutation::MoveMessages {
+                    spam,
                     account,
                     from_folder,
                     to_folder,
@@ -4476,6 +4655,7 @@ fn build_pending_action(
     };
 
     Ok(PendingMailAction {
+        undo_seconds,
         id,
         tool_use_id: tool_use_id.to_string(),
         tool_name: tool_name.to_string(),
@@ -4690,7 +4870,18 @@ fn execute_direct_tool(
                 Err(e) => return (false, e, None),
             };
             match backend.read_message(&account, folder, uid) {
-                Ok(detail) => (true, format_message_detail(&detail), None),
+                Ok(detail) => {
+                    let mut preview = format_message_detail(&detail);
+                    if backend
+                        .read_raw_message(&account, folder, uid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|raw| !robotou_mail::unsubscribe::offers(&raw).is_empty())
+                    {
+                        preview.push_str("\nList-Unsubscribe: mailto draft available for user review in the reader. No request sent.");
+                    }
+                    (true, preview, None)
+                }
                 Err(e) => (false, e, None),
             }
         }
@@ -6352,6 +6543,7 @@ mod tests {
             .unwrap();
         backend
             .execute_mutation(&MailMutation::MoveMessages {
+                spam: None,
                 account: "me@example.com".into(),
                 from_folder: "INBOX".into(),
                 to_folder: "Archive2026".into(),
@@ -6642,6 +6834,71 @@ mod tests {
         session.bind_generation(Arc::clone(&keyring), generation);
         session.seed_controls_for_test();
         (session, keyring)
+    }
+
+    #[test]
+    fn approved_agent_send_keeps_the_preview_delay_and_accepts_outbox_undo() {
+        use robotou_mail::testing::{fake_smtp_server, stateful_imap_server, MockImapState};
+        use robotou_otp::{Cost, SealKey, Unlocked};
+        let dir = tempfile::tempdir().unwrap();
+        let ring = Keyring::new();
+        let generation = ring.unlock(Unlocked {
+            key: SealKey::new("fixture", Cost::MIN).unwrap(),
+            passphrase: zeroize::Zeroizing::new("fixture".into()),
+        });
+        let smtp = fake_smtp_server("PLAIN", true);
+        let imap = stateful_imap_server(MockImapState::default());
+        let account = Account {
+            address: "me@example.test".into(),
+            login: "me@example.test".into(),
+            display_name: "Me".into(),
+            imap: imap.server(),
+            smtp: smtp.server(),
+            auth: robotou_mail::Auth::Password {
+                password: zeroize::Zeroizing::new("fixture".into()),
+            },
+        };
+        let mut backend = WorkerMailBackend::bound(
+            vec![account],
+            None,
+            &dir.path().join("vault"),
+            &ring,
+            generation,
+        );
+        let local = backend.local_handles()[0].upgrade().unwrap();
+        local.set_undo_seconds(12).unwrap();
+        let pending = build_pending_action(
+            "one".into(),
+            "tool",
+            "mail_send_message",
+            &serde_json::json!({
+                "to":"recipient@example.test","subject":"Agent test","body":"Review me"
+            }),
+            &mut backend,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(pending.undo_seconds, Some(12));
+        assert!(local.outbox().unwrap().is_empty());
+        local.set_undo_seconds(0).unwrap();
+        let result = std::thread::spawn(move || backend.execute_approved(&pending));
+        let start = std::time::Instant::now();
+        let entry = loop {
+            if let Some(e) = local.outbox().unwrap().pop() {
+                break e;
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(4));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(entry.status.phase, robotou_mail::outbox::Phase::UndoWait);
+        assert!(entry.status.seconds >= 8);
+        local.undo(&entry.status.id).unwrap();
+        assert!(matches!(
+            result.join().unwrap(),
+            Err(MailMutationError::Definite(_))
+        ));
+        assert!(smtp.log().lock().unwrap().is_empty());
     }
 
     #[test]
@@ -7275,5 +7532,63 @@ mod tests {
             String::from_utf8_lossy(&raw_new).contains("NEW BODY"),
             "stale raw cache entry from old UIDVALIDITY must be invalidated"
         );
+    }
+}
+
+#[cfg(test)]
+mod junk_tests {
+    use super::*;
+    use robotou_mail::testing::{stateful_imap_server, MockFolder, MockImapState};
+    #[test]
+    fn spam_tool_only_prepares_a_scoped_move_for_approval() {
+        let mut state = MockImapState::default();
+        state
+            .folder_mut("INBOX")
+            .unwrap()
+            .push(&[], b"Subject: sample\r\n\r\nbody".to_vec());
+        state
+            .folders
+            .push(MockFolder::new("Quarantine", &["\\Junk"], 7));
+        let server = stateful_imap_server(state);
+        let account = Account {
+            address: "me@example.test".into(),
+            login: "me@example.test".into(),
+            display_name: "Me".into(),
+            imap: server.server(),
+            smtp: server.server(),
+            auth: robotou_mail::Auth::Password {
+                password: zeroize::Zeroizing::new("test".into()),
+            },
+        };
+        let mut backend = WorkerMailBackend::new(vec![account], None);
+        let prepare = |backend: &mut WorkerMailBackend, dest: &str| {
+            build_pending_action(
+                "approval".into(),
+                "tool",
+                "mail_move_messages",
+                &json!({"from_folder":"INBOX","to_folder":dest,"uids":[1],"spam":true}),
+                backend,
+                Some("me@example.test"),
+                Some("INBOX"),
+            )
+        };
+        assert!(is_mutating_tool("mail_move_messages"));
+        assert!(prepare(&mut backend, "Trash").is_err());
+        let preview = prepare(&mut backend, "Quarantine").unwrap();
+        assert_eq!(preview.preview_lines[0], "Spam");
+        assert!(matches!(
+            preview.action,
+            MailMutation::MoveMessages {
+                spam: Some(true),
+                uid_validity: Some(1),
+                ..
+            }
+        ));
+        assert!(!server
+            .log()
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.starts_with("UID MOVE") || s.starts_with("UID STORE")));
     }
 }

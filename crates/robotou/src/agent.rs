@@ -1,9 +1,14 @@
 //! The agent dock in the app: sends with their `@` mentions expanded, and the `agent.*` commands
 //! that run on the dock whether or not it has focus.
 
+mod versions;
+pub(crate) use versions::DraftBatch;
+
 use anyhow::bail;
 use robotou_core::t;
-use robotou_core::{Ctx, LspPos, PageSnapshot, PaneEvent, Severity, SqlSnapshot};
+use robotou_core::{
+    AgentDraftReference, Ctx, LspPos, PageSnapshot, PaneEvent, Severity, SqlSnapshot,
+};
 
 use crate::app::{App, DockKind, Focus};
 use crate::mentions::{self, Sources};
@@ -74,14 +79,23 @@ fn severity_word(severity: Severity) -> &'static str {
 impl App {
     /// Sends a message of the agent. Its mentions are expanded first; a mention that cannot be
     /// read is reported and nothing is sent. Otherwise the agent pane gets the expanded message.
-    pub(crate) fn send_to_agent(&mut self, text: String) {
-        let attachments = match mentions::expand(&text, &AppSources { app: &*self }) {
+    pub(crate) fn send_to_agent(&mut self, text: String, references: Vec<AgentDraftReference>) {
+        let mut attachments = match mentions::expand(&text, &AppSources { app: &*self }) {
             Ok(attachments) => attachments,
             Err(message) => {
                 self.notify(message);
                 return;
             }
         };
+        for reference in &references {
+            match self.agent_reference_attachment(reference) {
+                Ok(attachment) => attachments.push(attachment),
+                Err(message) => {
+                    self.notify(message);
+                    return;
+                }
+            }
+        }
         let event = PaneEvent::AgentSendExpanded {
             display: text,
             attachments,
@@ -93,6 +107,298 @@ impl App {
         self.process_pane_requests(self.docks.agent, ctx.take_requests());
     }
 
+    fn checked_agent_file(&self, path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+        let resolve =
+            |p: &std::path::Path| p.canonicalize().map_err(|_| t!("select a workspace file"));
+        let root = resolve(&self.files_root())?;
+        let file = resolve(path)?;
+        if !file.starts_with(&root) {
+            return Err(t!("select a workspace file"));
+        }
+        if let Some(ws) = &self.remote.workspace {
+            let Some((_, relative)) = ws.copies.target(&file) else {
+                return Err(t!("select a workspace file"));
+            };
+            if !ws.copies.entries.contains_key(relative.as_str())
+                || self.remote_replace_issue(&file, false).is_some()
+            {
+                return Err(t!("Open and sync this SSH file before adding it."));
+            }
+        }
+        Ok(file)
+    }
+
+    fn agent_reference_attachment(
+        &self,
+        reference: &AgentDraftReference,
+    ) -> Result<(String, String), String> {
+        let generation = match reference {
+            AgentDraftReference::File {
+                workspace_generation,
+                ..
+            }
+            | AgentDraftReference::EditorSnapshot {
+                workspace_generation,
+                ..
+            }
+            | AgentDraftReference::Diff {
+                workspace_generation,
+                ..
+            }
+            | AgentDraftReference::Selection {
+                workspace_generation,
+                ..
+            } => *workspace_generation,
+        };
+        if generation != self.workspace_generation {
+            return Err(t!(
+                "This reference belongs to another workspace. Remove it and add it again."
+            ));
+        }
+        match reference {
+            AgentDraftReference::EditorSnapshot { path, text, .. } => {
+                self.checked_agent_file(&self.files_root().join(path))?;
+                Ok((
+                    format!("@editor {path} · {} lines", mentions::count_lines(text)),
+                    text.to_string(),
+                ))
+            }
+            AgentDraftReference::Diff { label, text, .. } => Ok((
+                format!("@diff {label} · {} lines", mentions::count_lines(text)),
+                text.to_string(),
+            )),
+            AgentDraftReference::Selection { label, text, .. } => Ok((
+                format!("@selection {label} · {} lines", mentions::count_lines(text)),
+                text.clone(),
+            )),
+            AgentDraftReference::File {
+                path,
+                len,
+                modified,
+                image,
+                ..
+            } => {
+                let full = self.checked_agent_file(&self.files_root().join(path))?;
+                let metadata = full
+                    .metadata()
+                    .map_err(|error| t!("cannot read {path}: {error}", path, error))?;
+                let now_modified = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_nanos());
+                if metadata.len() != *len || now_modified != *modified {
+                    return Err(t!(
+                        "{path} changed since it was added. Remove it and add it again.",
+                        path
+                    ));
+                }
+                if *image {
+                    let format = full
+                        .extension()
+                        .and_then(|value| value.to_str())
+                        .unwrap_or("image")
+                        .to_ascii_uppercase();
+                    let dimensions = image::image_dimensions(&full)
+                        .map(|(width, height)| format!("{width}×{height}"))
+                        .unwrap_or_else(|_| t!("unknown dimensions"));
+                    return Ok((
+                        format!("@image {path} · {format} · {dimensions}"),
+                        format!(
+                            "Image metadata only\nPath: {path}\nFormat: {format}\nDimensions: {dimensions}\nSize: {} bytes",
+                            metadata.len()
+                        ),
+                    ));
+                }
+                let body = mentions::read_limited(&full, path)?;
+                Ok((
+                    format!("@file {path} · {} lines", mentions::count_lines(&body)),
+                    body,
+                ))
+            }
+        }
+    }
+
+    pub(crate) fn preview_agent_reference(&mut self, reference: AgentDraftReference) {
+        if let AgentDraftReference::File {
+            path,
+            image: true,
+            len,
+            modified,
+            workspace_generation,
+        } = &reference
+        {
+            if robotou_core::links::terminal_image(std::path::Path::new(path)) {
+                let result = if *workspace_generation != self.workspace_generation {
+                    Err(t!(
+                        "This reference belongs to another workspace. Remove it and add it again."
+                    ))
+                } else {
+                    self.checked_agent_file(&self.files_root().join(path))
+                        .and_then(|file| self.preview_draft_image(file, *len, *modified))
+                };
+                if let Err(error) = result {
+                    self.notify(error);
+                }
+                return;
+            }
+        }
+        match self.agent_reference_attachment(&reference) {
+            Ok((label, text)) => {
+                let (title, language) = match reference {
+                    AgentDraftReference::Diff { label, .. } => (format!("diff: {label}"), "diff"),
+                    _ => (label, ""),
+                };
+                self.show_in_editor("editor.open_scratch", vec![title, language.into(), text])
+            }
+            Err(message) => self.notify(message),
+        }
+    }
+
+    pub(crate) fn add_files_to_agent_draft(&mut self) -> anyhow::Result<()> {
+        let paths = self.panes[&self.docks.files].file_selection();
+        self.add_paths_to_agent_draft(&paths)
+            .map_err(|(_, error)| error)
+    }
+
+    /// Validate the entire batch before touching the active chat or moving focus.
+    pub(crate) fn add_paths_to_agent_draft(
+        &mut self,
+        paths: &[std::path::PathBuf],
+    ) -> Result<(), (usize, anyhow::Error)> {
+        if paths.is_empty() {
+            return Err((0, anyhow::anyhow!(t!("select a file"))));
+        }
+        let root = self.files_root();
+        let mut references = Vec::with_capacity(paths.len());
+        for (index, path) in paths.iter().enumerate() {
+            let reference = self
+                .agent_draft_file(&root, path)
+                .map_err(|error| (index, error))?;
+            references.push(reference);
+        }
+        self.choose_agent_file_versions(references)
+    }
+
+    fn agent_draft_file(
+        &self,
+        root: &std::path::Path,
+        full: &std::path::Path,
+    ) -> anyhow::Result<AgentDraftReference> {
+        if let Some(ws) = &self.remote.workspace {
+            if !ws
+                .copies
+                .rel(full)
+                .is_some_and(|rel| ws.copies.entries.contains_key(rel.as_str()))
+            {
+                bail!(t!("Open and sync this SSH file before adding it."));
+            }
+        }
+        let relative = full
+            .strip_prefix(root)
+            .map_err(|_| anyhow::anyhow!(t!("select a workspace file")))?;
+        let checked = self.checked_agent_file(full).map_err(|reason| {
+            if matches!(full.try_exists(), Ok(false)) {
+                anyhow::anyhow!(t!(
+                    "File missing. Restore it or remove it from the selection."
+                ))
+            } else {
+                anyhow::Error::msg(reason)
+            }
+        })?;
+        let metadata = checked.metadata()?;
+        if !metadata.is_file() {
+            bail!(t!("Agent references must be files, not folders."));
+        }
+        let path = relative
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!(t!("path is not UTF-8")))?
+            .to_owned();
+        #[cfg(windows)]
+        let path = path.replace('\\', "/");
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos());
+        let image = matches!(
+            full.extension()
+                .and_then(|value| value.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff")
+        );
+        Ok(AgentDraftReference::File {
+            path,
+            workspace_generation: self.workspace_generation,
+            len: metadata.len(),
+            modified,
+            image,
+        })
+    }
+
+    pub(crate) fn active_diff_editor(&self) -> Option<&robotou_editor::EditorPane> {
+        let pane = self.panes.get(&self.focused_id())?;
+        (pane.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<robotou_editor::EditorPane>()
+            .filter(|editor| editor.is_diff_tab())
+    }
+
+    pub(crate) fn add_diff_to_agent_draft(&mut self) -> anyhow::Result<()> {
+        let (label, text) = self
+            .active_diff_editor()
+            .ok_or_else(|| anyhow::anyhow!(t!("Open a read-only diff first.")))?
+            .diff_for_agent(mentions::MAX_FILE_BYTES as usize)
+            .map_err(anyhow::Error::msg)?;
+        self.add_agent_references(vec![AgentDraftReference::Diff {
+            label,
+            text: text.into(),
+            workspace_generation: self.workspace_generation,
+        }])
+    }
+
+    pub(crate) fn add_selection_to_agent_draft(&mut self) -> anyhow::Result<()> {
+        let id = self
+            .last_editor
+            .ok_or_else(|| anyhow::anyhow!(t!("select text in an editor first")))?;
+        let pane = self
+            .panes
+            .get(&id)
+            .ok_or_else(|| anyhow::anyhow!(t!("select text in an editor first")))?;
+        let text = pane
+            .selection_text()
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| anyhow::anyhow!(t!("select text in an editor first")))?;
+        let label = pane
+            .selection_lines()
+            .and_then(|(path, start, end)| {
+                path.strip_prefix(self.files_root()).ok().map(|path| {
+                    if start == end {
+                        format!("{}:{start}", path.display())
+                    } else {
+                        format!("{}:{start}-{end}", path.display())
+                    }
+                })
+            })
+            .unwrap_or_else(|| t!("editor selection"));
+        self.add_agent_references(vec![AgentDraftReference::Selection {
+            label,
+            text,
+            workspace_generation: self.workspace_generation,
+        }])
+    }
+
+    fn add_agent_references(&mut self, references: Vec<AgentDraftReference>) -> anyhow::Result<()> {
+        DockKind::Agent.set_visible(self.ws.active_tab_mut(), true);
+        self.focus = Focus::Dock(DockKind::Agent);
+        let mut ctx = Ctx::new();
+        if let Some(agent) = self.panes.get_mut(&self.docks.agent) {
+            agent.handle_event(&PaneEvent::AgentDraftAdd(references), &mut ctx);
+        }
+        self.process_pane_requests(self.docks.agent, ctx.take_requests());
+        Ok(())
+    }
+
     /// Runs an `agent.*` command on the agent dock. `ask` also shows and focuses the dock, and so
     /// do `agent new` (the new chat is where you type next) and `agent.prefill` (the browser's
     /// "send page" key).
@@ -100,7 +406,10 @@ impl App {
         if id == "agent.ask" && args.is_empty() {
             bail!(t!("usage: ask <text>"));
         }
-        if matches!(id, "agent.ask" | "agent.prefill" | "agent.new_chat") {
+        if matches!(
+            id,
+            "agent.ask" | "agent.prefill" | "agent.memo_draft" | "agent.new_chat" | "agent.history"
+        ) {
             DockKind::Agent.set_visible(self.ws.active_tab_mut(), true);
             self.focus = Focus::Dock(DockKind::Agent);
         }

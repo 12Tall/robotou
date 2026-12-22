@@ -128,11 +128,23 @@ const BATCH: &str = "BatchMode=yes";
 #[derive(Debug, Clone, Default)]
 pub struct OpenSsh {
     pub options: SshOptions,
+    pub(crate) workspace_cache: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    pub workspace_route: Option<crate::route::Workspace>,
 }
 
 impl OpenSsh {
     pub fn new(options: SshOptions) -> OpenSsh {
-        OpenSsh { options }
+        OpenSsh {
+            options,
+            ..Default::default()
+        }
+    }
+
+    /// Enable address learning only for workspace logins, never arbitrary commands.
+    pub fn for_workspaces(mut self) -> Self {
+        self.workspace_cache = robotou_core::config::data_dir().map(|dir| dir.join("ssh-ipv6-v1"));
+        self
     }
 
     /// The arguments of one non-interactive run, program name excluded.
@@ -160,7 +172,14 @@ impl OpenSsh {
     /// The `ssh` command that starts the SFTP subsystem on `destination`, for [`crate::Sftp::spawn`].
     pub fn sftp_command(&self, destination: &str) -> Result<Command, SshError> {
         check_destination(destination)?;
-        Ok(self.command(destination, self.sftp_args(destination)).0)
+        Ok(self
+            .command(
+                destination,
+                self.sftp_args(destination),
+                &AtomicBool::new(false),
+                false,
+            )?
+            .0)
     }
 
     /// The `ssh` command with `args` (from [`OpenSsh::args`] and the like), which may ask for the
@@ -169,8 +188,20 @@ impl OpenSsh {
         &self,
         destination: &str,
         mut args: Vec<String>,
-    ) -> (Command, Option<Ticket>) {
+        cancel: &AtomicBool,
+        track: bool,
+    ) -> Result<(Command, Option<Ticket>, Option<tempfile::NamedTempFile>), SshError> {
         let mut command = Command::new(&self.options.program);
+        #[cfg(target_os = "linux")]
+        let lease = crate::route::configure(self, destination, &args, &mut command, cancel, track)?;
+        #[cfg(not(target_os = "linux"))]
+        let lease = {
+            let _ = (cancel, track);
+            None
+        };
+        if cancel.load(Ordering::SeqCst) {
+            return Err(SshError::Cancelled);
+        }
         let ticket = self
             .options
             .askpass
@@ -191,7 +222,7 @@ impl OpenSsh {
             command.args(["-o", &format!("NumberOfPasswordPrompts={prompts}")]);
         }
         command.args(args);
-        (command, ticket)
+        Ok((command, ticket, lease))
     }
 
     /// A run of [`OpenSsh::command`] is over. Returns whether a run that may not ask had a
@@ -281,8 +312,12 @@ impl Transport for OpenSsh {
         cancel: &AtomicBool,
     ) -> Result<RunOutput, SshError> {
         check_destination(destination)?;
-        let (mut command, ticket) =
-            self.command(destination, self.args(destination, remote_command));
+        let (mut command, ticket, _) = self.command(
+            destination,
+            self.args(destination, remote_command),
+            cancel,
+            false,
+        )?;
         let mut child = match command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -397,12 +432,16 @@ pub fn classify(stderr: &str) -> SshError {
         || lower.contains("no supported authentication methods")
     {
         SshError::AuthRequired(line)
+    } else if lower.contains("robotou-route-unreachable") {
+        SshError::Unreachable(t!("No selected SSH interface could reach the host"))
     } else if lower.contains("could not resolve hostname")
         || lower.contains("name or service not known")
         || lower.contains("connection timed out")
         || lower.contains("operation timed out")
         || lower.contains("connection refused")
         || lower.contains("no route to host")
+        || lower.contains("address family not supported")
+        || lower.contains("cannot assign requested address")
         || lower.contains("network is unreachable")
         || lower.contains("connection reset")
         || lower.contains("connection closed")

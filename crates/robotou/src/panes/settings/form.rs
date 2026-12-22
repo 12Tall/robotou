@@ -3,6 +3,7 @@
 //! and remote hosts. A change is one edit of the file with `toml_edit`, so comments and the rest
 //! of the file stay as they were; the pane checks and saves it.
 
+mod languages;
 mod navigation;
 
 use anyhow::{bail, Context, Result};
@@ -47,6 +48,8 @@ pub enum Control {
     Text,
     /// A list of words (a command and its arguments), typed with spaces between.
     Words,
+    /// Hold the profile so a reordered host list cannot redirect approval.
+    Usb(Box<toml::Value>),
     /// A list with one complete value per line; spaces inside a value are preserved.
     List,
 }
@@ -110,6 +113,7 @@ pub enum Change {
     Set(Path, Value),
     /// Back to the default: the key is removed.
     Remove(Path),
+    Usb(Path, Box<toml::Value>, String),
     AddHost {
         id: String,
         destination: String,
@@ -122,6 +126,13 @@ pub enum Change {
 }
 
 impl Change {
+    pub fn usb_mapping(&self) -> bool {
+        matches!(self, Self::Set(at, _) | Self::Remove(at) if *at == path(&["advanced","usb_mapping"]))
+    }
+
+    pub fn launcher_order(&self) -> bool {
+        matches!(self, Self::Set(at, _) | Self::Remove(at) if *at == path(&["ui","launcher_order"]))
+    }
     pub fn sync(&self) -> bool {
         matches!(self, Self::Set(at, _) | Self::Remove(at) if matches!(at.first(),Some(Seg::Key(k)) if k=="sync"))
     }
@@ -226,12 +237,14 @@ pub struct Form {
     /// Where each row was drawn, for clicks: (y, row).
     targets: Vec<(u16, usize)>,
     navigation: navigation::Navigation,
+    languages: languages::Languages,
     /// The x where values start, for clicks on them.
     value_x: u16,
     /// Why the file could not be read as settings, shown instead of the rows' values.
     pub problem: Option<String>,
     suggestions: SuggestionList,
     host_values: fn() -> Vec<String>,
+    usb_values: fn(&str) -> Vec<robotou_core::suggest::Candidate>,
 }
 
 const LABEL_WIDTH: usize = 24;
@@ -349,10 +362,12 @@ impl Form {
             scroll: 0,
             targets: Vec::new(),
             navigation: navigation::Navigation::default(),
+            languages: languages::Languages::default(),
             value_x: 0,
             problem: None,
             suggestions: SuggestionList::default(),
             host_values: robotou_remote::hosts::user_ssh_config_hosts,
+            usb_values: crate::usb::suggestions,
         };
         form.reload(text);
         form
@@ -372,6 +387,7 @@ impl Form {
         };
         self.problem = problem;
         self.rows = rows(&table, text);
+        self.collect_languages();
         self.navigation = navigation::Navigation::default();
         self.editing = None;
         self.suggestions.close();
@@ -389,13 +405,15 @@ impl Form {
             return;
         }
         let editing = self.editing.take();
-        let selected = self.selected_field().map(|field| field.path.clone());
+        let selected = self
+            .selected_field()
+            .map(|field| (field.path.clone(), field.control.clone()));
         self.reload(text);
-        if let (Some(editing), Some(path)) = (editing, selected) {
+        if let (Some(editing), Some((path, control))) = (editing, selected) {
             if let Some(index) = self
                 .rows
                 .iter()
-                .position(|row| matches!(row, Row::Field(field) if field.path == path))
+                .position(|row| matches!(row, Row::Field(field) if field.path == path && (!matches!(control, Control::Usb(_)) || control == field.control)))
             {
                 self.selected = index;
                 self.editing = Some(editing);
@@ -457,8 +475,12 @@ impl Form {
     /// Selects a setting and returns the commit made while leaving the current field.
     /// Validation failure retains that field and its draft.
     pub fn select_with_outcome(&mut self, name: &str) -> Option<Outcome> {
+        let expanded = self.searching() || name.starts_with("lsp.");
+        if expanded {
+            self.show_languages(true);
+        }
         let found = self.rows.iter().position(|row| match row {
-            Row::Field(field) => {
+            Row::Field(field) if !field.path.is_empty() => {
                 let keys: Vec<&str> = field
                     .path
                     .iter()
@@ -467,12 +489,18 @@ impl Form {
                         Seg::Index(_) => None,
                     })
                     .collect();
-                keys.join(".") == name || keys.first() == Some(&name)
+                keys.join(".") == name
+                    || keys.first() == Some(&name)
+                    || (name == "remote.hosts" && keys.starts_with(&["remote", "hosts"]))
             }
+            Row::Button(_, _, Button::AddHost) => name == "remote.hosts",
             _ => false,
-        })?;
-        self.navigation.search = None;
-        Some(self.leave_to(found))
+        });
+        let outcome = found.map(|row| self.leave_to(row));
+        if expanded && (found.is_some() || !self.searching()) {
+            self.finish_search();
+        }
+        outcome
     }
 
     pub fn scroll_position(&self, shown: usize) -> robotou_core::ScrollPosition {
@@ -552,6 +580,25 @@ impl Form {
         }
     }
 
+    pub(super) fn focus_hints(&self) -> Option<Vec<(String, String)>> {
+        use crate::hintbar::{choice_hints, completion_hints, pairs};
+        if self.searching() || self.choosing() {
+            return Some(choice_hints());
+        }
+        if self.suggestions.is_open() {
+            return Some(completion_hints());
+        }
+        self.editing.as_ref()?;
+        let mut hints = pairs(&[("Ctrl+S", "validate/save")]);
+        if self.selected_offers_suggestions() {
+            hints.push(("Ctrl+Space".into(), "suggestions".into()));
+        }
+        if self.selected_field().is_some() {
+            hints.push(("Tab".into(), "next field".into()));
+        }
+        Some(hints)
+    }
+
     pub(super) fn choosing(&self) -> bool {
         self.editing.is_none() && self.selected_is_choice() && self.suggestions.is_open()
     }
@@ -583,6 +630,7 @@ impl Form {
     }
 
     pub fn handle_key(&mut self, key: &KeyEvent) -> Outcome {
+        let key = &robotou_core::suggest::form_key(*key);
         if self.searching() {
             return self.search_key(key);
         }
@@ -603,7 +651,20 @@ impl Form {
         let offers = self.selected_offers_suggestions();
         if offers && key.code == KeyCode::Char(' ') && key.modifiers.contains(KeyModifiers::CONTROL)
         {
-            self.refresh_suggestions(false);
+            if self
+                .selected_field()
+                .is_some_and(|f| matches!(f.control, Control::Usb(_)))
+            {
+                if self.editing.is_none() {
+                    self.activate(1);
+                }
+                let typed = self.editing.as_ref().map(Input::string).unwrap_or_default();
+                let usb_values = self.usb_values;
+                self.suggestions
+                    .request_values("", move || usb_values(&typed));
+            } else {
+                self.refresh_suggestions(false);
+            }
             return Outcome::None;
         }
         if offers {
@@ -616,8 +677,10 @@ impl Form {
         let list_control = self
             .selected_field()
             .is_some_and(|field| field.control == Control::List);
+        // Field navigation leaves an edit through the same validation as a click.
+        // Command buttons (e.g. Add host) still require explicit submission.
         if self.editing.is_some()
-            && list_control
+            && self.selected_field().is_some()
             && matches!(
                 key.code,
                 KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down
@@ -683,14 +746,14 @@ impl Form {
             self.armed = false;
         }
         match key.code {
-            KeyCode::Char('/') => {
+            _ if robotou_core::keymap::control(key, 'f') => {
                 self.start_search();
                 Outcome::None
             }
-            KeyCode::Char('[') | KeyCode::BackTab => self.section_step(false),
+            KeyCode::Char('[') => self.section_step(false),
             KeyCode::Char(']') => self.section_step(true),
-            KeyCode::Up => self.step(-1),
-            KeyCode::Down => self.step(1),
+            KeyCode::Up | KeyCode::BackTab => self.step(-1),
+            KeyCode::Down | KeyCode::Tab => self.step(1),
             KeyCode::PageUp => self.step(-10),
             KeyCode::PageDown => self.step(10),
             KeyCode::Home => {
@@ -701,7 +764,6 @@ impl Form {
             }
             KeyCode::End => self.step(isize::MAX),
             KeyCode::Enter | KeyCode::Char(' ') => self.activate(1),
-            KeyCode::Tab => self.section_step(true),
             KeyCode::Right => self.cycle(1),
             KeyCode::Left => self.cycle(-1),
             KeyCode::Delete | KeyCode::Backspace => self.reset(),
@@ -724,14 +786,13 @@ impl Form {
         }
         if let Some(field) = self.selected_field().cloned() {
             if matches!(field.control, Control::Choice(_)) && self.editing.is_none() {
-                return Outcome::Change(
-                    Change::Set(field.path, Value::from(candidate.value)),
-                    field.label,
-                );
+                return self.choose_value(field, candidate.value);
             }
         }
         self.editing = Some(Input::new(&candidate.value));
-        self.refresh_suggestions(candidate.folder);
+        if candidate.folder {
+            self.refresh_suggestions(true);
+        }
         Outcome::None
     }
 
@@ -762,7 +823,7 @@ impl Form {
         self.selected_takes_path()
             || matches!(
                 field.control,
-                Control::Choice(_) | Control::Number(..) | Control::Words
+                Control::Choice(_) | Control::Number(..) | Control::Words | Control::Usb(_)
             )
             || matches!(field.path.as_slice(), [.., Seg::Key(key)] if key == "api_key_env" || key == "destination")
     }
@@ -804,6 +865,11 @@ impl Form {
         };
         let values: Vec<String> = match field.control {
             Control::Choice(options) => options,
+            // Only enumerate hardware on explicit Ctrl+Space.
+            Control::Usb(_) => {
+                self.suggestions.close();
+                return;
+            }
             Control::Words if !typed.contains(char::is_whitespace) => {
                 let current = typed.clone();
                 self.suggestions
@@ -894,7 +960,11 @@ impl Form {
                     field.label.clone(),
                 ),
                 Control::Choice(_) => self.cycle(by),
-                Control::Number(..) | Control::Text | Control::Words | Control::List => {
+                Control::Number(..)
+                | Control::Text
+                | Control::Words
+                | Control::List
+                | Control::Usb(_) => {
                     let now = field.value.clone().unwrap_or_default();
                     self.editing = Some(Input::new(&now));
                     Outcome::None
@@ -939,17 +1009,23 @@ impl Form {
         let at = options.iter().position(|o| o == now).unwrap_or(0) as isize;
         let len = options.len() as isize;
         let next = &options[(at + by).rem_euclid(len) as usize];
-        Outcome::Change(
-            Change::Set(field.path.clone(), Value::from(next.as_str())),
-            field.label.clone(),
-        )
+        self.choose_value(field.clone(), next.clone())
     }
 
     /// Delete on a setting: back to its default.
     fn reset(&mut self) -> Outcome {
         match self.selected_field() {
+            Some(field) if field.path.is_empty() => {
+                self.choose_value(field.clone(), field.default.clone())
+            }
             Some(field) if field.value.is_some() => {
-                Outcome::Change(Change::Remove(field.path.clone()), field.label.clone())
+                let change = match &field.control {
+                    Control::Usb(host) => {
+                        Change::Usb(field.path.clone(), host.clone(), String::new())
+                    }
+                    _ => Change::Remove(field.path.clone()),
+                };
+                Outcome::Change(change, field.label.clone())
             }
             _ => Outcome::None,
         }
@@ -999,6 +1075,15 @@ impl Form {
         let Some(field) = self.selected_field().cloned() else {
             return Outcome::None;
         };
+        if let Control::Usb(host) = field.control {
+            if typed == field.value.as_deref().unwrap_or_default() {
+                return Outcome::None;
+            }
+            if usb_ids(&typed).is_err() {
+                self.editing = Some(input);
+            }
+            return Outcome::Change(Change::Usb(field.path, host, typed), field.label);
+        }
         if field.control == Control::List {
             let strings = typed
                 .split('\n')
@@ -1022,6 +1107,12 @@ impl Form {
         let typed = typed.trim();
         if typed.is_empty() {
             return Outcome::Change(Change::Remove(field.path), field.label);
+        }
+        if field.path == path(&["ui", "launcher_order"])
+            && crate::persist::parse_launcher_order(typed).is_err()
+        {
+            self.editing = Some(input);
+            return Outcome::Change(Change::Set(field.path, Value::from(typed)), field.label);
         }
         let value = match field.control {
             Control::Number(..) => match typed.parse::<i64>() {
@@ -1047,7 +1138,7 @@ impl Form {
     pub fn handle_mouse(&mut self, ev: &MouseEvent) -> Outcome {
         if self.searching() {
             if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
-                self.navigation.search = None;
+                self.finish_search();
             }
             return Outcome::None;
         }
@@ -1407,7 +1498,6 @@ fn shown(value: &toml::Value) -> String {
     }
 }
 
-/// The settings the form shows: `(section, key, what it does, control, default)`.
 /// A fixed setting: `(section, key, control, default)`.
 type Fixed = (&'static str, &'static str, Control, &'static str);
 
@@ -1429,7 +1519,7 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
             vec![(
                 "keys",
                 "preset",
-                choice(&["jetbrains", "vscode"]),
+                choice(&["jetbrains", "vscode", "mac"]),
                 "jetbrains",
             )],
         ),
@@ -1490,6 +1580,8 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
                 ("sync", "retry", Control::Toggle, "true"),
                 ("sync", "mail", Control::Toggle, "false"),
                 ("sync", "mail_minutes", Control::Number(1, 1440), "1"),
+                #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+                ("sync", "mail_desktop", Control::Toggle, "false"),
                 ("sync", "calendar", Control::Toggle, "false"),
                 ("sync", "calendar_minutes", Control::Number(1, 1440), "5"),
                 ("sync", "todo", Control::Toggle, "false"),
@@ -1512,6 +1604,15 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
     ]
 }
 
+/// Names and descriptions for global search. Never read profile values here.
+pub(crate) fn fixed_fields() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    fixed().into_iter().flat_map(|(heading, fields)| {
+        fields
+            .into_iter()
+            .map(move |(section, key, _, _)| (heading, section, key))
+    })
+}
+
 /// What each fixed setting does.
 pub fn help_of(section: &str, key: &str) -> &'static str {
     match (section, key) {
@@ -1529,7 +1630,7 @@ pub fn help_of(section: &str, key: &str) -> &'static str {
         ("ui", "status_metrics_net") => "Show target host network RX/TX rate in the status bar",
         ("ui", "status_metrics_battery") => "Show battery level when a battery is present",
         ("ui", "status_metrics_rtt") => "Show remote connection latency and quality on remote workspaces",
-        ("keys", "preset") => "Key preset: jetbrains (default) or vscode",
+        ("keys", "preset") => "Key preset: jetbrains (default), vscode or mac",
         ("agent", "provider") => "The agent's provider: claude, ollama, …",
         ("agent", "effort") => "How hard the agent thinks: low to max",
         ("agent", "max_tool_rounds") => "Most tool rounds the agent takes for one reply",
@@ -1548,9 +1649,10 @@ pub fn help_of(section: &str, key: &str) -> &'static str {
         ("sync", "retry") => "Retry early after a connection failure",
         ("sync", "mail") => "Refresh unlocked mail folders",
         ("sync", "mail_minutes") => "Mail interval (minutes)",
-        ("sync", "calendar") => "Outlook calendar · authorize with s → A",
+        ("sync","mail_desktop")=>"Desktop mail notifications",
+        ("sync", "calendar") => "Outlook calendar · authorize with Shift+S → A",
         ("sync", "calendar_minutes") => "Calendar interval (minutes)",
-        ("sync", "todo") => "Microsoft To Do · authorize with u → A",
+        ("sync", "todo") => "Microsoft To Do · authorize with Shift+S → A",
         ("sync", "todo_minutes") => "To Do interval (minutes)",
         ("vault", "remember") => "Remember the 2FA and mail passphrase",
         _ => "",
@@ -1626,6 +1728,7 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
         if heading == "Automatic sync" {
             for (label, command) in [
                 ("Sync selected modules now", "sync.now"),
+                ("Retry failed sync modules", "sync.retry"),
                 ("Sync history", "sync.history"),
             ] {
                 out.push(Row::Button(label, String::new(), Button::Command(command)));
@@ -1651,7 +1754,7 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
         value: lookup(table, &install_path).map(shown),
         path: install_path,
         label: tr("Install missing servers").to_string(),
-        help: "Whether to ask before installing a missing language server",
+        help: "Ask once per project, always install on file open, or never install",
         control: Control::Choice(vec!["ask".into(), "always".into(), "never".into()]),
         default: "ask".into(),
         on: false,
@@ -1679,6 +1782,20 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
         }
     }
     languages.sort();
+    let collapsed = tr("Auto-detect").to_owned();
+    out.push(Row::Field(Field {
+        path: Vec::new(),
+        label: tr("Language overrides").to_string(),
+        help: "Choose a language to edit its server. Detection stays automatic.",
+        control: Control::Choice(
+            std::iter::once(collapsed.clone())
+                .chain(languages.iter().cloned())
+                .collect(),
+        ),
+        default: collapsed,
+        value: None,
+        on: false,
+    }));
     for language in languages {
         let base = defaults
             .languages()
@@ -1695,23 +1812,32 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
             value: enabled.map(shown),
             on: enabled.and_then(toml::Value::as_bool).unwrap_or(true),
         }));
-        let install_path = path(&["lsp", &language, "install"]);
-        let install = lookup(table, &install_path);
-        out.push(Row::Field(Field {
-            path: install_path,
-            label: format!("  {}", tr("Install automatically")),
-            help: "Allow robotou to offer or install this default server",
-            control: Control::Toggle,
-            default: "true".into(),
-            value: install.map(shown),
-            on: install.and_then(toml::Value::as_bool).unwrap_or(true),
-        }));
+        let managed = robotou_lsp::install::spec(&language).is_some_and(|spec| {
+            !matches!(spec.method, robotou_lsp::install::InstallMethod::Manual(_))
+        });
+        if managed {
+            let install_path = path(&["lsp", &language, "install"]);
+            let install = lookup(table, &install_path);
+            out.push(Row::Field(Field {
+                path: install_path,
+                label: format!("  {}", tr("Install automatically")),
+                help: "Allow robotou to offer or install this default server",
+                control: Control::Toggle,
+                default: "true".into(),
+                value: install.map(shown),
+                on: install.and_then(toml::Value::as_bool).unwrap_or(true),
+            }));
+        }
         let command_path = path(&["lsp", &language, "command"]);
         out.push(Row::Field(Field {
             value: lookup(table, &command_path).map(shown),
             path: command_path,
             label: format!("  {}", tr("command")),
-            help: "Its command and arguments",
+            help: if managed {
+                "Its command and arguments"
+            } else {
+                "Uses a language server from PATH on the project host"
+            },
             control: Control::Words,
             default: base.unwrap_or_default(),
             on: false,
@@ -1719,7 +1845,20 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
     }
 
     out.push(Row::Heading("Add-ons"));
+    let order = path(&["ui", "launcher_order"]);
+    out.push(Row::Field(Field {
+        value: lookup(table, &order).map(shown),
+        path: order,
+        label: tr("Launcher order").to_string(),
+        help: "Space-separated IDs, e.g. db mail otp calendar todo. Settings stays last.",
+        control: Control::Text,
+        default: "db mail otp".into(),
+        on: false,
+    }));
     for descriptor in crate::addons::descriptors() {
+        if descriptor.id.as_str() == "quark" {
+            continue;
+        }
         let enabled_path = path(&["addons", descriptor.id.as_str(), "enabled"]);
         let enabled = lookup(table, &enabled_path);
         let default = crate::addons::default_enabled(descriptor.id.as_str());
@@ -1742,6 +1881,32 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
                 },
             ));
         }
+    }
+
+    out.push(Row::Heading("Advanced features"));
+    let usb_enabled = crate::addons::usb_configured(table);
+    for (at, label, help) in [
+        (
+            path(&["addons", "quark", "enabled"]),
+            "Quark Drive",
+            "Show Quark Drive in File. Unmount before disabling.",
+        ),
+        (
+            path(&["advanced", "usb_mapping"]),
+            "USB mapping",
+            "Show USB devices in File and remote host settings. Turning off stops sharing.",
+        ),
+    ] {
+        let value = lookup(table, &at);
+        out.push(Row::Field(Field {
+            path: at,
+            label: tr(label).to_string(),
+            help,
+            control: Control::Toggle,
+            default: "false".into(),
+            value: value.map(shown),
+            on: value.and_then(toml::Value::as_bool).unwrap_or(false),
+        }));
     }
 
     out.push(Row::Heading("Plugins"));
@@ -1842,7 +2007,11 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
                 "What ssh connects to: user@host or a Host of ~/.ssh/config",
             ),
             ("root", "The project folder on the host"),
+            ("usb", "Ctrl+Space selects USB models. Saving allows future mapping attempts for each VID:PID. Forwarding is inactive."),
         ] {
+            if key == "usb" && !usb_enabled {
+                continue;
+            }
             let at = vec![
                 Seg::Key("remote".into()),
                 Seg::Key("hosts".into()),
@@ -1854,7 +2023,7 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
                 path: at,
                 label: format!("{id} · {key}"),
                 help,
-                control: Control::Text,
+                control: if key == "usb" { Control::Usb(Box::new(host.clone())) } else { Control::Text },
                 default: String::new(),
                 on: false,
             }));
@@ -1935,6 +2104,21 @@ pub fn chrome() -> Vec<&'static str> {
     out
 }
 
+fn usb_ids(typed: &str) -> Result<Array> {
+    let mut seen = std::collections::HashSet::new();
+    let mut ids = Array::new();
+    for word in typed.split_whitespace() {
+        let id = robotou_usb::UsbId::parse(word).map_err(|_| {
+            anyhow::anyhow!(t!("Enter USB models as VID:PID, for example 0483:374b"))
+        })?;
+        if !seen.insert(id) {
+            bail!(t!("This USB model is already listed"));
+        }
+        ids.push(id.to_string());
+    }
+    Ok(ids)
+}
+
 /// `text` with `change` made, comments and everything else kept.
 pub fn apply(text: &str, change: &Change) -> Result<String> {
     let mut doc: DocumentMut = text.parse().map_err(|_| {
@@ -1943,6 +2127,22 @@ pub fn apply(text: &str, change: &Change) -> Result<String> {
         ))
     })?;
     match change {
+        Change::Usb(at, expected, typed) => {
+            let parent = &at[..at.len() - 1];
+            let parsed: toml::Table = text.parse()?;
+            if lookup(&parsed, parent) != Some(expected.as_ref()) {
+                bail!(t!(
+                    "Host settings changed. Reload before editing USB models."
+                ));
+            }
+            let ids = usb_ids(typed)?;
+            let table = table_at(doc.as_table_mut(), parent)?;
+            if ids.is_empty() {
+                table.remove("usb");
+            } else {
+                table.insert("usb", Item::Value(Value::Array(ids)));
+            }
+        }
         Change::Set(at, value) => {
             let (Some(Seg::Key(key)), parent) = (at.last(), &at[..at.len() - 1]) else {
                 bail!(t!(
@@ -2039,6 +2239,88 @@ pub fn apply(text: &str, change: &Change) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const HOST: &str =
+        "[advanced]\nusb_mapping=true\n[[remote.hosts]]\nid='dev'\ndestination='lab'\nroot='/work' # keep\nusb=['1234:abcd']\n";
+
+    #[test]
+    fn advanced_switches_preserve_host_models_and_hide_the_field_on_reset() {
+        let old = HOST.split_once("[[remote.hosts]]").unwrap().1;
+        let old = format!("[[remote.hosts]]{old}");
+        let mut form = Form::new(&old);
+        assert!(!form.select("remote.hosts.usb"));
+        for path in ["addons.quark.enabled", "advanced.usb_mapping"] {
+            assert!(form.select(path));
+            assert!(!form.selected_field().unwrap().on);
+        }
+        let Outcome::Change(set, _) = form.activate(1) else {
+            panic!()
+        };
+        let edited = apply(&old, &set).unwrap();
+        form.reload(&edited);
+        assert!(form.select("remote.hosts.usb"));
+        assert!(form.select("advanced.usb_mapping"));
+        let Outcome::Change(reset, _) = form.reset() else {
+            panic!()
+        };
+        let reset = apply(&edited, &reset).unwrap();
+        assert!(reset.contains("usb=['1234:abcd']"));
+        form.reload(&reset);
+        assert!(!form.select("remote.hosts.usb"));
+    }
+
+    #[test]
+    fn usb_model_completion_preserves_existing_entries_and_rechecks_host_before_save() {
+        let mut form = Form::new(HOST);
+        assert!(form.select("remote.hosts.usb"));
+        form.usb_values = |typed| {
+            vec![robotou_core::suggest::Candidate {
+                value: format!("{typed} 0483:374B"),
+                label: "Probe".into(),
+                folder: false,
+            }]
+        };
+        form.handle_key(&KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !form.poll() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        assert!(matches!(form.handle_key(&tab), Outcome::None));
+        let Outcome::Change(change, _) = form.handle_key(&enter) else {
+            panic!()
+        };
+        assert!(apply(&HOST.replace("lab", "other"), &change).is_err());
+        let updated = apply(HOST, &change).unwrap();
+        assert!(updated.contains("# keep"));
+        let profiles = robotou_remote::hosts::profiles_from_toml(&updated).unwrap();
+        assert_eq!(profiles[0].usb, ["1234:abcd", "0483:374b"]);
+        form.reload(&updated);
+        let Outcome::Change(remove, _) = form.reset() else {
+            panic!()
+        };
+        assert!(apply(&updated.replace("dev", "other"), &remove).is_err());
+        assert!(!apply(&updated, &remove).unwrap().contains("usb="));
+    }
+
+    #[test]
+    fn usb_invalid_or_duplicate_model_keeps_draft_only_on_original_host() {
+        for word in [" bad", " 1234:ABCD"] {
+            let mut form = Form::new(HOST);
+            assert!(form.select("remote.hosts.usb"));
+            form.activate(1);
+            form.paste(word);
+            let Outcome::Change(change, _) = form.commit_pending() else {
+                panic!()
+            };
+            assert!(apply(HOST, &change).is_err());
+            assert!(form.editing.is_some());
+            form.reload_preserving_edit(&HOST.replace("dev", "other"));
+            assert!(form.editing.is_none());
+        }
+    }
 
     fn field<'a>(form: &'a Form, name: &str) -> &'a Field {
         form.rows
@@ -2236,8 +2518,11 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert!(form.suggestions.is_open());
+        assert_eq!(form.focus_hints(), Some(crate::hintbar::completion_hints()));
         form.handle_key(&KeyEvent::from(KeyCode::Tab));
         let expected = key_file.display().to_string();
+        assert!(!form.suggestions.is_open());
+        assert_eq!(form.focus_hints().unwrap()[0].0, "Ctrl+S");
         assert_eq!(
             form.editing.as_ref().map(Input::string).as_deref(),
             Some(expected.as_str())
@@ -2370,6 +2655,34 @@ mod tests {
     }
 
     #[test]
+    fn launcher_order_round_trips_and_invalid_input_stays_editable() {
+        let text = "# keep\n[ui]\nhints = 'smart'\n".to_owned();
+        let mut form = Form::new(&text);
+        assert!(form.select("ui.launcher_order"));
+        form.handle_key(&KeyCode::Enter.into());
+        form.paste("otp calendar db");
+        let Outcome::Change(set, _) = form.handle_key(&KeyCode::Enter.into()) else {
+            panic!()
+        };
+        assert!(set.launcher_order());
+        let edited = apply(&text, &set).unwrap();
+        assert!(edited.contains("# keep"));
+        assert_eq!(
+            crate::persist::ui_launcher_order(&edited).unwrap(),
+            ["otp", "calendar", "db"]
+        );
+        form.reload(&edited);
+        assert!(form.select("ui.launcher_order"));
+        form.handle_key(&KeyCode::Enter.into());
+        form.paste(" otp");
+        let Outcome::Change(bad, _) = form.handle_key(&KeyCode::Enter.into()) else {
+            panic!()
+        };
+        assert!(crate::persist::ui_launcher_order(&apply(&edited, &bad).unwrap()).is_err());
+        assert!(form.editing.is_some());
+    }
+
+    #[test]
     fn lsp_install_root_round_trips_in_user_settings() {
         use crate::panes::settings::storage::FileKind;
         let text = "# keep\n[lsp]\ninstall = 'ask'\n[lsp.rust]\nenabled = false\n";
@@ -2400,6 +2713,25 @@ mod tests {
         assert!(FileKind::Config
             .validate("[lsp]\ninstall_root = '../workspace'")
             .is_err());
+    }
+
+    #[test]
+    fn tab_and_arrows_follow_fields_instead_of_skipping_a_section() {
+        let mut form = Form::new("");
+        assert!(form.select("ui.language"));
+        let start = form.selected;
+        form.handle_key(&KeyCode::Down.into());
+        let next = form.selected;
+        assert_ne!(start, next);
+        for reverse in [
+            KeyEvent::from(KeyCode::BackTab),
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT),
+        ] {
+            form.handle_key(&reverse);
+            assert_eq!(form.selected, start);
+            form.handle_key(&KeyCode::Tab.into());
+            assert_eq!(form.selected, next);
+        }
     }
 
     #[test]

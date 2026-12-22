@@ -1821,6 +1821,7 @@ impl App {
     }
 
     pub(crate) fn workspace_changed(&mut self) {
+        self.preview_window = None;
         self.transfers.revoke_source();
         self.lsp_install_questions.clear();
         self.workspace_generation = self.workspace_generation.wrapping_add(1);

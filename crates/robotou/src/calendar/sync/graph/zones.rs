@@ -1,6 +1,5 @@
-//! The local calendar stores a fixed offset, not a time-zone rule. Never use
-//! the machine's current offset to interpret an Outlook wall clock. Windows
-//! names containing "Standard Time" are NOT necessarily fixed (e.g. Pacific).
+//! Keep existing fixed-offset rows stable. For seasonal zones, resolve each
+//! civil boundary with the bundled IANA rules, never the machine's offset.
 use super::*;
 
 // Windows name, aliases, minutes east of UTC, first full supported year.
@@ -114,7 +113,59 @@ fn numeric(zone: &str) -> Option<i32> {
     (minutes < 60 && total <= 14 * 60).then_some(sign * total)
 }
 
-pub(super) fn offset(zone: &str, year: i32) -> Result<FixedOffset> {
+// Windows IDs map to their representative IANA zone. Keep distinct IANA
+// regions distinct even if their current UTC offsets happen to match.
+const NAMED: &[(&str, Tz)] = &[
+    ("Eastern Standard Time", chrono_tz::America::New_York),
+    ("Central Standard Time", chrono_tz::America::Chicago),
+    ("Mountain Standard Time", chrono_tz::America::Denver),
+    ("Pacific Standard Time", chrono_tz::America::Los_Angeles),
+    ("Alaskan Standard Time", chrono_tz::America::Anchorage),
+    ("Atlantic Standard Time", chrono_tz::America::Halifax),
+    ("Newfoundland Standard Time", chrono_tz::America::St_Johns),
+    ("GMT Standard Time", chrono_tz::Europe::London),
+    ("W. Europe Standard Time", chrono_tz::Europe::Berlin),
+    ("Romance Standard Time", chrono_tz::Europe::Paris),
+    ("Central Europe Standard Time", chrono_tz::Europe::Budapest),
+    ("Central European Standard Time", chrono_tz::Europe::Warsaw),
+    ("FLE Standard Time", chrono_tz::Europe::Kyiv),
+    ("GTB Standard Time", chrono_tz::Europe::Bucharest),
+    ("AUS Eastern Standard Time", chrono_tz::Australia::Sydney),
+    (
+        "Cen. Australia Standard Time",
+        chrono_tz::Australia::Adelaide,
+    ),
+    ("New Zealand Standard Time", chrono_tz::Pacific::Auckland),
+];
+
+pub(super) fn wire_name(zone: Tz) -> &'static str {
+    NAMED
+        .iter()
+        .find_map(|&(name, tz)| (tz == zone).then_some(name))
+        .unwrap_or(zone.name())
+}
+
+fn named(zone: &str) -> Option<Tz> {
+    NAMED
+        .iter()
+        .find_map(|&(name, tz)| name.eq_ignore_ascii_case(zone).then_some(tz))
+        .or_else(|| zone.contains('/').then(|| zone.parse().ok()).flatten())
+}
+
+pub(super) fn local(zone: &str, time: NaiveDateTime) -> Result<DateTime<FixedOffset>> {
+    let zone = zone.trim();
+    if let Ok(offset) = offset(zone, time.year()) {
+        return offset
+            .from_local_datetime(&time)
+            .single()
+            .context(Skip("zone_rules"));
+    }
+    named(zone)
+        .and_then(|tz| named_time(tz, time))
+        .context(Skip("zone_rules"))
+}
+
+fn offset(zone: &str, year: i32) -> Result<FixedOffset> {
     let zone = zone.trim();
     let minutes = FIXED
         .iter()
@@ -142,16 +193,28 @@ pub(super) fn wire_zone(start: DateTime<FixedOffset>) -> Option<&'static str> {
 pub(super) fn series_start(
     item: &Value,
     start: DateTime<FixedOffset>,
-) -> Result<DateTime<FixedOffset>> {
+) -> Result<(DateTime<FixedOffset>, Option<Tz>)> {
     let range = &item["recurrence"]["range"];
-    for field in [&range["recurrenceTimeZone"], &item["originalStartTimeZone"]] {
+    for field in [
+        &range["recurrenceTimeZone"],
+        &item["originalStartTimeZone"],
+        &item["start"]["timeZone"],
+    ] {
         if field.is_null() {
             continue;
         }
         let name = field.as_str().context(Skip("zone_rules"))?.trim();
-        if !name.is_empty() {
-            return Ok(start.with_timezone(&offset(name, start.year())?));
+        if name.is_empty() {
+            continue;
         }
+        if let Ok(offset) = offset(name, start.year()) {
+            return Ok((start.with_timezone(&offset), None));
+        }
+        let zone = named(name).context(Skip("zone_rules"))?;
+        let wall = start.with_timezone(&zone).naive_local();
+        let resolved = named_time(zone, wall).context(Skip("zone_rules"))?;
+        ensure!(resolved == start, Skip("zone_rules"));
+        return Ok((resolved, Some(zone)));
     }
-    Ok(start)
+    anyhow::bail!(Skip("zone_rules"))
 }

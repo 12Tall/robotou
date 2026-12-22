@@ -1,8 +1,8 @@
 ---
 source: crates/robotou/src/tests.rs
-expression: screen(&mut app)
+expression: value
 ---
-" File Edit View Go Run Help │  ⚷ OTP   ⛁ DB   ✉ Mail   ⚙ Settings       files   git   term   agent  "
+" File Edit Sessions View Go Run Help │ ⛁ DB ✉ Mail ⚷ OTP            files git term agent ⚙ Settings "
 " files ────── +  +/  ⟳  .* ┐ editor ────────────────────────────────────────────────────────────────"
 "   ..                      │  hello.rs ×                                                            "
 " ▾ 🗁 project               │  1 fn main() {                                                         "
@@ -29,6 +29,6 @@ expression: screen(&mut app)
 "                           │                                                                        "
 "                           │                                                                        "
 "                           │                                                                        "
-"  Ctrl+Z undo  Ctrl+D dup  Ctrl+/ comment  Ctrl+Shift+N search  Ctrl+Shift+A all actions            "
+"  Ctrl+Z undo  Ctrl+D dup  Ctrl+/ comment  Ctrl+F find  Alt+N search  Alt+A all actions             "
 " ⌂ local │ ⊘ 0  ⚠ 0  code › hello.rs                                          │ Ln 2, Col 20 │ Rust "
-" ⌂ local                                                                                            "
+" Alt+K Shortcuts                                                                                    "

@@ -2641,6 +2641,7 @@ fn non_linux_platform_factory_is_unsupported() {
 
 #[cfg(target_os = "linux")]
 mod linux_inventory {
+    mod export;
     use super::*;
     use std::fs;
     use std::os::unix::fs::symlink;

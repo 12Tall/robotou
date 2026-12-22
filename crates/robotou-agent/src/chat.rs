@@ -17,7 +17,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use robotou_core::t;
+use robotou_core::{t, AgentDraftReference};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -56,6 +56,9 @@ pub enum CardState {
     Approved,
     ApprovedAll,
     Rejected,
+    Failed,
+    CommandExit(i32),
+    CommandUnconfirmed,
 }
 
 /// One thing on screen. The view is what the user sees; the history is what the model sees.
@@ -140,6 +143,27 @@ pub struct PendingCall {
     pub sent: bool,
     /// The pane has already asked the app for the preview of the card.
     pub previewed: bool,
+    pub review: Option<robotou_core::pane::AgentFileReview>,
+    approved_at: Option<std::time::Instant>,
+}
+
+impl PendingCall {
+    /// Some actions require a single-use approval tied to a target.
+    pub(crate) fn once_ready(&self, remote: bool) -> Option<bool> {
+        use robotou_core::pane::AgentFileReview as Review;
+        if self.name == "run_command" {
+            return Some(matches!(self.review, Some(Review::Command(_))));
+        }
+        if !matches!(self.name.as_str(), "edit_file" | "write_file") {
+            return None;
+        }
+        match &self.review {
+            Some(Review::Remote { .. }) => Some(remote),
+            Some(Review::Fetching) => Some(false),
+            _ if remote => Some(false),
+            _ => None,
+        }
+    }
 }
 
 /// One line of the action log.
@@ -148,13 +172,74 @@ pub struct LogEntry {
     /// `HH:MM:SS` in UTC.
     pub time: String,
     pub tool: String,
-    /// The arguments, compact JSON cut to one line.
+    /// A bounded command excerpt or compact JSON for other tools.
     pub args: String,
     /// `auto`, `approved`, `approved-all`, `rejected` or `invalid`.
     pub decision: String,
     pub ok: bool,
     /// The first line of the result, with the number of lines that follow.
     pub result: String,
+    /// Only the reviewed destination and timing, no extra copy of command output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<CommandLog>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandLog {
+    pub context: Vec<String>,
+    pub elapsed_ms: Option<u64>,
+    pub state: CardState,
+}
+
+impl CommandLog {
+    fn from_call(call: &PendingCall, view: &[ViewItem], ok: bool, content: &str) -> Option<Self> {
+        if call.name != "run_command" || call.decision == Some(Decision::Invalid) {
+            return None;
+        }
+        // Only inspect the server-generated status line, never the command's own output.
+        let status = content.lines().next().unwrap_or_default();
+        let state = if call.decision == Some(Decision::Rejected) {
+            CardState::Rejected
+        } else if ok {
+            status
+                .strip_prefix("exit code ")
+                .and_then(|s| s.parse().ok())
+                .map_or(CardState::Failed, CardState::CommandExit)
+        } else if status.starts_with("started as job ")
+            || status.starts_with("the connection broke; job ")
+        {
+            CardState::CommandUnconfirmed
+        } else {
+            CardState::Failed
+        };
+        let context = view
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                ViewItem::Approval { call_id, lines, .. } if call_id == &call.id => {
+                    // Server, working directory and effective timeout precede the script.
+                    Some(lines.iter().take(3).cloned().collect())
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        Some(Self {
+            context,
+            state,
+            elapsed_ms: call.approved_at.map(|t| t.elapsed().as_millis() as u64),
+        })
+    }
+}
+
+/// Marks belong to one fully previewed local round, never to a saved session.
+#[derive(Debug, Default)]
+pub(crate) struct FileBatch {
+    pub cursor: usize,
+    pub marked: BTreeSet<usize>,
+    pub undo: Vec<usize>,
+    pub confirming: bool,
+    /// Present only for local file history. Cache the current diff while navigating.
+    pub history_preview: Option<Vec<String>>,
 }
 
 /// Per-run state that is not saved.
@@ -172,6 +257,7 @@ pub struct Run {
     pub turn_start: usize,
     /// The calls of the turn in progress; empty when no tool is pending.
     pub calls: Vec<PendingCall>,
+    pub(crate) batch: Option<FileBatch>,
     /// The call whose card is taking a reason (`r`): the next Enter rejects it with the input.
     pub reason_for: Option<String>,
 }
@@ -193,6 +279,11 @@ pub struct Chat {
     pub input: String,
     /// Cursor as a char index into `input`.
     pub cursor: usize,
+    /// Structured file and editor references waiting with this draft.
+    pub draft_references: Vec<AgentDraftReference>,
+    /// First reference on screen and the last rendered page size. Local to this chat.
+    pub(crate) reference_first: usize,
+    pub(crate) reference_rows: usize,
     /// Lines scrolled up from the bottom of the view; 0 follows the newest output.
     pub scroll: usize,
     /// The model that served the last turn, when it differs from the requested one.
@@ -202,6 +293,8 @@ pub struct Chat {
     pub approve_all: BTreeSet<String>,
     /// What the tools did, oldest first.
     pub log: Vec<LogEntry>,
+    pub(crate) changes: Vec<robotou_core::pane::AgentFileChange>,
+    pub(crate) confirmed_changes: Vec<robotou_core::pane::AgentFileChange>,
 }
 
 impl Chat {
@@ -218,11 +311,16 @@ impl Chat {
             state: ChatState::Idle,
             input: String::new(),
             cursor: 0,
+            draft_references: Vec::new(),
+            reference_first: 0,
+            reference_rows: 0,
             scroll: 0,
             served_by: None,
             run: Run::default(),
             approve_all: BTreeSet::new(),
             log: Vec::new(),
+            changes: Vec::new(),
+            confirmed_changes: Vec::new(),
         }
     }
 
@@ -335,6 +433,7 @@ impl Chat {
     pub fn rollback(&mut self, error: String) {
         self.state = ChatState::Idle;
         self.messages.truncate(self.run.turn_start);
+        self.run.batch = None;
         self.run.calls.clear();
         self.run.reason_for = None;
         self.drop_empty_reply();
@@ -437,7 +536,7 @@ impl Chat {
     }
 
     /// Makes a pending call for each tool call of the turn. Read-only calls are allowed; write and
-    /// command calls wait for approval unless the chat approved their tool already. Invalid calls
+    /// command calls wait for approval. Commands never inherit standing approvals. Invalid calls
     /// get their error result at once and never run.
     fn open_calls(&mut self, tools: Vec<(String, String, Value)>) {
         let defs = tools::all();
@@ -452,6 +551,8 @@ impl Chat {
                 result: None,
                 sent: false,
                 previewed: false,
+                approved_at: None,
+                review: None,
             };
             let invalid = if input.is_null() {
                 Some(INVALID_JSON.to_string())
@@ -484,7 +585,7 @@ impl Chat {
                     });
                 }
                 _ => {
-                    let state = if self.approve_all.contains(&name) {
+                    let state = if !tools::single_use(&name) && self.approve_all.contains(&name) {
                         call.decision = Some(Decision::ApprovedAll);
                         CardState::ApprovedAll
                     } else {
@@ -514,7 +615,10 @@ impl Chat {
             return false;
         };
         let call = &mut self.run.calls[index];
-        if call.decision.is_some() {
+        if call.decision.is_some()
+            || (all && tools::single_use(&call.name))
+            || (call.name == "run_command" && call.once_ready(false) != Some(true))
+        {
             return false;
         }
         let decision = if all {
@@ -522,6 +626,9 @@ impl Chat {
         } else {
             Decision::Approved
         };
+        if call.name == "run_command" {
+            call.approved_at = Some(std::time::Instant::now());
+        }
         call.decision = Some(decision);
         self.set_card_state(
             call_id,
@@ -555,7 +662,7 @@ impl Chat {
 
     /// Sets the card state of a call's approval item.
     fn set_card_state(&mut self, call_id: &str, state: CardState) {
-        for item in &mut self.view {
+        for item in self.view.iter_mut().rev() {
             if let ViewItem::Approval {
                 call_id: id,
                 state: current,
@@ -564,20 +671,34 @@ impl Chat {
             {
                 if id == call_id {
                     *current = state;
+                    break;
                 }
             }
         }
     }
 
+    pub(crate) fn preview_lines(&self, id: &str) -> Option<&[String]> {
+        self.view.iter().rev().find_map(|item| match item {
+            ViewItem::Approval {
+                call_id,
+                lines,
+                state: CardState::Pending,
+                ..
+            } if call_id == id => Some(lines.as_slice()),
+            _ => None,
+        })
+    }
+
     /// Sets the preview lines of a call's card.
     pub fn set_card_lines(&mut self, call_id: &str, new_lines: Vec<String>) {
-        for item in &mut self.view {
+        for item in self.view.iter_mut().rev() {
             if let ViewItem::Approval {
                 call_id: id, lines, ..
             } = item
             {
                 if id == call_id {
-                    *lines = new_lines.clone();
+                    *lines = new_lines;
+                    break;
                 }
             }
         }
@@ -619,13 +740,22 @@ impl Chat {
         let call = &mut self.run.calls[index];
         call.result = Some((ok, content.clone()));
         let decision = call.decision.map_or("pending", Decision::label);
+        let command = CommandLog::from_call(call, &self.view, ok, &content);
         let entry = LogEntry {
             time: clock(),
             tool: call.name.clone(),
-            args: args_summary(&call.input),
+            args: if command.is_some() {
+                cut(call.input["command"].as_str().unwrap_or_default(), 120)
+            } else {
+                args_summary(&call.input)
+            },
             decision: decision.to_string(),
-            ok,
+            ok: ok
+                && command
+                    .as_ref()
+                    .is_none_or(|c| c.state == CardState::CommandExit(0)),
             result: one_line(&content),
+            command,
         };
         for item in &mut self.view {
             if let ViewItem::Tool {
@@ -636,6 +766,28 @@ impl Chat {
                     *done = Some((ok, one_line(&content)));
                 }
             }
+        }
+        if let Some(command) = &entry.command {
+            self.set_card_state(call_id, command.state);
+            if !ok && command.state != CardState::Rejected {
+                self.view.push(ViewItem::Notice {
+                    text: one_line(&content),
+                    error: true,
+                });
+            }
+        } else if !ok
+            && matches!(
+                call.decision,
+                Some(Decision::Approved | Decision::ApprovedAll)
+            )
+            && matches!(call.name.as_str(), "edit_file" | "write_file")
+        {
+            self.approve_all.remove(&call.name);
+            self.set_card_state(call_id, CardState::Failed);
+            self.view.push(ViewItem::Notice {
+                text: one_line(&content),
+                error: true,
+            });
         }
         self.log.push(entry);
         if self.log.len() > LOG_KEEP {
@@ -671,6 +823,7 @@ impl Chat {
             blocks,
             provider_raw: None,
         });
+        self.run.batch = None;
         self.run.calls.clear();
         self.run.continuations += 1;
     }
@@ -781,6 +934,22 @@ pub fn fmt_tokens(n: u64) -> String {
 
 /// `read_file src/main.rs`: the tool name and its main argument, for the view.
 pub fn label_for(name: &str, input: &Value) -> String {
+    let action = match name {
+        "personal_list" => Some("Find titles and dates"),
+        "personal_read" => Some("Share one body with this model"),
+        "calendar_save" => Some("Save calendar event"),
+        "todo_save" => Some("Save task"),
+        "todo_complete" => Some("Change task status"),
+        "memo_save" => Some("Save memo"),
+        "mail_send" => Some("Send email"),
+        _ => None,
+    };
+    if let Some(action) = action {
+        return robotou_core::i18n::tr(action).to_owned();
+    }
+    if let ("run_command", Some(command)) = (name, input["command"].as_str()) {
+        return format!("run_command {}", cut(&command.replace('\n', " ↵ "), 60));
+    }
     let target = ["path", "command", "pattern", "query", "url"]
         .iter()
         .find_map(|key| input.get(*key).and_then(Value::as_str));
@@ -872,6 +1041,105 @@ mod tests {
             stop,
             served_by: "claude-opus-5-5".into(),
         }
+    }
+
+    #[test]
+    fn saved_approve_all_does_not_auto_approve_mail_send() {
+        let mut c = chat();
+        c.approve_all.insert("mail_send".into());
+        c.open_calls(vec![(
+            "one".into(),
+            "mail_send".into(),
+            json!({"to": "test@example.org", "subject": "Demo", "body": "Line1\nLine2"}),
+        )]);
+
+        assert_eq!(c.run.calls[0].decision, None);
+    }
+
+    #[test]
+    fn saved_approve_all_does_not_auto_approve_personal_read() {
+        let mut c = chat();
+        c.approve_all.insert("personal_read".into());
+        c.open_calls(vec![(
+            "one".into(),
+            "personal_read".into(),
+            json!({"module": "memo", "id": 2}),
+        )]);
+
+        assert_eq!(c.run.calls[0].decision, None);
+    }
+
+    #[test]
+    fn personal_list_is_auto_approved() {
+        let mut c = chat();
+        c.open_calls(vec![(
+            "one".into(),
+            "personal_list".into(),
+            json!({"module": "memo"}),
+        )]);
+
+        assert_eq!(c.run.calls[0].decision, Some(Decision::Auto));
+    }
+
+    #[test]
+    fn single_use_tools_reject_approve_all_and_allow_single_approve() {
+        let mut c = chat();
+        c.open_calls(vec![
+            (
+                "mail".into(),
+                "mail_send".into(),
+                json!({"to": "test@example.org", "subject": "Demo", "body": "Line1\nLine2"}),
+            ),
+            (
+                "read".into(),
+                "personal_read".into(),
+                json!({"module": "memo", "id": 2}),
+            ),
+        ]);
+
+        assert!(!c.approve("mail", true));
+        assert!(!c.approve("read", true));
+        assert_eq!(c.run.calls[0].decision, None);
+        assert_eq!(c.run.calls[1].decision, None);
+
+        assert!(c.approve("mail", false));
+        assert!(c.approve("read", false));
+        assert_eq!(c.run.calls[0].decision, Some(Decision::Approved));
+        assert_eq!(c.run.calls[1].decision, Some(Decision::Approved));
+    }
+
+    #[test]
+    fn cannot_approve_a_rejected_call() {
+        let mut c = chat();
+        c.open_calls(vec![(
+            "one".into(),
+            "mail_send".into(),
+            json!({"to": "test@example.org", "subject": "Demo", "body": "Line1\nLine2"}),
+        )]);
+
+        assert!(c.reject("one", None));
+        assert_eq!(c.run.calls[0].decision, Some(Decision::Rejected));
+        assert!(!c.approve("one", false));
+        assert_eq!(c.run.calls[0].decision, Some(Decision::Rejected));
+    }
+
+    #[test]
+    fn mail_send_rejects_bcc_extra_field() {
+        let mut c = chat();
+        c.open_calls(vec![(
+            "one".into(),
+            "mail_send".into(),
+            json!({
+                "to": "test@example.org",
+                "subject": "Demo",
+                "body": "Line1\nLine2",
+                "bcc": "hidden@example.org"
+            }),
+        )]);
+
+        assert_eq!(c.run.calls[0].decision, Some(Decision::Invalid));
+        assert!(!c.approve("one", false));
+        assert_eq!(c.run.calls[0].decision, Some(Decision::Invalid));
     }
 
     fn chat() -> Chat {

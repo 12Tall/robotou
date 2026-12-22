@@ -197,6 +197,8 @@ fn compact_switch_hint(switching: bool, width: usize) -> String {
 
 #[derive(Default)]
 struct View {
+    keymap: robotou_core::keymap::Keymap,
+    prefix: crate::key_prefix::Prefix,
     draft: Option<Draft>,
     host: Option<Status>,
     browser: Option<Browser>,
@@ -207,6 +209,7 @@ struct View {
     opening: Option<Document>,
     resume_original: bool,
     offline: bool,
+    confirming: bool,
     retry_now: bool,
     // Ctrl+S is permission for exactly the text visible at that moment.
     save: Option<String>,
@@ -273,7 +276,25 @@ impl View {
     }
 
     fn exchange_failed(&mut self, error: &io::Error) {
-        if self.host.is_some() && (self.saving || self.outstanding_edit) {
+        let recovery = error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<hosted::Recovery>());
+        if let (Some(_), Some(recovery)) = (&self.host, recovery) {
+            match recovery {
+                hosted::Recovery::AwaitingReceipt => {
+                    self.retry_now = !self.confirming;
+                    self.confirming = true;
+                }
+                hosted::Recovery::NotSent => {
+                    // Poll before merging local edits. Saving needs fresh consent.
+                    self.outstanding_edit = false;
+                    self.review_save |= std::mem::take(&mut self.saving);
+                }
+            }
+            self.read_failed(error);
+        } else if self.host.is_some() && (self.confirming || self.saving || self.outstanding_edit) {
+            self.confirming = false;
+            self.retry_now = false;
             self.stop(t!(
                 "Result unknown. Check the host before retrying. Alt+Q to copy."
             ));
@@ -400,6 +421,7 @@ impl View {
     }
 
     fn delivered(&mut self, reply: Reply, sent: Option<String>, host: Option<Status>) {
+        self.confirming = false;
         self.saving = false;
         self.outstanding_edit = false;
         self.offline = false;
@@ -587,9 +609,24 @@ impl View {
 
     fn handle(&mut self, event: Event) -> bool {
         if self.draining_switch {
+            self.prefix.pending = false;
             // A queued Esc is not acknowledgement of a failure not yet shown.
             return false;
         }
+        let event = match event {
+            Event::Key(key) if !self.quitting => {
+                let Some(key) = self.prefix.translate(key, &self.keymap, "editor") else {
+                    return false;
+                };
+                Event::Key(key)
+            }
+            Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved => event,
+            Event::Paste(_) | Event::FocusLost | Event::Mouse(_) => {
+                self.prefix.pending = false;
+                event
+            }
+            other => other,
+        };
         if let Some(browser) = self.browser.as_mut().filter(|b| b.active()) {
             if let Some(path) = browser.handle(event) {
                 self.select_file(path);
@@ -670,7 +707,7 @@ impl View {
                     && k.code == KeyCode::Char('r')
                     && k.modifiers == KeyModifiers::CONTROL =>
             {
-                self.retry_now = k.kind == KeyEventKind::Press;
+                self.retry_now = self.stopped.is_none() && k.kind == KeyEventKind::Press;
             }
             Event::Key(k)
                 if self.host.is_some()
@@ -776,7 +813,9 @@ impl View {
         } else {
             header = format!("{name} · {}", t!("Waiting for an open text file…"));
         }
-        let hint = if self.switch_failed {
+        let hint = if self.prefix.pending {
+            t!("Q leave · ↑/↓ page · Esc cancel")
+        } else if self.switch_failed {
             t!("Esc: edit original draft · Alt+Q: leave")
         } else if target_title.is_some() {
             compact_switch_hint(self.switching, footer_width)
@@ -791,6 +830,8 @@ impl View {
             }
         } else if let Some(error) = &self.stopped {
             format!("{error}  Alt+Q")
+        } else if self.confirming {
+            t!("Checking last write · Ctrl+R retry · Alt+Q copy or leave")
         } else if self.offline {
             t!("Offline · Ctrl+R retry · Alt+Q copy or leave")
         } else if let Some(host) = &self.host {
@@ -817,7 +858,7 @@ impl View {
             t!("Live · Save in the original window · F6 next file · Alt+Q leave")
         };
         frame.render_widget(
-            Paragraph::new(format!("{header}\n{hint}")),
+            Paragraph::new(format!("{header}\n{}", self.shortcut_hint(&hint))),
             Rect {
                 y: body.bottom(),
                 height: area.height - body.height,
@@ -838,6 +879,13 @@ impl View {
         }
     }
 
+    fn shortcut_hint(&self, text: &str) -> String {
+        match crate::key_prefix::binding(&self.keymap, "editor") {
+            Some(prefix) => text.replace("Alt+Q", &format!("{prefix} Q")),
+            None => text.into(),
+        }
+    }
+
     fn render_notice(&self, frame: &mut ratatui::Frame) {
         let Some(message) = &self.stopped else {
             return;
@@ -855,9 +903,10 @@ impl View {
             ));
         let inner = block.inner(area);
         frame.render_widget(block, area);
+        let message = self.shortcut_hint(message);
         frame.render_widget(
             Paragraph::new(if self.switch_failed {
-                message.clone()
+                message
             } else {
                 format!("{message}\n{}", t!("Esc or click to dismiss"))
             })
@@ -1038,6 +1087,7 @@ pub(super) fn run(
     mut exchange: impl FnMut(Request, bool) -> io::Result<(Reply, Option<Status>)> + Send + 'static,
 ) -> anyhow::Result<()> {
     let mut view = View {
+        keymap: crate::persist::configured_keymap(&crate::persist::user_config_text()).0,
         browser,
         ..View::default()
     };
@@ -1110,7 +1160,11 @@ pub(super) fn run(
             let was_switching = view.switching;
             let req = view.request(name);
             dirty |= view.switching != was_switching;
-            sent = req.edit.clone();
+            // A lookup carries no text. Keep the exact text sent before
+            // disconnect so edits made while offline remain a separate delta.
+            if !view.confirming {
+                sent = req.edit.clone();
+            }
             dirty |= view.save.is_some();
             let save = view.take_save();
             if view.stopped.is_some() {

@@ -1,0 +1,717 @@
+//! Private Markdown notes. Only record IDs are handed to the Linux editor.
+//! Never serialize note titles or bodies into workspace or terminal history.
+mod browse;
+use crate::personal::{self, Key};
+use anyhow::{ensure, Context, Result};
+use ratatui::{
+    buffer::Buffer,
+    crossterm::event::{
+        KeyCode as K, KeyEvent, KeyEventKind, KeyModifiers as M, MouseButton, MouseEvent,
+        MouseEventKind,
+    },
+    layout::Rect,
+    style::{Color, Style},
+    text::{Line, Span},
+    widgets::{Paragraph, Widget},
+};
+use robotou_addon_api::{AddonId, Registry, ViewId};
+use robotou_core::{i18n::tr, t, Ctx, Handled, Pane, PaneKind, ScrollbarRegion};
+use rusqlite::{params, Connection};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+pub fn register(registry: &mut Registry) {
+    personal::register_panel(
+        registry,
+        personal::PanelSpec {
+            id: "memo",
+            title: "Memos",
+            icon: "✎",
+            open: "Open Markdown memos",
+            command: "memo.open",
+            new: "memo.new",
+            new_title: "New memo",
+            new_slash: "memo new",
+        },
+        |root| Box::new(Notebook::new(root)),
+    );
+}
+
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS memos(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,revision INTEGER NOT NULL DEFAULT 1,
+    title TEXT NOT NULL,body TEXT NOT NULL,updated INTEGER NOT NULL DEFAULT (unixepoch()))";
+
+pub(crate) fn validate(title: &str, body: &str) -> Result<()> {
+    ensure!(
+        !title.trim().is_empty() && !title.chars().any(char::is_control) && title.len() <= 1024,
+        "{}",
+        tr("Enter a single-line title (up to 1 KiB).")
+    );
+    ensure!(
+        body.len() <= 1 << 20 && !body.contains('\0'),
+        "{}",
+        tr("Memo body must be at most 1 MiB.")
+    );
+    Ok(())
+}
+
+pub(crate) fn save(db: &Connection, key: Option<Key>, title: &str, body: &str) -> Result<i64> {
+    validate(title, body)?;
+    if let Some(Key(id, revision)) = key {
+        personal::changed(db.execute("UPDATE memos SET title=?,body=?,updated=unixepoch(),revision=revision+1 WHERE id=? AND revision=?",
+            params![title.trim(),body,id,revision])?)?;
+        Ok(id)
+    } else {
+        db.execute(
+            "INSERT INTO memos(title,body) VALUES(?,?)",
+            params![title.trim(), body],
+        )?;
+        Ok(db.last_insert_rowid())
+    }
+}
+
+#[derive(Default)]
+struct Input {
+    left: String,
+    right: String,
+}
+impl Input {
+    fn edit(&mut self, k: K) {
+        match k {
+            K::Char(c) if !c.is_control() => self.left.push(c),
+            K::Backspace => {
+                self.left.pop();
+            }
+            K::Delete if !self.right.is_empty() => {
+                self.right.remove(0);
+            }
+            K::Left => {
+                if let Some(c) = self.left.pop() {
+                    self.right.insert(0, c)
+                }
+            }
+            K::Right if !self.right.is_empty() => self.left.push(self.right.remove(0)),
+            K::Home => self.right.insert_str(0, &std::mem::take(&mut self.left)),
+            K::End => self.left.push_str(&std::mem::take(&mut self.right)),
+            _ => (),
+        }
+    }
+    fn text(&self) -> String {
+        format!("{}{}", self.left, self.right)
+    }
+    fn shown(&self) -> String {
+        format!("{}▏{}", self.left, self.right)
+    }
+}
+
+enum Mode {
+    Browse,
+    Find(Input),
+    Delete(Key),
+    Source(Option<Key>, Input),
+}
+struct Notebook {
+    root: Option<PathBuf>,
+    db: Option<Connection>,
+    mode: Mode,
+    rows: Vec<(Key, String, String)>,
+    selected: usize,
+    first: usize,
+    preview: Option<(Key, String)>,
+    wrapped: Option<(u16, Vec<Line<'static>>)>,
+    expanded: bool,
+    layout: browse::Layout,
+    offset: usize,
+    max_offset: usize,
+    filter: String,
+    note: String,
+    check: Instant,
+    version: i64,
+    hits: Vec<(Rect, K)>,
+    #[cfg(target_os = "linux")]
+    editor: Option<(std::process::Child, Option<Key>)>,
+}
+
+impl Notebook {
+    fn new(root: Option<PathBuf>) -> Self {
+        let mut p = Self {
+            root,
+            db: None,
+            mode: Mode::Browse,
+            rows: vec![],
+            selected: 0,
+            first: 0,
+            preview: None,
+            wrapped: None,
+            expanded: false,
+            layout: Default::default(),
+            offset: 0,
+            max_offset: 0,
+            filter: String::new(),
+            note: String::new(),
+            check: Instant::now(),
+            version: -1,
+            hits: vec![],
+            #[cfg(target_os = "linux")]
+            editor: None,
+        };
+        p.refresh();
+        p
+    }
+    fn db(&self) -> Result<&Connection> {
+        self.db.as_ref().context(tr("No local profile"))
+    }
+    fn load(&mut self) -> Result<()> {
+        if self.db.is_none() {
+            self.db = Some(personal::open(
+                self.root.as_deref().context(tr("No local profile"))?,
+                SCHEMA,
+            )?);
+        }
+        let db = self.db()?;
+        let version = db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        let rows=db.prepare("SELECT id, revision,title, strftime('%Y-%m-%d %H:%M',updated,'unixepoch','localtime') FROM memos
+          WHERE ?1='' OR instr(lower(title),lower(?1)) OR instr(lower(body),lower(?1)) ORDER BY updated DESC,id DESC")?
+          .query_map([&self.filter],|r|Ok((Key(r.get(0)?,r.get(1)?),r.get(2)?,r.get(3)?)))?
+          .collect::<rusqlite::Result<Vec<_>>>()?;
+        self.version = version;
+        self.rows = rows;
+        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        Ok(())
+    }
+    fn refresh(&mut self) {
+        if let Err(error) = self.load() {
+            self.rows.clear();
+            self.note = error.to_string();
+        } else {
+            self.note.clear()
+        }
+        self.load_preview();
+        self.hits.clear();
+    }
+    fn open(&mut self, key: Option<Key>) -> Result<()> {
+        self.db()?;
+        #[cfg(target_os = "linux")]
+        if robotou_core::graphics::cell_size().is_some() {
+            if self.editor.is_some() {
+                anyhow::bail!("{}", tr("Finish editing the open memo first."));
+            }
+            match self.window(key) {
+                Ok(child) => {
+                    self.editor = Some((child, key));
+                    self.note = t!("Editing in the memo window");
+                    return Ok(());
+                }
+                Err(_) => self.note = t!("Rich editor unavailable. Editing Markdown source."),
+            }
+        }
+        self.source(key)
+    }
+    fn source(&mut self, key: Option<Key>) -> Result<()> {
+        let left = if let Some(Key(id, rev)) = key {
+            self.db()?.query_row(
+                "SELECT title||char(10)||body FROM memos WHERE id=? AND revision=?",
+                [id, rev],
+                |r| r.get(0),
+            )?
+        } else {
+            String::new()
+        };
+        self.mode = Mode::Source(
+            key,
+            Input {
+                left,
+                right: String::new(),
+            },
+        );
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    fn window(&self, key: Option<Key>) -> Result<std::process::Child> {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+        let config = serde_json::json!({"file":self.root.as_ref().unwrap().join("local.sqlite3"),
+            "key":key.map(|Key(id,rev)|[id,rev]),"zh":robotou_core::i18n::current().code()=="zh-CN"});
+        let mut child = Command::new("/usr/bin/python3")
+            .args(["-I", "-c", include_str!("memo/window.py")])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut pipe = child.stdin.take().unwrap();
+        std::thread::spawn(move || {
+            if writeln!(pipe, "{config}").is_ok() {
+                let _ = pipe.write_all(include_bytes!("memo/editor/app.js.gz"));
+            }
+        });
+        Ok(child)
+    }
+    fn act(&mut self, k: K) -> Result<()> {
+        match &mut self.mode {
+            Mode::Browse => match k {
+                K::Char('n') => self.open(None)?,
+                K::Enter | K::F(2) => {
+                    if let Some(row) = self.rows.get(self.selected) {
+                        self.open(Some(row.0))?
+                    }
+                }
+                K::Char('f') => {
+                    self.mode = Mode::Find(Input {
+                        left: self.filter.clone(),
+                        right: String::new(),
+                    })
+                }
+                K::F(5) => self.refresh(),
+                K::Char(' ') if self.preview.is_some() => self.expanded = !self.expanded,
+                K::Esc if self.expanded => self.expanded = false,
+                K::PageUp => self.scroll(-self.layout.page()),
+                K::PageDown => self.scroll(self.layout.page()),
+                K::Up => self.selected = self.selected.saturating_sub(1),
+                K::Down => {
+                    self.selected = (self.selected + 1).min(self.rows.len().saturating_sub(1))
+                }
+                K::Delete => {
+                    if let Some(row) = self.rows.get(self.selected) {
+                        self.mode = Mode::Delete(row.0)
+                    }
+                }
+                K::Esc => {
+                    self.filter.clear();
+                    self.refresh()
+                }
+                _ => (),
+            },
+            Mode::Find(input) => match k {
+                K::Enter => {
+                    self.filter = input.text();
+                    self.selected = 0;
+                    self.mode = Mode::Browse;
+                    self.refresh()
+                }
+                K::Esc => self.mode = Mode::Browse,
+                _ => input.edit(k),
+            },
+            Mode::Delete(Key(id, rev)) => match k {
+                K::Char('y') => {
+                    let values = [*id, *rev];
+                    personal::changed(
+                        self.db()?
+                            .execute("DELETE FROM memos WHERE id=? AND revision=?", values)?,
+                    )?;
+                    self.mode = Mode::Browse;
+                    self.refresh()
+                }
+                K::Esc | K::Char('n') => self.mode = Mode::Browse,
+                _ => (),
+            },
+            Mode::Source(key, input) => match k {
+                K::F(10) => {
+                    let key = *key;
+                    let draft = input.text();
+                    let (title, body) = draft.split_once('\n').unwrap_or((&draft, ""));
+                    save(self.db()?, key, title, body)?;
+                    self.mode = Mode::Browse;
+                    self.filter.clear();
+                    self.selected = 0;
+                    self.refresh()
+                }
+                K::Esc => {
+                    self.mode = Mode::Browse;
+                    self.refresh()
+                }
+                K::Enter => input.left.push('\n'),
+                _ => input.edit(k),
+            },
+        }
+        Ok(())
+    }
+    fn press(&mut self, k: K) -> Handled {
+        self.hits.clear();
+        if let Err(e) = self.act(k) {
+            self.note = e.to_string()
+        }
+        if matches!(self.mode, Mode::Browse) {
+            self.load_preview();
+        }
+        Handled::Yes
+    }
+}
+
+impl Pane for Notebook {
+    fn kind(&self) -> PaneKind {
+        PaneKind::Addon {
+            addon: AddonId::new("memo").unwrap(),
+            view: ViewId::new("panel").unwrap(),
+        }
+    }
+    fn title(&self) -> String {
+        t!("Memos")
+    }
+    fn wants_esc(&self) -> bool {
+        !matches!(self.mode, Mode::Browse) || self.expanded || !self.filter.is_empty()
+    }
+    fn menu(&self) -> Vec<robotou_core::MenuItem> {
+        if self.preview.is_none() || !matches!(self.mode, Mode::Browse) {
+            return Vec::new();
+        }
+        [
+            ("Enter", "Edit memo", "memo.edit"),
+            ("Space", "Toggle memo preview", "memo.preview"),
+            ("a", "Add memo ID to Agent draft", "memo.draft"),
+        ]
+        .into_iter()
+        .map(|(key, label, command)| robotou_core::MenuItem {
+            key: key.into(),
+            label: tr(label).into(),
+            command: command.into(),
+        })
+        .collect()
+    }
+    fn hints(&self) -> Vec<(String, String)> {
+        let keys: &[(&str, &str)] = match self.mode {
+            Mode::Browse => &[
+                ("n", "new"),
+                ("Enter", "Edit memo"),
+                ("Space", "Toggle memo preview"),
+                ("a", "Agent draft"),
+                ("PgUp/PgDn", "Scroll preview"),
+                ("Ctrl+F", "Find"),
+                ("F5", "refresh"),
+                ("Delete", "Delete"),
+            ],
+            Mode::Delete(_) => &[("y", "Delete"), ("Esc", "cancel")],
+            Mode::Source(..) => &[("Ctrl+S", "Save"), ("Esc", "cancel")],
+            Mode::Find(_) => &[("Enter", "apply"), ("Esc", "cancel")],
+        };
+        keys.iter()
+            .map(|(k, l)| (k.to_string(), tr(l).into()))
+            .collect()
+    }
+    fn handle_key(&mut self, k: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if k.kind == KeyEventKind::Release {
+            return Handled::No;
+        }
+        if robotou_core::suggest::save_key(&k) && matches!(self.mode, Mode::Source(..)) {
+            return self.press(K::F(10));
+        }
+        if k.modifiers == M::CONTROL && k.code == K::Char('f') && matches!(self.mode, Mode::Browse)
+        {
+            return self.press(k.code);
+        }
+        if k.modifiers.intersects(M::CONTROL | M::ALT) {
+            return Handled::No;
+        }
+        if matches!(self.mode, Mode::Browse)
+            && !matches!(
+                k.code,
+                K::Up
+                    | K::Down
+                    | K::Enter
+                    | K::Char('n' | 'a' | 'A' | ' ')
+                    | K::PageUp
+                    | K::PageDown
+                    | K::Delete
+                    | K::F(2 | 5)
+                    | K::Esc
+            )
+        {
+            return Handled::No;
+        }
+        if k.kind == KeyEventKind::Repeat
+            && !matches!(k.code, K::Up | K::Down)
+            && matches!(self.mode, Mode::Browse)
+        {
+            return Handled::Yes;
+        }
+        if matches!(k.code, K::Char('a' | 'A')) && matches!(self.mode, Mode::Browse) {
+            return self.to_agent(ctx);
+        }
+        self.press(k.code)
+    }
+    fn popup_key(&mut self, k: KeyEvent, c: &mut Ctx) -> Handled {
+        if self.wants_esc() {
+            self.handle_key(k, c)
+        } else {
+            Handled::No
+        }
+    }
+    fn popup_paste(&mut self, s: &str, _: &mut Ctx) -> Handled {
+        match &mut self.mode {
+            Mode::Source(_, i) => i.left.push_str(s),
+            Mode::Find(i) => i.left.extend(s.chars().filter(|c| !c.is_control())),
+            _ => return Handled::No,
+        }
+        Handled::Yes
+    }
+    fn run_command(&mut self, id: &str, _: &[String], ctx: &mut Ctx) -> bool {
+        if matches!(self.mode, Mode::Browse) && self.preview.is_some() {
+            match id {
+                "memo.edit" => {
+                    self.press(K::Enter);
+                    return true;
+                }
+                "memo.preview" => {
+                    self.press(K::Char(' '));
+                    return true;
+                }
+                "memo.draft" => {
+                    self.to_agent(ctx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if !matches!(id, "planner.refresh" | "memo.new") {
+            return false;
+        }
+        if matches!(self.mode, Mode::Browse) {
+            self.refresh();
+            if id == "memo.new" {
+                self.press(K::Char('n'));
+            }
+        }
+        true
+    }
+    fn tick(&mut self) -> bool {
+        if self.check > Instant::now() {
+            return false;
+        }
+        self.check = Instant::now() + Duration::from_millis(500);
+        #[cfg(target_os = "linux")]
+        if let Some((child, key)) = &mut self.editor {
+            if let Ok(Some(status)) = child.try_wait() {
+                let key = *key;
+                self.editor = None;
+                self.refresh();
+                if !status.success() {
+                    self.note = match self.source(key) {
+                        Ok(()) => t!("Rich editor unavailable. Editing Markdown source."),
+                        Err(err) => err.to_string(),
+                    };
+                }
+                return true;
+            }
+        }
+        if matches!(self.mode, Mode::Browse)
+            && self.db.as_ref().is_some_and(|db| {
+                db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+                    .ok()
+                    != Some(self.version)
+            })
+        {
+            self.refresh();
+            return true;
+        }
+        false
+    }
+    fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        self.pointer(ev, ctx)
+    }
+    fn render(&mut self, area: Rect, buf: &mut Buffer, _: bool, _: &mut Vec<ScrollbarRegion>) {
+        let accent = Style::default().fg(Color::LightCyan);
+        let mut lines = vec![Line::styled(
+            format!(
+                "  {}   /   Markdown  ·  LaTeX      {}",
+                tr("Memos"),
+                self.rows.len()
+            ),
+            accent,
+        )];
+        let actions: &[(K, &str)] = match &self.mode {
+            Mode::Browse => return self.browse(area, buf),
+            Mode::Delete(_) => &[(K::Char('y'), "Delete"), (K::Esc, "Cancel")],
+            Mode::Source(..) => &[(K::F(10), "Save"), (K::Esc, "Cancel")],
+            Mode::Find(_) => &[(K::Enter, "Find"), (K::Esc, "Cancel")],
+        };
+        self.hits.clear();
+        let mut bar = Line::default();
+        for &(k, label) in actions {
+            let part = Span::styled(
+                format!(" {} ", tr(label)),
+                Style::default().bg(Color::Rgb(33, 50, 69)),
+            );
+            let x = bar.width() as u16;
+            if x + part.width() as u16 > area.width {
+                break;
+            }
+            self.hits.push((Rect::new(x, 1, part.width() as u16, 1), k));
+            bar.push_span(part);
+            bar.push_span(" ");
+        }
+        lines.push(bar);
+        lines.push(Line::styled(
+            self.note.clone(),
+            Style::default().fg(Color::Yellow),
+        ));
+        match &self.mode {
+            Mode::Source(_, i) => {
+                lines.push(Line::styled(
+                    tr("First line is the title · Markdown below"),
+                    accent,
+                ));
+                let width = area.width.max(1) as usize;
+                let head = robotou_agent::markdown::plain(&i.left, width, Span::raw("")).len();
+                let skip = head.saturating_sub(usize::from(area.height.saturating_sub(5)));
+                lines.extend(
+                    robotou_agent::markdown::plain(&i.shown(), width, Span::raw(""))
+                        .into_iter()
+                        .skip(skip),
+                );
+            }
+            Mode::Delete(_) => {
+                let title = self
+                    .rows
+                    .get(self.selected)
+                    .map(|r| r.1.as_str())
+                    .unwrap_or("");
+                lines.push(Line::raw(t!("Delete memo “{title}”?", title)));
+            }
+            Mode::Find(i) => lines.push(Line::raw(format!("{}   {}", tr("Find"), i.shown()))),
+            Mode::Browse => unreachable!(),
+        }
+        Paragraph::new(lines).render(area, buf);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_db_switch_selection_and_filter_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut p = Notebook::new(Some(tmp.path().to_path_buf()));
+        let id1 = save(p.db().unwrap(), None, "笔记一", "secret one").unwrap();
+        let id2 = save(p.db().unwrap(), None, "笔记二", "secret two").unwrap();
+        assert_ne!(id1, id2);
+        p.refresh();
+        assert_eq!(p.rows.len(), 2);
+        let prev_md = p.preview.as_ref().unwrap().1.clone();
+        p.press(K::Down);
+        assert_eq!(p.selected, 1);
+        let (pk, md) = p.preview.as_ref().unwrap();
+        let selected = p.rows[1].0;
+        assert_eq!((pk.0, pk.1), (selected.0, selected.1));
+        assert_ne!(md, &prev_md);
+        let mut c = Ctx::new();
+        p.press(K::Char('f'));
+        p.popup_paste("no_such_memo_xyz", &mut c);
+        p.press(K::Enter);
+        assert!(p.rows.is_empty());
+        assert!(p.preview.is_none());
+        p.press(K::Esc);
+    }
+
+    #[test]
+    fn agent_draft_handoff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut p = Notebook::new(Some(tmp.path().to_path_buf()));
+        save(p.db().unwrap(), None, "草稿", "handoff body").unwrap();
+        p.refresh();
+        let mut c = Ctx::new();
+        p.handle_key(K::Char('a').into(), &mut c);
+        let req = c.take_requests();
+        assert!(
+            matches!(req.as_slice(),[robotou_core::pane::Request::Run{command,args}] if command.0=="agent.memo_draft" && args==&["1"])
+        );
+    }
+
+    #[test]
+    fn preview_scroll_and_pointer_are_local_and_revision_aware() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut p = Notebook::new(Some(tmp.path().to_path_buf()));
+        let mut ctx = Ctx::new();
+        save(p.db()?, None, "Older", "second row")?;
+        let long = "行\n".repeat(5000);
+        save(p.db()?, None, "Newer", &long)?;
+        p.refresh();
+        let key = p.rows[0].0;
+        let preview = &p.preview.as_ref().unwrap().1;
+        assert!(preview.starts_with(&"行\n".repeat(4096)));
+        assert!(preview.len() < long.len());
+        let draw = |p: &mut Notebook, w| {
+            let area = Rect::new(9, 6, w, 12);
+            p.render(area, &mut Buffer::empty(area), true, &mut vec![]);
+        };
+        draw(&mut p, 100);
+        let mouse = |column, row, kind| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: M::NONE,
+        };
+        p.handle_mouse(mouse(66, 5, MouseEventKind::ScrollDown), &mut ctx);
+        assert_eq!((p.offset, p.selected), (3, 0));
+        p.press(K::PageDown);
+        assert!(p.offset > 3);
+        save(p.db()?, Some(key), "Newer", "updated")?;
+        p.refresh();
+        assert_eq!(p.offset, 0);
+        assert!(p.wrapped.is_none());
+        assert_eq!(p.preview.as_ref().unwrap().1, "updated");
+        draw(&mut p, 100);
+        p.handle_mouse(
+            mouse(3, 4, MouseEventKind::Down(MouseButton::Left)),
+            &mut ctx,
+        );
+        assert_eq!(p.preview.as_ref().unwrap().1, "second row");
+        draw(&mut p, 48);
+        assert!(p.wrapped.is_none());
+        assert!(p.run_command("memo.preview", &[], &mut ctx));
+        draw(&mut p, 48);
+        assert!(p.wrapped.is_some());
+        assert!(p.wants_esc());
+        p.press(K::Esc);
+        assert!(!p.wants_esc());
+        assert_eq!(p.selected, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_render_safe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut p = Notebook::new(Some(tmp.path().to_path_buf()));
+        save(p.db().unwrap(), None, "窄屏测试", "# 标题\n正文").unwrap();
+        p.refresh();
+        for (w, h) in [(0, 0), (1, 1), (4, 3), (10, 5), (20, 8)] {
+            let area = Rect::new(0, 0, w, h);
+            let mut buf = Buffer::empty(area);
+            p.render(area, &mut buf, true, &mut vec![]);
+        }
+    }
+
+    #[test]
+    fn source_save_conflict_cancel_filter_and_delete_are_revision_checked() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut p = Notebook::new(Some(tmp.path().to_path_buf()));
+        let mut c = Ctx::new();
+        p.source(None)?;
+        let text = "推导\n## 一\n\n$E=mc^2$\n";
+        p.popup_paste(text, &mut c);
+        p.handle_key(KeyEvent::new(K::Char('s'), M::CONTROL), &mut c);
+        assert_eq!(p.rows.len(), 1);
+        let key = p.rows[0].0;
+        p.source(Some(key))?;
+        let db = personal::open(tmp.path(), SCHEMA)?;
+        save(&db, Some(key), "改名", "新正文")?;
+        p.press(K::F(10));
+        assert!(matches!(&p.mode,Mode::Source(_,i) if i.text()==text));
+        assert!(!p.note.is_empty());
+        p.press(K::Esc);
+        p.handle_key(KeyEvent::new(K::Char('f'), M::CONTROL), &mut c);
+        p.popup_paste("新正文", &mut c);
+        p.press(K::Enter);
+        assert_eq!(p.rows[0].1, "改名");
+        p.press(K::Delete);
+        p.press(K::Esc);
+        assert_eq!(p.rows.len(), 1);
+        p.press(K::Delete);
+        p.press(K::Char('y'));
+        assert!(p.rows.is_empty());
+        Ok(())
+    }
+}

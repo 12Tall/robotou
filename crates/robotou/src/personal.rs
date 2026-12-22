@@ -1,11 +1,14 @@
 //! Small, local-only planner add-ons. No external process, workspace path or session payload.
 mod actions;
 mod almanac;
+#[cfg(feature = "desktop")]
+pub(crate) use almanac::day_info;
 mod china_schedule;
 mod form;
 mod link;
 mod lunar_years;
 mod month;
+mod paste;
 mod picker;
 mod selection;
 mod solar_terms;
@@ -48,6 +51,37 @@ impl AddonLifecycle for Owner {
     }
 }
 pub fn register<B: Board>(registry: &mut Registry) {
+    register_panel(
+        registry,
+        PanelSpec {
+            id: B::ID,
+            title: B::TITLE,
+            icon: B::ICON,
+            open: B::OPEN,
+            command: B::COMMAND,
+            new_title: B::NEW_TITLE,
+            new_slash: B::NEW_SLASH,
+            new: B::NEW,
+        },
+        |root| Box::new(Planner::<B>::new(root)),
+    );
+}
+
+pub(crate) struct PanelSpec {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub icon: &'static str,
+    pub open: &'static str,
+    pub command: &'static str,
+    pub new_title: &'static str,
+    pub new_slash: &'static str,
+    pub new: &'static str,
+}
+pub(crate) fn register_panel(
+    registry: &mut Registry,
+    spec: PanelSpec,
+    factory: impl Fn(Option<PathBuf>) -> Box<dyn Pane> + Send + Sync + 'static,
+) {
     let owner = Arc::new(Owner::default());
     let source = owner.clone();
     let panel = ViewId::new("panel").unwrap();
@@ -55,37 +89,45 @@ pub fn register<B: Board>(registry: &mut Registry) {
         .register(AddonRegistration {
             lifecycle: owner,
             descriptor: AddonDescriptor {
-                id: AddonId::new(B::ID).unwrap(),
-                title: B::TITLE,
-                icon: B::ICON,
-                command_namespace: B::ID,
+                id: AddonId::new(spec.id).unwrap(),
+                title: spec.title,
+                icon: spec.icon,
+                command_namespace: spec.id,
                 views: vec![ViewDescriptor {
                     id: panel.clone(),
                     factory: Arc::new(move |_| {
-                        let pane: Box<dyn Pane> =
-                            Box::new(Planner::<B>::new(source.0.get().cloned()));
+                        let pane: Box<dyn Pane> = factory(source.0.get().cloned());
                         Box::new(pane)
                     }),
                 }],
                 launchers: vec![LauncherDescriptor {
-                    id: LauncherId::new(B::ID).unwrap(),
-                    title: B::TITLE,
-                    description: B::OPEN,
-                    command: B::COMMAND,
-                    slash: Some(B::ID),
-                    aliases: vec![B::ID],
+                    id: LauncherId::new(spec.id).unwrap(),
+                    title: spec.title,
+                    description: spec.open,
+                    command: spec.command,
+                    slash: Some(spec.id),
+                    aliases: vec![spec.id],
                     layout: LauncherLayout {
                         panel: panel.clone(),
                         main: panel,
                         activate_command: Some("planner.refresh"),
                     },
                 }],
-                commands: vec![],
+                commands: vec![robotou_addon_api::CommandDescriptor {
+                    id: spec.new,
+                    title: spec.new_title,
+                    args: None,
+                    slash: Some(spec.new_slash),
+                    target: robotou_addon_api::CommandTarget::NewItem {
+                        launcher: LauncherId::new(spec.id).unwrap(),
+                    },
+                    validator: None,
+                }],
                 keys: vec![],
                 settings: vec![],
                 data_roots: vec![DataRootDescriptor {
                     id: DataRootId::new("private").unwrap(),
-                    directory: B::ID,
+                    directory: spec.id,
                     vault_file: None,
                 }],
             },
@@ -108,7 +150,17 @@ pub enum Schedule {
     },
 }
 
+/// UTF-8 boundaries recorded while the task label is assembled. Task names can
+/// contain dates, spaces and formatting marks, so never parse the label back.
+pub struct TaskColumns {
+    pub priority: i64,
+    pub due: std::ops::Range<usize>,
+    pub title: std::ops::Range<usize>,
+    pub done: bool,
+    pub late: bool,
+}
 pub struct Row {
+    pub task: Option<TaskColumns>,
     pub key: Option<Key>,
     pub label: String,
     pub date: Option<NaiveDate>,
@@ -149,6 +201,9 @@ pub trait Board: Default + 'static {
     const ICON: &'static str;
     const OPEN: &'static str;
     const COMMAND: &'static str;
+    const NEW: &'static str;
+    const NEW_TITLE: &'static str;
+    const NEW_SLASH: &'static str;
     const SCHEMA: &'static str;
     const TABS: &'static [&'static str];
     const CONTROLS: &'static [(KeyCode, &'static str)];
@@ -161,6 +216,9 @@ pub trait Board: Default + 'static {
     fn filter(&mut self) -> Option<&mut String> {
         None
     }
+    fn filtered(&self) -> bool {
+        false
+    }
     fn task_anchor(&self) -> Option<NaiveDate> {
         None
     }
@@ -168,9 +226,9 @@ pub trait Board: Default + 'static {
         None
     }
     fn focus_date(&mut self, _date: NaiveDate) {}
-    const FORMAT: &'static str;
     fn header(&self) -> String;
     fn rows(&self, db: &Connection, root: &Path) -> Result<Vec<Row>>;
+    fn validate_new(text: &str) -> Result<()>;
     fn save(&self, db: &Connection, key: Option<Key>, text: &str) -> Result<()>;
     fn save_form(&self, db: &Connection, key: Option<Key>, text: &str, _: &Form) -> Result<()> {
         self.save(db, key, text)
@@ -182,9 +240,7 @@ pub trait Board: Default + 'static {
     fn all_day(&self, _date: Option<NaiveDate>) -> Option<String> {
         None
     }
-    fn initial(&self, _date: Option<chrono::NaiveDate>, _hour: Option<u32>) -> String {
-        String::new()
-    }
+    fn initial(&self, date: Option<NaiveDate>, hour: Option<u32>) -> Draft;
 }
 #[derive(Debug)]
 struct Stale;
@@ -219,6 +275,17 @@ pub fn open(root: &Path, schema: &str) -> Result<Connection> {
     )?;
     db.busy_timeout(std::time::Duration::from_millis(100))?;
     db.execute_batch("PRAGMA trusted_schema=OFF;")?;
+    // Replace the old deadline trigger atomically, only on the first open
+    // of a pre-upgrade task store. Polling for reminders must stay read-only.
+    if schema == crate::todo::Tasks::SCHEMA && db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='task_reschedule')",
+        [], |r| r.get::<_, bool>(0))? {
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch("DROP TRIGGER IF EXISTS task_reschedule;")?;
+        tx.execute_batch(schema)?;
+        tx.commit()?;
+        return Ok(db);
+    }
     db.execute_batch(schema)?;
     Ok(db)
 }
@@ -271,7 +338,7 @@ pub fn exercise<B: Board>(suffix: &str) -> Result<()> {
         .position(|r| r.label.contains("Example"))
         .unwrap();
     pane.selected = key;
-    pane.apply(KeyCode::Char('x'))?;
+    pane.apply(KeyCode::Delete)?;
     pane.apply(KeyCode::Esc)?;
     assert!(pane.save_state().is_null());
     assert_eq!(pane.handle_key(KeyCode::Esc.into(), &mut ctx), Handled::No);
@@ -316,27 +383,49 @@ pub fn exercise<B: Board>(suffix: &str) -> Result<()> {
 
 // Both halves end at a UTF-8 boundary. Neither editing nor scrolling uses
 // byte offsets as screen columns.
-struct Draft {
+pub struct Draft {
+    destination: Option<crate::calendar::destination::Destination>,
     form: Form,
     left: String,
     right: String,
+    suggested_due: Option<NaiveDate>,
 }
 
 impl Draft {
-    fn new(left: String) -> Self {
+    pub fn new(left: String) -> Self {
         Self {
+            destination: None,
             form: Form::Main,
             left,
             right: String::new(),
+            suggested_due: None,
+        }
+    }
+    pub fn task(date: NaiveDate) -> Self {
+        Self {
+            right: format!(" | {date}"),
+            suggested_due: Some(date),
+            ..Self::new(String::new())
         }
     }
     fn insert(&mut self, s: &str) -> Result<()> {
+        // An explicit pipe-separated entry supersedes only an untouched default.
+        let override_due = s.contains('|')
+            && self
+                .suggested_due
+                .is_some_and(|date| !self.left.contains('|') && self.right == format!(" | {date}"));
+        let retained = if override_due { 0 } else { self.right.len() };
         ensure!(
-            s.len() + self.left.len() + self.right.len() <= 2048
-                && !s.chars().any(char::is_control),
+            s.len() + self.left.len() + retained <= 2048 && !s.chars().any(char::is_control),
             "{}",
             tr("Use one short line")
         );
+        if override_due {
+            self.right.clear();
+        }
+        if s.contains('|') || self.left.contains('|') {
+            self.suggested_due = None;
+        }
         self.left.push_str(s);
         Ok(())
     }
@@ -378,6 +467,7 @@ impl Draft {
 
 enum Mode {
     Browse,
+    Paste(paste::Preview),
     Actions(actions::Menu),
     Edit(Option<Key>, Draft),
     // No original key: a retry must never overwrite or resurrect the source.
@@ -386,6 +476,7 @@ enum Mode {
     Delete(Key),
 }
 struct Planner<B> {
+    calendar: Option<crate::calendar::destination::Overview>,
     board: B,
     root: Option<PathBuf>,
     db: Option<Connection>,
@@ -395,6 +486,7 @@ struct Planner<B> {
     mode: Mode,
     sync_panel: Option<crate::calendar::SyncPanel>,
     typing_value: bool,
+    suggestions: robotou_core::suggest::SuggestionList,
     picker: Option<Picker>,
     message: String,
     grid: Vec<view::Day>,
@@ -404,6 +496,7 @@ struct Planner<B> {
 impl<B: Board> Planner<B> {
     fn new(root: Option<PathBuf>) -> Self {
         let mut pane = Self {
+            calendar: None,
             board: B::default(),
             root,
             db: None,
@@ -413,6 +506,7 @@ impl<B: Board> Planner<B> {
             mode: Mode::Browse,
             sync_panel: None,
             typing_value: false,
+            suggestions: Default::default(),
             picker: None,
             message: String::new(),
             grid: vec![],
@@ -433,16 +527,27 @@ impl<B: Board> Planner<B> {
         }
     }
     fn refresh(&mut self) {
+        self.suggestions.close();
         self.slot = None;
         self.marked.clear();
         self.hits.clear();
         self.grid.clear();
+        self.calendar = None;
         let mut read = || -> Result<Vec<Row>> {
             let root = self.root.as_deref().context("No local profile")?;
             if self.db.is_none() {
                 self.db = Some(open(root, B::SCHEMA)?);
             }
-            self.board.rows(self.db.as_ref().unwrap(), root)
+            let db = self.db.as_ref().unwrap();
+            if B::ID == "calendar" {
+                let tx = db.unchecked_transaction()?;
+                let rows = self.board.rows(&tx, root)?;
+                self.calendar = Some(crate::calendar::destination::Overview::load(&tx, root)?);
+                tx.commit()?;
+                Ok(rows)
+            } else {
+                self.board.rows(db, root)
+            }
         };
         match read() {
             Ok(rows) => {
@@ -504,6 +609,16 @@ impl<B: Board> Planner<B> {
         Ok(Handled::Yes)
     }
     fn apply(&mut self, code: KeyCode) -> Result<Handled> {
+        if self.suggestions.is_open() {
+            let action = self.suggestions.key(&code.into());
+            if self.complete_action(action) {
+                return Ok(Handled::Yes);
+            }
+            self.suggestions.close();
+        }
+        if matches!(self.mode, Mode::Paste(_)) {
+            return self.preview_key(code);
+        }
         if self.picker.is_some() {
             return self.pick(Pick::Key(if code == KeyCode::Char(' ') {
                 KeyCode::Enter
@@ -534,6 +649,12 @@ impl<B: Board> Planner<B> {
                 if let Mode::Conflict(draft) = std::mem::replace(&mut self.mode, Mode::Browse) {
                     self.mode = Mode::Edit(None, draft);
                     self.refresh();
+                    if let (Mode::Edit(_, draft), Some(calendar)) = (&mut self.mode, &self.calendar)
+                    {
+                        let mut copy = calendar.choice(None);
+                        copy.outlook = false;
+                        draft.destination = Some(copy);
+                    }
                     if self.message.is_empty() {
                         self.message = tr("New copy · Enter saves").to_owned();
                     }
@@ -555,7 +676,7 @@ impl<B: Board> Planner<B> {
         }
         if B::BATCH
             && matches!(self.mode, Mode::Browse)
-            && (!self.marked.is_empty() || matches!(code, KeyCode::Char('m' | 'a')))
+            && (!self.marked.is_empty() || matches!(code, KeyCode::Char(' ' | 'a')))
         {
             self.selection_key(code)?;
             return Ok(Handled::Yes);
@@ -563,15 +684,21 @@ impl<B: Board> Planner<B> {
         if let Mode::Edit(_, text) = &mut self.mode {
             if code != KeyCode::Enter {
                 let fields = text.form.fields::<B>();
+                if text.destination_key(code, fields)? {
+                    self.message.clear();
+                    self.typing_value = false;
+                    return Ok(Handled::Yes);
+                }
                 match code {
                     KeyCode::F(2) | KeyCode::Char(' ')
                         if code == KeyCode::F(2)
                             || fields.get(text.field()).is_some_and(|f| {
                                 f.selectable()
+                                    && !matches!(f, Field::List | Field::Tags)
                                     && !(self.typing_value
                                         && matches!(
                                             f,
-                                            Field::List | Field::Tags | Field::Start | Field::End
+                                            Field::Start | Field::End | Field::TaskAlert
                                         ))
                             }) =>
                     {
@@ -586,35 +713,37 @@ impl<B: Board> Planner<B> {
                         } else {
                             -1
                         };
-                        text.move_field(by, fields.len())?;
+                        text.move_field(by, fields)?;
                         self.typing_value = false;
                     }
                     _ => {
                         text.edit(code)?;
                         self.typing_value = !matches!(code, KeyCode::Char('|'));
+                        if matches!(
+                            code,
+                            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+                        ) {
+                            self.complete_field(false);
+                        }
                     }
                 }
                 self.message.clear();
                 return Ok(Handled::Yes);
             }
         }
-        if matches!(self.mode, Mode::Browse)
-            && matches!(
-                (B::ID, code),
-                ("calendar", KeyCode::Char('s')) | ("todo", KeyCode::Char('u'))
-            )
-        {
+        if matches!(self.mode, Mode::Browse) && matches!(code, KeyCode::F(5) | KeyCode::Char('S')) {
+            self.refresh();
             if self.db.is_some() {
-                self.sync_panel = Some(crate::calendar::SyncPanel::for_module(
+                let mut panel = crate::calendar::SyncPanel::for_module(
                     self.root.clone().context("No local profile")?,
                     B::ID,
-                ));
+                );
+                if code == KeyCode::F(5) {
+                    panel.quick()?;
+                }
+                self.sync_panel = Some(panel);
                 self.hits.clear();
             }
-            return Ok(Handled::Yes);
-        }
-        if matches!(self.mode, Mode::Browse) && code == KeyCode::Char('r') {
-            self.refresh();
             return Ok(Handled::Yes);
         }
         if matches!(self.mode, Mode::Browse) && self.db.is_some() && self.linked_action(code)? {
@@ -636,11 +765,23 @@ impl<B: Board> Planner<B> {
                 }
             }
             (Mode::Edit(id, text), Some(db)) => {
+                text.check_fields(text.form.fields::<B>())?;
                 let line = format!("{}{}", text.left, text.right);
                 match text.form {
                     Form::LinkedTask(key) => link::save(self.root.as_deref(), key, line.trim())?,
                     _ => {
-                        self.board.save_form(db, *id, line.trim(), &text.form)?;
+                        if let Some(destination) = text.destination {
+                            let tx = db.unchecked_transaction()?;
+                            self.board.save_form(&tx, *id, line.trim(), &text.form)?;
+                            let event_id = id.map_or_else(|| tx.last_insert_rowid(), |key| key.0);
+                            destination.apply(&tx, event_id)?;
+                            tx.commit()?;
+                            if id.is_none() {
+                                follow = Some(event_id);
+                            }
+                        } else {
+                            self.board.save_form(db, *id, line.trim(), &text.form)?;
+                        }
                         // Newly inserted tasks or slot events may sort after other rows
                         // on the same day. Follow the inserted ID, not the old cursor.
                         if B::BATCH || (self.slot.is_some() && id.is_none()) {
@@ -655,7 +796,7 @@ impl<B: Board> Planner<B> {
             (Mode::Delete(id), Some(db)) if code == KeyCode::Char('y') => {
                 self.board.delete(db, *id)?
             }
-            (Mode::Delete(_) | Mode::Conflict(_) | Mode::Actions(_), _)
+            (Mode::Delete(_) | Mode::Conflict(_) | Mode::Actions(_) | Mode::Paste(_), _)
             | (Mode::Edit(..), None) => return Ok(Handled::Yes),
             (Mode::Browse, db) => {
                 let code = match code {
@@ -691,18 +832,17 @@ impl<B: Board> Planner<B> {
                         }
                         self.mode = Mode::Edit(
                             None,
-                            Draft::new(self.board.initial(
-                                row.and_then(|r| r.date),
-                                self.slot.map(|slot| slot.hour),
-                            )),
+                            self.board
+                                .initial(row.and_then(|r| r.date), self.slot.map(|slot| slot.hour)),
                         )
                     }
-                    KeyCode::Char('e') | KeyCode::Enter => {
+                    KeyCode::Enter => {
                         if let Some(r) = row.filter(|r| r.key.is_some()) {
-                            self.mode = Mode::Edit(r.key, Draft::new(r.draft.clone()))
+                            self.mode =
+                                Mode::Edit(r.key, Draft::editing(r.draft.clone(), B::FIELDS)?)
                         }
                     }
-                    KeyCode::Char('x') => {
+                    KeyCode::Delete => {
                         if let Some(k) = key {
                             self.mode = Mode::Delete(k)
                         }
@@ -726,7 +866,7 @@ impl<B: Board> Planner<B> {
                                     form,
                                     ..Draft::new(value)
                                 };
-                                if matches!(draft.form, Form::Timing) {
+                                if matches!(draft.form, Form::Timing | Form::Details(_)) {
                                     draft.goto_field(0)?;
                                 }
                                 if matches!(draft.form, Form::Snooze) {
@@ -750,6 +890,11 @@ impl<B: Board> Planner<B> {
                             self.refresh_following(follow);
                         }
                         return Ok(Handled::Yes);
+                    }
+                }
+                if let (Mode::Edit(key, draft), Some(calendar)) = (&mut self.mode, &self.calendar) {
+                    if matches!(draft.form, Form::Main) {
+                        draft.destination = Some(calendar.choice(*key));
                     }
                 }
                 // Preserve the storage error until an explicit reload succeeds.
@@ -785,6 +930,7 @@ impl<B: Board> Planner<B> {
         self.refresh();
     }
     fn input(&mut self, key: KeyEvent) -> Handled {
+        let key = robotou_core::suggest::form_key(key);
         if key.code == KeyCode::Esc && !self.wants_esc() {
             return Handled::No;
         }
@@ -810,26 +956,72 @@ impl<B: Board> Planner<B> {
             }
             return Handled::Yes;
         }
+        // Keep Ctrl shortcuts out of text fields. Toolbar actions carry
+        // the same command codes as the overflow menu.
+        if B::BATCH
+            && self.picker.is_none()
+            && matches!(self.mode, Mode::Browse | Mode::Actions(_))
+            && matches!(key.code, KeyCode::Char('a' | 'f'))
+        {
+            if key.modifiers == KeyModifiers::CONTROL {
+                return self.dispatch_action(key.code);
+            }
+            return Handled::No;
+        }
         // Some terminals encode the AltGr field separator as Ctrl+Alt+|.
         // Do not capture other application shortcuts.
         let chord = KeyModifiers::CONTROL | KeyModifiers::ALT;
         let separator = matches!(self.mode, Mode::Edit(..))
             && key.code == KeyCode::Char('|')
             && key.modifiers.contains(chord);
-        let save = robotou_core::suggest::save_key(&key) && matches!(self.mode, Mode::Edit(..));
+        let save = robotou_core::suggest::save_key(&key)
+            && matches!(self.mode, Mode::Edit(..) | Mode::Paste(_));
+        if self.picker.is_none()
+            && key.code == KeyCode::Char(' ')
+            && key.modifiers == KeyModifiers::CONTROL
+        {
+            if let Mode::Edit(_, draft) = &self.mode {
+                if draft.destination.is_some_and(|d| d.focused) {
+                    return self.dispatch_action(KeyCode::F(2));
+                }
+                match draft.form.fields::<B>().get(draft.field()) {
+                    Some(Field::Tags | Field::List) => self.complete_field(true),
+                    Some(field) if field.selectable() => {
+                        return self.dispatch_action(KeyCode::F(2))
+                    }
+                    _ => return Handled::No,
+                }
+                return Handled::Yes;
+            }
+        }
+        if key.code == KeyCode::Enter
+            && key.modifiers == KeyModifiers::SHIFT
+            && matches!(self.mode, Mode::Edit(..))
+        {
+            // Never let a disabled Save and add fall through to a normal save.
+            return self.save_and_continue();
+        }
+        if save {
+            self.suggestions.close();
+        }
+        // Bulk creation requires the explicit Save action, even after a paste
+        // that ended with a newline.
+        if matches!(self.mode, Mode::Paste(_)) && key.code == KeyCode::Enter {
+            return Handled::Yes;
+        }
         if key.modifiers.intersects(chord) && !separator && !save {
             return Handled::No;
         }
-        let result = if save {
-            if self.picker.is_some() {
-                self.pick(Pick::Key(KeyCode::Enter))
-                    .and_then(|_| self.apply(KeyCode::Enter))
-            } else {
-                self.apply(KeyCode::Enter)
+        if save && self.picker.is_some() {
+            if let Err(err) = self.pick(Pick::Key(KeyCode::Enter)) {
+                self.message = err.to_string();
+                return Handled::Yes;
             }
-        } else {
-            self.apply(key.code)
-        };
+        }
+        self.dispatch_action(if save { KeyCode::Enter } else { key.code })
+    }
+    fn dispatch_action(&mut self, code: KeyCode) -> Handled {
+        let result = self.apply(code);
         match result {
             Ok(handled) => handled,
             Err(e) => {
@@ -850,6 +1042,59 @@ impl<B: Board> Pane for Planner<B> {
     }
     fn title(&self) -> String {
         tr(B::TITLE).to_string()
+    }
+    fn hints(&self) -> Vec<(String, String)> {
+        use crate::hintbar::{choice_hints, completion_hints, pairs};
+        if self.sync_panel.is_some() {
+            return vec![];
+        }
+        if self.suggestions.is_open() {
+            return completion_hints();
+        }
+        if self.picker.is_some() {
+            return choice_hints();
+        }
+        match &self.mode {
+            Mode::Edit(_, draft) => {
+                let mut hints = pairs(&[("Ctrl+S", "save"), ("Tab", "next field")]);
+                if draft.destination.is_some_and(|d| d.focused) {
+                    hints.push(("Space".into(), "Calendar".into()));
+                    return hints;
+                }
+                match draft.form.fields::<B>().get(draft.field()) {
+                    Some(Field::List | Field::Tags) => {
+                        hints.push(("Ctrl+Space".into(), "suggestions".into()))
+                    }
+                    Some(field) if field.selectable() => hints.push(("F2".into(), "choose".into())),
+                    _ => {}
+                }
+                if self.can_add_another() {
+                    hints.push(("Shift+Enter".into(), "save and add".into()));
+                }
+                hints
+            }
+            Mode::Paste(_) => pairs(&[("Ctrl+S", "save all"), ("↑↓", "scroll")]),
+            Mode::Filter(_) => pairs(&[("Enter", "apply")]),
+            Mode::Actions(_) => choice_hints(),
+            Mode::Conflict(_) => pairs(&[("F4", "copy")]),
+            Mode::Delete(_) => vec![],
+            Mode::Browse if !self.marked.is_empty() => {
+                pairs(&[("Space", "mark"), ("Ctrl+A", "select all")])
+            }
+            Mode::Browse if self.slot.is_some() => pairs(&[("Enter", "open")]),
+            Mode::Browse if B::BATCH => pairs(&[
+                ("n", "new"),
+                ("Ctrl+F", "filter"),
+                ("F5", "sync"),
+                ("o", "more actions"),
+            ]),
+            Mode::Browse => pairs(&[
+                ("n", "new"),
+                ("g", "Jump to date"),
+                ("F5", "sync"),
+                ("o", "more actions"),
+            ]),
+        }
     }
     fn wants_esc(&self) -> bool {
         self.sync_panel.is_some()
@@ -876,18 +1121,51 @@ impl<B: Board> Pane for Planner<B> {
         if self.picker.is_some() || matches!(self.mode, Mode::Conflict(_) | Mode::Actions(_)) {
             return Handled::Yes;
         }
+        self.suggestions.close();
+        if self.try_preview(s) {
+            return Handled::Yes;
+        }
+        let s = if matches!(self.mode, Mode::Edit(..)) {
+            s.trim_end_matches(['\r', '\n'])
+        } else {
+            s
+        };
         if let Mode::Edit(_, text) | Mode::Filter(text) = &mut self.mode {
+            if text.destination.is_some_and(|d| d.focused) {
+                return Handled::Yes;
+            }
             self.typing_value = true;
             self.message = text
                 .insert(s)
                 .err()
                 .map(|e| e.to_string())
                 .unwrap_or_default();
+            if self.message.is_empty() {
+                self.complete_field(false);
+            }
             return Handled::Yes;
         }
         Handled::No
     }
     fn run_command(&mut self, id: &str, _: &[String], _: &mut Ctx) -> bool {
+        let setup = id == "sync.calendar_setup" && B::ID == "calendar";
+        if id == B::NEW || setup {
+            if matches!(self.mode, Mode::Browse)
+                && self.sync_panel.is_none()
+                && self.picker.is_none()
+                && self.marked.is_empty()
+            {
+                if setup {
+                    self.dispatch_action(KeyCode::Char('S'));
+                    if let Some(panel) = &mut self.sync_panel {
+                        panel.setup();
+                    }
+                } else {
+                    self.dispatch_action(KeyCode::Char('n'));
+                }
+            }
+            return true;
+        }
         if id != "planner.refresh" {
             return false;
         }
@@ -902,6 +1180,15 @@ impl<B: Board> Pane for Planner<B> {
                 self.close_sync();
             }
             return Handled::Yes;
+        }
+        if self.suggestions.is_open() {
+            let action = self.suggestions.mouse(&ev);
+            if self.complete_action(action) {
+                return Handled::Yes;
+            }
+            if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
+                self.suggestions.close();
+            }
         }
         let hit = self
             .hits
@@ -923,24 +1210,73 @@ impl<B: Board> Pane for Planner<B> {
         if let (MouseEventKind::Down(MouseButton::Left), Some(view::Hit::Dialog(key))) =
             (ev.kind, hit)
         {
+            if matches!(self.mode, Mode::Actions(_)) && key != KeyCode::Esc {
+                // A click identifies its row directly. Enter would activate the keyboard cursor.
+                self.mode = Mode::Browse;
+                self.hits.clear();
+                return self.dispatch_action(key);
+            }
             if self.wants_esc() {
-                return self.input(key.into());
+                return self.dispatch_action(key);
             }
         }
-        if matches!(self.mode, Mode::Actions(_)) {
+        if matches!(self.mode, Mode::Actions(_) | Mode::Paste(_)) {
             return match ev.kind {
                 MouseEventKind::ScrollUp => self.input(KeyCode::Up.into()),
                 MouseEventKind::ScrollDown => self.input(KeyCode::Down.into()),
                 _ => Handled::Yes,
             };
         }
+        if matches!(
+            (ev.kind, hit),
+            (
+                MouseEventKind::Down(MouseButton::Left),
+                Some(view::Hit::SaveAnother)
+            )
+        ) {
+            return self.save_and_continue();
+        }
         if let Mode::Edit(_, text) = &mut self.mode {
+            if let (
+                MouseEventKind::Down(MouseButton::Left),
+                Some(view::Hit::Destination(outlook)),
+            ) = (ev.kind, hit)
+            {
+                if let Some(dest) = text.destination.as_mut().filter(|d| d.selectable) {
+                    dest.focused = true;
+                    dest.outlook = outlook;
+                    self.message.clear();
+                }
+                return Handled::Yes;
+            }
+            if let (MouseEventKind::Down(MouseButton::Left), Some(view::Hit::QuickDate(date))) =
+                (ev.kind, hit)
+            {
+                self.message = text
+                    .set_date(text.form.fields::<B>(), date)
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default();
+                self.hits.clear();
+                return Handled::Yes;
+            }
             if let (MouseEventKind::Down(MouseButton::Left), Some(view::Hit::Field(index))) =
                 (ev.kind, hit)
             {
+                if let Some(dest) = &mut text.destination {
+                    dest.focused = false;
+                }
                 let Some(&field) = text.form.fields::<B>().get(index) else {
                     return Handled::Yes;
                 };
+                if matches!(field, Field::List | Field::Tags) {
+                    if let Err(error) = text.goto_field(index) {
+                        self.message = error.to_string();
+                    } else {
+                        self.complete_field(true);
+                    }
+                    return Handled::Yes;
+                }
                 self.picker = Picker::new(field, index, text, &self.rows);
                 if self.picker.is_none() {
                     if let Err(error) = text.goto_field(index) {
@@ -957,11 +1293,19 @@ impl<B: Board> Pane for Planner<B> {
             MouseEventKind::ScrollUp => self.input(KeyCode::Up.into()),
             MouseEventKind::ScrollDown => self.input(KeyCode::Down.into()),
             MouseEventKind::Down(MouseButton::Left) => match hit {
-                Some(view::Hit::Key(code)) => self.input(code.into()),
+                Some(view::Hit::Key(code)) => self.dispatch_action(code),
+                Some(view::Hit::ClearFilter) => {
+                    if let Some(query) = self.board.filter() {
+                        query.clear();
+                        self.selected = 0;
+                        self.refresh();
+                    }
+                    Handled::Yes
+                }
                 Some(view::Hit::Row(index)) => {
                     self.select(index);
                     if B::BATCH && ev.column < 2 {
-                        return self.input(KeyCode::Char('m').into());
+                        return self.input(KeyCode::Char(' ').into());
                     }
                     if ctx.double_click() {
                         return self.input(KeyCode::Enter.into());
@@ -982,9 +1326,15 @@ impl<B: Board> Pane for Planner<B> {
                     }
                     Handled::Yes
                 }
-                Some(view::Hit::Field(_) | view::Hit::Pick(_) | view::Hit::Dialog(_)) | None => {
-                    Handled::No
-                }
+                Some(
+                    view::Hit::Field(_)
+                    | view::Hit::Destination(_)
+                    | view::Hit::SaveAnother
+                    | view::Hit::QuickDate(_)
+                    | view::Hit::Pick(_)
+                    | view::Hit::Dialog(_),
+                )
+                | None => Handled::No,
             },
             _ => Handled::No,
         }
@@ -996,10 +1346,32 @@ impl<B: Board> Pane for Planner<B> {
             self.draw(area, buf);
         }
     }
+    fn tick_ctx(&mut self, ctx: &mut Ctx) -> bool {
+        if self
+            .sync_panel
+            .as_ref()
+            .is_some_and(|panel| panel.wants_settings())
+        {
+            self.close_sync();
+            ctx.run("settings.show", vec![format!("sync.{}", B::ID)]);
+            return true;
+        }
+        self.tick()
+    }
     fn tick(&mut self) -> bool {
-        self.sync_panel
-            .as_mut()
-            .is_some_and(crate::calendar::SyncPanel::tick)
+        let Some(panel) = &mut self.sync_panel else {
+            return false;
+        };
+        if !panel.tick() {
+            return false;
+        }
+        if let Some(result) = panel.quick_result() {
+            self.close_sync();
+            if self.message.is_empty() {
+                self.message = result;
+            }
+        }
+        true
     }
 }
 
@@ -1021,8 +1393,7 @@ pub(super) mod tests {
             KeyCode::Enter,
             KeyCode::Char('1'),
             KeyCode::Char('n'),
-            KeyCode::Char('e'),
-            KeyCode::Char('x'),
+            KeyCode::Delete,
             specific,
         ] {
             assert_eq!(p.input(key.into()), Handled::Yes, "{key:?}");

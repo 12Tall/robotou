@@ -20,6 +20,8 @@ use crate::modes::Mode;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ContextMenu {
     pub items: Vec<MenuItem>,
+    /// Both pages belong to the same selection, including frozen command arguments.
+    pub alternate: Vec<MenuItem>,
     /// Where it was opened: its top-left corner, unless that would not fit.
     pub at: (u16, u16),
     pub selected: usize,
@@ -36,8 +38,25 @@ pub struct ContextMenu {
 
 /// The global palette belongs to the menu bar, not to object-specific context menus.
 const ALL_ACTIONS: &str = "all actions…";
+const MORE: &str = "context.more";
+const BACK: &str = "context.back";
 
 impl ContextMenu {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_ssh_route(&self) -> bool {
+        self.items
+            .last()
+            .is_some_and(|i| i.command.as_str().starts_with("ssh.route "))
+    }
+
+    pub(crate) fn showing_more(&self) -> bool {
+        !self.alternate.is_empty()
+            && self
+                .items
+                .last()
+                .is_some_and(|i| i.command.as_str() == BACK)
+    }
+
     /// The entries, with the palette last: letter, label and key.
     fn rows(&self) -> Vec<(String, String, String)> {
         self.items
@@ -182,11 +201,10 @@ impl App {
         let Some(pane) = self.panes.get(&self.focused_id()) else {
             return;
         };
-        let mut items = pane.context_menu();
-        let mut dimmed: Vec<_> = items
-            .iter()
-            .map(|item| item.command.as_str() == "files.paste" && !self.can_paste_files())
-            .collect();
+        let (mut items, mut alternate) = pane.context_menu_groups();
+        // A desktop file list can be pasted even with no in-app clipboard.
+        // Do not query the OS clipboard just to display a menu.
+        let mut dimmed = vec![false; items.len()];
         if items.is_empty() {
             for tool in pane.toolbar() {
                 let mut command = tool.command.clone();
@@ -205,18 +223,162 @@ impl App {
         if items.is_empty() {
             return;
         }
-        let keys = items
-            .iter()
-            .map(|item| self.chord_of(item.command.as_str()))
-            .collect();
+        // Show the effective binding only once. Keep local mnemonics for
+        // commands that have no shortcut in this pane.
+        for item in items.iter_mut().chain(&mut alternate) {
+            let command = item.command.as_str();
+            let tab_action = match command {
+                "term.new" | "agent.new_chat" | "browser.new_tab" => Some("subtab.new"),
+                "term.close" | "subtab.close" => Some("subtab.close"),
+                _ => None,
+            };
+            let shortcut = self.chord_of(tab_action.unwrap_or(command));
+            if !shortcut.is_empty()
+                || tab_action.is_some()
+                || matches!(command, "project.find" | "project.replace")
+            {
+                item.key = shortcut;
+            } else if item.key.chars().count() > 1 && self.pane_key_overridden(&item.key) {
+                item.key.clear();
+            }
+        }
+        if !alternate.is_empty() {
+            items.push(MenuItem {
+                key: "→".into(),
+                label: "More actions".into(),
+                command: MORE.into(),
+            });
+            alternate.push(MenuItem {
+                key: "←".into(),
+                label: "Back to menu".into(),
+                command: BACK.into(),
+            });
+            dimmed.push(false);
+        }
         self.mode = Mode::Context(ContextMenu {
             items,
-            keys,
+            alternate,
             at,
             selected: 0,
             dimmed,
             ..Default::default()
         });
+    }
+
+    pub(crate) fn open_addon_actions(&mut self, at: (u16, u16)) {
+        let Some(crate::app::Launcher::Addon(alias)) = self.modal else {
+            return;
+        };
+        let Some((owner, launcher)) = crate::addons::launcher_for_alias(alias) else {
+            return;
+        };
+        let Some(addon) = crate::addons::descriptors()
+            .into_iter()
+            .find(|a| a.id == owner)
+        else {
+            return;
+        };
+        let mut items = Vec::new();
+        let mut push = |label: &str, command: &str| {
+            items.push(MenuItem {
+                key: self.chord_of(command),
+                label: label.into(),
+                command: command.into(),
+            })
+        };
+        if let Some(new) = addon.new_item(launcher.id.as_str()) {
+            push(new.title, new.id);
+        }
+        if matches!(alias, "mail" | "calendar") {
+            push("Set up Outlook Calendar sync", "sync.calendar_setup");
+        }
+        if alias == "mail" {
+            push("Agent settings", "settings.agent");
+        }
+        for setting in addon.settings.iter().filter(|s| s.launcher == launcher.id) {
+            push(
+                setting.title,
+                &format!("addon.settings {} {}", owner, setting.id),
+            );
+        }
+        for command in &addon.commands {
+            if matches!(command.target, robotou_addon_api::CommandTarget::AllViews) {
+                push(command.title, command.id);
+            }
+        }
+        if let Some(pane) = self.panes.get(&self.focused_id()) {
+            for item in pane.context_menu() {
+                if !items.iter().any(|i| i.command == item.command) {
+                    items.push(item);
+                }
+            }
+        }
+        if !items.is_empty() {
+            self.mode = Mode::Context(ContextMenu {
+                at,
+                items,
+                question: Some(tr(launcher.title).into()),
+                ..Default::default()
+            });
+        }
+    }
+
+    pub(crate) fn terminal_tab_menu(&mut self, at: (u16, u16), col: u16) -> bool {
+        let Some((id, active)) = self
+            .panes
+            .get(&self.focused_id())
+            .and_then(|pane| pane.terminal_tab_at(col))
+        else {
+            return false;
+        };
+        let mut menu = ContextMenu {
+            at,
+            items: vec![MenuItem {
+                key: "c".into(),
+                label: "Close terminal session".into(),
+                command: format!("term.close_tab {id}").as_str().into(),
+            }],
+            ..Default::default()
+        };
+        if active {
+            menu.keys.push(self.chord_of("subtab.close"));
+        }
+        self.mode = Mode::Context(menu);
+        true
+    }
+
+    pub(crate) fn file_tab_menu(&mut self, at: (u16, u16), col: Option<u16>) -> bool {
+        let Some(pane) = self.panes.get(&self.focused_id()) else {
+            return false;
+        };
+        let Some((index, id)) = pane.file_tab_at(col) else {
+            return false;
+        };
+        let n = pane.sub_tab_count();
+        let actions = [
+            ("c", "Close file", "one", false),
+            ("o", "Close other files", "others", n <= 1),
+            ("l", "Close tabs to the left", "left", index == 0),
+            ("r", "Close tabs to the right", "right", index + 1 == n),
+            ("a", "Close all files", "all", false),
+        ];
+        let mut menu = ContextMenu {
+            at,
+            ..Default::default()
+        };
+        for (key, label, scope, disabled) in actions {
+            menu.items.push(MenuItem {
+                key: key.into(),
+                label: label.into(),
+                command: format!("editor.close_files {scope} {id}").as_str().into(),
+            });
+            menu.dimmed.push(disabled);
+        }
+        if index == pane.active_sub_tab() {
+            menu.keys.push(self.chord_of("editor.close_tab"));
+        }
+        self.mode = Mode::Context(menu);
+        true
     }
 
     /// The right-click menu of the focused pane's tab.
@@ -248,6 +410,17 @@ impl App {
         self.open_context_menu(at);
     }
 
+    fn switch_context_page(&mut self, mut menu: ContextMenu, back: bool) {
+        std::mem::swap(&mut menu.items, &mut menu.alternate);
+        menu.selected = if back {
+            menu.items.len().saturating_sub(1)
+        } else {
+            0
+        };
+        menu.dimmed = vec![false; menu.items.len()];
+        self.mode = Mode::Context(menu);
+    }
+
     /// Runs entry `index` (the last one is the palette) after closing the menu.
     fn run_context_entry(&mut self, menu: &ContextMenu, index: usize) {
         self.mode = Mode::Normal;
@@ -263,6 +436,11 @@ impl App {
         match menu.items.get(index) {
             Some(item) if item.command.0.is_empty() => {}
             None if menu.bar.is_none() => {}
+            Some(item)
+                if !menu.alternate.is_empty() && matches!(item.command.as_str(), MORE | BACK) =>
+            {
+                self.switch_context_page(menu.clone(), item.command.as_str() == BACK)
+            }
             Some(item) if item.command.as_str() == "files.path_menu" => self.path_menu(menu.at),
             Some(item) => {
                 // A menu's command may carry its arguments: `palette.open @`.
@@ -279,7 +457,48 @@ impl App {
             return;
         };
         let mut menu = menu;
+        #[cfg(target_os = "linux")]
+        if menu.is_ssh_route() {
+            if key.code == KeyCode::Char(' ') && menu.selected + 1 == menu.items.len() {
+                self.mode = Mode::Context(menu);
+                return;
+            }
+            let save = key.code == KeyCode::Char('s') && key.modifiers == KeyModifiers::CONTROL;
+            let toggle =
+                matches!(key.code, KeyCode::Char(' ') | KeyCode::Enter) && key.modifiers.is_empty();
+            if save || toggle {
+                if key.kind == ratatui::crossterm::event::KeyEventKind::Press {
+                    let index = if save {
+                        menu.items.len() - 1
+                    } else {
+                        menu.selected
+                    };
+                    self.run_context_entry(&menu, index);
+                } else {
+                    self.mode = Mode::Context(menu);
+                }
+                return;
+            }
+        }
+        // Terminal function keys normally pass through to the shell. A
+        // visible rename action owns F2 while its menu is open.
+        if key.code == KeyCode::F(2) && key.modifiers.is_empty() {
+            if let Some(index) = menu
+                .items
+                .iter()
+                .position(|item| item.command.as_str() == "term.rename_prompt")
+            {
+                self.run_context_entry(&menu, index);
+                return;
+            }
+        }
         match key.code {
+            KeyCode::Esc | KeyCode::Left if menu.showing_more() => {
+                self.switch_context_page(menu, true)
+            }
+            KeyCode::Right if !menu.alternate.is_empty() && !menu.showing_more() => {
+                self.switch_context_page(menu, false)
+            }
             KeyCode::Left if menu.question.as_deref() == Some(tr("Copy path")) => {
                 self.open_context_menu(menu.at)
             }
@@ -293,14 +512,15 @@ impl App {
             }
             KeyCode::Esc => {}
             KeyCode::Left | KeyCode::Right if menu.bar.is_some() => {
-                let count = crate::menubar::MENUS.len();
-                let now = menu.bar.unwrap_or(0);
+                let order = crate::menubar::ORDER;
+                let count = order.len();
+                let now = order.iter().position(|&i| Some(i) == menu.bar).unwrap_or(0);
                 let next = if key.code == KeyCode::Left {
                     (now + count - 1) % count
                 } else {
                     (now + 1) % count
                 };
-                self.open_menu(next);
+                self.open_menu(order[next]);
             }
             KeyCode::Up => {
                 menu.selected = (menu.selected + menu.count() - 1) % menu.count();

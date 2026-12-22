@@ -353,7 +353,7 @@ fn failed_save_keeps_draft_and_conflict_requires_explicit_reload() {
     assert!(p.error.as_ref().unwrap().contains("externally"));
     assert_eq!(p.text(), "# my draft");
     key(&mut p, KeyCode::Esc);
-    p.request(Pending::Reload).unwrap();
+    key(&mut p, KeyCode::F(5));
     assert!(p.pending.is_some());
     key(&mut p, KeyCode::Char('d'));
     assert_eq!(p.text(), "# external");
@@ -460,10 +460,7 @@ fn an_open_settings_field_dispatches_bindings_before_form_keys() {
         .merge_toml("[[bind]]\nkey='ctrl+y'\ncommand='palette.open'")
         .unwrap();
 
-    app.handle_key(KeyEvent::new(
-        KeyCode::Char('a'),
-        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-    ));
+    app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT));
     assert!(matches!(app.mode, crate::modes::Mode::Palette(_)));
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
@@ -696,7 +693,8 @@ fn settings_search_handles_real_app_shortcuts_and_escape_before_modal_close() {
         id,
         Box::new(SettingsPane::with_dir(Some(dir.path().into()))),
     );
-    for c in "/files.icons".chars() {
+    app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    for c in "files.icons".chars() {
         app.handle_key(KeyEvent::from(KeyCode::Char(c)));
     }
     let shown = app_screen(&mut app);
@@ -715,7 +713,11 @@ fn active_search_survives_a_live_refresh_without_writing_the_selected_value() {
     fs::write(&path, config).unwrap();
     let mut pane = SettingsPane::with_dir(Some(dir.path().into()));
     assert!(pane.form.select("addons.otp.enabled"));
-    for c in "/files.icons".chars() {
+    pane.handle_key(
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+        &mut Ctx::new(),
+    );
+    for c in "files.icons".chars() {
         key(&mut pane, KeyCode::Char(c));
     }
     assert_eq!(pane.form.selected_field().unwrap().label, "icons");
@@ -749,7 +751,10 @@ fn search_navigates_without_editing_and_escape_restores_the_field() {
     let dir = TempDir::new().unwrap();
     let mut pane = SettingsPane::with_dir(Some(dir.path().into()));
     let start = pane.form.selected;
-    key(&mut pane, KeyCode::Char('/'));
+    pane.handle_key(
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+        &mut Ctx::new(),
+    );
     assert!(pane.wants_esc());
     assert_eq!(
         pane.popup_paste("addons.otp.enabled", &mut Ctx::new()),
@@ -760,7 +765,10 @@ fn search_navigates_without_editing_and_escape_restores_the_field() {
     key(&mut pane, KeyCode::Esc);
     assert_eq!(pane.form.selected, start);
     robotou_core::i18n::with_lang(robotou_core::i18n::Lang::ZhCn, || {
-        key(&mut pane, KeyCode::Char('/'));
+        pane.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            &mut Ctx::new(),
+        );
         for c in "语言服务器".chars() {
             key(&mut pane, KeyCode::Char(c));
         }
@@ -1030,6 +1038,14 @@ fn sync_settings_save_live_and_reject_out_of_range_values() {
     let mut p = SettingsPane::with_dir(Some(temp.path().into()));
     assert!(p.form.select("sync.enabled"));
     key(&mut p, KeyCode::Char(' '));
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    {
+        assert!(p.form.select("sync.mail_desktop"));
+        key(&mut p, KeyCode::Char(' '));
+        assert!(fs::read_to_string(temp.path().join("config.toml"))
+            .unwrap()
+            .contains("mail_desktop = true"));
+    }
     assert!(!p.restart_required);
     let path = temp.path().join("config.toml");
     let original = fs::read_to_string(&path).unwrap();
@@ -1040,4 +1056,60 @@ fn sync_settings_save_live_and_reject_out_of_range_values() {
     key(&mut p, KeyCode::Char('0'));
     key(&mut p, KeyCode::Enter);
     assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+#[test]
+fn settings_export_button_creates_a_portable_private_profile_without_keys_or_binaries() {
+    use std::io::Read;
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("plugins/example")).unwrap();
+    fs::create_dir_all(dir.join("keys")).unwrap();
+    fs::write(dir.join("config.toml"), "[agent]\nprovider='ollama'\n").unwrap();
+    for name in [
+        "plugins/example/plugin.toml",
+        "keymap.toml",
+        "connections.toml",
+        "terminal-connections.json",
+        "outlook-client-id",
+        "quark-client-id",
+        "keys/test.key",
+        "plugins/example/program",
+        "accounts.json",
+    ] {
+        fs::write(dir.join(name), "example").unwrap();
+    }
+    let mut pane = SettingsPane::with_dir(Some(dir.into()));
+    let area = Rect::new(10, 5, 26, 14);
+    pane.render(area, &mut Buffer::empty(area), true, &mut Vec::new());
+    let mut event = robotou_core::list::click_at(0);
+    event.column = pane.export_button.x;
+    pane.handle_mouse(event, &mut Ctx::new());
+    assert!(pane.error.is_none(), "{:?}", pane.error);
+    let path = fs::read_dir(dir.join("exports"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+    }
+    let mut zip = zip::ZipArchive::new(fs::File::open(&path).unwrap()).unwrap();
+    assert_eq!(zip.len(), 8);
+    assert!(zip.by_name("config/plugins/example/plugin.toml").is_ok());
+    assert!(zip.by_name("config/keys/test.key").is_err());
+    let mut text = String::new();
+    zip.by_name("config/config.toml")
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(text, "[agent]\nprovider='ollama'\n");
+    pane.open(FileKind::Config).unwrap();
+    draft(&mut pane, "# unsaved");
+    pane.run_command("settings.export", &[], &mut Ctx::new());
+    assert!(pane.error.is_some());
+    assert_eq!(fs::read_dir(dir.join("exports")).unwrap().count(), 1);
 }

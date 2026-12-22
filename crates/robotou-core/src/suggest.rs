@@ -1,6 +1,7 @@
 //! A small suggestion list shared by forms. A field owns its text; this owns only candidates,
 //! selection, asynchronous path listing, keys, mouse targets and the overlay.
 
+pub mod picker;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender, TryRecvError};
@@ -121,6 +122,7 @@ struct FileMarks {
 /// Filtering, selection and drawing shared by every text field that offers values.
 #[derive(Debug, Default)]
 pub struct SuggestionList {
+    picker: Option<picker::Picker>,
     candidates: Vec<Candidate>,
     selected: Option<usize>,
     moved: bool,
@@ -139,6 +141,7 @@ pub struct SuggestionList {
 impl Clone for SuggestionList {
     fn clone(&self) -> Self {
         Self {
+            picker: self.picker,
             candidates: self.candidates.clone(),
             selected: self.selected,
             moved: self.moved,
@@ -159,6 +162,15 @@ impl Clone for SuggestionList {
             drag: None,
         }
     }
+}
+
+/// Terminals can report Shift+Tab either as BackTab or as a modified Tab.
+/// Normalize before a field or its open suggestions can consume the key.
+pub fn form_key(mut key: KeyEvent) -> KeyEvent {
+    if key.code == KeyCode::Tab && key.modifiers == KeyModifiers::SHIFT {
+        key.code = KeyCode::BackTab;
+    }
+    key
 }
 
 /// The save chord belongs to an active form, never to an unrelated editor.
@@ -191,8 +203,8 @@ impl SuggestionList {
         {
             return self.accept_selected();
         }
-        match key.code {
-            KeyCode::Left => self.key(&KeyCode::Up.into()),
+        match form_key(*key).code {
+            KeyCode::Left | KeyCode::BackTab => self.key(&KeyCode::Up.into()),
             KeyCode::Right => self.key(&KeyCode::Down.into()),
             _ => self.key(key),
         }
@@ -234,6 +246,7 @@ impl SuggestionList {
 
     /// Closes only this list.
     pub fn close(&mut self) {
+        self.picker = None;
         self.generation = self.generation.wrapping_add(1);
         self.open = false;
         self.whole = false;
@@ -260,7 +273,26 @@ impl SuggestionList {
             .collect();
         candidates.sort_by(|a, b| value_order(a, b, &typed_lower));
         candidates.truncate(CANDIDATE_LIMIT);
+        self.picker = None;
         self.install(candidates, true, typed, false);
+    }
+
+    /// Installs matches already filtered and ranked by their source.
+    /// On a background refresh, keep the same value highlighted or clear
+    /// the highlight if that choice disappeared. Never silently retarget Tab.
+    pub fn ranked_values(&mut self, typed: &str, mut candidates: Vec<Candidate>, refreshing: bool) {
+        candidates.truncate(CANDIDATE_LIMIT);
+        let moved = self.moved;
+        let selection = self
+            .selected
+            .and_then(|i| self.candidates.get(i))
+            .and_then(|c| candidates.iter().position(|item| item.value == c.value));
+        self.picker = None;
+        self.install(candidates, true, typed, false);
+        if refreshing {
+            self.selected = selection;
+            self.moved = moved && selection.is_some();
+        }
     }
 
     /// Lists a local path on a worker. Relative paths use `cwd`; `~` uses HOME/USERPROFILE.
@@ -285,6 +317,10 @@ impl SuggestionList {
         self.request_listing(!after_folder, move || {
             list_workspace_path(&typed, &*backend, folders_only)
         });
+        self.picker = Some(picker::Picker {
+            remote: true,
+            folders_only,
+        });
     }
 
     fn path_with_highlight(
@@ -297,6 +333,10 @@ impl SuggestionList {
         let typed = typed.to_string();
         let cwd = cwd.to_path_buf();
         self.request_listing(highlight, move || list_path(&typed, &cwd, folders_only));
+        self.picker = Some(picker::Picker {
+            remote: false,
+            folders_only,
+        });
     }
 
     /// Fetches values on the worker, then applies the same matching and order as fixed values.
@@ -343,6 +383,10 @@ impl SuggestionList {
         work: impl FnOnce() -> Listing + Send + 'static,
     ) {
         self.generation = self.generation.wrapping_add(1);
+        self.picker = None;
+        self.targets.clear();
+        self.bar = None;
+        self.drag = None;
         let generation = self.generation;
         let worker = self.worker.get_or_insert_with(Worker::start);
         worker.request(Request {
@@ -376,6 +420,10 @@ impl SuggestionList {
     }
 
     fn install(&mut self, candidates: Vec<Candidate>, highlight: bool, typed: &str, whole: bool) {
+        // A click on the old overlay must never select a newly filtered row.
+        self.targets.clear();
+        self.bar = None;
+        self.drag = None;
         self.whole = whole || candidates.iter().any(|c| c.value == typed);
         self.candidates = candidates;
         self.open = !self.candidates.is_empty() || self.marked_len() > 0;
@@ -424,8 +472,10 @@ impl SuggestionList {
             KeyCode::Insert | KeyCode::Char(' ')
                 if self.file_marks.is_some() && (key.code == KeyCode::Insert || ctrl_space) =>
             {
-                self.toggle_selected();
-                self.move_selection(1);
+                if key.kind == ratatui::crossterm::event::KeyEventKind::Press {
+                    self.toggle_selected();
+                    self.move_selection(1);
+                }
                 Action::Consumed
             }
             KeyCode::Up => {
@@ -444,7 +494,7 @@ impl SuggestionList {
                 }
                 Action::Consumed
             }
-            KeyCode::Tab => self.accept_selected(),
+            KeyCode::Tab if key.modifiers.is_empty() => self.accept_selected(),
             KeyCode::Enter if self.moved => self.accept_selected(),
             _ => Action::Ignored,
         }
@@ -546,7 +596,13 @@ impl SuggestionList {
         let Some(candidate) = self.selected.and_then(|i| self.candidates.get(i)).cloned() else {
             return Action::Ignored;
         };
-        self.close();
+        // Descending into another directory must not discard pending attachments.
+        if candidate.folder && self.marked_len() > 0 {
+            self.targets.clear();
+            self.open = false;
+        } else {
+            self.close();
+        }
         Action::Accept(candidate)
     }
 
@@ -594,15 +650,32 @@ impl SuggestionList {
                 Action::Consumed
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                let Some((_, index)) = self
+                let Some(&(rect, index)) = self
                     .targets
                     .iter()
                     .find(|(r, _)| r.contains((ev.column, ev.row).into()))
                 else {
                     return Action::Ignored;
                 };
-                self.selected = Some(*index);
+                let from = self.selected;
+                self.selected = Some(index);
                 self.moved = true;
+                if self.file_marks.is_some()
+                    && self.picker.is_some()
+                    && !self.candidates[index].folder
+                {
+                    if ev.modifiers.contains(KeyModifiers::SHIFT) {
+                        self.extend_marks(from);
+                        return Action::Consumed;
+                    }
+                    if ev.modifiers.contains(KeyModifiers::CONTROL)
+                        || ev.column - rect.x < 4
+                        || self.marked_len() > 0
+                    {
+                        self.toggle_selected();
+                        return Action::Consumed;
+                    }
+                }
                 self.accept_selected()
             }
             MouseEventKind::ScrollUp => {
@@ -648,14 +721,24 @@ impl SuggestionList {
             return;
         }
         let wanted_rows = self.candidates.len().min(8) as u16;
+        let wanted_rows = if self.picker.is_some() && screen.width >= 72 {
+            wanted_rows.max(4 + self.marked_len().min(4) as u16)
+        } else {
+            wanted_rows
+        };
         let below = screen.bottom().saturating_sub(field.bottom());
         let above = field.y.saturating_sub(screen.y);
         let available = below.max(above);
-        if available < 2 {
+        if available == 0 {
             return;
         }
-        let height = (wanted_rows + 2).min(available).max(2);
-        let rows = height.saturating_sub(2) as usize;
+        // A two-row border alone would make the highlighted value invisible.
+        let compact = available <= 2 || screen.width < 4;
+        let height = if compact {
+            wanted_rows.max(1).min(available)
+        } else {
+            (wanted_rows + 2).min(available)
+        };
         let widest = self
             .candidates
             .iter()
@@ -663,7 +746,15 @@ impl SuggestionList {
             .max()
             .unwrap_or(1)
             .saturating_add(4) as u16;
-        let width = widest.max(field.width.min(24)).min(screen.width);
+        let width = if self.picker.is_some() {
+            screen.width.min(94)
+        } else {
+            widest.max(field.width.min(24)).min(screen.width)
+        };
+        let current = self
+            .selected
+            .and_then(|i| self.candidates.get(i))
+            .map(|c| (c.value.as_str(), c.folder));
         let x = field
             .x
             .min(screen.right().saturating_sub(width))
@@ -675,15 +766,46 @@ impl SuggestionList {
         };
         let area = Rect::new(x, y, width, height);
         let mut block = Block::bordered().border_style(Style::default().fg(Color::Cyan));
+        if let Some(kind) = self.picker {
+            block = block.title(format!(" {} ", kind.title()));
+            if width < 72 {
+                if let Some((path, _)) = current {
+                    block = block.title_bottom(Line::styled(
+                        picker::abbreviate(path, width.saturating_sub(2) as usize),
+                        Style::default().fg(Color::LightCyan),
+                    ));
+                }
+            }
+        }
         if self.marked_len() > 0 {
             block = block.title(format!(
                 " {} ",
                 tr("{n} marked").replace("{n}", &self.marked_len().to_string())
             ));
         }
-        let inner = block.inner(area);
         Clear.render(area, buf);
-        block.render(area, buf);
+        let inner = if compact {
+            area
+        } else {
+            let inner = block.inner(area);
+            block.render(area, buf);
+            inner
+        };
+        let inner = if self.picker.is_some() && !compact {
+            picker::split(
+                buf,
+                inner,
+                width >= 72,
+                current,
+                tr("Choose a row"),
+                self.file_marks
+                    .as_ref()
+                    .map_or(&[], |m| m.marked.as_slice()),
+            )
+        } else {
+            inner
+        };
+        let rows = usize::from(inner.height);
         if self.candidates.is_empty() {
             return;
         }
@@ -743,14 +865,24 @@ impl SuggestionList {
                 .file_marks
                 .as_ref()
                 .is_some_and(|marks| marks.marked.contains(&candidate.value));
-            let mark = if marked { "✓ " } else { "  " };
-            lines.push(Line::styled(
-                format!(
-                    "{mark}{}",
-                    cells::cut(&candidate.label, content.width.saturating_sub(2) as usize)
-                ),
-                style,
-            ));
+            if self.picker.is_some() {
+                lines.push(picker::row(
+                    &candidate.label,
+                    candidate.folder,
+                    self.selected == Some(index),
+                    (self.file_marks.is_some() && !candidate.folder).then_some(marked),
+                    usize::from(content.width),
+                ));
+            } else {
+                let mark = if marked { "✓ " } else { "  " };
+                lines.push(Line::styled(
+                    format!(
+                        "{mark}{}",
+                        cells::cut(&candidate.label, content.width.saturating_sub(2) as usize)
+                    ),
+                    style,
+                ));
+            }
             self.targets.push((
                 Rect::new(
                     content.x.saturating_sub(origin.0),
@@ -953,6 +1085,134 @@ mod tests {
         while !list.poll(typed) {
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn reverse_tab_never_accepts_an_editable_completion() {
+        let mut list = SuggestionList::default();
+        let item = Candidate {
+            value: "alpha".into(),
+            label: "alpha".into(),
+            folder: false,
+        };
+        list.values("a", [item.clone()]);
+        for code in [KeyCode::Tab, KeyCode::BackTab] {
+            let key = KeyEvent::new(code, KeyModifiers::SHIFT);
+            assert_eq!(form_key(key).code, KeyCode::BackTab);
+            assert_eq!(list.key(&key), Action::Ignored);
+        }
+        assert_eq!(list.key(&KeyCode::Tab.into()), Action::Accept(item));
+    }
+
+    #[test]
+    fn short_overlay_shows_the_highlight_and_rejects_stale_mouse_targets() {
+        let mut list = SuggestionList::default();
+        let items = ["alpha", "beta"].map(|s| Candidate {
+            value: s.into(),
+            label: s.into(),
+            folder: false,
+        });
+        list.values("a", items.clone());
+        let area = Rect::new(7, 9, 20, 2);
+        let mut buf = Buffer::empty(area);
+        list.render(area, Rect::new(7, 10, 15, 1), (7, 9), &mut buf);
+        let text: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("alpha"), "{text}");
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        list.values("be", items);
+        assert_eq!(list.mouse(&mouse), Action::Ignored);
+        list.render(area, Rect::new(7, 10, 15, 1), (7, 9), &mut buf);
+        assert!(matches!(list.mouse(&mouse),Action::Accept(c) if c.value=="beta"));
+    }
+
+    #[test]
+    fn attachment_checkboxes_and_folder_navigation_keep_hidden_marks() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("folder")).unwrap();
+        std::fs::write(root.path().join("one.txt"), "").unwrap();
+        std::fs::write(root.path().join("folder/two.txt"), "").unwrap();
+        let mut list = SuggestionList::default();
+        list.allow_file_marks();
+        list.path("", root.path(), false);
+        wait(&mut list, "");
+        let area = Rect::new(0, 0, 96, 20);
+        let mut buf = Buffer::empty(area);
+        list.render(area, Rect::new(0, 1, 30, 1), (0, 0), &mut buf);
+        let row = list.targets[1].0;
+        let ev = MouseEvent {
+            row: row.y,
+            column: row.x + 2,
+            kind: MouseEventKind::Down(MouseButton::Left),
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(list.mouse(&ev), Action::Consumed);
+        assert_eq!(list.marked_len(), 1);
+        let folder = list.targets[0].0;
+        let Action::Accept(dir) = list.mouse(&MouseEvent {
+            row: folder.y,
+            ..ev
+        }) else {
+            panic!()
+        };
+        list.path_after_folder(&dir.value, root.path(), false);
+        wait(&mut list, &dir.value);
+        assert_eq!(list.marked_len(), 1);
+        list.key(&KeyCode::Down.into());
+        list.key(&KeyCode::Insert.into());
+        list.key(&KeyCode::Enter.into());
+        assert_eq!(list.take_accepted_files().len(), 2);
+    }
+
+    #[test]
+    fn path_picker_resizes_without_losing_the_candidate_or_accepting_detail_clicks() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "实验 data 2026.md";
+        std::fs::write(dir.path().join(name), "").unwrap();
+        let mut list = SuggestionList::default();
+        list.path("实验", dir.path(), false);
+        wait(&mut list, "实验");
+        for width in [71, 72, 100, 32] {
+            let area = Rect::new(2, 3, width, 16);
+            let mut buf = Buffer::empty(area);
+            list.render(area, Rect::new(4, 4, 20, 1), (2, 3), &mut buf);
+            let (rect, i) = list.targets[0];
+            assert_eq!(list.selected, Some(i));
+            assert_eq!(list.candidates[i].value, name);
+            if width >= 72 {
+                assert!(rect.width < width / 2);
+            } else {
+                assert_eq!(rect.width, width - 2);
+            }
+        }
+        let Action::Accept(chosen) = list.key(&KeyCode::Tab.into()) else {
+            panic!("Tab must fill");
+        };
+        assert_eq!(chosen.value, name);
+        list.values(
+            "",
+            [Candidate {
+                label: "ordinary".into(),
+                value: "value".into(),
+                folder: false,
+            }],
+        );
+        assert!(list.picker.is_none());
+    }
+
+    #[test]
+    fn picker_abbreviates_unicode_without_losing_the_extension() {
+        for width in 0..28 {
+            let value = picker::abbreviate("资料/设计文件/会议纪要 2026.md", width);
+            assert!(cells::width(&value) <= width);
+            if width >= 10 {
+                assert!(value.ends_with(".md"));
+            }
         }
     }
 

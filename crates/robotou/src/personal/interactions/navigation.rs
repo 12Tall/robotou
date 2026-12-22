@@ -2,6 +2,122 @@ use super::*;
 use robotou_core::i18n::{with_lang, Lang};
 
 #[test]
+fn event_focus_follows_rendered_rows_without_reordering_the_stored_spec() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut p = Planner::<Calendar>::new(Some(tmp.path().to_owned()));
+    let day = p.rows[p.selected].date.unwrap();
+    p.input(KeyCode::Char('n').into());
+    p.popup_paste("计划", &mut Ctx::new());
+    paint(&mut p, 70, 16);
+    let fields: Vec<_> = p
+        .hits
+        .iter()
+        .filter_map(|(_, hit)| match hit {
+            view::Hit::Field(i) => Some(*i),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fields, [1, 0, 4, 2, 3, 5]);
+    for forward in [KeyCode::Tab, KeyCode::Down] {
+        for &index in &fields {
+            assert!(matches!(&p.mode, Mode::Edit(None,d) if d.field()==index));
+            paint(&mut p, 35, 5);
+            assert!(p
+                .hits
+                .iter()
+                .any(|(r, h)| r.y < 4 && matches!(h,view::Hit::Field(i) if *i==index)));
+            assert!(p
+                .hits
+                .iter()
+                .any(|(r, h)| r.y == 4 && matches!(h, view::Hit::Dialog(KeyCode::Enter))));
+            p.input(forward.into());
+        }
+    }
+    for reverse in [
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT),
+        KeyCode::BackTab.into(),
+        KeyCode::Up.into(),
+    ] {
+        for &index in fields.iter().rev() {
+            p.input(reverse);
+            assert!(matches!(&p.mode, Mode::Edit(None,d) if d.field()==index));
+        }
+    }
+    p.input(KeyCode::Enter.into());
+    let index = p.rows.iter().position(|row| row.key.is_some()).unwrap();
+    assert!(p.rows[index].draft.starts_with(&format!("{day} 09:00")));
+    p.select(index);
+    p.input(KeyCode::Enter.into());
+    assert!(matches!(&p.mode,Mode::Edit(Some(_),d) if d.field()==1 && d.left.ends_with("计划")));
+    Ok(())
+}
+
+#[test]
+fn tag_completion_accepts_without_saving_and_escape_unwinds_one_layer() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut p = Planner::<Tasks>::new(Some(tmp.path().to_owned()));
+    p.board
+        .save(p.db.as_ref().unwrap(), None, "old ||| #出差 #采购")?;
+    p.refresh();
+    let mut ctx = Ctx::new();
+    p.input(KeyCode::Char('n').into());
+    p.popup_paste("新建", &mut ctx);
+    p.input(KeyCode::BackTab.into());
+    p.input(KeyCode::Char('#').into());
+    p.popup_paste("出", &mut ctx);
+    assert!(p.suggestions.is_open());
+    p.input(KeyCode::Esc.into());
+    assert!(!p.suggestions.is_open());
+    assert!(matches!(&p.mode,Mode::Edit(None,d) if d.left.ends_with("#出")));
+    p.input(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+    assert!(p.suggestions.is_open());
+    p.input(KeyCode::Tab.into());
+    assert!(!p.suggestions.is_open());
+    assert!(
+        matches!(&p.mode,Mode::Edit(None,d) if d.field()==3 && d.left.ends_with("#出差 #采购"))
+    );
+    assert_eq!(p.board.rows(p.db.as_ref().unwrap(), tmp.path())?.len(), 1);
+    p.input(KeyCode::Enter.into());
+    assert!(p
+        .rows
+        .iter()
+        .any(|r| r.draft == "新建 |  | 2 | #出差 #采购"));
+    Ok(())
+}
+
+#[test]
+fn list_suggestions_take_a_mouse_click_and_leave_spaces_editable() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut p = Planner::<Tasks>::new(Some(tmp.path().to_owned()));
+    let db = p.db.as_ref().unwrap();
+    p.board.save(db, None, "old")?;
+    db.execute(
+        "INSERT INTO task_info(task_id,list_name) VALUES(1,'Team space')",
+        [],
+    )?;
+    p.board.save(db, None, "new")?;
+    p.refresh();
+    p.select(1);
+    p.input(KeyCode::Char('d').into());
+    p.popup_paste("Tea", &mut Ctx::new());
+    assert!(p.suggestions.is_open());
+    let buf = paint(&mut p, 50, 12);
+    let row = (0..12)
+        .find(|y| {
+            let line: String = (0..50).map(|x| buf[(9 + x, 5 + *y)].symbol()).collect();
+            line.contains("Team space")
+        })
+        .unwrap();
+    p.handle_mouse(click(3, row), &mut Ctx::new());
+    assert!(!p.suggestions.is_open());
+    p.input(KeyCode::Char(' ').into());
+    p.input(KeyCode::Char('2').into());
+    assert!(matches!(&p.mode,Mode::Edit(Some(_),d) if d.left=="Team space 2"));
+    assert!(p.picker.is_none());
+    Ok(())
+}
+
+#[test]
 fn jump_previews_a_date_in_each_view_without_editing_or_saving() -> Result<()> {
     let home = tempfile::tempdir()?;
     let mut p = Planner::<Calendar>::new(Some(home.path().to_owned()));

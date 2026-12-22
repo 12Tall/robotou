@@ -21,7 +21,7 @@ use robotou_core::t;
 use robotou_server::Client;
 
 use crate::askpass::RunEnd;
-use crate::probe::{self, Capabilities};
+use crate::probe::{self, Capabilities, SshRoute};
 use crate::server_files::Link;
 use crate::ssh::{check_destination, classify, wait, OpenSsh, SshError};
 
@@ -70,7 +70,7 @@ pub fn read_report(reader: &mut impl BufRead) -> Result<Capabilities, String> {
 
 /// What the reading thread tells.
 enum Step {
-    Report(Result<Capabilities, String>),
+    Report(Result<Box<Capabilities>, String>),
     Linked(io::Result<Client>),
 }
 
@@ -165,10 +165,58 @@ pub fn connect(
     cancel: &AtomicBool,
 ) -> Result<Found, SshError> {
     check_destination(destination)?;
-    let (mut command, ticket) = ssh.command(
-        destination,
-        ssh.args(destination, &probe::serving_command()),
-    );
+    if cancel.load(Ordering::SeqCst) {
+        return Err(SshError::Cancelled);
+    }
+    let started = Instant::now();
+    let plan = crate::address::Plan::for_login(ssh, destination, timeout, cancel);
+    let mut attempt = Attempt {
+        left: timeout.saturating_sub(started.elapsed()),
+        reported: false,
+    };
+    let command = probe::workspace_command(plan.learn());
+    let run = |attempt: &mut Attempt, mut extra: Vec<String>| {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(SshError::Cancelled);
+        }
+        if attempt.left.is_zero() {
+            return Err(SshError::TimedOut);
+        }
+        extra.extend(ssh.args(destination, &command));
+        connect_once(ssh, destination, attempt, cancel, extra)
+    };
+    let (mut found, route) = if let Some((ip, args)) = plan.preferred(ssh) {
+        match run(&mut attempt, args) {
+            Err(err) if !attempt.reported && crate::address::can_fallback(&err) => {
+                plan.cool_down(ip);
+                (run(&mut attempt, Vec::new())?, Some(SshRoute::Fallback))
+            }
+            Ok(found) => (found, Some(SshRoute::Preferred)),
+            Err(err) => return Err(err),
+        }
+    } else {
+        (run(&mut attempt, Vec::new())?, None)
+    };
+    if !cancel.load(Ordering::SeqCst) {
+        let saved = plan.remember(found.caps.network.workspace_ipv6);
+        found.caps.network.ssh_route = route.unwrap_or(saved);
+    }
+    Ok(found)
+}
+
+struct Attempt {
+    left: Duration,
+    reported: bool,
+}
+
+fn connect_once(
+    ssh: &OpenSsh,
+    destination: &str,
+    attempt: &mut Attempt,
+    cancel: &AtomicBool,
+    args: Vec<String>,
+) -> Result<Found, SshError> {
+    let (mut command, ticket, lease) = ssh.command(destination, args, cancel, true)?;
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -198,7 +246,7 @@ pub fn connect(
         let mut reader = BufReader::new(stdout);
         let report = read_report(&mut reader);
         let serving = matches!(&report, Ok(caps) if caps.server.is_some());
-        let _ = tx.send(Step::Report(report));
+        let _ = tx.send(Step::Report(report.map(Box::new)));
         // The same reader goes on: the server's first frame may already be in its buffer. On any
         // other end both pipes close, which ends what `ssh` runs.
         if serving {
@@ -211,24 +259,43 @@ pub fn connect(
         _ => false,
     };
     let mut budget = Budget {
-        left: timeout,
+        left: attempt.left,
         last: Instant::now(),
         asking: &asking,
     };
-    let result = settle(&mut child, &steps, stderr, &mut budget, cancel);
+    let result = settle(
+        &mut child,
+        &steps,
+        stderr,
+        &mut budget,
+        cancel,
+        &mut attempt.reported,
+    );
+    budget.tick();
+    attempt.left = budget.left;
     // 255 is ssh's own failure. With any other code the login worked and the host does not run
     // the probe. (A timed out `ssh` is ended here, on Windows with a code too.)
     let logged_in = matches!(&result, Err(SshError::Failed(_)))
         && matches!(child.try_wait(), Ok(Some(status)) if status.code().is_some_and(|c| c != 255));
-    let (caps, client) = if logged_in {
+    let (mut caps, client) = if logged_in {
         ssh.done(ticket, RunEnd::Succeeded);
         result?
     } else {
         ssh.finish(ticket, result)?
     };
+    #[cfg(target_os = "linux")]
+    {
+        caps.network.endpoint = crate::route::endpoint(&command);
+    }
+    if let Some(file) = &lease {
+        caps.network.interface = std::fs::read_to_string(file.path())
+            .ok()
+            .filter(|s| !s.is_empty());
+    }
     Ok(Found {
         caps,
-        server: client.map(|client| client.map(|client| Link::over_child(client, child))),
+        server: client
+            .map(|client| client.map(|client| Link::over_child(client, child).with_lease(lease))),
     })
 }
 
@@ -240,9 +307,10 @@ fn settle(
     stderr: thread::JoinHandle<String>,
     budget: &mut Budget,
     cancel: &AtomicBool,
+    reported: &mut bool,
 ) -> Result<(Capabilities, Option<io::Result<Client>>), SshError> {
     let caps = match next(steps, child, budget, cancel)? {
-        Step::Report(Ok(caps)) => caps,
+        Step::Report(Ok(caps)) => *caps,
         Step::Report(Err(what)) => {
             // Gone without a report: the login failed, or the host does not run the POSIX probe.
             let status = wait(child, budget.left, cancel, budget.asking)?;
@@ -255,6 +323,7 @@ fn settle(
         }
         Step::Linked(_) => unreachable!("the report comes first"),
     };
+    *reported = true;
     if caps.server.is_none() {
         // Nothing to serve: the probe is over, and its exit says whether it went well.
         let status = wait(child, budget.left, cancel, budget.asking)?;

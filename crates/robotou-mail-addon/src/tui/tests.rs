@@ -94,205 +94,6 @@ fn no_browser(_: &str) -> bool {
     false
 }
 
-fn gui_available() -> bool {
-    true
-}
-
-fn web_app_window(_: &str) -> crate::web::LaunchMode {
-    crate::web::LaunchMode::AppWindow("test-browser".into())
-}
-
-fn web_request(server: &crate::web::MailWebServer, method: &str, path: &str, body: &str) -> String {
-    let mut stream = TcpStream::connect(server.addr()).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    write!(
-        stream,
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Robotou-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        server.port(),
-        server.token(),
-        body.len()
-    )
-    .unwrap();
-    let mut response = String::new();
-    std::io::Read::read_to_string(&mut stream, &mut response).unwrap();
-    response
-}
-
-#[test]
-fn web_mail_launch_reuses_the_server_and_lock_retains_a_safe_shell() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut pane = opened(dir.path());
-    pane.detect_gui = gui_available;
-    pane.launch_web = web_app_window;
-
-    assert!(pane.open_web_mail());
-    let port = pane.web_server.as_ref().unwrap().port();
-    assert!(pane.open_web_mail());
-    assert_eq!(pane.web_server.as_ref().unwrap().port(), port);
-
-    pane.lock_on_purpose();
-    assert!(pane
-        .web_server
-        .as_ref()
-        .is_some_and(|server| server.is_locked()));
-    assert!(pane
-        .web_server
-        .as_ref()
-        .is_some_and(|server| server.is_running()));
-    assert!(matches!(pane.state, State::Locked(_)));
-}
-
-#[test]
-fn web_explicit_lock_invalidates_the_shared_tui_generation() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut pane = opened(dir.path());
-    pane.detect_gui = gui_available;
-    pane.launch_web = web_app_window;
-    assert!(pane.open_web_mail());
-    let old_token = pane.web_server.as_ref().unwrap().token().to_string();
-
-    let response = web_request(pane.web_server.as_ref().unwrap(), "POST", "/api/lock", "{}");
-    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
-    assert!(pane.tick());
-    assert!(matches!(pane.state, State::Locked(_)));
-    assert_eq!(pane.keyring.recall_state(), Recall::Held);
-    assert!(pane
-        .web_server
-        .as_ref()
-        .is_some_and(|server| server.is_locked()));
-
-    typed(&mut pane, "long passphrase");
-    press(&mut pane, KeyCode::Enter);
-    pane.settle();
-    assert!(pane.open_web_mail());
-    assert_ne!(pane.web_server.as_ref().unwrap().token(), old_token);
-    assert!(!pane.web_server.as_ref().unwrap().is_locked());
-}
-
-fn lock_keyring_for_web_restore(keyring: &Arc<Keyring>) {
-    keyring.lock();
-}
-
-fn pane_with_locked_pending_web_server() -> (
-    MailPane,
-    String,
-    Arc<Mutex<Vec<crate::agent::MailMutation>>>,
-    tempfile::TempDir,
-) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut pane = opened(dir.path());
-    pane.detect_gui = gui_available;
-    pane.launch_web = web_app_window;
-    let mutations = Arc::new(Mutex::new(Vec::new()));
-    let backend: Arc<Mutex<dyn crate::agent::MailBackend>> =
-        Arc::new(Mutex::new(TestAgentBackend {
-            mutations: Arc::clone(&mutations),
-        }));
-    let mut session = crate::agent::MailAgentSession::new(
-        crate::agent::MailAgentConfig::from_toml("").unwrap(),
-        Arc::clone(&backend),
-    );
-    session.seed_controls_for_test();
-    let action_id = session.pending_action().unwrap().id.clone();
-    let server = crate::web::MailWebServer::start_shared(
-        backend,
-        Some(session),
-        Arc::clone(&pane.keyring),
-        pane.seen,
-    )
-    .unwrap();
-    server.lock_session();
-    pane.web_server = Some(server);
-    (pane, action_id, mutations, dir)
-}
-
-#[test]
-fn web_restore_interrupted_by_lock_keeps_the_same_approval_for_retry() {
-    let (mut pane, action_id, mutations, _dir) = pane_with_locked_pending_web_server();
-    let unlocked = pane.keyring.get().0.unwrap();
-    pane.before_web_restore = lock_keyring_for_web_restore;
-    assert!(!pane.open_web_mail());
-    assert_eq!(
-        pane.parked_web_agent
-            .as_ref()
-            .and_then(|agent| agent.pending_action())
-            .map(|action| action.id.as_str()),
-        Some(action_id.as_str())
-    );
-
-    pane.keyring.unlock(unlocked);
-    pane.settle();
-    pane.before_web_restore = |_| {};
-    assert!(pane.open_web_mail());
-    assert_eq!(
-        pane.web_server.as_ref().unwrap().pending_action_id(),
-        Some(action_id)
-    );
-    assert!(mutations.lock().unwrap().is_empty());
-}
-
-#[test]
-fn failed_web_start_then_lock_drops_workers_and_keeps_approval_for_retry() {
-    let (mut pane, action_id, mutations, _dir) = pane_with_locked_pending_web_server();
-    let (imap, _) = fake_imap(|_| Vec::new());
-    let (smtp, _) = fake_smtp("PLAIN", true);
-    pane.open_mut().unwrap().vault.accounts.push(Account {
-        address: "worker@example.com".into(),
-        display_name: String::new(),
-        login: "worker@example.com".into(),
-        imap,
-        smtp,
-        auth: Auth::Password {
-            password: Zeroizing::new("secret".into()),
-        },
-    });
-    let backend_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    pane.web_backend_drop_probe = Some(Arc::clone(&backend_dropped));
-    let unlocked = pane.keyring.get().0.unwrap();
-
-    pane.fail_web_start = true;
-    assert!(!pane.open_web_mail());
-    assert!(backend_dropped.load(std::sync::atomic::Ordering::SeqCst));
-    assert_eq!(
-        pane.parked_web_agent
-            .as_ref()
-            .and_then(|agent| agent.pending_action())
-            .map(|action| action.id.as_str()),
-        Some(action_id.as_str())
-    );
-
-    pane.lock();
-    assert!(!matches!(pane.state, State::Open(_)));
-    assert_eq!(
-        pane.parked_web_agent
-            .as_ref()
-            .and_then(|agent| agent.pending_action())
-            .map(|action| action.id.as_str()),
-        Some(action_id.as_str())
-    );
-    pane.keyring.unlock(unlocked);
-    pane.settle();
-    pane.fail_web_start = false;
-    pane.web_backend_drop_probe = None;
-    assert!(pane.open_web_mail());
-    assert_eq!(
-        pane.web_server.as_ref().unwrap().pending_action_id(),
-        Some(action_id)
-    );
-    assert!(mutations.lock().unwrap().is_empty());
-}
-
-#[test]
-fn unavailable_web_mail_keeps_the_tui_open() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut pane = opened(dir.path());
-    assert!(!pane.open_web_mail());
-    assert!(matches!(pane.state, State::Open(_)));
-    assert!(text(&pane).contains("using the terminal view"));
-}
-
 fn marked_mail_pane() -> (MailPane, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     marked_mail_pane_with(false)
 }
@@ -417,12 +218,20 @@ fn marked_mail_pane_owned() -> (
             vec!["* 3 EXISTS".into(), "* OK [UIDVALIDITY 9] ok".into()]
         } else if command.starts_with("CAPABILITY") {
             vec!["* CAPABILITY IMAP4rev1 MOVE".into()]
-        } else if command.starts_with("UID FETCH 2 ") {
-            let raw = b"From: sender2@example.test\r\nSubject: message 2\r\n\r\nbody 2\r\n";
+        } else if command.starts_with("UID FETCH ") {
+            let uid = command
+                .split_whitespace()
+                .nth(2)
+                .unwrap()
+                .parse::<u32>()
+                .unwrap();
+            let raw = format!(
+                "From: sender{uid}@example.test\r\nSubject: message {uid}\r\n\r\nbody {uid}\r\n"
+            );
             vec![format!(
-                "* 2 FETCH (UID 2 FLAGS () BODY[] {{{}}}\r\n{})",
+                "* {uid} FETCH (UID {uid} FLAGS () BODY[] {{{}}}\r\n{})",
                 raw.len(),
-                String::from_utf8_lossy(raw)
+                raw
             )]
         } else {
             Vec::new()
@@ -491,7 +300,7 @@ fn marked_mail_pane_owned() -> (
 }
 
 /// A pane with a new, open vault in `dir`.
-fn opened(dir: &std::path::Path) -> MailPane {
+pub(super) fn opened(dir: &std::path::Path) -> MailPane {
     let mut p = MailPane::with(
         Some(dir.join("mail/accounts.json")),
         Cost::MIN,
@@ -537,10 +346,168 @@ fn message_list_uses_the_files_marking_keys_and_mouse() {
 }
 
 #[test]
+fn right_click_keeps_marked_messages_and_double_delete_confirms_only_once() {
+    let (mut pane, log) = marked_mail_pane();
+    draw_reading(&mut pane, Rect::new(7, 4, 60, 16));
+    let at = pane.whole_layout.list_hits[0].0;
+    let click = |button| MouseEvent {
+        kind: MouseEventKind::Down(button),
+        column: at.x,
+        row: at.y,
+        modifiers: KeyModifiers::NONE,
+    };
+    let mut ctx = Ctx::new();
+    pane.handle_mouse(click(MouseButton::Left), &mut ctx);
+    assert_eq!(pane.open_mut().unwrap().boxes[0].marks.len(), 1);
+    assert!(pane.run_command("mail.select_all", &[], &mut ctx));
+    pane.handle_mouse(click(MouseButton::Right), &mut ctx);
+    assert_eq!(pane.open_mut().unwrap().boxes[0].marks.len(), 3);
+    assert!(pane.run_command("mail.delete", &[], &mut ctx));
+    assert!(text(&pane).contains("Delete 3 marked messages?"));
+    press(&mut pane, KeyCode::Esc);
+    assert!(pane.open_mut().unwrap().confirm.is_none());
+    press(&mut pane, KeyCode::Delete);
+    let mut held = key(KeyCode::Delete);
+    held.kind = KeyEventKind::Repeat;
+    pane.handle_key(held, &mut ctx);
+    assert!(pane.open_mut().unwrap().confirm.is_some());
+    press(&mut pane, KeyCode::Delete);
+    assert!(pane.open_mut().unwrap().confirm.is_none());
+    wait(&mut pane, "double Delete", |p| {
+        text(p).contains("3 done, 0 not done")
+    });
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.starts_with("UID MOVE"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn message_menus_follow_the_focused_region_and_selection() {
+    let (mut pane, _) = marked_mail_pane();
+    let commands = |p: &MailPane| {
+        let (main, more) = p.context_menu_groups();
+        let ids = |items: Vec<robotou_core::MenuItem>| {
+            items
+                .into_iter()
+                .map(|i| i.command.as_str().to_owned())
+                .collect::<Vec<_>>()
+        };
+        (ids(main), ids(more))
+    };
+    let (single, more) = commands(&pane);
+    assert_eq!(
+        single,
+        [
+            "mail.read",
+            "mail.reply",
+            "mail.forward",
+            "mail.toggle_seen",
+            "mail.toggle_star",
+            "mail.move",
+            "mail.delete"
+        ]
+    );
+    for cmd in [
+        "mail.categories",
+        "mail.reply_all",
+        "mail.select_all",
+        "mail.export 1",
+        "mail.contacts",
+    ] {
+        assert!(more.iter().any(|item| item == cmd), "{cmd}");
+    }
+    ctrl(&mut pane, 'a');
+    let (batch, more) = commands(&pane);
+    assert_eq!(
+        batch,
+        [
+            "mail.toggle_seen",
+            "mail.move",
+            "mail.export 3",
+            "mail.delete"
+        ]
+    );
+    assert!(!more.iter().any(|cmd| matches!(
+        cmd.as_str(),
+        "mail.reply" | "mail.reply_all" | "mail.toggle_star"
+    )));
+    assert!(!pane.run_command("mail.reply", &[], &mut Ctx::new()));
+    assert!(pane
+        .context_menu_groups()
+        .0
+        .last()
+        .unwrap()
+        .label
+        .contains('3'));
+
+    let mut reader = MailPane::reading_for_test("text".into());
+    let (main, more) = commands(&reader);
+    assert_eq!(
+        main,
+        [
+            "mail.reply",
+            "mail.reply_all",
+            "mail.forward",
+            "mail.export 1",
+            "mail.delete"
+        ]
+    );
+    assert!(more.iter().any(|cmd| cmd == "mail.categories"));
+    reader.region = MailRegion::List;
+    assert_eq!(commands(&reader).0, single);
+}
+
+#[test]
+fn context_export_reads_selected_messages_without_marking_read() {
+    let (mut pane, log, _imap, _smtp, dir) = marked_mail_pane_owned();
+    pane.open_mut().unwrap().vault.save().unwrap();
+    let mut ctx = Ctx::new();
+    for _ in 0..2 {
+        press(&mut pane, KeyCode::Char(' '));
+    }
+    assert!(pane
+        .context_menu()
+        .iter()
+        .any(|i| i.command.as_str() == "mail.export 2"));
+    assert!(pane.run_command("mail.export", &["2".into()], &mut ctx));
+    assert!(!pane.run_command("mail.export", &["2".into()], &mut ctx));
+    wait(&mut pane, "mbox export", |p| p.export.is_none());
+    let out = dir.path().join("mail/exports");
+    let find = |ext: &str| {
+        std::fs::read_dir(&out)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == ext))
+    };
+    let mbox =
+        std::fs::read_to_string(find("mbox").unwrap_or_else(|| panic!("{}", text(&pane)))).unwrap();
+    assert!(mbox.contains("body 3") && mbox.contains("body 2") && !mbox.contains("body 1"));
+    assert_eq!(mbox.matches("From robotou@localhost").count(), 2);
+    assert_eq!(pane.open_mut().unwrap().boxes[0].marks.len(), 2);
+    press(&mut pane, KeyCode::Esc);
+    assert!(pane.run_command("mail.export", &["1".into()], &mut ctx));
+    wait(&mut pane, "eml export", |p| p.export.is_none());
+    let raw = std::fs::read_to_string(find("eml").unwrap()).unwrap();
+    assert!(raw.starts_with("From: sender1") && raw.ends_with("body 1\r\n"));
+    assert!(log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.starts_with("UID FETCH "))
+        .all(|s| s.contains("PEEK")));
+}
+
+#[test]
 fn marked_mail_actions_use_one_uid_set_and_one_question() {
     let (mut pane, log) = marked_mail_pane();
     ctrl(&mut pane, 'a');
-    press(&mut pane, KeyCode::Char('d'));
+    press(&mut pane, KeyCode::Delete);
     assert!(text(&pane).contains("Delete 3 marked messages?"));
     press(&mut pane, KeyCode::Char('y'));
     wait(&mut pane, "the marked delete", |pane| {
@@ -793,7 +760,7 @@ fn unknown_bulk_reply_last_keeps_three_count_summary() {
 fn a_changed_uidvalidity_refuses_the_whole_action() {
     let (mut pane, log) = marked_mail_pane_server(false, 10);
     press(&mut pane, KeyCode::Char(' '));
-    press(&mut pane, KeyCode::Char('d'));
+    press(&mut pane, KeyCode::Delete);
     press(&mut pane, KeyCode::Char('y'));
     wait(&mut pane, "the stale mailbox refusal", |pane| {
         text(pane).contains("the mailbox changed")
@@ -866,13 +833,13 @@ fn retained_reader_delete_uses_its_original_account_identity() {
     press(&mut pane, KeyCode::Tab);
     assert_eq!(pane.open_mut().unwrap().current, 1);
     pane.region = MailRegion::Content;
-    press(&mut pane, KeyCode::Char('d'));
+    press(&mut pane, KeyCode::Delete);
     assert!(
         text(&pane).contains("Delete this message from me@example.com?"),
         "{}",
         text(&pane)
     );
-    press(&mut pane, KeyCode::Char('y'));
+    press(&mut pane, KeyCode::Delete);
     wait(&mut pane, "original-account delete", |_| {
         first_log
             .lock()
@@ -903,7 +870,7 @@ fn retained_reader_delete_fails_safely_when_account_disappears() {
         save: None,
     }));
     pane.region = MailRegion::Content;
-    press(&mut pane, KeyCode::Char('d'));
+    press(&mut pane, KeyCode::Delete);
     {
         let open = pane.open_mut().unwrap();
         open.vault.accounts.clear();
@@ -921,7 +888,7 @@ fn retained_reader_delete_fails_safely_when_account_disappears() {
 #[test]
 fn a_delete_question_keeps_the_uidvalidity_it_was_asked_under() {
     let (mut pane, log) = marked_mail_pane_server(false, 10);
-    press(&mut pane, KeyCode::Char('d'));
+    press(&mut pane, KeyCode::Delete);
     // A refresh reports the reset folder while the question is open.
     pane.open_mut().unwrap().boxes[0].uid_validity = 10;
     press(&mut pane, KeyCode::Char('y'));
@@ -953,7 +920,7 @@ fn opening_a_message_of_a_reset_mailbox_is_refused() {
 fn changed_mail_marks_make_an_old_question_do_nothing() {
     let (mut pane, log) = marked_mail_pane();
     ctrl(&mut pane, 'a');
-    press(&mut pane, KeyCode::Char('d'));
+    press(&mut pane, KeyCode::Delete);
     let b = &mut pane.open_mut().unwrap().boxes[0];
     b.marks.toggle(b.key(3));
     press(&mut pane, KeyCode::Char('y'));
@@ -1122,6 +1089,123 @@ fn compact_regions_cycle_and_resize_back_without_losing_state() {
 }
 
 #[test]
+fn reader_folds_only_an_empty_agent_and_keeps_the_cjk_caret_visible() {
+    let mut pane = MailPane::reading_for_test("message".into());
+    let area = Rect::new(7, 4, 120, 36);
+    let (screen, _) = draw_reading(&mut pane, area);
+    assert!(screen.contains("Ctrl+J"));
+    assert_eq!(pane.whole_layout.agent.height, 1);
+    let folded = pane.whole_layout.content.height;
+    ctrl(&mut pane, 'j');
+    let input = "请总结".repeat(20);
+    typed(&mut pane, &input);
+    let mut buf = Buffer::empty(area);
+    pane.render(area, &mut buf, true, &mut Vec::new());
+    assert!(pane.whole_layout.content.height < folded);
+    let cursor = robotou_core::caret::position(&buf, area).unwrap();
+    assert_eq!(cursor.y, area.bottom() - 1);
+    assert_eq!(buf[(cursor.x - 2, cursor.y)].symbol(), "结");
+    assert!(pane
+        .hints()
+        .iter()
+        .any(|(_, label)| label == "Send to Mail Agent"));
+    press(&mut pane, KeyCode::Esc);
+    draw_reading(&mut pane, area);
+    assert_eq!(pane.region, MailRegion::Content);
+    assert_eq!(pane.open_mut().unwrap().agent.input, input);
+    assert!(pane.whole_layout.agent.height > 1);
+    ctrl(&mut pane, 'j');
+    ctrl(&mut pane, 'u');
+    press(&mut pane, KeyCode::Esc);
+    draw_reading(&mut pane, area);
+    assert_eq!(pane.whole_layout.content.height, folded);
+}
+
+#[test]
+fn reader_navigation_does_not_decide_a_pending_action() {
+    let mut pane = MailPane::agent_controls_for_test();
+    let area = Rect::new(7, 4, 120, 36);
+    draw_reading(&mut pane, area);
+    assert_eq!(pane.esc_hint(), "Reject");
+    press(&mut pane, KeyCode::F(6));
+    draw_reading(&mut pane, area);
+    assert_eq!(pane.region, MailRegion::List);
+    assert!(pane.whole_layout.agent.height > 1);
+    let agent = &pane.open_mut().unwrap().agent;
+    assert!(agent.session.pending_action().is_some());
+    assert!(agent.last_draft().is_some());
+}
+
+#[test]
+fn compact_reader_clicks_change_focus_once_and_ignore_hidden_controls() {
+    let mut pane = MailPane::reading_for_test("message".into());
+    let area = Rect::new(7, 4, 54, 20);
+    let click = |pane: &mut MailPane, rect: Rect| {
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            pane.handle_mouse(
+                MouseEvent {
+                    kind,
+                    column: rect.x + 1,
+                    row: rect.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &mut Ctx::new(),
+            );
+        }
+    };
+    draw_reading(&mut pane, area);
+    assert_eq!(pane.whole_layout.tabs.len(), 3);
+    let list = pane.whole_layout.tabs[0].0;
+    assert_eq!((list.x, list.y), (0, 0));
+    click(&mut pane, list);
+    draw_reading(&mut pane, area);
+    assert_eq!(pane.region, MailRegion::List);
+    assert!(pane
+        .hints()
+        .iter()
+        .any(|(k, label)| k == "Enter" && label == "read"));
+    let card = pane.whole_layout.list_hits[1].0;
+    let View::Read(r) = &mut pane.open_mut().unwrap().view else {
+        panic!()
+    };
+    r.layout.category_hit = Some(card);
+    click(&mut pane, card);
+    assert!(pane.outgoing.is_none());
+    assert_eq!(pane.open_mut().unwrap().boxes[0].cursor.selected, 1);
+    press(&mut pane, KeyCode::Char(' '));
+    assert_eq!(pane.esc_hint(), "clear");
+    press(&mut pane, KeyCode::Esc);
+    assert_eq!(pane.region, MailRegion::List);
+    press(&mut pane, KeyCode::Esc);
+    assert_eq!(pane.region, MailRegion::Content);
+    draw_reading(&mut pane, area);
+    let agent = pane.whole_layout.tabs[2].0;
+    click(&mut pane, agent);
+    draw_reading(&mut pane, area);
+    assert!(pane.open_mut().unwrap().agent.focused);
+    assert_eq!(pane.whole_layout.agent.y, 1);
+    ctrl(&mut pane, 'g');
+    for mut event in [
+        key(KeyCode::F(6)),
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+    ] {
+        event.kind = KeyEventKind::Repeat;
+        pane.handle_key(event, &mut Ctx::new());
+    }
+    draw_reading(&mut pane, area);
+    assert_eq!(pane.region, MailRegion::Content);
+    assert_eq!(pane.whole_layout.tabs.len(), 2);
+    press(&mut pane, KeyCode::Delete);
+    draw_reading(&mut pane, area);
+    assert!(pane.open_mut().unwrap().confirm.is_some());
+    assert!(pane.whole_layout.tabs.is_empty());
+    assert!(!pane.hints().iter().any(|(k, _)| k == "F6"));
+}
+
+#[test]
 fn mouse_selection_does_not_read_but_double_click_does() {
     let (mut pane, log, imap_fixture, smtp_fixture, dir) = marked_mail_pane_owned();
     draw_reading(&mut pane, Rect::new(0, 0, 120, 30));
@@ -1182,7 +1266,7 @@ fn mouse_selection_does_not_read_but_double_click_does() {
 #[test]
 fn compact_list_renders_confirmation_status_cancel_and_outcome() {
     let (mut pane, _) = marked_mail_pane();
-    press(&mut pane, KeyCode::Char('d'));
+    press(&mut pane, KeyCode::Delete);
     let (asked, _) = draw_reading(&mut pane, Rect::new(7, 4, 60, 16));
     assert!(
         asked.contains("Delete this message from me@example.com?"),
@@ -1547,7 +1631,7 @@ fn an_open_message_shows_the_delete_question_and_the_last_message_above_it() {
         "{screen}"
     );
 
-    pane.handle_key(key(KeyCode::Char('d')), &mut Ctx::new());
+    pane.handle_key(key(KeyCode::Delete), &mut Ctx::new());
     let (screen, _) = draw_reading(&mut pane, area);
     assert!(pane.open_mut().unwrap().confirm.is_some());
     assert!(
@@ -1673,7 +1757,8 @@ fn an_account_is_added_then_mail_is_read_answered_and_deleted() {
         "{shown}"
     );
     typed(&mut p, "Yes.");
-    ctrl_enter(&mut p);
+    press(&mut p, KeyCode::F(8));
+    press(&mut p, KeyCode::Char('y'));
     wait(&mut p, "sending", |p| text(p).contains("sent"));
     // Back to the message read before.
     assert!(text(&p).contains("Noon?"));
@@ -1693,11 +1778,11 @@ fn an_account_is_added_then_mail_is_read_answered_and_deleted() {
     });
 
     // d asks first; y moves it to the trash.
-    press(&mut p, KeyCode::Char('d'));
+    press(&mut p, KeyCode::Delete);
     assert!(text(&p).contains("Delete this message from me@example.com?"));
     press(&mut p, KeyCode::Char('n'));
     assert!(text(&p).contains("kept"));
-    press(&mut p, KeyCode::Char('d'));
+    press(&mut p, KeyCode::Delete);
     press(&mut p, KeyCode::Char('y'));
     wait(&mut p, "the move", |p| {
         text(p).contains("moved to the trash")
@@ -1824,6 +1909,13 @@ fn microsoft_sign_in_goes_through_the_browser_and_keeps_the_refresh_token() {
     wait(&mut p, "the inbox", |p| text(p).contains("Lunch"));
     let log = imap_log.lock().unwrap().join("\n");
     assert!(log.contains("AUTHENTICATE XOAUTH2"), "{log}");
+    let mut ctx = Ctx::new();
+    p.tick_ctx(&mut ctx);
+    p.tick_ctx(&mut ctx);
+    let offers = ctx.take_requests().into_iter().filter(|r| matches!(r,
+        robotou_core::pane::Request::Run {command, args} if command.as_str()=="sync.offer_calendar" && args.is_empty()
+    )).count();
+    assert_eq!(offers, 1);
     let open = p.open_mut().unwrap();
     match &open.vault.accounts[0].auth {
         Auth::OAuth2 {
@@ -1857,10 +1949,13 @@ fn compose_attachments_add_several_files_once_and_still_take_one_typed_path() {
         attachments: Vec::new(),
         inline_attachments: Vec::new(),
         sending: false,
+        ticket: None,
+        countdown: None,
         saving_draft: false,
         in_reply_to: None,
         references: Vec::new(),
         back: None,
+        local: Default::default(),
         draft_uid: None,
         scroll: 0,
         follow_caret: true,
@@ -1915,10 +2010,13 @@ fn enter_on_an_attachment_folder_navigates_without_clearing_the_path() {
         attachments: Vec::new(),
         inline_attachments: Vec::new(),
         sending: false,
+        ticket: None,
+        countdown: None,
         saving_draft: false,
         in_reply_to: None,
         references: Vec::new(),
         back: None,
+        local: Default::default(),
         draft_uid: None,
         scroll: 0,
         follow_caret: true,
@@ -1931,6 +2029,7 @@ fn enter_on_an_attachment_folder_navigates_without_clearing_the_path() {
         passphrase: Zeroizing::new("long passphrase".into()),
     });
     pane.state = State::Open(Box::new(Open {
+        offer_calendar: false,
         vault,
         boxes: Vec::new(),
         current: 0,
@@ -2024,17 +2123,23 @@ fn a_message_that_fails_to_send_is_kept_to_try_again() {
     ctrl(&mut p, 's');
     wait(&mut p, "the inbox", |p| text(p).contains("Lunch"));
 
-    press(&mut p, KeyCode::Char('c'));
+    press(&mut p, KeyCode::Char('n'));
     typed(&mut p, "ann@example.com");
     for _ in 0..4 {
         press(&mut p, KeyCode::Tab);
     }
     typed(&mut p, "Draft text");
+    p.open_mut().unwrap().boxes[0]
+        .worker
+        .local()
+        .unwrap()
+        .set_undo_seconds(0)
+        .unwrap();
     ctrl_enter(&mut p);
     // Esc while it is sent does not leave it.
     press(&mut p, KeyCode::Esc);
     assert!(
-        text(&p).contains("Sending from me@example.com"),
+        text(&p).contains("Undo send") || text(&p).contains("Sending ·"),
         "{}",
         text(&p)
     );
@@ -2137,6 +2242,77 @@ fn ask(command: &str, args: &[&str]) -> Vec<(String, Vec<String>)> {
 }
 
 #[test]
+fn quick_new_mail_uses_the_reader_and_keeps_drafts_and_questions() {
+    let mut pane = MailPane::reading_for_test("original".into());
+    let mut ctx = Ctx::new();
+    let open = pane.open_mut().unwrap();
+    open.confirm = Some(Confirm::Discard);
+    assert!(pane.run_command("mail.new", &[], &mut ctx));
+    assert!(pane.open_mut().unwrap().confirm.take().is_some());
+    assert!(matches!(pane.open_mut().unwrap().view, View::Read(_)));
+    assert!(pane.run_command("mail.new", &[], &mut ctx));
+    let View::Compose(c) = &mut pane.open_mut().unwrap().view else {
+        panic!("composer missing")
+    };
+    assert_eq!(c.account, 0);
+    assert!(!c.sending);
+    let first = c.id;
+    c.form.set(SUBJECT, "keep this draft");
+    pane.region = MailRegion::List;
+    assert!(pane.run_command("mail.new", &[], &mut ctx));
+    assert!(matches!(pane.region, MailRegion::Content));
+    let View::Compose(c) = &pane.open_mut().unwrap().view else {
+        panic!("lost draft")
+    };
+    assert_eq!(c.id, first);
+    assert_eq!(c.form.get(SUBJECT), "keep this draft");
+    assert!(ctx.take_requests().is_empty());
+}
+
+#[test]
+fn compact_account_form_shows_fields_and_keeps_input_on_validation_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pane = opened(dir.path());
+    press(&mut pane, KeyCode::Char('A'));
+    let (screen, _) = draw_reading(&mut pane, Rect::new(7, 2, 55, 18));
+    assert!(
+        screen.contains("Add a mail account") && screen.contains("Address"),
+        "{screen}"
+    );
+    press(&mut pane, KeyCode::Tab);
+    typed(&mut pane, "Test name");
+    ctrl(&mut pane, 's');
+    assert_eq!(form(&mut pane).focused_label(), ADDRESS);
+    assert_eq!(form(&mut pane).get(NAME), "Test name");
+    typed(&mut pane, "test@example.com");
+    ctrl(&mut pane, 's');
+    assert_eq!(form(&mut pane).focused_label(), PASSWORD);
+    form(&mut pane).set(PASSWORD, "test");
+    form(&mut pane).set(SMTP_PORT, "invalid");
+    ctrl(&mut pane, 's');
+    assert_eq!(form(&mut pane).focused_label(), SMTP_PORT);
+    press(&mut pane, KeyCode::Esc);
+    assert!(pane.message.is_none());
+    assert!(matches!(pane.open_mut().unwrap().view, View::List));
+    assert!(pane.open_mut().unwrap().boxes.is_empty());
+}
+
+#[test]
+fn quick_new_mail_waits_for_unlock_and_handles_an_empty_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pane = opened(dir.path());
+    pane.lock_on_purpose();
+    assert!(pane.run_command("mail.new", &[], &mut Ctx::new()));
+    assert!(matches!(pane.state, State::Locked(_)));
+    assert_eq!(pane.go, Some(Go::New));
+    typed(&mut pane, "long passphrase");
+    press(&mut pane, KeyCode::Enter);
+    pane.settle();
+    assert!(matches!(pane.open_mut().unwrap().view, View::AddAccount(_)));
+    assert!(pane.go.is_none());
+}
+
+#[test]
 fn the_panel_says_what_the_one_mail_tab_shows() {
     let dir = tempfile::tempdir().unwrap();
     let (imap, _) = fake_imap(imap_answers);
@@ -2169,7 +2345,7 @@ fn the_panel_says_what_the_one_mail_tab_shows() {
         ask("mail.open_folder", &["me@example.com", "INBOX"])
     );
     assert_eq!(
-        asked(&mut panel, KeyCode::Char('c')),
+        asked(&mut panel, KeyCode::Char('n')),
         ask("mail.compose", &["me@example.com"])
     );
     // The panel's toolbar writes from the selected account; the tab has none in a list.
@@ -2205,9 +2381,8 @@ fn the_panel_says_what_the_one_mail_tab_shows() {
         assert!(pane
             .context_menu()
             .iter()
-            .any(|item| item.command.as_str() == "mail.web" && item.key == "W"));
-        assert_eq!(asked(pane, KeyCode::Char('W')), ask("mail.web", &[]));
-        assert!(pane.web_server.is_none());
+            .all(|item| item.command.as_str() != "mail.web" && item.key != "W"));
+        assert!(asked(pane, KeyCode::Char('W')).is_empty());
     }
     assert!(!tab.run_command("mail.write", &[], &mut Ctx::new()));
     let go = |tab: &mut MailPane, command: &str, args: &[&str]| {
@@ -2276,7 +2451,7 @@ fn page_browser(url: &str) -> bool {
 }
 
 #[test]
-fn a_message_with_html_is_shown_in_the_browser() {
+fn reading_never_launches_a_browser_for_html_or_text() {
     PAGES.lock().unwrap().clear();
 
     fn answers(c: &str) -> Vec<String> {
@@ -2310,35 +2485,24 @@ fn a_message_with_html_is_shown_in_the_browser() {
         press(&mut p, KeyCode::Enter);
         wait(&mut p, "the message", |p| p.wants_esc());
         assert!(p.toolbar().is_empty());
-        assert_eq!(
-            p.context_menu()
-                .iter()
-                .any(|i| i.command.as_str() == "mail.page"),
-            has_page
-        );
-        assert!(p.web_server.is_none());
-        assert_eq!(asked(&mut p, KeyCode::Char('W')), ask("mail.web", &[]));
-        press(&mut p, KeyCode::Char('o'));
-        assert!(p.wants_esc(), "the message stays");
-        let shown = text(&p);
-        if has_page {
-            assert!(shown.contains("with pictures from the network"), "{shown}");
-            press(&mut p, KeyCode::Char('O'));
-            let shown = text(&p);
-            assert!(
-                shown.contains("without pictures from the network"),
-                "{shown}"
-            );
-            assert!(p.run_command("mail.page", &[], &mut Ctx::new()));
-            let shown = text(&p);
-            assert!(shown.contains("with pictures from the network"), "{shown}");
-        } else {
-            assert!(shown.contains("text only"), "{shown}");
+        assert!(!p
+            .context_menu()
+            .iter()
+            .any(|i| i.command.as_str() == "mail.page"));
+        assert_eq!(p.rich_mail().is_some(), has_page);
+        for code in ['o', 'O'] {
+            press(&mut p, KeyCode::Char(code));
+            assert!(p.wants_esc());
+            let expected = if has_page {
+                "Rich preview is available in the GUI window."
+            } else {
+                "text only"
+            };
+            assert!(text(&p).contains(expected));
         }
+        assert!(p.run_command("mail.page", &[], &mut Ctx::new()));
     }
-    let pages = PAGES.lock().unwrap();
-    assert_eq!(pages.len(), 3);
-    assert!(pages.iter().all(|u| u.starts_with("http://127.0.0.1:")));
+    assert!(PAGES.lock().unwrap().is_empty());
 }
 
 /// New tokens that come while a message is written neither move the accounts under it nor bring
@@ -2361,7 +2525,7 @@ fn a_message_being_written_keeps_its_account() {
     }
     let first = p.open_mut().unwrap().vault.accounts[0].clone();
     let second = p.open_mut().unwrap().vault.accounts[1].clone();
-    press(&mut p, KeyCode::Char('c'));
+    press(&mut p, KeyCode::Char('n'));
     assert!(text(&p).contains("New message from second@example.com"));
 
     let mut panel = sibling(&p, None);
@@ -2514,6 +2678,18 @@ fn agent_panel_split_toggle_and_focus() {
     };
 
     assert!(draw(&mut pane, 24).contains("Mail Agent"));
+    let agent = pane.whole_layout.agent;
+    let mut ctx = Ctx::new();
+    pane.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: agent.right() - 1,
+            row: agent.y,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut ctx,
+    );
+    assert!(ctx.take_requests().iter().any(|r|matches!(r,robotou_core::pane::Request::Run{command,args} if command.as_str()=="settings.agent" && args.is_empty())));
     assert!(!draw(&mut pane, 10).contains("Mail Agent"));
     ctrl(&mut pane, 'g');
     assert!(!draw(&mut pane, 24).contains("Mail Agent"));
@@ -2574,7 +2750,7 @@ fn tui_search_threading_drafts_and_folder_management() {
     assert!(text(&pane).contains("conversation (2)"));
     press(&mut pane, KeyCode::Char('T'));
 
-    press(&mut pane, KeyCode::Char('/'));
+    ctrl(&mut pane, 'f');
     typed(&mut pane, "conversation");
     press(&mut pane, KeyCode::Enter);
     assert!(pane.open_mut().unwrap().boxes[0].search_active);
@@ -2585,7 +2761,7 @@ fn tui_search_threading_drafts_and_folder_management() {
             .any(|line| line.contains("SEARCH"))
     });
 
-    press(&mut pane, KeyCode::Char('c'));
+    press(&mut pane, KeyCode::Char('n'));
     match &mut pane.open_mut().unwrap().view {
         View::Compose(compose) => {
             compose.form.set(TO, "a@example.com");
@@ -3238,7 +3414,7 @@ fn agent_panel_approval_renders_all_preview_lines_and_scrolls_while_pending() {
     assert!(observed.contains("Line 1 of body"), "{observed}");
     assert!(observed.contains("Line 4 of body"), "{observed}");
     assert!(
-        observed.contains("WARNING: Sending an email cannot be undone."),
+        observed.contains("Undo in Outbox for 10s") && observed.contains("No recall"),
         "{observed}"
     );
 
@@ -3273,16 +3449,710 @@ fn opened_with_account(dir: &std::path::Path, imap: Server) -> MailPane {
 }
 
 #[test]
-fn web_mail_shortcut_is_explicit_and_never_consumes_text_input() {
+fn desktop_alerts_are_opt_in_content_free_and_failure_keeps_terminal_notifications() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = opened(dir.path());
+    p.desktop.sink = Some(|notice, _| {
+        assert_eq!(notice.body, "New mail received");
+        assert_eq!(notice.open, "Open Mail");
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        desktop::Delivery::Unavailable
+    });
+    p.set_live_refresh(true);
+    p.announce(11);
+    let mut ctx = Ctx::new();
+    p.tick_ctx(&mut ctx);
+    assert_eq!(ctx.take_requests().len(), 1);
+    assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+    p.set_desktop_notifications(true);
+    p.announce(2);
+    p.tick_ctx(&mut ctx);
+    assert!(
+        matches!(ctx.take_requests().as_slice(),[robotou_core::pane::Request::Notify(s)] if s=="2 new unread message(s)")
+    );
+    for _ in 0..100 {
+        p.tick_ctx(&mut ctx);
+        if matches!(ctx.take_requests().as_slice(),[robotou_core::pane::Request::Notify(s)] if s.contains("unavailable"))
+        {
+            assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+            p.announce(4);
+            p.tick_ctx(&mut ctx);
+            assert_eq!(ctx.take_requests().len(), 1);
+            p.lock_on_purpose();
+            p.tick_ctx(&mut ctx);
+            assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("missing fallback");
+}
+
+#[test]
+fn shared_service_handoff_keeps_watermark_and_profiles_isolated() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = fake_imap_server(imap_answers);
+    let mut p = opened_with_account(dir.path(), server.server());
+    wait(&mut p, "baseline", |p| text(p).contains("Lunch"));
+    p.set_live_refresh(true);
+    let State::Open(open) = &p.state else {
+        unreachable!()
+    };
+    let owner = &open.boxes[0].worker;
+    let other = Worker::shared(
+        open.vault.accounts[0].clone(),
+        open.vault.path(),
+        &p.keyring,
+        p.seen,
+        true,
+    );
+    assert_eq!(owner.arrival_floor(12, 84), 0);
+    other.watch_inbox(Some((&p.keyring, p.seen)));
+    owner.watch_inbox(None);
+    assert!(other.watching() && !owner.watching());
+    assert_eq!(other.arrival_floor(12, 85), 84);
+    let independent = Worker::shared(
+        open.vault.accounts[0].clone(),
+        &dir.path().join("second"),
+        &p.keyring,
+        p.seen,
+        true,
+    );
+    independent.watch_inbox(Some((&p.keyring, p.seen)));
+    assert!(other.watching());
+    assert_eq!(independent.arrival_floor(12, 86), 0);
+    assert_eq!(other.arrival_floor(13, 1), 0);
+}
+
+#[test]
+fn shared_service_lock_or_client_drop_stops_queued_work() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for lock in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let block = Arc::new(AtomicBool::new(false));
+        let hold = block.clone();
+        let (entered, wait_for_entry) = channel();
+        let (release, resume) = channel();
+        let resume = Mutex::new(resume);
+        let server = fake_imap_server(move |c| {
+            if c.starts_with("LIST") && hold.swap(false, Ordering::SeqCst) {
+                entered.send(()).unwrap();
+                resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+            imap_answers(c)
+        });
+        let mut p = opened_with_account(dir.path(), server.server());
+        wait(&mut p, "inbox", |p| text(p).contains("Lunch"));
+        let State::Open(open) = &p.state else {
+            unreachable!()
+        };
+        let owner = &open.boxes[0].worker;
+        let other = Worker::shared(
+            open.vault.accounts[0].clone(),
+            open.vault.path(),
+            &p.keyring,
+            p.seen,
+            false,
+        );
+        block.store(true, Ordering::SeqCst);
+        assert!(owner.send(Request::Folders));
+        wait_for_entry.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(other.send(Request::DeleteFolder {
+            name: "mock-only".into()
+        }));
+        let other = if lock {
+            p.keyring.lock();
+            Some(other)
+        } else {
+            drop(other);
+            None
+        };
+        release.send(()).unwrap();
+        assert!(matches!(
+            owner.recv_timeout(Duration::from_secs(3)),
+            Ok(Reply::Folders(_))
+        ));
+        if let Some(other) = other {
+            assert!(matches!(
+                other.recv_timeout(Duration::from_secs(3)),
+                Ok(Reply::Failed {
+                    request: Request::DeleteFolder { .. },
+                    ..
+                })
+            ));
+        }
+        if !lock {
+            assert!(owner.send(Request::Folders));
+            assert!(matches!(
+                owner.recv_timeout(Duration::from_secs(3)),
+                Ok(Reply::Folders(_))
+            ));
+        } else {
+            assert!(!owner.send(Request::Folders));
+        }
+        let seen = server
+            .log()
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.starts_with("DELETE"));
+        assert!(!seen, "must not dispatch after lock={lock} or client drop");
+    }
+}
+
+#[test]
+fn history_sparse_page_survives_an_expunged_anchor_and_rejects_new_epochs() {
+    use robotou_mail::testing::{fixture_message, stateful_imap_server, MockImapState};
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = MockImapState::default();
+    let inbox = state.folder_mut("INBOX").unwrap();
+    for i in 1..=110u32 {
+        let uid = i * 1000003;
+        inbox.push_with_uid(uid, &[], fixture_message(i), 1700000000);
+    }
+    let server = stateful_imap_server(state);
+    let mut p = opened_with_account(dir.path(), server.server());
+    wait(
+        &mut p,
+        "initial",
+        |p| matches!(&p.state,State::Open(o) if o.boxes[0].messages.len()==50),
+    );
+    server
+        .state()
+        .lock()
+        .unwrap()
+        .folder_mut("INBOX")
+        .unwrap()
+        .messages
+        .remove(60);
+    press(&mut p, KeyCode::Char('M'));
+    wait(
+        &mut p,
+        "older",
+        |p| matches!(&p.state,State::Open(o) if o.boxes[0].messages.len()==100),
+    );
+    let b = &mut p.open_mut().unwrap().boxes[0];
+    assert_eq!(b.messages[50].uid, 60 * 1000003);
+    b.cursor.selected = 78;
+    let selected = b.selected().unwrap().uid;
+    b.marks.toggle(b.key(selected));
+    server
+        .state()
+        .lock()
+        .unwrap()
+        .folder_mut("INBOX")
+        .unwrap()
+        .push_with_uid(120 * 1000003, &[], fixture_message(120), 1700000001);
+    let jobs = p.scheduled_refresh(true, true);
+    assert_eq!(jobs[0].recv_timeout(Duration::from_secs(5)), Ok(true));
+    p.tick();
+    let b = &p.open_mut().unwrap().boxes[0];
+    assert_eq!(b.selected().unwrap().uid, selected);
+    assert_eq!(b.marks.len(), 1);
+    assert_eq!(b.messages[0].uid, 120 * 1000003);
+    let epoch = b.uid_validity;
+    server
+        .state()
+        .lock()
+        .unwrap()
+        .folder_mut("INBOX")
+        .unwrap()
+        .uid_validity += 1;
+    press(&mut p, KeyCode::Char('M'));
+    wait(
+        &mut p,
+        "reset",
+        |p| matches!(&p.state,State::Open(o) if o.boxes[0].uid_validity!=epoch),
+    );
+    let b = &p.open_mut().unwrap().boxes[0];
+    assert_eq!(b.messages.len(), 50);
+    assert_eq!(b.marks.len(), 0);
+}
+
+#[test]
+fn history_scrolling_appends_without_reloading_prior_headers() {
+    use robotou_mail::testing::{more_than_200_messages, stateful_imap_server};
+    let dir = tempfile::tempdir().unwrap();
+    let server = stateful_imap_server(more_than_200_messages());
+    let mut p = opened_with_account(dir.path(), server.server());
+    wait(
+        &mut p,
+        "initial page",
+        |p| matches!(&p.state,State::Open(o) if o.boxes[0].messages.len()==50),
+    );
+    let account = &mut p.open_mut().unwrap().boxes[0];
+    account.cursor.selected = 49;
+    let anchor = account.key(202);
+    account.marks.toggle(anchor.clone());
+    press(&mut p, KeyCode::End);
+    press(&mut p, KeyCode::End);
+    for n in [100, 150, 200, 250, 251] {
+        wait(
+            &mut p,
+            "next page",
+            |p| matches!(&p.state,State::Open(o) if o.boxes[0].messages.len()==n),
+        );
+        let b = &p.open_mut().unwrap().boxes[0];
+        assert_eq!(
+            b.selected().unwrap().uid,
+            252 - (n / 50 - 1) as u32 * 50 - if n == 251 { 50 } else { 0 }
+        );
+        assert_eq!(b.marks.len(), 1);
+        if n < 251 {
+            press(&mut p, KeyCode::End);
+        }
+    }
+    let b = &p.open_mut().unwrap().boxes[0];
+    assert!(b.messages.iter().map(|m| m.uid).eq((1..=251).rev()));
+    let log = server.log();
+    let log = log.lock().unwrap();
+    assert_eq!(
+        log.iter()
+            .filter(|s| s.contains("BODY.PEEK[HEADER]"))
+            .count(),
+        6
+    );
+    assert!(!log
+        .iter()
+        .any(|s| s.contains("STORE") || s.contains("BODY[]")));
+}
+
+#[test]
+fn inbox_idle_yields_to_interactive_work_and_stops_on_lock() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let arrivals = AtomicUsize::new(0);
+    let server = fake_imap_server(move |c| {
+        if c == "CAPABILITY" {
+            return vec!["* CAPABILITY IMAP4rev1 IDLE".into()];
+        }
+        if c.starts_with("SELECT") {
+            return vec![
+                format!(
+                    "* {} EXISTS",
+                    usize::from(arrivals.load(Ordering::SeqCst) > 0)
+                ),
+                "* OK [UIDVALIDITY 9] ok".into(),
+            ];
+        }
+        if c == "IDLE" {
+            return if arrivals.fetch_add(1, Ordering::SeqCst) == 0 {
+                vec!["+ waiting\r\n* 1 EXISTS".into()]
+            } else {
+                vec!["+ waiting".into()]
+            };
+        }
+        imap_answers(c)
+    });
+    let log = server.log();
+    let count = |cmd: &str| {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.as_str() == cmd)
+            .count()
+    };
+    let mut p = opened_with_account(dir.path(), server.server());
+    wait(
+        &mut p,
+        "empty baseline",
+        |p| matches!(&p.state,State::Open(o) if o.boxes[0].uid_validity==9),
+    );
+    assert_eq!(count("IDLE"), 0);
+    p.set_live_refresh(true);
+    wait(&mut p, "push and resume", |p| {
+        count("IDLE") >= 2 && text(p).contains("Lunch")
+    });
+    assert_eq!(count("DONE"), 1);
+    assert_eq!(p.title(), "Mail (1 unread)");
+    let mut ctx = Ctx::new();
+    p.tick_ctx(&mut ctx);
+    assert!(
+        matches!(ctx.take_requests().as_slice(),[robotou_core::pane::Request::Notify(s)] if s=="1 new unread message(s)")
+    );
+    p.open_mut().unwrap().boxes[0].refresh();
+    wait(&mut p, "interactive refresh", |_| count("IDLE") >= 3);
+    p.tick_ctx(&mut ctx);
+    assert!(ctx.take_requests().is_empty());
+    assert_eq!(count("DONE"), 2);
+    p.set_live_refresh(false);
+    wait(&mut p, "stop IDLE", |_| count("DONE") == 3);
+    p.set_live_refresh(true);
+    wait(&mut p, "re-enable IDLE", |_| count("IDLE") == 4);
+    p.lock_on_purpose();
+    wait(&mut p, "locked", |_| count("DONE") == 4);
+    assert_eq!(p.title(), "Mail (locked)");
+    let entries = log.lock().unwrap();
+    let done = entries.iter().rposition(|s| s == "DONE").unwrap();
+    assert!(entries[done + 1..].iter().all(|s| s == "LOGOUT"));
+    assert_eq!(entries.iter().filter(|s| s.starts_with("LOGIN")).count(), 1);
+    assert!(!entries.iter().any(|s| s.contains("STORE")));
+}
+
+#[test]
+fn inbox_idle_flag_change_expunge_and_disconnect_are_not_new_deliveries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let step = AtomicUsize::new(0);
+    let server = fake_imap_server(move |c| {
+        if c == "CAPABILITY" {
+            return vec!["* CAPABILITY IMAP4rev1 IDLE".into()];
+        }
+        if c.starts_with("SELECT") {
+            let n = usize::from(step.load(Ordering::SeqCst) < 2);
+            return vec![format!("* {n} EXISTS"), "* OK [UIDVALIDITY 9] ok".into()];
+        }
+        if c == "IDLE" {
+            let hint = match step.fetch_add(1, Ordering::SeqCst) {
+                0 => "1 FETCH (FLAGS (\\Seen))",
+                1 => "1 EXPUNGE",
+                _ => "BYE closing",
+            };
+            return vec![format!("+ waiting\r\n* {hint}")];
+        }
+        if c.starts_with("FETCH") && step.load(Ordering::SeqCst) == 1 {
+            return imap_answers(c)
+                .iter()
+                .map(|s| s.replace("FLAGS ()", "FLAGS (\\Seen)"))
+                .collect();
+        }
+        imap_answers(c)
+    });
+    let mut p = opened_with_account(dir.path(), server.server());
+    wait(&mut p, "baseline", |p| p.title() == "Mail (1 unread)");
+    p.set_live_refresh(true);
+    wait(
+        &mut p,
+        "seen",
+        |p| matches!(&p.state,State::Open(o) if o.boxes[0].messages.first().is_some_and(|m|m.seen)),
+    );
+    assert_eq!(p.title(), "Mail");
+    let log = server.log();
+    wait(&mut p, "expunge", |p| {
+        matches!(&p.state,State::Open(o) if o.boxes[0].messages.is_empty())
+            && log.lock().unwrap().iter().filter(|c| *c == "IDLE").count() == 3
+    });
+    let jobs = p.scheduled_refresh(true, true);
+    assert_eq!(jobs[0].recv_timeout(Duration::from_secs(5)), Ok(true));
+    let mut ctx = Ctx::new();
+    p.tick_ctx(&mut ctx);
+    assert!(ctx.take_requests().is_empty());
+    let entries = log.lock().unwrap();
+    assert_eq!(entries.iter().filter(|s| s.starts_with("LOGIN")).count(), 2);
+    assert_eq!(entries.iter().filter(|s| *s == "IDLE").count(), 3);
+}
+
+#[test]
+fn inbox_idle_absent_or_rejected_keeps_polling_available() {
+    for advertised in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = fake_imap_server(move |c| {
+            if advertised && c == "CAPABILITY" {
+                return vec!["* CAPABILITY IMAP4rev1 IDLE".into()];
+            }
+            if c == "IDLE" {
+                return vec!["!NO unavailable".into()];
+            }
+            if c.starts_with("SELECT") {
+                return vec!["* 1 EXISTS".into(), "* OK [UIDVALIDITY 7] ok".into()];
+            }
+            imap_answers(c)
+        });
+        let mut p = opened_with_account(dir.path(), server.server());
+        wait(&mut p, "baseline", |p| text(p).contains("Lunch"));
+        p.set_live_refresh(true);
+        let log = server.log();
+        wait(&mut p, "capability probe", |_| {
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == if advertised { "IDLE" } else { "CAPABILITY" })
+        });
+        for _ in 0..2 {
+            let jobs = p.scheduled_refresh(true, true);
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].recv_timeout(Duration::from_secs(5)), Ok(true));
+            p.tick();
+        }
+        let entries = log.lock().unwrap();
+        assert_eq!(
+            entries.iter().filter(|s| s.as_str() == "IDLE").count(),
+            usize::from(advertised)
+        );
+        // A bare DONE outside a continuation is parsed by the fake server
+        // as a tag with an empty command. Neither spelling is allowed.
+        assert!(!entries.iter().any(|s| s == "DONE" || s.is_empty()));
+    }
+}
+
+#[test]
+fn inbox_partial_page_recounts_after_read_and_rejects_stale_status() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let calls = AtomicUsize::new(0);
+    let server = fake_imap_server(move |c| {
+        if c.starts_with("SELECT") {
+            return vec!["* 130 EXISTS".into(), "* OK [UIDVALIDITY 77] ok".into()];
+        }
+        if c.starts_with("STATUS") {
+            let (epoch, n) = match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => (77, 87),
+                1 => (77, 84),
+                _ => (78, 12),
+            };
+            return vec![format!(
+                "* STATUS INBOX (MESSAGES 130 UNSEEN {n} UIDVALIDITY {epoch})"
+            )];
+        }
+        imap_answers(c)
+    });
+    let mut p = opened_with_account(dir.path(), server.server());
+    wait(&mut p, "baseline", |p| text(p).contains("Lunch"));
+    assert_eq!(p.title(), "Mail (87 unread)");
+    press(&mut p, KeyCode::Enter);
+    wait(&mut p, "read and server recount", |p| {
+        text(p).contains("Noon?") && p.title() == "Mail (84 unread)"
+    });
+    press(&mut p, KeyCode::Esc);
+    p.open_mut().unwrap().boxes[0].refresh();
+    wait(&mut p, "stale STATUS", |p| p.title() == "Mail");
+}
+
+#[test]
+fn inbox_counts_and_arrival_marks_are_separate_for_every_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = fake_imap_server(imap_answers);
+    let mut p = opened_with_account(dir.path(), server.server());
+    let mut second = p.open_mut().unwrap().vault.accounts[0].clone();
+    second.address = "other@example.com".into();
+    p.add_account(second);
+    wait(&mut p, "both inboxes", |p| p.title() == "Mail (2 unread)");
+    let page = |uid| Reply::Inbox {
+        folder: "INBOX".into(),
+        uid_validity: 9,
+        unread: Some(80),
+        total: 200,
+        push: false,
+        messages: vec![Summary {
+            uid,
+            subject: "not for display".into(),
+            ..Summary::default()
+        }],
+    };
+    p.set_live_refresh(true);
+    p.take_reply(0, page(200));
+    p.take_reply(1, page(7));
+    assert_eq!(p.arrivals, 0);
+    p.take_reply(0, page(201));
+    p.take_reply(1, page(8));
+    p.take_reply(1, page(7));
+    p.take_reply(1, page(8));
+    assert_eq!(p.title(), "Mail (160 unread)");
+    let mut ctx = Ctx::new();
+    p.tick_ctx(&mut ctx);
+    assert!(
+        matches!(ctx.take_requests().as_slice(),[robotou_core::pane::Request::Notify(s)] if s=="2 new unread message(s)")
+    );
+    p.take_reply(1, page(10));
+    p.keyring.lock();
+    assert_eq!(p.title(), "Mail (locked)");
+    p.tick_ctx(&mut ctx);
+    assert!(ctx.take_requests().is_empty());
+}
+
+#[test]
+fn inbox_badge_uses_server_unseen_not_the_loaded_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = fake_imap_server(|c| {
+        if c.starts_with("SELECT") {
+            return vec![
+                "* 130 EXISTS".into(),
+                "* OK [UIDVALIDITY 77] ok".into(),
+                "* OK [UNSEEN 1] first unseen row".into(),
+            ];
+        }
+        if c.starts_with("STATUS") {
+            return vec!["* STATUS INBOX (MESSAGES 130 UNSEEN 87 UIDVALIDITY 77)".into()];
+        }
+        imap_answers(c)
+    });
+    let mut p = opened_with_account(dir.path(), server.server());
+    wait(&mut p, "inbox", |p| text(p).contains("Lunch"));
+    assert_eq!(p.title(), "Mail (87 unread)");
+}
+
+#[test]
+fn inbox_arrivals_do_not_announce_initial_old_rows_or_uid_reuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = fake_imap_server(imap_answers);
+    let mut p = opened_with_account(dir.path(), server.server());
+    wait(&mut p, "inbox", |p| text(p).contains("Lunch"));
+    let mut page = |epoch, ids: &[u32]| {
+        p.message = None;
+        p.take_reply(
+            0,
+            Reply::Inbox {
+                folder: "INBOX".into(),
+                total: ids.len() as u32,
+                uid_validity: epoch,
+                unread: None,
+                push: false,
+                messages: ids
+                    .iter()
+                    .map(|&uid| Summary {
+                        uid,
+                        subject: "Private fixture".into(),
+                        ..Summary::default()
+                    })
+                    .collect(),
+            },
+        );
+        p.message.take().map(|m| m.0)
+    };
+    assert_eq!(page(12, &[50]), None);
+    assert_eq!(page(12, &[50, 49, 48]), None);
+    assert_eq!(page(12, &[52, 50]), Some("1 new unread message(s)".into()));
+    assert_eq!(page(12, &[52, 50]), None);
+    assert_eq!(page(13, &[]), None);
+    assert_eq!(page(13, &[1]), Some("1 new unread message(s)".into()));
+    assert_eq!(page(0, &[2]), None);
+}
+
+#[test]
+fn offline_cache_is_opt_in_and_searchable_after_restart_without_imap() {
+    fn screen(p: &mut MailPane) -> String {
+        let area = Rect::new(0, 0, 112, 18);
+        let mut buf = Buffer::empty(area);
+        p.render(area, &mut buf, true, &mut Vec::new());
+        buf.content().iter().map(|c| c.symbol()).collect()
+    }
+    fn until(p: &mut MailPane, expected: &str) {
+        for _ in 0..200 {
+            p.tick();
+            if screen(p).contains(expected) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("missing {expected}: {}", screen(p))
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let server = fake_imap_server(|c| {
+        if c.starts_with("SELECT") {
+            return vec!["* 1 EXISTS".into(), "* OK [UIDVALIDITY 99] ok".into()];
+        }
+        if c.starts_with("UID FETCH") && !c.contains('<') {
+            let body = MAIL
+                .replace("Noon?", "Noon? 离线Needle")
+                .replace("To: me@", "To: recipient1230@");
+            return vec![format!(
+                "* 1 FETCH (UID 7 BODY[] {{{}}}\r\n{body})",
+                body.len()
+            )];
+        }
+        imap_answers(c)
+    });
+    let mut p = opened_with_account(dir.path(), server.server());
+    wait(&mut p, "inbox", |p| text(p).contains("Lunch"));
+    typed(&mut p, "O");
+    until(&mut p, "Enable encrypted");
+    assert!(
+        screen(&mut p).contains("me@example.com"),
+        "show which account will be cached"
+    );
+    typed(&mut p, "y");
+    until(&mut p, "Lunch");
+    let before = server.log().lock().unwrap().len();
+    press(&mut p, KeyCode::Enter);
+    until(&mut p, "Body not cached");
+    press(&mut p, KeyCode::Esc);
+    typed(&mut p, "dysu");
+    assert!(p.open_mut().unwrap().confirm.is_none());
+    assert_eq!(server.log().lock().unwrap().len(), before);
+    let jobs = p.scheduled_refresh(true, true);
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs[0].recv_timeout(Duration::from_secs(5)).unwrap());
+    p.tick();
+    assert!(!server
+        .log()
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|cmd| cmd.contains("STORE")));
+    press(&mut p, KeyCode::Esc);
+    press(&mut p, KeyCode::Enter);
+    wait(&mut p, "body", |p| text(p).contains("Needle"));
+    press(&mut p, KeyCode::Esc);
+    typed(&mut p, "O");
+    until(&mut p, "Bodies: 1");
+    typed(&mut p, "L");
+    assert!(!screen(&mut p).contains("Lunch"));
+    drop(p);
+    drop(server);
+    let mut p = MailPane::with(
+        Some(dir.path().join("mail/accounts.json")),
+        Cost::MIN,
+        Clipboard::internal_only(),
+    );
+    typed(&mut p, "long passphrase");
+    press(&mut p, KeyCode::Enter);
+    p.settle();
+    typed(&mut p, "O");
+    until(&mut p, "Lunch");
+    for query in ["离线needle", "RECIPIENT1230", "missing-word"] {
+        ctrl(&mut p, 'f');
+        typed(&mut p, query);
+        press(&mut p, KeyCode::Enter);
+        until(
+            &mut p,
+            if query == "missing-word" {
+                "No cached matches"
+            } else {
+                "Lunch"
+            },
+        );
+        if query != "missing-word" {
+            press(&mut p, KeyCode::Enter);
+            // A wide CJK grapheme occupies two buffer cells.
+            until(&mut p, "Needle");
+            assert!(screen(&mut p).contains('离') && screen(&mut p).contains('线'));
+            press(&mut p, KeyCode::Esc);
+            press(&mut p, KeyCode::Esc);
+        }
+    }
+    press(&mut p, KeyCode::Esc);
+    until(&mut p, "Lunch");
+    typed(&mut p, "D");
+    until(&mut p, "Clear cached mail");
+    press(&mut p, KeyCode::Esc);
+    until(&mut p, "Lunch");
+    typed(&mut p, "Dy");
+    until(&mut p, "Enable encrypted");
+    typed(&mut p, "y");
+    until(&mut p, "No cached matches");
+    for file in std::fs::read_dir(dir.path().join("mail")).unwrap() {
+        let bytes = std::fs::read(file.unwrap().path()).unwrap();
+        let plain = String::from_utf8_lossy(&bytes);
+        for secret in ["Lunch", "Needle", "recipient1230", "me@example.com"] {
+            assert!(!plain.contains(secret));
+        }
+    }
+}
+
+#[test]
+fn removed_shortcut_preserves_text_input() {
     let dir = tempfile::tempdir().unwrap();
     let (imap, _) = fake_imap(imap_answers);
     let mut pane = opened_with_account(dir.path(), imap);
-    pane.detect_gui = gui_available;
-    pane.launch_web = web_app_window;
     wait(&mut pane, "the inbox", |p| text(p).contains("Lunch"));
-    assert!(pane.web_server.is_none());
-    press(&mut pane, KeyCode::Char('/'));
-    assert!(!pane.web_action_available());
+    ctrl(&mut pane, 'f');
+    assert!(!pane.pane_actions_available());
     assert!(asked(&mut pane, KeyCode::Char('W')).is_empty());
     assert_eq!(
         pane.open_mut().unwrap().boxes[0].search_input.as_deref(),
@@ -3294,14 +4164,13 @@ fn web_mail_shortcut_is_explicit_and_never_consumes_text_input() {
     repeat.kind = KeyEventKind::Repeat;
     pane.handle_key(repeat, &mut ctx);
     assert!(ctx.take_requests().is_empty());
-    assert!(pane.run_command("mail.web", &[], &mut ctx));
-    assert!(pane.web_server.as_ref().is_some_and(|s| s.is_running()));
-    press(&mut pane, KeyCode::Char('c'));
+    assert!(!pane.run_command("mail.web", &[], &mut ctx));
+    press(&mut pane, KeyCode::Char('n'));
     assert!(matches!(&pane.state, State::Open(o) if matches!(o.view, View::Compose(_))));
-    assert!(!pane.web_action_available());
+    assert!(!pane.pane_actions_available());
     assert!(asked(&mut pane, KeyCode::Char('W')).is_empty());
     pane.lock_on_purpose();
-    assert!(!pane.web_action_available());
+    assert!(!pane.pane_actions_available());
     assert!(pane.context_menu().is_empty());
     assert!(asked(&mut pane, KeyCode::Char('W')).is_empty());
 }
@@ -3474,37 +4343,6 @@ fn tui_search_preserves_server_body_matches_and_draft_save_uses_drafts_uid_valid
 }
 
 #[test]
-fn open_web_mail_never_reuses_locked_or_stopped_server() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut pane = opened(dir.path());
-    pane.detect_gui = || true;
-    pane.launch_web = |_| crate::web::LaunchMode::AppWindow("test-browser".into());
-
-    assert!(pane.open_web_mail());
-    let first_port = pane.web_server.as_ref().unwrap().port();
-    let first_token = pane.web_server.as_ref().unwrap().token().to_string();
-
-    // Simulate the user locking the session inside the Web Mail window.
-    pane.web_server
-        .as_ref()
-        .unwrap()
-        .state()
-        .lock()
-        .unwrap()
-        .lock();
-    assert!(pane.web_server.as_ref().unwrap().is_locked());
-    assert!(pane.web_server.as_ref().unwrap().is_running());
-
-    // Reopening Web Mail must NOT reuse the locked/stopped server; it starts a fresh one!
-    assert!(pane.open_web_mail());
-    let second = pane.web_server.as_ref().unwrap();
-    assert!(second.is_running());
-    assert!(!second.is_locked());
-    assert_ne!(second.token(), first_token);
-    assert!(second.port() != first_port || second.token() != first_token);
-}
-
-#[test]
 fn account_renewed_callback_persists_refreshed_oauth_tokens_to_vault() {
     let dir = tempfile::tempdir().unwrap();
     let mut pane = opened(dir.path());
@@ -3602,10 +4440,13 @@ fn delayed_draft_save_reply_never_binds_to_a_newer_composer() {
         attachments: Vec::new(),
         inline_attachments: Vec::new(),
         sending: false,
+        ticket: None,
+        countdown: None,
         saving_draft: false,
         in_reply_to: None,
         references: Vec::new(),
         back: None,
+        local: Default::default(),
         draft_uid: None,
         scroll: 0,
         follow_caret: true,
@@ -3671,7 +4512,7 @@ fn compact_reader_escape_restores_list_and_keeps_delete_confirmation_visible() {
     draw_reading(&mut pane, Rect::new(0, 0, 60, 16));
     press(&mut pane, KeyCode::Esc);
     assert_eq!(pane.region, MailRegion::List);
-    press(&mut pane, KeyCode::Char('d'));
+    press(&mut pane, KeyCode::Delete);
     let (screen, _) = draw_reading(&mut pane, Rect::new(0, 0, 60, 16));
     assert!(screen.contains("Delete this message"), "{screen}");
 }
@@ -3777,19 +4618,43 @@ fn compose_with_only_headers_is_dirty_and_sending_rejects_paste() {
 }
 
 #[test]
-fn locking_retains_ordinary_inflight_send_as_unknown_without_message_content() {
-    let (mut pane, _) = marked_mail_pane();
+fn locking_an_undo_timer_leaves_a_reviewable_edit_without_an_unknown_send_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = fake_imap_server(imap_answers);
+    let mut pane = opened_with_account(dir.path(), server.server());
     pane.compose(
         0,
         Draft {
-            to: "private-recipient@example.com".into(),
+            to: "recipient@example.test".into(),
             subject: "private subject".into(),
-            body: "private body".into(),
-            ..Draft::default()
+            ..Default::default()
         },
         None,
     );
+    let key = pane.keyring.get().0.unwrap();
+    let account = pane.open_mut().unwrap().vault.accounts[0].clone();
     pane.send();
+    pane.lock();
+    assert!(pane.agent_outcomes.snapshot().is_empty());
+    let generation = pane.keyring.unlock(key);
+    let service = Worker::shared(
+        account,
+        pane.path.as_ref().unwrap(),
+        &pane.keyring,
+        generation,
+        false,
+    );
+    assert_eq!(
+        service.local().unwrap().outbox().unwrap()[0].status.phase,
+        robotou_mail::outbox::Phase::NeedsReview
+    );
+}
+
+#[test]
+fn locking_retains_ordinary_inflight_send_as_unknown_without_message_content() {
+    let (mut pane, _) = marked_mail_pane();
+    // A legacy submission has no durable receipt to consult after unlock.
+    MailPane::track_mutation(pane.open_mut().unwrap(), 0, "send message");
     pane.lock();
     let records = pane.agent_outcomes.snapshot();
     assert_eq!(records.len(), 1);
@@ -4042,7 +4907,7 @@ mod lock_r2a {
     }
 
     #[test]
-    fn web_activity_survives_the_original_deadline_then_idle_keeps_a_locked_service() {
+    fn terminal_mail_survives_idle_and_manual_otp_lock() {
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(ManualClock::default());
         let keyring = Keyring::new_with_clock(clock.clone());
@@ -4057,37 +4922,20 @@ mod lock_r2a {
             press(&mut pane, KeyCode::Enter);
         }
         pane.settle();
-        pane.detect_gui = gui_available;
-        pane.launch_web = web_app_window;
-        assert!(pane.open_web_mail());
-        let state = |pane: &MailPane| {
-            let response = web_request(pane.web_server.as_ref().unwrap(), "GET", "/api/state", "");
-            assert!(response.starts_with("HTTP/1.1 200"));
-            serde_json::from_str::<serde_json::Value>(response.split_once("\r\n\r\n").unwrap().1)
-                .unwrap()
-        };
-        let server = pane.web_server.as_ref().unwrap();
-        let addr = server.addr();
-        clock.advance(AUTO_LOCK - Duration::from_secs(1));
-        let body = serde_json::json!({ "generation": pane.seen }).to_string();
-        assert!(web_request(server, "POST", "/api/activity", &body).starts_with("HTTP/1.1 200"));
-
-        clock.advance(AUTO_LOCK - Duration::from_secs(1));
+        clock.advance(FORMER_TIMEOUT - Duration::from_secs(1));
         pane.tick();
         assert!(matches!(pane.state, State::Open(_)));
-        assert_eq!(state(&pane)["locked"], false);
-        // Reading /state must not extend the shared idle deadline.
-        clock.advance(Duration::from_secs(1));
+        pane.keyring.require_otp_reauthentication();
+        clock.advance(Duration::from_secs(3600));
+        pane.tick();
+        assert!(matches!(pane.state, State::Open(_)));
+        pane.lock_on_purpose();
         pane.tick();
         assert!(matches!(pane.state, State::Locked(_)));
-        assert_eq!(pane.web_server.as_ref().unwrap().addr(), addr);
-        let locked = state(&pane);
-        assert_eq!(locked["locked"], true);
-        assert_eq!(locked["backend_released"], true);
     }
 
     #[test]
-    fn mail_idle_expiry_stays_locked_through_tick_and_render_with_remembered_credential() {
+    fn mail_stays_open_through_idle_tick_and_render_with_remembered_credential() {
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(ManualClock::default());
         let keyring = Keyring::new_with_clock(clock.clone());
@@ -4107,15 +4955,11 @@ mod lock_r2a {
         pane.settle();
         assert!(matches!(pane.state, State::Open(_)));
 
-        clock.advance(AUTO_LOCK);
-        assert!(pane.tick());
-        for _ in 0..20 {
-            render(&mut pane);
-            pane.tick();
-        }
-        assert!(matches!(pane.state, State::Locked(_)));
-        assert_eq!(keyring.recall_state(), Recall::Idle);
-        assert!(keyring.get().0.is_none());
+        clock.advance(FORMER_TIMEOUT);
+        pane.tick();
+        render(&mut pane);
+        assert!(matches!(pane.state, State::Open(_)));
+        assert!(keyring.get().0.is_some());
     }
 
     struct MutationBarrierBackend {
@@ -4307,4 +5151,1151 @@ mod lock_r2a {
         }
         panel.poll();
     }
+}
+
+#[test]
+fn shared_contacts_complete_only_the_current_recipient_in_all_fields() {
+    use robotou_mail::contacts::Change;
+    let dir = tempfile::tempdir().unwrap();
+    let imap = robotou_mail::testing::stateful_imap_server(Default::default());
+    let mut p = opened_with_account(dir.path(), imap.server());
+    let book = p.open_mut().unwrap().boxes[0].worker.contacts().unwrap();
+    for local in ["alice", "zara"] {
+        book.change(Change::Save {
+            address: format!("{local}@example.test"),
+            name: "小明".into(),
+        })
+        .unwrap();
+    }
+    book.change(Change::Pin {
+        address: "zara@example.test".into(),
+        pinned: true,
+    })
+    .unwrap();
+    p.compose(0, Draft::default(), None);
+    for (focus, label) in [TO, CC, BCC].into_iter().enumerate() {
+        let View::Compose(c) = &mut p.open_mut().unwrap().view else {
+            panic!()
+        };
+        c.form.focus = focus;
+        p.paste("\"Doe, Jane\" <j@example.test>; 小, last@example.test");
+        for _ in ", last@example.test".chars() {
+            press(&mut p, KeyCode::Left);
+        }
+        press(&mut p, KeyCode::Tab);
+        let View::Compose(c) = &mut p.open_mut().unwrap().view else {
+            panic!()
+        };
+        assert_eq!(
+            c.form.get(label),
+            "\"Doe, Jane\" <j@example.test>; zara@example.test, last@example.test"
+        );
+    }
+    p.lock_on_purpose();
+    assert!(book.snapshot().is_none());
+}
+
+#[test]
+fn terminal_contacts_can_manage_learning_and_confirm_forget() {
+    let dir = tempfile::tempdir().unwrap();
+    let imap = robotou_mail::testing::stateful_imap_server(Default::default());
+    let mut p = opened_with_account(dir.path(), imap.server());
+    let book = p.open_mut().unwrap().boxes[0].worker.contacts().unwrap();
+    typed(&mut p, "K");
+    assert!(p.contact_view.is_some());
+    typed(&mut p, "l");
+    assert!(!book.snapshot().unwrap().learning);
+    typed(&mut p, "n");
+    p.paste("manual@example.test");
+    press(&mut p, KeyCode::Enter);
+    typed(&mut p, "春天");
+    press(&mut p, KeyCode::Enter);
+    ctrl(&mut p, 'f');
+    typed(&mut p, "春");
+    press(&mut p, KeyCode::Enter);
+    typed(&mut p, "p");
+    assert!(
+        book.snapshot()
+            .unwrap()
+            .matches("春")
+            .next()
+            .unwrap()
+            .pinned
+    );
+    let area = Rect::new(0, 0, 80, 12);
+    let mut buf = Buffer::empty(area);
+    p.render(area, &mut buf, true, &mut Vec::new());
+    assert!(buf
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect::<String>()
+        .contains("manual@example.test"));
+    typed(&mut p, "b");
+    assert_eq!(book.snapshot().unwrap().matches("春").count(), 0);
+    press(&mut p, KeyCode::Delete);
+    press(&mut p, KeyCode::Esc);
+    assert_eq!(book.snapshot().unwrap().contacts.len(), 1);
+    press(&mut p, KeyCode::Delete);
+    typed(&mut p, "y");
+    assert!(book.snapshot().unwrap().contacts.is_empty());
+    typed(&mut p, "L");
+    assert!(p.contact_view.is_none() && book.snapshot().is_none());
+}
+
+#[test]
+fn background_contact_changes_do_not_retarget_tab() {
+    use robotou_mail::contacts::Change;
+    let dir = tempfile::tempdir().unwrap();
+    let imap = robotou_mail::testing::stateful_imap_server(Default::default());
+    let mut p = opened_with_account(dir.path(), imap.server());
+    let book = p.open_mut().unwrap().boxes[0].worker.contacts().unwrap();
+    let save = |local: &str| {
+        book.change(Change::Save {
+            address: format!("{local}@example.test"),
+            name: "Team".into(),
+        })
+        .unwrap()
+    };
+    save("alice");
+    save("bob");
+    p.compose(0, Draft::default(), None);
+    typed(&mut p, "Team");
+    press(&mut p, KeyCode::Down);
+    save("amy");
+    press(&mut p, KeyCode::Tab);
+    let View::Compose(c) = &p.open_mut().unwrap().view else {
+        panic!()
+    };
+    assert_eq!(c.form.get(TO), "bob@example.test");
+}
+
+#[test]
+fn local_checkpoints_reopen_as_new_after_restart_and_remove_only_on_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let imap = robotou_mail::testing::stateful_imap_server(Default::default());
+    let mut p = opened_with_account(dir.path(), imap.server());
+    p.settle();
+    p.compose(
+        0,
+        Draft {
+            to: "user@example.test".into(),
+            subject: "Private checkpoint".into(),
+            body: "body".into(),
+            ..Default::default()
+        },
+        None,
+    );
+    press(&mut p, KeyCode::F(4));
+    let local = p.open_mut().unwrap().boxes[0].worker.local().unwrap();
+    assert_eq!(local.drafts().unwrap().len(), 1);
+    if let View::Compose(c) = &mut p.open_mut().unwrap().view {
+        c.form.set(BODY, "Latest checkpoint");
+    }
+    p.lock_on_purpose();
+    assert!(local.drafts().is_none());
+    drop(p);
+    drop(imap);
+    let mut p = MailPane::with(
+        Some(dir.path().join("mail/accounts.json")),
+        Cost::MIN,
+        Clipboard::internal_only(),
+    );
+    typed(&mut p, "long passphrase");
+    press(&mut p, KeyCode::Enter);
+    p.settle();
+    typed(&mut p, "U");
+    press(&mut p, KeyCode::Enter);
+    let View::Compose(c) = &p.open_mut().unwrap().view else {
+        panic!("recovery did not open")
+    };
+    assert_eq!(c.form.get(BODY), "Latest checkpoint");
+    assert!(c.draft_uid.is_none());
+    let local = p.open_mut().unwrap().boxes[0].worker.local().unwrap();
+    press(&mut p, KeyCode::Esc);
+    typed(&mut p, "n");
+    assert_eq!(local.drafts().unwrap().len(), 1);
+    press(&mut p, KeyCode::Esc);
+    typed(&mut p, "y");
+    assert!(local.drafts().unwrap().is_empty());
+}
+
+#[test]
+fn terminal_keeps_the_open_mime_and_exports_from_cache_without_overwriting() {
+    use robotou_mail::testing::{message_with_attachments, stateful_imap_server, MockImapState};
+    let dir = tempfile::tempdir().unwrap();
+    let mut initial = MockImapState::default();
+    initial
+        .folder_mut("INBOX")
+        .unwrap()
+        .push(&[], message_with_attachments());
+    let imap = stateful_imap_server(initial);
+    let mut p = opened_with_account(dir.path(), imap.server());
+    wait(&mut p, "message", |p| {
+        text(p).contains("Attachment fixture")
+    });
+    let local = p.open_mut().unwrap().boxes[0].worker.local().unwrap();
+    let request = |action| {
+        local
+            .client
+            .request(&local.owner, action)
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap()
+    };
+    let snapshot = || request(robotou_mail::offline::Action::Search(Default::default()));
+    typed(&mut p, "O");
+    // Let the initial read finish and render the opt-in prompt before confirming.
+    assert!(!snapshot().enabled);
+    p.tick();
+    typed(&mut p, "y");
+    assert_eq!(snapshot().headers, 1);
+    p.tick();
+    press(&mut p, KeyCode::Esc);
+    press(&mut p, KeyCode::Enter);
+    wait(
+        &mut p,
+        "reader",
+        |p| matches!(&p.state,State::Open(o) if matches!(o.view,View::Read(_))),
+    );
+    typed(&mut p, "P");
+    assert!(snapshot().hits[0].complete);
+    drop(imap);
+    press(&mut p, KeyCode::Esc);
+    typed(&mut p, "O");
+    snapshot();
+    p.tick();
+    press(&mut p, KeyCode::Enter);
+    let destination = dir.path().join("local-copy");
+    for n in 0..2 {
+        typed(&mut p, "2");
+        press(&mut p, KeyCode::Home);
+        for _ in "report.bin".chars() {
+            press(&mut p, KeyCode::Delete);
+        }
+        p.paste(destination.to_str().unwrap());
+        press(&mut p, KeyCode::Enter);
+        if n == 0 {
+            assert_eq!(std::fs::read(&destination).unwrap(), [0, 1, 2, 3, 4]);
+            std::fs::write(&destination, "existing").unwrap();
+        }
+    }
+    assert_eq!(std::fs::read_to_string(destination).unwrap(), "existing");
+}
+
+#[test]
+fn older_mailbox_acknowledgement_preserves_newer_local_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let imap = robotou_mail::testing::stateful_imap_server(Default::default());
+    let mut p = opened_with_account(dir.path(), imap.server());
+    p.compose(
+        0,
+        Draft {
+            body: "first".into(),
+            ..Default::default()
+        },
+        None,
+    );
+    let local = p.open_mut().unwrap().boxes[0].worker.local().unwrap();
+    p.save_draft();
+    if let View::Compose(c) = &mut p.open_mut().unwrap().view {
+        c.form.set(BODY, "newer");
+    }
+    p.checkpoint(true);
+    p.take_reply(
+        0,
+        Reply::DraftSaved {
+            folder: "Drafts".into(),
+            uid_validity: Some(2),
+            uid: Some(1),
+        },
+    );
+    let rows = local.drafts().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(local.read(&rows[0].revision).unwrap().body, "newer");
+    p.save_draft();
+    p.take_reply(
+        0,
+        Reply::DraftSaved {
+            folder: "Drafts".into(),
+            uid_validity: Some(2),
+            uid: Some(2),
+        },
+    );
+    assert!(local.drafts().unwrap().is_empty());
+}
+
+#[test]
+fn offline_terminal_cycles_scope_and_restarts_stale_search_pages() {
+    use robotou_mail::offline::{Action, Query};
+    let dir = tempfile::tempdir().unwrap();
+    let server = fake_imap_server(imap_answers);
+    let mut p = opened_with_account(dir.path(), server.server());
+    wait(&mut p, "inbox", |p| text(p).contains("Lunch"));
+    let local = p.open_mut().unwrap().boxes[0].worker.local().unwrap();
+    let request = |action| {
+        local
+            .client
+            .request(&local.owner, action)
+            .recv()
+            .unwrap()
+            .unwrap()
+    };
+    request(Action::Enable);
+    let fill = |epoch| {
+        let reply = Reply::List {
+            folder: "INBOX".into(),
+            uid_validity: epoch,
+            total: 55,
+            messages: (1..=55)
+                .rev()
+                .map(|uid| Summary {
+                    uid,
+                    subject: format!("Row-{uid:02}"),
+                    flagged: uid == 1,
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        local
+            .client
+            .observe(&local.owner, &reply)
+            .unwrap()
+            .recv()
+            .unwrap()
+            .unwrap();
+    };
+    fill(5);
+    let screen = |p: &mut MailPane| {
+        request(Action::Page(Query::default()));
+        p.tick();
+        let area = Rect::new(0, 0, 112, 18);
+        let mut buf = Buffer::empty(area);
+        p.render(area, &mut buf, true, &mut Vec::new());
+        buf.content().iter().map(|c| c.symbol()).collect::<String>()
+    };
+    typed(&mut p, "O");
+    assert!(screen(&mut p).contains("Row-55"));
+    typed(&mut p, "]");
+    assert!(screen(&mut p).contains("Row-05"));
+    typed(&mut p, "[");
+    assert!(screen(&mut p).contains("Row-55"));
+    fill(6);
+    typed(&mut p, "]");
+    assert!(screen(&mut p).contains("Cached mail changed"));
+    press(&mut p, KeyCode::F(5));
+    assert!(screen(&mut p).contains("Row-55"));
+    press(&mut p, KeyCode::Tab);
+    assert!(screen(&mut p).contains("INBOX"));
+    press(&mut p, KeyCode::Tab);
+    assert!(screen(&mut p).contains("All cached accounts"));
+    typed(&mut p, "*");
+    assert!(screen(&mut p).contains("Row-01"));
+    typed(&mut p, "L");
+    assert!(!text(&p).contains("Row-01"));
+}
+
+#[test]
+fn idle_reopens_after_bye_without_ui_ticks_and_publishes_to_the_cache() {
+    use robotou_mail::{
+        offline::{Action, Query},
+        sync::Mode,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let step = AtomicUsize::new(0);
+    let server = fake_imap_server(move |command| match command {
+        "CAPABILITY" => vec!["* CAPABILITY IMAP4rev1 IDLE".into()],
+        "IDLE" if step.fetch_add(1, Ordering::SeqCst) == 0 => {
+            vec!["+ waiting\r\n* BYE dropped".into()]
+        }
+        "IDLE" => vec!["+ waiting".into()],
+        c if c.starts_with("SELECT") => vec![
+            format!("* {} EXISTS", usize::from(step.load(Ordering::SeqCst) > 0)),
+            "* OK [UIDVALIDITY 91] ok".into(),
+        ],
+        c => imap_answers(c),
+    });
+    let mut p = opened_with_account(dir.path(), server.server());
+    wait(
+        &mut p,
+        "empty",
+        |p| matches!(&p.state,State::Open(o) if o.boxes[0].uid_validity==91),
+    );
+    let local = p.open_mut().unwrap().boxes[0].worker.local().unwrap();
+    let read = |action| {
+        local
+            .client
+            .request(&local.owner, action)
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap()
+    };
+    read(Action::Enable);
+    p.set_live_refresh(true);
+    let start = Instant::now();
+    let mut lost = false;
+    loop {
+        let sync = local.sync_snapshot(None).unwrap();
+        if sync.mode == Mode::Reconnecting {
+            assert!(sync.folder("INBOX").unwrap().unread.is_none());
+            lost = true;
+        }
+        if sync.arrivals == 1 && sync.mode == Mode::Idle {
+            assert_eq!(sync.folder("INBOX").unwrap().unread, Some(1));
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(12),
+            "monitor failed to reconnect"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(lost);
+    assert_eq!(
+        read(Action::Page(Query::default())).hits[0].summary.subject,
+        "Lunch"
+    );
+    assert_eq!(
+        server
+            .log()
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("LOGIN"))
+            .count(),
+        2
+    );
+    p.tick();
+    assert_eq!(p.title(), "Mail (1 unread)");
+    assert_eq!(p.arrivals, 1);
+    p.lock_on_purpose();
+    assert!(local.sync_snapshot(None).is_none());
+}
+
+#[test]
+fn polling_updates_whole_folder_counts_while_composing() {
+    use robotou_mail::testing::{more_than_200_messages, stateful_imap_server};
+    let dir = tempfile::tempdir().unwrap();
+    let server = stateful_imap_server(more_than_200_messages());
+    let mut p = opened_with_account(dir.path(), server.server());
+    wait(&mut p, "full count", |p| p.title() == "Mail (168 unread)");
+    assert_eq!(p.launcher_badge(), Some(168));
+    p.set_live_refresh(true);
+    wait(&mut p, "scheduled", |p| {
+        text(p).contains("Scheduled checks")
+    });
+    p.compose(
+        0,
+        Draft {
+            subject: "Preserved draft".into(),
+            ..Default::default()
+        },
+        None,
+    );
+    // The changed flag is outside the most recent page.
+    server
+        .state()
+        .lock()
+        .unwrap()
+        .folder_mut("INBOX")
+        .unwrap()
+        .messages[0]
+        .flags
+        .push("\\Seen".into());
+    let jobs = p.scheduled_refresh(true, true);
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].recv_timeout(Duration::from_secs(5)), Ok(true));
+    wait(&mut p, "unread update", |p| {
+        p.title() == "Mail (167 unread)"
+    });
+    assert!(text(&p).contains("Preserved draft"));
+    assert_eq!(p.arrivals, 0);
+    assert!(!server
+        .log()
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.contains("STORE")));
+    p.set_live_refresh(false);
+}
+
+#[test]
+fn desktop_arrivals_only_open_mail_and_never_select_or_read_a_message() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let dir = tempfile::tempdir().unwrap();
+    let server = fake_imap_server(imap_answers);
+    let mut p = opened_with_account(dir.path(), server.server());
+    wait(&mut p, "inbox", |p| text(p).contains("Lunch"));
+    p.set_live_refresh(true);
+    p.set_desktop_notifications(true);
+    p.desktop.sink = Some(|notice, valid| {
+        assert!(valid());
+        assert_eq!(notice.body, "New mail received");
+        assert_eq!(notice.open, "Open Mail");
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        desktop::Delivery::Open
+    });
+    let mut ctx = Ctx::new();
+    for ids in [&[50][..], &[50, 49], &[52, 50], &[52, 50]] {
+        p.take_reply(
+            0,
+            Reply::Inbox {
+                folder: "INBOX".into(),
+                total: ids.len() as u32,
+                uid_validity: 12,
+                unread: None,
+                push: false,
+                messages: ids
+                    .iter()
+                    .map(|&uid| Summary {
+                        uid,
+                        subject: "Private fixture".into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            },
+        );
+        if ids[0] == 50 {
+            assert_eq!(p.arrivals, 0);
+        }
+        p.tick_ctx(&mut ctx);
+    }
+    let mut commands = Vec::new();
+    for _ in 0..200 {
+        p.tick_ctx(&mut ctx);
+        commands.extend(ctx.take_requests().into_iter().filter_map(|r| match r {
+            robotou_core::pane::Request::Run { command, args } => Some((command.0, args)),
+            _ => None,
+        }));
+        if !commands.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(commands, vec![("mail.open_tui".into(), Vec::new())]);
+    assert!(matches!(p.open_mut().unwrap().view, View::List));
+    assert!(!server
+        .log()
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s.contains("STORE")));
+    p.keyring.lock();
+    p.announce(1);
+    p.tick_ctx(&mut ctx);
+    assert!(ctx.take_requests().is_empty());
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn quiet_hours_are_sealed_validated_and_cleared_on_shared_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = fake_imap_server(imap_answers);
+    let mut p = opened_with_account(dir.path(), server.server());
+    wait(&mut p, "inbox", |p| text(p).contains("Lunch"));
+    press(&mut p, KeyCode::Char('N'));
+    assert!(p.quiet.is_some());
+    p.paste("24:00-07:00");
+    press(&mut p, KeyCode::Enter);
+    assert!(matches!(p.quiet, Some((_, true))));
+    press(&mut p, KeyCode::Esc);
+    let path = dir.path().join("mail/accounts.json.alerts");
+    assert!(!path.exists());
+    press(&mut p, KeyCode::Char('N'));
+    p.paste("22:00-07:00");
+    press(&mut p, KeyCode::Enter);
+    assert!(p.quiet.is_none());
+    let stored = std::fs::read_to_string(&path).unwrap();
+    assert!(stored.starts_with("RTO-ALERTS-1\n") && !stored.contains("22:00"));
+    press(&mut p, KeyCode::Char('N'));
+    assert_eq!(p.quiet.as_ref().unwrap().0.text.as_str(), "22:00-07:00");
+    p.quiet.as_mut().unwrap().0.set("");
+    press(&mut p, KeyCode::Enter);
+    press(&mut p, KeyCode::Char('N'));
+    assert!(p.quiet.as_ref().unwrap().0.text.is_empty());
+    press(&mut p, KeyCode::Esc);
+    std::fs::write(&path, "invalid record").unwrap();
+    press(&mut p, KeyCode::Char('N'));
+    assert!(p.quiet.is_none());
+    std::fs::write(&path, stored).unwrap();
+    press(&mut p, KeyCode::Char('N'));
+    p.keyring.lock();
+    assert_eq!(p.launcher_badge(), None);
+    assert!(!text(&p).contains("22:00"));
+    p.tick();
+    assert!(p.quiet.is_none());
+}
+
+#[test]
+fn composer_previews_templates_and_returns_to_the_edit_after_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = fake_imap_server(imap_answers);
+    let mut p = opened_with_account(dir.path(), server.server());
+    wait(&mut p, "inbox", |p| text(p).contains("Lunch"));
+    let l = p.open_mut().unwrap().boxes[0].worker.local().unwrap();
+    l.save_template(None, "Greeting", "New subject", "Hello {{name}}")
+        .unwrap();
+    p.compose(
+        0,
+        Draft {
+            to: "Alex <a@example.test>".into(),
+            cc: "c@example.test".into(),
+            subject: "My subject".into(),
+            body: "My text".into(),
+            ..Default::default()
+        },
+        None,
+    );
+    press(&mut p, KeyCode::F(3));
+    press(&mut p, KeyCode::Enter);
+    assert!(draw_reading(&mut p, Rect::new(0, 0, 106, 30))
+        .0
+        .contains("Hello Alex"));
+    press(&mut p, KeyCode::Char('a'));
+    let View::Compose(c) = &p.open_mut().unwrap().view else {
+        panic!()
+    };
+    assert_eq!(c.form.get(SUBJECT), "My subject");
+    assert_eq!(c.form.get(BODY), "My text\n\nHello Alex");
+    assert_eq!(c.form.get(CC), "c@example.test");
+    ctrl_enter(&mut p);
+    assert!(text(&p).contains("Undo send"));
+    press(&mut p, KeyCode::Char('z'));
+    wait(
+        &mut p,
+        "editable after undo",
+        |p| matches!(&p.state,State::Open(o) if matches!(&o.view,View::Compose(c) if !c.sending && c.form.get(SUBJECT)=="My subject")),
+    );
+    assert_eq!(
+        l.outbox().unwrap()[0].status.phase,
+        robotou_mail::outbox::Phase::Canceled
+    );
+    assert!(!l.drafts().unwrap().is_empty());
+    press(&mut p, KeyCode::F(3));
+    p.keyring.lock();
+    p.tick();
+    assert!(p.outgoing.is_none());
+}
+
+#[test]
+fn terminal_schedule_previews_both_offsets_and_edit_cancels_old_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = fake_imap_server(imap_answers);
+    let mut p = opened_with_account(dir.path(), server.server());
+    wait(&mut p, "inbox", |p| text(p).contains("Lunch"));
+    let local = p.open_mut().unwrap().boxes[0].worker.local().unwrap();
+    p.compose(
+        0,
+        Draft {
+            to: "a@example.test".into(),
+            subject: "Later".into(),
+            ..Default::default()
+        },
+        None,
+    );
+    press(&mut p, KeyCode::F(7));
+    p.paste("2090-11-05 01:30 America/New_York");
+    press(&mut p, KeyCode::Enter);
+    let preview = draw_reading(&mut p, Rect::new(0, 0, 108, 28)).0;
+    assert!(
+        preview.contains("UTC-04:00") && preview.contains("UTC-05:00"),
+        "{preview}"
+    );
+    assert!(local.outbox().unwrap().is_empty());
+    press(&mut p, KeyCode::Char('2'));
+    let entry = local.outbox().unwrap().remove(0);
+    assert_eq!(entry.due.unwrap().offset, "-05:00");
+    press(&mut p, KeyCode::Char('B'));
+    press(&mut p, KeyCode::F(2));
+    assert!(draw_reading(&mut p, Rect::new(0, 0, 108, 28))
+        .0
+        .replace(" ", "")
+        .contains("予約済み"));
+    press(&mut p, KeyCode::Char('r'));
+    p.paste("2090-12-01 12:00 UTC");
+    press(&mut p, KeyCode::Enter);
+    press(&mut p, KeyCode::Char('y'));
+    assert_eq!(local.outbox().unwrap()[0].revision, 2);
+    press(&mut p, KeyCode::Enter);
+    assert!(matches!(&p.open_mut().unwrap().view,View::Compose(c) if c.form.get(SUBJECT)=="Later"));
+    assert_eq!(
+        local.outbox().unwrap()[0].status.phase,
+        robotou_mail::outbox::Phase::Canceled
+    );
+}
+
+#[test]
+fn empty_profile_can_export_and_cancel_an_orphan_without_overwriting_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = fake_imap_server(imap_answers);
+    let mut p = opened_with_account(dir.path(), server.server());
+    wait(&mut p, "inbox", |p| text(p).contains("Lunch"));
+    let open = p.open_mut().unwrap();
+    let w = &open.boxes[0].worker;
+    let local = w.local().unwrap();
+    let due = robotou_mail::scheduler::resolve("2090-04-10 09:15", "UTC").remove(0);
+    w.schedule(
+        &Draft {
+            to: "other@example.test".into(),
+            subject: "Recoverable".into(),
+            ..Default::default()
+        },
+        None,
+        due,
+    )
+    .unwrap();
+    open.vault.accounts.clear();
+    open.vault.save().unwrap();
+    open.boxes.clear();
+    p.scheduler = Default::default();
+    p.tick();
+    assert!(local.outbox().unwrap()[0].orphan);
+    press(&mut p, KeyCode::Char('B'));
+    assert!(p.outgoing.is_some());
+    let dest = dir.path().join("orphan.eml");
+    for _ in 0..2 {
+        press(&mut p, KeyCode::Char('e'));
+        p.paste(dest.to_str().unwrap());
+        press(&mut p, KeyCode::Enter);
+        let bytes = std::fs::read_to_string(&dest).unwrap();
+        if bytes == "existing" {
+            break;
+        }
+        assert!(bytes.contains("Recoverable"));
+        std::fs::write(&dest, "existing").unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "existing");
+    press(&mut p, KeyCode::Esc);
+    press(&mut p, KeyCode::Char('B'));
+    press(&mut p, KeyCode::Char('z'));
+    assert_eq!(
+        local.outbox().unwrap()[0].status.phase,
+        robotou_mail::outbox::Phase::Canceled
+    );
+}
+
+#[test]
+fn terminal_unsubscribe_requires_a_review_and_leaves_only_a_local_draft() {
+    use robotou_mail::testing::{stateful_imap_server, MockImapState};
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = MockImapState::default();
+    state.folder_mut("INBOX").unwrap().push(
+        &[],
+        concat!(
+            "From: sender@example.test\r\nSubject: MailingList\r\n",
+            "Authentication-Results: mx.example.test; dkim=pass\r\n",
+            "List-Unsubscribe: <https://list.example.test/secret>, ",
+            "<mailto:remove+test@example.test?subject=Stop&body=Please%20stop>\r\n",
+            "List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nHello"
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+    let server = stateful_imap_server(state);
+    let mut p = opened_with_account(dir.path(), server.server());
+    wait(&mut p, "inbox", |p| text(p).contains("MailingList"));
+    press(&mut p, KeyCode::Enter);
+    wait(
+        &mut p,
+        "read",
+        |p| matches!(&p.state,State::Open(o) if matches!(o.view,View::Read(_))),
+    );
+    let local = p.open_mut().unwrap().boxes[0].worker.local().unwrap();
+    press(&mut p, KeyCode::Char('U'));
+    let screen = draw_reading(&mut p, Rect::new(0, 0, 104, 24)).0;
+    assert!(screen.contains("No verified one-click option"), "{screen}");
+    assert!(!screen.contains("secret") && !screen.contains("Review HTTPS request"));
+    press(&mut p, KeyCode::Char('h'));
+    assert_eq!(draw_reading(&mut p, Rect::new(0, 0, 104, 24)).0, screen);
+    let small = Rect::new(0, 0, 42, 8);
+    assert!(!draw_reading(&mut p, small).0.contains("Please stop"));
+    press(&mut p, KeyCode::PageDown);
+    let scrolled = draw_reading(&mut p, small).0;
+    assert!(scrolled.contains("Please stop"), "{scrolled}");
+    assert!(
+        screen.contains("mailto:remove+test@example.test") && screen.contains("Please stop"),
+        "{screen}"
+    );
+    press(&mut p, KeyCode::Esc);
+    assert!(local.drafts().unwrap().is_empty());
+    press(&mut p, KeyCode::Char('U'));
+    press(&mut p, KeyCode::Char('y'));
+    let View::Compose(c) = &p.open_mut().unwrap().view else {
+        panic!()
+    };
+    assert_eq!(c.form.get(TO), "remove+test@example.test");
+    assert_eq!(c.form.get(SUBJECT), "Stop");
+    assert_eq!(c.form.get(BODY), "Please stop");
+    assert!(!c.sending);
+    assert!(local.outbox().unwrap().is_empty());
+    assert!(!server
+        .log()
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|cmd| cmd.starts_with("UID MOVE") || cmd.starts_with("APPEND")));
+}
+
+#[test]
+fn terminal_spam_requires_confirmation_and_rechecks_marks() {
+    use robotou_mail::testing::{stateful_imap_server, MockFolder, MockImapState};
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = MockImapState::default();
+    state
+        .folders
+        .push(MockFolder::new("Quarantine", &["\\Junk"], 6));
+    for _ in 0..2 {
+        state
+            .folder_mut("INBOX")
+            .unwrap()
+            .push(&[], b"Subject: CheckSpam\r\n\r\nBody".to_vec());
+    }
+    let server = stateful_imap_server(state);
+    let mut p = opened_with_account(dir.path(), server.server());
+    wait(&mut p, "inbox", |p| text(p).contains("CheckSpam"));
+    ctrl(&mut p, 'a');
+    press(&mut p, KeyCode::Char('J'));
+    let preview = draw_reading(&mut p, Rect::new(0, 0, 105, 24)).0;
+    assert!(
+        preview.contains("Quarantine") && preview.contains("Spam"),
+        "{preview}"
+    );
+    p.open_mut().unwrap().boxes[0].marks.clear();
+    press(&mut p, KeyCode::Char('y'));
+    press(&mut p, KeyCode::Esc);
+    assert_eq!(
+        server
+            .state()
+            .lock()
+            .unwrap()
+            .folder("INBOX")
+            .unwrap()
+            .messages
+            .len(),
+        2
+    );
+    ctrl(&mut p, 'a');
+    press(&mut p, KeyCode::Char('J'));
+    press(&mut p, KeyCode::Char('y'));
+    wait(&mut p, "spam", |p| text(p).contains("2 done"));
+    assert_eq!(
+        server
+            .state()
+            .lock()
+            .unwrap()
+            .folder("Quarantine")
+            .unwrap()
+            .messages
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn terminal_calendar_alias_preview_and_undo_use_the_outbox() {
+    use robotou_mail::testing::{stateful_imap_server, MockImapState};
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = MockImapState::default();
+    state.folder_mut("INBOX").unwrap().push(&[],concat!(
+ "From: host@example.test\r\nSubject: CalendarTest\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\n",
+ "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:weekly\r\nDTSTAMP:20260101T180000Z\r\n",
+ "DTSTART;VALUE=DATE:20261201\r\nDTEND;VALUE=DATE:20261202\r\nRRULE:FREQ=WEEKLY\r\nSUMMARY:Review\r\n",
+ "ORGANIZER:mailto:host@example.test\r\nATTENDEE:mailto:alias@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").as_bytes().to_vec());
+    let imap = stateful_imap_server(state);
+    let mut p = opened_with_account(dir.path(), imap.server());
+    wait(&mut p, "inbox", |p| text(p).contains("CalendarTest"));
+    press(&mut p, KeyCode::Enter);
+    wait(
+        &mut p,
+        "read",
+        |p| matches!(&p.state,State::Open(o) if matches!(o.view,View::Read(_))),
+    );
+    let local = p.open_mut().unwrap().boxes[0].worker.local().unwrap();
+    let screen = |p: &mut MailPane| draw_reading(p, Rect::new(0, 0, 108, 28)).0;
+    assert!(screen(&mut p).contains("Calendar invitation"));
+    press(&mut p, KeyCode::Char('I'));
+    let unbound = screen(&mut p);
+    assert!(
+        unbound.contains("Use this attendee as my alias") && !unbound.contains("Accept invitation"),
+        "{unbound}"
+    );
+    press(&mut p, KeyCode::Char('a'));
+    press(&mut p, KeyCode::Char('y'));
+    assert!(local.outbox().unwrap().is_empty());
+    press(&mut p, KeyCode::Char('b'));
+    press(&mut p, KeyCode::Char('a'));
+    let preview = screen(&mut p);
+    for key in [
+        "Entire series",
+        "Ends (exclusive)",
+        "host@example.test",
+        "alias@example.com",
+        "me@example.com",
+        "Queue response",
+    ] {
+        assert!(preview.contains(key), "{key}: {preview}")
+    }
+    press(&mut p, KeyCode::Esc);
+    assert!(local.outbox().unwrap().is_empty());
+    for c in ['I', 'b', 't', 'y'] {
+        press(&mut p, KeyCode::Char(c));
+    }
+    let jobs = local.outbox().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs[0].subject.contains("TENTATIVE"));
+    press(&mut p, KeyCode::Char('z'));
+    assert_eq!(
+        local.outbox().unwrap()[0].status.phase,
+        robotou_mail::outbox::Phase::Canceled
+    );
+}
+
+#[test]
+fn terminal_categories_label_change_preview_and_forget_without_sending() {
+    use robotou_mail::testing::{stateful_imap_server, MockImapState};
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = MockImapState::default();
+    state.folder_mut("INBOX").unwrap().push(
+        &[],
+        b"From: coworker@example.test\r\nSubject: ClassifyMe\r\n\r\nMeeting report".to_vec(),
+    );
+    let imap = stateful_imap_server(state);
+    let mut p = opened_with_account(dir.path(), imap.server());
+    wait(&mut p, "inbox", |p| text(p).contains("ClassifyMe"));
+    assert!(p.run_command("mail.categories", &[], &mut Ctx::new()));
+    wait(
+        &mut p,
+        "read",
+        |p| matches!(&p.state,State::Open(o) if matches!(o.view,View::Read(_))),
+    );
+    let local = p.open_mut().unwrap().boxes[0].worker.local().unwrap();
+    let screen = |p: &mut MailPane| draw_reading(p, Rect::new(0, 0, 112, 26)).0;
+    let key = |p: &mut MailPane, c| {
+        press(p, KeyCode::Char(c));
+    };
+    let first = screen(&mut p);
+    assert!(
+        first.contains("Bayesian categories") && first.contains("at least two categories"),
+        "{first}"
+    );
+    let click = |p: &mut MailPane, label: &str| {
+        let view = draw_reading(p, Rect::new(7, 3, 36, 16)).0;
+        let row = view
+            .lines()
+            .position(|line| line.contains(label))
+            .unwrap_or_else(|| panic!("{label}: {view}"));
+        p.handle_mouse(robotou_core::list::click_at(row as u16), &mut Ctx::new());
+    };
+    click(&mut p, "Work");
+    assert!(screen(&mut p).contains("Your label · Work"));
+    click(&mut p, "Travel");
+    assert!(screen(&mut p).contains("Your label · Travel"));
+    click(&mut p, "Forget this label");
+    assert!(!screen(&mut p).contains("Your label"));
+    click(&mut p, "New category");
+    p.paste("Discard");
+    click(&mut p, "Cancel");
+    assert!(!screen(&mut p).contains("Discard"));
+    for name in ["Finance", "工作"] {
+        click(&mut p, "New category");
+        p.paste(name);
+        click(&mut p, "Label this message");
+        let s = screen(&mut p);
+        // Wide glyphs have a trailing buffer cell.
+        assert!(
+            s.replace(' ', "").contains(&format!("Yourlabel·{name}")),
+            "{s}"
+        );
+    }
+    assert!(!screen(&mut p).contains("Finance"));
+    key(&mut p, 'r');
+    press(&mut p, KeyCode::Enter);
+    let trial = screen(&mut p);
+    assert!(
+        trial.contains("Matches")
+            && trial.contains("Would star")
+            && trial.contains("Save preview only"),
+        "{trial}"
+    );
+    ctrl(&mut p, 's');
+    assert!(screen(&mut p).contains("1 · Category"));
+    key(&mut p, ' ');
+    assert!(screen(&mut p).contains("Preview paused"));
+    key(&mut p, ' ');
+    press(&mut p, KeyCode::Enter);
+    press(&mut p, KeyCode::F(3));
+    press(&mut p, KeyCode::F(5));
+    assert!(screen(&mut p).contains("Match any condition"));
+    press(&mut p, KeyCode::F(4));
+    press(&mut p, KeyCode::F(5));
+    press(&mut p, KeyCode::F(3));
+    press(&mut p, KeyCode::Tab);
+    p.paste("ClassifyMe");
+    press(&mut p, KeyCode::Enter);
+    let edited = screen(&mut p);
+    assert!(
+        edited.contains("Replace preview")
+            && edited.contains("Match all conditions")
+            && edited.contains("Matches"),
+        "{edited}"
+    );
+    ctrl(&mut p, 's');
+    let saved = screen(&mut p);
+    assert!(
+        saved.contains("1 · Match all conditions") && !saved.contains("2 · Category"),
+        "{saved}"
+    );
+    key(&mut p, 'a');
+    assert!(screen(&mut p).contains("This will change your mailbox"));
+    press(&mut p, KeyCode::Esc);
+    assert!(!screen(&mut p).contains("Automatic this session"));
+    key(&mut p, 'a');
+    key(&mut p, 'y');
+    let automatic = screen(&mut p);
+    assert!(
+        automatic.contains("Automatic this session")
+            && automatic.contains("Waiting for the first Inbox sync"),
+        "{automatic}"
+    );
+    key(&mut p, 'A');
+    assert!(!screen(&mut p).contains("Automatic this session"));
+    key(&mut p, 'h');
+    assert!(screen(&mut p).contains("No rule activity yet."));
+    press(&mut p, KeyCode::Esc);
+    press(&mut p, KeyCode::Esc);
+    press(&mut p, KeyCode::Esc);
+    assert!(screen(&mut p).replace(' ', "").contains("Yourlabel·工作"));
+    key(&mut p, 'C');
+    key(&mut p, 'b');
+    assert!(screen(&mut p).contains("Remove from test batch"));
+    key(&mut p, 'e');
+    // The report is a scrollable overlay above the reader's base lines.
+    for _ in 0..200 {
+        p.tick();
+        if screen(&mut p).contains("Batch preview") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let report = screen(&mut p);
+    assert!(
+        report.contains("Matches 1/1")
+            && report.contains("0 / 0 / 0 / 1")
+            && report.contains("Suggestion accuracy · —"),
+        "{report}"
+    );
+    press(&mut p, KeyCode::Esc);
+    key(&mut p, 'r');
+    press(&mut p, KeyCode::Enter);
+    key(&mut p, 'e');
+    for _ in 0..200 {
+        p.tick();
+        if screen(&mut p).contains("Batch preview") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let diff = screen(&mut p);
+    assert!(
+        diff.contains("Saved → Proposed") && diff.contains("— → 1/1"),
+        "{diff}"
+    );
+    press(&mut p, KeyCode::Esc);
+    assert!(screen(&mut p).contains("Discard preview"));
+    press(&mut p, KeyCode::Esc);
+    key(&mut p, 'B');
+    assert!(screen(&mut p).contains("Add to test batch"));
+    key(&mut p, 'u');
+    key(&mut p, 'p');
+    assert!(screen(&mut p).contains("Insufficient data"));
+    assert!(local.outbox().unwrap().is_empty());
+    assert!(!imap
+        .log()
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s.contains("UID MOVE") || s.contains("Flagged") || s.contains("APPEND")));
+}
+
+#[test]
+fn reader_category_dropdown_adds_changes_and_deletes_with_clicks() {
+    use robotou_mail::testing::{stateful_imap_server, MockImapState};
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = MockImapState::default();
+    state.folder_mut("INBOX").unwrap().push(
+        &[],
+        b"From: reader@example.test\r\nSubject: DropdownTest\r\n\r\nLocal message".to_vec(),
+    );
+    let imap = stateful_imap_server(state);
+    let mut p = opened_with_account(dir.path(), imap.server());
+    wait(&mut p, "inbox", |p| text(p).contains("DropdownTest"));
+    press(&mut p, KeyCode::Enter);
+    wait(
+        &mut p,
+        "reader",
+        |p| matches!(&p.state,State::Open(o) if matches!(o.view,View::Read(_))),
+    );
+    let draw = |p: &mut MailPane| draw_reading(p, Rect::new(5, 3, 46, 18)).0;
+    let click = |p: &mut MailPane, label: &str| {
+        let view = draw(p);
+        let (y, line) = view
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains(label))
+            .unwrap_or_else(|| panic!("{label}: {view}"));
+        let mut ev = robotou_core::list::click_at(y as u16);
+        ev.column = line[..line.find(label).unwrap()].chars().count() as u16;
+        p.handle_mouse(ev, &mut Ctx::new());
+    };
+    click(&mut p, "▾");
+    click(&mut p, "Work");
+    assert!(p.outgoing.is_none());
+    assert!(draw(&mut p).contains("Your label · Work"));
+    click(&mut p, "▾");
+    click(&mut p, "New category");
+    p.paste("Projects");
+    click(&mut p, "Label this message");
+    assert!(draw(&mut p).contains("Your label · Projects"));
+    click(&mut p, "▾");
+    click(&mut p, "×");
+    assert!(draw(&mut p).contains("Projects (1)"));
+    click(&mut p, "Cancel");
+    assert!(draw(&mut p).contains("Projects (1)"));
+    click(&mut p, "Delete category");
+    click(&mut p, "Delete category");
+    assert!(p.outgoing.is_none());
+    assert!(!draw(&mut p).contains("Projects"));
+    assert!(draw(&mut p).contains("DropdownTest"));
+}
+
+#[test]
+fn workspace_agent_queues_exact_envelope_with_undo_without_touching_the_composer() {
+    use robotou_mail::testing::{stateful_imap_server, MockImapState};
+    let dir = tempfile::tempdir().unwrap();
+    let imap = stateful_imap_server(MockImapState::default());
+    let mut p = opened_with_account(dir.path(), imap.server());
+    let local = p.open_mut().unwrap().boxes[0].worker.local().unwrap();
+    let mailbox = p.agent_mailbox().unwrap();
+    let to = "team@example.test";
+    let (from, _, recipients) = mailbox.workspace_envelope(to).unwrap();
+    assert_eq!(from, "me@example.com");
+    assert_eq!(recipients, [to]);
+    assert!(local.outbox().unwrap().is_empty());
+    assert!(mailbox.workspace_envelope("bad address").is_none());
+    let ticket = mailbox
+        .workspace_send(to, "Review", "First line\nSecond line")
+        .unwrap();
+    let entries = local.outbox().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].subject, "Review");
+    assert_eq!(entries[0].status.id, ticket);
+    local.undo(&ticket).unwrap();
+    assert_eq!(
+        local.outbox().unwrap()[0].status.phase,
+        robotou_mail::outbox::Phase::Canceled
+    );
+    assert!(!p.has_dirty_compose());
 }

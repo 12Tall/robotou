@@ -91,7 +91,7 @@ impl Entry {
             "{} {:>6} ms  {:<6}  {:<10} {}",
             self.time,
             self.ms,
-            self.source.label(),
+            robotou_core::i18n::tr(self.source.label()),
             self.detail,
             self.sql
         )

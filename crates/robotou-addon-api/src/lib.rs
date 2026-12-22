@@ -226,6 +226,8 @@ pub struct KeyContribution {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandTarget {
+    /// A host-owned picker backed by a bundled add-on, without a persistent pane.
+    Overlay,
     Launcher {
         launcher: LauncherId,
         web_first: bool,
@@ -234,6 +236,10 @@ pub enum CommandTarget {
     /// A pane shortcut or context action sent to the launcher's owning panel.
     /// Not a global palette command and never invoked by opening the launcher.
     PanelAction {
+        launcher: LauncherId,
+    },
+    /// Open the launcher's main view and start an unsaved item there.
+    NewItem {
         launcher: LauncherId,
     },
     MainView {
@@ -313,6 +319,14 @@ pub struct AddonDescriptor {
     pub keys: Vec<KeyContribution>,
     pub settings: Vec<SettingsContribution>,
     pub data_roots: Vec<DataRootDescriptor>,
+}
+
+impl AddonDescriptor {
+    pub fn new_item(&self, launcher: &str) -> Option<&CommandDescriptor> {
+        self.commands.iter().find(|cmd| {
+            matches!(&cmd.target, CommandTarget::NewItem { launcher: owner } if owner.as_str() == launcher)
+        })
+    }
 }
 
 /// A generic count or short status supplied by an add-on. The host does not derive its meaning.

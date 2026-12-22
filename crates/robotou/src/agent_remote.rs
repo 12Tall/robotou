@@ -13,6 +13,10 @@
 //!
 //! The web tools are not about the project and run as usual.
 
+mod commands;
+mod review;
+pub(crate) use review::ReviewRead;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -414,7 +418,7 @@ impl App {
             return self.answer_agent(chat_id, call_id, false, self.no_server().into());
         };
         self.spawn_job(chat_id, call_id, move || {
-            command_on_server(&place, &command, who, timeout)
+            command_on_server(&place, &command, who, timeout, None)
         });
     }
 
@@ -424,19 +428,6 @@ impl App {
         } else {
             "no connection to the robotou server on this machine"
         }
-    }
-
-    /// For the approval preview: a note when the file is not in the cache yet, so the preview
-    /// cannot show the host's text.
-    pub(crate) fn remote_preview_note(&self, input: &Value) -> Option<String> {
-        self.remote.workspace.as_ref()?;
-        let path = str_arg(input, "path").ok()?;
-        let (_, local) = self.remote_target(path, true).ok()?;
-        (!self.has_remote_copy(&local)).then(|| {
-            "(not read from the host yet: its text is fetched when you approve, and the change \
-             is checked against it before it is saved there)"
-                .to_string()
-        })
     }
 }
 
@@ -510,6 +501,7 @@ fn command_on_server(
     command: &str,
     who: &str,
     timeout: std::time::Duration,
+    reviewed_generation: Option<u64>,
 ) -> (bool, String) {
     let (link, root) = (&place.link, &place.root);
     let on_the_host = if place.local { "" } else { " on the host" };
@@ -517,10 +509,25 @@ fn command_on_server(
     let cwd = robotou_remote::server_files::host_root(root);
     let name = format!("{who}: {command}");
     // Started once: a retry on a new connection would start it twice.
-    let job = match link
-        .client()
-        .and_then(|(c, _)| c.job_start(&argv, &cwd, &env, &name, root))
-    {
+    let client = match reviewed_generation {
+        Some(expected) => {
+            // A local server can be started lazily. SSH may never redial for an approval.
+            if place.local && expected == 0 {
+                if let Err(e) = link.client() {
+                    return (false, format!("not run: {e}"));
+                }
+            }
+            let Some((client, generation)) = link.pin_connected() else {
+                return (false, commands::changed());
+            };
+            if generation != expected.max(1) {
+                return (false, commands::changed());
+            }
+            Ok(client)
+        }
+        None => link.client().map(|(client, _)| client),
+    };
+    let job = match client.and_then(|c| c.job_start(&argv, &cwd, &env, &name, root)) {
         Ok(job) => job,
         Err(e) => return (false, format!("not run{on_the_host}: {e}")),
     };
@@ -632,6 +639,7 @@ mod tests {
             "echo hello-$((6*7)); exit 4",
             "agent",
             std::time::Duration::from_secs(20),
+            None,
         );
         assert!(ok, "{text}");
         assert!(text.starts_with("exit code 4\n"), "{text}");
@@ -645,6 +653,7 @@ mod tests {
             "echo so-far; sleep 30",
             "agent",
             std::time::Duration::from_millis(1500),
+            None,
         );
         assert!(!ok && text.contains("timed out"), "{text}");
         assert!(text.contains("so-far"), "{text}");

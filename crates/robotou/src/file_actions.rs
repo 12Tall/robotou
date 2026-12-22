@@ -1,4 +1,5 @@
 //! Selection actions shared by the file menu, keys and the command palette.
+pub(crate) mod paste;
 use std::any::Any;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -507,13 +508,18 @@ impl App {
 
     pub(crate) fn file_clipboard(&mut self, id: &str) -> Result<()> {
         if id == "files.paste" {
+            if self.paste_desktop()? {
+                return Ok(());
+            }
             match &self.desk.clipboard {
                 Some(FileClipboard::Local(sources)) => {
                     return self.execute("files.upload_many", sources.clone())
                 }
                 Some(FileClipboard::Remote(_)) => return self.paste_remote(),
                 Some(FileClipboard::Cut(_)) => return self.paste_cut(),
-                None => bail!(t!("Not available now")),
+                None => bail!(t!(
+                    "Copy local files or folders, or paste absolute paths one per line."
+                )),
             }
         }
         let paths = self.panes[&self.docks.files].file_selection();
@@ -552,6 +558,7 @@ impl App {
         } else {
             bail!(t!("Not available now"));
         });
+        paste::remember_desktop();
         self.notify(format!(
             "{}: {}",
             if id == "files.cut" {

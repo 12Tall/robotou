@@ -6,7 +6,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
 use crate::changes::{Row, RowKind};
-use crate::graph::GraphRow;
+use crate::graph::{branch_color, GraphRow};
 use crate::repo::Commit;
 use crate::ChangeKey;
 use robotou_core::cells;
@@ -105,6 +105,68 @@ pub fn strip(area: Rect, buf: &mut Buffer, changes_active: bool, error: Option<&
 /// the subject stays readable in a narrow panel.
 pub const NARROW_LOG: u16 = 50;
 
+/// Keep branch identity visible when the terminal leaves only a slim Git column.
+/// The detailed history and hover information retain the unabridged values.
+fn desktop_log_text(
+    buf: &mut Buffer,
+    area: Rect,
+    commit: &Commit,
+    base: Style,
+    lane: Option<Color>,
+) {
+    let end = area.right();
+    let mut x = area.x;
+    let wide = area.width >= 36;
+    if wide {
+        let short: String = commit.hash.chars().take(7).collect();
+        x = put(
+            buf,
+            x,
+            area.y,
+            end,
+            &format!("{short}  "),
+            base.fg(Color::Rgb(148, 181, 218)),
+        );
+    }
+    let head = commit.refs.iter().any(|r| r == "HEAD");
+    let branch = commit
+        .refs
+        .iter()
+        .find(|r| *r != "HEAD" && !r.starts_with("tag: "));
+    let mut labels = Vec::new();
+    if head {
+        let name = branch.map_or_else(|| "HEAD".to_owned(), |b| format!("HEAD · {b}"));
+        labels.push((name, lane.unwrap_or(Color::Cyan)));
+    }
+    for name in &commit.refs {
+        if name == "HEAD" || (head && branch == Some(name)) {
+            continue;
+        }
+        labels.push(match name.strip_prefix("tag: ") {
+            Some(tag) => (format!("◆ {tag}"), Color::Yellow),
+            None if Some(name) == branch => {
+                (name.clone(), lane.unwrap_or_else(|| branch_color(name)))
+            }
+            None => (name.clone(), branch_color(name)),
+        });
+    }
+    let reserve = if wide { 14 } else { 0 };
+    for (label, color) in labels {
+        let space = end.saturating_sub(x).saturating_sub(reserve);
+        if space < 5 {
+            break;
+        }
+        let label = cells::cut(&label, usize::from(space - 2));
+        let style = base.fg(color).bg(Color::Rgb(24, 36, 52));
+        x = put(buf, x, area.y, end, &format!(" {label} "), style);
+        x = x.saturating_add(1).min(end);
+    }
+    if x < end {
+        let title = cells::cut(&commit.subject, usize::from(end - x));
+        put(buf, x, area.y, end, &title, base);
+    }
+}
+
 /// The log: graph, short hash, ref labels, subject and the relative date at the right edge.
 pub fn draw_log(
     area: Rect,
@@ -124,6 +186,7 @@ pub fn draw_log(
         .map(|r| r.cells.chars().count())
         .max()
         .unwrap_or(0);
+    let desktop = robotou_core::graphics::cell_size().is_some();
     let narrow = area.width < NARROW_LOG;
     let date_width = if narrow {
         0
@@ -146,7 +209,11 @@ pub fn draw_log(
         let commit = &commits[index];
         let y = area.y + offset as u16;
         let on = index == sel;
-        let base = selected(Style::default(), on);
+        let base = if desktop && on {
+            Style::default().bg(Color::Rgb(33, 58, 82))
+        } else {
+            selected(Style::default(), on)
+        };
         buf.set_style(
             Rect {
                 x: area.x,
@@ -156,15 +223,60 @@ pub fn draw_log(
             },
             base,
         );
-        let cells = graph.get(index).map(|r| r.cells.as_str()).unwrap_or("");
-        let mut x = put(
-            buf,
-            area.x,
-            y,
-            text_end,
-            &format!("{cells:<graph_width$} "),
-            base,
-        );
+        let row = graph.get(index);
+        let mut lane = None;
+        let mut x = area.x;
+        if let Some(row) = row {
+            for (cell, glyph) in row.cells.chars().enumerate() {
+                if x >= text_end {
+                    break;
+                }
+                let color = row.colors.get(cell).copied().unwrap_or(Color::Gray);
+                if glyph == '*' {
+                    lane = Some(color);
+                }
+                let mut encoded = [0; 4];
+                x = put(
+                    buf,
+                    x,
+                    y,
+                    text_end,
+                    glyph.encode_utf8(&mut encoded),
+                    base.fg(color),
+                );
+                if glyph != ' ' {
+                    robotou_core::graphics::graph(
+                        x.saturating_sub(1),
+                        y,
+                        glyph,
+                        color,
+                        (glyph == '*').then_some(row.node),
+                    );
+                }
+            }
+        }
+        let padding = graph_width.saturating_sub(row.map_or(0, |row| row.cells.chars().count()));
+        x = put(buf, x, y, text_end, &" ".repeat(padding + 1), base);
+        if desktop {
+            desktop_log_text(
+                buf,
+                Rect::new(x, y, text_end.saturating_sub(x), 1),
+                commit,
+                base,
+                lane,
+            );
+            if !narrow {
+                put(
+                    buf,
+                    date_x,
+                    y,
+                    area.right(),
+                    &relative_time(commit.time, now),
+                    base.fg(Color::DarkGray),
+                );
+            }
+            continue;
+        }
         let short: String = commit.hash.chars().take(7).collect();
         x = put(
             buf,
@@ -184,7 +296,7 @@ pub fn draw_log(
             } else if name == "HEAD" {
                 Color::Cyan
             } else {
-                Color::Green
+                branch_color(name)
             };
             x = put(buf, x, y, text_end, &format!("[{name}]"), base.fg(colour));
             x = put(buf, x, y, text_end, " ", base);
@@ -233,7 +345,7 @@ pub fn draw_changes(
         let limit = area.right();
         match row.kind {
             RowKind::Header => {
-                let text = format!("{} ({})", row.label, row.count);
+                let text = format!("{} ({})", robotou_core::i18n::tr(&row.label), row.count);
                 put(
                     buf,
                     area.x,

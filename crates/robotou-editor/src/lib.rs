@@ -286,6 +286,44 @@ impl EditorPane {
         buf.apply_peer_text(text)
     }
 
+    /// Only scratch diffs accept draft shortcuts. Editable patch files keep normal typing.
+    pub fn is_diff_tab(&self) -> bool {
+        self.active_buffer().is_some_and(|b| {
+            b.read_only && b.path.is_none() && matches!(b.language, Some(Language::Diff))
+        })
+    }
+
+    /// Read the displayed diff, never a newer working tree or a wider selection.
+    pub fn diff_for_agent(&self, limit: usize) -> Result<(String, String), String> {
+        let b = self
+            .active_buffer()
+            .filter(|_| self.is_diff_tab())
+            .ok_or_else(|| t!("Open a read-only diff first."))?;
+        if b.cursor_count() > 1 {
+            return Err(t!("Use a single selection to quote a diff."));
+        }
+        let title = b.title.as_deref().unwrap_or_default();
+        let mut label = title.strip_prefix("diff: ").unwrap_or(title).to_owned();
+        let text = if let Some((from, to)) = b.selection() {
+            let (first, last) = b.line_range();
+            label.push_str(&format!(" · L{}–{}", first + 1, last + 1));
+            b.rope.slice(b.char_index(from)..b.char_index(to))
+        } else {
+            b.rope.slice(..)
+        };
+        if text.len_bytes() > limit {
+            return Err(t!(
+                "Diff exceeds {kb} KiB. Select fewer lines.",
+                kb = limit / 1024
+            ));
+        }
+        let text = text.to_string();
+        if text.trim().is_empty() {
+            return Err(t!("No diff text to add."));
+        }
+        Ok((label, text))
+    }
+
     /// True when the active buffer is read-only.
     fn active_read_only(&self) -> bool {
         self.active_buffer().is_some_and(|b| b.read_only)
@@ -946,6 +984,12 @@ impl EditorPane {
 
     /// The keys that edit or move in the text, after the bars and popups had their turn.
     fn edit_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if key.code == KeyCode::Char('a') && key.modifiers.is_empty() && self.is_diff_tab() {
+            if key.kind == ratatui::crossterm::event::KeyEventKind::Press {
+                ctx.run("agent.add_diff", vec![]);
+            }
+            return Handled::Yes;
+        }
         if is_edit_key(&key) && self.refuse_read_only(ctx) {
             return Handled::Yes;
         }
@@ -1248,6 +1292,23 @@ impl Pane for EditorPane {
 
     fn sub_tab_count(&self) -> usize {
         self.buffers.len()
+    }
+    fn file_tab_at(&self, column: Option<u16>) -> Option<(usize, u64)> {
+        use robotou_core::tabstrip::Click;
+        if self.strip_rows() == 0 {
+            return None;
+        }
+        let index = match column {
+            Some(x) => match self
+                .strip()
+                .click(self.strip_width, self.strip_offset, x.into())?
+            {
+                Click::Tab(i) | Click::Close(i) => i,
+                _ => return None,
+            },
+            None => self.active,
+        };
+        Some((index, self.buffers.get(index)?.identity()))
     }
     fn active_sub_tab(&self) -> usize {
         self.active
@@ -1570,6 +1631,7 @@ impl Pane for EditorPane {
             PaneEvent::Lsp(reply) => self.lsp_reply(reply, ctx),
             PaneEvent::Locations { .. }
             | PaneEvent::FilesChanged(_)
+            | PaneEvent::AgentDraftAdd(_)
             | PaneEvent::AgentSendExpanded { .. }
             | PaneEvent::AgentToolResult { .. }
             | PaneEvent::AgentPreview { .. }
@@ -1614,8 +1676,8 @@ impl Pane for EditorPane {
             ("n", "next matching cursor", "editor.cursor_next_match"),
             ("o", "remove last cursor", "editor.cursor_remove_last"),
             ("p", "all matching cursors", "editor.cursor_all_matches"),
-            ("u", "undo", "editor.undo"),
-            ("r", "redo", "editor.redo"),
+            ("Ctrl+Z", "undo", "editor.undo"),
+            ("Ctrl+Shift+Z", "redo", "editor.redo"),
             ("i", "find", "editor.find"),
             ("x", "replace", "editor.replace"),
             ("m", "go to line", "editor.goto_line"),
@@ -1634,27 +1696,59 @@ impl Pane for EditorPane {
         if self.buffers.is_empty() {
             return Vec::new();
         }
-        [
-            ("t", "cut", "editor.cut"),
-            ("c", "copy", "editor.copy"),
-            ("p", "paste", "editor.paste"),
-            ("a", "select all", "editor.select_all"),
+        if self.is_diff_tab() {
+            let action = if self.active_buffer().is_some_and(Buffer::has_selection) {
+                "Add selected diff to Agent draft"
+            } else {
+                "Add entire diff to Agent draft"
+            };
+            return [
+                ("a", action, "agent.add_diff"),
+                ("Ctrl+C", "copy", "editor.copy"),
+                ("Ctrl+A", "select all", "editor.select_all"),
+                ("i", "find", "editor.find"),
+                ("t", "File tabs…", "editor.file_tabs"),
+            ]
+            .into_iter()
+            .map(|(key, label, command)| MenuItem {
+                key: key.into(),
+                label: label.into(),
+                command: command.into(),
+            })
+            .collect();
+        }
+        let mut entries = vec![
+            ("Ctrl+X", "cut", "editor.cut"),
+            ("Ctrl+C", "copy", "editor.copy"),
+            ("Ctrl+V", "paste", "editor.paste"),
+            ("Ctrl+A", "select all", "editor.select_all"),
             ("d", "go to definition", "lsp.goto_definition"),
             ("y", "usages", "lsp.references"),
-            ("n", "rename symbol", "lsp.rename"),
+            ("F2", "rename symbol", "lsp.rename"),
             ("q", "quick fix", "lsp.code_action"),
             ("f", "format", "lsp.format"),
             ("m", "toggle comment", "editor.toggle_comment"),
-            ("u", "undo", "editor.undo"),
-            ("r", "redo", "editor.redo"),
-        ]
-        .into_iter()
-        .map(|(key, label, command)| MenuItem {
-            key: key.to_string(),
-            label: label.to_string(),
-            command: CommandId::from(command),
-        })
-        .collect()
+            ("Ctrl+Z", "undo", "editor.undo"),
+            ("Ctrl+Shift+Z", "redo", "editor.redo"),
+            ("t", "File tabs…", "editor.file_tabs"),
+        ];
+        if self
+            .active_buffer()
+            .is_some_and(|buffer| buffer.has_selection())
+        {
+            entries.insert(
+                3,
+                ("a", "Add selection to Agent draft", "agent.add_selection"),
+            );
+        }
+        entries
+            .into_iter()
+            .map(|(key, label, command)| MenuItem {
+                key: key.to_string(),
+                label: label.to_string(),
+                command: CommandId::from(command),
+            })
+            .collect()
     }
 
     /// What is under the cursor first (a selection, a problem, a name, unsaved text), then the
@@ -1668,6 +1762,21 @@ impl Pane for EditorPane {
         }
         if let Some(buffer) = self.active_buffer() {
             let (line, col) = buffer.cursor;
+            if self.is_diff_tab() {
+                add(
+                    &mut out,
+                    "a",
+                    if buffer.has_selection() {
+                        "Add selected diff to Agent draft"
+                    } else {
+                        "Add entire diff to Agent draft"
+                    },
+                );
+                add(&mut out, "Ctrl+C", "copy");
+                add(&mut out, "Ctrl+F", "find");
+                add(&mut out, ">subtab.prev|subtab.next", "files");
+                return out;
+            }
             if buffer.has_selection() {
                 add(&mut out, "Ctrl+C", "copy");
                 add(&mut out, "Ctrl+X", "cut");
@@ -1712,7 +1821,7 @@ impl Pane for EditorPane {
             ("Ctrl+D", "dup"),
             ("Ctrl+/", "comment"),
             ("Ctrl+F", "find"),
-            ("Alt+←/→", "files"),
+            (">subtab.prev|subtab.next", "files"),
         ] {
             add(&mut out, key, label);
         }
@@ -1749,6 +1858,12 @@ impl Pane for EditorPane {
         self.active_buffer()?.selected_text()
     }
 
+    fn selection_lines(&self) -> Option<(PathBuf, usize, usize)> {
+        let buffer = self.active_buffer()?;
+        let (start, end) = buffer.selection()?;
+        Some((buffer.path.clone()?, start.0 + 1, end.0 + 1))
+    }
+
     fn open_file_paths(&self) -> Vec<PathBuf> {
         self.buffers.iter().filter_map(|b| b.path.clone()).collect()
     }
@@ -1778,6 +1893,28 @@ impl Pane for EditorPane {
                     .is_some_and(|p| robotou_core::same_file(p, path))
             })
             .map(Buffer::edit_epoch)
+    }
+
+    fn unsaved_document_versions(&self) -> Vec<(PathBuf, u64, u64, usize)> {
+        self.buffers
+            .iter()
+            .filter(|b| b.dirty())
+            .filter_map(|b| {
+                Some((
+                    b.path.clone()?,
+                    b.identity(),
+                    b.edit_epoch(),
+                    b.rope.len_bytes(),
+                ))
+            })
+            .collect()
+    }
+
+    fn unsaved_document_text(&self, id: u64, epoch: u64) -> Option<String> {
+        self.buffers
+            .iter()
+            .find(|b| b.dirty() && b.identity() == id && b.edit_epoch() == epoch)
+            .map(|b| b.rope.to_string())
     }
 
     fn peer_documents(&self) -> Vec<(PathBuf, u64, u64, usize)> {
@@ -2033,6 +2170,7 @@ impl Pane for EditorPane {
             "editor.revert" => self.revert(ctx),
             "editor.next_tab" => self.step_tab(1),
             "editor.prev_tab" => self.step_tab(-1),
+            "editor.close_files" => self.close_files(args, ctx),
             // `editor.close_tab [index] [--confirmed]`: the confirm box names the tab it asked
             // about.
             "editor.close_tab" => {

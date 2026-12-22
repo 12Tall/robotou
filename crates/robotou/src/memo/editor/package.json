@@ -1,0 +1,1 @@
+{"name":"robotou-memo","private":true,"type":"module","dependencies":{"@tiptap/core":"3.35.3","@tiptap/extension-mathematics":"3.35.3","@tiptap/markdown":"3.35.3","@tiptap/starter-kit":"3.35.3","esbuild":"0.28.1","katex":"0.16.25"}}

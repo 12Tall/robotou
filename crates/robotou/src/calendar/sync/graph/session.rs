@@ -1,6 +1,7 @@
 //! Interactive sessions are ephemeral. Persisting a grant requires separate
 //! consent in the panel and an unlocked vault; never reuse mail credentials.
 use super::*;
+use robotou_core::config::THUNDERBIRD_MICROSOFT;
 use std::io::{self, IsTerminal, Write as _};
 use zeroize::Zeroizing;
 
@@ -46,20 +47,26 @@ fn validated_id(id: &str) -> Result<String> {
     Ok(id.to_owned())
 }
 
-fn default_id(id: &str) -> Result<String> {
-    // Do not persist the unrelated mail application's identity as our own.
-    ensure!(
-        !id.eq_ignore_ascii_case("9e5f94bc-e8a4-4e73-b8be-63364c29d753"),
-        "{}",
-        tr("Thunderbird's application cannot be the default for robotou.")
-    );
-    validated_id(id)
+/// Profile and distributor overrides keep their existing priority. To Do has
+/// separate permissions and keeps its one-time prompt when no ID is configured.
+fn sync_client(
+    path: &Path,
+    module: &str,
+    build: Option<&str>,
+    manual: Option<&str>,
+) -> Result<Option<String>> {
+    let saved = saved_client(path)?;
+    let configured = saved
+        .as_deref()
+        .or(build)
+        .or_else(|| (module == Calendar::ID).then_some(THUNDERBIRD_MICROSOFT));
+    choose_client(configured, || Ok(manual.unwrap_or_default().to_owned()))
 }
 
 fn saved_client(path: &Path) -> Result<Option<String>> {
     match std::fs::read_to_string(path) {
         Ok(text) if text.trim().is_empty() => Ok(None),
-        Ok(text) => default_id(text.trim()).map(Some),
+        Ok(text) => validated_id(text.trim()).map(Some),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -70,7 +77,7 @@ fn set_client(path: &Path, input: &str) -> Result<()> {
     let id = if input == "clear" {
         String::new()
     } else {
-        default_id(input)?
+        validated_id(input)?
     };
     atomic_write(path, id.as_bytes(), AtomicWrite::Replace)?;
     Ok(())
@@ -136,7 +143,17 @@ fn microsoft(agent: &ureq::Agent, token: &str, r: Request) -> Result<Reply> {
         let wire = graph_request(token, r).context(tasks::NotSent)?;
         return post_task(agent, wire);
     }
-    response(agent.run(graph_request(token, r)?), 8 * 1024 * 1024)
+    let delta = r.method == "GET"
+        && (is_calendar_delta(&r.url)
+            || (r.url.path().starts_with("/v1.0/me/todo/lists/")
+                && r.url.path().ends_with("/tasks/delta")));
+    let reply = agent.run(graph_request(token, r)?);
+    // Graph can signal an expired delta with just 410 and a Location header.
+    // Never follow that URL. The bound resource decides whether to rescan.
+    if delta && reply.as_ref().is_ok_and(|res| res.status() == 410) {
+        return Ok((410, Value::Null));
+    }
+    response(reply, 8 * 1024 * 1024)
 }
 
 // A reader lets us distinguish failure before the client even requested
@@ -251,7 +268,7 @@ fn poll(
 
 mod automatic;
 mod tasks;
-pub(crate) use automatic::scheduled;
+pub(crate) use automatic::{calendar_direction, scheduled};
 mod panel;
 pub(crate) use panel::SyncPanel;
 
@@ -262,6 +279,9 @@ trait Dialog {
     fn challenge(&self, message: String) -> Result<()>;
     fn ask(&self, message: String) -> Result<bool>;
     fn finish(&self, message: String) -> Result<()>;
+    fn enrolled(&self, message: String) -> Result<()> {
+        self.finish(message)
+    }
 }
 
 struct Terminal;
@@ -277,6 +297,18 @@ impl Dialog for Terminal {
         eprintln!("{message}\n{}", tr("Press r in Calendar to refresh."));
         Ok(())
     }
+}
+
+fn sign_in_message(client: &str, prompt: &str) -> String {
+    let mut message = String::new();
+    if client.eq_ignore_ascii_case(THUNDERBIRD_MICROSOFT) {
+        message.push_str(tr("robotou uses Thunderbird's public application ID. Microsoft may show Mozilla Thunderbird. Review the requested permissions."));
+        message.push('\n');
+    }
+    message.push_str(tr(
+        "Open this page and enter the code. Check the application and account before accepting:",
+    ));
+    format!("{message}\nhttps://microsoft.com/devicelogin\n{prompt}")
 }
 
 fn authorize(
@@ -318,7 +350,7 @@ fn authorize(
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
         "invalid sign-in challenge"
     );
-    ui.challenge(format!("{}\nhttps://microsoft.com/devicelogin\n{prompt}",tr("Open this page and enter the code. Check the application and account before accepting:")))?;
+    ui.challenge(sign_in_message(client, prompt))?;
     let deadline = Instant::now() + Duration::from_secs(lifetime);
     poll(
         scope,
@@ -375,6 +407,22 @@ fn review(ui: &dyn Dialog, write: &Write, base: &str) -> Result<bool> {
     }
     message.push_str(label);
     ui.ask(message)
+}
+
+// Count Graph acknowledgements, not selected records. A task and its
+// checklist can use multiple requests. Reads and failed writes do not count.
+#[derive(Default)]
+struct CloudWrites(std::cell::Cell<u32>);
+
+impl CloudWrites {
+    fn record(&self, method: &str, status: u16) {
+        if matches!(method, "POST" | "PATCH" | "DELETE") && matches!(status, 200 | 201 | 204) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+    fn count(&self) -> u32 {
+        self.0.get()
+    }
 }
 
 fn primary_calendar(
@@ -444,26 +492,87 @@ pub(crate) fn outlook_sync(command: Outlook) -> Result<()> {
     } else {
         None
     };
-    let saved = saved_client(&client_path)?;
-    let configured = saved
-        .as_deref()
-        .or(option_env!("ROBOTOU_OUTLOOK_CLIENT_ID"));
-    let Some(client) = choose_client(configured, || {
-        eprintln!(
-            "{}",
-            tr("Use only a Microsoft app authorized for robotou. Do not enter a client secret.")
-        );
-        prompt(tr(
-            "Application (client) ID for this run (Enter to cancel):",
-        ))
-    })?
-    else {
-        return Ok(());
-    };
+    let client = sync_client(
+        &client_path,
+        Calendar::ID,
+        option_env!("ROBOTOU_OUTLOOK_CLIENT_ID"),
+        None,
+    )?
+    .context("missing Outlook application ID")?;
     if diagnostics.is_none() && !confirm(tr("Sign in to Microsoft for this sync only?"))? {
         return Ok(());
     }
     execute(&root, &client, diagnostics, &Terminal)
+}
+
+fn local_events(db: &Connection) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT count(*) FROM events e WHERE NOT EXISTS(
+            SELECT 1 FROM sync_link WHERE local_id=e.id)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+// Only an interactive, write-authorized session may enroll a private row.
+// Freeze exactly the version shown, using the same durable outbox as new events.
+fn offer_events(db: &Connection, peer: &mut impl Peer, ui: &dyn Dialog) -> Result<()> {
+    let count = local_events(db)?;
+    if count == 0
+        || !ui.ask(format!(
+            "{} ({count})",
+            tr("Review local-only events for upload to Outlook?")
+        ))?
+    {
+        return Ok(());
+    }
+    let ids = db
+        .prepare(
+            "SELECT id FROM events e WHERE NOT EXISTS(
+                SELECT 1 FROM sync_link WHERE local_id=e.id) ORDER BY id",
+        )?
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let (account, folder) = peer.scope();
+    let scope = (account.to_owned(), folder.to_owned());
+    let bound = (scope.0.as_str(), scope.1.as_str());
+    for id in ids {
+        let Some(spec) = db
+            .query_row(
+                "SELECT spec FROM events WHERE id=?1 AND NOT EXISTS(
+                SELECT 1 FROM sync_link WHERE local_id=?1)",
+                [id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            continue;
+        };
+        let question = tr("Create this event in Outlook and link future edits? Check for duplicates first. Saved sync settings will apply.");
+        if encode(&spec).is_err() || !ui.ask(format!("robotou: {spec}\n{question}"))? {
+            continue;
+        }
+        ensure!(ui.active() && peer.scope() == bound, "cancelled");
+        let tx = db.unchecked_transaction()?;
+        let generation = state(&tx, bound)?.1;
+        let transaction = tx.query_row(
+            "INSERT INTO sync_link(local_id,txid,sent)
+             SELECT id,lower(hex(randomblob(16))),spec FROM events
+             WHERE id=? AND spec=? RETURNING txid",
+            params![id, spec],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        dispatch(
+            db,
+            peer,
+            bound,
+            generation,
+            id,
+            &Write::Create { transaction, spec },
+        )?;
+    }
+    Ok(())
 }
 
 fn execute(
@@ -485,13 +594,16 @@ fn execute(
         None
     };
     let token = authorize(&agent, client, scope, false, ui)?.access;
+    let writes = CloudWrites::default();
     let transport = |r: Request| {
         ensure!(ui.active(), "cancelled");
         ensure!(
             diagnostics.is_none() || r.method == "GET",
             "diagnostic session is read-only"
         );
+        let method = r.method;
         let reply = microsoft(&agent, &token, r)?;
+        writes.record(method, reply.0);
         ensure!(ui.active(), "cancelled");
         Ok(reply)
     };
@@ -516,6 +628,7 @@ fn execute(
     let (account, calendar) = peer.scope();
     bind(&db, account, calendar)?;
     reviewed_run(&db, &mut peer, |write, base, _| review(ui, write, base))?;
+    offer_events(&db, &mut peer, ui)?;
     resolve(&db, |local, remote| {
         ui.ask(format!(
             "robotou: {}\nOutlook: {}\n{}",
@@ -532,9 +645,13 @@ fn execute(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     ui.finish(format!(
-        "{summary}\n{}: {pending}   {}: {conflicts}",
+        "{}: {}\n{summary}\n{}: {pending}   {}: {conflicts}   {}: {}",
+        tr("Successful cloud writes"),
+        writes.count(),
         tr("Pending changes"),
-        tr("Conflicts")
+        tr("Conflicts"),
+        tr("Local only"),
+        local_events(&db)?
     ))
 }
 

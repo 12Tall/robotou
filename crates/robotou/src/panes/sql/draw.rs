@@ -30,6 +30,40 @@ pub(super) fn display_cell(cell: &Cell) -> String {
     }
 }
 
+const STRIP: Color = Color::Rgb(29, 45, 63);
+const ACCENT: Color = Color::Rgb(114, 204, 220);
+const INK: Color = Color::Rgb(16, 24, 34);
+
+fn badge(text: &str, active: bool) -> Span<'static> {
+    let style = if active {
+        Style::default().bg(ACCENT).fg(INK)
+    } else {
+        Style::default().bg(STRIP).fg(ACCENT)
+    };
+    Span::styled(format!(" {text} "), style.add_modifier(Modifier::BOLD))
+}
+
+pub(super) fn preferred_widths(result: &robotou_sql::QueryResult) -> Vec<u16> {
+    // Include the sort marker, the display quotes and a one-cell drag handle.
+    let sample = (256 / result.columns.len().max(1)).min(24);
+    result
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, header)| {
+            let content = result
+                .rows
+                .iter()
+                .take(sample)
+                .filter_map(|row| row.get(i))
+                .map(|cell| display_cell(cell).width())
+                .max()
+                .unwrap_or_default();
+            (content.max(header.width() + 2) + 1).clamp(5, 32) as u16
+        })
+        .collect()
+}
+
 impl SqlPane {
     pub(super) fn draw(
         &mut self,
@@ -45,6 +79,7 @@ impl SqlPane {
             self.draw_tree(area, buf, focused, scrollbars);
             return;
         }
+        let desktop = robotou_core::graphics::cell_size().is_some();
         let mode = if self.conns[self.active].mode == OpenMode::ReadOnly {
             tr("READ ONLY")
         } else {
@@ -99,12 +134,33 @@ impl SqlPane {
         } else {
             String::new()
         };
-        Paragraph::new(format!("SQL{which} [{mode}] {state}{transaction} | {path}"))
-            .style(header)
-            .render(
-                Rect::new(area.x, area.y, area.width, area.height.min(1)),
-                buf,
-            );
+        let heading = if desktop {
+            let color = if self.conns[self.active].mode == OpenMode::ReadOnly {
+                ACCENT
+            } else {
+                Color::Yellow
+            };
+            Line::from(vec![
+                Span::styled(
+                    format!(" {mode} "),
+                    Style::default()
+                        .bg(color)
+                        .fg(INK)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" SQL{which} · {state}{transaction}  "), header),
+                Span::styled(path, Style::default().fg(Color::Gray)),
+            ])
+        } else {
+            Line::styled(
+                format!("SQL{which} [{mode}] {state}{transaction} | {path}"),
+                header,
+            )
+        };
+        Paragraph::new(heading).render(
+            Rect::new(area.x, area.y, area.width, area.height.min(1)),
+            buf,
+        );
         if self.confirm_write {
             self.draw_decision(
                 area,
@@ -117,7 +173,7 @@ impl SqlPane {
             );
             return;
         }
-        if let Some(form) = &self.params {
+        if let Some(form) = &mut self.params {
             form.draw(
                 Rect::new(
                     area.x,
@@ -166,7 +222,29 @@ impl SqlPane {
             self.draw_decision(area, buf, tr("Save changes"), lines, tr("Save changes"));
             return;
         }
-        Paragraph::new(self.message.as_str()).render(
+        let draft_active = focused && !self.results_focus && !self.tree.focus;
+        let status = if desktop {
+            Line::from(vec![
+                badge(tr("Query"), draft_active),
+                Span::raw(" "),
+                Span::styled(
+                    &*self.message,
+                    if self.last_query_error.as_ref() == Some(&self.message) {
+                        Style::default().fg(Color::Red)
+                    } else {
+                        Style::default()
+                    },
+                ),
+            ])
+        } else {
+            Line::raw(&*self.message)
+        };
+        let strip = if desktop {
+            Style::default().bg(STRIP)
+        } else {
+            Style::default()
+        };
+        Paragraph::new(status).style(strip).render(
             Rect::new(
                 area.x,
                 area.y.saturating_add(1),
@@ -208,7 +286,11 @@ impl SqlPane {
             self.tree.focus = false;
         }
         let width = area.width - tree_width;
-        let editor_height = content_height / 2;
+        let editor_height = if desktop && content_height >= 12 {
+            (content_height / 3).max(5)
+        } else {
+            content_height / 2
+        };
         self.editor_area = Rect::new(tree_width, 2, width, editor_height);
         self.result_area = Rect::new(
             tree_width,
@@ -225,7 +307,7 @@ impl SqlPane {
                 editor_height,
             ),
             buf,
-            focused && !self.results_focus && !self.tree.focus,
+            draft_active,
             &mut editor_bars,
         );
         for mut region in editor_bars {
@@ -243,20 +325,67 @@ impl SqlPane {
         if results.height == 0 {
             return;
         }
-        let label = if self.results_focus {
-            tr("Results [focused] | F6: query | arrows: rows/columns | Enter: inspect table")
+        let label = if desktop {
+            let active = focused && self.results_focus && !self.tree.focus;
+            let mut spans = vec![badge(tr("Results"), active)];
+            if let Some(result) = &self.result {
+                spans.push(Span::raw(format!(
+                    "  {}",
+                    t!(
+                        "{rows} rows · {columns} columns",
+                        rows = self.row_count(),
+                        columns = result.columns.len()
+                    )
+                )));
+                if self.last_query_error.is_some() {
+                    spans.push(Span::styled(
+                        format!("  {}", tr("Previous result")),
+                        Style::default().fg(Color::Yellow),
+                    ));
+                } else if active && self.row_count() > 0 {
+                    spans.push(Span::styled(
+                        format!("  {} / {}  ", self.selected + 1, self.row_count()),
+                        Style::default().fg(ACCENT),
+                    ));
+                }
+                spans.push(Span::raw(format!(
+                    "  F6 → {}",
+                    if self.results_focus && self.tree.open {
+                        tr("tree")
+                    } else if self.results_focus || self.tree.focus {
+                        tr("Query")
+                    } else {
+                        tr("Results")
+                    }
+                )));
+            }
+            Line::from(spans)
         } else {
-            tr("Results | F6: focus results")
+            Line::styled(
+                if self.results_focus {
+                    tr("Results [focused] | F6: query | arrows: rows/columns | Enter: inspect table")
+                } else {
+                    tr("Results | F6: focus results")
+                },
+                Style::default().fg(Color::Cyan),
+            )
         };
         Paragraph::new(label)
-            .style(Style::default().fg(Color::Cyan))
+            .style(strip)
             .render(Rect::new(results.x, results.y, results.width, 1), buf);
         if self.result.is_none() {
-            Paragraph::new(tr(
-                "No results. sql tables lists tables; Ctrl+Enter runs the statement at the cursor.",
-            ))
-            .wrap(Wrap { trim: false })
-            .render(
+            let hint = if !desktop {
+                tr("No results. sql tables lists tables; Ctrl+Enter runs the statement at the cursor.").to_owned()
+            } else if self.busy() || self.conns[self.active].opening {
+                tr("Running").to_owned()
+            } else if let Some(error) = &self.last_query_error {
+                format!("{error}\n{}", tr("Edit the query and run it again."))
+            } else if !self.conns[self.active].connected {
+                tr("Choose a connection on the left and press Enter to open a console.").to_owned()
+            } else {
+                tr("Run the statement at the cursor to see its results here.").to_owned()
+            };
+            Paragraph::new(hint).wrap(Wrap { trim: false }).render(
                 Rect::new(
                     results.x,
                     results.y.saturating_add(1),
@@ -282,6 +411,7 @@ impl SqlPane {
         let result_content =
             robotou_core::scrollbar::content_area(scroll_area, position.total > position.shown);
         self.result_area.width = result_content.width;
+        self.fit_desktop_columns();
         if self.selected < self.top {
             self.top = self.selected;
         }
@@ -320,6 +450,16 @@ impl SqlPane {
                 truncated: false,
             }),
         };
+        if desktop && total_rows == 0 && results.height > 2 {
+            let hint = if result.columns.is_empty() {
+                tr("Statement completed.")
+            } else {
+                tr("No matching rows")
+            };
+            Paragraph::new(hint)
+                .style(Style::default().fg(Color::Gray))
+                .render(Rect::new(results.x, results.y + 2, results.width, 1), buf);
+        }
         for &(column, at, width) in &slots {
             let x = area.x.saturating_add(at);
             let cell_width = width
@@ -335,13 +475,44 @@ impl SqlPane {
                 _ => "",
             };
             let name = &result.columns[column];
+            let mut title_style = Style::default().add_modifier(Modifier::BOLD);
+            if desktop {
+                title_style = title_style.fg(if column == self.col {
+                    ACCENT
+                } else {
+                    Color::Gray
+                });
+                if width > 1 {
+                    buf[(x + width - 1, results.y + 1)]
+                        .set_symbol("│")
+                        .set_fg(Color::DarkGray);
+                }
+            }
             Paragraph::new(format!("{name}{marker}"))
-                .style(Style::default().add_modifier(Modifier::BOLD))
+                .style(title_style)
                 .render(Rect::new(x, results.y + 1, cell_width, 1), buf);
             for (offset, (index, row)) in shown.iter().enumerate() {
                 let selected = *index == self.selected;
                 let active = focused && self.results_focus;
-                let mut style = if active && selected {
+                let mut style = if desktop {
+                    let bg = if active && selected {
+                        Color::Rgb(34, 60, 83)
+                    } else if index % 2 == 0 {
+                        Color::Rgb(21, 31, 43)
+                    } else {
+                        INK
+                    };
+                    if width > 1 {
+                        buf[(x + width - 1, results.y + 2 + offset as u16)].set_bg(bg);
+                    }
+                    let fg = match result.rows.get(*index).and_then(|row| row.get(column)) {
+                        Some(Cell::Null) => Color::Magenta,
+                        Some(Cell::Integer(_) | Cell::Real(_)) => ACCENT,
+                        Some(Cell::Blob { .. }) => Color::Yellow,
+                        _ => Color::White,
+                    };
+                    Style::default().fg(fg).bg(bg)
+                } else if active && selected {
                     Style::default().bg(Color::DarkGray)
                 } else {
                     Style::default()
@@ -369,7 +540,11 @@ impl SqlPane {
                     _ => {}
                 }
                 if active && selected && column == self.col {
-                    style = style.add_modifier(Modifier::REVERSED);
+                    style = if desktop && edits.is_none() {
+                        style.bg(ACCENT).fg(INK)
+                    } else {
+                        style.add_modifier(Modifier::REVERSED)
+                    };
                 }
                 if let Some(edit) = self
                     .cell_edit
@@ -401,6 +576,9 @@ impl SqlPane {
                         buf,
                     );
                     continue;
+                }
+                if desktop && text.width() > cell_width as usize {
+                    text = robotou_core::cells::cut(&text, cell_width as usize);
                 }
                 Paragraph::new(text).style(style).render(
                     Rect::new(x, results.y + 2 + offset as u16, cell_width, 1),
@@ -522,11 +700,16 @@ impl SqlPane {
                 Style::default().fg(Color::DarkGray)
             }
         };
+        let log = if robotou_core::graphics::cell_size().is_some() {
+            tr("Log")
+        } else {
+            "log"
+        };
         if !self.log_open {
             let (text, error) = match self.log.back() {
-                Some(entry) => (format!("log ▸ {}", entry.line()), entry.error),
+                Some(entry) => (format!("{log} ▸ {}", entry.line()), entry.error),
                 None => (
-                    format!("log ▸ {}", tr("nothing run yet (Alt+L opens)")),
+                    format!("{log} ▸ {}", tr("nothing run yet (Alt+L opens)")),
                     false,
                 ),
             };
@@ -536,7 +719,7 @@ impl SqlPane {
         let shown = usize::from(area.height);
         let start = self.log.len().saturating_sub(shown);
         if self.log.is_empty() {
-            Paragraph::new(format!("log ▾ {}", tr("nothing run yet (Alt+L closes)")))
+            Paragraph::new(format!("{log} ▾ {}", tr("nothing run yet (Alt+L closes)")))
                 .style(style(false))
                 .render(area, buf);
         }

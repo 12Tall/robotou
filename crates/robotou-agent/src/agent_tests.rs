@@ -109,6 +109,23 @@ fn fake_pane(fake: &Fake) -> AgentPane {
     AgentPane::with_factory(fake.factory(&[]))
 }
 
+#[test]
+fn memo_draft_appends_once_without_sending() {
+    let fake = Fake::new();
+    let mut pane = fake_pane(&fake);
+    let mut ctx = Ctx::new();
+    assert!(pane.run_command("agent.prefill", &["已有输入".into()], &mut ctx));
+    for _ in 0..2 {
+        assert!(pane.run_command("agent.memo_draft", &["42".into()], &mut ctx));
+    }
+    let chat = &pane.chats()[0];
+    assert!(chat.input.starts_with("已有输入\n"));
+    assert_eq!(chat.input.matches("#42").count(), 1);
+    assert_eq!(chat.cursor, chat.input.chars().count());
+    assert!(ctx.take_requests().is_empty());
+    assert!(idle(&pane));
+}
+
 /// The assistant texts in the view, in order.
 fn replies(pane: &AgentPane) -> Vec<String> {
     pane.chats()[pane.active_index()]
@@ -603,6 +620,14 @@ fn configure_takes_the_default_provider_and_effort_from_config() {
     let root = std::path::Path::new("/work/project");
     pane.configure("[agent]\nprovider = \"openai\"\neffort = \"high\"\n", root)
         .unwrap();
+    assert_eq!(pane.chats()[0].provider, "openai");
+    assert_eq!(pane.chats()[0].model, "gpt-4.1");
+    assert_eq!(pane.chats()[0].effort.as_deref(), Some("high"));
+    let mut restored = AgentPane::restore(&pane.save_state(), fake.factory(&[]));
+    restored
+        .configure("[agent]\nprovider = \"claude\"\n", root)
+        .unwrap();
+    assert_eq!(restored.chats()[0].provider, "openai");
     let mut ctx = Ctx::new();
     pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
     let chat = &pane.chats()[1];
@@ -785,6 +810,7 @@ fn serve(
             call_id,
             name,
             input,
+            ..
         } = request
         {
             let (ok, content) = answer_with(&name, &input);
@@ -1129,6 +1155,7 @@ fn a_write_call_waits_for_enter_and_the_preview_fills_its_card() {
     let mut ctx = Ctx::new();
     pane.handle_event(
         &PaneEvent::AgentPreview {
+            review: None,
             chat_id: id,
             call_id: "t1".into(),
             lines: vec!["@@ line 1 @@".into(), "-x".into(), "+y".into()],
@@ -1353,6 +1380,7 @@ fn the_approval_card_snapshot() {
     let mut ctx = Ctx::new();
     pane.handle_event(
         &PaneEvent::AgentPreview {
+            review: None,
             chat_id: active_id(&pane),
             call_id: "t1".into(),
             lines: vec![
@@ -1619,4 +1647,388 @@ fn in_a_remote_workspace_the_prompt_names_the_host_and_its_shell() {
         system.contains(&format!("Operating system: {}.", std::env::consts::OS)),
         "{system}"
     );
+}
+
+#[test]
+fn draft_files_page_and_remove_by_original_index_without_sending() {
+    let fake = Fake::new();
+    let mut pane = fake_pane(&fake);
+    let refs = (0..13)
+        .map(|i| robotou_core::AgentDraftReference::File {
+            path: format!("note-{i:02}.md"),
+            workspace_generation: 1,
+            len: 1,
+            modified: None,
+            image: false,
+        })
+        .collect();
+    let mut ctx = Ctx::new();
+    pane.handle_event(&PaneEvent::AgentDraftAdd(refs), &mut ctx);
+    let first = screen(&mut pane, 60, 18);
+    assert!(
+        first.contains("1–5/13") && first.contains("note-00.md"),
+        "{first}"
+    );
+    press(&mut pane, KeyCode::F(6), KeyModifiers::SHIFT);
+    let last = screen(&mut pane, 60, 18);
+    assert!(
+        last.contains("11–13/13") && last.contains("note-12.md"),
+        "{last}"
+    );
+    let click = |pane: &mut AgentPane, column: u16, row: u16| {
+        pane.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut Ctx::new(),
+        );
+    };
+    let (row, line) = last
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("note-11.md"))
+        .unwrap();
+    click(
+        &mut pane,
+        line.chars().position(|c| c == '×').unwrap() as u16,
+        row as u16,
+    );
+    let after = screen(&mut pane, 60, 18);
+    assert!(
+        !after.contains("note-11.md") && after.contains("note-12.md"),
+        "{after}"
+    );
+    let row = after.lines().position(|l| l.contains("11–12/12")).unwrap();
+    click(&mut pane, 1, row as u16);
+    assert!(screen(&mut pane, 60, 18).contains("6–10/12"));
+    press(&mut pane, KeyCode::F(6), KeyModifiers::NONE);
+    assert!(screen(&mut pane, 60, 18).contains("11–12/12"));
+    for (w, h) in [(12, 5), (24, 8), (60, 18)] {
+        screen(&mut pane, w, h);
+    }
+    assert!(fake.requests().is_empty());
+    assert!(ctx.take_requests().is_empty());
+}
+
+#[test]
+fn draft_files_and_page_are_scoped_to_chat_and_removing_last_page_clamps() {
+    let fake = Fake::new();
+    let mut pane = fake_pane(&fake);
+    let mut ctx = Ctx::new();
+    type_text(&mut pane, "first");
+    press(&mut pane, KeyCode::Enter, KeyModifiers::SHIFT);
+    type_text(&mut pane, "second");
+    let refs: Vec<_> = (0..11)
+        .map(|index| robotou_core::AgentDraftReference::File {
+            path: format!("docs/file-{index}.md"),
+            workspace_generation: 7,
+            len: 1,
+            modified: None,
+            image: false,
+        })
+        .collect();
+    for _ in 0..2 {
+        pane.handle_event(&PaneEvent::AgentDraftAdd(refs.clone()), &mut ctx);
+    }
+    assert_eq!(pane.chats()[0].input, "first\nsecond");
+    assert_eq!(pane.chats()[0].draft_references, refs);
+    screen(&mut pane, 55, 20);
+    press(&mut pane, KeyCode::F(6), KeyModifiers::SHIFT);
+    assert!(screen(&mut pane, 55, 20).contains("11–11/11"));
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    type_text(&mut pane, "different chat");
+    assert!(pane.chats()[1].draft_references.is_empty());
+    // The empty chat also explains the @file syntax.
+    assert!(!screen(&mut pane, 55, 20).contains("docs/file-"));
+    pane.handle_event(&PaneEvent::SubTab(-1), &mut ctx);
+    assert!(screen(&mut pane, 55, 20).contains("11–11/11"));
+    assert!(pane.run_command("agent.remove_last_reference", &[], &mut ctx));
+    assert!(screen(&mut pane, 55, 20).contains("6–10/10"));
+    assert_eq!(pane.chats()[1].input, "different chat");
+    assert_eq!(pane.chats()[0].input, "first\nsecond");
+    assert!(fake.requests().is_empty());
+}
+
+#[test]
+fn draft_files_are_deduplicated_and_only_enter_sends_the_structured_request() {
+    let fake = Fake::new();
+    let mut pane = fake_pane(&fake);
+    let reference = robotou_core::AgentDraftReference::File {
+        path: "docs/设计 说明.md".into(),
+        workspace_generation: 3,
+        len: 32,
+        modified: None,
+        image: false,
+    };
+    let mut ctx = Ctx::new();
+    pane.handle_event(
+        &PaneEvent::AgentDraftAdd(vec![reference.clone(), reference.clone()]),
+        &mut ctx,
+    );
+    assert!(ctx.take_requests().is_empty());
+    type_text(&mut pane, "review");
+    let requests = press(&mut pane, KeyCode::Enter, KeyModifiers::NONE).take_requests();
+    assert_eq!(
+        requests,
+        [Request::AgentSendWithReferences {
+            text: "review".into(),
+            references: vec![reference],
+        }]
+    );
+    assert!(pane.run_command("agent.remove_last_reference", &[], &mut ctx));
+    let requests = press(&mut pane, KeyCode::Enter, KeyModifiers::NONE).take_requests();
+    assert_eq!(
+        requests,
+        [Request::AgentSend {
+            text: "review".into()
+        }]
+    );
+}
+
+#[test]
+fn command_review_never_inherits_a_grant_and_waits_for_the_actual_target() {
+    use robotou_core::pane::AgentFileReview;
+    let fake = Fake::new();
+    let mut pane = fake_pane(&fake);
+    pane.chats_mut()[0].approve_all.insert("run_command".into());
+    fake.push(tool_turn(vec![(
+        "cmd",
+        "run_command",
+        json!({"command":"pwd"}),
+    )]));
+    fake.push(Reply::text(&["done"]));
+    send(&mut pane, "where");
+    let requests = collect_until(&mut pane, "card", |p| p.chats()[0].awaiting().is_some());
+    assert!(matches!(
+        requests.as_slice(),
+        [Request::AgentPreview { .. }]
+    ));
+    let chat_id = active_id(&pane);
+    for review in [None, Some(AgentFileReview::Unavailable("offline".into()))] {
+        pane.handle_event(
+            &PaneEvent::AgentPreview {
+                chat_id,
+                call_id: "cmd".into(),
+                lines: vec!["offline".into()],
+                review,
+            },
+            &mut Ctx::new(),
+        );
+        assert!(press(&mut pane, KeyCode::Enter, KeyModifiers::NONE).is_empty());
+        let shown = screen(&mut pane, 32, 20);
+        assert!(
+            shown.contains("[Reject]") && !shown.contains("[Run once]"),
+            "{shown}"
+        );
+        assert!(!pane.hints().iter().any(|(k, _)| k == "Enter" || k == "a"));
+    }
+    press(&mut pane, KeyCode::Esc, KeyModifiers::NONE);
+    wait_idle(&mut pane);
+    assert_eq!(pane.chats()[0].log[0].decision, "rejected");
+}
+
+#[test]
+fn command_review_long_details_mouse_once_and_exit_status_survive_restore() {
+    use robotou_core::pane::AgentFileReview;
+    let fake = Fake::new();
+    let mut pane = fake_pane(&fake);
+    let command = format!("{}echo tail", "pwd\n".repeat(52));
+    fake.push(tool_turn(vec![(
+        "cmd",
+        "run_command",
+        json!({"command":command}),
+    )]));
+    fake.push(Reply::text(&["done"]));
+    send(&mut pane, "check");
+    collect_until(&mut pane, "card", |p| p.chats()[0].awaiting().is_some());
+    let chat_id = active_id(&pane);
+    let mut lines = vec![
+        "SSH · dev".into(),
+        "Directory · /work".into(),
+        "Timeout · 60s".into(),
+    ];
+    lines.extend(command.lines().map(String::from));
+    pane.handle_event(
+        &PaneEvent::AgentPreview {
+            chat_id,
+            call_id: "cmd".into(),
+            lines,
+            review: Some(AgentFileReview::Command([9; 32])),
+        },
+        &mut Ctx::new(),
+    );
+    assert!(press(&mut pane, KeyCode::Char('a'), KeyModifiers::NONE).is_empty());
+    let keys = press(&mut pane, KeyCode::Char('d'), KeyModifiers::NONE).take_requests();
+    assert!(
+        matches!(keys.as_slice(), [Request::OpenScratch { text,.. }] if text.ends_with("echo tail") && text.contains("/work"))
+    );
+    assert!(pane
+        .context_menu()
+        .iter()
+        .any(|i| i.label == "Command details"));
+    assert!(pane
+        .menu()
+        .iter()
+        .any(|i| i.command.as_str() == "agent.log"));
+    let shown = screen(&mut pane, 20, 14);
+    assert!(
+        shown.contains("echo tail") && !shown.contains("Approve all"),
+        "{shown}"
+    );
+    let row = row_of(&shown, "[Run once]");
+    let click = MouseEventKind::Down(MouseButton::Left);
+    let requests = mouse(&mut pane, click, 4, row, false).take_requests();
+    assert!(
+        matches!(
+            requests.as_slice(),
+            [Request::AgentTool {
+                review: Some(AgentFileReview::Command(_)),
+                ..
+            }]
+        ),
+        "{requests:?}"
+    );
+    assert!(mouse(&mut pane, click, 4, row, false).is_empty());
+    assert!(screen(&mut pane, 48, 14).contains("Awaiting result"));
+    let mut interrupted = AgentPane::restore(&pane.save_state(), fake.factory(&[]));
+    assert!(screen(&mut interrupted, 48, 14).contains("Status unknown"));
+    assert!(interrupted.chats()[0].awaiting().is_none());
+    answer(&mut pane, chat_id, "cmd", true, "exit code 7\nexample");
+    wait_idle(&mut pane);
+    let mut back = AgentPane::restore(&pane.save_state(), fake.factory(&[]));
+    assert!(screen(&mut back, 48, 14).contains("Exit code 7"));
+    let entry = &back.chats()[0].log[0];
+    let command = entry.command.as_ref().unwrap();
+    assert!(!entry.ok && command.elapsed_ms.is_some());
+    assert_eq!(command.context[0], "SSH · dev");
+    let mut ctx = Ctx::new();
+    back.run_command("agent.log", &[], &mut ctx);
+    assert!(
+        matches!(ctx.take_requests().as_slice(), [Request::OpenScratch { text,.. }]
+        if text.contains("Exit code 7") && text.contains("$ pwd") && !text.contains("timeout_secs"))
+    );
+}
+
+#[test]
+fn command_review_two_identical_calls_require_two_decisions_and_log_the_disconnect() {
+    use robotou_core::pane::AgentFileReview;
+    let fake = Fake::new();
+    let mut pane = fake_pane(&fake);
+    fake.push(tool_turn(vec![
+        ("one", "run_command", json!({"command":"pwd"})),
+        ("two", "run_command", json!({"command":"pwd"})),
+    ]));
+    fake.push(Reply::text(&["done"]));
+    send(&mut pane, "inspect twice");
+    collect_until(&mut pane, "cards", |p| p.chats()[0].awaiting().is_some());
+    let chat_id = active_id(&pane);
+    for id in ["one", "two"] {
+        pane.handle_event(
+            &PaneEvent::AgentPreview {
+                chat_id,
+                call_id: id.into(),
+                lines: vec![
+                    "SSH · dev".into(),
+                    "Directory · /work".into(),
+                    "Timeout · 60s".into(),
+                    "$ pwd".into(),
+                ],
+                review: Some(AgentFileReview::Command([3; 32])),
+            },
+            &mut Ctx::new(),
+        );
+    }
+    let first = press(&mut pane, KeyCode::Enter, KeyModifiers::NONE).take_requests();
+    assert!(matches!(first.as_slice(), [Request::AgentTool { call_id, .. }] if call_id == "one"));
+    let mut repeated = Ctx::new();
+    let mut held = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    held.kind = ratatui::crossterm::event::KeyEventKind::Repeat;
+    pane.handle_key(held, &mut repeated);
+    assert!(repeated.is_empty());
+    let mut click = Ctx::new();
+    click.set_double_click(true);
+    let row = row_of(&screen(&mut pane, 52, 28), "[Run once]");
+    pane.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 4,
+            row,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut click,
+    );
+    assert!(click.is_empty());
+    assert_eq!(pane.chats()[0].awaiting(), Some(1));
+    answer(
+        &mut pane,
+        chat_id,
+        "one",
+        false,
+        "the connection broke; job 123 keeps running\nexit code 0",
+    );
+    assert!(screen(&mut pane, 52, 28).contains("Status unknown"));
+    press(&mut pane, KeyCode::Char('r'), KeyModifiers::NONE);
+    type_text(&mut pane, "already started");
+    press(&mut pane, KeyCode::Enter, KeyModifiers::NONE);
+    wait_idle(&mut pane);
+    let mut ctx = Ctx::new();
+    pane.run_command("agent.log", &[], &mut ctx);
+    let requests = ctx.take_requests();
+    let [Request::OpenScratch { text, .. }] = &requests[..] else {
+        panic!("missing log")
+    };
+    assert!(
+        text.contains("already started") && text.contains("job 123"),
+        "{text}"
+    );
+    assert!(text.find("rejected").unwrap() < text.find("Status unknown").unwrap());
+    assert!(!text.contains("Exit code 0"));
+}
+
+#[test]
+fn file_history_is_bounded_private_and_confirmations_are_consumed_once() {
+    use robotou_core::pane::AgentFileChange;
+    let fake = Fake::new();
+    let mut pane = fake_pane(&fake);
+    let id = active_id(&pane);
+    let change = |i: usize, size: usize| AgentFileChange {
+        file: format!("/workspace/{i}").into(),
+        path: format!("text-{i}"),
+        workspace_generation: 77,
+        versions: Ok(("original-private".into(), "x".repeat(size).into())),
+        undone: false,
+    };
+    for i in 0..35 {
+        pane.agent_file_changed(id, change(i, 4));
+    }
+    assert_eq!(pane.chats()[0].changes.len(), 24);
+    for i in 0..5 {
+        pane.agent_file_changed(id, change(i, 1024 * 1024));
+    }
+    assert_eq!(pane.chats()[0].changes.len(), 3);
+    pane.agent_file_changed(id, change(4, 9));
+    assert_eq!(pane.chats()[0].changes.len(), 3);
+    type_text(&mut pane, "preserve draft");
+    pane.run_command("agent.history", &[], &mut Ctx::new());
+    let _ = screen(&mut pane, 1, 1);
+    let shown = screen(&mut pane, 30, 24);
+    assert!(shown.contains("+original-private"), "{shown}");
+    press(&mut pane, KeyCode::Char(' '), KeyModifiers::NONE);
+    press(&mut pane, KeyCode::Enter, KeyModifiers::NONE);
+    let saved = pane.save_state();
+    assert!(!saved.to_string().contains("original-private"));
+    let restored = AgentPane::restore(&saved, fake.factory(&[]));
+    assert!(restored.chats()[0].changes.is_empty());
+    let req = press(&mut pane, KeyCode::Char('s'), KeyModifiers::CONTROL).take_requests();
+    assert_eq!(req, [Request::AgentRestore { chat_id: id }]);
+    assert!(pane.take_agent_restore(id + 1).is_empty());
+    let selection = pane.take_agent_restore(id);
+    assert_eq!(selection.len(), 1);
+    assert_eq!(selection[0].path, "text-4");
+    assert!(pane.take_agent_restore(id).is_empty());
+    assert_eq!(pane.chats()[0].input, "preserve draft");
+    assert!(fake.requests().is_empty());
 }

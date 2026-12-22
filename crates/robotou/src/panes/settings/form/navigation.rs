@@ -27,7 +27,7 @@ impl Form {
             let index = (search.current + 1).min(total);
             format!(" / {index}/{total}  {}▏", search.query)
         } else {
-            t!("/ Search settings · [ ] Sections")
+            t!("Ctrl+F Search settings · [ ] Sections")
         }
     }
 
@@ -66,6 +66,7 @@ impl Form {
     pub(super) fn start_search(&mut self) {
         self.armed = false;
         self.suggestions.close();
+        self.show_languages(true);
         self.navigation.search = Some(Search {
             start: self.selected,
             query: String::new(),
@@ -82,6 +83,7 @@ impl Form {
         let old = std::mem::take(&mut self.rows);
         let previous = self.selected;
         self.reload(text);
+        self.show_languages(true);
         let remap = |index| {
             let before = old.get(index)?;
             self.rows.iter().position(|row| match (before, row) {
@@ -168,7 +170,7 @@ impl Form {
                 if key.code == KeyCode::Esc {
                     self.selected = search.start;
                 }
-                self.navigation.search = None;
+                self.finish_search();
             }
             KeyCode::Backspace => {
                 search.query.pop();

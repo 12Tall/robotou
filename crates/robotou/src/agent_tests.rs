@@ -38,7 +38,7 @@ fn screen(app: &mut App) -> String {
 
 /// Ticks the app until the agent has no reply running and no tool call waits, for up to ten
 /// seconds. The status line says `streaming` or `running tools` while that is the case.
-fn wait_idle(app: &mut App) {
+pub(crate) fn wait_idle(app: &mut App) {
     let start = Instant::now();
     loop {
         app.tick();
@@ -60,6 +60,205 @@ fn agent_app(fixture: &Fixture, fake: &Fake) -> App {
     app.ws.active_tab_mut().docks.agent = true;
     app.focus = Focus::Dock(DockKind::Agent);
     app
+}
+
+#[test]
+fn agent_file_versions_keep_exact_text_and_replace_the_previous_choice() {
+    for use_editor in [true, false] {
+        let fixture = Fixture::new();
+        let fake = Fake::new();
+        fake.push(Reply::text(&["done"]));
+        let mut app = agent_app(&fixture, &fake);
+        let main = fixture.root().join("src/main.rs");
+        let unchanged = fixture.root().join("readme.txt");
+        std::fs::write(&unchanged, "also included").unwrap();
+        type_text(&mut app, "explain these");
+        app.open_file(main.clone());
+        press(&mut app, KeyCode::End, KeyModifiers::NONE);
+        type_text(&mut app, " // editor-only");
+        let paths = [main.clone(), unchanged];
+        for editor in [!use_editor, use_editor] {
+            app.add_paths_to_agent_draft(&paths).unwrap();
+            let dialog = screen(&mut app);
+            assert!(
+                dialog.contains("1 of 2") && dialog.contains("main.rs"),
+                "{dialog}"
+            );
+            press(
+                &mut app,
+                KeyCode::Char(if editor { 'e' } else { 's' }),
+                KeyModifiers::NONE,
+            );
+            assert!(matches!(app.mode, crate::modes::Mode::Normal));
+        }
+        assert!(fake.requests().is_empty());
+        assert_eq!(std::fs::read_to_string(&main).unwrap(), "fn main() {}\n");
+        app.focus = Focus::Center;
+        type_text(&mut app, " later-edit");
+        assert!(app.current_text(&main).unwrap().contains("later-edit"));
+        if use_editor {
+            press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+            assert!(std::fs::read_to_string(&main)
+                .unwrap()
+                .contains("later-edit"));
+        }
+        app.focus = Focus::Dock(DockKind::Agent);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        wait_idle(&mut app);
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 1);
+        let blocks = &requests[0].messages[0].blocks;
+        assert_eq!(blocks.len(), 3, "{blocks:?}");
+        assert_eq!(blocks[0], Block::Text("explain these".into()));
+        let Block::Text(first) = &blocks[1] else {
+            panic!()
+        };
+        assert_eq!(first.contains("editor-only"), use_editor, "{first}");
+        assert!(!first.contains("later-edit"), "{first}");
+        assert!(matches!(&blocks[2], Block::Text(t) if t.contains("also included")));
+    }
+}
+
+#[test]
+fn agent_file_versions_refuse_large_text_and_stale_batches() {
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    let mut app = agent_app(&fixture, &fake);
+    let big = fixture.root().join("big.txt");
+    std::fs::write(&big, "x".repeat(crate::mentions::MAX_FILE_BYTES as usize)).unwrap();
+    let main = fixture.root().join("src/main.rs");
+    app.open_file(big.clone());
+    type_text(&mut app, "extra");
+    let paths = [main.clone(), big];
+    app.add_paths_to_agent_draft(&paths).unwrap();
+    screen(&mut app);
+    press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+    assert!(matches!(app.focus, Focus::Center));
+    assert!(screen(&mut app).contains("200 KB"));
+    app.add_paths_to_agent_draft(&paths).unwrap();
+    std::fs::write(&main, "changed outside").unwrap();
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+    assert!(matches!(app.focus, Focus::Center));
+    let (message, _) = app.status.as_ref().unwrap();
+    assert_eq!(
+        message,
+        "Files or chat changed. Review the selection again."
+    );
+    assert!(screen_of(&mut app, 160, 30).contains("Files or chat changed"));
+    assert!(fake.requests().is_empty());
+}
+
+#[test]
+fn agent_draft_diff_respects_selection_and_never_sends_on_add() {
+    for selected in [true, false] {
+        let fixture = Fixture::new();
+        let fake = Fake::new();
+        fake.push(Reply::text(&["ok"]));
+        let mut app = agent_app(&fixture, &fake);
+        type_text(&mut app, "review this");
+        let text = "+changed line\n-kept outside the selection\n";
+        app.show_in_editor(
+            "editor.open_scratch",
+            vec!["diff: app.rs".into(), "diff".into(), text.into()],
+        );
+        if selected {
+            press(&mut app, KeyCode::End, KeyModifiers::SHIFT);
+        }
+        let id = app.focused_id();
+        let selection = app.panes[&id].selection_text();
+        assert_eq!(selection.as_deref(), selected.then_some("+changed line"));
+        let menu = app.panes[&id].context_menu();
+        assert!(menu
+            .iter()
+            .any(|item| item.command.as_str() == "agent.add_diff"));
+        assert!(!menu
+            .iter()
+            .any(|item| item.command.as_str() == "editor.cut"));
+        for _ in 0..2 {
+            app.focus_pane(id);
+            press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+            assert_eq!(app.focus, Focus::Dock(DockKind::Agent));
+        }
+        assert_eq!(app.panes[&id].selection_text(), selection);
+        assert!(fake.requests().is_empty());
+        assert!(screen_of(&mut app, 150, 40).contains("@diff app.rs"));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        wait_idle(&mut app);
+        let requests = fake.requests();
+        let blocks = &requests[0].messages[0].blocks;
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0], Block::Text("review this".into()));
+        let Block::Text(body) = &blocks[1] else {
+            panic!()
+        };
+        assert!(
+            body.contains("@diff app.rs") && body.contains("+changed line"),
+            "{body}"
+        );
+        assert_eq!(body.contains("kept outside"), !selected);
+    }
+}
+
+#[test]
+fn agent_draft_diff_size_limit_does_not_prevent_a_small_quote_or_editable_patch_input() {
+    let fixture = Fixture::new();
+    let mut app = App::new_with_root(&fixture.root());
+    let path = fixture.root().join("editable.diff");
+    std::fs::write(&path, "patch").unwrap();
+    app.open_file(path.clone());
+    type_text(&mut app, "a");
+    assert_eq!(app.current_text(&path).as_deref(), Some("apatch"));
+    assert!(!app.command_visible("agent.add_diff"));
+    let huge = format!("+first\n{}", "-next\n".repeat(35000));
+    app.show_in_editor(
+        "editor.open_scratch",
+        vec!["full".into(), "diff".into(), huge],
+    );
+    assert!(app.execute("agent.add_diff", vec![]).is_err());
+    press(&mut app, KeyCode::End, KeyModifiers::SHIFT);
+    app.execute("agent.add_diff", vec![]).unwrap();
+    app.execute("agent.preview_last_reference", vec![]).unwrap();
+    let editor = app
+        .active_diff_editor()
+        .expect("quoted diff retains syntax highlighting");
+    assert_eq!(editor.diff_for_agent(20).unwrap().1, "+first");
+}
+
+#[test]
+fn agent_draft_image_preview_is_local_and_sends_metadata_only() {
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    fake.push(Reply::text(&["ok"]));
+    let mut app = agent_app(&fixture, &fake);
+    let path = fixture.root().join("图 片.png");
+    let bytes = robotou_server::pixels::png(&image::RgbImage::new(17, 9)).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    app.add_paths_to_agent_draft(std::slice::from_ref(&path))
+        .unwrap();
+    app.execute("agent.preview_last_reference", vec![]).unwrap();
+    assert!(app.inline_image.is_some());
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.inline_image.is_none() && fake.requests().is_empty());
+    type_text(&mut app, "inspect");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    let requests = fake.requests();
+    let blocks = &requests[0].messages[0].blocks;
+    assert_eq!(blocks.len(), 2);
+    let Block::Text(body) = &blocks[1] else {
+        panic!()
+    };
+    assert!(
+        body.contains("Image metadata only") && body.contains("17×9"),
+        "{body}"
+    );
+    assert!(!body.contains("base64") && !body.contains("iVBOR"));
+    app.add_paths_to_agent_draft(std::slice::from_ref(&path))
+        .unwrap();
+    std::fs::write(path, "changed").unwrap();
+    app.execute("agent.preview_last_reference", vec![]).unwrap();
+    assert!(app.inline_image.is_none());
+    assert!(app.status.as_ref().unwrap().0.contains("Image changed"));
 }
 
 #[test]
@@ -207,21 +406,25 @@ fn agent_commands_are_registered_with_their_names() {
 }
 
 #[test]
-fn the_agent_menu_keys_are_its_own_letters() {
+fn the_agent_menu_uses_shared_tab_shortcuts() {
     let fixture = Fixture::new();
     let fake = Fake::new();
     let app = agent_app(&fixture, &fake);
-    let keys: Vec<String> = app.panes[&app.focused_id()]
-        .menu()
-        .into_iter()
-        .map(|item| item.key)
+    let menu = app.panes[&app.focused_id()].menu();
+    let entries: Vec<_> = menu
+        .iter()
+        .map(|item| (item.key.as_str(), item.command.as_str()))
         .collect();
-    assert!(!keys.is_empty());
-    for key in keys {
-        assert!(
-            "bcdeimruxy".contains(&key),
-            "agent menu key {key} must come from b c d e i m r u x y"
-        );
+    assert!(entries.contains(&("", "settings.agent")));
+    assert!(entries.contains(&("", "agent.log")));
+    assert!(entries.contains(&("", "agent.history")));
+    for (key, command) in entries {
+        if !matches!(command, "settings.agent" | "agent.log" | "agent.history") {
+            assert!(
+                matches!(key, "Alt+T" | "Alt+W" | "b" | "y"),
+                "unexpected agent menu key {key}"
+            );
+        }
     }
 }
 
@@ -310,7 +513,7 @@ fn selection_mention_takes_the_text_selected_in_the_last_editor() {
 }
 
 /// Ticks the app until `text` is on screen, for up to ten seconds.
-fn wait_for_text(app: &mut App, text: &str) -> String {
+pub(crate) fn wait_for_text(app: &mut App, text: &str) -> String {
     let start = Instant::now();
     loop {
         app.tick();
@@ -327,7 +530,7 @@ fn wait_for_text(app: &mut App, text: &str) -> String {
 }
 
 /// A reply that asks for the given tool calls, `(id, tool, input)`.
-fn tool_reply(calls: Vec<(&str, &str, Value)>) -> Reply {
+pub(crate) fn tool_reply(calls: Vec<(&str, &str, Value)>) -> Reply {
     let raw = Value::Array(
         calls
             .iter()
@@ -346,7 +549,7 @@ fn tool_reply(calls: Vec<(&str, &str, Value)>) -> Reply {
 }
 
 /// The text of a tool result the model got in request `index`.
-fn result_text(fake: &Fake, index: usize) -> Vec<(bool, String)> {
+pub(crate) fn result_text(fake: &Fake, index: usize) -> Vec<(bool, String)> {
     fake.requests()[index]
         .messages
         .last()
@@ -360,6 +563,260 @@ fn result_text(fake: &Fake, index: usize) -> Vec<(bool, String)> {
             _ => None,
         })
         .collect()
+}
+
+fn propose_batch(fixture: &Fixture, fake: &Fake) -> App {
+    fake.push(tool_reply(vec![
+        (
+            "one",
+            "edit_file",
+            json!({"path":"src/main.rs", "old_text":"fn main() {}", "new_text":"fn changed() {}"}),
+        ),
+        (
+            "two",
+            "write_file",
+            json!({"path":"skip.txt","content":"excluded"}),
+        ),
+        (
+            "three",
+            "write_file",
+            json!({"path":"third.txt","content":"third"}),
+        ),
+    ]));
+    fake.push(Reply::text(&["finished"]));
+    let mut app = agent_app(fixture, fake);
+    type_text(&mut app, "batch");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let shown = wait_for_text(&mut app, "Review choices");
+    assert_eq!(app.panes[&app.docks.agent].esc_hint(), "Individual cards");
+    assert!(
+        shown.contains("Apply 0") && !shown.contains("Approve all"),
+        "{shown}"
+    );
+    app
+}
+
+#[test]
+fn agent_review_full_diff_includes_the_tail_without_resolving_or_sending() {
+    for batch in [false, true] {
+        let fixture = Fixture::new();
+        let fake = Fake::new();
+        let content = format!("{}final line\n", "long line\n".repeat(85));
+        let mut calls = vec![(
+            "write",
+            "write_file",
+            json!({"path":"long.txt","content":content}),
+        )];
+        if batch {
+            calls.push((
+                "second",
+                "write_file",
+                json!({"path":"other.txt","content":"other file"}),
+            ));
+        }
+        fake.push(tool_reply(calls));
+        fake.push(Reply::text(&["finished"]));
+        let mut app = agent_app(&fixture, &fake);
+        type_text(&mut app, "long diff");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        wait_for_text(&mut app, "more lines");
+        assert!(app.panes[&app.docks.agent]
+            .context_menu()
+            .iter()
+            .any(|m| m.command.as_str() == "agent.review_diff"));
+        if batch {
+            press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        let editor = app.active_diff_editor().expect("read-only proposal");
+        let (_, body) = editor.diff_for_agent(8192).unwrap();
+        assert!(body.contains("+final line"), "{body}");
+        assert_eq!(fake.requests().len(), 1);
+        assert!(!fixture.root().join("long.txt").exists());
+        app.focus = Focus::Dock(DockKind::Agent);
+        if batch {
+            assert!(screen(&mut app).contains("Apply 1 · Reject 1"));
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        if batch {
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        }
+        wait_idle(&mut app);
+        assert!(result_text(&fake, 1).iter().all(|r| r.0));
+    }
+}
+
+#[test]
+fn agent_batch_review_marks_undo_preview_confirm_and_results_in_request_order() {
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    let fake = Fake::new();
+    let mut app = propose_batch(&fixture, &fake);
+    press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    assert!(screen(&mut app).contains("+excluded"));
+    press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+    let _ = screen_of(&mut app, 1, 1);
+    for _ in 0..2 {
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let shown = screen_of(&mut app, 140, 32);
+        assert_eq!(app.panes[&app.docks.agent].esc_hint(), "Back");
+        assert!(
+            shown.contains("Apply 2 · Reject 1") && shown.contains("Reject skip.txt"),
+            "{shown}"
+        );
+    }
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(screen(&mut app).contains("+third"));
+    assert_eq!(fake.requests().len(), 1);
+    assert!(!root.join("third.txt").exists());
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    wait_idle(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/main.rs"))
+            .unwrap()
+            .trim(),
+        "fn changed() {}"
+    );
+    assert!(!root.join("skip.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("third.txt")).unwrap(),
+        "third"
+    );
+    assert_eq!(fake.requests().len(), 2);
+    assert_eq!(
+        result_text(&fake, 1)
+            .iter()
+            .map(|r| r.0)
+            .collect::<Vec<_>>(),
+        [false, true, false]
+    );
+    let blocks = fake.requests()[1].messages.last().unwrap().blocks.clone();
+    for (block, id) in blocks.iter().zip(["one", "two", "three"]) {
+        assert!(matches!(block, Block::ToolResult {tool_use_id,..} if tool_use_id == id));
+    }
+    app.open_file(root.join("src/main.rs"));
+    press(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert!(app
+        .current_text(&root.join("src/main.rs"))
+        .unwrap()
+        .contains("fn main() {}"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("third.txt")).unwrap(),
+        "third"
+    );
+}
+
+#[test]
+fn agent_batch_review_rechecks_each_version_and_keeps_independent_successes() {
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    let mut app = propose_batch(&fixture, &fake);
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    }
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let path = fixture.root().join("skip.txt");
+    std::fs::write(&path, "external change").unwrap();
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    wait_idle(&mut app);
+    let results = result_text(&fake, 1);
+    assert!(!results[0].0 && results[1].0 && !results[2].0);
+    assert!(results[1].1.contains("fresh review"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "external change");
+    assert_eq!(
+        std::fs::read_to_string(fixture.root().join("third.txt")).unwrap(),
+        "third"
+    );
+}
+
+#[test]
+fn agent_batch_review_is_chat_local_and_held_shortcuts_cannot_commit() {
+    use ratatui::crossterm::event::KeyEventKind;
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    let mut app = propose_batch(&fixture, &fake);
+    app.execute("agent.batch_toggle", vec![]).unwrap();
+    app.execute("agent.batch_review", vec![]).unwrap();
+    assert!(screen(&mut app).contains("Apply 1 · Reject 2"));
+    app.execute("agent.new_chat", vec![]).unwrap();
+    assert!(!screen(&mut app).contains("Confirm decisions"));
+    app.execute("subtab.prev", vec![]).unwrap();
+    assert!(screen(&mut app).contains("Apply 1 · Reject 2"));
+    app.handle_key(KeyEvent::new_with_kind(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL,
+        KeyEventKind::Repeat,
+    ));
+    assert_eq!(fake.requests().len(), 1);
+    assert!(screen(&mut app).contains("Confirm decisions"));
+    let saved = app.panes[&app.docks.agent].save_state();
+    for item in saved["chats"][0]["view"].as_array().unwrap() {
+        assert!(!item.to_string().contains("Pending"));
+    }
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    wait_idle(&mut app);
+    assert_eq!(
+        result_text(&fake, 1)
+            .iter()
+            .map(|r| r.0)
+            .collect::<Vec<_>>(),
+        [false, true, true]
+    );
+}
+
+#[test]
+fn agent_batch_review_rejects_all_only_after_explicit_confirmation() {
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    let mut app = propose_batch(&fixture, &fake);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    wait_idle(&mut app);
+    let results = result_text(&fake, 1);
+    assert_eq!(results.len(), 3);
+    assert!(results.iter().all(|r| r.0));
+    assert!(!fixture.root().join("third.txt").exists());
+}
+
+#[test]
+fn agent_batch_review_escape_restores_original_cards_and_repeated_paths_stay_individual() {
+    for same in [false, true] {
+        let fixture = Fixture::new();
+        let fake = Fake::new();
+        let mut app = if same {
+            fake.push(tool_reply(vec![
+                ("a", "write_file", json!({"path":"same.txt","content":"A"})),
+                ("b", "write_file", json!({"path":"same.txt","content":"B"})),
+            ]));
+            fake.push(Reply::text(&["finished"]));
+            let mut app = agent_app(&fixture, &fake);
+            type_text(&mut app, "same");
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            app
+        } else {
+            let mut app = propose_batch(&fixture, &fake);
+            press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            app
+        };
+        wait_for_text(&mut app, "[Approve all]");
+        assert_eq!(fake.requests().len(), 1);
+        for _ in 0..if same { 2 } else { 3 } {
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        }
+        wait_idle(&mut app);
+        assert!(result_text(&fake, 1).iter().all(|r| r.0));
+        assert!(!fixture.root().join("same.txt").exists());
+    }
 }
 
 #[test]
@@ -516,6 +973,55 @@ fn write_file_creates_a_new_file_through_the_editor() {
 
 #[cfg(unix)]
 #[test]
+fn command_review_checks_the_workspace_and_exact_arguments() {
+    use robotou_core::pane::AgentFileReview as Review;
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    let mut app = agent_app(&fixture, &fake);
+    let (_run, link) = crate::agent_remote::server_for_tests();
+    app.local_link = Some(link);
+    let input = json!({"command":"echo first\necho second", "timeout_secs":0});
+    let (lines, review) = app.agent_preview("run_command", &input);
+    assert!(matches!(review, Some(Review::Command(_))));
+    assert!(lines[1].contains(&app.files_root().to_string_lossy().to_string()));
+    assert_eq!(
+        lines[2..],
+        ["Timeout · 1s", "$ echo first", "│ echo second"]
+    );
+    for other in [
+        json!({"command":"echo first", "timeout_secs":0}),
+        json!({"command":"echo first\necho second", "timeout_secs":900}),
+    ] {
+        let (lines, stamp) = app.agent_preview("run_command", &other);
+        assert_ne!(review, stamp);
+        assert_eq!(
+            lines[2],
+            if other["timeout_secs"] == 0 {
+                "Timeout · 1s"
+            } else {
+                "Timeout · 600s"
+            }
+        );
+    }
+    let marker = fixture.root().join("should-not-run");
+    fake.push(tool_reply(vec![(
+        "run",
+        "run_command",
+        json!({"command":"echo unexpected > should-not-run"}),
+    )]));
+    fake.push(Reply::text(&["ok"]));
+    type_text(&mut app, "check");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_for_text(&mut app, "[Run once]");
+    app.workspace_generation += 1;
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    assert!(!marker.exists());
+    assert!(result_text(&fake, 1)[0].1.contains("fresh review"));
+}
+
+#[cfg(unix)]
+#[test]
 fn run_command_captures_output_and_the_exit_code() {
     let fixture = Fixture::new();
     let fake = Fake::new();
@@ -530,12 +1036,13 @@ fn run_command_captures_output_and_the_exit_code() {
     app.local_link = Some(link);
     type_text(&mut app, "run it");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    let card = wait_for_text(&mut app, "[Approve all]");
+    let card = wait_for_text(&mut app, "[Run once]");
+    assert!(!card.contains("[Approve all]"));
     assert!(
         card.contains("$ echo agent-says-hi; exit 2"),
         "the exact command is shown:\n{card}"
     );
-    assert!(card.contains("timeout 60s"), "{card}");
+    assert!(card.contains("Timeout · 60s"), "{card}");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     wait_idle(&mut app);
     let results = result_text(&fake, 1);
@@ -984,5 +1491,144 @@ fn local_git_tools_take_a_file_also_by_a_link() {
         assert!(all.contains("+new one"), "{all}");
         assert!(!all.contains("+new two"), "{all}");
         assert!(all.contains("outside"), "{all}");
+    }
+}
+
+mod file_history {
+    use super::*;
+    use std::fs::{read_to_string, write};
+
+    fn key(app: &mut App, code: KeyCode) {
+        press(app, code, KeyModifiers::NONE);
+    }
+
+    fn save(app: &mut App) {
+        press(app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    }
+
+    fn changed(fixture: &Fixture, fake: &Fake) -> App {
+        write(fixture.root().join("skip.txt"), "original\n").unwrap();
+        let mut app = propose_batch(fixture, fake);
+        for _ in 0..3 {
+            key(&mut app, KeyCode::Char(' '));
+            key(&mut app, KeyCode::Down);
+        }
+        key(&mut app, KeyCode::Enter);
+        save(&mut app);
+        wait_idle(&mut app);
+        assert_eq!(
+            read_to_string(fixture.root().join("skip.txt")).unwrap(),
+            "excluded"
+        );
+        assert_eq!(fake.requests().len(), 2);
+        app
+    }
+
+    fn select_both(app: &mut App) {
+        app.run_cmdline("agent history");
+        let shown = screen_of(app, 140, 36);
+        assert!(
+            shown.contains("Local file changes") && shown.contains("New file · kept"),
+            "{shown}"
+        );
+        key(app, KeyCode::Char(' ')); // Kept item cannot be marked.
+        for _ in 0..2 {
+            key(app, KeyCode::Down);
+            key(app, KeyCode::Char(' '));
+        }
+        key(app, KeyCode::Enter);
+    }
+
+    #[test]
+    fn undo_cancel_reapply_and_preserve_new_files_without_model_calls() {
+        let fixture = Fixture::new();
+        let fake = Fake::new();
+        let root = fixture.root();
+        let first = root.join("src/main.rs");
+        let second = root.join("skip.txt");
+        let before = read_to_string(&first).unwrap();
+        let mut app = changed(&fixture, &fake);
+        let after = read_to_string(&first).unwrap();
+        select_both(&mut app);
+        assert!(screen_of(&mut app, 140, 32).contains("Undo 2 · Redo 0 · Keep 1"));
+        key(&mut app, KeyCode::Esc);
+        assert!(screen(&mut app).contains("+fn main() {}"));
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(read_to_string(&first).unwrap(), after);
+        select_both(&mut app);
+        save(&mut app);
+        assert_eq!(read_to_string(&first).unwrap(), before);
+        assert_eq!(app.current_text(&first).unwrap(), before);
+        assert_eq!(read_to_string(&second).unwrap(), "original\n");
+        select_both(&mut app);
+        assert!(screen_of(&mut app, 140, 32).contains("Undo 0 · Redo 2 · Keep 1"));
+        save(&mut app);
+        assert_eq!(read_to_string(&first).unwrap(), after);
+        assert_eq!(read_to_string(&second).unwrap(), "excluded");
+        assert_eq!(read_to_string(root.join("third.txt")).unwrap(), "third");
+        assert_eq!(fake.requests().len(), 2);
+    }
+
+    #[test]
+    fn check_each_file_again_after_confirmation_and_preserve_manual_edits() {
+        let fixture = Fixture::new();
+        let fake = Fake::new();
+        let mut app = changed(&fixture, &fake);
+        let first = fixture.root().join("src/main.rs");
+        let second = fixture.root().join("skip.txt");
+        select_both(&mut app);
+        write(&first, "updated separately\n").unwrap();
+        save(&mut app);
+        assert_eq!(read_to_string(&first).unwrap(), "updated separately\n");
+        assert_eq!(read_to_string(&second).unwrap(), "original\n");
+        assert!(screen(&mut app).contains("skipped"));
+        select_both(&mut app);
+        write(&second, "manual after undo\n").unwrap();
+        save(&mut app);
+        assert_eq!(read_to_string(&second).unwrap(), "manual after undo\n");
+        assert_eq!(fake.requests().len(), 2);
+    }
+
+    #[test]
+    fn preserve_a_dirty_editor_even_when_disk_matches() {
+        let fixture = Fixture::new();
+        let fake = Fake::new();
+        let mut app = changed(&fixture, &fake);
+        let first = fixture.root().join("src/main.rs");
+        let written = read_to_string(&first).unwrap();
+        app.open_file(first.clone());
+        key(&mut app, KeyCode::End);
+        type_text(&mut app, " // manual");
+        let draft = app.current_text(&first).unwrap();
+        assert_ne!(draft, written);
+        select_both(&mut app);
+        save(&mut app);
+        assert_eq!(read_to_string(&first).unwrap(), written);
+        assert_eq!(app.current_text(&first).unwrap(), draft);
+        assert_eq!(
+            read_to_string(fixture.root().join("skip.txt")).unwrap(),
+            "original\n"
+        );
+        assert_eq!(fake.requests().len(), 2);
+    }
+
+    #[test]
+    fn history_is_chat_local_and_cannot_write_into_a_new_workspace() {
+        let fixture = Fixture::new();
+        let fake = Fake::new();
+        let mut app = changed(&fixture, &fake);
+        app.run_command("agent.new_chat", Vec::new());
+        app.run_cmdline("agent history");
+        assert!(!app.panes[&app.docks.agent].wants_esc());
+        app.run_command("subtab.prev", Vec::new());
+        select_both(&mut app);
+        app.workspace_generation += 1;
+        save(&mut app);
+        assert_eq!(
+            read_to_string(fixture.root().join("skip.txt")).unwrap(),
+            "excluded"
+        );
+        assert!(screen(&mut app).contains("skipped"));
+        assert_eq!(fake.requests().len(), 2);
     }
 }

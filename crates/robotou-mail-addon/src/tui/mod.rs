@@ -3,18 +3,25 @@
 //!
 //! The accounts and their passwords or tokens are kept in a sealed vault
 //! (`<data dir>/mail/accounts.json`, see `robotou_mail::vault`) with the 2FA tab's passphrase,
-//! asked once per run or remembered through `robotou-vault`; the tab locks again after
-//! [`AUTO_LOCK`] without genuine shared Mail/OTP/Web activity (deferred while a Mail Agent task
-//! owns an activity lease), or with `L`. Each account's network work runs on its own thread
-//! (`robotou_mail::Worker`).
+//! remembered through robotou-vault. Mail remains available while idle and when OTP locks.
+//! Each account's network work runs on its own thread.
 //!
 //! Keys in the list: ↑↓ choose, Enter read, c write, r reply, R reply to all, f forward,
 //! d delete, u read/unread, s star, g refresh, M more, F folders, Tab next account,
-//! A add an account, X remove it, L lock. While reading, o shows the message in the browser
-//! with network pictures; O shows it without them.
+//! A add an account, X remove it, L lock. In the desktop reader, h switches to text
+//! and o opens a separate local preview tab.
 
 mod agent_panel;
+mod body;
+mod contacts;
+mod desktop;
+mod export;
 mod fields;
+mod offline;
+mod outgoing;
+mod recovery;
+mod setup;
+mod workspace;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -52,8 +59,8 @@ use robotou_core::list::{
     enter, render_rows, render_text, rows_from, set_first, ListCursor, ListMouse, WHEEL_STEP,
 };
 
-/// How long the tab stays open without a key press in it.
-pub const AUTO_LOCK: Duration = Duration::from_secs(10 * 60);
+#[cfg(test)]
+const FORMER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Passphrases shorter than this are refused for a new vault.
 const MIN_PASSPHRASE: usize = 8;
@@ -162,8 +169,6 @@ pub fn texts() -> Vec<&'static str> {
         "export message",
         "Export message to:",
         "browser",
-        "browser with pictures",
-        "browser without network pictures",
         "next field",
         "copy address",
         "use the pasted address",
@@ -243,6 +248,7 @@ fn request_action_kind(request: &Request) -> Option<&'static str> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Then {
     Read,
+    Categories,
     Reply,
     ReplyAll,
     Forward,
@@ -252,6 +258,7 @@ impl Then {
     fn name(self) -> &'static str {
         match self {
             Then::Read => "read",
+            Then::Categories => "categories",
             Then::Reply => "reply",
             Then::ReplyAll => "reply_all",
             Then::Forward => "forward",
@@ -278,6 +285,8 @@ enum Part {
 /// Where the mail tab is sent, by the panel or a command.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Go {
+    /// Resolve the sender when the vault opens.
+    New,
     Folder {
         account: String,
         folder: String,
@@ -310,6 +319,7 @@ impl Go {
             })
         };
         match (id, args) {
+            ("mail.new", []) => return Ok(Go::New),
             ("mail.open_folder", [account, folder]) => {
                 return Ok(Go::Folder {
                     account: account.clone(),
@@ -368,6 +378,10 @@ struct MailKey {
 }
 
 struct Mailbox {
+    owner: robotou_mail::offline::Owner,
+    // Non-interactive placeholders. Never put stale UIDs in the live cursor or marking.
+    cached: Vec<String>,
+    startup: Option<robotou_mail::offline::Answer>,
     worker: Worker,
     folders: Vec<Folder>,
     /// The folder shown (its server name).
@@ -378,8 +392,12 @@ struct Mailbox {
     /// The Drafts folder's own `UIDVALIDITY` (distinct from the currently viewed folder).
     drafts_uid_validity: Option<u32>,
     marks: Marking<MailKey>,
-    /// How many of the newest messages are asked for.
-    count: u32,
+    // At most one older-page request per view; never reuse its id across
+    // folder changes, search transitions or UIDVALIDITY resets.
+    page_serial: u64,
+    older_pending: Option<u64>,
+    older_more: bool,
+    older_failed: bool,
     cursor: ListCursor,
     /// Selection changes reveal the selected card; explicit wheel/scrollbar movement does not.
     follow_selection: bool,
@@ -393,14 +411,65 @@ struct Mailbox {
     search_input: Option<String>,
     threaded: bool,
     last_bg_refresh: Instant,
-    seen_uids: HashSet<u32>,
+    inbox: Inbox,
+    sync: robotou_mail::sync::Snapshot,
+}
+
+/// An empty, successfully selected INBOX is a baseline too. A larger
+/// page, a search, a flag change or a UID gap is not a delivery.
+#[derive(Default)]
+struct Inbox {
+    high: Option<(u32, u32)>,
+    unread: Option<u32>,
+}
+
+impl Inbox {
+    fn observe(
+        &mut self,
+        worker: &Worker,
+        epoch: u32,
+        rows: &[Summary],
+        total: u32,
+        unread: Option<u32>,
+    ) -> usize {
+        self.unread = unread;
+        if epoch == 0 || (total > 0 && rows.is_empty()) {
+            self.high = None;
+            return 0;
+        }
+        let old = self.high.filter(|(v, _)| *v == epoch).map(|(_, uid)| uid);
+        let highest = rows.iter().map(|m| m.uid).max().unwrap_or(0);
+        self.high = Some((epoch, highest.max(old.unwrap_or(0))));
+        let floor = worker.arrival_floor(epoch, highest);
+        old.map_or(0, |mark| {
+            let mark = mark.max(floor);
+            rows.iter()
+                .filter(|m| !m.seen && m.uid > mark)
+                .map(|m| m.uid)
+                .collect::<HashSet<_>>()
+                .len()
+        })
+    }
 }
 
 impl Mailbox {
     /// A thread for `account` on `folder`, asking for its folders and the folder's messages.
     fn open_on(account: Account, folder: &str, folders: bool, list: bool) -> Self {
-        let worker = Worker::spawn(account);
+        let owner = robotou_mail::offline::Owner::from(&account);
+        let worker = Worker::mailbox(account);
+        Self::open_worker(owner, worker, folder, folders, list)
+    }
+    fn open_worker(
+        owner: robotou_mail::offline::Owner,
+        worker: Worker,
+        folder: &str,
+        folders: bool,
+        list: bool,
+    ) -> Self {
         let mut b = Self {
+            owner,
+            cached: Vec::new(),
+            startup: None,
             worker,
             folders: Vec::new(),
             folder: folder.into(),
@@ -409,7 +478,10 @@ impl Mailbox {
             uid_validity: 0,
             drafts_uid_validity: None,
             marks: Marking::default(),
-            count: PAGE,
+            page_serial: 0,
+            older_pending: None,
+            older_more: false,
+            older_failed: false,
             cursor: ListCursor::default(),
             follow_selection: true,
             loading: false,
@@ -421,20 +493,38 @@ impl Mailbox {
             search_input: None,
             threaded: false,
             last_bg_refresh: Instant::now(),
-            seen_uids: HashSet::new(),
+            inbox: Inbox::default(),
+            sync: Default::default(),
         };
         if folders {
             b.worker.send(Request::Folders);
         }
         if list {
+            b.startup = b.worker.local().map(|local| {
+                local.client.request(
+                    &b.owner,
+                    robotou_mail::offline::Action::Page(robotou_mail::offline::Query {
+                        scope: robotou_mail::offline::Scope::Folder(b.folder.clone()),
+                        ..Default::default()
+                    }),
+                )
+            });
             b.refresh();
         }
         b
     }
 
     /// The thread a pane of `part` needs for `account`: the panel lists no messages.
-    fn for_part(part: Part, account: Account) -> Self {
-        Self::open_on(account, "INBOX", true, part == Part::Whole)
+    fn for_part(
+        part: Part,
+        account: Account,
+        vault: &Vault,
+        ring: &Arc<Keyring>,
+        generation: u64,
+    ) -> Self {
+        let owner = robotou_mail::offline::Owner::from(&account);
+        let worker = Worker::shared(account, vault.path(), ring, generation, true);
+        Self::open_worker(owner, worker, "INBOX", true, part == Part::Whole)
     }
 
     /// Shows `folder`, from its newest messages.
@@ -444,7 +534,7 @@ impl Mailbox {
         self.total = 0;
         self.uid_validity = 0;
         self.marks.clear();
-        self.count = PAGE;
+        self.older_more = false;
         self.cursor = ListCursor::default();
         self.follow_selection = true;
         self.search_filter = SearchFilter::default();
@@ -452,15 +542,66 @@ impl Mailbox {
         self.search_truncated = false;
         self.search_approximate = false;
         self.search_input = None;
-        self.seen_uids.clear();
         self.refresh();
     }
 
+    fn older(&mut self, manual: bool) {
+        if self.loading
+            || self.search_active
+            || self.search_input.is_some()
+            || self.older_pending.is_some()
+            || !self.older_more
+            || self.uid_validity == 0
+            || (!manual && self.older_failed)
+        {
+            return;
+        }
+        let position = if self.follow_selection {
+            self.cursor.selected
+        } else {
+            self.cursor.top.saturating_add(self.cursor.page)
+        };
+        if !manual && position.saturating_add(self.cursor.page.max(1)) < self.row_count() {
+            return;
+        }
+        let Some(before) = self.messages.last().map(|m| m.uid) else {
+            return;
+        };
+        let Some(id) = self.page_serial.checked_add(1) else {
+            return;
+        };
+        self.page_serial = id;
+        self.older_failed = false;
+        if self.worker.send(Request::Older {
+            folder: self.folder.clone(),
+            epoch: self.uid_validity,
+            before,
+            id,
+        }) {
+            self.older_pending = Some(id);
+        } else {
+            self.older_failed = true;
+        }
+    }
+
+    fn index_of(&self, uid: u32) -> Option<usize> {
+        if self.threaded {
+            robotou_mail::group_threads(&self.messages)
+                .iter()
+                .position(|thread| thread.messages.iter().any(|m| m.uid == uid))
+        } else {
+            self.messages.iter().position(|m| m.uid == uid)
+        }
+    }
+
     fn refresh(&mut self) {
+        self.cached.clear();
+        self.older_pending = None;
+        self.older_failed = false;
         self.loading = true;
         self.worker.send(Request::List {
             folder: self.folder.clone(),
-            count: self.count,
+            count: PAGE,
         });
     }
 
@@ -476,6 +617,24 @@ impl Mailbox {
             .as_deref()
             .is_some_and(|d| d.eq_ignore_ascii_case(folder))
             || folder.eq_ignore_ascii_case("Drafts")
+    }
+
+    fn count_suffix(&self, folder: &str) -> String {
+        self.sync
+            .folder(folder)
+            .and_then(|c| c.unread)
+            .filter(|n| *n > 0)
+            .map_or_else(String::new, |n| format!(" ({n})"))
+    }
+
+    fn sync_label(&self) -> &'static str {
+        use robotou_mail::sync::Mode;
+        match self.sync.mode {
+            Mode::Manual => "",
+            Mode::Idle => "IDLE",
+            Mode::Polling => tr("Scheduled checks"),
+            Mode::Reconnecting => tr("Reconnecting to Inbox…"),
+        }
     }
 
     fn shown_folder(&self) -> String {
@@ -504,6 +663,8 @@ impl Mailbox {
     }
 
     fn run_search(&mut self) {
+        self.older_pending = None;
+        self.older_more = false;
         self.loading = true;
         self.search_active = !self.search_filter.is_empty();
         self.search_truncated = false;
@@ -549,7 +710,7 @@ struct Reading {
     uid: u32,
     raw: Vec<u8>,
     message: Box<Message>,
-    /// It has an HTML version, for the browser.
+    /// The message has an HTML body for local preview.
     has_page: bool,
     scroll: usize,
     layout: ReadingLayout,
@@ -559,6 +720,11 @@ struct Reading {
 
 #[derive(Default)]
 struct ReadingLayout {
+    inline: body::Body,
+    extra_headers: Option<(bool, bool)>,
+    category: Option<String>,
+    category_hit: Option<Rect>,
+    invitation: Option<String>,
     /// The content width these rows were wrapped for.
     width: u16,
     headers: Vec<Line<'static>>,
@@ -580,12 +746,15 @@ struct Compose {
     /// Existing attachments preserved in memory when editing a saved draft.
     inline_attachments: Vec<robotou_mail::AttachmentData>,
     sending: bool,
+    ticket: Option<robotou_mail::outbox::Receipt>,
+    countdown: Option<(u64, robotou_mail::outbox::Phase)>,
     saving_draft: bool,
     /// The message answered: In-Reply-To and References.
     in_reply_to: Option<String>,
     references: Vec<String>,
     /// The message read before, to go back to.
     back: Option<Box<Reading>>,
+    local: recovery::Checkpoint,
     draft_uid: Option<(u32, u32)>,
     /// First rendered composer row, independent of the list and Agent scroll positions.
     scroll: usize,
@@ -682,6 +851,7 @@ struct PendingTuiMutation {
 }
 
 struct Open {
+    offer_calendar: bool,
     vault: Vault,
     boxes: Vec<Mailbox>,
     current: usize,
@@ -713,6 +883,7 @@ struct WholeLayout {
     /// Rendered row of the first folder inside `selector_inner`.
     selector_first: usize,
     agent: Rect,
+    tabs: Vec<(Rect, MailRegion)>,
     list_hits: Vec<(Rect, usize)>,
 }
 
@@ -736,6 +907,14 @@ enum State {
 /// The mail panel or the mail tab.
 pub struct MailPane {
     managed_refresh: bool,
+    live_refresh: bool,
+    arrivals: usize,
+    desktop: desktop::Desktop,
+    quiet: Option<(Field, bool)>,
+    outgoing: Option<outgoing::Tools>,
+    scheduler: robotou_mail::scheduler::Scheduler,
+    contact_view: Option<Box<contacts::Directory>>,
+    offline: offline::Local,
     part: Part,
     /// Where the tab goes once the vault is open.
     go: Option<Go>,
@@ -763,19 +942,7 @@ pub struct MailPane {
     open_url: fn(&str) -> bool,
     /// The token endpoints of sign-ins (replaced in tests).
     endpoints: fn(Provider) -> oauth::Endpoints,
-    /// Loopback Web Mail server, kept alive while the vault remains unlocked.
-    web_server: Option<crate::web::MailWebServer>,
-    /// Suspended Web Agent approval retained until replacement server startup succeeds.
-    parked_web_agent: Option<crate::agent::MailAgentSession>,
-    #[cfg(test)]
-    fail_web_start: bool,
-    #[cfg(test)]
-    web_backend_drop_probe: Option<Arc<std::sync::atomic::AtomicBool>>,
-    #[cfg(test)]
-    before_web_restore: fn(&Arc<Keyring>),
-    /// GUI detector and browser launcher hooks, replaced by tests so they never spawn programs.
-    detect_gui: fn() -> bool,
-    launch_web: fn(&str) -> crate::web::LaunchMode,
+    export: Option<export::Export>,
     /// Channel receiving OAuth2-refreshed account snapshots from `WorkerMailBackend` instances.
     renewed_tx: std::sync::mpsc::Sender<Account>,
     renewed_rx: Receiver<Account>,
@@ -783,6 +950,7 @@ pub struct MailPane {
     region: MailRegion,
     /// Exact rectangles measured during the last Whole render, used for mouse routing.
     whole_layout: WholeLayout,
+    setup: setup::Setup,
     account_radios: Vec<(Rect, usize, usize)>,
     /// Non-sensitive Agent mutation outcomes retained when private open state is discarded.
     agent_outcomes: crate::agent::MutationOutcomeTracker,
@@ -792,6 +960,7 @@ pub struct MailPane {
 
 impl Drop for MailPane {
     fn drop(&mut self) {
+        self.checkpoint(true);
         self.drain_renewed_accounts();
     }
 }
@@ -915,6 +1084,14 @@ impl MailPane {
         let (renewed_tx, renewed_rx) = channel();
         let mut pane = Self {
             managed_refresh: false,
+            live_refresh: false,
+            arrivals: 0,
+            desktop: desktop::Desktop::default(),
+            quiet: None,
+            outgoing: None,
+            scheduler: Default::default(),
+            contact_view: None,
+            offline: offline::Local::default(),
             part: Part::Whole,
             go: None,
             asks: Vec::new(),
@@ -934,28 +1111,12 @@ impl MailPane {
             sibling_generation: None,
             open_url: open_in_system_browser,
             endpoints: Provider::endpoints,
-            web_server: None,
-            parked_web_agent: None,
-            #[cfg(test)]
-            fail_web_start: false,
-            #[cfg(test)]
-            web_backend_drop_probe: None,
-            #[cfg(test)]
-            before_web_restore: |_| {},
-            detect_gui: if cfg!(test) {
-                || false
-            } else {
-                crate::web::detect_gui_available
-            },
-            launch_web: if cfg!(test) {
-                |_| crate::web::LaunchMode::Unavailable("disabled in tests".into())
-            } else {
-                crate::web::launch_mail_window
-            },
+            export: None,
             renewed_tx,
             renewed_rx,
             region: MailRegion::List,
             whole_layout: WholeLayout::default(),
+            setup: setup::Setup::default(),
             account_radios: Vec::new(),
             agent_outcomes: crate::agent::MutationOutcomeTracker::default(),
             parked_agent: None,
@@ -1080,6 +1241,35 @@ impl MailPane {
 
     /// Shows what was asked for, now or once the vault is open. A message being written stays.
     fn go(&mut self, go: Go) {
+        let go = if go == Go::New {
+            // Reopening a draft must not replace even an empty reply, dismiss a
+            // confirmation, or interrupt another form.
+            if let State::Open(open) = &self.state {
+                if open.confirm.is_some()
+                    || open.agent.focused
+                    || open.agent.session.pending_action().is_some()
+                {
+                    return;
+                }
+                if matches!(open.view, View::Compose(_)) {
+                    self.region = MailRegion::Content;
+                    return;
+                }
+                if !matches!(open.view, View::List | View::Read(_))
+                    || self.takes_text()
+                    || open.boxes.iter().any(|b| b.search_input.is_some())
+                {
+                    return;
+                }
+            }
+            match self.place() {
+                Some((account, _)) => Go::Compose { account },
+                None if matches!(self.state, State::Open(_)) => Go::AddAccount,
+                None => Go::New,
+            }
+        } else {
+            go
+        };
         if self.busy() {
             self.warn(t!(
                 "finish this first, or leave it with Esc: the mail tab shows one thing at a time"
@@ -1145,28 +1335,32 @@ impl MailPane {
                 self.say(t!("opening…"));
             }
             Go::Compose { .. } => self.compose(index, Draft::default(), None),
-            Go::AddAccount => {}
+            Go::AddAccount | Go::New => {}
         }
     }
 
-    /// Shows the message being read in the system's browser.
-    fn show_page(&mut self, pictures: bool) {
+    fn current_reading(&self) -> Option<&Reading> {
         let State::Open(open) = &self.state else {
+            return None;
+        };
+        let View::Read(reading) = &open.view else {
+            return None;
+        };
+        Some(reading)
+    }
+
+    /// Both historical page shortcuts open a local tab. Headless sessions
+    /// keep the active reader and never start a URL handler or HTTP server.
+    fn request_page(&mut self) {
+        let Some(r) = self.current_reading() else {
             return;
         };
-        let View::Read(r) = &open.view else { return };
-        let Some(html) = robotou_mail::page::html(&r.raw) else {
-            self.warn(t!("this message is text only: all of it is shown here"));
-            return;
-        };
-        match robotou_mail::page::serve(&html, pictures) {
-            Ok(url) if (self.open_url)(&url) => self.say(if pictures {
-                t!("opened in the browser with pictures from the network; O hides them")
-            } else {
-                t!("opened in the browser without pictures from the network; o loads them too")
-            }),
-            Ok(_) => self.warn(t!("no browser could be started here")),
-            Err(e) => self.warn(t!("cannot show the page: {e}", e)),
+        if !r.has_page {
+            self.say(t!("this message is text only: all of it is shown here"));
+        } else if robotou_core::graphics::cell_size().is_none() {
+            self.say(t!("Rich preview is available in the GUI window."));
+        } else if self.pane_actions_available() {
+            self.ask("file.preview_rich", Vec::new());
         }
     }
 
@@ -1174,9 +1368,7 @@ impl MailPane {
         self.asks.push((command.to_string(), args));
     }
 
-    /// W belongs to fields, searches and the Agent while typing. Only the
-    /// unlocked account tree, message list and reader offer the Web action.
-    fn web_action_available(&self) -> bool {
+    fn pane_actions_available(&self) -> bool {
         let State::Open(open) = &self.state else {
             return false;
         };
@@ -1190,107 +1382,6 @@ impl MailPane {
                 .get(open.current)
                 .is_some_and(|b| b.search_input.is_none())
             && self.keyring.is_generation_unlocked(self.seen)
-    }
-
-    /// Starts or reuses Web Mail for the unlocked vault. Returns false when the TUI must remain
-    /// open (locked vault, headless session, or browser launch failure).
-    fn open_web_mail(&mut self) -> bool {
-        if !matches!(self.state, State::Open(_)) {
-            return false;
-        }
-        if !(self.detect_gui)() {
-            self.warn(t!(
-                "Web Mail unavailable: {reason}; using the terminal view",
-                reason = "no GUI display detected"
-            ));
-            return false;
-        }
-        let reuse = self
-            .web_server
-            .as_ref()
-            .is_some_and(|server| server.is_running() && !server.is_locked());
-        if !reuse {
-            if let Some(mut old) = self.web_server.take() {
-                if let Some(agent) = old.take_suspended_agent() {
-                    self.parked_web_agent = Some(agent);
-                }
-                old.shutdown();
-            }
-            let State::Open(open) = &self.state else {
-                return false;
-            };
-            let accounts = open.vault.accounts.clone();
-            let active = open
-                .vault
-                .accounts
-                .get(open.current)
-                .map(|account| account.address.clone());
-            let on_renewed = self.account_renewed_callback();
-            let worker_backend = crate::agent::WorkerMailBackend::new(accounts, active)
-                .with_generation(Arc::clone(&self.keyring), self.seen)
-                .with_on_account_renewed(on_renewed);
-            #[cfg(test)]
-            let worker_backend = match &self.web_backend_drop_probe {
-                Some(probe) => worker_backend.with_drop_probe(Arc::clone(probe)),
-                None => worker_backend,
-            };
-            let backend: Arc<Mutex<dyn crate::agent::MailBackend>> =
-                Arc::new(Mutex::new(worker_backend));
-            #[cfg(test)]
-            (self.before_web_restore)(&self.keyring);
-            if !self.keyring.is_generation_unlocked(self.seen) {
-                self.follow_keyring();
-                return false;
-            }
-            let agent = if let Some(mut pending) = self.parked_web_agent.take() {
-                pending.resume_pending_after_unlock(
-                    Arc::clone(&backend),
-                    Arc::clone(&self.keyring),
-                    self.seen,
-                );
-                Some(pending)
-            } else {
-                crate::agent::MailAgentConfig::from_user_config()
-                    .ok()
-                    .map(|config| crate::agent::MailAgentSession::new(config, Arc::clone(&backend)))
-            };
-            #[cfg(test)]
-            if self.fail_web_start {
-                crate::web::MailWebServer::fail_next_recovering_start();
-            }
-            match crate::web::MailWebServer::start_shared_recovering_agent(
-                backend,
-                agent,
-                Arc::clone(&self.keyring),
-                self.seen,
-            ) {
-                Ok(server) => self.web_server = Some(server),
-                Err(error) => {
-                    let (error, agent) = *error;
-                    if let Some(mut session) = agent {
-                        if session.suspend_pending_for_lock() {
-                            self.parked_web_agent = Some(session);
-                        }
-                    }
-                    self.warn(t!("could not start Web Mail: {error}", error));
-                    return false;
-                }
-            }
-        }
-        let url = self.web_server.as_ref().expect("started above").app_url();
-        match (self.launch_web)(&url) {
-            crate::web::LaunchMode::AppWindow(_) | crate::web::LaunchMode::SystemBrowser(_) => {
-                self.say(t!("Mail opened in web window"));
-                true
-            }
-            crate::web::LaunchMode::Unavailable(reason) => {
-                self.warn(t!(
-                    "Web Mail unavailable: {reason}; using the terminal view",
-                    reason
-                ));
-                false
-            }
-        }
     }
 
     /// Shares the passphrase through `keyring` with the vault at `sibling`.
@@ -1355,6 +1446,13 @@ impl MailPane {
     }
 
     fn lock_here(&mut self) {
+        self.scheduler = Default::default();
+        self.desktop.enable(false);
+        self.arrivals = 0;
+        self.contact_view = None;
+        self.quiet = None;
+        self.outgoing = None;
+        self.offline = offline::Local::default();
         self.drain_renewed_accounts();
         let outcomes = self.agent_outcomes.clone();
         let keyring = Arc::clone(&self.keyring);
@@ -1371,6 +1469,13 @@ impl MailPane {
                 }
             }
             for pending in &open.pending_mutations {
+                // Durable sends already have a sealed record. In particular,
+                // an interrupted undo window has never reached SMTP.
+                if pending.action_kind == "send message"
+                    && matches!(&open.view,View::Compose(c) if c.account==pending.account_index && c.ticket.is_some())
+                {
+                    continue;
+                }
                 outcomes.retain_external(
                     pending.action_kind.clone(),
                     pending.account.clone(),
@@ -1380,6 +1485,7 @@ impl MailPane {
             if open.agent.session.pending_action().is_some() {
                 let replacement = MailAgentPanel::new_bound(
                     Vec::new(),
+                    open.vault.path(),
                     Some(on_renewed),
                     keyring,
                     generation,
@@ -1400,7 +1506,7 @@ impl MailPane {
                     if matches!(
                         &open.view,
                         View::Compose(compose)
-                            if Self::compose_dirty(compose)
+                            if Self::compose_dirty(compose) && !compose.checkpoint_current()
                     )
             );
             // Unlocked again, the tab is where it was.
@@ -1416,19 +1522,12 @@ impl MailPane {
                 self.say(t!("locked"));
             }
         }
-        if let Some(mut session) = self.parked_web_agent.take() {
-            if session.suspend_pending_for_lock() {
-                self.parked_web_agent = Some(session);
-            }
-        }
-        if let Some(server) = &self.web_server {
-            server.lock_session();
-        }
     }
 
     /// Locked on the user's word (`L`, the lock command): the remembered passphrase does not
     /// open it again in this run.
     fn lock_on_purpose(&mut self) {
+        self.checkpoint(true);
         self.seen = self.keyring.hold();
         self.lock_here();
     }
@@ -1450,7 +1549,16 @@ impl MailPane {
             Some(u) if matches!(self.state, State::Locked(_) | State::Create { .. }) => {
                 self.open_by_key(u)
             }
-            Some(_) => return false,
+            Some(_) => {
+                // Discard UI and pending alerts tied to the previous unlock.
+                self.quiet = None;
+                self.outgoing = None;
+                self.arrivals = 0;
+                self.desktop.enable(false);
+                self.contact_view = None;
+                self.offline = offline::Local::default();
+                return false;
+            }
         }
         true
     }
@@ -1504,7 +1612,7 @@ impl MailPane {
 
     /// Makes `change` to the vault as it is on disk, read again first: another mail pane may
     /// have saved since this one opened it.
-    fn persist(&mut self, change: Change) {
+    fn persist(&mut self, change: Change) -> bool {
         let unlocked = self.keyring.get().0;
         let path = self.path.clone();
         let part = self.part;
@@ -1514,7 +1622,9 @@ impl MailPane {
             self.seen,
             self.agent_outcomes.clone(),
         );
-        let Some(open) = self.open_mut() else { return };
+        let Some(open) = self.open_mut() else {
+            return false;
+        };
         let apply = |accounts: &mut Vec<Account>| match &change {
             Change::Put(a) => match accounts
                 .iter()
@@ -1558,8 +1668,12 @@ impl MailPane {
                 if !holds {
                     self.saves_seen = saves;
                 }
+                true
             }
-            Err(e) => self.warn(t!("not saved: {e}", e)),
+            Err(e) => {
+                self.warn(t!("not saved: {e}", e));
+                false
+            }
         }
     }
 
@@ -1599,6 +1713,12 @@ impl MailPane {
 
     /// Whether a field is being typed: pasted text goes there.
     fn takes_text(&self) -> bool {
+        if self.outgoing.is_some() || self.quiet.is_some() {
+            return true;
+        }
+        if let Some(v) = &self.contact_view {
+            return v.editing();
+        }
         match &self.state {
             State::Locked(_) | State::Create { .. } => true,
             State::Open(open) if open.agent.visible && open.agent.focused => {
@@ -1614,6 +1734,22 @@ impl MailPane {
     }
 
     fn paste(&mut self, text: &str) {
+        if let Some(v) = &mut self.outgoing {
+            v.paste(text);
+            return;
+        }
+        if let Some((field, _)) = &mut self.quiet {
+            field.paste(text);
+            return;
+        }
+        if let Some(v) = &mut self.contact_view {
+            v.paste(text);
+            return;
+        }
+        if let Some(v) = &mut self.offline.view {
+            v.paste(text);
+            return;
+        }
         match &mut self.state {
             State::Locked(f) => f.paste(text),
             State::Create { first, again } => again.as_mut().unwrap_or(first).paste(text),
@@ -1622,6 +1758,7 @@ impl MailPane {
             }
             State::Open(open) => match &mut open.view {
                 View::Compose(c) if !c.sending => {
+                    Self::compose_contacts(c, &open.boxes);
                     c.form.paste(text);
                     c.follow_caret = true;
                 }
@@ -1648,7 +1785,7 @@ impl MailPane {
                 FormField::text(NAME, Field::line("")),
                 FormField::choice(SIGN_IN, vec![BY_PASSWORD, MICROSOFT], 0),
                 FormField::text(PASSWORD, Field::secret()),
-                FormField::text(CLIENT_ID, Field::line("")),
+                FormField::text(CLIENT_ID, Field::line(oauth::THUNDERBIRD_MICROSOFT)),
                 FormField::text(LOGIN, Field::line("")),
                 FormField::text(IMAP_HOST, Field::line("")),
                 FormField::text(IMAP_PORT, Field::line("993")),
@@ -1725,17 +1862,17 @@ impl MailPane {
     }
 
     /// The servers of the form, or what is wrong with them.
-    fn form_servers(form: &Form) -> Result<(Server, Server), String> {
-        let server = |host: &str, port: &str, security: &str, what: &str| {
-            let host = form.get(host).trim();
+    fn form_servers(form: &Form) -> Result<(Server, Server), (&'static str, String)> {
+        let server = |host_label: &'static str, port: &'static str, security: &str, what: &str| {
+            let host = form.get(host_label).trim();
             if host.is_empty() {
-                return Err(t!("fill in the {what} server", what));
+                return Err((host_label, t!("fill in the {what} server", what)));
             }
             let port: u16 = form
                 .get(port)
                 .trim()
                 .parse()
-                .map_err(|_| t!("the {what} port is not a number", what))?;
+                .map_err(|_| (port, t!("the {what} port is not a number", what)))?;
             Ok(Server::new(host, port, security_of(form.get(security))))
         };
         Ok((
@@ -1744,10 +1881,10 @@ impl MailPane {
         ))
     }
 
-    fn form_account(form: &Form, auth: Auth) -> Result<Account, String> {
+    fn form_account(form: &Form, auth: Auth) -> Result<Account, (&'static str, String)> {
         let address = form.get(ADDRESS).trim().to_string();
         if !address.contains('@') {
-            return Err(t!("fill in the address"));
+            return Err((ADDRESS, t!("fill in the address")));
         }
         let (imap, smtp) = Self::form_servers(form)?;
         let login = match form.get(LOGIN).trim() {
@@ -1768,19 +1905,33 @@ impl MailPane {
     fn submit_account(&mut self, form: Box<Form>) {
         let mut form = form;
         Self::fill_from_address(&mut form);
-        let back = |pane: &mut Self, form: Box<Form>, problem: String| {
+        let back = |pane: &mut Self, mut form: Box<Form>, (label, problem): (&str, String)| {
+            if let Some(i) = form
+                .fields
+                .iter()
+                .position(|f| f.label == label && !f.hidden)
+            {
+                form.focus = i;
+            }
             pane.warn(problem);
             if let Some(open) = pane.open_mut() {
                 open.view = View::AddAccount(form);
             }
         };
         if account::is_gmail_address(form.get(ADDRESS)) {
-            return back(self, form, t!("Adding Gmail accounts is not supported."));
+            return back(
+                self,
+                form,
+                (ADDRESS, t!("Adding Gmail accounts is not supported.")),
+            );
+        }
+        if !form.get(ADDRESS).trim().contains('@') {
+            return back(self, form, (ADDRESS, t!("fill in the address")));
         }
         if form.get(SIGN_IN) != MICROSOFT {
             let password = form.get(PASSWORD).to_string();
             if password.is_empty() {
-                return back(self, form, t!("fill in the password"));
+                return back(self, form, (PASSWORD, t!("fill in the password")));
             }
             let auth = Auth::Password {
                 password: Zeroizing::new(password),
@@ -1813,7 +1964,7 @@ impl MailPane {
         };
         let sign_in = match SignIn::start(client, &login) {
             Ok(s) => s,
-            Err(e) => return back(self, form, e.to_string()),
+            Err(e) => return back(self, form, (SIGN_IN, e.to_string())),
         };
         let url = sign_in.url().to_string();
         let (tx, rx) = channel();
@@ -1869,11 +2020,17 @@ impl MailPane {
         };
         match Self::form_account(&form, auth) {
             Ok(account) => self.add_account(account),
-            Err(problem) => self.warn(problem),
+            Err((_, problem)) => self.warn(problem),
         }
     }
 
     fn add_account(&mut self, account: Account) {
+        if matches!(&self.state, State::Open(o) if o.vault.accounts.iter().any(|a|
+            a.address.eq_ignore_ascii_case(&account.address)
+                && robotou_mail::offline::Owner::from(a) != robotou_mail::offline::Owner::from(&account)))
+        {
+            self.forget_cached(&account);
+        }
         let on_renewed = self.account_renewed_callback();
         let keyring = Arc::clone(&self.keyring);
         let generation = self.seen;
@@ -1888,24 +2045,45 @@ impl MailPane {
         {
             // The same address again: its settings are replaced.
             open.vault.accounts[i] = account.clone();
-            open.boxes[i] = Mailbox::for_part(Part::Whole, account.clone());
+            open.boxes[i] = Mailbox::for_part(
+                Part::Whole,
+                account.clone(),
+                &open.vault,
+                &keyring,
+                generation,
+            );
             open.current = i;
         } else {
             open.vault.accounts.push(account.clone());
-            open.boxes
-                .push(Mailbox::for_part(Part::Whole, account.clone()));
+            open.boxes.push(Mailbox::for_part(
+                Part::Whole,
+                account.clone(),
+                &open.vault,
+                &keyring,
+                generation,
+            ));
             open.current = open.boxes.len() - 1;
         }
         open.view = View::List;
         open.agent = MailAgentPanel::new_bound(
             open.vault.accounts.clone(),
+            open.vault.path(),
             Some(on_renewed),
             keyring,
             generation,
             outcomes,
         );
-        self.persist(Change::Put(Box::new(account)));
-        if !matches!(&self.message, Some((_, true))) {
+        let microsoft = matches!(
+            account.auth,
+            Auth::OAuth2 {
+                provider: Provider::Microsoft,
+                ..
+            }
+        );
+        if self.persist(Change::Put(Box::new(account))) {
+            if let Some(open) = self.open_mut() {
+                open.offer_calendar = microsoft;
+            }
             self.say(t!("added {address}; connecting…", address));
         }
     }
@@ -1987,10 +2165,13 @@ impl MailPane {
                 attachments: draft.attachments,
                 inline_attachments: draft.inline_attachments,
                 sending: false,
+                ticket: None,
+                countdown: None,
                 saving_draft: false,
                 in_reply_to: draft.in_reply_to,
                 references: draft.references,
                 back,
+                local: Default::default(),
                 draft_uid: None,
                 scroll: 0,
                 follow_caret: true,
@@ -2015,6 +2196,7 @@ impl MailPane {
     }
 
     fn save_draft(&mut self) {
+        self.checkpoint(true);
         let Some(open) = self.open_mut() else { return };
         let View::Compose(compose) = &mut open.view else {
             return;
@@ -2029,6 +2211,7 @@ impl MailPane {
         let Some(mailbox) = open.boxes.get(account) else {
             return;
         };
+        compose.local.saving = Some(compose.fingerprint());
         compose.saving_draft = true;
         open.pending_draft_saves.push_back((account, compose_id));
         let drafts_folder = mailbox
@@ -2045,6 +2228,10 @@ impl MailPane {
     }
 
     fn send(&mut self) {
+        self.send_mode(false);
+    }
+    fn send_mode(&mut self, now: bool) {
+        self.checkpoint(true);
         let Some(open) = self.open_mut() else { return };
         let View::Compose(c) = &mut open.view else {
             return;
@@ -2059,15 +2246,21 @@ impl MailPane {
             return;
         }
         let account = c.account;
-        c.sending = true;
+        if c.saving_draft {
+            return;
+        }
         let Some(b) = open.boxes.get(account) else {
             return;
         };
         let sent = b.folder_with(Role::Sent);
-        if b.worker.send(Request::Send { draft, sent }) {
-            Self::track_mutation(open, account, "send message");
-        }
-        self.say(t!("sending…"));
+        let Some(ticket) = b.worker.submit(&draft, sent, now.then_some(0), None) else {
+            self.warn(t!("Not queued. Check storage, addresses and attachments."));
+            return;
+        };
+        c.ticket = Some(ticket);
+        c.sending = true;
+        Self::track_mutation(open, account, "send message");
+        self.message = None;
     }
 
     fn delete_selected(
@@ -2188,7 +2381,7 @@ impl MailPane {
         self.say(t!("deleting…"));
     }
 
-    fn start_move_group(&mut self, group: MessageGroup, to: String) {
+    fn start_move_group(&mut self, group: MessageGroup, to: String, spam: Option<bool>) {
         if group
             .boxes
             .iter()
@@ -2218,6 +2411,7 @@ impl MailPane {
             let uid_validity = keys[0].uid_validity;
             let uids = keys.iter().map(|key| key.uid).collect();
             if b.worker.send(Request::Move {
+                junk: spam.map(robotou_mail::junk::Classification::new),
                 batch,
                 folder,
                 uid_validity,
@@ -2386,7 +2580,13 @@ impl MailPane {
     // ---- keys ----
 
     fn confirm_key(&mut self, confirm: Confirm, key: &KeyEvent) {
-        let yes = key.code == KeyCode::Char('y');
+        let yes = key.code == KeyCode::Char('y')
+            || (matches!(
+                confirm,
+                Confirm::DeleteMessage { .. } | Confirm::DeleteMessages(_)
+            ) && key.code == KeyCode::Delete
+                && key.modifiers.is_empty()
+                && key.kind == KeyEventKind::Press);
         match confirm {
             Confirm::DeleteMessage {
                 account,
@@ -2404,7 +2604,7 @@ impl MailPane {
                 }
             }
             Confirm::DeleteMessages(group) if yes => self.start_delete_group(group),
-            Confirm::MoveMessages { to, group } if yes => self.start_move_group(group, to),
+            Confirm::MoveMessages { to, group } if yes => self.start_move_group(group, to, None),
             Confirm::RemoveAccount(address) if yes => {
                 let removed = self.open_mut().and_then(|open| {
                     let i = open
@@ -2418,6 +2618,7 @@ impl MailPane {
                     Some(gone)
                 });
                 if let Some(gone) = removed {
+                    self.forget_cached(&gone);
                     self.persist(Change::Remove(gone.address.clone()));
                     self.say(t!("removed {address}", address = gone.address));
                 } else {
@@ -2474,6 +2675,16 @@ impl MailPane {
             }
             Confirm::Discard if yes => {
                 let Some(open) = self.open_mut() else { return };
+                if let View::Compose(c) = &mut open.view {
+                    if open
+                        .boxes
+                        .get(c.account)
+                        .is_some_and(|b| !c.finish_local(&b.worker))
+                    {
+                        self.warn(t!("Local draft unavailable or changed. Reopen the list."));
+                        return;
+                    }
+                }
                 if let View::Compose(c) = std::mem::replace(&mut open.view, View::List) {
                     if let Some(r) = c.back {
                         open.view = View::Read(r);
@@ -2491,7 +2702,11 @@ impl MailPane {
         };
         if open.boxes.is_empty() {
             return match key.code {
-                KeyCode::Char('A') | KeyCode::Char('a') | KeyCode::Enter => {
+                KeyCode::Char('B') => {
+                    self.show_tools(false);
+                    Handled::Yes
+                }
+                KeyCode::Char('A') | KeyCode::Enter => {
                     open.view = View::AddAccount(Box::new(Self::account_form()));
                     Handled::Yes
                 }
@@ -2552,22 +2767,30 @@ impl MailPane {
                 let ordered = b.shown_keys();
                 b.marks.anchored_range(&ordered, &from, &to);
             }
+            if key.code == KeyCode::Down {
+                b.older(false);
+            }
             return Handled::Yes;
         }
         if open.boxes[current].cursor.handle_key(key, count) {
             open.boxes[current].follow_selection = true;
+            if matches!(key.code, KeyCode::End | KeyCode::PageDown | KeyCode::Down) {
+                open.boxes[current].older(false);
+            }
             return Handled::Yes;
         }
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        let find = robotou_core::keymap::control(key, 'f');
+        if !find
+            && key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
             return Handled::No;
         }
         if compose_dirty
             && matches!(
                 key.code,
-                KeyCode::Enter | KeyCode::Char('r' | 'R' | 'f' | 'c' | 'F' | 'A' | 'X' | 'm')
+                KeyCode::Enter | KeyCode::Char('r' | 'R' | 'f' | 'n' | 'F' | 'A' | 'X' | 'm')
             )
         {
             self.warn(t!(
@@ -2576,7 +2799,21 @@ impl MailPane {
             return Handled::Yes;
         }
         match key.code {
-            KeyCode::Char('/') => {
+            KeyCode::Char('K') => self.show_contacts(),
+            KeyCode::Char('U') => self.show_recovery(),
+            KeyCode::Char('O') => self.show_offline(),
+            KeyCode::Char('J' | 'H') => {
+                if compose_dirty {
+                    self.warn(t!(
+                        "Save or discard the current draft before leaving the composer."
+                    ));
+                } else if let Some(group) = Self::message_group(open) {
+                    self.classify_group(group, key.code == KeyCode::Char('J'));
+                }
+            }
+            KeyCode::Char('B') => self.show_tools(false),
+            KeyCode::Char('N') => self.quiet_hours(),
+            _ if find => {
                 let query = open.boxes[current].search_filter.query.clone();
                 open.boxes[current].search_input = Some(query);
             }
@@ -2602,10 +2839,11 @@ impl MailPane {
                 b.cursor = ListCursor::default();
             }
             KeyCode::Enter => self.open_selected(Then::Read),
+            KeyCode::Char('C') => self.open_selected(Then::Categories),
             KeyCode::Char('r') => self.open_selected(Then::Reply),
             KeyCode::Char('R') => self.open_selected(Then::ReplyAll),
             KeyCode::Char('f') => self.open_selected(Then::Forward),
-            KeyCode::Char('c') => self.compose(current, Draft::default(), None),
+            KeyCode::Char('n') => self.compose(current, Draft::default(), None),
             KeyCode::Char(' ') => {
                 let b = &mut open.boxes[current];
                 if let Some(uid) = b.selected().map(|m| m.uid) {
@@ -2614,7 +2852,7 @@ impl MailPane {
                 b.cursor.selected = (b.cursor.selected + 1).min(count.saturating_sub(1));
                 b.follow_selection = true;
             }
-            KeyCode::Char('d') => {
+            KeyCode::Delete => {
                 let group = Self::message_group(open);
                 if let Some(group) = group.filter(|group| group.marked) {
                     open.confirm = Some(Confirm::DeleteMessages(group));
@@ -2665,17 +2903,30 @@ impl MailPane {
                     b.marks.clear();
                 }
             }
+            KeyCode::Esc if matches!(open.view, View::Read(_)) => {
+                self.region = MailRegion::Content;
+            }
             KeyCode::Char('s') => self.toggle_flag("\\Flagged"),
-            KeyCode::Char('g') => {
+            KeyCode::F(5) => {
                 let b = &mut open.boxes[current];
                 b.worker.send(Request::Folders);
-                b.refresh();
+                if b.search_active {
+                    b.run_search();
+                } else {
+                    b.refresh();
+                }
             }
             KeyCode::Char('M') => {
                 let b = &mut open.boxes[current];
-                if b.count < b.total {
-                    b.count += PAGE;
-                    b.refresh();
+                if b.search_active {
+                    return Handled::Yes;
+                }
+                if b.older_more {
+                    if b.uid_validity == 0 {
+                        self.warn(t!("Cannot load history without a mailbox identity"));
+                    } else {
+                        b.older(true);
+                    }
                 } else {
                     self.say(t!("all messages are shown"));
                 }
@@ -2729,11 +2980,25 @@ impl MailPane {
             }
             return Handled::Yes;
         }
+        if (key.code == KeyCode::Char('h') && key.modifiers.is_empty() && reading.can_toggle_body())
+            || reading.layout.inline.scroll(key.code)
+        {
+            if key.code == KeyCode::Char('h') && key.kind == KeyEventKind::Press {
+                reading.layout.inline.toggle();
+            }
+            if let Some(open) = self.open_mut() {
+                open.view = View::Read(reading);
+            }
+            return Handled::Yes;
+        }
         let me = self
             .open_mut()
             .and_then(|o| o.vault.accounts.get(reading.account))
             .map(|a| a.address.clone())
             .unwrap_or_default();
+        if matches!(key.code, KeyCode::Char('r' | 'R' | 'f' | 'e')) {
+            reading.layout.inline.release();
+        }
         let account = reading.account;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
@@ -2749,6 +3014,47 @@ impl MailPane {
             KeyCode::PageUp => reading.scroll = reading.scroll.saturating_sub(20),
             KeyCode::PageDown | KeyCode::Char(' ') => reading.scroll += 20,
             KeyCode::Home => reading.scroll = 0,
+            KeyCode::End => {
+                reading.scroll = reading
+                    .layout
+                    .inline
+                    .text_last
+                    .unwrap_or(reading.layout.body.len())
+            }
+            KeyCode::Char('J' | 'H' | 'U' | 'I' | 'C') if !ctrl => {
+                let open = self.open_mut().unwrap();
+                let identity = robotou_mail::offline::Identity {
+                    folder: reading.folder.clone(),
+                    epoch: reading.uid_validity,
+                    uid: reading.uid,
+                };
+                let group = MessageGroup {
+                    marked: false,
+                    boxes: vec![(
+                        account,
+                        0,
+                        vec![MailKey {
+                            folder: reading.folder.clone(),
+                            uid_validity: reading.uid_validity,
+                            uid: reading.uid,
+                        }],
+                    )],
+                };
+                open.view = View::Read(reading);
+                if key.code == KeyCode::Char('C') {
+                    self.show_categories(account, identity);
+                } else if key.code == KeyCode::Char('I') {
+                    self.invitation_review(account, identity);
+                } else if key.code == KeyCode::Char('U') {
+                    self.unsubscribe_preview(account, identity);
+                } else {
+                    self.classify_group(group, key.code == KeyCode::Char('J'));
+                }
+                return Handled::Yes;
+            }
+            KeyCode::Char('P') if !ctrl => {
+                self.keep_offline(&reading);
+            }
             KeyCode::Char('r') if !ctrl => {
                 let draft = Draft::reply(&reading.message, &me, false);
                 self.compose(account, draft, Some(reading));
@@ -2817,7 +3123,7 @@ impl MailPane {
                     return Handled::Yes;
                 }
             }
-            KeyCode::Char('d') => {
+            KeyCode::Delete => {
                 if let Some(open) = self.open_mut() {
                     let account = open
                         .vault
@@ -2833,11 +3139,13 @@ impl MailPane {
                     });
                 }
             }
-            KeyCode::Char(c @ ('o' | 'O')) if !ctrl => {
+            KeyCode::Char('o' | 'O') if !ctrl => {
                 if let Some(open) = self.open_mut() {
                     open.view = View::Read(reading);
                 }
-                self.show_page(c == 'o');
+                if key.kind == KeyEventKind::Press {
+                    self.request_page();
+                }
                 return Handled::Yes;
             }
             KeyCode::Char('v') => {
@@ -2898,36 +3206,33 @@ impl MailPane {
         Handled::Yes
     }
 
-    fn contact_values(&self) -> Vec<String> {
-        let State::Open(open) = &self.state else {
-            return Vec::new();
-        };
-        let mut values: Vec<String> = open
-            .vault
-            .accounts
-            .iter()
-            .map(|account| account.address.clone())
-            .collect();
-        let reading = match &open.view {
-            View::Read(reading) => Some(reading.as_ref()),
-            View::Compose(compose) => compose.back.as_deref(),
-            _ => None,
-        };
-        if let Some(reading) = reading {
-            values.extend(
-                reading
-                    .message
-                    .from
-                    .iter()
-                    .chain(&reading.message.to)
-                    .chain(&reading.message.cc)
-                    .chain(&reading.message.reply_to)
-                    .map(message::Mailbox::shown),
-            );
+    fn compose_contacts(c: &mut Compose, boxes: &[Mailbox]) {
+        if let Some(book) = boxes.get(c.account).and_then(|b| b.worker.contacts()) {
+            let contacts = book.snapshot();
+            for label in [TO, CC, BCC] {
+                if let Some(FormField {
+                    value: fields::Value::Text(field),
+                    ..
+                }) = c.form.field_mut(label)
+                {
+                    field.set_contacts(contacts.clone());
+                }
+            }
+        } else if let Some(r) = c.back.as_ref().filter(|r| r.account == c.account) {
+            // Standalone workers have no vault. Keep reply context in memory.
+            let values: Vec<_> = r
+                .message
+                .from
+                .iter()
+                .chain(&r.message.to)
+                .chain(&r.message.cc)
+                .chain(&r.message.reply_to)
+                .map(message::Mailbox::shown)
+                .collect();
+            for label in [TO, CC, BCC] {
+                c.form.set_values(label, values.clone(), true);
+            }
         }
-        values.sort();
-        values.dedup();
-        values
     }
 
     fn account_defaults(form: &mut Form) {
@@ -2971,7 +3276,6 @@ impl MailPane {
         let panel = self.part == Part::Panel;
         let list_focused = self.region == MailRegion::List;
         let list_measured = self.whole_layout.list.width > 0;
-        let contacts = self.contact_values();
         let Some(open) = self.open_mut() else {
             return Handled::No;
         };
@@ -3054,6 +3358,12 @@ impl MailPane {
                         }
                         self.region = MailRegion::List;
                     }
+                    KeyCode::Char('J') => {
+                        if let Some(f) = b.folders.get(cursor.selected) {
+                            let name = f.name.clone();
+                            self.map_junk(current, name);
+                        }
+                    }
                     KeyCode::Char('n' | 'N') => {
                         let prefix = if key.code == KeyCode::Char('N') {
                             let Some(folder) = b.folders.get(cursor.selected) else {
@@ -3090,7 +3400,7 @@ impl MailPane {
                             }
                         }
                     }
-                    KeyCode::Char('x') => {
+                    KeyCode::Delete => {
                         if let Some(folder) = b.folders.get(cursor.selected) {
                             if folder.role == Some(Role::Inbox)
                                 || (folder.special_use
@@ -3162,9 +3472,7 @@ impl MailPane {
             }
             View::Read(reading) => self.read_key(reading, key),
             View::Compose(mut c) => {
-                for label in [TO, CC, BCC] {
-                    c.form.set_values(label, contacts.clone(), true);
-                }
+                Self::compose_contacts(&mut c, &open.boxes);
                 // With marked files, Enter and Esc go to the attachment handling below.
                 let marking = c
                     .form
@@ -3186,6 +3494,22 @@ impl MailPane {
                 } else if key.code == KeyCode::Esc && marking {
                     c.form.key(key);
                     open.view = View::Compose(c);
+                } else if c.sending && matches!(key.code, KeyCode::Char('z')) {
+                    open.view = View::Compose(c);
+                    self.undo_send();
+                } else if !c.sending
+                    && matches!(key.code, KeyCode::F(3) | KeyCode::F(7) | KeyCode::F(8))
+                {
+                    open.view = View::Compose(c);
+                    self.show_tools(key.code != KeyCode::F(3));
+                    if key.code == KeyCode::F(7) {
+                        if let Some(v) = &mut self.outgoing {
+                            v.when(None);
+                        }
+                    }
+                } else if key.code == KeyCode::F(4) {
+                    open.view = View::Compose(c);
+                    self.save_local();
                 } else if key.code == KeyCode::Char('s')
                     && key.modifiers.contains(KeyModifiers::CONTROL)
                 {
@@ -3258,6 +3582,12 @@ impl MailPane {
                 Handled::Yes
             }
             View::AddAccount(mut form) => {
+                let contacts: Vec<_> = open
+                    .vault
+                    .accounts
+                    .iter()
+                    .map(|a| a.address.clone())
+                    .collect();
                 form.set_values(ADDRESS, contacts.clone(), false);
                 let mut logins = contacts;
                 let address = form.get(ADDRESS).trim();
@@ -3275,6 +3605,7 @@ impl MailPane {
                     return Handled::Yes;
                 }
                 if key.code == KeyCode::Esc {
+                    self.message = None;
                     return Handled::Yes;
                 }
                 let was = form.focused_label();
@@ -3399,7 +3730,7 @@ impl MailPane {
                     self.tree.selected = at;
                 }
             }
-            (KeyCode::Char('c'), _) => match address {
+            (KeyCode::Char('n'), _) => match address {
                 Some(address) => self.ask("mail.compose", vec![address]),
                 None => self.warn(t!("choose an account first")),
             },
@@ -3408,7 +3739,7 @@ impl MailPane {
                     open.confirm = Some(Confirm::RemoveAccount(account.address.clone()));
                 }
             }
-            (KeyCode::Char('g'), _) => {
+            (KeyCode::F(5), _) => {
                 for b in &mut open.boxes {
                     b.worker.send(Request::Folders);
                 }
@@ -3445,7 +3776,7 @@ impl MailPane {
                         .iter()
                         .find(|f| &f.name == name)
                         .map_or_else(|| name.clone(), |f| f.shown.clone());
-                    Line::raw(format!("    {shown}"))
+                    Line::raw(format!("    {shown}{}", open.boxes[*i].count_suffix(name)))
                 }
                 Node::Add => Line::styled(format!("+ {}", tr("add account")), dim),
             });
@@ -3560,6 +3891,19 @@ impl MailPane {
                     uncertain = bulk.uncertain
                 )
             };
+            if bulk.done > 0 {
+                if let Request::Move {
+                    junk: Some(mode), ..
+                } = request
+                {
+                    text.push_str(" · ");
+                    text.push_str(if mode.keywords {
+                        tr("Moved and updated the Junk keyword.")
+                    } else {
+                        tr("Moved. Junk keyword update unavailable.")
+                    });
+                }
+            }
             if let Some(error) = bulk.first_error {
                 text.push_str(": ");
                 text.push_str(&error);
@@ -3570,6 +3914,58 @@ impl MailPane {
     }
 
     fn take_reply(&mut self, index: usize, reply: Reply) {
+        if reply.changes_inbox_count()
+            || matches!(&reply,Reply::Failed{error,..} if error.is_connection() || matches!(error,MailError::MailboxChanged))
+        {
+            if let Some(b) = self.open_mut().and_then(|o| o.boxes.get_mut(index)) {
+                b.inbox.unread = None;
+            }
+        }
+        let reply = match reply {
+            Reply::InboxCount { epoch, unread } => {
+                if let Some(b) = self.open_mut().and_then(|o| o.boxes.get_mut(index)) {
+                    b.inbox.unread = b.inbox.high.filter(|(v, _)| *v == epoch).map(|_| unread);
+                }
+                return;
+            }
+            Reply::Inbox {
+                folder,
+                messages,
+                total,
+                uid_validity,
+                unread,
+                push,
+            } => {
+                let Some(b) = self.open_mut().and_then(|o| o.boxes.get_mut(index)) else {
+                    return;
+                };
+                if push && !b.worker.watching() {
+                    return;
+                }
+                let apply = !push
+                    || (b.folder == folder
+                        && !b.loading
+                        && !b.search_active
+                        && b.search_input.is_none());
+                let arrivals = b
+                    .inbox
+                    .observe(&b.worker, uid_validity, &messages, total, unread);
+                self.announce(arrivals);
+                let page = Reply::List {
+                    folder,
+                    messages,
+                    total,
+                    uid_validity,
+                };
+                if !apply {
+                    self.cache_reply(index, &page);
+                    return;
+                }
+                page
+            }
+            other => other,
+        };
+        self.cache_reply(index, &reply);
         match &reply {
             Reply::Done(request)
                 if self.bulk_reply(index, request, BulkReplyOutcome::Succeeded) =>
@@ -3644,6 +4040,35 @@ impl MailPane {
             return;
         };
         match reply {
+            Reply::Inbox { .. } | Reply::InboxCount { .. } => unreachable!("normalized above"),
+            Reply::Older {
+                folder,
+                epoch,
+                before,
+                id,
+                messages,
+                total,
+                more,
+            } => {
+                if b.older_pending != Some(id) {
+                    return;
+                }
+                b.older_pending = None;
+                if b.folder != folder
+                    || b.uid_validity != epoch
+                    || b.search_active
+                    || b.messages.last().map(|m| m.uid) != Some(before)
+                {
+                    return;
+                }
+                let selected = b.selected().map(|m| m.uid);
+                b.messages.extend(messages);
+                b.total = total;
+                b.older_more = more;
+                if let Some(at) = selected.and_then(|uid| b.index_of(uid)) {
+                    b.cursor.selected = at;
+                }
+            }
             Reply::Folders(folders) => {
                 if !folders.iter().any(|f| f.name == b.folder) {
                     if let Some(first) = folders.first() {
@@ -3662,19 +4087,40 @@ impl MailPane {
                 if b.is_drafts_folder(&folder) && uid_validity != 0 {
                     b.drafts_uid_validity = Some(uid_validity);
                 }
-                if folder == b.folder {
+                if folder == b.folder && !b.search_active {
+                    b.startup = None;
+                    b.cached.clear();
                     let old_validity = b.uid_validity;
                     let selected_uid = b.selected().map(|message| message.uid);
                     let validity_changed =
                         old_validity != 0 && uid_validity != 0 && old_validity != uid_validity;
                     let mut reader_closed = false;
-                    let new_unread = if b.seen_uids.is_empty() || validity_changed {
-                        0
+
+                    let top = b.messages.get(b.cursor.top).map(|m| m.uid);
+                    let mut head = messages;
+                    // Only splice a verified overlap. A disjoint page could
+                    // hide a gap, so start a new cursor rather than skip mail.
+                    let overlap = head
+                        .last()
+                        .and_then(|last| b.messages.iter().position(|m| m.uid == last.uid));
+                    if let Some(at) = overlap.filter(|_| {
+                        !b.loading
+                            && uid_validity != 0
+                            && !validity_changed
+                            && total as usize > head.len()
+                    }) {
+                        head.extend(b.messages.drain(at + 1..));
                     } else {
-                        robotou_mail::diff_new_unread(&b.seen_uids, &messages).len()
-                    };
-                    b.seen_uids = messages.iter().map(|message| message.uid).collect();
-                    b.messages = messages;
+                        b.older_pending = None;
+                    }
+                    b.older_more =
+                        head.len() < (total as usize) && head.last().is_some_and(|m| m.uid > 1);
+                    b.messages = head;
+                    if !b.follow_selection && !b.threaded {
+                        if let Some(at) = top.and_then(|uid| b.index_of(uid)) {
+                            b.cursor.top = at;
+                        }
+                    }
                     b.total = total;
                     b.uid_validity = uid_validity;
                     b.loading = false;
@@ -3688,19 +4134,7 @@ impl MailPane {
                             reader_closed = true;
                         }
                     } else if let Some(uid) = selected_uid {
-                        b.cursor.selected = if b.threaded {
-                            robotou_mail::group_threads(&b.messages)
-                                .iter()
-                                .position(|thread| {
-                                    thread.messages.iter().any(|message| message.uid == uid)
-                                })
-                                .unwrap_or(b.cursor.selected)
-                        } else {
-                            b.messages
-                                .iter()
-                                .position(|message| message.uid == uid)
-                                .unwrap_or(b.cursor.selected)
-                        };
+                        b.cursor.selected = b.index_of(uid).unwrap_or(b.cursor.selected);
                     }
                     let row_count = b.row_count();
                     b.cursor.clamp(row_count);
@@ -3710,8 +4144,6 @@ impl MailPane {
                         self.warn(t!(
                             "The mailbox identity changed; the previous reader was closed."
                         ));
-                    } else if new_unread > 0 {
-                        self.say(t!("{n} new unread message(s)", n = new_unread));
                     }
                 }
             }
@@ -3765,8 +4197,28 @@ impl MailPane {
                     .get(index)
                     .map(|a| a.address.clone())
                     .unwrap_or_default();
+                let invitation = b
+                    .worker
+                    .local()
+                    .and_then(|l| l.invitation(&raw))
+                    .map(|card| {
+                        let kind = if card.event.as_ref().is_some_and(|e| e.canceled) {
+                            t!("Canceled meeting")
+                        } else {
+                            t!("Calendar invitation")
+                        };
+                        let title = card
+                            .event
+                            .map_or_else(String::new, |e| format!("{} · {}", e.title, e.start));
+                        format!("I · {kind} · {}", fit(&title, 80).trim_end())
+                    });
+                let category = b
+                    .worker
+                    .local()
+                    .and_then(|l| l.categories(&folder, &raw, None))
+                    .and_then(|p| outgoing::categories::badge(&p));
                 let reading = Box::new(Reading {
-                    has_page: robotou_mail::page::html(&raw).is_some(),
+                    has_page: robotou_mail::page::has_html(&raw),
                     account: index,
                     folder,
                     uid_validity: uid_validity.unwrap_or(b.uid_validity),
@@ -3774,16 +4226,28 @@ impl MailPane {
                     raw,
                     message,
                     scroll: 0,
-                    layout: ReadingLayout::default(),
+                    layout: ReadingLayout {
+                        invitation,
+                        category,
+                        ..Default::default()
+                    },
                     save: None,
                 });
                 self.message = None;
                 match then {
-                    Then::Read => {
+                    Then::Read | Then::Categories => {
                         if let Some(open) = self.open_mut() {
                             if matches!(open.view, View::List | View::Read(_)) {
+                                let identity = robotou_mail::offline::Identity {
+                                    folder: reading.folder.clone(),
+                                    epoch: reading.uid_validity,
+                                    uid,
+                                };
                                 open.view = View::Read(reading);
                                 self.region = MailRegion::Content;
+                                if then == Then::Categories {
+                                    self.show_categories(index, identity);
+                                }
                             }
                         }
                     }
@@ -3818,6 +4282,7 @@ impl MailPane {
                     });
                 }
                 Request::Move {
+                    junk,
                     folder,
                     uid_validity,
                     uids,
@@ -3828,7 +4293,11 @@ impl MailPane {
                         b.total = b.total.saturating_sub(uids.len() as u32);
                         b.cursor.clamp(b.messages.len());
                     }
-                    self.say(t!("moved"));
+                    self.say(match junk {
+                        Some(mode) if mode.keywords => t!("Moved and updated the Junk keyword."),
+                        Some(_) => t!("Moved. Junk keyword update unavailable."),
+                        _ => t!("moved"),
+                    });
                 }
                 Request::CreateFolder { .. }
                 | Request::RenameFolder { .. }
@@ -3858,6 +4327,7 @@ impl MailPane {
                         (b.folder == folder && b.uid_validity != 0).then_some(b.uid_validity)
                     })
                     .unwrap_or(0);
+                let mut local_failed = false;
                 let saved_compose_id = open
                     .pending_draft_saves
                     .iter()
@@ -3869,6 +4339,11 @@ impl MailPane {
                         && saved_compose_id.is_some_and(|id| id == compose.id)
                     {
                         compose.saving_draft = false;
+                        if compose.local.saving.take() == Some(compose.fingerprint())
+                            && compose.checkpoint_current()
+                        {
+                            local_failed = !compose.finish_local(&b.worker);
+                        }
                         if let Some(uid) = uid {
                             compose.draft_uid = Some((resolved_validity, uid));
                         }
@@ -3877,7 +4352,13 @@ impl MailPane {
                 if b.folder == folder {
                     b.refresh();
                 }
-                self.say(t!("Draft saved"));
+                if local_failed {
+                    self.warn(t!(
+                        "Mailbox updated, but the local recovery copy could not be removed."
+                    ));
+                } else {
+                    self.say(t!("Draft saved"));
+                }
             }
             Reply::FolderEmptied { folder, removed } => {
                 if let Some(at) = open.pending_mutations.iter().position(|pending| {
@@ -3897,14 +4378,19 @@ impl MailPane {
                 }) {
                     open.pending_mutations.remove(at);
                 }
-                if matches!(open.view, View::Compose(_)) {
-                    if let View::Compose(c) = std::mem::replace(&mut open.view, View::List) {
+                let mut local_failed = false;
+                if matches!(&open.view, View::Compose(c) if c.account==index && c.sending) {
+                    if let View::Compose(mut c) = std::mem::replace(&mut open.view, View::List) {
+                        local_failed = !c.finish_local(&b.worker);
                         if let Some(r) = c.back {
                             open.view = View::Read(r);
                         }
                     }
                 }
                 match not_kept {
+                    None if local_failed => self.warn(t!(
+                        "Mailbox updated, but the local recovery copy could not be removed."
+                    )),
                     None => self.say(t!("sent")),
                     Some(MailError::UnknownOutcome { .. }) => {
                         b.worker.send(Request::Folders);
@@ -3922,6 +4408,18 @@ impl MailPane {
                 }
             }
             Reply::Failed { request, error } => {
+                if let Request::Older { id, .. } = &request {
+                    if b.older_pending != Some(*id) {
+                        return;
+                    }
+                    b.older_pending = None;
+                    b.older_failed = true;
+                    if matches!(error, MailError::MailboxChanged) {
+                        b.refresh();
+                    }
+                    self.warn(mail_error_text(&error));
+                    return;
+                }
                 b.loading = false;
                 if matches!(request, Request::Read { .. }) {
                     b.opening = None;
@@ -3944,6 +4442,29 @@ impl MailPane {
                 if let Request::Send { .. } = request {
                     if let View::Compose(c) = &mut open.view {
                         c.sending = false;
+                        if let Some(ticket) = c.ticket.take() {
+                            c.countdown = None;
+                            if ticket.status().phase == robotou_mail::outbox::Phase::Canceled {
+                                if let Some(l) = b.worker.local() {
+                                    if let Some(d) = l
+                                        .outbox_edit(ticket.id())
+                                        .and_then(robotou_mail::offline::Edit::into_draft)
+                                    {
+                                        c.attachments.clear();
+                                        c.inline_attachments = d.inline_attachments;
+                                        if let Some(field) = c.form.field_mut(ATTACHMENTS) {
+                                            field.note = compose_attachments_note(
+                                                &[],
+                                                &c.inline_attachments,
+                                            );
+                                        }
+                                    }
+                                }
+                                self.save_local();
+                                self.say(t!("Send canceled"));
+                                return;
+                            }
+                        }
                     }
                     if matches!(error, MailError::UnknownOutcome { .. }) {
                         retained_outcomes.retain_external(
@@ -4090,7 +4611,9 @@ impl MailPane {
                     .get(c.account)
                     .map(|a| a.address.clone())
                     .unwrap_or_default();
-                let title = if c.sending {
+                let title = if let Some(ticket) = &c.ticket {
+                    outgoing::controls(&ticket.status())
+                } else if c.sending {
                     t!("Sending from {from}…", from)
                 } else {
                     t!("New message from {from}", from)
@@ -4134,7 +4657,11 @@ impl MailPane {
                 lines.push(Line::styled(tr("Move to folder (Enter chooses one)"), bold));
                 let first = lines.len();
                 for f in &b.folders {
-                    lines.push(Line::raw(format!("  {}", f.shown)));
+                    lines.push(Line::raw(format!(
+                        "  {}{}",
+                        f.shown,
+                        b.count_suffix(&f.name)
+                    )));
                 }
                 (!b.folders.is_empty()).then_some(first + cursor.selected)
             }
@@ -4195,6 +4722,9 @@ impl MailPane {
                         dim,
                     ));
                 }
+                if !b.sync_label().is_empty() {
+                    head.push(Span::styled(format!("  {}", b.sync_label()), dim));
+                }
                 lines.push(Line::from(head));
                 if let Some(input) = &b.search_input {
                     lines.push(Line::styled(
@@ -4220,7 +4750,13 @@ impl MailPane {
                         Style::default().fg(Color::Cyan),
                     ));
                 }
-                if b.messages.is_empty() && !b.loading {
+                if b.messages.is_empty() && !b.cached.is_empty() && !b.search_active {
+                    lines.push(Line::styled(
+                        tr("Cached snapshot · O Open offline · U Local drafts"),
+                        dim,
+                    ));
+                    lines.extend(b.cached.iter().map(|line| Line::styled(line.clone(), dim)));
+                } else if b.messages.is_empty() && !b.loading {
                     lines.push(Line::styled(tr("No messages here."), dim));
                 }
                 let now = oauth::now() as i64;
@@ -4318,6 +4854,7 @@ impl MailPane {
             passphrase: Zeroizing::new("test passphrase".into()),
         });
         pane.state = State::Open(Box::new(Open {
+            offer_calendar: false,
             vault,
             boxes: vec![mailbox],
             current: 0,
@@ -4375,6 +4912,14 @@ impl MailPane {
             },
             None,
         );
+        // This standalone fixture has no shared address book. Seed the
+        // candidate used by the host's keyboard and mouse integration tests.
+        if let Some(open) = pane.open_mut() {
+            if let View::Compose(c) = &mut open.view {
+                c.form
+                    .set_values(TO, vec!["fixture@example.com".to_owned()], true);
+            }
+        }
         pane
     }
 
@@ -4440,10 +4985,10 @@ fn follow_accounts(
     for a in &fresh.accounts {
         let b = match old
             .iter()
-            .position(|(o, _)| o.address.eq_ignore_ascii_case(&a.address))
+            .position(|(previous, b)| previous == a || b.worker.matches_snapshot(a))
         {
             Some(i) => old.remove(i).1,
-            None => Mailbox::for_part(part, a.clone()),
+            None => Mailbox::for_part(part, a.clone(), &fresh, &lifecycle.0, lifecycle.1),
         };
         open.boxes.push(b);
     }
@@ -4460,6 +5005,7 @@ fn follow_accounts(
     if accounts_changed {
         open.agent = MailAgentPanel::new_bound(
             open.vault.accounts.clone(),
+            open.vault.path(),
             on_account_renewed,
             lifecycle.0,
             lifecycle.1,
@@ -4485,11 +5031,11 @@ fn confirm_line(confirm: &Confirm) -> Line<'static> {
         .add_modifier(Modifier::BOLD);
     let q = match confirm {
         Confirm::DeleteMessage { account, .. } => t!(
-            "Delete this message from {account}? y deletes it, other keys keep it",
+            "Delete this message from {account}? Delete or y to confirm, Esc to cancel",
             account
         ),
         Confirm::DeleteMessages(group) => t!(
-            "Delete {count} marked messages? y deletes them, other keys keep them",
+            "Delete {count} marked messages? Delete or y to confirm, Esc to cancel",
             count = group.len()
         ),
         Confirm::MoveMessages { group, .. } => t!(
@@ -4542,6 +5088,12 @@ fn reading_headers(reading: &Reading) -> Vec<Line<'static>> {
         head("From", list(&message.from)),
         head("To", list(&message.to)),
     ];
+    if let Some(invite) = &reading.layout.invitation {
+        lines.push(Line::styled(
+            invite.clone(),
+            Style::default().fg(Color::Cyan),
+        ));
+    }
     if !message.cc.is_empty() {
         lines.push(head("Cc", list(&message.cc)));
     }
@@ -4680,16 +5232,28 @@ fn wrap_body(text: &str, width: u16) -> Vec<Line<'static>> {
     rows
 }
 
-fn rebuild_reading_layout(reading: &mut Reading, width: u16) {
-    if reading.layout.width == width {
+fn rebuild_reading_layout(reading: &mut Reading, width: u16, extra_headers: Option<(bool, bool)>) {
+    if reading.layout.width == width && reading.layout.extra_headers == extra_headers {
         return;
     }
     reading.layout.width = width;
+    reading.layout.extra_headers = extra_headers;
     #[cfg(test)]
     {
         reading.layout.rebuilds += 1;
     }
-    reading.layout.headers = reading_headers(reading)
+    let mut headers = reading_headers(reading);
+    if let Some((subject, sender)) = extra_headers {
+        // The desktop reader pins these two rows. Keep the original below
+        // them only when truncation would hide part of the subject/address.
+        if !sender {
+            headers.remove(1);
+        }
+        if !subject {
+            headers.remove(0);
+        }
+    }
+    reading.layout.headers = headers
         .iter()
         .flat_map(|line| wrap_styled_line(line, width))
         .collect();
@@ -4760,16 +5324,34 @@ fn summary_card(
         " "
     };
     let star = if m.flagged { "★" } else { " " };
-    let check = if marked { "✓" } else { " " };
+    let check = if marked { "✓" } else { "□" };
     let date = message::short_date(m.date, now);
+    let desktop = robotou_core::graphics::cell_size().is_some();
+    let marks = if desktop {
+        vec![
+            Span::styled(
+                format!("{check} "),
+                style.fg(if marked {
+                    Color::Yellow
+                } else {
+                    Color::DarkGray
+                }),
+            ),
+            Span::styled(format!("{state} "), style.fg(Color::Cyan)),
+            Span::styled(format!("{star} "), style.fg(Color::Yellow)),
+        ]
+    } else {
+        vec![Span::styled(format!("{check} {state} {star} "), style)]
+    };
     let fixed = 6 + 12; // selection/unread/star marks, then a space and the 11-cell date
     let from_width = width.saturating_sub(fixed).max(4);
     [
-        Line::from(vec![
-            Span::styled(format!("{check} {state} {star} "), style),
-            Span::styled(fit(&m.from, from_width), style),
-            Span::styled(format!(" {}", fit(&date, 11)), dim),
-        ]),
+        Line::from({
+            let mut header = marks;
+            header.push(Span::styled(fit(&m.from, from_width), style));
+            header.push(Span::styled(format!(" {}", fit(&date, 11)), dim));
+            header
+        }),
         Line::styled(
             format!("  {}", fit(&m.subject, width.saturating_sub(2))),
             style,
@@ -4797,6 +5379,7 @@ fn region_title(label: &str, focused: bool, compact: bool) -> Line<'static> {
 }
 
 struct MailScrollRender<'a> {
+    generation: u64,
     content_id: u64,
     scrollbars: &'a mut Vec<robotou_core::ScrollbarRegion>,
 }
@@ -4849,7 +5432,7 @@ fn render_message_cards(
         );
     } else if mailbox.search_active {
         path.push_str(&format!("  {}", tr("Filtered:")));
-    } else if mailbox.loading {
+    } else if mailbox.loading || mailbox.older_pending.is_some() {
         path.push_str(&format!("  {}", tr("loading…")));
     } else {
         path.push_str(&format!(
@@ -4892,7 +5475,27 @@ fn render_message_cards(
         mailbox.messages.clone()
     };
     if displayed.is_empty() {
-        if !mailbox.loading {
+        if !mailbox.cached.is_empty() && !mailbox.search_active {
+            buf.set_line(
+                rows_area.x,
+                rows_area.y,
+                &Line::styled(tr("Cached snapshot · O Open offline · U Local drafts"), dim),
+                rows_area.width,
+            );
+            for (i, line) in mailbox
+                .cached
+                .iter()
+                .take(rows_area.height.saturating_sub(1) as usize)
+                .enumerate()
+            {
+                buf.set_line(
+                    rows_area.x,
+                    rows_area.y + 1 + i as u16,
+                    &Line::styled(line.as_str(), dim),
+                    rows_area.width,
+                );
+            }
+        } else if !mailbox.loading {
             buf.set_line(
                 rows_area.x,
                 rows_area.y,
@@ -4956,7 +5559,16 @@ fn render_message_cards(
         for (row, line) in card.into_iter().enumerate() {
             buf.set_line(rect.x, rect.y + row as u16, &line, rect.width);
         }
-        if index == mailbox.cursor.selected {
+        if robotou_core::graphics::cell_size().is_some() {
+            let bg = if index == mailbox.cursor.selected {
+                Color::Rgb(34, 74, 91)
+            } else if index.is_multiple_of(2) {
+                Color::Rgb(21, 31, 43)
+            } else {
+                Color::Rgb(16, 24, 34)
+            };
+            buf.set_style(rect, Style::default().bg(bg));
+        } else if index == mailbox.cursor.selected {
             buf.set_style(rect, Style::default().add_modifier(Modifier::REVERSED));
         }
         hits.push((rect, index));
@@ -5019,6 +5631,9 @@ fn render_reading(
     focused: bool,
     scroll: &mut MailScrollRender<'_>,
 ) {
+    if body::draw(reading, top, area, origin, buf, focused, scroll) {
+        return;
+    }
     let bars_on = robotou_core::scrollbar::content_area(area, true).width < area.width;
     // Start from what the last frame needed, also at another width, and correct it once in this
     // frame: the bar is never drawn over text laid out for the full width, and a resize mostly
@@ -5027,11 +5642,34 @@ fn render_reading(
     let mut corrected = false;
     let (content, top_rows, save_rows, shown) = loop {
         let content = robotou_core::scrollbar::content_area(area, reserved);
-        rebuild_reading_layout(reading, content.width);
-        let top_rows: Vec<Line<'static>> = top
+        rebuild_reading_layout(reading, content.width, None);
+        let mut top_rows: Vec<Line<'static>> = top
             .iter()
             .flat_map(|line| wrap_styled_line(line, content.width))
             .collect();
+        reading.layout.category_hit = None;
+        if let Some(category) = reading
+            .layout
+            .category
+            .as_ref()
+            .filter(|_| reading.save.is_none())
+        {
+            if top_rows.len() < content.height as usize {
+                let label = robotou_core::cells::cut(category, content.width as usize);
+                reading.layout.category_hit = Some(Rect::new(
+                    content.x - origin.0,
+                    content.y - origin.1 + top_rows.len() as u16,
+                    label.width() as u16,
+                    1,
+                ));
+                top_rows.push(Line::styled(
+                    label,
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+        }
         let save_rows = save_attachment_line(reading)
             .map(|line| wrap_styled_line(&line, content.width))
             .unwrap_or_default();
@@ -5101,6 +5739,54 @@ fn pane_local(rect: Rect, origin: (u16, u16)) -> Rect {
     )
 }
 
+/// Reuse the title row on narrow screens. All hit targets use pane-local cells.
+fn reader_tabs(
+    area: Rect,
+    buf: &mut Buffer,
+    active: MailRegion,
+    agent: bool,
+) -> Vec<(Rect, MailRegion)> {
+    let choices = [
+        (MailRegion::List, tr("Message list"), tr("List")),
+        (MailRegion::Content, tr("Reader"), tr("Message")),
+        (MailRegion::Agent, tr("Mail Agent"), tr("Agent")),
+    ];
+    let count = if agent { 3 } else { 2 };
+    let width = (area.width - 4) / count;
+    let muted = Style::default().fg(Color::Gray).bg(Color::Rgb(30, 47, 65));
+    buf.set_string(area.x, area.y, " ".repeat(area.width as usize), muted);
+    buf.set_string(area.right() - 3, area.y, "F6", muted);
+    let mut hits = Vec::new();
+    for (index, (region, full, short)) in choices.into_iter().take(count as usize).enumerate() {
+        let x = area.x + width * index as u16;
+        let rect = Rect::new(x, area.y, width, 1);
+        let style = if region == active {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            muted
+        };
+        let label = if full.width() + 2 <= width as usize {
+            full
+        } else {
+            short
+        };
+        let offset = width.saturating_sub(label.width() as u16) / 2;
+        buf.set_style(rect, style);
+        buf.set_stringn(
+            x + offset,
+            area.y,
+            label,
+            usize::from(width - offset),
+            style,
+        );
+        hits.push((pane_local(rect, (area.x, area.y)), region));
+    }
+    hits
+}
+
 impl MailPane {
     fn render_whole_layout(
         &mut self,
@@ -5115,16 +5801,33 @@ impl MailPane {
         let agent_visible = matches!(&self.state, State::Open(open) if open.agent.visible);
         let compact = area.width < 72 || area.height < 18;
         let mut layout = WholeLayout::default();
+        let show_tabs = compact
+            && area.height >= 14
+            && area.width >= 28
+            && matches!(&self.state, State::Open(open) if open.confirm.is_none()
+                && matches!(&open.view, View::Read(r) if r.save.is_none())
+                && !open.boxes.iter().any(|b| b.search_input.is_some()));
         if compact {
-            let shown = match (self.region, agent_visible) {
-                (MailRegion::Agent, true) => MailRegion::Agent,
-                (MailRegion::Content, _) => MailRegion::Content,
-                _ => MailRegion::List,
+            let shown = if matches!(&self.state,State::Open(o) if matches!(o.view,View::AddAccount(_)|View::SigningIn(_)))
+            {
+                MailRegion::Content
+            } else {
+                match (self.region, agent_visible) {
+                    (MailRegion::Agent, true) => MailRegion::Agent,
+                    (MailRegion::Content, _) => MailRegion::Content,
+                    _ => MailRegion::List,
+                }
             };
             match shown {
                 MailRegion::List => layout.list = area,
                 MailRegion::Content => layout.content = area,
-                MailRegion::Agent => layout.agent = area,
+                MailRegion::Agent => {
+                    layout.agent = area;
+                    if show_tabs {
+                        layout.agent.y += 1;
+                        layout.agent.height -= 1;
+                    }
+                }
             }
         } else {
             let max_list = area.width.saturating_sub(32);
@@ -5134,9 +5837,14 @@ impl MailPane {
             let right_width = area.width.saturating_sub(list_width.saturating_add(1));
             let mut right = Rect::new(right_x, area.y, right_width, area.height);
             if agent_visible && right.height >= 14 {
-                let agent_height = (right.height * 2 / 5)
-                    .max(7)
-                    .min(right.height.saturating_sub(7));
+                let fold = self.region != MailRegion::Agent
+                    && matches!(&self.state, State::Open(open) if matches!(open.view, View::Read(_))
+                        && open.agent.can_fold());
+                let agent_height = if fold {
+                    1
+                } else {
+                    (right.height * 2 / 5).max(7)
+                };
                 layout.agent = Rect::new(
                     right.x,
                     right.bottom().saturating_sub(agent_height),
@@ -5156,6 +5864,9 @@ impl MailPane {
             }
         }
 
+        if layout.content.is_empty() {
+            self.set_preview_visible(false);
+        }
         let generic = if layout.content.width > 0
             && !matches!(&self.state, State::Open(open) if matches!(open.view, View::Read(_) | View::List))
         {
@@ -5197,6 +5908,7 @@ impl MailPane {
                         (focused && self.region == MailRegion::List, compact),
                         buf,
                         &mut MailScrollRender {
+                            generation: self.seen,
                             content_id,
                             scrollbars,
                         },
@@ -5243,7 +5955,13 @@ impl MailPane {
                         layout.content.x,
                         layout.content.y + 1,
                         &Line::styled(
-                            tr("Ctrl+S save draft · Ctrl+Enter send · Esc cancel"),
+                            match &open.view {
+                                View::Compose(c) if c.ticket.is_some() => {
+                                    outgoing::controls(&c.ticket.as_ref().unwrap().status())
+                                }
+                                _ => tr("Ctrl+S save draft · Ctrl+Enter send · Esc cancel")
+                                    .to_string(),
+                            },
                             Style::default().fg(Color::DarkGray),
                         ),
                         layout.content.width,
@@ -5267,14 +5985,15 @@ impl MailPane {
                             .get(reading.account)
                             .map(|account| account.address.clone())
                             .unwrap_or_default();
-                        let mut top = if show_region_title {
-                            vec![Line::styled(
-                                format!("{} ▸ {}", account, reading.folder),
-                                Style::default().fg(Color::DarkGray),
-                            )]
-                        } else {
-                            Vec::new()
-                        };
+                        let mut top =
+                            if show_region_title && robotou_core::graphics::cell_size().is_none() {
+                                vec![Line::styled(
+                                    format!("{} ▸ {}", account, reading.folder),
+                                    Style::default().fg(Color::DarkGray),
+                                )]
+                            } else {
+                                Vec::new()
+                            };
                         top.extend(notice.iter().map(|(text, problem)| {
                             Line::styled(
                                 text.clone(),
@@ -5294,6 +6013,7 @@ impl MailPane {
                             buf,
                             focused && self.region == MailRegion::Content,
                             &mut MailScrollRender {
+                                generation: self.seen,
                                 content_id,
                                 scrollbars,
                             },
@@ -5412,6 +6132,9 @@ impl MailPane {
                 open.agent.render(Rect::default(), origin, buf, false);
             }
         }
+        if show_tabs {
+            layout.tabs = reader_tabs(area, buf, self.region, agent_visible);
+        }
         layout.list = pane_local(layout.list, origin);
         layout.content = pane_local(layout.content, origin);
         layout.selector_inner = pane_local(layout.selector_inner, origin);
@@ -5424,35 +6147,165 @@ impl MailPane {
     }
 }
 
+// Route menu actions through the same list/reader key handlers, including
+// their confirmation, selection and mailbox identity checks.
+const MESSAGE_ACTIONS: &[(&str, &str, &str, KeyCode)] = &[
+    ("mail.read", "Enter", "open", KeyCode::Enter),
+    (
+        "mail.categories",
+        "C",
+        "Bayesian categories",
+        KeyCode::Char('C'),
+    ),
+    (
+        "mail.mark",
+        "Space",
+        "Select / deselect message",
+        KeyCode::Char(' '),
+    ),
+    (
+        "mail.select_all",
+        "Ctrl+A",
+        "select all",
+        KeyCode::Char('a'),
+    ),
+    ("mail.reply", "r", "Reply", KeyCode::Char('r')),
+    ("mail.reply_all", "R", "Reply All", KeyCode::Char('R')),
+    ("mail.forward", "f", "Forward message", KeyCode::Char('f')),
+    ("mail.toggle_seen", "u", "read/unread", KeyCode::Char('u')),
+    ("mail.toggle_star", "s", "star", KeyCode::Char('s')),
+    ("mail.move", "m", "Move", KeyCode::Char('m')),
+    ("mail.spam", "J", "Spam", KeyCode::Char('J')),
+    ("mail.not_spam", "H", "Not spam", KeyCode::Char('H')),
+    ("mail.delete", "Delete", "Delete", KeyCode::Delete),
+];
+
 impl Pane for MailPane {
+    fn rich_mail(&self) -> Option<(String, u64)> {
+        let read = self.current_reading()?;
+        if !self.pane_actions_available() || !self.keyring.touch_generation(self.seen) {
+            return None;
+        }
+        Some((
+            robotou_mail::page::html_with_limit(&read.raw, 16 * 1024 * 1024)?,
+            self.seen,
+        ))
+    }
+
     fn context_menu(&self) -> Vec<robotou_core::MenuItem> {
-        if !self.web_action_available() {
-            return Vec::new();
+        let (mut main, more) = self.context_menu_groups();
+        main.extend(more);
+        main
+    }
+
+    fn context_menu_groups(&self) -> (Vec<robotou_core::MenuItem>, Vec<robotou_core::MenuItem>) {
+        let mut main = Vec::new();
+        let mut more = Vec::new();
+        let State::Open(open) = &self.state else {
+            return (main, more);
+        };
+        if self.outgoing.is_some()
+            || self.quiet.is_some()
+            || self.contact_view.is_some()
+            || self.offline.view.is_some()
+            || !self.pane_actions_available()
+        {
+            return (main, more);
         }
         let item = |key: &str, command: &str, label: &str| robotou_core::MenuItem {
             key: key.into(),
             label: label.into(),
             command: command.into(),
         };
-        let mut items = Vec::new();
         if self.part == Part::Panel {
-            items.push(item(
-                "c",
+            main.push(item(
+                "n",
                 "mail.write",
                 "Write a message from the selected account",
             ));
-            items.push(item("g", "mail.refresh", "Read the folders again"));
+            main.push(item("F5", "mail.refresh", "Read the folders again"));
+            return (main, more);
         }
-        items.push(item("W", "mail.web", "Open Web Mail"));
-        if matches!(&self.state, State::Open(open) if matches!(&open.view, View::Read(r) if r.has_page))
-        {
-            items.push(item(
-                "o",
-                "mail.page",
-                "Show this message in the system's browser with network pictures",
-            ));
+        // A wide window can keep a different message open beside the focused list.
+        let reading = self
+            .current_reading()
+            .filter(|_| self.region != MailRegion::List);
+        let selected = open.boxes.get(open.current).and_then(Mailbox::selected);
+        let list = reading.is_none() && selected.is_some();
+        let marked = list && open.boxes.iter().any(|b| !b.marks.is_empty());
+        let count = self.export_count(open);
+        if list || reading.is_some() {
+            let mut delete = None;
+            for &(command, key, label, _) in MESSAGE_ACTIONS {
+                let primary = match command {
+                    "mail.read" | "mail.toggle_star" if list && !marked => true,
+                    "mail.toggle_seen" | "mail.move" if list => true,
+                    "mail.reply" | "mail.forward" if !marked => true,
+                    "mail.reply_all" if !marked => reading.is_some(),
+                    "mail.categories" if !marked => false,
+                    "mail.mark" | "mail.select_all" if list => false,
+                    "mail.spam" | "mail.not_spam" => false,
+                    "mail.delete" => {
+                        let label = if marked {
+                            t!("Delete selected ({count})", count)
+                        } else {
+                            label.into()
+                        };
+                        delete = Some(item(key, command, &label));
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let label = match (command, selected) {
+                    ("mail.toggle_seen", Some(m)) if !marked => {
+                        if m.seen {
+                            "Mark as unread"
+                        } else {
+                            "Mark as read"
+                        }
+                    }
+                    ("mail.toggle_star", Some(m)) => {
+                        if m.flagged {
+                            "Remove star"
+                        } else {
+                            "Add star"
+                        }
+                    }
+                    _ => label,
+                };
+                let dest = if primary { &mut main } else { &mut more };
+                dest.push(item(key, command, label));
+            }
+            if let Some(r) =
+                reading.filter(|r| r.has_page && robotou_core::graphics::cell_size().is_some())
+            {
+                main.push(item("o", "file.preview_rich", "Preview in workspace"));
+                if r.can_toggle_body() {
+                    more.insert(0, item("h", "mail.toggle_body", r.layout.inline.action()));
+                }
+            }
+            if self.export.is_none() && count > 0 {
+                let label = if count == 1 {
+                    t!("Export .eml")
+                } else {
+                    t!("Export {count} messages (.mbox)", count)
+                };
+                let dest = if marked || reading.is_some() {
+                    &mut main
+                } else {
+                    &mut more
+                };
+                dest.push(item("", &format!("mail.export {count}"), &label));
+            }
+            main.extend(delete);
         }
-        items
+        if matches!(open.view, View::List) {
+            let dest = if list { &mut more } else { &mut main };
+            dest.push(item("U", "mail.local_drafts", "Local drafts"));
+            dest.push(item("K", "mail.contacts", "Contacts"));
+            dest.push(item("O", "mail.offline", "Offline mail"));
+        }
+        (main, more)
     }
 
     fn toolbar(&self) -> Vec<robotou_core::Tool> {
@@ -5502,18 +6355,27 @@ impl Pane for MailPane {
         }
     }
 
+    fn launcher_badge(&self) -> Option<u64> {
+        let State::Open(open) = &self.state else {
+            return None;
+        };
+        if !self.keyring.is_generation_unlocked(self.seen) || open.boxes.is_empty() {
+            return None;
+        }
+        open.boxes
+            .iter()
+            .map(|b| b.inbox.unread.map(u64::from))
+            .sum()
+    }
+
     fn title(&self) -> String {
         if self.part == Part::Panel {
             return "mail".into();
         }
         match &self.state {
-            State::Open(open) => {
+            State::Open(open) if self.keyring.is_generation_unlocked(self.seen) => {
                 let marked: usize = open.boxes.iter().map(|b| b.marks.len()).sum();
-                let unread: usize = open
-                    .boxes
-                    .iter()
-                    .map(|b| b.messages.iter().filter(|m| !m.seen).count())
-                    .sum();
+                let unread = self.launcher_badge().unwrap_or_default();
                 match (marked, unread) {
                     (0, 0) => t!("Mail"),
                     (0, n) => t!("Mail ({n} unread)", n),
@@ -5529,6 +6391,13 @@ impl Pane for MailPane {
         if part == robotou_core::ScrollbarPart::MailRead {
             if let State::Open(open) = &mut self.state {
                 if let View::Read(reading) = &mut open.view {
+                    if reading.layout.inline.set_first(first) {
+                        return;
+                    }
+                    if let Some(last) = reading.layout.inline.text_last {
+                        reading.scroll = first.min(last);
+                        return;
+                    }
                     reading.scroll = first.min(
                         reading
                             .layout
@@ -5551,6 +6420,7 @@ impl Pane for MailPane {
                 if let Some(mailbox) = open.boxes.get_mut(open.current) {
                     mailbox.cursor.top = first.min(mailbox.row_count().saturating_sub(1));
                     mailbox.follow_selection = false;
+                    mailbox.older(false);
                 }
             }
             return;
@@ -5592,11 +6462,44 @@ impl Pane for MailPane {
         scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
     ) {
         self.account_radios.clear();
+        if (matches!(&self.state, State::Open(o) if matches!(o.view, View::Read(_)))
+            || self.outgoing.is_some()
+            || self.quiet.is_some()
+            || self.contact_view.is_some()
+            || self.offline.view.is_some())
+            && !self.keyring.is_generation_unlocked(self.seen)
+        {
+            self.follow_keyring();
+        }
+        if let Some(mut tools) = self.outgoing.take() {
+            if tools.dropdown() {
+                // Render the reader under the menu, without registering obscured scrollbars.
+                // Keep the menu above any bitmap from the underlying message.
+                robotou_core::graphics::capture(|| self.render(area, buf, false, &mut Vec::new()));
+            }
+            tools.render(area, buf);
+            self.outgoing = Some(tools);
+            return;
+        }
+        if let Some((field, invalid)) = &self.quiet {
+            desktop::quiet::render(field, *invalid, area, buf);
+            return;
+        }
+        if let Some(view) = &mut self.contact_view {
+            view.render(area, buf);
+            return;
+        }
+        if let Some(view) = &mut self.offline.view {
+            view.render(area, buf);
+            return;
+        }
         // Shown locked: open with the remembered passphrase, if there is one.
         if matches!(self.state, State::Locked(_)) {
             self.keyring.recall(self.vaults());
         }
-        if self.render_whole_layout(area, buf, focused, scrollbars) {
+        if self.render_setup(area, buf, focused)
+            || self.render_whole_layout(area, buf, focused, scrollbars)
+        {
             return;
         }
         let content_id = self.content.get();
@@ -5639,6 +6542,7 @@ impl Pane for MailPane {
                     buf,
                     focused,
                     &mut MailScrollRender {
+                        generation: self.seen,
                         content_id,
                         scrollbars,
                     },
@@ -5747,6 +6651,12 @@ impl Pane for MailPane {
     }
 
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if key.code == KeyCode::Delete
+            && key.kind != KeyEventKind::Press
+            && matches!(&self.state, State::Open(o) if matches!(o.view, View::List | View::Read(_)) && !self.takes_text())
+        {
+            return Handled::Yes;
+        }
         self.content.changed();
         if matches!(self.state, State::Open(_)) {
             // Admission is deliberately short: Agent transitions may re-check the generation or
@@ -5755,16 +6665,35 @@ impl Pane for MailPane {
                 self.follow_keyring();
                 return Handled::Yes;
             }
-            if self.part == Part::Whole && self.agent_key(key) {
+            if self.outgoing.is_some() {
+                if key.kind == KeyEventKind::Press {
+                    self.tools_key(key);
+                }
                 return Handled::Yes;
             }
-            let web_key = (key.code == KeyCode::Char('W')
-                && KeyModifiers::SHIFT.contains(key.modifiers))
-                || (key.code == KeyCode::Char('w') && key.modifiers == KeyModifiers::SHIFT);
-            if web_key && self.web_action_available() {
-                if key.kind == KeyEventKind::Press {
-                    ctx.run("mail.web", Vec::new());
+            if self.quiet.is_some() {
+                if key.kind != KeyEventKind::Release {
+                    if matches!(key.code, KeyCode::Char('v' | 'V'))
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        if let Some(text) = self.clipboard.get() {
+                            self.paste(&text);
+                        }
+                    } else {
+                        self.quiet_key(key);
+                    }
                 }
+                return Handled::Yes;
+            }
+            if self.contact_view.is_some() {
+                self.contact_key(key);
+                return Handled::Yes;
+            }
+            if self.offline.view.is_some() {
+                self.offline_key(key);
+                return Handled::Yes;
+            }
+            if self.part == Part::Whole && self.agent_key(key, ctx) {
                 return Handled::Yes;
             }
         }
@@ -5788,6 +6717,24 @@ impl Pane for MailPane {
         ) {
             self.keyring.touch_generation(self.seen);
         }
+        if let Some(tools) = &mut self.outgoing {
+            if let Some(key) = tools.category_click(ev) {
+                self.tools_key(key);
+            }
+            return Handled::Yes;
+        }
+        if self.quiet.is_some() {
+            return Handled::Yes;
+        }
+        if let Some(view) = &mut self.contact_view {
+            view.mouse(ev);
+            return Handled::Yes;
+        }
+        let client = self.cache_client();
+        if let Some(view) = &mut self.offline.view {
+            view.mouse(ev, ctx.double_click(), client.as_ref());
+            return Handled::Yes;
+        }
         if let State::Open(open) = &mut self.state {
             let field = match &mut open.view {
                 View::Read(reading) => reading.save.as_mut().map(|(_, field)| field),
@@ -5803,6 +6750,33 @@ impl Pane for MailPane {
             }
             if open.confirm.is_some() {
                 return Handled::No;
+            }
+            if let (View::Read(r), MouseEventKind::Down(MouseButton::Left)) = (&open.view, ev.kind)
+            {
+                let at = Position::new(ev.column, ev.row);
+                if let Some((_, region)) = self
+                    .whole_layout
+                    .tabs
+                    .iter()
+                    .find(|(hit, _)| hit.contains(at))
+                {
+                    self.region = *region;
+                    open.agent.focused = *region == MailRegion::Agent;
+                    return Handled::Yes;
+                }
+                if let Some(hit) = r.layout.category_hit.filter(|hit| {
+                    r.save.is_none() && self.whole_layout.content.contains(at) && hit.contains(at)
+                }) {
+                    let account = r.account;
+                    let identity = robotou_mail::offline::Identity {
+                        folder: r.folder.clone(),
+                        epoch: r.uid_validity,
+                        uid: r.uid,
+                    };
+                    self.region = MailRegion::Content;
+                    self.show_categories_at(account, identity, Some(hit));
+                    return Handled::Yes;
+                }
             }
             if let (View::AddAccount(form), MouseEventKind::Down(MouseButton::Left)) =
                 (&mut open.view, ev.kind)
@@ -5823,9 +6797,26 @@ impl Pane for MailPane {
                 }
             }
         }
+        if self.setup_click(ev, ctx) {
+            return Handled::Yes;
+        }
         if self.part == Part::Whole && matches!(self.state, State::Open(_)) {
             let at = Position::new(ev.column, ev.row);
+            // Press and release can arrive before the next paint. A release over
+            // the old region must not undo a tab change or take keyboard focus.
+            if !matches!(
+                ev.kind,
+                MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            ) {
+                return Handled::No;
+            }
             if self.whole_layout.agent.contains(at) {
+                if self.whole_layout.agent.height == 1
+                    && !matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
+                {
+                    return Handled::Yes;
+                }
+                let previous = self.region;
                 self.region = MailRegion::Agent;
                 if !self.keyring.is_generation_unlocked(self.seen) {
                     self.follow_keyring();
@@ -5838,6 +6829,11 @@ impl Pane for MailPane {
                     AgentPanelAction::PassThrough
                 };
                 match action {
+                    AgentPanelAction::Settings => {
+                        self.region = previous;
+                        ctx.run("settings.agent", Vec::new());
+                        return Handled::Yes;
+                    }
                     AgentPanelAction::Handled | AgentPanelAction::Unfocus => {
                         self.keyring.touch_generation(self.seen);
                         return Handled::Yes;
@@ -5885,6 +6881,11 @@ impl Pane for MailPane {
                 if let State::Open(open) = &mut self.state {
                     open.agent.focused = false;
                     if let View::Read(reading) = &mut open.view {
+                        if reading.save.is_none()
+                            && reading.layout.inline.mouse(ev, ctx.double_click())
+                        {
+                            return Handled::Yes;
+                        }
                         match ev.kind {
                             MouseEventKind::ScrollUp => {
                                 reading.scroll = reading.scroll.saturating_sub(WHEEL_STEP)
@@ -5925,6 +6926,9 @@ impl Pane for MailPane {
         self.list_mouse(ev, selected_line, ctx)
     }
 
+    fn agent_mailbox(&self) -> Option<&dyn robotou_core::pane::AgentMailbox> {
+        (self.part == Part::Whole).then_some(self)
+    }
     fn scheduled_refresh(
         &mut self,
         managed: bool,
@@ -5937,20 +6941,122 @@ impl Pane for MailPane {
         if !start || !self.keyring.is_generation_unlocked(self.seen) {
             return vec![];
         }
-        let Some(open) = self.open_mut().filter(|open| Self::may_refresh(open)) else {
+        let Some(open) = self.open_mut() else {
             return vec![];
         };
-        open.boxes
-            .iter_mut()
-            .map(|mailbox| {
-                mailbox.last_bg_refresh = Instant::now();
-                mailbox.worker.track_refresh(mailbox.folder.clone(), PAGE)
-            })
-            .collect()
+        if !Self::may_refresh(open) {
+            // The fallback must keep counting even while a search or editor
+            // owns the foreground. Never change the selected folder.
+            return open
+                .boxes
+                .iter()
+                .filter(|b| b.worker.watching())
+                .map(|b| b.worker.track_refresh("INBOX".into(), PAGE))
+                .collect();
+        }
+        let mut jobs = Vec::new();
+        for mailbox in &mut open.boxes {
+            mailbox.last_bg_refresh = Instant::now();
+            jobs.push(mailbox.worker.track_refresh(mailbox.folder.clone(), PAGE));
+            if mailbox.worker.watching() && !mailbox.folder.eq_ignore_ascii_case("INBOX") {
+                jobs.push(mailbox.worker.track_refresh("INBOX".into(), PAGE));
+            }
+        }
+        jobs
+    }
+
+    fn set_desktop_notifications(&mut self, enabled: bool) {
+        self.desktop.enable(enabled && self.live_refresh);
+    }
+
+    fn set_live_refresh(&mut self, enabled: bool) {
+        self.live_refresh = enabled;
+        if !enabled {
+            self.desktop.enable(false);
+            self.arrivals = 0;
+        }
+        self.sync_watches();
+    }
+
+    fn tick_ctx(&mut self, ctx: &mut Ctx) -> bool {
+        let changed = self.tick();
+        // Only explicit sign-in can offer setup. No account data crosses into Calendar.
+        if let State::Open(open) = &mut self.state {
+            if std::mem::take(&mut open.offer_calendar)
+                && self.keyring.is_generation_unlocked(self.seen)
+            {
+                ctx.run("sync.offer_calendar", Vec::new());
+            }
+        }
+        let n = std::mem::take(&mut self.arrivals);
+        let unlocked = self.live_refresh && self.keyring.is_generation_unlocked(self.seen);
+        let delivery = self.desktop.poll(&self.keyring, self.seen);
+        if unlocked && delivery == Some(desktop::Delivery::Open) {
+            ctx.run("mail.open_tui", Vec::new());
+        }
+        let failed = delivery == Some(desktop::Delivery::Unavailable) && unlocked;
+        if failed {
+            ctx.notify(t!(
+                "Desktop notifications unavailable; keeping terminal alerts"
+            ));
+        }
+        if n > 0 && unlocked {
+            self.desktop
+                .notify(&self.keyring, self.seen, self.path.clone());
+            ctx.notify(t!("{n} new unread message(s)", n));
+        }
+        changed || (unlocked && (n > 0 || delivery.is_some()))
+    }
+
+    fn set_preview_visible(&mut self, visible: bool) {
+        if !visible {
+            if let Some(open) = self.open_mut() {
+                if let View::Read(reading) = &mut open.view {
+                    reading.layout.inline.release();
+                }
+            }
+        }
     }
 
     fn tick(&mut self) -> bool {
-        let mut changed = self.tick_mail();
+        let mut changed =
+            self.tick_mail() | self.poll_export() | self.poll_offline() | self.checkpoint(false);
+        if let State::Open(open) = &self.state {
+            let profile = open
+                .boxes
+                .first()
+                .and_then(|b| b.worker.local())
+                .unwrap_or_else(|| {
+                    robotou_mail::offline::Local::orphaned(
+                        &self.keyring,
+                        self.seen,
+                        open.vault.path(),
+                    )
+                });
+            let workers: Vec<_> = open.boxes.iter().map(|b| &b.worker).collect();
+            if self.scheduler.tick(profile, &workers) {
+                self.warn(t!("Review scheduled mail in Outbox (B)."));
+                changed = true;
+            }
+        } else {
+            self.scheduler = Default::default();
+        }
+        if let Some(open) = self.open_mut() {
+            if let View::Read(reading) = &mut open.view {
+                changed |= reading.layout.inline.tick();
+            }
+        }
+        changed |= self.outgoing.as_mut().is_some_and(outgoing::Tools::tick);
+        if let Some(open) = self.open_mut() {
+            if let View::Compose(c) = &mut open.view {
+                if let Some(ticket) = &c.ticket {
+                    let status = ticket.status();
+                    let now = (status.seconds, status.phase);
+                    changed |= c.countdown.replace(now) != Some(now);
+                }
+            }
+        }
+        self.sync_watches();
         if self.part == Part::Whole {
             if let State::Open(open) = &mut self.state {
                 let account = open
@@ -5977,6 +7083,13 @@ impl Pane for MailPane {
     }
 
     fn wants_esc(&self) -> bool {
+        if self.outgoing.is_some()
+            || self.quiet.is_some()
+            || self.contact_view.is_some()
+            || self.offline.view.is_some()
+        {
+            return true;
+        }
         match &self.state {
             State::Open(open)
                 if open.agent.focused || open.agent.session.pending_action().is_some() =>
@@ -5993,6 +7106,39 @@ impl Pane for MailPane {
         }
     }
 
+    fn esc_hint(&self) -> String {
+        if self.outgoing.is_some()
+            || self.quiet.is_some()
+            || self.contact_view.is_some()
+            || self.offline.view.is_some()
+        {
+            return t!("back");
+        }
+        if let State::Open(open) = &self.state {
+            if open.confirm.is_some() {
+                return "cancel".into();
+            }
+            if open.agent.focused {
+                return if open.agent.session.pending_action().is_some() {
+                    "Reject"
+                } else if open.agent.session.is_busy() {
+                    "cancel"
+                } else {
+                    "back"
+                }
+                .into();
+            }
+            if matches!(&open.view, View::Read(r) if r.save.is_none()) {
+                if self.region == MailRegion::List && open.boxes.iter().any(|b| !b.marks.is_empty())
+                {
+                    return "clear".into();
+                }
+                return "back".into();
+            }
+        }
+        "cancels".into()
+    }
+
     fn hints(&self) -> Vec<(String, String)> {
         self.mail_hints()
     }
@@ -6006,14 +7152,56 @@ impl Pane for MailPane {
     }
 
     fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
+        if (self.outgoing.is_some()
+            || self.quiet.is_some()
+            || self.contact_view.is_some()
+            || self.offline.view.is_some())
+            && !matches!(id, "mail.lock" | "mail.paste")
+        {
+            return false;
+        }
+        if id == "mail.export" && args.len() == 1 {
+            return args[0]
+                .parse()
+                .is_ok_and(|count| self.export_selected(count));
+        }
+        if let Some(&(_, _, _, code)) = MESSAGE_ACTIONS.iter().find(|action| action.0 == id) {
+            if !args.is_empty()
+                || !self
+                    .context_menu()
+                    .iter()
+                    .any(|item| item.command.as_str() == id)
+            {
+                return false;
+            }
+            let modifiers = if id == "mail.select_all" {
+                KeyModifiers::CONTROL
+            } else {
+                KeyModifiers::NONE
+            };
+            self.handle_key(KeyEvent::new(code, modifiers), ctx);
+            return true;
+        }
+        if id == "mail.local_drafts" && self.keyring.touch_generation(self.seen) {
+            self.show_recovery();
+            return true;
+        }
+        if id == "mail.contacts" && self.keyring.touch_generation(self.seen) {
+            self.show_contacts();
+            return true;
+        }
+        if id == "mail.offline" && self.keyring.touch_generation(self.seen) {
+            self.show_offline();
+            return true;
+        }
         // The panel's toolbar: the keys that write and read the folders again.
         let panel_key = match id {
-            "mail.write" => Some('c'),
-            "mail.refresh" => Some('g'),
+            "mail.write" => Some(KeyCode::Char('n')),
+            "mail.refresh" => Some(KeyCode::F(5)),
             _ => None,
         };
         if let Some(c) = panel_key.filter(|_| self.part == Part::Panel) {
-            self.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), ctx);
+            self.handle_key(KeyEvent::new(c, KeyModifiers::NONE), ctx);
             return true;
         }
         match id {
@@ -6030,21 +7218,34 @@ impl Pane for MailPane {
                 self.lock_on_purpose();
                 true
             }
-            "mail.web" => {
-                if self.web_action_available()
-                    && self.keyring.touch_generation(self.seen)
-                    && self.open_web_mail()
-                {
-                    ctx.run("mail.web_opened", Vec::new());
+            "mail.toggle_body"
+                if self.pane_actions_available() && self.keyring.touch_generation(self.seen) =>
+            {
+                if let State::Open(open) = &mut self.state {
+                    if let View::Read(r) = &mut open.view {
+                        if r.can_toggle_body() {
+                            self.region = MailRegion::Content;
+                            r.layout.inline.toggle();
+                            return true;
+                        }
+                    }
                 }
-                true
+                false
             }
             "mail.page" if self.part == Part::Whole => {
-                self.show_page(true);
+                if self.pane_actions_available() && self.keyring.touch_generation(self.seen) {
+                    self.request_page();
+                    for (command, args) in self.asks.drain(..) {
+                        ctx.run(command, args);
+                    }
+                }
                 true
             }
             _ if self.part == Part::Whole => match Go::parse(id, args) {
                 Ok(go) => {
+                    if go == Go::New {
+                        self.follow_keyring();
+                    }
                     self.last_key = Instant::now();
                     self.keyring.touch();
                     self.go(go);
@@ -6058,15 +7259,19 @@ impl Pane for MailPane {
 }
 
 impl MailPane {
-    fn agent_key(&mut self, key: KeyEvent) -> bool {
+    fn agent_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> bool {
         let action = {
             let State::Open(open) = &mut self.state else {
                 return false;
             };
-            if open.confirm.is_some() {
+            // Region navigation leaves an outstanding approval untouched.
+            if open.confirm.is_some() || (key.code == KeyCode::F(6) && key.modifiers.is_empty()) {
                 return false;
             }
             if key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                if key.kind != KeyEventKind::Press {
+                    return true;
+                }
                 open.agent.visible = !open.agent.visible;
                 if !open.agent.visible {
                     open.agent.focused = false;
@@ -6109,6 +7314,7 @@ impl MailPane {
         };
         match action {
             AgentPanelAction::LoadDraft(draft) => self.compose_agent_draft(*draft),
+            AgentPanelAction::Settings => ctx.run("settings.agent", Vec::new()),
             AgentPanelAction::Unfocus => self.region = MailRegion::Content,
             AgentPanelAction::Handled => {}
             AgentPanelAction::PassThrough => return false,
@@ -6147,6 +7353,7 @@ impl MailPane {
     fn cycle_region(&mut self) {
         let agent_visible = matches!(&self.state, State::Open(open) if open.agent.visible);
         self.region = match (self.region, agent_visible) {
+            (MailRegion::List, true) if self.setup.is_empty_screen() => MailRegion::Agent,
             (MailRegion::List, _) => MailRegion::Content,
             (MailRegion::Content, true) => MailRegion::Agent,
             (MailRegion::Content, false) | (MailRegion::Agent, _) => MailRegion::List,
@@ -6184,9 +7391,11 @@ impl MailPane {
         if self.part == Part::Whole
             && key.code == KeyCode::F(6)
             && key.modifiers.is_empty()
-            && matches!(&self.state, State::Open(open) if open.confirm.is_none())
+            && matches!(&self.state, State::Open(open) if open.confirm.is_none() && !matches!(open.view, View::AddAccount(_) | View::SigningIn(_)))
         {
-            self.cycle_region();
+            if key.kind == KeyEventKind::Press {
+                self.cycle_region();
+            }
             return Handled::Yes;
         }
         let enter = key.code == KeyCode::Enter;
@@ -6211,6 +7420,7 @@ impl MailPane {
                     } else if key.code == KeyCode::Esc && again.is_some() {
                         *again = None;
                         first.set("");
+                        self.message = None;
                         Handled::Yes
                     } else {
                         Handled::No
@@ -6220,7 +7430,11 @@ impl MailPane {
                     None if first.text.chars().count() < MIN_PASSPHRASE => {
                         self.warn(t!("use at least {n} characters", n = MIN_PASSPHRASE));
                     }
-                    None => *again = Some(Field::secret()),
+                    None => {
+                        self.message = None;
+                        *again = Some(Field::secret());
+                    }
+                    Some(a) if a.text.is_empty() => {}
                     Some(a) if a.text != first.text => {
                         *again = None;
                         first.set("");
@@ -6263,12 +7477,13 @@ impl MailPane {
                     .saturating_add(WHEEL_STEP)
                     .min(mailbox.row_count().saturating_sub(1));
                 mailbox.follow_selection = false;
+                mailbox.older(false);
                 return Handled::Yes;
             }
             MouseEventKind::Down(MouseButton::Left | MouseButton::Right) => {}
             _ => return Handled::No,
         }
-        let Some((_, index)) = hits.iter().find(|(rect, _)| rect.contains(at)) else {
+        let Some((rect, index)) = hits.iter().find(|(rect, _)| rect.contains(at)) else {
             return Handled::Yes;
         };
         let old = mailbox.selected().map(|message| mailbox.key(message.uid));
@@ -6277,7 +7492,18 @@ impl MailPane {
         let selected = mailbox.selected().map(|message| mailbox.key(message.uid));
         let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
         let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
-        if ev.kind == MouseEventKind::Down(MouseButton::Left) && ctrl {
+        let checkbox = ev.column == rect.x && ev.row == rect.y && !shift;
+        if ev.kind == MouseEventKind::Down(MouseButton::Right)
+            && selected
+                .as_ref()
+                .is_some_and(|key| mailbox.marks.contains(key))
+        {
+            return Handled::Yes;
+        }
+        if ev.kind == MouseEventKind::Down(MouseButton::Left) && (ctrl || checkbox) {
+            if ctx.double_click() {
+                return Handled::Yes;
+            }
             if let Some(key) = selected {
                 mailbox.marks.toggle(key);
             }
@@ -6375,6 +7601,9 @@ impl MailPane {
                 }
             }
         }
+        if message_list && ev.kind == MouseEventKind::ScrollDown {
+            open.boxes[current].older(false);
+        }
         match action {
             Some(ListMouse::Activate) if ev.modifiers.is_empty() => self.handle_key(enter(), ctx),
             Some(_) => {
@@ -6383,6 +7612,27 @@ impl MailPane {
                 Handled::Yes
             }
             None => Handled::No,
+        }
+    }
+
+    fn sync_watches(&self) {
+        if let State::Open(open) = &self.state {
+            let active = self.live_refresh.then_some((&self.keyring, self.seen));
+            for b in &open.boxes {
+                b.worker.watch_inbox(active);
+            }
+        }
+    }
+
+    fn announce(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        if self.live_refresh {
+            self.arrivals = self.arrivals.saturating_add(n);
+        }
+        if !matches!(self.message, Some((_, true))) {
+            self.say(t!("{n} new unread message(s)", n));
         }
     }
 
@@ -6450,7 +7700,7 @@ impl MailPane {
                         .accounts
                         .iter()
                         .cloned()
-                        .map(|a| Mailbox::for_part(part, a))
+                        .map(|a| Mailbox::for_part(part, a, &vault, &self.keyring, self.seen))
                         .collect();
                     let n = vault.accounts.len();
                     let agent_accounts = vault.accounts.clone();
@@ -6458,6 +7708,7 @@ impl MailPane {
                     let agent = if let Some(mut pending) = self.parked_agent.take() {
                         pending.resume_pending_after_unlock(
                             agent_accounts.clone(),
+                            vault.path(),
                             Some(on_renewed.clone()),
                             Arc::clone(&self.keyring),
                             self.seen,
@@ -6467,6 +7718,7 @@ impl MailPane {
                     } else {
                         MailAgentPanel::new_bound(
                             agent_accounts,
+                            vault.path(),
                             Some(on_renewed),
                             Arc::clone(&self.keyring),
                             self.seen,
@@ -6474,6 +7726,7 @@ impl MailPane {
                         )
                     };
                     self.state = State::Open(Box::new(Open {
+                        offer_calendar: false,
                         vault,
                         boxes,
                         current: 0,
@@ -6531,7 +7784,30 @@ impl MailPane {
             }
         }
         let mut replies = Vec::new();
-        for (i, b) in open.boxes.iter().enumerate() {
+        for (i, b) in open.boxes.iter_mut().enumerate() {
+            if let Some(rx) = b.startup.take() {
+                match rx.try_recv() {
+                    Err(TryRecvError::Empty) => b.startup = Some(rx),
+                    Ok(Some(results)) if b.messages.is_empty() && !b.search_active => {
+                        b.cached = results
+                            .hits
+                            .iter()
+                            .filter(|h| h.folder == b.folder)
+                            .take(50)
+                            .map(|h| {
+                                format!(
+                                    "{} · {} · {}",
+                                    h.synced_utc(),
+                                    h.summary.from,
+                                    h.summary.subject
+                                )
+                            })
+                            .collect();
+                        dirty |= !b.cached.is_empty();
+                    }
+                    _ => {}
+                }
+            }
             while let Some(r) = b.worker.try_recv() {
                 replies.push((i, r));
             }
@@ -6540,10 +7816,24 @@ impl MailPane {
             View::SigningIn(s) => s.done.try_recv().ok(),
             _ => None,
         };
-        let composing = matches!(open.view, View::Compose(_));
         for (i, r) in replies {
             self.take_reply(i, r);
             dirty = true;
+        }
+        if let Some(open) = self.open_mut() {
+            for b in &mut open.boxes {
+                if let Some(sync) = b
+                    .worker
+                    .local()
+                    .and_then(|l| l.sync_snapshot(Some(b.sync.revision)))
+                {
+                    if let Some(c) = sync.folder("INBOX") {
+                        b.inbox.unread = c.unread;
+                    }
+                    b.sync = sync;
+                    dirty = true;
+                }
+            }
         }
         if let Some(result) = signed_in {
             if let Some(open) = self.open_mut() {
@@ -6553,56 +7843,107 @@ impl MailPane {
             }
             dirty = true;
         }
-        if composing
-            && !self.keyring.has_activity_lease()
-            && self.keyring.idle() >= AUTO_LOCK.saturating_sub(Duration::from_secs(60))
-        {
-            self.warn(t!("Mail will lock soon; save the draft to the mailbox now. Unsaved changes have no durable backup."));
-            dirty = true;
-        }
-        if let Some(generation) = self.keyring.lock_if_idle(AUTO_LOCK) {
-            self.seen = generation;
-            self.lock_here();
-            self.warn(t!("Locked due to inactivity. Unsaved draft changes may be lost; only a confirmed mailbox draft can be reopened."));
-            return true;
-        }
         dirty
     }
 
     fn mail_hints(&self) -> Vec<(String, String)> {
+        const LIST_HINTS: &[(&str, &str)] = &[
+            ("Space", "Select / deselect message"),
+            ("C", "Bayesian categories"),
+            ("Ctrl+A", "select all"),
+            ("Shift+↑/↓", "Extend selection"),
+            ("Enter", "read"),
+            ("Ctrl+F", "search"),
+            ("U", "Local drafts"),
+            ("K", "Contacts"),
+            ("O", "Offline mail"),
+            ("N", "Desktop quiet hours"),
+            ("B", "Outbox"),
+            ("!/*/@", "filters"),
+            ("T", "threads"),
+            ("n", "write"),
+            ("r", "reply"),
+            ("R", "reply all"),
+            ("f", "forward"),
+            ("Delete", "delete"),
+            ("m", "move"),
+            ("J", "Spam"),
+            ("H", "Not spam"),
+            ("u", "read/unread"),
+            ("s", "star"),
+            ("F5", "refresh"),
+            ("F", "folders"),
+            ("Tab", "next account"),
+            ("A", "add account"),
+            ("L", "lock"),
+        ];
+        if self.outgoing.is_some()
+            || self.quiet.is_some()
+            || self.contact_view.is_some()
+            || self.offline.view.is_some()
+        {
+            return vec![("Esc".into(), t!("back")), ("L".into(), t!("lock"))];
+        }
         let pairs: &[(&str, &str)] = match &self.state {
+            State::Open(open)
+                if matches!(
+                    open.confirm,
+                    Some(Confirm::DeleteMessage { .. } | Confirm::DeleteMessages(_))
+                ) =>
+            {
+                &[("Delete / y", "confirm"), ("Esc", "cancel")]
+            }
             State::Open(open) if open.confirm.is_some() => &[("y", "yes"), ("other", "no")],
+            State::Open(open) if open.agent.visible && open.agent.focused => {
+                if open.agent.session.pending_action().is_some() {
+                    &[("y", "Approve"), ("n", "Reject"), ("Esc", "Reject")]
+                } else if open.agent.session.is_busy() {
+                    &[("Esc", "cancel")]
+                } else {
+                    &[
+                        ("Enter", "Send to Mail Agent"),
+                        ("Ctrl+U", "clear"),
+                        ("Esc", "back"),
+                        ("Ctrl+G", "Toggle Mail Agent"),
+                    ]
+                }
+            }
+            State::Open(open)
+                if self.part == Part::Panel
+                    && open.boxes.is_empty()
+                    && matches!(open.view, View::List)
+                    && robotou_core::graphics::cell_size().is_some() =>
+            {
+                &[
+                    ("Enter", "add account"),
+                    ("A", "add account"),
+                    ("L", "lock"),
+                ]
+            }
             State::Open(open) if self.part == Part::Panel && matches!(open.view, View::List) => &[
                 ("Enter", "open"),
                 ("→/←", "expand/collapse"),
-                ("c", "write"),
+                ("n", "write"),
                 ("A", "add account"),
                 ("X", "remove account"),
-                ("g", "refresh"),
+                ("F5", "refresh"),
                 ("L", "lock"),
             ],
+            State::Open(open)
+                if self.region == MailRegion::List
+                    && !self.whole_layout.list.is_empty()
+                    && matches!(open.view, View::Read(_) | View::Compose(_)) =>
+            {
+                LIST_HINTS
+            }
             State::Open(open) => match &open.view {
-                View::List if open.boxes.is_empty() => &[("A", "add account"), ("L", "lock")],
-                View::List => &[
-                    ("Space", "mark"),
-                    ("Enter", "read"),
-                    ("/", "search"),
-                    ("!/*/@", "filters"),
-                    ("T", "threads"),
-                    ("c", "write"),
-                    ("r", "reply"),
-                    ("R", "reply all"),
-                    ("f", "forward"),
-                    ("d", "delete"),
-                    ("m", "move"),
-                    ("u", "read/unread"),
-                    ("s", "star"),
-                    ("g", "refresh"),
-                    ("F", "folders"),
-                    ("Tab", "next account"),
+                View::List if open.boxes.is_empty() => &[
+                    ("Enter", "add account"),
                     ("A", "add account"),
+                    ("B", "Outbox"),
                     ("L", "lock"),
                 ],
+                View::List => LIST_HINTS,
                 View::Read(r)
                     if r.save
                         .as_ref()
@@ -6621,12 +7962,16 @@ impl MailPane {
                     ("Esc", "cancel"),
                 ],
                 View::Read(_) => &[
+                    ("C", "Bayesian categories"),
                     ("r", "reply"),
                     ("R", "reply all"),
                     ("f", "forward"),
-                    ("d", "delete"),
-                    ("o", "browser with pictures"),
-                    ("O", "browser without network pictures"),
+                    ("Delete", "delete"),
+                    ("P", "Keep offline"),
+                    ("J", "Spam"),
+                    ("H", "Not spam"),
+                    ("U", "Unsubscribe options"),
+                    ("I", "Calendar invitation"),
                     ("v", "export message"),
                     ("1-9", "save attachment"),
                     ("Esc", "back"),
@@ -6635,19 +7980,25 @@ impl MailPane {
                     ("Enter", "open"),
                     ("n/N", "new folder / inside selected"),
                     ("m", "rename folder"),
-                    ("x", "delete folder"),
+                    ("J", "Set Junk folder"),
+                    ("Delete", "delete folder"),
                     ("E", "empty folder"),
                     ("Esc", "back"),
                 ],
                 View::MoveFolders(_, _) => &[("Enter", "choose"), ("Esc", "back")],
+                View::Compose(c) if c.ticket.is_some() => &[("z", "Undo send")],
                 View::Compose(_) => &[
                     ("Tab", "next field"),
+                    ("F3", "Templates"),
+                    ("F7", "Schedule"),
+                    ("F8", "Send now"),
+                    ("F4", "Save locally"),
                     ("Ctrl+S", "save draft"),
                     ("Ctrl+Enter", "send"),
                     ("Esc", "cancel"),
                 ],
                 View::AddAccount(_) => {
-                    &[("Tab", "next field"), ("Ctrl+S", "add"), ("Esc", "cancel")]
+                    &[("Tab", "next field"), ("Ctrl+S", "add"), ("Esc", "cancels")]
                 }
                 View::SigningIn(_) => &[
                     ("Tab", "copy address"),
@@ -6655,6 +8006,16 @@ impl MailPane {
                     ("Esc", "cancel"),
                 ],
             },
+            State::Locked(_) if robotou_core::graphics::cell_size().is_some() => {
+                &[("Enter", "Unlock")]
+            }
+            State::Create { again, .. } if robotou_core::graphics::cell_size().is_some() => {
+                if again.is_some() {
+                    &[("Enter", "Create vault")]
+                } else {
+                    &[("Enter", "continue")]
+                }
+            }
             State::Locked(_) | State::Create { .. } => &[("Enter", "ok")],
             _ => &[],
         };
@@ -6662,10 +8023,17 @@ impl MailPane {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        if self.web_action_available() {
-            hints.insert(1.min(hints.len()), ("W".into(), "Open Web Mail".into()));
+        if let Some(r) = self.current_reading().filter(|r| {
+            self.pane_actions_available()
+                && r.can_toggle_body()
+                && (self.region == MailRegion::Content || self.whole_layout.list.is_empty())
+        }) {
+            hints.insert(0, ("o".into(), "Preview in workspace".into()));
+            hints.insert(0, ("h".into(), r.layout.inline.action().into()));
         }
-        if self.part == Part::Whole && matches!(self.state, State::Open(_)) {
+        if self.part == Part::Whole
+            && matches!(&self.state, State::Open(o) if o.confirm.is_none() && !matches!(o.view, View::AddAccount(_) | View::SigningIn(_)))
+        {
             hints.insert(0, ("F6".into(), "next region".into()));
         }
         hints

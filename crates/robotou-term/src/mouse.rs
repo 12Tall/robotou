@@ -80,14 +80,14 @@ pub fn report(ev: &MouseEvent, mode: MouseProtocolMode) -> Option<Vec<u8>> {
     Some(sgr_sequence(code, ev.column, ev.row, press))
 }
 
-/// The index of the sub-tab label under `column`. Each label is drawn as its text followed by
+/// The tab and whether its × was hit. Each label ends in " × " and is followed by
 /// one space; `widths` holds the text widths in cells.
-pub fn strip_index(widths: &[usize], column: u16) -> Option<usize> {
+pub fn strip_hit(widths: impl IntoIterator<Item = usize>, column: u16) -> Option<(usize, bool)> {
     let mut start = 0usize;
-    for (index, width) in widths.iter().enumerate() {
+    for (index, width) in widths.into_iter().enumerate() {
         let end = start + width + 1;
         if usize::from(column) < end {
-            return Some(index);
+            return Some((index, width >= 3 && usize::from(column) + 3 == end));
         }
         start = end;
     }
@@ -217,16 +217,18 @@ mod tests {
 
     #[test]
     fn strip_index_follows_the_labels() {
-        // Labels " 1 code " (8 cells) and " 2 sql " (7 cells), each followed by a space.
+        // Each label ends in a close button and padding.
         let widths = [8, 7];
-        assert_eq!(strip_index(&widths, 0), Some(0));
+        assert_eq!(strip_hit(widths, 0), Some((0, false)));
         assert_eq!(
-            strip_index(&widths, 8),
-            Some(0),
+            strip_hit(widths, 8),
+            Some((0, false)),
             "the space after the first label"
         );
-        assert_eq!(strip_index(&widths, 9), Some(1));
-        assert_eq!(strip_index(&widths, 16), Some(1));
-        assert_eq!(strip_index(&widths, 17), None);
+        assert_eq!(strip_hit(widths, 9), Some((1, false)));
+        assert_eq!(strip_hit(widths, 16), Some((1, false)));
+        assert_eq!(strip_hit(widths, 6), Some((0, true)));
+        assert_eq!(strip_hit(widths, 14), Some((1, true)));
+        assert_eq!(strip_hit(widths, 17), None);
     }
 }
