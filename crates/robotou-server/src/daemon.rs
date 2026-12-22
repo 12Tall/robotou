@@ -653,6 +653,7 @@ fn subscribe_to_session(
 #[derive(Default)]
 struct SessionLabel {
     text: String,
+    closed: bool,
     // Queue at most one wake-up per watcher. Never block on a slow peer under a session lock.
     watchers: HashMap<u64, SyncSender<()>>,
 }
@@ -1361,6 +1362,10 @@ impl Server {
             integration,
             environment,
         )?);
+        // Restore before publishing the session to list/attach/watch clients.
+        if let Some(label) = crate::labels::load(&self.place, &session.cwd, name) {
+            lock(&session.label).text = label;
+        }
         let reader = lock(&session.master)
             .as_ref()
             .expect("a new session has its PTY")
@@ -1406,7 +1411,9 @@ fn watch_exit(server: &Server, session: &Arc<Session>) {
             .is_some_and(|s| Arc::ptr_eq(s, session))
         {
             sessions.remove(&session.name);
-            lock(&session.label).watchers.clear();
+            let mut label = lock(&session.label);
+            label.closed = true;
+            label.watchers.clear();
         }
     }
     // Ended because the server stops: its clients are hung up and see a lost connection (for
@@ -1883,8 +1890,7 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
         }
         Op::Which { names } => conn.reply(&Reply::ok(rid, crate::host::which_all(&names))),
         Op::SetSessionLabel { name, label } => {
-            if label.encode_utf16().count() > 64 || label.chars().any(|c| c.is_control()
-                || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}')) {
+            if !crate::labels::valid(&label) {
                 return conn.reply(&Reply::error(rid, "invalid", "invalid terminal label"));
             }
             let session = lock(&server.sessions).get(&name).cloned();
@@ -1892,8 +1898,19 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                 return conn.reply(&Reply::error(rid, "missing", format!("no session {name}")));
             };
             let mut current = lock(&session.label);
-            if current.text != label.trim() {
-                current.text = label.trim().to_owned();
+            if current.closed {
+                drop(current);
+                return conn.reply(&Reply::error(rid, "missing", format!("no session {name}")));
+            }
+            let label = label.trim();
+            // Serialize persistence with updates and explicit removal. A failed
+            // write must never replace the last acknowledged name or notify peers.
+            if let Err(e) = crate::labels::save(&server.place, &session.cwd, &name, label) {
+                drop(current);
+                return conn.reply(&Reply::error(rid, "io", e.to_string()));
+            }
+            if current.text != label {
+                current.text = label.to_owned();
                 for notify in current.watchers.values() {
                     let _ = notify.try_send(());
                 }
@@ -2543,6 +2560,18 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             let session = lock(&server.sessions).get(&name).cloned();
             match session {
                 Some(session) => {
+                    // Explicit kill retires the ID. A normal shell exit or
+                    // daemon restart preserves its workspace name.
+                    let mut label = lock(&session.label);
+                    if !label.closed && !label.text.is_empty() {
+                        if let Err(e) = crate::labels::save(&server.place, &session.cwd, &name, "")
+                        {
+                            drop(label);
+                            return conn.reply(&Reply::error(rid, "io", e.to_string()));
+                        }
+                    }
+                    label.closed = true;
+                    drop(label);
                     session.kill();
                     conn.reply(&Reply::ok(rid, ()))
                 }

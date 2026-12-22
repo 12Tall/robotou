@@ -3441,6 +3441,56 @@ fn terminal_labels_notify_two_clients_without_retargeting_or_polluting_the_pty()
 }
 
 #[test]
+fn terminal_labels_restore_only_the_same_workspace_and_can_be_cleared() {
+    let server = TestServer::start();
+    let client = server.client();
+    let first = attach(&server, "build");
+    client.set_session_label("build", "编译").unwrap();
+    client.set_session_label("build", "编译 2").unwrap();
+    let exit = |term: Attached| {
+        term.input(b"exit\r").unwrap();
+        wait_for("expected shell exit", || client.list().unwrap().is_empty());
+    };
+    exit(first);
+    let other = tempfile::tempdir().unwrap();
+    let second = client
+        .attach(
+            "build",
+            &other.path().to_string_lossy(),
+            shell_and_sum().0,
+            24,
+            80,
+        )
+        .unwrap();
+    assert_eq!(client.list().unwrap()[0].display_name, "");
+    client.set_session_label("build", "unrelated").unwrap();
+    exit(second);
+    let third = attach(&server, "build");
+    assert_eq!(client.list().unwrap()[0].display_name, "编译 2");
+    let watch = client.watch_session_label("build").unwrap();
+    assert_eq!(
+        watch.recv_timeout(Duration::from_secs(3)).unwrap(),
+        Some(crate::ChannelEvent::Data(
+            serde_json::to_vec("编译 2").unwrap()
+        ))
+    );
+    client.set_session_label("build", "").unwrap();
+    exit(third);
+    let _last = attach(&server, "build");
+    assert_eq!(client.list().unwrap()[0].display_name, "");
+}
+
+#[test]
+fn terminal_label_write_failure_does_not_publish_or_prevent_attachment() {
+    let server = TestServer::start();
+    std::fs::write(server.place.dir().join("workspace-labels-v1"), b"blocked").unwrap();
+    let _term = attach(&server, "build");
+    let client = server.client();
+    assert!(client.set_session_label("build", "new").is_err());
+    assert_eq!(client.list().unwrap()[0].display_name, "");
+}
+
+#[test]
 fn label_protocol_keeps_older_lists_and_public_cli_arities() {
     let old: crate::SessionInfo =
         serde_json::from_str(r#"{"name":"t","clients":0,"activity":0,"command":"sh","dir":"."}"#)
