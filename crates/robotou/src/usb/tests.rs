@@ -146,6 +146,11 @@ fn usb_completion_appends_one_model_and_excludes_ineligible_devices() {
 #[test]
 fn usb_popup_is_read_only_and_rejects_action_arguments() {
     let mut app = App::new_default();
+    app.execute(
+        "addons.configure",
+        vec!["[advanced]\nusb_mapping=true".into()],
+    )
+    .unwrap();
     for command in ["remote.usb", "remote.usb.list"] {
         assert!(app.execute(command, vec!["attach".into()]).is_err());
     }

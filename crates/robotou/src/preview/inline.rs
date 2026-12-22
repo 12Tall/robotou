@@ -1,4 +1,5 @@
 //! A focused full-screen image preview. Only a bounded worker reads or decodes images.
+mod badge;
 pub(crate) mod graphics;
 mod web;
 use crate::{app::App, remote_file_ops::FileWebPreviewPermit};
@@ -240,7 +241,9 @@ impl App {
                 return state.login_paint(Rect::new(0, 0, w, h), self.image_display);
             }
         }
-        let viewer = self.inline_image.as_ref()?;
+        let Some(viewer) = self.inline_image.as_ref() else {
+            return badge::paint(self, Rect::new(0, 0, w, h));
+        };
         if viewer.screen != Rect::new(0, 0, w, h) || viewer.display != self.image_display {
             return None;
         }

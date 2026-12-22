@@ -126,6 +126,13 @@ pub enum Change {
 }
 
 impl Change {
+    pub fn usb_mapping(&self) -> bool {
+        matches!(self, Self::Set(at, _) | Self::Remove(at) if *at == path(&["advanced","usb_mapping"]))
+    }
+
+    pub fn launcher_order(&self) -> bool {
+        matches!(self, Self::Set(at, _) | Self::Remove(at) if *at == path(&["ui","launcher_order"]))
+    }
     pub fn sync(&self) -> bool {
         matches!(self, Self::Set(at, _) | Self::Remove(at) if matches!(at.first(),Some(Seg::Key(k)) if k=="sync"))
     }
@@ -1101,6 +1108,12 @@ impl Form {
         if typed.is_empty() {
             return Outcome::Change(Change::Remove(field.path), field.label);
         }
+        if field.path == path(&["ui", "launcher_order"])
+            && crate::persist::parse_launcher_order(typed).is_err()
+        {
+            self.editing = Some(input);
+            return Outcome::Change(Change::Set(field.path, Value::from(typed)), field.label);
+        }
         let value = match field.control {
             Control::Number(..) => match typed.parse::<i64>() {
                 Ok(n) => Value::from(n),
@@ -1832,7 +1845,20 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
     }
 
     out.push(Row::Heading("Add-ons"));
+    let order = path(&["ui", "launcher_order"]);
+    out.push(Row::Field(Field {
+        value: lookup(table, &order).map(shown),
+        path: order,
+        label: tr("Launcher order").to_string(),
+        help: "Space-separated IDs, e.g. db mail otp calendar todo. Settings stays last.",
+        control: Control::Text,
+        default: "db mail otp".into(),
+        on: false,
+    }));
     for descriptor in crate::addons::descriptors() {
+        if descriptor.id.as_str() == "quark" {
+            continue;
+        }
         let enabled_path = path(&["addons", descriptor.id.as_str(), "enabled"]);
         let enabled = lookup(table, &enabled_path);
         let default = crate::addons::default_enabled(descriptor.id.as_str());
@@ -1855,6 +1881,32 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
                 },
             ));
         }
+    }
+
+    out.push(Row::Heading("Advanced features"));
+    let usb_enabled = crate::addons::usb_configured(table);
+    for (at, label, help) in [
+        (
+            path(&["addons", "quark", "enabled"]),
+            "Quark Drive",
+            "Show Quark Drive in File. Unmount before disabling.",
+        ),
+        (
+            path(&["advanced", "usb_mapping"]),
+            "USB mapping",
+            "Show USB devices in File and remote host settings. Turning off stops sharing.",
+        ),
+    ] {
+        let value = lookup(table, &at);
+        out.push(Row::Field(Field {
+            path: at,
+            label: tr(label).to_string(),
+            help,
+            control: Control::Toggle,
+            default: "false".into(),
+            value: value.map(shown),
+            on: value.and_then(toml::Value::as_bool).unwrap_or(false),
+        }));
     }
 
     out.push(Row::Heading("Plugins"));
@@ -1957,6 +2009,9 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
             ("root", "The project folder on the host"),
             ("usb", "Ctrl+Space selects USB models. Saving allows future mapping attempts for each VID:PID. Forwarding is inactive."),
         ] {
+            if key == "usb" && !usb_enabled {
+                continue;
+            }
             let at = vec![
                 Seg::Key("remote".into()),
                 Seg::Key("hosts".into()),
@@ -2186,7 +2241,33 @@ mod tests {
     use super::*;
 
     const HOST: &str =
-        "[[remote.hosts]]\nid='dev'\ndestination='lab'\nroot='/work' # keep\nusb=['1234:abcd']\n";
+        "[advanced]\nusb_mapping=true\n[[remote.hosts]]\nid='dev'\ndestination='lab'\nroot='/work' # keep\nusb=['1234:abcd']\n";
+
+    #[test]
+    fn advanced_switches_preserve_host_models_and_hide_the_field_on_reset() {
+        let old = HOST.split_once("[[remote.hosts]]").unwrap().1;
+        let old = format!("[[remote.hosts]]{old}");
+        let mut form = Form::new(&old);
+        assert!(!form.select("remote.hosts.usb"));
+        for path in ["addons.quark.enabled", "advanced.usb_mapping"] {
+            assert!(form.select(path));
+            assert!(!form.selected_field().unwrap().on);
+        }
+        let Outcome::Change(set, _) = form.activate(1) else {
+            panic!()
+        };
+        let edited = apply(&old, &set).unwrap();
+        form.reload(&edited);
+        assert!(form.select("remote.hosts.usb"));
+        assert!(form.select("advanced.usb_mapping"));
+        let Outcome::Change(reset, _) = form.reset() else {
+            panic!()
+        };
+        let reset = apply(&edited, &reset).unwrap();
+        assert!(reset.contains("usb=['1234:abcd']"));
+        form.reload(&reset);
+        assert!(!form.select("remote.hosts.usb"));
+    }
 
     #[test]
     fn usb_model_completion_preserves_existing_entries_and_rechecks_host_before_save() {
@@ -2221,7 +2302,7 @@ mod tests {
             panic!()
         };
         assert!(apply(&updated.replace("dev", "other"), &remove).is_err());
-        assert!(!apply(&updated, &remove).unwrap().contains("usb"));
+        assert!(!apply(&updated, &remove).unwrap().contains("usb="));
     }
 
     #[test]
@@ -2571,6 +2652,34 @@ mod tests {
         let metadata = std::fs::metadata(&executable).unwrap();
 
         assert!(executable_file(&executable, &metadata, &[".exe".into()]));
+    }
+
+    #[test]
+    fn launcher_order_round_trips_and_invalid_input_stays_editable() {
+        let text = "# keep\n[ui]\nhints = 'smart'\n".to_owned();
+        let mut form = Form::new(&text);
+        assert!(form.select("ui.launcher_order"));
+        form.handle_key(&KeyCode::Enter.into());
+        form.paste("otp calendar db");
+        let Outcome::Change(set, _) = form.handle_key(&KeyCode::Enter.into()) else {
+            panic!()
+        };
+        assert!(set.launcher_order());
+        let edited = apply(&text, &set).unwrap();
+        assert!(edited.contains("# keep"));
+        assert_eq!(
+            crate::persist::ui_launcher_order(&edited).unwrap(),
+            ["otp", "calendar", "db"]
+        );
+        form.reload(&edited);
+        assert!(form.select("ui.launcher_order"));
+        form.handle_key(&KeyCode::Enter.into());
+        form.paste(" otp");
+        let Outcome::Change(bad, _) = form.handle_key(&KeyCode::Enter.into()) else {
+            panic!()
+        };
+        assert!(crate::persist::ui_launcher_order(&apply(&edited, &bad).unwrap()).is_err());
+        assert!(form.editing.is_some());
     }
 
     #[test]

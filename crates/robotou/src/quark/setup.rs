@@ -1,10 +1,7 @@
-//! Web access and optional local application registration.
+//! Authorize robotou with a registered Quark application.
 use super::*;
 use robotou_core::clipboard::{Clipboard, Copied};
 use zeroize::{Zeroize, Zeroizing};
-
-// The website owns its QR code. Its browser session never authorizes this client.
-pub(super) const WEBSITE: &str = "https://pan.quark.cn/";
 
 #[derive(Default)]
 pub(super) struct Welcome {
@@ -14,10 +11,8 @@ pub(super) struct Welcome {
 }
 
 pub(super) enum Action {
-    LoginQr,
+    Login,
     RegisterQr,
-    OpenWeb,
-    CopyLink,
     Advanced,
     Close,
 }
@@ -25,23 +20,19 @@ pub(super) enum Action {
 impl Welcome {
     pub fn rows(&self) -> Vec<String> {
         let mut rows = vec![
-            tr("Sign in with a Quark QR code").into(),
-            tr("Open Quark to scan a QR code").into(),
-            tr("Advanced setup for robotou").into(),
+            tr("Set up browser authorization").into(),
             tr("Register a QR app").into(),
-            format!("{WEBSITE}  Ctrl+C"),
-            tr("Web sign-in only.").into(),
+            tr("Sign in with saved settings").into(),
         ];
-        if let Some(problem) = self.problem {
-            rows.push(problem.text().into());
-        } else {
-            rows.push(tr("QR sign-in requires an approved Quark agent.").into());
+        if let Some(error) = self.problem {
+            rows.push(error.text().into());
         }
+        rows.push(tr("Website login cannot connect robotou.").into());
         rows
     }
 
     pub fn choose(&mut self, at: usize) {
-        self.focus = at.min(3);
+        self.focus = at.min(2);
     }
 
     pub fn key(&mut self, key: KeyEvent) -> Option<Action> {
@@ -51,42 +42,21 @@ impl Welcome {
         let key = robotou_core::suggest::form_key(key);
         match key.code {
             KeyCode::Esc => return Some(Action::Close),
-            KeyCode::Down | KeyCode::Tab => self.focus = (self.focus + 1) % 4,
-            KeyCode::Up | KeyCode::BackTab => self.focus = (self.focus + 3) % 4,
+            KeyCode::Down | KeyCode::Tab => self.focus = (self.focus + 1) % 3,
+            KeyCode::Up | KeyCode::BackTab => self.focus = (self.focus + 2) % 3,
             KeyCode::Home => self.focus = 0,
-            KeyCode::End => self.focus = 3,
+            KeyCode::End => self.focus = 2,
             KeyCode::Enter if key.modifiers.is_empty() => {
                 return Some(match self.focus {
-                    0 => Action::LoginQr,
-                    1 => Action::OpenWeb,
-                    2 => Action::Advanced,
-                    _ => Action::RegisterQr,
+                    0 => Action::Advanced,
+                    1 => Action::RegisterQr,
+                    _ => Action::Login,
                 })
             }
-            _ if robotou_core::keymap::control(&key, 'l') => return Some(Action::LoginQr),
-            _ if robotou_core::keymap::control(&key, 'c') => return Some(Action::CopyLink),
+            _ if robotou_core::keymap::control(&key, 'l') => return Some(Action::Login),
             _ => (),
         }
         None
-    }
-
-    pub fn copy(&mut self, clipboard: &mut Clipboard) {
-        self.notice = Some(match clipboard.set(WEBSITE) {
-            Copied::System => tr("Web link copied"),
-            Copied::Terminal => tr("Link sent to terminal"),
-            Copied::Internal => tr("Copied inside robotou only"),
-        });
-    }
-
-    pub fn open(mut self, launch: impl FnOnce(&str) -> crate::web_local::LaunchMode) -> Self {
-        self.notice = Some(match launch(WEBSITE) {
-            crate::web_local::LaunchMode::Unavailable(_) => {
-                self.focus = 1;
-                tr("No browser. Copy the link.")
-            }
-            _ => tr("Continue in your browser"),
-        });
-        self
     }
 }
 

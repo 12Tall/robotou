@@ -246,6 +246,7 @@ pub(crate) fn start_with_setup(
     }
     // The agent reads its providers and `[agent]` section from the same config file.
     let config_text = user_config_text();
+    app.launcher_order = ui_launcher_order(&config_text).unwrap_or_default();
     let mut remote_notice = None;
     match robotou_remote::hosts::profiles_from_toml(&config_text) {
         Ok(hosts) => app.remote.hosts = hosts,
@@ -416,6 +417,30 @@ pub fn terminal_keep_running(text: &str) -> Result<Option<bool>, String> {
         Some(toml::Value::Boolean(on)) => Ok(Some(*on)),
         Some(_) => Err(t!("[terminal] keep_running must be true or false")),
     }
+}
+
+/// Unavailable add-ons retain their position across builds and profiles.
+pub fn ui_launcher_order(text: &str) -> Result<Vec<String>, String> {
+    let value: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    let Some(value) = value.get("ui").and_then(|ui| ui.get("launcher_order")) else {
+        return Ok(Vec::new());
+    };
+    let invalid = || t!("Use unique launcher IDs separated by spaces. Settings stays last.");
+    parse_launcher_order(value.as_str().ok_or_else(invalid)?)
+}
+
+pub(crate) fn parse_launcher_order(value: &str) -> Result<Vec<String>, String> {
+    let invalid = || t!("Use unique launcher IDs separated by spaces. Settings stays last.");
+    let mut order = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for id in value.split_whitespace() {
+        let id = id.to_ascii_lowercase();
+        if id == "settings" || crate::addons::id(&id).is_none() || !seen.insert(id.clone()) {
+            return Err(invalid());
+        }
+        order.push(id);
+    }
+    Ok(order)
 }
 
 /// `[ui] hints` of a `config.toml` text: smart (the default), always or off.

@@ -177,6 +177,7 @@ pub struct Change {
 pub enum Edit {
     Label { name: String },
     Forget,
+    DeleteCategory { name: String },
     ClearTraining,
     Select { selected: bool },
     ClearBatch,
@@ -236,6 +237,13 @@ impl Profile {
             Edit::Forget => {
                 let at = self.samples.iter().position(|s| s.key == key)?;
                 self.samples.remove(at);
+            }
+            Edit::DeleteCategory { name } => {
+                let before = self.samples.len();
+                self.samples.retain(|sample| sample.label != name);
+                if self.samples.len() == before {
+                    return None;
+                }
             }
             Edit::ClearTraining => self.samples.clear(),
             Edit::Select { .. } | Edit::ClearBatch | Edit::Automatic { .. } | Edit::StopAll => {

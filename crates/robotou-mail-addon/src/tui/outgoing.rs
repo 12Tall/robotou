@@ -196,6 +196,9 @@ impl Tools {
             f.paste(s);
         }
     }
+    pub(super) fn dropdown(&self) -> bool {
+        matches!(&self.page,Page::Categories(c) if c.dropdown())
+    }
     pub(super) fn category_click(&mut self, ev: MouseEvent) -> Option<KeyEvent> {
         match &mut self.page {
             Page::Categories(c) => c.mouse(ev),

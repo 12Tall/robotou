@@ -196,9 +196,11 @@ impl SettingsPane {
         if updated != text {
             document.save(&updated)?;
             self.restart_required |= (!matches!(change, form::Change::Usb(..))
+                && !change.launcher_order()
+                && !change.usb_mapping()
                 && !change.sync()
                 && change.addon().is_none())
-                || (!matches!(change.addon(), Some("otp" | "todo" | "calendar"))
+                || (!matches!(change.addon(), Some("otp" | "todo" | "calendar" | "quark"))
                     && change.addon_enabled() == Some(false));
         }
         if self
@@ -210,7 +212,7 @@ impl SettingsPane {
             self.help = true;
         }
         self.form.reload(&updated);
-        if change.addon().is_some() {
+        if change.addon().is_some() || change.usb_mapping() {
             ctx.run("addons.configure", vec![updated.clone()]);
         }
         let display_name = if change.addon().is_some() {
@@ -220,9 +222,9 @@ impl SettingsPane {
         };
         self.message = match &change {
             form::Change::Usb(..) => t!("Saved {name}.", name),
-            _ if change.sync() => t!("Saved {name}.", name=tr(name)),
+            _ if change.sync() || change.launcher_order() || change.usb_mapping() => t!("Saved {name}.", name=tr(name)),
             _ if change.addon() == Some("otp") && change.addon_enabled() == Some(false) => t!("OTP disabled. The vault is unchanged."),
-            _ if matches!(change.addon(),Some("todo"|"calendar")) => t!("Saved {name}.", name = display_name),
+            _ if matches!(change.addon(),Some("todo"|"calendar"|"quark")) => t!("Saved {name}.", name = display_name),
             _ if change.addon_enabled() == Some(false) => t!(
                 "Saved {name}. Restart robotou to turn this add-on off; running panes and services are unchanged.",
                 name = display_name

@@ -720,6 +720,7 @@ struct Reading {
 #[derive(Default)]
 struct ReadingLayout {
     category: Option<String>,
+    category_hit: Option<Rect>,
     invitation: Option<String>,
     /// The content width these rows were wrapped for.
     width: u16,
@@ -5186,12 +5187,6 @@ fn reading_headers(reading: &Reading) -> Vec<Line<'static>> {
         head("From", list(&message.from)),
         head("To", list(&message.to)),
     ];
-    if let Some(category) = &reading.layout.category {
-        lines.push(Line::styled(
-            category.clone(),
-            Style::default().fg(Color::Cyan),
-        ));
-    }
     if let Some(invite) = &reading.layout.invitation {
         lines.push(Line::styled(
             invite.clone(),
@@ -5704,10 +5699,33 @@ fn render_reading(
     let (content, top_rows, save_rows, shown) = loop {
         let content = robotou_core::scrollbar::content_area(area, reserved);
         rebuild_reading_layout(reading, content.width);
-        let top_rows: Vec<Line<'static>> = top
+        let mut top_rows: Vec<Line<'static>> = top
             .iter()
             .flat_map(|line| wrap_styled_line(line, content.width))
             .collect();
+        reading.layout.category_hit = None;
+        if let Some(category) = reading
+            .layout
+            .category
+            .as_ref()
+            .filter(|_| reading.save.is_none())
+        {
+            if top_rows.len() < content.height as usize {
+                let label = robotou_core::cells::cut(category, content.width as usize);
+                reading.layout.category_hit = Some(Rect::new(
+                    content.x - origin.0,
+                    content.y - origin.1 + top_rows.len() as u16,
+                    label.width() as u16,
+                    1,
+                ));
+                top_rows.push(Line::styled(
+                    label,
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+        }
         let save_rows = save_attachment_line(reading)
             .map(|line| wrap_styled_line(&line, content.width))
             .unwrap_or_default();
@@ -6370,8 +6388,13 @@ impl Pane for MailPane {
         {
             self.follow_keyring();
         }
-        if let Some(v) = &mut self.outgoing {
-            v.render(area, buf);
+        if let Some(mut tools) = self.outgoing.take() {
+            if tools.dropdown() {
+                // Render the reader under the menu, without registering obscured scrollbars.
+                self.render(area, buf, false, &mut Vec::new());
+            }
+            tools.render(area, buf);
+            self.outgoing = Some(tools);
             return;
         }
         if let Some((field, invalid)) = &self.quiet {
@@ -6649,6 +6672,24 @@ impl Pane for MailPane {
             }
             if open.confirm.is_some() {
                 return Handled::No;
+            }
+            if let (View::Read(r), MouseEventKind::Down(MouseButton::Left)) = (&open.view, ev.kind)
+            {
+                if let Some(hit) = r
+                    .layout
+                    .category_hit
+                    .filter(|hit| r.save.is_none() && hit.contains((ev.column, ev.row).into()))
+                {
+                    let account = r.account;
+                    let identity = robotou_mail::offline::Identity {
+                        folder: r.folder.clone(),
+                        epoch: r.uid_validity,
+                        uid: r.uid,
+                    };
+                    self.region = MailRegion::Content;
+                    self.show_categories_at(account, identity, Some(hit));
+                    return Handled::Yes;
+                }
             }
             if let (View::AddAccount(form), MouseEventKind::Down(MouseButton::Left)) =
                 (&mut open.view, ev.kind)

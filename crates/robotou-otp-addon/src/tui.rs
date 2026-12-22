@@ -2648,6 +2648,23 @@ impl Pane for OtpPane {
         }
     }
 
+    fn countdown_percent(&self) -> Option<u8> {
+        let State::Open(open) = &self.state else {
+            return None;
+        };
+        if open.prompt.is_some()
+            || open.verifying.is_some()
+            || open.importing.is_some()
+            || self.keyring.otp_reauthentication_required()
+            || !self.keyring.is_generation_unlocked(self.seen)
+        {
+            return None;
+        }
+        let params = &open.vault.entries.get(Self::selected(open)?)?.params;
+        let seconds = params.remaining((self.now)())?;
+        Some((u128::from(seconds) * 100 / u128::from(params.period()?)) as u8)
+    }
+
     fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
         if part != robotou_core::ScrollbarPart::Otp {
             return;
@@ -4251,6 +4268,22 @@ mod tests {
         enter(&mut p);
         assert!(text(&p).contains("cleared note"));
         assert!(!text(&p).contains("NEW_RECOVERY_9999"));
+    }
+
+    #[test]
+    fn countdown_only_reports_visible_timed_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked(dir.path());
+        p.open_mut().unwrap().cursor.selected = 0;
+        p.set_clock(|| 0);
+        assert_eq!(p.countdown_percent(), Some(100));
+        p.set_clock(|| 1);
+        assert!(p.countdown_percent().unwrap() < 100);
+        p.open_mut().unwrap().cursor.selected = 1;
+        assert_eq!(p.countdown_percent(), None);
+        p.open_mut().unwrap().cursor.selected = 0;
+        p.expire_otp_here();
+        assert_eq!(p.countdown_percent(), None);
     }
 
     #[test]

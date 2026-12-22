@@ -213,9 +213,9 @@ impl Launcher {
 
     /// In the order of the top row.
     pub const ALL: [Launcher; 4] = [
-        Launcher::Otp,
         Launcher::Db,
         Launcher::Mail,
+        Launcher::Otp,
         Launcher::Settings,
     ];
 
@@ -477,6 +477,7 @@ pub struct App {
     pub hover: Option<crate::tooltip::Hover>,
     /// `[ui] tooltips`.
     pub tooltips: bool,
+    pub(crate) launcher_order: Vec<String>,
     /// Something changed that the event loop would not redraw for (a tooltip went).
     pub redraw: bool,
     pub moving: Option<(robotou_core::hitmap::Hit, Option<robotou_core::hitmap::Hit>)>,
@@ -655,6 +656,7 @@ impl App {
             moving: None,
             hover: None,
             tooltips: true,
+            launcher_order: Vec::new(),
             redraw: false,
             press_target: None,
             last_click: None,
@@ -1648,6 +1650,12 @@ impl App {
         {
             self.process_pane_requests(id, ctx.take_requests());
             self.refresh_replace_open_epochs();
+            return;
+        }
+        if id == self.docks.files && self.focused_kind() == PaneKind::Files {
+            if let Err(err) = self.paste_file_text(text) {
+                self.alert(err.to_string());
+            }
             return;
         }
         if let Some(pane) = self.panes.get_mut(&id) {
@@ -3290,11 +3298,20 @@ impl App {
                     }
                 }
                 crate::addons::configure(text).map_err(anyhow::Error::msg)?;
+                if !crate::addons::usb_enabled() {
+                    if matches!(self.mode, Mode::Usb(_)) {
+                        self.mode = Mode::Normal;
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.usb_share = None;
+                    }
+                }
                 for (id, enabled) in before {
                     if enabled
                         && id == "quark"
                         && crate::addons::explicit_choice(text, &id).map_err(anyhow::Error::msg)?
-                            == Some(false)
+                            != Some(true)
                     {
                         if self.quark_mount.is_some()
                             || matches!(&self.mode, Mode::Quark(p) if p.restoring())
@@ -3354,6 +3371,9 @@ impl App {
             "remote.server_remove" => self.remote_server_remove(args.first().map(String::as_str)),
             "remote.ports" => self.open_ports(),
             "remote.usb" | "remote.usb.list" => {
+                if !crate::addons::usb_enabled() {
+                    bail!(t!("Enable USB mapping in Settings → Advanced features."));
+                }
                 if !args.is_empty() {
                     bail!(t!("Usage: usb or remote usb list"));
                 }
@@ -3693,6 +3713,9 @@ impl App {
             "ui.reload_status_metrics" => {
                 self.sync_view.reload = true;
                 if let Some(text) = args.first() {
+                    if let Ok(order) = crate::persist::ui_launcher_order(text) {
+                        self.launcher_order = order;
+                    }
                     if let Ok(config) = crate::persist::ui_status_metrics(text) {
                         self.apply_status_metrics_config(config);
                     }

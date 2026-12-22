@@ -14919,3 +14919,50 @@ pub(crate) fn with_quark_ssh_fixture(test: impl FnOnce(robotou_remote::OpenSsh, 
     let host = OutageSshd::start();
     test(host.ssh(), &host.home);
 }
+
+#[test]
+fn desktop_paste_uploads_to_host_and_text_checks_destination_on_confirmation() {
+    let (host, mut app) = test_workspace("desktop-paste");
+    app.execute("panel.toggle_files", vec![]).unwrap();
+    wait_until(&mut app, "host tree not ready", |app| {
+        crate::tests::screen(app).contains("README.md")
+    });
+    let source = tempfile::tempdir().unwrap();
+    let tree = source.path().join("folder");
+    let note = source.path().join("extra note.txt");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(tree.join("a"), "inside").unwrap();
+    std::fs::write(&note, "note").unwrap();
+    let text = note.to_str().unwrap();
+    app.handle_paste(text);
+    assert!(crate::confirm::asked(&app).contains("deb@dev:"));
+    app.answer_confirm(false);
+    assert!(!app.transfer_running());
+    app.handle_paste(text);
+    let original = std::mem::replace(
+        &mut app.remote.workspace.as_mut().unwrap().destination,
+        "changed".into(),
+    );
+    app.answer_confirm(true);
+    assert!(!app.transfer_running());
+    app.remote.workspace.as_mut().unwrap().destination = original;
+    app.handle_paste(text);
+    app.answer_confirm(true);
+    wait_until(&mut app, "text paste did not upload", |app| {
+        !app.transfer_running() && host.root.join("extra note.txt").is_file()
+    });
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("extra note.txt")).unwrap(),
+        "note"
+    );
+    crate::file_actions::paste::fixture::FILES.set(vec![tree.clone()]);
+    app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+    wait_until(&mut app, "folder did not upload", |app| {
+        !app.transfer_running() && host.root.join("folder/a").is_file()
+    });
+    assert_eq!(
+        std::fs::read_to_string(host.root.join("folder/a")).unwrap(),
+        "inside"
+    );
+    assert!(tree.join("a").exists() && note.exists());
+}

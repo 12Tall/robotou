@@ -14,13 +14,15 @@ A terminal workspace (TUI) for coding, AI agents and SQL, written in Rust.
 ## Available now
 
 - Right-click a file tab to close it, other files, tabs to its left or right, or all files in that editor. Press **Shift+F10** then **t** for the active file.
+- Paste files and folders from your desktop into Files with **Ctrl+V** or **Paste**. SSH workspaces upload them automatically.
 - Workspace tabs, split panes, dock panels, mouse support and saved sessions.
 - [Search files, actions and settings](docs/usage.md#the-palette) with **Alt+N**, or actions with **Alt+A**.
   Find actions by English or Chinese title, command ID or shortcut.
 - Open Mail, Calendar or Todo, then click **Actions** or press **Alt+A** to create an item.
 - Right-click a session tab to manage it. Use the gear in the Agent panel to configure providers.
 - Run `remote server install` to upgrade without stopping active terminals. Supported hosts can receive incremental uploads.
-- On Linux, share a serial port or a mounted USB drive with a trusted Linux SSH host. Drive access is read-only.
+- Enable **Quark Drive** or **USB mapping** separately in **Settings → Advanced features**. Both are hidden by default.
+- On Linux, USB mapping shares a serial port or a mounted drive with a trusted Linux SSH host. Drive access is read-only.
 - Use **Tab / Shift+Tab** to follow the on-screen field order. In fields with suggestions,
   **Ctrl+Space** shows matches, **↑↓** selects, **Tab** completes and **Esc** closes the list.
 - New tasks in Today and Tomorrow inherit the due date. Pick Today, Tomorrow or In a week

@@ -490,7 +490,8 @@ impl App {
             }
             if let Some(inner) = self.pane_inner(id) {
                 if ev.row == inner.y
-                    && self.file_tab_menu((ev.column, ev.row), Some(ev.column - inner.x))
+                    && (self.terminal_tab_menu((ev.column, ev.row), ev.column - inner.x)
+                        || self.file_tab_menu((ev.column, ev.row), Some(ev.column - inner.x)))
                 {
                     return;
                 }

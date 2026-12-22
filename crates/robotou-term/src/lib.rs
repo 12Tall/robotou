@@ -172,6 +172,8 @@ pub struct TerminalPane {
     /// Directory for new sessions when there is no active session to copy from.
     root: PathBuf,
     sessions: Vec<TermSession>,
+    // Keep hits bound to the visible frame even if another session exits.
+    strip: Vec<(u64, usize)>,
     active: usize,
     /// Never starts shells; see [`TerminalPane::new_detached`].
     detached: bool,
@@ -223,6 +225,7 @@ impl TerminalPane {
         TerminalPane {
             root,
             sessions: Vec::new(),
+            strip: Vec::new(),
             active: 0,
             detached: false,
             pending: Vec::new(),
@@ -1002,7 +1005,11 @@ impl TerminalPane {
             self.hide = true;
             return Ok(());
         }
-        let index = self.active;
+        self.close_tab(self.active);
+        Ok(())
+    }
+
+    fn close_tab(&mut self, index: usize) {
         let mut gone = self.sessions.remove(index);
         if gone.host_is_shown() {
             // Unlike workspace detach, an explicit close ends the displayed host shell.
@@ -1016,8 +1023,11 @@ impl TerminalPane {
         if let Some(name) = &gone.kept {
             kept::end(name);
         }
-        self.after_removal(index);
-        Ok(())
+        if index == self.active {
+            self.after_removal(index);
+        } else if index < self.active {
+            self.active -= 1;
+        }
     }
 
     /// After the session at `index` went: the one before it is active, or, with none left, the
@@ -1264,10 +1274,56 @@ impl TerminalPane {
                     None if s.exited() => text.push_str(&format!(" {}", t!("(exited)"))),
                     None => {}
                 }
-                text.push(' ');
+                text.push_str(" × ");
                 (text, i == self.active)
             })
             .collect()
+    }
+
+    fn draw_tabs(&mut self, area: Rect, buf: &mut Buffer) {
+        let mut labels = self.tab_labels();
+        let width = usize::from(area.width);
+        let limit = width.min((width / labels.len()).saturating_sub(1).max(12));
+        let mut first = 0;
+        let mut used = 0;
+        for (i, (text, _)) in labels.iter_mut().enumerate() {
+            if cells::width(text) > limit {
+                let name = text.trim_end_matches(" × ");
+                *text = if limit >= 5 {
+                    format!("{} × ", cells::cut(name, limit - 3))
+                } else {
+                    cells::cut(name, limit)
+                };
+            }
+            let size = cells::width(text);
+            while used + size > width && first < i && i <= self.active {
+                used -= self.strip[first].1 + 1;
+                first += 1;
+            }
+            if used + size > width {
+                break;
+            }
+            self.strip.push((self.sessions[i].tab_id, size));
+            used += size + 1;
+        }
+        let end = self.strip.len();
+        self.strip.drain(..first);
+        view::draw_strip(area, buf, &labels[first..end]);
+    }
+
+    fn tab_hit(&self, column: u16) -> Option<(usize, bool)> {
+        if self.strip.is_empty() {
+            // Before the first frame, only allow selection.
+            let (index, _) = mouse::strip_hit(
+                self.tab_labels().iter().map(|(text, _)| cells::width(text)),
+                column,
+            )?;
+            return Some((index, false));
+        }
+        let (at, close) = mouse::strip_hit(self.strip.iter().map(|(_, width)| *width), column)?;
+        let (id, width) = self.strip[at];
+        let index = self.sessions.iter().position(|s| s.tab_id == id)?;
+        Some((index, close && width >= 5))
     }
 
     /// Scrolls the active view by `delta` rows (positive = further back).
@@ -1303,14 +1359,15 @@ impl TerminalPane {
         }
         if ev.row == 0 {
             if ev.kind == MouseEventKind::Down(MouseButton::Left) {
-                let widths: Vec<usize> = self
-                    .tab_labels()
-                    .iter()
-                    .map(|(text, _)| cells::width(text))
-                    .collect();
-                if let Some(index) = mouse::strip_index(&widths, ev.column) {
-                    self.activate(index);
-                    self.sessions[index].unread = false;
+                match self.tab_hit(ev.column) {
+                    Some((index, true)) if !ctx.double_click() && !ctx.triple_click() => {
+                        self.close_tab(index)
+                    }
+                    Some((index, false)) => {
+                        self.activate(index);
+                        self.sessions[index].unread = false;
+                    }
+                    _ => {}
                 }
             }
             return Handled::Yes;
@@ -1489,6 +1546,7 @@ impl Pane for TerminalPane {
         focused: bool,
         scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
     ) {
+        self.strip.clear();
         self.displayed_suggestion = None;
         self.set_pane_focus(focused && !area.is_empty());
         if area.is_empty() {
@@ -1530,7 +1588,7 @@ impl Pane for TerminalPane {
         }
         let [strip, body] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
-        view::draw_strip(strip, buf, &self.tab_labels());
+        self.draw_tabs(strip, buf);
         if body.is_empty() {
             return;
         }
@@ -1751,6 +1809,11 @@ impl Pane for TerminalPane {
         self.sessions.len()
     }
 
+    fn terminal_tab_at(&self, column: u16) -> Option<(u64, bool)> {
+        let (index, _) = self.tab_hit(column)?;
+        Some((self.sessions[index].tab_id, index == self.active))
+    }
+
     fn recent_output_in(&self, name: &str, lines: usize) -> Option<String> {
         let session = self.sessions.iter().find(|s| s.name == name)?;
         Some(session.recent_lines(lines).join("\n"))
@@ -1876,7 +1939,13 @@ impl Pane for TerminalPane {
     /// On a URL or a file place in the output: what Ctrl+click does with it.
     fn tooltip(&self, column: u16, row: u16) -> Option<Vec<String>> {
         if row == 0 {
-            return None;
+            let (index, close) = self.tab_hit(column)?;
+            let name = self.sessions[index].name.clone();
+            return Some(if close {
+                vec![t!("Close this terminal"), name]
+            } else {
+                vec![name]
+            });
         }
         let session = self.sessions.get(self.active)?;
         if session.screen_with(|s| s.mouse_protocol_mode()) != MouseProtocolMode::None {
@@ -2064,6 +2133,18 @@ impl Pane for TerminalPane {
                 Ok(())
             }
             "term.close" => self.close_active(),
+            "term.close_tab" => {
+                if let [id] = args {
+                    if let Some(index) = id
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|id| self.sessions.iter().position(|s| s.tab_id == id))
+                    {
+                        self.close_tab(index);
+                    }
+                }
+                Ok(())
+            }
             // `[name, program, args…]`: a session running a command, started again after a
             // lost connection (`term.open_relaunch`) or not (`term.open_command`).
             "term.open_relaunch" | "term.open_command" => match args {

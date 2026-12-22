@@ -1,4 +1,7 @@
 {
+  "Choose a category": "分類を選択",
+  "Delete category": "分類を削除",
+  "Remove these labels? Messages and rules will stay.": "この分類のラベルを削除しますか？メールとルールは残ります。",
   "Schedule": "送信予約",
   "Scheduled": "予約済み",
   "Reschedule": "予約変更",

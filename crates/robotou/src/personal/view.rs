@@ -150,7 +150,13 @@ impl<B: Board> Planner<B> {
                 } else {
                     format!(" {title} ")
                 },
-                Style::default().fg(Color::Cyan),
+                if x == 0 {
+                    accent().add_modifier(Modifier::REVERSED)
+                } else if key == KeyCode::Esc {
+                    Style::default().fg(Color::Gray)
+                } else {
+                    Style::default().fg(Color::Cyan)
+                },
             ));
         }
         line
@@ -158,22 +164,38 @@ impl<B: Board> Planner<B> {
 
     fn tabs(&mut self, width: u16, y: u16) -> Line<'static> {
         let full = B::TABS.iter().map(|s| tr(s).width() + 2).sum::<usize>();
+        let width = usize::from(width);
+        let active = self.board.view();
+        // Preserve the current view's name when there is no room for every title.
+        let compact = if width >= 3 * B::TABS.len() {
+            3
+        } else if width >= 2 * B::TABS.len() {
+            2
+        } else {
+            1
+        };
+        let spare = width.saturating_sub(compact * B::TABS.len());
         let mut line = Line::default();
         for (i, label) in B::TABS.iter().enumerate() {
             let key = (b'1' + i as u8) as char;
-            let text = if full <= width as usize {
+            let text = if full <= width || (i == active && tr(label).width() + 2 <= spare + compact)
+            {
                 format!(" {} ", tr(label))
             } else {
-                format!(" {key} ")
+                match compact {
+                    3 => format!(" {key} "),
+                    2 => format!("{key} "),
+                    _ => key.to_string(),
+                }
             };
             let x = line.width() as u16;
             let w = text.width() as u16;
-            let style = if self.board.view() == i {
+            let style = if active == i {
                 accent().add_modifier(Modifier::REVERSED)
             } else {
-                Style::default()
+                Style::default().fg(Color::Gray)
             };
-            if x + w <= width {
+            if usize::from(x + w) <= width {
                 self.hits
                     .push((Rect::new(x, y, w, 1), Hit::Key(KeyCode::Char(key))));
             }
@@ -528,17 +550,32 @@ impl<B: Board> Planner<B> {
             let active = self.active_index() == Some(i);
             let lead = if active { "›" } else { " " };
             let text = format!("{lead}{prefix}{}", row.label);
-            let mut style = if active { accent() } else { Style::default() };
+            let mut style = if marked {
+                Style::default().fg(Color::Yellow)
+            } else if B::BATCH && row.label.starts_with("✓ ") {
+                Style::default().fg(Color::Green)
+            } else if B::BATCH && row.label.starts_with("! ") {
+                Style::default().fg(Color::LightRed)
+            } else if matches!(row.schedule, Some(Schedule::Due(_))) {
+                Style::default().fg(Color::Yellow)
+            } else if active {
+                accent()
+            } else {
+                Style::default()
+            };
             if let Some(Schedule::Event {
                 color: Some(color), ..
             }) = row.schedule
             {
                 style = style.fg(color);
-                if active {
-                    style = style.add_modifier(Modifier::REVERSED);
-                }
             }
-            lines.push(Line::styled(text, style));
+            if active {
+                style = style.add_modifier(Modifier::BOLD | Modifier::REVERSED);
+            }
+            lines.push(Line::styled(
+                robotou_core::cells::cut(&text, area.width.into()),
+                style,
+            ));
         }
         Paragraph::new(lines).render(area, buf);
         if let Mode::Edit(_, draft) = &self.mode {

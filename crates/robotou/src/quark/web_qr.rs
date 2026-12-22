@@ -287,7 +287,11 @@ impl Picker {
         if key.code == KeyCode::Esc {
             self.worker = None;
             self.qr = None;
-            self.welcome = Some(setup::Welcome::default());
+            self.welcome = Some(setup::Welcome {
+                focus: if drive::uses_qr() { 2 } else { 1 },
+                problem: drive::configured_id().err(),
+                ..Default::default()
+            });
         } else if refresh {
             let app = qr.app.clone();
             self.start_qr(app);

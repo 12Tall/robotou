@@ -75,7 +75,7 @@ pub fn enable_test_defaults() {
         if !chosen {
             // Preserve legacy fixtures for OTP and Mail. New planners are opt-in,
             // just as on a fresh profile; never poll a real calendar in app tests.
-            set_runtime_enabled(&id, !matches!(id.as_str(), "todo" | "calendar"))
+            set_runtime_enabled(&id, !matches!(id.as_str(), "todo" | "calendar" | "quark"))
                 .expect("test add-on defaults");
         }
     }
@@ -248,7 +248,11 @@ pub fn compatibility_command_specs() -> Vec<robotou_core::CommandSpec> {
 }
 
 pub(crate) fn command_visible(id: &str) -> bool {
-    id != "drive.quark" || is_enabled("quark")
+    match id {
+        "drive.quark" => is_enabled("quark"),
+        "remote.usb" | "remote.usb.list" => usb_enabled(),
+        _ => true,
+    }
 }
 
 pub fn command(id: &str) -> Option<(AddonId, CommandDescriptor)> {
@@ -331,16 +335,34 @@ pub fn descriptors() -> Vec<robotou_addon_api::AddonDescriptor> {
         .unwrap_or_default()
 }
 
-/// OTP and Quark were available before they became bundled add-ons. Preserve that default
-/// without probing a vault on disk, especially when the profile explicitly opts out.
+/// Only OTP is on by default. A stored drive or device is not an opt-in.
 pub fn default_enabled(id: &str) -> bool {
-    matches!(id, "otp" | "quark")
+    id == "otp"
+}
+
+// All workspaces in one UI share the profile. USB is a host feature, not a plug-in.
+thread_local! {
+    static USB_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn usb_enabled() -> bool {
+    USB_ENABLED.get()
+}
+
+pub(crate) fn usb_configured(table: &toml::Table) -> bool {
+    table
+        .get("advanced")
+        .and_then(|section| section.get("usb_mapping"))
+        .and_then(toml::Value::as_bool)
+        == Some(true)
 }
 
 /// Apply enables. Live OTP revocation needs the owning App to drop its pane first.
 /// Mail remains restart-deferred to protect running services and unsaved drafts.
 pub fn configure(text: &str) -> Result<(), String> {
-    let mut saved = enablement_from_toml(text)?;
+    let table: toml::Table = text.parse().map_err(|error| format!("{error}"))?;
+    let mut saved = enablement(&table)?;
+    USB_ENABLED.set(usb_configured(&table));
     let ids: Vec<AddonId> = registry()
         .lock()
         .map_err(|_| "add-on registry is unavailable")?
@@ -377,6 +399,10 @@ pub fn configure(text: &str) -> Result<(), String> {
 
 pub fn enablement_from_toml(text: &str) -> Result<BTreeMap<AddonId, Enablement>, String> {
     let table: toml::Table = text.parse().map_err(|error| format!("{error}"))?;
+    enablement(&table)
+}
+
+fn enablement(table: &toml::Table) -> Result<BTreeMap<AddonId, Enablement>, String> {
     let Some(addons) = table.get("addons") else {
         return Ok(BTreeMap::new());
     };

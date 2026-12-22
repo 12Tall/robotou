@@ -167,11 +167,12 @@ impl SyncPanel {
         let path = robotou_core::config::config_dir()
             .context("no profile directory")?
             .join("outlook-client-id");
-        let saved = saved_client(&path)?;
-        let configured = saved
-            .as_deref()
-            .or(option_env!("ROBOTOU_OUTLOOK_CLIENT_ID"));
-        let Some(client) = choose_client(configured, || Ok(manual.unwrap_or_default().to_owned()))?
+        let Some(client) = sync_client(
+            &path,
+            self.module,
+            option_env!("ROBOTOU_OUTLOOK_CLIENT_ID"),
+            manual,
+        )?
         else {
             self.replace(Screen::Client(String::new()));
             return Ok(());

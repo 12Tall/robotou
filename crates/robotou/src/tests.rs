@@ -4890,7 +4890,7 @@ fn a_narrow_top_row_folds_the_menus_into_the_menu_symbol() {
     };
     let top = top_at(&mut app, 100);
     assert!(
-        top.contains("Help Sessions") && top.contains("⚷ OTP") && top.contains("⚙ Settings"),
+        top.contains("Edit Sessions View") && top.contains("⚷ OTP") && top.contains("⚙ Settings"),
         "{top}"
     );
     #[cfg(feature = "mail")]
@@ -4903,19 +4903,22 @@ fn a_narrow_top_row_folds_the_menus_into_the_menu_symbol() {
     // to letters from the right; none is cut.
     let top = top_at(&mut app, 60);
     #[cfg(feature = "mail")]
-    assert!(top.contains("⛁ DB   ✉   ⚙ "), "{top}");
+    assert!(
+        top.contains("⛁ DB   ✉ Mail   ⚷ ") && top.ends_with("⚙"),
+        "{top}"
+    );
     #[cfg(not(feature = "mail"))]
-    assert!(top.contains("⛁ DB   ⚙ "), "{top}");
-    assert!(top.ends_with("agent"), "{top}");
+    assert!(top.contains("⛁ DB   ⚷ OTP") && top.ends_with("⚙"), "{top}");
+    assert!(top.contains("agent") && top.ends_with("⚙"), "{top}");
     let top = top_at(&mut app, 45);
     assert!(!top.contains("OTP") && top.contains(" ⚷ "), "{top}");
     #[cfg(feature = "mail")]
-    assert!(top.ends_with(" a") && !top.contains("agent"), "{top}");
+    assert!(top.contains(" a   ⚙") && !top.contains("agent"), "{top}");
     #[cfg(not(feature = "mail"))]
-    assert!(top.ends_with("agent"), "{top}");
+    assert!(top.contains("agent") && top.ends_with("⚙"), "{top}");
     assert!(top.contains("files"), "{top}");
     let toggle = rect_of(&app, &Hit::DockToggle("agent"));
-    assert_eq!(toggle.right(), 45, "with the space after the last word");
+    assert!(toggle.right() <= rect_of(&app, &Hit::Launcher("settings")).x);
     let top = top_at(&mut app, 40);
     let last = top.split_whitespace().last().unwrap();
     assert_eq!(last.chars().count(), 1, "whole letters only: {top}");
@@ -8882,7 +8885,8 @@ fn the_top_row_is_clicked_where_it_is_drawn() {
             };
             assert_eq!(shown, expected, "{hit:?} at {width} columns");
         }
-        let menus: Vec<Rect> = (0..crate::menubar::MENUS.len())
+        let menus: Vec<Rect> = crate::menubar::ORDER
+            .into_iter()
             .filter(|_| width >= crate::menubar::WORDS_FROM)
             .map(|i| rect_of(&app, &Hit::Menu(i)))
             .collect();
@@ -9694,4 +9698,171 @@ fn file_tab_context_uses_clicked_file_and_keyboard_uses_active_file() {
     click(&mut app, x, y);
     assert_eq!(app.focused_sub_tab_count(), 1);
     assert!(screen(&mut app).contains("changed"));
+}
+
+#[test]
+fn terminal_right_click_closes_only_the_clicked_tab() {
+    let mut app = App::new_default();
+    for name in ["first-job", "second-job"] {
+        app.execute("term.new", vec![name.into()]).unwrap();
+    }
+    let (x, y) = find_text(&draw(&mut app), "first-job").unwrap();
+    right_click(&mut app, x, y);
+    let Mode::Context(menu) = &app.mode else {
+        panic!("no terminal tab menu")
+    };
+    assert!(menu.items[0]
+        .command
+        .as_str()
+        .starts_with("term.close_tab "));
+    assert!(menu.keys.is_empty());
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(app.focused_sub_tab_count(), 2);
+    draw(&mut app);
+    right_click(&mut app, x, y);
+    let (mx, my) = find_text(&draw(&mut app), "Close terminal session").unwrap();
+    click(&mut app, mx, my);
+    assert_eq!(app.focused_sub_tab_count(), 1);
+    assert!(screen(&mut app).contains("second-job"));
+}
+
+#[test]
+fn launcher_order_changes_live_with_settings_last_and_menu_arrows_in_visual_order() {
+    let mut app = App::new_default();
+    let top = screen(&mut app);
+    let top = top.lines().next().unwrap();
+    assert!(top.contains("File Edit Sessions View Go Run Help"), "{top}");
+    assert!(top.find("DB").unwrap() < top.find("OTP").unwrap());
+    assert!(top.trim_matches('"').trim_end().ends_with("Settings"));
+    app.execute(
+        "ui.reload_status_metrics",
+        vec!["[ui]\nlauncher_order='otp db mail'".into()],
+    )
+    .unwrap();
+    let top = screen(&mut app);
+    let top = top.lines().next().unwrap();
+    assert!(top.find("OTP").unwrap() < top.find("DB").unwrap());
+    assert!(top.trim_matches('"').trim_end().ends_with("Settings"));
+    for bad in ["otp OTP", "settings", "db,mail"] {
+        assert!(
+            crate::persist::ui_launcher_order(&format!("[ui]\nlauncher_order='{bad}'")).is_err()
+        );
+    }
+    app.open_menu(1);
+    for i in [6, 2, 3, 4, 5, 0] {
+        press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        assert!(
+            matches!(&app.mode,Mode::Context(menu) if menu.bar==Some(i) && menu.at.0==rect_of(&app,&Hit::Menu(i)).x)
+        );
+    }
+}
+
+#[test]
+fn kitty_addon_badge_tracks_the_modal_and_falls_back_to_text() {
+    use crate::preview::inline::graphics::{Display, Protocol};
+    let mut app = App::new_default();
+    app.execute("otp.open", Vec::new()).unwrap();
+    draw(&mut app);
+    assert!(app.image_paint(100, 30).is_none());
+    app.image_display = Display {
+        protocol: Protocol::Kitty,
+        cell: (9, 18),
+    };
+    let tile = app.image_paint(100, 30).unwrap();
+    assert_eq!((tile.placement.width, tile.placement.height), (18, 18));
+    assert!(tile.data.starts_with("iVBOR"));
+    assert!(app.image_paint(20, 5).is_none());
+    app.close_modal();
+    assert!(app.image_paint(100, 30).is_none());
+}
+
+#[test]
+fn root_creation_from_the_files_prompt_writes_the_typed_name() {
+    for (command, name, folder) in [
+        ("files.new_folder_prompt", "新目录", true),
+        ("files.new_file_prompt", "new note.txt", false),
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        let mut app = App::new_with_root(project.path());
+        app.execute(command, vec![]).unwrap();
+        assert!(matches!(app.mode, Mode::Palette(_)));
+        for ch in name.chars() {
+            press(&mut app, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let path = project.path().join(name);
+        let start = Instant::now();
+        while !path.exists() {
+            app.tick();
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{}",
+                screen(&mut app)
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(path.is_dir(), folder);
+        assert_eq!(path.is_file(), !folder);
+    }
+}
+
+#[test]
+fn desktop_paste_copies_files_and_folders_and_keeps_local_sources() {
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    let tree = from.path().join("资料");
+    let note = from.path().join("new note.txt");
+    std::fs::create_dir_all(tree.join("nested")).unwrap();
+    std::fs::write(tree.join("nested/data"), "nested").unwrap();
+    std::fs::write(&note, "original").unwrap();
+    for terminal in [false, true] {
+        let out = to
+            .path()
+            .join(if terminal { "terminal" } else { "desktop" });
+        std::fs::create_dir(&out).unwrap();
+        let mut app = App::new_with_root(&out);
+        app.focus_pane(app.docks.files);
+        if terminal {
+            let uri = url::Url::from_file_path(&note).unwrap();
+            app.handle_paste(&format!("copy\r\n{uri}\r\n{}\r\n", tree.display()));
+        } else {
+            app.open_context_menu((1, 1));
+            let Mode::Context(menu) = &app.mode else {
+                panic!()
+            };
+            let at = menu
+                .items
+                .iter()
+                .position(|item| item.command.as_str() == "files.paste")
+                .unwrap();
+            assert!(!menu.dimmed[at]);
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            crate::file_actions::paste::fixture::FILES.set(vec![note.clone(), tree.clone()]);
+            press(&mut app, KeyCode::Char('v'), KeyModifiers::CONTROL);
+        }
+        let start = Instant::now();
+        while app.transfer_running() {
+            app.tick();
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            std::fs::read_to_string(out.join("new note.txt")).unwrap(),
+            "original"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("资料/nested/data")).unwrap(),
+            "nested"
+        );
+        assert!(note.exists() && tree.exists());
+        for invalid in [
+            "--overwrite",
+            "file://remote/share/name",
+            "../bad",
+            "https://example.com",
+            "",
+        ] {
+            assert!(app.paste_file_text(invalid).is_err());
+        }
+    }
 }

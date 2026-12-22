@@ -74,7 +74,17 @@ fn settings() -> &'static [Setting] {
         for &(path, heading, help) in EXTRA_SETTINGS {
             fields.push(Setting::new(path.to_owned(), heading, "", help));
         }
+        fields.push(Setting::new(
+            "ui.launcher_order".into(),
+            "Add-ons",
+            "Launcher order",
+            "Space-separated IDs, e.g. db mail otp calendar todo. Settings stays last.",
+        ));
         for addon in crate::addons::descriptors() {
+            // Both opt-ins live in Advanced features, outside the general add-on index.
+            if addon.id.as_str() == "quark" {
+                continue;
+            }
             fields.push(Setting::new(
                 format!("addons.{}.enabled", addon.id),
                 "Add-ons",
@@ -157,6 +167,9 @@ impl App {
         } else {
             id
         };
+        if !crate::addons::command_visible(id) {
+            return;
+        }
         let Some(spec) = self.registry.get(id) else {
             return;
         };

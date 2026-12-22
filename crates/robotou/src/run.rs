@@ -98,6 +98,7 @@ pub fn run(terminal: &mut Term, app: &mut App, desk: &mut Desk) -> Result<()> {
         }
         if dirty {
             if app.inline_image.is_some()
+                || app.modal.is_some()
                 || matches!(&app.mode,crate::modes::Mode::Quark(state) if state.qr_active())
             {
                 app.image_display = crate::preview::inline::graphics::Display::detect();

@@ -122,14 +122,26 @@ Menus and hints prefer your active bindings for the focused pane. When you add a
 second shortcut, the existing shortcut remains usable until you unbind it.
 Use an empty `command` for the same key and scope to remove a binding.
 
-The top row starts with the menus **File, Edit, View, Go, Run, Help, Sessions**: click a word, or press
-Alt+F, Alt+E, Alt+V, Alt+G, Alt+U (Run), Alt+H or Alt+I (in the terminal Alt+F stays the shell's). In a
+The top row starts with the menus **File, Edit, Sessions, View, Go, Run, Help**: click a word, or press
+Alt+F, Alt+E, Alt+I, Alt+V, Alt+G, Alt+U (Run) or Alt+H (in the terminal Alt+F stays the shell's). In a
 menu, ↑↓ and Enter, an entry's letter or a click run an entry; ←/→ go to the next menu; Esc
 closes it. Each entry shows its key as your preset and `keymap.toml` bind it, and the entries that
 do nothing in the focused pane (Comment, Definition, … outside an editor) are dimmed. Below 90
 columns the words fold into `≡`, which opens File.
 
-After the menus come the launchers **⚷ OTP, ⛁ DB, ✉ Mail and ⚙ Settings**. OTP and Settings
+The default launchers are **⛁ DB, ✉ Mail, ⚷ OTP**, followed by other enabled add-ons.
+**⚙ Settings** stays at the far right after the panel toggles. Under **Settings → Add-ons → Launcher order**,
+enter IDs separated by spaces, for example `mail calendar todo otp db`. Save to apply immediately.
+Omitted launchers follow the specified ones. Reset the field to restore the defaults.
+The equivalent setting is `launcher_order = "mail calendar todo otp db"` under `[ui]`.
+
+Mail, OTP, Calendar and Todo show a graphical title icon on Kitty-capable terminals.
+A dot indicates unread mail. The bar under the OTP icon counts down the selected timed code. Locking OTP hides the bar.
+Other terminals keep the text symbol. Set `ROBOTOU_IMAGE_PROTOCOL=text` to disable graphics.
+Narrow Calendar and Todo windows keep the active view name when it fits and use numbered tabs for the rest.
+When a whole month cannot fit, Calendar shows a clickable week if at least 21 columns and one row are available.
+
+OTP and Settings
 open in a large box over the screen; Esc, a click around the box, `pane close` or the launcher
 again closes it, and what it showed is kept for the next time (`launcher toggle <name>` and
 `modal close` do the same from the palette). While a settings draft is unsaved the box asks
@@ -444,7 +456,7 @@ lines are clickable), or Alt+O, which lists:
 
 **Sessions (Alt+I)** groups project switching, workspace activity and terminal sessions.
 Choose **Manage sessions…** for Save As, Rename, Delete and pruning missing workspaces.
-The top-row Mail, OTP, DB and Settings launchers keep their existing shortcuts and order.
+Reordering launchers preserves their shortcuts.
 
 **Running sessions.** Choose a running row with Alt+O, click its tab, or press
 Alt+Shift+PageUp/PageDown (`session prev` / `session next`). The extra row appears
@@ -772,6 +784,15 @@ tree read again once it runs. `h` (`files hidden`, or View → Show hidden files
 independently hides or shows dotfiles (shown by default); `.git` stays hidden. Use the root
 or blank-area menu for both filters, refresh and Collapse all. Local sessions keep the choices.
 
+**Paste from this computer.** Copy files, folders or a mixed selection in your file manager.
+Select the destination folder in Files, then use Ctrl+V or right-click **Paste**.
+A local workspace copies the items. An SSH workspace uploads them to the selected host.
+The sources stay in place. Conflicts use the usual transfer prompt.
+
+If the terminal cannot read the desktop file list, paste absolute paths or local
+`file://` URLs, one per line, using the terminal's paste action. For a remote target,
+review the list and host before approving the upload. Esc cancels.
+
 In Files, Ctrl+Shift+C copies the absolute path. **Copy path** also offers relative paths,
 names, stems, parent directories, shell quoting and, on a host, SSH paths. Marked entries
 produce one path per line. Alt+Enter shows properties. Ctrl+C copies local paths to the
@@ -834,7 +855,8 @@ New entries, renaming and moving work the same way, locally and on a host, and n
 anything already there:
 
 - `n` (`files new_file <path>`, or `+` on the title row) and `N` (`files new_folder <path>`,
-  `+/`) put the selected folder on the command line for the name; a new file opens.
+  `+/`) prefill the selected folder. At the workspace root, type just the name and press Enter.
+  A new file opens automatically.
 - F2 (`files rename <path> --to <name>`) puts the entry and its name on the command line to edit.
 - `m` (`files move <path> --into <folder>`, `.` for the top) moves the selected entry. Dragging a
   file or folder onto a folder (or onto a file, for its folder) marks the folder green, and the
@@ -856,20 +878,26 @@ Resting the pointer on an entry shows its path from the top and its git state.
 
 ### Quark Drive
 
-Quark Drive is a bundled add-on, enabled by default. Unmount before disabling it in
-**Settings → Add-ons** or set `enabled = false` under `[addons.quark]` and restart.
+Quark Drive is hidden by default. Turn it on in **Settings → Advanced features** or
+set `enabled = true` under `[addons.quark]` and restart. Explicit choices survive upgrades.
+Unmount before switching it off.
 
-**QR sign-in (experimental)** requires your own approved Quark agent. Use **File → Quark Drive →
-Register a QR app** for first-time setup. Choose **Sign in with a Quark QR code** to
-request a short-lived authorization page. The terminal renders it with a four-module
-white margin and integer scaling, with a text fallback. Press R for a new code, Ctrl+C
-to copy the link, or Esc to cancel. An expired code disappears. Signing in on the
-public website alone does not connect the drive.
+**Sign in by QR code (experimental).** Choose **File → Quark Drive → Register a QR app**.
+This requires an application approved by Quark for agent authorization. An administrator
+can choose **Register a QR app** to enter the application's ID, signing key and registered
+agent ID locally. This preview has no bundled registration and has only been tested offline.
 
-**Browser authorization (experimental)** requires a registered application with
-the callback `http://127.0.0.1:43867/quark/callback`. On first use, enter your application ID,
-signing key and OAuth client secret locally if prompted. Click **Save and sign in** or
-press Ctrl+S to open browser authorization. With an existing configuration the browser
+When Quark returns an authorization page, scan the terminal code and confirm on your phone.
+Press R to request another code, Ctrl+C to copy the current authorization URL or Esc to cancel.
+Small terminals show the required size. Keep the code and URL private.
+
+Signing in on the Quark website does not grant robotou access. Choose **Sign in with saved settings** or press Ctrl+L to retry your configured authorization method.
+
+**Copy or mount files in robotou (experimental).** Choose **Set up browser authorization**.
+You need a registered application with the callback `http://127.0.0.1:43867/quark/callback`.
+Enter the application ID, signing key and OAuth client secret locally. Esc discards the
+form and returns to the welcome screen. Click **Save and sign in** or
+press Ctrl+S to open browser authorization. With an existing browser registration the browser
 opens automatically when sign-in is needed. Ctrl+L starts another sign-in.
 
 After authorization the OS keyring stores the signing key, secret and access token under
@@ -1208,7 +1236,9 @@ If you reattach a robotou pane while a recognized agent is running, an updated s
 the earlier screen and up to 2,000 rows (1 MiB of text) of earlier scrollback. The temporary
 agent screen is discarded on return to the shell, not the agent's own session records.
 
-A terminal sub-tab closes when its shell ends (`exit`, Ctrl+D), or with Alt+W. Closing the last one
+Click **×** on a terminal tab or right-click the tab and choose **Close terminal session**.
+Closing a background tab leaves the current shell selected. Closing a tab ends its shell just like Alt+W.
+A terminal tab also closes when its shell ends (`exit`, Ctrl+D). Closing the last one
 hides the terminal panel; showing it again starts a fresh shell.
 
 **Detach and resume.** Each local shell runs in robotou's own server, on Linux and Windows
@@ -1514,6 +1544,9 @@ forwards = ["8080"]          # optional: ports forwarded while it is open
 # usb = ["0483:374b"]        # optional approval for a future USB mapping attempt
 ```
 
+USB mapping is hidden by default. Enable it in **Settings → Advanced features** or
+set `usb_mapping = true` under `[advanced]` and restart. Disabling it stops sharing and
+hides the host USB selectors. Saved device IDs and local serial terminals are unaffected.
 On Linux, choose **File → USB mapping** or run `usb` (also `remote usb list`).
 Type to filter devices, press **Enter** for drivers and matching saved hosts, and
 use **F5** to refresh after plugging in a device or changing a profile. **Esc**
@@ -2815,8 +2848,9 @@ Both leave recipients and attachments alone. The only substitutions are
 `{{name}}` for the first To recipient’s display name and `{{date}}` for the
 local date in YYYY-MM-DD format. A missing name stays visible as `{{name}}`.
 
-**Bayesian categories.** Right-click a message and choose **Bayesian categories**,
-or press `C` in the list or reader. Click Work, Personal, Travel or a previous category
+**Bayesian categories.** Click **▾ Bayesian categories** in the reader or use the
+category drop-down in Web Mail. It applies to the displayed message. Right-click a message
+or press `C` for the full training and rule controls. Click Work, Personal, Travel or a previous category
 to label the message. Click another category to correct it. **Forget this label** undoes
 the manual label. **New category** lets you type your own name and click **Label this message**.
 Only manual labels train this account.
@@ -2830,14 +2864,15 @@ in each category to improve the suggestions.
 | Task | Terminal | Web Mail |
 | --- | --- | --- |
 | Create a category and label the message | `n`, enter a name, Enter | **New category** → **Label this message** |
-| Confirm a suggestion or correct a label | ↑ or ↓, Enter | Choose the correct category button |
+| Confirm a suggestion or correct a label | ↑ or ↓, Enter | Select the category in the drop-down |
 | Remove the current training example | `u` | **Forget this label** |
-| Clear all examples for this account | Delete, then `y` | **Clear training** and confirm |
+| Delete one category | Click **×** by the category, check the sample count and confirm | **Delete category**, choose a category and confirm |
+| Clear all examples for this account | In the full panel, Delete, then `y` | **Clear training** and confirm |
 
 Only your explicit labels train the local model. Each message has one
 label. Changing it replaces the old example. Byte-identical copies in this
 account count once. Categories disappear when their last example is removed.
-Clearing training keeps saved preview rules. Spam actions do not train this model.
+Deleting a category removes its examples from the current account and keeps the messages and saved rules. Preset names remain available as shortcuts. Clearing training keeps saved preview rules. Spam actions do not train this model.
 
 **Preview rules.** In local categories, press `r` or use **Rule preview for
 this message**. For example, choose **Category**, enter **Finance** and
@@ -3447,8 +3482,13 @@ client secret, password or token.
   `outlook-client-id` in the current profile's config directory. Enter
   `clear` to reset it or press Enter to cancel. No login is performed.
   The profile default takes precedence over a distributor's build-time
-  `ROBOTOU_OUTLOOK_CLIENT_ID`. Without either, the command prompts for a
-  one-time ID. Sign-in and remote write confirmations are still required.
+  `ROBOTOU_OUTLOOK_CLIENT_ID`. Without either, Calendar uses the same public
+  application ID as Mail by default. Microsoft may show **Mozilla Thunderbird**.
+  Check the account and permissions. Calendar still needs its own sign-in and
+  consent. Existing automatic sync grants keep their original application ID.
+  If your organization restricts this app, configure an approved ID with
+  `robotou --outlook-client` and set up Calendar sync again. Microsoft To Do
+  still prompts for an ID when neither override is set.
 - `robotou --outlook-diagnose` shows local counts and saved skip reasons
   without signing in. If you opt in to a read-only check (`Calendars.Read`),
   it checks the primary calendar binding and fetches only previously skipped

@@ -3381,3 +3381,49 @@ fn terminal_image_links_span_wrapped_rows_in_a_narrow_pane() {
         assert_eq!(pane.tooltip(col, row).unwrap()[0], image);
     }
 }
+
+#[test]
+fn close_buttons_use_the_drawn_session_even_after_an_exit() {
+    use robotou_core::cells;
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    for name in ["构建", "run", "logs"] {
+        pane.run_command("term.new", &[name.into()], &mut ctx);
+    }
+    screen_text(&mut pane, 70, 5, true);
+    let x = cells::width(" 1 构建 ") as u16;
+    let click = mouse(MouseEventKind::Down(MouseButton::Left), x, 0);
+    assert_eq!(pane.tooltip(x, 0).unwrap()[1], "构建");
+    let (old, active) = pane.terminal_tab_at(x).unwrap();
+    assert!(!active);
+    pane.handle_mouse(click, &mut ctx);
+    assert_eq!(names(&pane), ["run", "logs"]);
+    assert_eq!(pane.active_index(), 1);
+    pane.handle_mouse(click, &mut ctx);
+    pane.run_command("term.close_tab", &[old.to_string()], &mut ctx);
+    assert_eq!(names(&pane), ["run", "logs"]);
+    pane.run_command(
+        "term.rename",
+        &["A very long session name".into()],
+        &mut ctx,
+    );
+    let narrow = screen_text(&mut pane, 10, 5, true);
+    let x = narrow.lines().next().unwrap().find('×').unwrap();
+    let close = mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        cells::width(&narrow[..x]) as u16,
+        0,
+    );
+    ctx.set_double_click(true);
+    pane.handle_mouse(close, &mut ctx);
+    assert_eq!(names(&pane).len(), 2);
+    ctx.set_double_click(false);
+    pane.handle_mouse(close, &mut ctx);
+    assert_eq!(names(&pane), ["run"]);
+    screen_text(&mut pane, 30, 5, true);
+    pane.handle_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), 7, 0),
+        &mut ctx,
+    );
+    assert!(pane.sessions.is_empty() && pane.hide);
+}

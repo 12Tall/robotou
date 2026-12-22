@@ -50,7 +50,7 @@ enum Error {
 impl Error {
     fn text(self) -> &'static str {
         match self {
-            Self::Missing => tr("Configure Quark Drive before connecting."),
+            Self::Missing => tr("An approved Quark app is required."),
             Self::InvalidEnv => tr("Fix ROBOTOU_QUARK_CLIENT_ID and restart robotou."),
             Self::Credentials => tr("Check your Quark application ID and system keyring."),
             Self::SignIn => tr("Press Ctrl+L to authorize Quark Drive in your browser."),
@@ -183,7 +183,6 @@ fn folder_path(folder: &Folder) -> String {
 enum Task {
     Qr(Option<Arc<robotou_quark_addon::QrApp>>),
     Open,
-    OpenWeb(setup::Welcome),
     Enroll(setup::Setup),
     List(Folder),
     Delete(Folder, Entry),
@@ -200,7 +199,6 @@ enum Response {
     QrApproved(mpsc::Sender<()>),
     LoginLink(Option<setup::LoginLink>),
     NeedsLogin,
-    Web(setup::Welcome),
     Setup(Error),
     Listed(Folder, Vec<Entry>),
     Deleted(Entry),
@@ -277,7 +275,6 @@ impl Picker {
         };
         let title = match &task {
             Task::Qr(_) => tr("Requesting Quark login code…"),
-            Task::OpenWeb(_) => tr("Opening Quark in your browser…"),
             Task::History(..) | Task::More(..) => tr("Finding Quark backups…"),
             Task::Preview(..) => tr("Finding the original Quark folder…"),
             Task::Restore(..) => tr("Restoring in Quark Drive…"),
@@ -327,14 +324,6 @@ impl Picker {
                             )?;
                             (client, Task::List(Vec::new()))
                         }
-                        Task::OpenWeb(page) => {
-                            if stop.load(Ordering::Acquire) {
-                                return Err(Error::Interrupted);
-                            }
-                            return Ok(Response::Web(
-                                page.open(crate::web_local::launch_app_window),
-                            ));
-                        }
                         Task::Enroll(form) => {
                             let client = drive::enroll(form, &stop, &open)?;
                             let _ = tx.send(Ok(Response::LoginLink(None)));
@@ -345,7 +334,7 @@ impl Picker {
                     let cli = client.as_mut();
                     let folder = match task {
                         Task::Open => return open_drive(cli, &stop),
-                        Task::Qr(_) | Task::Enroll(_) | Task::OpenWeb(_) => unreachable!(),
+                        Task::Qr(_) | Task::Enroll(_) => unreachable!(),
                         Task::Login => {
                             cli.login(&stop, &open)?;
                             let _ = tx.send(Ok(Response::LoginLink(None)));
@@ -564,7 +553,6 @@ impl Picker {
             return vec![
                 ("Enter", "choose"),
                 ("Ctrl+L", "Quark sign-in"),
-                ("Ctrl+C", "copy URL"),
                 ("Esc", "close"),
             ];
         }
@@ -678,7 +666,7 @@ impl Picker {
             return Some(false);
         }
         let page = self.welcome.as_mut()?;
-        if clicks == 1 && row <= 3 {
+        if clicks == 1 && row < 3 {
             page.choose(row);
             return Some(true);
         }
@@ -709,15 +697,13 @@ impl Picker {
             use setup::Action;
             match page.key(key) {
                 Some(Action::Close) => return true,
-                Some(Action::LoginQr) if app.quark_mount.is_none() => self.start_qr(None),
-                Some(Action::LoginQr) => {
+                Some(_) if app.quark_mount.is_some() => {
                     app.alert(tr("Unmount Quark Drive before changing accounts."))
                 }
-                Some(Action::OpenWeb) => {
-                    let page = self.welcome.take().unwrap();
-                    self.start(Task::OpenWeb(page));
+                Some(Action::Login) => {
+                    self.welcome = None;
+                    self.start(Task::Login);
                 }
-                Some(Action::CopyLink) => page.copy(&mut robotou_core::clipboard::Clipboard::new()),
                 Some(action @ (Action::Advanced | Action::RegisterQr)) => {
                     if page.problem == Some(Error::InvalidEnv) {
                         page.notice = Some(Error::InvalidEnv.text());
@@ -725,7 +711,7 @@ impl Picker {
                         let mut form = setup::Setup::new(matches!(action, Action::RegisterQr));
                         form.problem = page
                             .problem
-                            .filter(|e| *e != Error::QrUnavailable)
+                            .filter(|e| !matches!(e, Error::QrUnavailable | Error::Missing))
                             .map(Error::text);
                         self.setup = Some(form);
                     }
@@ -1096,10 +1082,9 @@ impl App {
             }
             Ok(Response::NeedsLogin) if self.quark_mount.is_none() => state.start(Task::Login),
             Ok(Response::NeedsLogin) => state.error = Some(Error::SignIn),
-            Ok(Response::Web(page)) => state.welcome = Some(page),
             Ok(Response::Setup(error)) if self.quark_mount.is_none() => {
                 state.welcome = Some(setup::Welcome {
-                    problem: (error != Error::Missing).then_some(error),
+                    problem: Some(error),
                     ..Default::default()
                 });
             }

@@ -155,8 +155,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .reader-content { flex: 1; overflow-y: auto; display: flex; flex-direction: column; padding: 14px 16px; gap: 10px; }
 .category-panel { margin: 10px 0 16px; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; overflow-wrap: anywhere; }
 .category-panel summary { font-weight: 600; cursor: pointer; }
-.category-panel .category-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0; }
-.category-panel :is(select, input, button, label) { max-width: 100%; min-width: 0; }
+.category-quick, .category-panel .category-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0; }
+.category-quick :is(select, input, button, label), .category-panel :is(select, input, button, label) { max-width: 100%; min-width: 0; }
 .category-panel .category-rule { border-top: 1px solid var(--border); padding-top: 8px; margin-top: 12px; }
 .category-panel p { margin: 6px 0; }
 .category-panel .category-hit { font-weight: 600; }
@@ -4419,6 +4419,9 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 
   function renderCategories(content,msg) {
     const tr=scheduleText, panel=document.createElement('details');
+    const quick=document.createElement('div');
+    quick.className='category-quick';
+    content.append(quick);
     panel.className='category-panel';
     panel.open=!!msg.categoriesOpen;
     panel.ontoggle=()=>{if(panel.isConnected)msg.categoriesOpen=panel.open;};
@@ -4462,7 +4465,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         else if(state.mode==='reader'&&!state.locked&&!state.hidden)renderCenterTop();
       }catch{
         if(!active())return;
-        const error=el('p',panel,tr('Check the values or reopen this message.'));error.setAttribute('role','alert');
+        const error=el('p',quick,tr('Check the values or reopen this message.'));error.setAttribute('role','alert');
       }finally{msg.categoryBusy=false;}
     }
     function ruleText(rule){
@@ -4639,6 +4642,65 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         }finally{run.disabled=false;}
       });
     }
+    function drawQuick(data,best){
+      quick.replaceChildren();
+      const choices=[...data.categories];
+      for(const name of ['Work','Personal','Travel'].map(key=>t(key))){
+        if(!choices.some(c=>c.name===name))choices.push({name,count:0});
+      }
+      const label=el('label',quick,t('Bayesian categories')+' ');
+      const box=el('select',label);
+      const placeholder=data.suggestion?tr('Suggested category')+' · '+best:tr('Choose a category');
+      el('option',box,placeholder).value='';
+      for(const c of choices)el('option',box,c.name+(c.count?' ('+c.count+')':'')).value=c.name;
+      box.value=data.label||'';
+      box.onchange=()=>{
+        const name=box.value;
+        box.value=data.label||'';
+        if(name&&name!==data.label)send({op:'label',name});
+        else if(!name&&data.label)send({op:'forget'});
+      };
+      let editor;
+      const edit=()=>{
+        if(editor)editor.remove();
+        editor=el('div',quick,'','category-quick');
+        return editor;
+      };
+      const cancel=()=>{editor.remove();box.focus();};
+      button(quick,'New category',()=>{
+        const form=edit(),name=input(form,'New category',40);
+        const apply=()=>{
+          if(name.value.trim())send({op:'label',name:name.value.trim()});
+          else name.focus();
+        };
+        button(form,'Label this message',apply);
+        button(form,'Cancel',cancel);
+        name.onkeydown=e=>{
+          if(e.isComposing)return;
+          if(e.key==='Enter'||e.key==='Escape'){
+            e.preventDefault();e.stopPropagation();
+            if(e.key==='Enter')apply();else cancel();
+          }
+        };
+        name.focus();
+      });
+      if(data.label)button(quick,'Forget this label',()=>send({op:'forget'}));
+      if(data.categories.length)button(quick,'Delete category',()=>{
+        const form=edit(),target=el('select',form);
+        target.setAttribute('aria-label',tr('Delete category'));
+        for(const c of data.categories)el('option',target,c.name+' ('+c.count+')').value=c.name;
+        if(best)target.value=best;
+        button(form,'Delete category',async()=>{
+          const c=data.categories.find(c=>c.name===target.value);
+          if(!c||msg.categoryBusy)return;
+          const question=msg.account+'\n'+c.name+' ('+c.count+')\n'+tr('Remove these labels? Messages and rules will stay.');
+          if(await confirmAction(question,tr('Delete category'))&&active()&&form.isConnected&&msg.categories===data)
+            send({op:'delete_category',name:c.name});
+        });
+        button(form,'Cancel',cancel);
+        target.focus();
+      });
+    }
     function draw(){
       const data=msg.categories;
       panel.replaceChildren();
@@ -4649,22 +4711,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       if(data.suggestion)el('p',panel,tr('Clues')+' · '+data.suggestion.terms.join(' · '));
       if(data.categories.length<2)el('p',panel,tr('Label examples in at least two categories to get suggestions.'));
       else if(!best)el('p',panel,tr('No clear suggestion. Choose a category.'));
-      el('p',panel,t('Click a category to apply or change it.'));
-      const labels=row(panel),choices=[...data.categories];
-      for(const name of ['Work','Personal','Travel'].map(key=>t(key))){
-        if(!choices.some(c=>c.name===name))choices.push({name,count:0});
-      }
-      for(const c of choices){
-        const b=el('button',labels,(data.label===c.name?'✓ ':'')+c.name+(c.count?' ('+c.count+')':''));
-        b.type='button';
-        b.onclick=()=>send({op:'label',name:c.name});
-        b.setAttribute('aria-pressed',String(data.label===c.name));b.disabled=data.label===c.name;
-      }
-      const training=row(panel),name=input(training,'New category',40);
-      const apply=()=>{if(name.value.trim())send({op:'label',name:name.value.trim()});};
-      button(training,'Label this message',apply);
-      name.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();apply();}};
-      if(data.label)button(training,'Forget this label',()=>send({op:'forget'}));
+      drawQuick(data,best);
+      const training=row(panel);
       if(data.categories.length)button(training,'Clear training',async()=>{
         if(await confirmAction(msg.account+'\n'+tr('Forget all labels for this account? Preview rules will stay.'),tr('Clear training'))&&active())
           send({op:'clear_training'});

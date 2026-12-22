@@ -174,6 +174,7 @@ pub enum Then {
     SaveNew(crate::file_actions::NewFile),
     MoveCut(Box<crate::file_actions::MovePlan>),
     CopyRemote(Box<crate::file_actions::CopyPlan>),
+    PasteUpload(Box<crate::file_actions::paste::Upload>),
     #[cfg(any(target_os = "linux", windows))]
     Drafts(crate::drafts::Approval),
     /// Nothing: the box only tells something, with one button that closes it.
@@ -576,6 +577,11 @@ impl App {
             Then::InstallServer(job) => self.start_server_install(*job),
             Then::InstallRecommendations(batch) => self.install_recommendations(*batch),
             Then::LspPackage(_) | Then::ProjectDownloads(_) => unreachable!(),
+            Then::PasteUpload(plan) => {
+                if let Err(err) = self.confirm_paste_upload(*plan) {
+                    self.alert(err.to_string());
+                }
+            }
             Then::CopyRemote(approved) => {
                 if let Err(err) = self.confirm_remote_copy(*approved) {
                     self.alert(err.to_string());

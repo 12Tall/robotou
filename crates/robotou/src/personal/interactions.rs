@@ -507,3 +507,36 @@ fn mail_calendar_offer_respects_cancel_enablement_and_existing_link() -> Result<
     );
     Ok(())
 }
+
+#[test]
+fn compact_views_keep_the_active_name_and_reach_every_tab() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut p = Planner::<Tasks>::new(Some(tmp.path().to_owned()));
+    let buf = paint(&mut p, 32, 12);
+    let row: String = (9..41).map(|x| buf[(x, 6)].symbol()).collect();
+    assert!(row.contains("1 Open"), "{row}");
+    paint(&mut p, 14, 12);
+    p.handle_mouse(click(12, 1), &mut Ctx::new());
+    assert_eq!(p.board.view(), 6);
+    let mut calendar = Planner::<Calendar>::new(Some(tmp.path().to_owned()));
+    paint(&mut calendar, 24, 9);
+    let (cell, index) = calendar
+        .hits
+        .iter()
+        .find_map(|(rect, hit)| match *hit {
+            view::Hit::Day(index) if index != calendar.selected => Some((*rect, index)),
+            _ => None,
+        })
+        .unwrap();
+    calendar.handle_mouse(click(cell.x, cell.y), &mut Ctx::new());
+    assert_eq!(calendar.selected, index);
+    paint(&mut calendar, 20, 12);
+    let x = calendar
+        .hits
+        .iter()
+        .find_map(|(rect, hit)| matches!(hit, view::Hit::Key(KeyCode::Char('4'))).then_some(rect.x))
+        .unwrap();
+    calendar.handle_mouse(click(x, 1), &mut Ctx::new());
+    assert_eq!(calendar.board.view(), 3);
+    Ok(())
+}

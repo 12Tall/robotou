@@ -35,6 +35,46 @@ pub(super) fn draw(
     // the same date selection even when there is no room for a month grid.
     let available = (area.height as usize).saturating_sub(lines.len() + 3);
     if width < 4 || available < weeks {
+        // A single week still leaves room for details on short screens.
+        if let Some(date) = selected.filter(|_| width >= 3 && available >= 1) {
+            let monday = date - chrono::Days::new(date.weekday().num_days_from_monday().into());
+            let mut week = Line::default();
+            for day in days
+                .iter()
+                .filter(|d| d.date >= monday && (d.date - monday).num_days() < 7)
+            {
+                let x = day.date.weekday().num_days_from_monday() as usize * width;
+                week.push_span(" ".repeat(x.saturating_sub(week.width())));
+                let active = day.date == date;
+                let style = if active {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                } else if day.date == Local::now().date_naive() {
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::UNDERLINED)
+                } else {
+                    Style::default()
+                };
+                let marker = if day.due {
+                    '□'
+                } else if day.hours != 0 {
+                    '•'
+                } else {
+                    ' '
+                };
+                week.push_span(Span::styled(
+                    fit(&format!("{:2}{marker}", day.date.day()), width),
+                    style,
+                ));
+                hits.push((
+                    Rect::new(x as u16, lines.len() as u16, width as u16, 1),
+                    Hit::Day(day.index),
+                ));
+            }
+            lines.push(week);
+        }
         return;
     }
     let height = (available / weeks).min(if width >= 10 {

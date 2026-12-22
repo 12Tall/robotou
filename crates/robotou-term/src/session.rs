@@ -1950,6 +1950,7 @@ struct OnHost {
 
 /// A shell (or a detached stand-in) with its screen and state.
 pub struct TermSession {
+    pub(crate) tab_id: u64,
     /// Name shown on the sub-tab.
     pub name: String,
     pub(crate) scroll_content: robotou_core::scrollbar::ScrollContent,
@@ -1977,6 +1978,8 @@ pub struct TermSession {
     /// The local session its shell is kept in (see [`crate::kept`]).
     pub kept: Option<String>,
 }
+
+static NEXT_TAB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl TermSession {
     /// Starts `program` in a new PTY of `size`, in `cwd`.
@@ -2166,6 +2169,7 @@ impl TermSession {
             Arc::clone(&integration),
         );
         Ok(TermSession {
+            tab_id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
             name: name.to_string(),
             scroll_content: robotou_core::scrollbar::ScrollContent::new(),
             cwd: cwd.to_path_buf(),
@@ -2265,6 +2269,7 @@ impl TermSession {
             detached,
         });
         let mut term = TermSession {
+            tab_id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
             name: name.to_string(),
             scroll_content: robotou_core::scrollbar::ScrollContent::new(),
             cwd: cwd.to_path_buf(),
@@ -2295,6 +2300,7 @@ impl TermSession {
         let data_dir = robotou_core::config::data_dir()
             .unwrap_or_else(|| std::env::temp_dir().join("robotou"));
         TermSession {
+            tab_id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
             name: name.to_string(),
             scroll_content: robotou_core::scrollbar::ScrollContent::new(),
             cwd: cwd.to_path_buf(),

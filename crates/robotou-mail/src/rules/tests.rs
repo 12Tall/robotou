@@ -410,3 +410,28 @@ mod conditions;
 
 #[path = "tests_automatic.rs"]
 mod automatic_execution;
+
+#[test]
+fn deleting_a_category_forgets_only_its_examples_and_checks_the_revision() {
+    let fixture = Fixture::new();
+    let local = fixture.local("one");
+    let (a, b, c) = (mail("a", "alpha"), mail("b", "beta"), mail("c", "gamma"));
+    let old = train(&local, &a, "Training");
+    train(&local, &b, "Training");
+    train(&local, &c, "Other");
+    let delete = || Edit::DeleteCategory {
+        name: "Training".into(),
+    };
+    assert!(local
+        .categories("INBOX", a.as_bytes(), Some(change(&old, delete())))
+        .is_none());
+    let updated = edit(&local, &c, delete());
+    assert_eq!(updated.categories.len(), 1);
+    assert_eq!(updated.label.as_deref(), Some("Other"));
+    for message in [a, b] {
+        assert!(view(&local, &message).label.is_none());
+    }
+    assert!(local
+        .categories("INBOX", c.as_bytes(), Some(change(&updated, delete())))
+        .is_none());
+}

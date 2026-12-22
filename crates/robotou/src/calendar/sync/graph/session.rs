@@ -1,6 +1,7 @@
 //! Interactive sessions are ephemeral. Persisting a grant requires separate
 //! consent in the panel and an unlocked vault; never reuse mail credentials.
 use super::*;
+use robotou_core::config::THUNDERBIRD_MICROSOFT;
 use std::io::{self, IsTerminal, Write as _};
 use zeroize::Zeroizing;
 
@@ -46,20 +47,26 @@ fn validated_id(id: &str) -> Result<String> {
     Ok(id.to_owned())
 }
 
-fn default_id(id: &str) -> Result<String> {
-    // Do not persist the unrelated mail application's identity as our own.
-    ensure!(
-        !id.eq_ignore_ascii_case("9e5f94bc-e8a4-4e73-b8be-63364c29d753"),
-        "{}",
-        tr("Thunderbird's application cannot be the default for robotou.")
-    );
-    validated_id(id)
+/// Profile and distributor overrides keep their existing priority. To Do has
+/// separate permissions and keeps its one-time prompt when no ID is configured.
+fn sync_client(
+    path: &Path,
+    module: &str,
+    build: Option<&str>,
+    manual: Option<&str>,
+) -> Result<Option<String>> {
+    let saved = saved_client(path)?;
+    let configured = saved
+        .as_deref()
+        .or(build)
+        .or_else(|| (module == Calendar::ID).then_some(THUNDERBIRD_MICROSOFT));
+    choose_client(configured, || Ok(manual.unwrap_or_default().to_owned()))
 }
 
 fn saved_client(path: &Path) -> Result<Option<String>> {
     match std::fs::read_to_string(path) {
         Ok(text) if text.trim().is_empty() => Ok(None),
-        Ok(text) => default_id(text.trim()).map(Some),
+        Ok(text) => validated_id(text.trim()).map(Some),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -70,7 +77,7 @@ fn set_client(path: &Path, input: &str) -> Result<()> {
     let id = if input == "clear" {
         String::new()
     } else {
-        default_id(input)?
+        validated_id(input)?
     };
     atomic_write(path, id.as_bytes(), AtomicWrite::Replace)?;
     Ok(())
@@ -292,6 +299,18 @@ impl Dialog for Terminal {
     }
 }
 
+fn sign_in_message(client: &str, prompt: &str) -> String {
+    let mut message = String::new();
+    if client.eq_ignore_ascii_case(THUNDERBIRD_MICROSOFT) {
+        message.push_str(tr("robotou uses Thunderbird's public application ID. Microsoft may show Mozilla Thunderbird. Review the requested permissions."));
+        message.push('\n');
+    }
+    message.push_str(tr(
+        "Open this page and enter the code. Check the application and account before accepting:",
+    ));
+    format!("{message}\nhttps://microsoft.com/devicelogin\n{prompt}")
+}
+
 fn authorize(
     agent: &ureq::Agent,
     client: &str,
@@ -331,7 +350,7 @@ fn authorize(
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
         "invalid sign-in challenge"
     );
-    ui.challenge(format!("{}\nhttps://microsoft.com/devicelogin\n{prompt}",tr("Open this page and enter the code. Check the application and account before accepting:")))?;
+    ui.challenge(sign_in_message(client, prompt))?;
     let deadline = Instant::now() + Duration::from_secs(lifetime);
     poll(
         scope,
@@ -473,22 +492,13 @@ pub(crate) fn outlook_sync(command: Outlook) -> Result<()> {
     } else {
         None
     };
-    let saved = saved_client(&client_path)?;
-    let configured = saved
-        .as_deref()
-        .or(option_env!("ROBOTOU_OUTLOOK_CLIENT_ID"));
-    let Some(client) = choose_client(configured, || {
-        eprintln!(
-            "{}",
-            tr("Use only a Microsoft app authorized for robotou. Do not enter a client secret.")
-        );
-        prompt(tr(
-            "Application (client) ID for this run (Enter to cancel):",
-        ))
-    })?
-    else {
-        return Ok(());
-    };
+    let client = sync_client(
+        &client_path,
+        Calendar::ID,
+        option_env!("ROBOTOU_OUTLOOK_CLIENT_ID"),
+        None,
+    )?
+    .context("missing Outlook application ID")?;
     if diagnostics.is_none() && !confirm(tr("Sign in to Microsoft for this sync only?"))? {
         return Ok(());
     }

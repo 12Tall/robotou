@@ -896,6 +896,10 @@ pub trait Pane: std::any::Any {
     fn launcher_badge(&self) -> Option<u64> {
         None
     }
+    /// Fraction of a visible timer remaining, as a percentage. None hides the gauge.
+    fn countdown_percent(&self) -> Option<u8> {
+        None
+    }
     /// Permit live updates only for the active workspace's chosen refresh owner.
     fn set_live_refresh(&mut self, _enabled: bool) {}
     /// Enable generic desktop alerts only for the active live-update owner.
@@ -970,6 +974,10 @@ pub trait Pane: std::any::Any {
     /// the first or last one.
     fn active_sub_tab(&self) -> usize {
         0
+    }
+    /// Stable session id and whether the clicked terminal tab is active.
+    fn terminal_tab_at(&self, _column: u16) -> Option<(u64, bool)> {
+        None
     }
     /// File tab at a column in the editor strip, or the active file for keyboard menus.
     /// Its stable identity lets a pending action survive focus changes without retargeting.

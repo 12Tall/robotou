@@ -221,7 +221,7 @@ fn mount_confirms_a_folder_and_rechecks_the_workspace_before_starting() {
 fn quark_addon_respects_the_profile_switch_and_legacy_command() {
     let project = tempfile::tempdir().unwrap();
     let mut app = App::new_with_root(project.path());
-    assert!(crate::addons::default_enabled("quark"));
+    assert!(!crate::addons::default_enabled("quark"));
     let (owner, command) = crate::addons::command("drive.quark").unwrap();
     assert_eq!(owner.as_str(), "quark");
     assert_eq!(command.slash, Some("quark"));
@@ -339,33 +339,24 @@ fn opening_drive_only_requests_browser_for_missing_authorization() {
 }
 
 #[test]
-fn quark_web_launch_and_copy_use_only_the_public_website() {
-    use crate::web_local::LaunchMode;
+fn quark_welcome_never_opens_or_copies_the_public_website() {
     use setup::Action;
     let mut page = setup::Welcome::default();
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-    assert!(matches!(page.key(enter), Some(Action::LoginQr)));
+    assert!(matches!(page.key(enter), Some(Action::Advanced)));
     page.choose(1);
-    assert!(matches!(page.key(enter), Some(Action::OpenWeb)));
+    assert!(matches!(page.key(enter), Some(Action::RegisterQr)));
+    page.choose(2);
+    assert!(matches!(page.key(enter), Some(Action::Login)));
     let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
-    assert!(matches!(page.key(ctrl('l')), Some(Action::LoginQr)));
+    assert!(matches!(page.key(ctrl('l')), Some(Action::Login)));
+    assert!(page.key(ctrl('c')).is_none());
+    assert!(!page.rows().join(" ").contains("https://"));
     for key in [enter, ctrl('l'), ctrl('c')] {
         let mut repeated = key;
         repeated.kind = KeyEventKind::Repeat;
         assert!(page.key(repeated).is_none());
     }
-    let mut page = page.open(|url| {
-        assert_eq!(url, "https://pan.quark.cn/");
-        LaunchMode::Unavailable("private launch details".into())
-    });
-    assert!(matches!(page.key(enter), Some(Action::OpenWeb)));
-    assert!(matches!(page.key(ctrl('c')), Some(Action::CopyLink)));
-    assert!(!page.notice.unwrap().contains("private"));
-    let mut clipboard = robotou_core::clipboard::Clipboard::internal_only();
-    page.copy(&mut clipboard);
-    assert_eq!(clipboard.get().as_deref(), Some("https://pan.quark.cn/"));
-    let page = page.open(|_| LaunchMode::SystemBrowser("browser".into()));
-    assert_eq!(page.notice, Some(tr("Continue in your browser")));
 }
 
 #[test]
@@ -399,17 +390,17 @@ fn quark_welcome_hides_fields_and_returns_from_advanced_setup() {
         term.draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
         let screen = term.backend().to_string();
-        assert!(screen.contains("扫码登录夸克网盘"));
-        assert!(screen.contains("打开夸克官网扫码登录"));
-        assert!(screen.contains("https://pan.quark.cn/"));
-        assert!(screen.contains("扫码只登录网页版"));
+        assert!(screen.contains("配置浏览器授权"));
+        assert!(screen.contains("扫码应用设置"));
+        assert!(!screen.contains("https://pan.quark.cn/"));
+        assert!(screen.contains("官网登录无法连接"));
         assert!(!screen.contains("签名密钥"));
     });
     app.handle_mouse_at(
         MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 4,
-            row: 4,
+            row: 2,
             modifiers: KeyModifiers::NONE,
         },
         Instant::now(),
@@ -428,7 +419,7 @@ fn quark_welcome_hides_fields_and_returns_from_advanced_setup() {
         panic!()
     };
     assert!(state.setup.is_none() && state.worker.is_none());
-    assert_eq!(state.cursor(), 2);
+    assert_eq!(state.cursor(), 0);
     app.handle_quark_key(KeyCode::Enter.into());
     let Mode::Quark(state) = &app.mode else {
         panic!()

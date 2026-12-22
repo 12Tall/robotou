@@ -154,3 +154,32 @@ fn a_late_file_listing_keeps_the_chosen_setting_and_shows_recent_actions_once() 
         1
     );
 }
+
+#[test]
+fn advanced_commands_stay_hidden_in_search_and_custom_shortcuts_until_enabled() {
+    let mut app = App::new_default();
+    for (id, query, config) in [
+        ("remote.usb", "usb", "[advanced]\nusb_mapping=true"),
+        ("drive.quark", "quark", "[addons.quark]\nenabled=true"),
+    ] {
+        app.execute("addons.configure", vec![String::new()])
+            .unwrap();
+        app.keymap
+            .merge_toml(&format!("[[bind]]\nkey='alt+s'\ncommand='{id}'"))
+            .unwrap();
+        assert!(!search(&mut app, query).rows.iter().any(
+            |row| matches!(&row.action,Action::Command{id: name,..} if name==id)
+                || matches!(&row.action,Action::Setting(path) if path.contains(query))
+        ));
+        for (text, expected) in [("", false), (config, true), ("", false)] {
+            app.execute("addons.configure", vec![text.into()]).unwrap();
+            assert_eq!(
+                search(&mut app, "alt+s")
+                    .rows
+                    .iter()
+                    .any(|row| matches!(row.action, Action::Shortcut(_))),
+                expected
+            );
+        }
+    }
+}

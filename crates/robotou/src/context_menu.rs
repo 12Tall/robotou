@@ -183,10 +183,9 @@ impl App {
             return;
         };
         let mut items = pane.context_menu();
-        let mut dimmed: Vec<_> = items
-            .iter()
-            .map(|item| item.command.as_str() == "files.paste" && !self.can_paste_files())
-            .collect();
+        // A desktop file list can be pasted even with no in-app clipboard.
+        // Do not query the OS clipboard just to display a menu.
+        let mut dimmed = vec![false; items.len()];
         if items.is_empty() {
             for tool in pane.toolbar() {
                 let mut command = tool.command.clone();
@@ -289,6 +288,30 @@ impl App {
                 ..Default::default()
             });
         }
+    }
+
+    pub(crate) fn terminal_tab_menu(&mut self, at: (u16, u16), col: u16) -> bool {
+        let Some((id, active)) = self
+            .panes
+            .get(&self.focused_id())
+            .and_then(|pane| pane.terminal_tab_at(col))
+        else {
+            return false;
+        };
+        let mut menu = ContextMenu {
+            at,
+            items: vec![MenuItem {
+                key: "c".into(),
+                label: "Close terminal session".into(),
+                command: format!("term.close_tab {id}").as_str().into(),
+            }],
+            ..Default::default()
+        };
+        if active {
+            menu.keys.push(self.chord_of("subtab.close"));
+        }
+        self.mode = Mode::Context(menu);
+        true
     }
 
     pub(crate) fn file_tab_menu(&mut self, at: (u16, u16), col: Option<u16>) -> bool {
@@ -411,14 +434,15 @@ impl App {
             }
             KeyCode::Esc => {}
             KeyCode::Left | KeyCode::Right if menu.bar.is_some() => {
-                let count = crate::menubar::MENUS.len();
-                let now = menu.bar.unwrap_or(0);
+                let order = crate::menubar::ORDER;
+                let count = order.len();
+                let now = order.iter().position(|&i| Some(i) == menu.bar).unwrap_or(0);
                 let next = if key.code == KeyCode::Left {
                     (now + count - 1) % count
                 } else {
                     (now + 1) % count
                 };
-                self.open_menu(next);
+                self.open_menu(order[next]);
             }
             KeyCode::Up => {
                 menu.selected = (menu.selected + menu.count() - 1) % menu.count();

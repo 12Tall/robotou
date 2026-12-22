@@ -1052,13 +1052,11 @@ impl FilesPane {
         let Some(upload_dir) = self.upload_dir() else {
             return ctx.notify(t!("select a file or a folder"));
         };
-        let dir = RelPath::from_local(self.root(), &upload_dir)
-            .map(|d| d.to_string())
-            .unwrap_or_default();
-        let dir = if dir.is_empty() {
-            dir
-        } else {
-            format!("{dir}/")
+        let dir = match RelPath::from_local(self.root(), &upload_dir) {
+            // Display renders the root as ".", which is not a valid path component.
+            Ok(dir) if dir.is_root() => String::new(),
+            Ok(dir) => format!("{dir}/"),
+            Err(error) => return ctx.notify(error.to_string()),
         };
         ctx.run("cmdline.prefill", vec![format!("{start}{dir}")]);
     }
@@ -3396,6 +3394,22 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn root_creation_prompts_do_not_insert_dot_components() {
+        let project = Project::new("create-root");
+        let mut pane = ready(FilesPane::new(&project.0));
+        for selected in [project.0.clone(), project.0.join("README.md")] {
+            pane.selected = selected;
+            for (key, kind) in [('n', "new_file"), ('N', "new_folder")] {
+                let expected = format!("files {kind} ");
+                assert_eq!(prefilled(&press(&mut pane, KeyCode::Char(key))), expected);
+                let mut ctx = Ctx::new();
+                assert!(pane.run_command(&format!("files.{kind}_prompt"), &[], &mut ctx));
+                assert_eq!(prefilled(&ctx.take_requests()), expected);
+            }
+        }
     }
 
     #[test]

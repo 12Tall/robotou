@@ -2,7 +2,7 @@
 source: crates/robotou/src/tests.rs
 expression: value
 ---
-" File Edit View Go Run Help Sessions │ ⚷ OTP ⛁ DB ✉ Mail ⚙ Settings            files git term agent "
+" File Edit Sessions View Go Run Help │ ⛁ DB ✉ Mail ⚷ OTP            files git term agent ⚙ Settings "
 " files ───┌ Actions ─────────────────────────────────────────────────────────────────────┐──────────"
 "   ..     │› >session load                                                               │          "
 " ▾ 🗁 proje│ session load <session>  Load session                                         │          "

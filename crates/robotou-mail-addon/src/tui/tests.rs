@@ -6290,3 +6290,54 @@ fn terminal_categories_label_change_preview_and_forget_without_sending() {
         .iter()
         .any(|s| s.contains("UID MOVE") || s.contains("Flagged") || s.contains("APPEND")));
 }
+
+#[test]
+fn reader_category_dropdown_adds_changes_and_deletes_with_clicks() {
+    use robotou_mail::testing::{stateful_imap_server, MockImapState};
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = MockImapState::default();
+    state.folder_mut("INBOX").unwrap().push(
+        &[],
+        b"From: reader@example.test\r\nSubject: DropdownTest\r\n\r\nLocal message".to_vec(),
+    );
+    let imap = stateful_imap_server(state);
+    let mut p = opened_with_account(dir.path(), imap.server());
+    wait(&mut p, "inbox", |p| text(p).contains("DropdownTest"));
+    press(&mut p, KeyCode::Enter);
+    wait(
+        &mut p,
+        "reader",
+        |p| matches!(&p.state,State::Open(o) if matches!(o.view,View::Read(_))),
+    );
+    let draw = |p: &mut MailPane| draw_reading(p, Rect::new(5, 3, 46, 18)).0;
+    let click = |p: &mut MailPane, label: &str| {
+        let view = draw(p);
+        let (y, line) = view
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains(label))
+            .unwrap_or_else(|| panic!("{label}: {view}"));
+        let mut ev = robotou_core::list::click_at(y as u16);
+        ev.column = line[..line.find(label).unwrap()].chars().count() as u16;
+        p.handle_mouse(ev, &mut Ctx::new());
+    };
+    click(&mut p, "▾");
+    click(&mut p, "Work");
+    assert!(p.outgoing.is_none());
+    assert!(draw(&mut p).contains("Your label · Work"));
+    click(&mut p, "▾");
+    click(&mut p, "New category");
+    p.paste("Projects");
+    click(&mut p, "Label this message");
+    assert!(draw(&mut p).contains("Your label · Projects"));
+    click(&mut p, "▾");
+    click(&mut p, "×");
+    assert!(draw(&mut p).contains("Projects (1)"));
+    click(&mut p, "Cancel");
+    assert!(draw(&mut p).contains("Projects (1)"));
+    click(&mut p, "Delete category");
+    click(&mut p, "Delete category");
+    assert!(p.outgoing.is_none());
+    assert!(!draw(&mut p).contains("Projects"));
+    assert!(draw(&mut p).contains("DropdownTest"));
+}

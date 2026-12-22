@@ -1,4 +1,4 @@
-//! The menus of the top row: File, Edit, View, Go, Run, Help and Sessions. Each opens as a menu box under
+//! The menus of the top row: File, Edit, Sessions, View, Go, Run and Help. Each opens as a menu box under
 //! its word with every entry's key, as the current preset and `keymap.toml` bind it; entries that
 //! do nothing in the focused pane are dimmed. ←/→ go to the next menu.
 
@@ -18,6 +18,9 @@ pub const MENUS: [(&str, char); 7] = [
     ("Help", 'h'),
     ("Sessions", 'i'),
 ];
+
+/// Visual order is independent of the numeric menu.bar bindings in user keymaps.
+pub const ORDER: [usize; MENUS.len()] = [0, 1, 6, 2, 3, 4, 5];
 
 /// Below this width the words fold into `≡`.
 pub const WORDS_FROM: u16 = 90;
@@ -50,10 +53,12 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
             if app.remote.connection.is_some() {
                 list.push(("Ports: forward one here…", "remote.ports", Always));
             }
-            if crate::addons::is_enabled("quark") {
+            if app.command_visible("drive.quark") {
                 list.push(("Quark Drive", "drive.quark", Always));
             }
-            list.push(("USB mapping: inspect local devices", "remote.usb", Always));
+            if app.command_visible("remote.usb") {
+                list.push(("USB mapping: inspect local devices", "remote.usb", Always));
+            }
             if app.remote.workspace.is_some() {
                 list.push(("Terminal on the host", "remote.terminal", Always));
                 list.push(("Close remote workspace", "remote.close", Always));
@@ -341,5 +346,47 @@ impl App {
             dimmed,
             question: None,
         });
+    }
+}
+
+#[test]
+fn advanced_features_require_independent_opt_in_and_reset_live() {
+    let mut app = App::new_default();
+    for (profile, quark, usb) in [
+        ("", false, false),
+        (
+            "[[remote.hosts]]\nid='old'\nusb=['1234:abcd']",
+            false,
+            false,
+        ),
+        ("[addons.quark]\nenabled=true", true, false),
+        ("[advanced]\nusb_mapping=true", false, true),
+        (
+            "[advanced]\nusb_mapping=true\n[addons.quark]\nenabled=true",
+            true,
+            true,
+        ),
+        ("", false, false),
+    ] {
+        app.execute("addons.configure", vec![profile.into()])
+            .unwrap();
+        let file = entries(&app, 0);
+        for (id, visible) in [
+            ("drive.quark", quark),
+            ("remote.usb", usb),
+            ("remote.usb.list", usb),
+        ] {
+            if id != "remote.usb.list" {
+                assert_eq!(file.iter().any(|(_, command, _)| *command == id), visible);
+            }
+            assert_eq!(
+                app.palette_items(id).iter().any(|s| s.id.as_str() == id),
+                visible
+            );
+            if !visible {
+                assert!(app.execute(id, vec![]).is_err());
+                assert!(matches!(app.mode, Mode::Normal));
+            }
+        }
     }
 }

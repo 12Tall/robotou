@@ -100,13 +100,18 @@ fn describe(jp: bool, item: &Evaluation) -> String {
     }
 }
 pub(in crate::tui) fn badge(panel: &Panel) -> Option<String> {
-    let category = panel.category()?;
+    let Some(category) = panel.category() else {
+        return Some(format!("▾ {}", t!("Bayesian categories")));
+    };
     let kind = if panel.label.is_some() {
         t!("Your label")
     } else {
         t!("Suggested category")
     };
-    Some(format!("C · {kind} · {category}"))
+    Some(format!(
+        "▾ {} · {kind} · {category}",
+        t!("Bayesian categories")
+    ))
 }
 
 fn step(i: usize, n: usize, forward: bool) -> usize {
@@ -123,6 +128,7 @@ enum Mode {
     Rules,
     New(Box<Editor>),
     Trial,
+    DeleteCategory,
     Clear,
 }
 // Presets are choices only. They never count as training examples until selected.
@@ -142,12 +148,14 @@ fn choices(panel: &Panel) -> Vec<(&str, usize)> {
 
 #[derive(Default)]
 struct Picker {
+    bounds: Rect,
     hits: Vec<(Rect, KeyCode, Option<usize>)>,
     scroll: Option<usize>,
     max: usize,
 }
 
 pub(super) struct Categories {
+    anchor: Option<Rect>,
     picker: Picker,
     message: Identity,
     panel: Panel,
@@ -155,6 +163,13 @@ pub(super) struct Categories {
     at: usize,
 }
 impl Categories {
+    pub(super) fn dropdown(&self) -> bool {
+        self.anchor.is_some()
+            && matches!(
+                self.mode,
+                Mode::Labels | Mode::Name(_) | Mode::DeleteCategory
+            )
+    }
     pub(super) fn tick(&mut self) -> bool {
         let Mode::Loading(rx) = &self.mode else {
             return false;
@@ -386,7 +401,10 @@ impl Categories {
         matches!(self.mode, Mode::New(_) | Mode::Name(_))
     }
     pub(super) fn mouse(&mut self, ev: MouseEvent) -> Option<KeyEvent> {
-        if !matches!(self.mode, Mode::Labels | Mode::Name(_)) {
+        if !matches!(
+            self.mode,
+            Mode::Labels | Mode::Name(_) | Mode::DeleteCategory
+        ) {
             return None;
         }
         let offset = self.picker.scroll.unwrap_or(0);
@@ -398,11 +416,17 @@ impl Categories {
                 self.picker.scroll = Some(offset.saturating_sub(WHEEL_STEP))
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                let (_, key, choice) = *self
+                let Some(&(_, key, choice)) = self
                     .picker
                     .hits
                     .iter()
-                    .find(|(area, _, _)| area.contains((ev.column, ev.row).into()))?;
+                    .find(|(area, _, _)| area.contains((ev.column, ev.row).into()))
+                else {
+                    if self.dropdown() && !self.picker.bounds.contains((ev.column, ev.row).into()) {
+                        return Some(KeyCode::Esc.into());
+                    }
+                    return None;
+                };
                 if let Some(i) = choice {
                     self.at = i;
                 }
@@ -423,6 +447,7 @@ impl Categories {
     ) {
         let tr = |k: &'static str| translate(jp, k);
         self.picker.hits.clear();
+        let origin = (area.x, area.y);
         let mut actions = Vec::new();
         let p = &self.panel;
         let mut lines = vec![Line::styled(
@@ -453,7 +478,10 @@ impl Categories {
                 Style::default().fg(Color::Red),
             ))
         }
-        if let Some(name) = p.category() {
+        if self.dropdown() {
+            lines.remove(0);
+        }
+        if let Some(name) = p.category().filter(|_| !self.dropdown()) {
             lines.push(Line::raw(format!(
                 "{} · {name}",
                 tr(if p.label.is_some() {
@@ -476,12 +504,18 @@ impl Categories {
                 unreachable!("report uses the scrollable viewer")
             }
             Mode::Labels => {
-                lines.push(Line::raw(tr("Click a category to apply or change it.")));
+                if !self.dropdown() {
+                    lines.push(Line::raw(tr("Click a category to apply or change it.")));
+                }
                 for (key, label) in [
                     (KeyCode::Esc, "Back"),
                     (KeyCode::Char('n'), "New category"),
+                    (KeyCode::Char('d'), "Delete category"),
                     (KeyCode::Char('u'), "Forget this label"),
                 ] {
+                    if key == KeyCode::Char('d') && p.categories.get(self.at).is_none() {
+                        continue;
+                    }
                     if key == KeyCode::Char('u') && p.label.is_none() {
                         continue;
                     }
@@ -506,52 +540,59 @@ impl Categories {
                         format!(" ({count})")
                     };
                     let color = if active { Color::Green } else { Color::Cyan };
-                    if !active {
+                    if !active || self.dropdown() {
                         actions.push((lines.len(), KeyCode::Enter, Some(i)));
                     }
+                    let remove = if self.dropdown() && count > 0 {
+                        "  ×"
+                    } else {
+                        ""
+                    };
                     lines.push(Line::styled(
-                        format!("{cursor} {mark} {name}{suffix}"),
+                        format!("{cursor} {mark} {name}{suffix}{remove}"),
                         Style::default().fg(color),
                     ));
                 }
-                lines.push(Line::raw(tr(
-                    "Only your labels train this account. Saving a preview does not enable it.",
-                )));
-                if p.categories.len() < 2 {
+                if !self.dropdown() {
                     lines.push(Line::raw(tr(
-                        "Label examples in at least two categories to get suggestions.",
-                    )))
-                } else if p.category().is_none() {
-                    lines.push(Line::raw(tr("No clear suggestion. Choose a category.")))
+                        "Only your labels train this account. Saving a preview does not enable it.",
+                    )));
+                    if p.categories.len() < 2 {
+                        lines.push(Line::raw(tr(
+                            "Label examples in at least two categories to get suggestions.",
+                        )))
+                    } else if p.category().is_none() {
+                        lines.push(Line::raw(tr("No clear suggestion. Choose a category.")))
+                    }
+                    lines.push(Line::raw(tr(
+                        "↑ ↓ Choose · Enter Label · n New category · u Forget label",
+                    )));
+                    lines.push(Line::raw(tr(
+                        "r Test rule · p Preview rules · Delete Clear training · Esc Back",
+                    )));
+                    lines.push(Line::raw(format!(
+                        "{} · {}/{}",
+                        tr("Test batch · This session only"),
+                        p.batch.count,
+                        p.batch.limit
+                    )));
+                    let mut actions = vec![];
+                    if p.batch.selected || p.batch.count < p.batch.limit {
+                        actions.push(format!(
+                            "b {}",
+                            tr(if p.batch.selected {
+                                "Remove from test batch"
+                            } else {
+                                "Add to test batch"
+                            })
+                        ));
+                    }
+                    if p.batch.count > 0 {
+                        actions.push(format!("B {}", tr("Clear test batch")));
+                    }
+                    actions.push(format!("e {}", tr("Evaluate and preview batch")));
+                    lines.push(Line::raw(actions.join(" · ")));
                 }
-                lines.push(Line::raw(tr(
-                    "↑ ↓ Choose · Enter Label · n New category · u Forget label",
-                )));
-                lines.push(Line::raw(tr(
-                    "r Test rule · p Preview rules · Delete Clear training · Esc Back",
-                )));
-                lines.push(Line::raw(format!(
-                    "{} · {}/{}",
-                    tr("Test batch · This session only"),
-                    p.batch.count,
-                    p.batch.limit
-                )));
-                let mut actions = vec![];
-                if p.batch.selected || p.batch.count < p.batch.limit {
-                    actions.push(format!(
-                        "b {}",
-                        tr(if p.batch.selected {
-                            "Remove from test batch"
-                        } else {
-                            "Add to test batch"
-                        })
-                    ));
-                }
-                if p.batch.count > 0 {
-                    actions.push(format!("B {}", tr("Clear test batch")));
-                }
-                actions.push(format!("e {}", tr("Evaluate and preview batch")));
-                lines.push(Line::raw(actions.join(" · ")));
             }
             Mode::Name(f) => {
                 lines.push(Line::raw(tr("New category")));
@@ -567,6 +608,30 @@ impl Categories {
                     format!("[ {} ]", tr("Cancel")),
                     Style::default().fg(Color::Cyan),
                 ));
+            }
+            Mode::DeleteCategory => {
+                let category = &p.categories[self.at];
+                lines.push(Line::raw(format!(
+                    "{account} · {} ({})",
+                    category.name, category.count
+                )));
+                lines.push(Line::raw(tr(
+                    "Remove these labels? Messages and rules will stay.",
+                )));
+                for (key, label) in [
+                    (KeyCode::Esc, "Cancel"),
+                    (KeyCode::Char('y'), "Delete category"),
+                ] {
+                    actions.push((lines.len(), key, None));
+                    lines.push(Line::styled(
+                        format!("[ {} ]", tr(label)),
+                        Style::default().fg(if key == KeyCode::Esc {
+                            Color::Cyan
+                        } else {
+                            Color::Red
+                        }),
+                    ));
+                }
             }
             Mode::Clear => {
                 lines.push(Line::raw(tr(
@@ -637,6 +702,38 @@ impl Categories {
         if area.width == 0 {
             return;
         }
+        let area = if let Some(anchor) = self
+            .anchor
+            .filter(|_| self.dropdown() && area.width >= 12 && area.height >= 5)
+        {
+            let width = area.width.min(46);
+            let required = lines
+                .iter()
+                .map(|line| wrap_styled_line(line, width - 2).len())
+                .sum::<usize>();
+            let height = area.height.min((required + 2).min(18) as u16);
+            let rect = Rect::new(
+                area.x + anchor.x.min(area.width - width),
+                area.y + anchor.bottom().min(area.height - height),
+                width,
+                height,
+            );
+            let block = ratatui::widgets::Block::bordered()
+                .title(tr("Bayesian categories"))
+                .border_style(Style::default().fg(Color::Cyan));
+            let inner = block.inner(rect);
+            Clear.render(rect, buf);
+            block.render(rect, buf);
+            inner
+        } else {
+            area
+        };
+        self.picker.bounds = Rect::new(
+            area.x - origin.0,
+            area.y - origin.1,
+            area.width,
+            area.height,
+        );
         let mut offsets = Vec::new();
         for (i, line) in lines.iter().enumerate() {
             offsets.push(rows.len());
@@ -658,8 +755,29 @@ impl Categories {
             {
                 if y >= scroll && y - scroll < area.height as usize {
                     let width = row.width().min(area.width as usize) as u16;
+                    if self.dropdown()
+                        && choice.is_some_and(|i| i < p.categories.len())
+                        && y + 1 == offsets[line + 1]
+                        && width > 0
+                    {
+                        self.picker.hits.push((
+                            Rect::new(
+                                area.x - origin.0 + width - 1,
+                                area.y - origin.1 + (y - scroll) as u16,
+                                1,
+                                1,
+                            ),
+                            KeyCode::Char('d'),
+                            choice,
+                        ));
+                    }
                     self.picker.hits.push((
-                        Rect::new(0, (y - scroll) as u16, width, 1),
+                        Rect::new(
+                            area.x - origin.0,
+                            area.y - origin.1 + (y - scroll) as u16,
+                            width,
+                            1,
+                        ),
                         key,
                         choice,
                     ));
@@ -765,8 +883,25 @@ impl Categories {
                 self.mode = Mode::Name(Box::new(Field::line("")));
                 return Some(false);
             }
-            (Mode::Labels, KeyCode::Enter) => Edit::Label {
-                name: choices(&self.panel).get(self.at)?.0.to_owned(),
+            (Mode::Labels, KeyCode::Enter) => {
+                let name = choices(&self.panel).get(self.at)?.0;
+                if self.panel.label.as_deref() == Some(name) {
+                    return Some(self.anchor.is_some());
+                }
+                Edit::Label {
+                    name: name.to_owned(),
+                }
+            }
+            (Mode::Labels, KeyCode::Char('d')) | (Mode::Labels, KeyCode::Delete)
+                if self.anchor.is_some() || code == KeyCode::Char('d') =>
+            {
+                if self.at < self.panel.categories.len() {
+                    self.mode = Mode::DeleteCategory;
+                }
+                return Some(false);
+            }
+            (Mode::DeleteCategory, KeyCode::Char('y')) => Edit::DeleteCategory {
+                name: self.panel.categories.get(self.at)?.name.clone(),
             },
             (Mode::Labels, KeyCode::Char('u')) if self.panel.label.is_some() => Edit::Forget,
             (Mode::Labels, KeyCode::Delete) if !self.panel.categories.is_empty() => {
@@ -844,6 +979,11 @@ impl Categories {
         {
             return None;
         }
+        let close = self.dropdown()
+            && matches!(
+                edit,
+                Edit::Label { .. } | Edit::Forget | Edit::DeleteCategory { .. }
+            );
         let new_mode = match edit {
             Edit::Preview { .. } | Edit::TestReplacement { .. } => Mode::Trial,
             Edit::Save { .. }
@@ -867,6 +1007,10 @@ impl Categories {
         )?;
         r.layout.category = badge(&self.panel);
         r.layout.width = 0;
+        r.layout.category_hit = None;
+        if close {
+            return Some(true);
+        }
         self.mode = new_mode;
         if matches!(self.mode, Mode::Labels) {
             self.select()
@@ -885,6 +1029,14 @@ impl Categories {
 }
 impl MailPane {
     pub(in crate::tui) fn show_categories(&mut self, index: usize, message: Identity) {
+        self.show_categories_at(index, message, None);
+    }
+    pub(in crate::tui) fn show_categories_at(
+        &mut self,
+        index: usize,
+        message: Identity,
+        anchor: Option<Rect>,
+    ) {
         let Some(open) = self.open_mut() else { return };
         let View::Read(r) = &open.view else { return };
         let Some(local) = open.boxes.get(index).and_then(|b| b.worker.local()) else {
@@ -896,6 +1048,7 @@ impl MailPane {
             return;
         };
         let mut categories = Categories {
+            anchor,
             picker: Picker::default(),
             message,
             panel,

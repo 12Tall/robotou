@@ -312,8 +312,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     let mut words = Vec::new();
     for (rect, hit) in render_tab_bar(frame, r.tabs, app) {
-        if let Hit::Menu(_) = hit {
-            words.push(rect.x);
+        if let Hit::Menu(index) = hit {
+            words.resize(crate::menubar::MENUS.len(), 0);
+            words[index] = rect.x;
         }
         hits.push(rect, hit);
     }
@@ -669,7 +670,8 @@ fn launcher_count(
 fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> {
     let mut tabs = Vec::new();
     if area.width >= crate::menubar::WORDS_FROM {
-        for (index, (word, _)) in crate::menubar::MENUS.iter().enumerate() {
+        for index in crate::menubar::ORDER {
+            let word = crate::menubar::MENUS[index].0;
             let lead = if index == 0 { " " } else { "" };
             tabs.push((
                 format!("{lead}{}", tr(word)),
@@ -712,23 +714,30 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
         }
     }
     use crate::app::Launcher;
-    for launcher in [Launcher::Db, Launcher::Settings] {
-        tabs.push((
+    let builtin = |launcher: Launcher| {
+        (
             format!(" {} {} ", launcher.symbol(), tr(launcher.word())),
             launcher_style(app.launcher_open(launcher), true),
             Some(Hit::Launcher(launcher.label())),
-        ));
-    }
+        )
+    };
+    tabs.push(builtin(Launcher::Db));
     tabs[first_launcher..].sort_by_key(|(_, _, hit)| {
         let label = match hit {
             Some(Hit::Launcher(name)) => *name,
             Some(Hit::AddonLauncher { launcher, .. }) => launcher.as_str(),
             _ => return usize::MAX,
         };
-        Launcher::ALL
+        app.launcher_order
             .iter()
-            .position(|entry| entry.label() == label)
-            .unwrap_or(usize::MAX)
+            .position(|id| id == label)
+            .unwrap_or_else(|| {
+                app.launcher_order.len()
+                    + Launcher::ALL
+                        .iter()
+                        .position(|entry| entry.label() == label)
+                        .unwrap_or(Launcher::ALL.len())
+            })
     });
     // The tab strip only when there is more than the code tab to choose from.
     let visible = app.ws.visible_indices();
@@ -767,6 +776,8 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
         ));
     }
 
+    // Keep Settings at the far edge after all optional launchers and panel toggles.
+    docks.push(builtin(Launcher::Settings));
     let width_of = |tabs: &[Label], docks: &[Label]| -> usize {
         tabs.iter()
             .chain(docks)
@@ -796,6 +807,9 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
                 tabs[at].0 = format!(" {number} ");
             }
         }
+    }
+    if width_of(&tabs, &docks) > area.width as usize {
+        docks.last_mut().unwrap().0 = format!(" {} ", Launcher::Settings.symbol());
     }
     // Still too wide: the launchers keep only their symbols, from the right (their tooltips name
     // them).
@@ -833,14 +847,19 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
     }
     // Still too wide: the panel words shrink to their first letter, from the right (their
     // tooltips name them), and a word that does not fit even so is left out rather than cut.
-    for at in (0..docks.len()).rev() {
+    for at in (0..docks.len() - 1).rev() {
         if width_of(&tabs, &docks) <= area.width as usize {
             break;
         }
         let first: String = docks[at].0.trim().chars().take(1).collect();
         docks[at].0 = format!(" {first} ");
     }
-    while width_of(&tabs, &docks) > area.width as usize && docks.pop().is_some() {}
+    while docks.len() > 1 && width_of(&tabs, &docks) > area.width as usize {
+        docks.remove(docks.len() - 2);
+    }
+    while tabs.len() > first_launcher && width_of(&tabs, &docks) > area.width as usize {
+        tabs.pop();
+    }
     let used = width_of(&tabs, &docks);
     let pad = (area.width as usize).saturating_sub(used);
 
