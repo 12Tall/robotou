@@ -60,14 +60,7 @@ jobs:
       - name: Confirm native host and build channel
         run: |
           rustc -vV | grep -Fx "host: $TARGET"
-          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
-          if [ "$STABLE" = true ]; then
-            echo "ROBOTOU_COMMIT=$GITHUB_SHA" >> "$GITHUB_ENV"
-          else
-            echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9]+$'
-            echo "ROBOTOU_PREVIEW=1" >> "$GITHUB_ENV"
-          fi
-          echo "VERSION=$version" >> "$GITHUB_ENV"
+          bash ci/desktop-channel.sh
       - name: Test platform integration and workspace controls
         run: |
           cargo test --locked -p robotou-core --lib -- sticky:: native_creation_modes_are_private ssh_config::store::routing_tests:: scrollbar::
@@ -83,7 +76,7 @@ jobs:
           sh ci/package-linux.sh "$TARGET" target/release/robotou dist
           tar -xzf "dist/robotou-$TARGET.tar.gz" -C "$RUNNER_TEMP"
           exe="$RUNNER_TEMP/robotou-$TARGET/robotou"
-          test "$("$exe" --version)" = "robotou $VERSION"
+          "$exe" --version | grep -Fx "$EXPECTED_VERSION"
           dbus-run-session -- xvfb-run -a python3 -B ci/webview.py "$exe"
           dbus-run-session -- xvfb-run -a python3 -B crates/robotou/tests/linux_wry.py "$exe"
           (cd dist && sha256sum *.tar.gz > SHA256SUMS)
@@ -106,7 +99,7 @@ jobs:
           $env:ROBOTOU_NO_MODIFY_PATH = '1'
           & ./install.ps1 "dist/$name.zip"
           $exe = Join-Path $env:ROBOTOU_INSTALL_DIR 'robotou.exe'
-          if ((& $exe --version) -ne "robotou $env:VERSION") { throw 'Wrong binary version' }
+          if ((& $exe --version) -ne $env:EXPECTED_VERSION) { throw 'Wrong binary version' }
           if ((Get-FileHash $exe).Hash -ne (Get-FileHash target/release/robotou.exe).Hash) { throw 'Installed binary differs' }
           & $exe update --from "dist/$name.zip" --check
           if ($LASTEXITCODE) { throw 'Offline update failed' }
@@ -123,13 +116,13 @@ jobs:
           archive="dist/robotou-$TARGET.tar.gz"
           sh install.sh "$archive"
           exe="$ROBOTOU_INSTALL_DIR/robotou"
-          test "$("$exe" --version)" = "robotou $VERSION"
+          "$exe" --version | grep -Fx "$EXPECTED_VERSION"
           "$exe" update --from "$archive"
           codesign --verify --strict "$exe"
           ditto -xk "dist/Robotou-$(uname -m).app.zip" "$RUNNER_TEMP/gui"
           app="$RUNNER_TEMP/gui/Robotou.app"
           codesign --verify --strict "$app"
-          test "$("$app/Contents/MacOS/robotou" --version)" = "robotou $VERSION"
+          "$app/Contents/MacOS/robotou" --version | grep -Fx "$EXPECTED_VERSION"
           python3 -B ci/webview.py "$app/Contents/MacOS/robotou"
           python3 -B ci/native-desktop.py "$app/Contents/MacOS/robotou"
       - uses: actions/upload-artifact@v4
@@ -161,21 +154,17 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+      - name: Confirm static build channel
+        run: bash ci/desktop-channel.sh
       - name: Package and verify static terminal
         run: |
-          if [ "$STABLE" = true ]; then
-            export ROBOTOU_COMMIT="$GITHUB_SHA"
-          else
-            export ROBOTOU_PREVIEW=1
-          fi
           sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
           cargo build --locked --release -p robotou --bin robotou --target "$TARGET" --no-default-features --features mail
           sh ci/package-linux.sh "$TARGET" "target/$TARGET/release/robotou" dist
           tar -xzf "dist/robotou-$TARGET.tar.gz" -C "$RUNNER_TEMP"
           exe="$RUNNER_TEMP/robotou-$TARGET/robotou"
           file "$exe" | grep -q static
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-          test "$("$exe" --version)" = "robotou $version"
+          "$exe" --version | grep -Fx "$EXPECTED_VERSION"
           "$exe" --help > /dev/null
           (cd dist && sha256sum *.tar.gz > SHA256SUMS)
       - uses: actions/upload-artifact@v4
