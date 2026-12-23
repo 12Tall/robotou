@@ -760,10 +760,13 @@ impl Pane for Notebook {
 mod tests {
     use super::*;
 
+    fn notebook() -> Notebook {
+        Notebook::new(Some(crate::test_temp::dir("memo")))
+    }
+
     #[test]
     fn temp_db_switch_selection_and_filter_empty() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut p = Notebook::new(Some(tmp.path().to_path_buf()));
+        let mut p = notebook();
         let id1 = save(p.db().unwrap(), None, "笔记一", "secret one").unwrap();
         let id2 = save(p.db().unwrap(), None, "笔记二", "secret two").unwrap();
         assert_ne!(id1, id2);
@@ -787,8 +790,7 @@ mod tests {
 
     #[test]
     fn agent_draft_handoff() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut p = Notebook::new(Some(tmp.path().to_path_buf()));
+        let mut p = notebook();
         save(p.db().unwrap(), None, "草稿", "handoff body").unwrap();
         p.refresh();
         let mut c = Ctx::new();
@@ -802,8 +804,7 @@ mod tests {
 
     #[test]
     fn preview_scroll_and_pointer_are_local_and_revision_aware() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let mut p = Notebook::new(Some(tmp.path().to_path_buf()));
+        let mut p = notebook();
         let mut ctx = Ctx::new();
         save(p.db()?, None, "Older", "second row")?;
         let long = "行\n".repeat(5000);
@@ -864,8 +865,7 @@ mod tests {
 
     #[test]
     fn folder_management_filters_and_keeps_contents() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let mut b = Notebook::new(Some(tmp.path().into()));
+        let mut b = notebook();
         let mut c = Ctx::new();
         save(b.db()?, None, "Title", "Body")?;
         b.refresh();
@@ -901,8 +901,7 @@ mod tests {
 
     #[test]
     fn narrow_render_safe() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut p = Notebook::new(Some(tmp.path().to_path_buf()));
+        let mut p = notebook();
         save(p.db().unwrap(), None, "窄屏测试", "# 标题\n正文").unwrap();
         p.refresh();
         for (w, h) in [(0, 0), (1, 1), (4, 3), (10, 5), (20, 8)] {
@@ -914,8 +913,7 @@ mod tests {
 
     #[test]
     fn source_save_conflict_cancel_filter_and_delete_are_revision_checked() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let mut p = Notebook::new(Some(tmp.path().to_path_buf()));
+        let mut p = notebook();
         let mut c = Ctx::new();
         p.source(None)?;
         let text = "推导\n## 一\n\n$E=mc^2$\n";
@@ -924,7 +922,7 @@ mod tests {
         assert_eq!(p.rows.len(), 1);
         let key = p.rows[0].0;
         p.source(Some(key))?;
-        let db = personal::open(tmp.path(), SCHEMA)?;
+        let db = personal::open(p.root.as_deref().unwrap(), SCHEMA)?;
         save(&db, Some(key), "改名", "新正文")?;
         p.press(K::F(10));
         assert!(matches!(&p.mode,Mode::Source(_,i) if i.text()==text));

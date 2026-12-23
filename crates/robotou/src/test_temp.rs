@@ -47,7 +47,14 @@ fn sweep_lock(parent: &std::path::Path) -> io::Result<File> {
 }
 
 fn make_root() -> Root {
-    make_root_in(&std::env::temp_dir(), || {})
+    let parent = std::env::temp_dir();
+    // On macOS /var points to /private/var. SQLite NOFOLLOW and scoped
+    // workspace reads require a physical path even for the test root.
+    #[cfg(unix)]
+    let parent = parent
+        .canonicalize()
+        .expect("resolve test temporary directory");
+    make_root_in(&parent, || {})
 }
 
 fn make_root_in(parent: &std::path::Path, before_owner_lock: impl FnOnce()) -> Root {
