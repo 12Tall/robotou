@@ -1,5 +1,5 @@
 //! The main window owns the session list. Each session keeps its own data and lock.
-use super::{App, Desk, Mode, Reopen};
+use super::{App, Desk, ExitAction, Mode, Reopen};
 use crate::workspaces::{self, SessionLock};
 use robotou_core::{t, Confirm, CONFIRMED};
 use serde::{Deserialize, Serialize};
@@ -180,7 +180,11 @@ impl Desk {
             app.alert(err.to_string());
             return false;
         }
-        self.restart = plan.restart;
+        self.exit_action = Some(if plan.restart {
+            ExitAction::Restart
+        } else {
+            ExitAction::Quit
+        });
         true
     }
 
@@ -241,6 +245,42 @@ mod tests {
     }
 
     #[test]
+    fn queued_events_after_shutdown_cannot_activate_a_parked_session() {
+        use crate::run::{advance, Step};
+        use ratatui::crossterm::event::Event;
+        for restart in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = App::new_default();
+            let mut other = App::new_default();
+            let _data = workspaces::test_data_dir(dir.path());
+            app.session_name = "One".into();
+            other.session_name = "Two".into();
+            app.desk.attach();
+            other.desk.attach();
+            let mut desk = Desk::default();
+            desk.parked.push(other);
+            desk.sync(&mut app);
+            workspaces::set_last_session("One").unwrap();
+            app.desk.confirmed_exit = Some(desk.plan(&app, restart));
+            assert!(matches!(advance(&mut app, &mut desk, None), Step::Exit));
+            for event in [None, Some(Event::FocusLost)] {
+                let step = advance(&mut app, &mut desk, event);
+                let marker = dir.path().join("last-session");
+                assert_eq!(std::fs::read_to_string(marker).unwrap(), "One");
+                assert!(matches!(step, Step::Exit));
+            }
+            let action = if restart {
+                ExitAction::Restart
+            } else {
+                ExitAction::Quit
+            };
+            assert_eq!(desk.exit_action, Some(action));
+            assert_eq!(app.session_name, "One");
+            assert_eq!(desk.parked.len(), 1);
+        }
+    }
+
+    #[test]
     fn exit_rechecks_each_tab_and_cancel_preserves_the_desk() {
         let mut app = App::new_default();
         let mut other = App::new_default();
@@ -284,7 +324,7 @@ mod tests {
         assert!(matches!(app.mode, Mode::Confirm(_)));
         app.answer_confirm(false);
         assert!(!desk.finish_exit(&mut app));
-        assert!(!desk.restart && !app.quit && !desk.parked[0].quit);
+        assert!(desk.exit_action.is_none() && !app.quit && !desk.parked[0].quit);
         assert_eq!(std::fs::read_to_string(path).unwrap(), "old");
     }
 }

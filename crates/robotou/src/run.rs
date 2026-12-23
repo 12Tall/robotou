@@ -18,6 +18,11 @@ pub(crate) enum Step {
 /// Process at most one input before settling a pending switch. Never send queued
 /// input to a second workspace in the same iteration.
 pub(crate) fn advance(app: &mut App, desk: &mut Desk, input: Option<Event>) -> Step {
+    // Window systems may deliver another tick or focus event after requesting
+    // exit. Never treat whole-desk shutdown as closing just the active tab.
+    if desk.exit_action.is_some() {
+        return Step::Exit;
+    }
     #[cfg(any(target_os = "linux", windows))]
     let mut dirty = if app.desk.away() {
         crate::resident::popout::primary_input(app, input)

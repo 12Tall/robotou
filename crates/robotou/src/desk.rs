@@ -455,10 +455,16 @@ impl App {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExitAction {
+    Quit,
+    Restart,
+}
+
 #[derive(Default)]
 pub(crate) struct Desk {
     pub(crate) can_restart: bool,
-    pub(crate) restart: bool,
+    pub(crate) exit_action: Option<ExitAction>,
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub instance: Option<crate::instance::Instance>,
     #[cfg(feature = "desktop")]

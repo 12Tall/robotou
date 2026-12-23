@@ -1082,7 +1082,7 @@ fn start(
         #[cfg(not(any(target_os = "linux", windows)))]
         None => unreachable!(),
     };
-    let restart = desk.restart && result.is_ok();
+    let restart = desk.exit_action == Some(desk::ExitAction::Restart) && result.is_ok();
     let detached = !headless && app.detached;
     drop(app);
     drop(desk);
