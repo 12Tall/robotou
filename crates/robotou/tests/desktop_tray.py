@@ -134,7 +134,7 @@ def check_almanac(cal):
     print("lunar captions and today's event marker visible", flush=True)
 
 
-def check_day_editor(cal):
+def double_click_today(cal, modified):
     day = datetime.date.today()
     start, length = dates.monthrange(day.year, day.month)
     step = 252 // max(5, (start + length + 6) // 7)
@@ -143,19 +143,24 @@ def check_day_editor(cal):
     xtest.fake_input(screen, X.MotionNotify, x=geo.x + 73 + col * 51,
                      y=geo.y + 70 + row * step + step // 2)
     ctrl = screen.keysym_to_keycode(XK.string_to_keysym("Control_L"))
-    for modified in (False, True):
-        if modified:
-            xtest.fake_input(screen, X.KeyPress, ctrl)
-        for _ in range(2):
-            xtest.fake_input(screen, X.ButtonPress, 1)
-            xtest.fake_input(screen, X.ButtonRelease, 1)
-            screen.sync()
-            time.sleep(.10)
-        if not modified:
-            assert not windows()
-            time.sleep(.5)
-    xtest.fake_input(screen, X.KeyRelease, ctrl)
+    if modified:
+        xtest.fake_input(screen, X.KeyPress, ctrl)
+    for _ in range(2):
+        xtest.fake_input(screen, X.ButtonPress, 1)
+        xtest.fake_input(screen, X.ButtonRelease, 1)
+        screen.sync()
+        time.sleep(.10)
+    if modified:
+        xtest.fake_input(screen, X.KeyRelease, ctrl)
     screen.sync()
+    return day
+
+
+def check_day_editor(cal):
+    double_click_today(cal, False)
+    time.sleep(.5)
+    assert not windows()
+    day = double_click_today(cal, True)
     win = window()
     assert len(windows()) == 1
     assert str(day) in win.get_full_property(screen.intern_atom("_NET_WM_NAME"), X.AnyPropertyType).value.decode()
@@ -318,7 +323,7 @@ def test(root):
         print("normal quit completed", flush=True)
 
         # Even with an existing database a disabled plugin must not expose titles.
-        config.write_text('[desktop]\ntray = false\n[addons.calendar]\nenabled = false\n')
+        config.write_text('[desktop]\ntray = false\ncalendar_plain_double_click = true\n[addons.calendar]\nenabled = false\n')
         proc = subprocess.Popen([executable, "--fresh", str(folder)], env=env)
         win = window()
         calendar = check_calendar(win)
@@ -328,6 +333,14 @@ def test(root):
         time.sleep(.4)
         row = calendar.get_image(4, 380, 320, 46, X.ZPixmap, 0xffffffff).data
         assert len(set(zip(*[iter(row)] * 4))) == 1
+        double_click_today(calendar, False)
+        time.sleep(.4)
+        win.set_input_focus(X.RevertToParent, X.CurrentTime)
+        screen.sync()
+        key("y")
+        wait_for(lambda: "enabled = true" in config.read_text(), "calendar enable prompt missing")
+        print("Opt-in plain double-click offered to enable Calendar", flush=True)
+        key("Escape")
         close(win)
         time.sleep(.8)
         key("Right")

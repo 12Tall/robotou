@@ -95,6 +95,11 @@ Set `integrated_titlebar = false` under `[desktop]` and restart to use the syste
 
 The window uses the same seven menus, command bindings and session manager as the terminal.
 Alt+I opens Sessions. Alt+4 shows the terminal. Closing the window hides it if the tray is available.
+A red dot blinks on the tray icon for unseen notifications, including those from background sessions.
+Hover or open the tray menu for the count and latest source, such as Mail, Calendar or Agent.
+The tray omits message bodies, account names and file paths. An Agent reply sends one notice when its text is complete.
+Open **Notifications** or run `messages` to acknowledge the current session. This keeps the message history intact.
+Dismissed and expired notifications also stop blinking. Switch sessions to check any remaining notices.
 Launch Robotou again with the same profile or use **Show Robotou** from the tray to return.
 Unsaved buffers, terminals and tasks stay in the process. Use **Quit** in the File or tray menu for the normal save and exit checks.
 If another project is still open it resumes in the same window. Quitting the last project exits.
@@ -113,9 +118,11 @@ Use a direct transfer for SSH. Programs may require explicit graphics settings.
 
 The GUI opens a [translucent month view](architecture/desktop-wallpaper.png) at the lower right of the desktop.
 It stays behind application windows and remains visible when the workspace is in the tray.
-With Calendar enabled, hold Ctrl and double-click a date to open its day agenda.
+Hold Ctrl and double-click a date to open its day agenda. A disabled Calendar prompts you to enable it.
+Under Settings → Desktop, enable `calendar_plain_double_click` to allow ordinary double-clicks too.
+To hide the desktop calendar, turn off `calendar_wallpaper` and restart Robotou.
 Use the Calendar controls to add, edit or delete events. Esc backs out one level.
-The date grid accepts clicks on X11 and on Wayland compositors that support layer-shell v4.
+The grid accepts clicks on X11 and Wayland layer-shell desktops. Ctrl detection depends on compositor focus.
 Quitting the last project closes the calendar.
 
 The calendar shows ISO week numbers, today’s date and local time.
@@ -148,7 +155,22 @@ If it is unavailable, the workspace still opens. Terminal mode does not create a
 
 From an interactive shell, launching the desktop app returns control to the shell.
 Use `robotou --wait` to keep it attached. The TUI stays in the foreground.
-When many plugins are enabled, their buttons move to a separate row on taller desktops.
+DB and plugin launchers occupy the second toolbar. Windows under 12 rows high use a single row.
+
+### Screenshots, scrolling capture and OCR
+
+Press **Ctrl+Alt+A** while Robotou has focus, or choose **Edit → Screenshot, scrolling capture and OCR**.
+You can also run `screenshot` or rebind `screen.capture` in the keymap. Requires a local graphical desktop.
+
+- Drag over a region or press Ctrl+A for the full screen. Enter copies the image. Ctrl+S saves a PNG.
+- Press L for scrolling capture. Scroll down slowly in the original window, keeping part of each view visible.
+  Choose Done to review the joined image. If matching fails, scroll back a little. Fixed footers can interfere.
+- Press O to extract and edit text locally. Copy text or press Ctrl+Enter to finish. Esc goes back or cancels.
+- On Linux install Python 3, Tk, Pillow and Tesseract with language packs for the text you read.
+  Debian packages include `python3-tk python3-pil tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim`.
+  On Wayland, Tk needs XWayland. Also allow screen capture and install a compatible `grim`, `gnome-screenshot` or KDE Spectacle.
+  Set `ROBOTOU_CAPTURE_PYTHON` to an absolute interpreter path to override the default.
+  Capture works on the local display even in an SSH workspace. No images are sent to an OCR service.
 
 ### Rich preview setup
 
@@ -307,7 +329,7 @@ closes it. Each entry shows its key as your preset and `keymap.toml` bind it, an
 do nothing in the focused pane (Comment, Definition, … outside an editor) are dimmed. Below 90
 columns the words fold into `≡`, which opens File.
 
-The default launchers are **⛁ DB, ✉ Mail, ⚷ OTP**, followed by other enabled add-ons.
+The second toolbar’s default launchers are **⛁ DB, ✉ Mail, ⚷ OTP**, followed by other enabled add-ons.
 **⚙ Settings** stays at the far right after the panel toggles. Under **Settings → Add-ons → Launcher order**,
 enter IDs separated by spaces, for example `mail calendar todo otp db`. Save to apply immediately.
 Omitted launchers follow the specified ones. Reset the field to restore the defaults.
@@ -324,7 +346,7 @@ open in a large box over the screen; Esc, a click around the box, `pane close` o
 again closes it, and what it showed is kept for the next time (`launcher toggle <name>` and
 `modal close` do the same from the palette). While a settings draft is unsaved the box asks
 first. DB and Mail open their boxes the same way (see [SQL](#sql-sqlite) and [Mail](#mail)). When the row is narrow, the launchers keep only
-their symbols, from the right; then the panel words at the right shrink to their first letter.
+their symbols. Panel labels also shrink when needed.
 
 Open **Mail**, **Calendar** or **Todo** and click **Actions** in the window title.
 On small screens the button reads **⋯**. The window owns its commands and settings.
@@ -395,6 +417,8 @@ F5 refreshes the sample. Tab switches actions, Enter runs the selected action an
 
 Alt+M opens notification history over the workspace. Esc returns to the previous editor tab.
 The bottom bar shows ♨ for CPU temperature and ▤ for workspace disk use.
+Click a dash to check for missing CPU sensors, an inaccessible volume or an older remote daemon.
+After upgrading an older robotou-server, reconnect the workspace. SSH never uses local readings.
 
 Notifications appear above workspace content at the top right. Ordinary notices disappear
 after a few seconds. Important alerts such as a failed save stay ahead of successes. Click `×`
@@ -870,6 +894,11 @@ Recent and named-session rows include compact save age and open pane/file counts
 session is available. Missing local folders are marked `[missing]`. The bottom status bar shows the
 active named session; automatic `folder-*` workspace sessions are omitted.
 
+Removing the last automatic workspace from Recents also clears its automatic startup selection.
+A named session for the same folder and the saved layout remain available.
+Use `robotou .` for the shell’s directory. Use `robotou --session NAME` with the current name after a rename.
+Inside Robotou, relative paths in `workspace open` use the local workspace. New terminals follow its folder.
+
 Automatic `folder-*` sessions are one per local or remote folder, so each folder's tabs, open
 files and panels come back when that folder is opened again. A session saved under a name instead
 **follows the window**: `workspace parent`, `workspace open`, `remote open`, and `remote close`
@@ -1311,8 +1340,13 @@ the selection after a 150 ms pause. Use **Toggle preview following file selectio
 On the desktop, preview and source share the same tab. Press **e** in Markdown or HTML to
 edit the source. Reopen the preview to render the current draft. An unsaved buffer stays intact.
 Click a relative file link, or select it with Tab or Shift+Tab and press Enter.
-Images and local styles resolve relative to the document within the workspace.
-Page scripts and network requests are blocked. HTML support varies by renderer.
+Images and local styles resolve relative to the document. A leading slash can address the workspace root.
+Local absolute paths and file URLs must stay inside the workspace. Scripts remain blocked.
+Press **i** in desktop HTML preview to request public HTTPS images in `img src` tags.
+This sends a request to each image host. No redirects are followed. Plain HTTP and private addresses are blocked.
+
+Use **Split right** or **Split down** on the editor toolbar or its context menu for another editing area.
+The default keys are Ctrl+Alt+\ and Ctrl+Alt+-. The original tab keeps its unsaved buffer.
 A recognized SQLite database opens in the DB plugin. SQL scripts and plain text use the editor.
 
 In the TUI, `file preview_web [path]` opens the browser for supported files. Markdown and HTML start from the editor's current buffer, including unsaved
@@ -2454,6 +2488,10 @@ Preset providers are `claude`, `openai`, `ollama`, `gemini` and `openrouter`. Th
 variables are `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, none for local Ollama, `GEMINI_API_KEY` and
 `OPENROUTER_API_KEY`, respectively. Choose a model your endpoint supports with `agent model <id>`.
 
+The chat and default-provider pickers omit missing credential sources.
+Select Ollama explicitly in the provider wizard or configure `[providers.ollama]` for a local endpoint.
+The picker does not contact providers or run key commands. Use the wizard to check a connection.
+
 Click ⚙ in the Agent or Mail Agent header to open **Agent settings**.
 Choose a default provider,
 effort and tool limits, or click **Set up an agent provider…** to configure a model
@@ -2637,7 +2675,8 @@ Chats and attached context are saved in sessions; treat session files as potenti
 
 ## SQL (SQLite)
 
-SQL works in the **DB box**: the **⛁ DB** launcher of the top row (`db` in the palette, Alt+8 in
+Database file completion and relative open and create paths start in the active workspace.
+SQL works in the **DB box**: the **⛁ DB** launcher of the second toolbar (`db` in the palette, Alt+8 in
 the JetBrains keys, View → Database box, `tab sql`) opens it over the screen, with **the db
 panel** (the databases and their tables) on the left and the **consoles** as tabs on the right.
 Esc, a click around it or the launcher again closes it; its consoles, drafts and connections stay
@@ -2988,7 +3027,7 @@ requires OTP authentication again. For manual edits, set `enabled = false` in
 `[addons.otp]` and restart. Enabling it from the launcher takes effect immediately. The live OTP box follows workspace
 switches; unlocked codes and passphrases are not saved in session files.
 
-The **⚷ OTP** launcher of the top row (or `otp` in the palette) opens a box with two-factor codes: TOTP (SHA1, SHA256 or
+The **⚷ OTP** launcher of the second toolbar (or `otp` in the palette) opens a box with two-factor codes: TOTP (SHA1, SHA256 or
 SHA512, 6 to 10 digits, any period), counter-based HOTP and Steam Guard codes.
 
 They are kept in one encrypted file, `<data dir>/otp/codes.json`, readable only by you. The
@@ -3030,6 +3069,7 @@ imports it with the same passphrase (import, choosing an Ente Auth encrypted exp
 | Ctrl+C or double-click an entry | Copy the current code without spaces. Single-click selects the row. HOTP counters stay unchanged. |
 | `t` | Edit the selected entry's groups |
 | Tab / Shift+Tab | Move among group filters |
+| F2 on a named group or right-click its sidebar row | Set an icon or short label. Ctrl+S saves. Esc cancels. |
 | `v` / `e` | View / edit the selected entry's password-gated note |
 | Ctrl+F | Filter by name or group (Esc clears) |
 | n | Add one `otpauth://` URI (paste it) |
@@ -3051,6 +3091,9 @@ Windows uses the built-in Windows PowerShell and Windows Forms. Linux needs
 `/usr/bin/maim` for X11 or `/usr/bin/slurp` and `/usr/bin/grim` on a compatible
 Wayland compositor. For an SSH terminal, an unsupported compositor or blocked
 desktop permissions, use `a` to paste a setup URI instead.
+
+A group badge can use an emoji or up to eight display columns of text. Leave the field empty to reset it.
+Badges are stored with the encrypted entries. Editing a badge keeps the original name and memberships.
 
 The selected-entry action row always shows **Edit groups (t)** and can be clicked, so group editing
 does not depend on the bottom hint bar. The editor keeps the entry's existing groups as structured
@@ -3083,7 +3126,7 @@ Microsoft sign-in. **Ctrl+S** checks the form and focuses the first invalid
 field. **Esc** closes suggestions first, then cancels setup. The form stays
 visible even on narrow terminals. F6 resumes after account setup.
 
-The **Mail box** reads and sends mail over IMAP and SMTP: **✉ Mail** in the top row, Alt+7 in the
+The **Mail box** reads and sends mail over IMAP and SMTP: **✉ Mail** in the second toolbar, Alt+7 in the
 JetBrains keys, View → Mail box, or `mail` / `tab mail` in the palette. It opens over the screen
 with **the mail panel** on the left: your accounts and their folders. Enter on a folder shows it
 in the **mail pane** beside the panel.

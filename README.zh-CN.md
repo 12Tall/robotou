@@ -6,7 +6,7 @@
 
 > **Windows 与 macOS 预览版 0.10.0-preview.1** · [下载和使用说明](https://github.com/12Tall/robotou/releases/tag/v0.10.0-preview.1)
 >
-> **Linux 预览版 0.10.0-linux.4** · [下载并使用独立配置试用](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.4)。本桌面分支从 v0.4.1 分出，下方在线安装命令指向稳定版。
+> **Linux 预览版 0.10.0-linux.5** · [下载并使用独立配置试用](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.5)。本桌面分支从 v0.4.1 分出，下方在线安装命令指向稳定版。
 
 [English](README.md) | 简体中文
 
@@ -134,6 +134,7 @@ ROBOTOU_DISPLAY=tui cargo run
 cargo run --no-default-features --features mail
 ```
 
+- 有未读通知时，托盘萝卜会闪红点。悬停或右键可看数量和最近来源。打开「通知」可停止当前会话的提醒。
 - 默认单例运行。托盘可用时，点关闭收起窗口，点击托盘图标或再次启动可恢复。用「退出」关闭当前项目，最后一个项目退出后结束进程。
 - [半透明桌面月历](docs/architecture/desktop-wallpaper.png)在右下角显示农历、节日和二十四节气。启用日历插件后，标出有日程的日期，并列出今天的时间和标题。
 - 屏幕共享时能看到日程标题。如需隐藏桌面月历，在用户配置 `[desktop]` 下设置 `calendar_wallpaper = false` 并重启。

@@ -102,7 +102,7 @@ impl Layer {
             _ => None,
         };
         measure(&role);
-        if role.version() >= 4 && globals.bind::<wl_seat::WlSeat, _, _>(q, 1..=7, ()).is_ok() {
+        if globals.bind::<wl_seat::WlSeat, _, _>(q, 1..=7, ()).is_ok() && role.version() >= 4 {
             role.set_keyboard_interactivity(layer::KeyboardInteractivity::OnDemand);
         }
         let empty = compositor.create_region(q, ());
@@ -186,7 +186,7 @@ impl Layer {
                 self.surface
                     .set_buffer_scale((size.width / logical.width) as i32);
             }
-            if self.role.version() >= 4 {
+            if self.state.pointer.is_some() || self.role.version() >= 4 {
                 let r = super::grid_input(logical);
                 let region = self.compositor.create_region(&self.queue.handle(), ());
                 region.add(r.x.into(), r.y.into(), r.width.into(), r.height.into());

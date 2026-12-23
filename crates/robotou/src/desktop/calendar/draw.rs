@@ -339,7 +339,11 @@ fn paint(painter: &mut Painter, snapshot: &Snapshot, size: Size, pixels: &mut [u
         );
     }
     if snapshot.clocks.len() == 1 {
-        let hint = tr("Ctrl + double-click a date");
+        let hint = if snapshot.plain_double_click {
+            tr("Double-click a date")
+        } else {
+            tr("Ctrl + double-click a date")
+        };
         text(
             &mut canvas,
             WIDTH as usize - 18 - hint.width() * CELL,

@@ -463,6 +463,23 @@ pub(crate) struct Desk {
 }
 
 impl Desk {
+    #[cfg(feature = "desktop")]
+    pub(crate) fn tray_notices<'a>(
+        &'a self,
+        app: &'a App,
+    ) -> impl Iterator<Item = &'a crate::notices::Notice> {
+        self.parked
+            .iter()
+            .chain(std::iter::once(app))
+            .flat_map(|slot| {
+                slot.notices.active.iter().filter(|n| {
+                    slot.notices
+                        .tray_seen_at
+                        .is_none_or(|seen| n.occurred_at > seen)
+                })
+            })
+    }
+
     pub(crate) fn start_sync(&mut self) {
         self.sync = Some(crate::sync_hub::Hub::new());
     }
@@ -731,6 +748,44 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "desktop")]
+    fn tray_tracks_unseen_notices_across_sessions_without_exposing_content() {
+        let mut desk = Desk::default();
+        let mut app = App::new_default();
+        let mut parked = App::new_default();
+        parked.record_notice_from(
+            "private message".into(),
+            true,
+            "mail".into(),
+            "personal account".into(),
+            "Mail",
+        );
+        desk.parked.push(parked);
+        let send = |app: &mut App| {
+            app.process_pane_requests(
+                app.docks.agent,
+                vec![robotou_core::Request::Notify("private reply".into())],
+            )
+        };
+        send(&mut app);
+        send(&mut app);
+        let modules = |app: &App| {
+            desk.tray_notices(app)
+                .map(|notice| notice.module)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(modules(&app), ["Mail", "Agent"]);
+        app.show_messages();
+        assert_eq!(modules(&app), ["Mail"]);
+        assert_eq!(app.notices.active.len(), 1);
+        send(&mut app);
+        assert_eq!(modules(&app), ["Mail", "Agent"]);
+        app.notices.dismiss();
+        desk.parked[0].notices.clear();
+        assert_eq!(desk.tray_notices(&app).count(), 0);
+    }
 
     #[test]
     fn session_tabs_keep_state_and_dirty_mark_in_narrow_cells() {

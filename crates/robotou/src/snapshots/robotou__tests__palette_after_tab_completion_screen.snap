@@ -2,12 +2,13 @@
 source: crates/robotou/src/tests.rs
 expression: value
 ---
-" File Edit Sessions View Go Run Help │ ⛁ DB ✉ Mail ⚷ OTP            files git term agent ⚙ Settings "
-" files ───┌ Actions ─────────────────────────────────────────────────────────────────────┐──────────"
-"   ..     │› >session load                                                               │          "
-" ▾ 🗁 proje│ session load <session>  Load session                                         │          "
-" │ ▸ 🗀 src│ Enter runs what is typed                                                     │          "
-" │   ⚑ .gi└ Enter run · Tab fill in · ? help · Esc close ────────────────────────────────┘          "
+" File Edit Sessions View Go Run Help │                     files   git   term   agent   ⚙ Settings  "
+" ⛁ DB   ✉ ┌ Actions ─────────────────────────────────────────────────────────────────────┐          "
+" files ───│› >session load                                                               │──── ◫  ⬒ "
+"   ..     │ session load <session>  Load session                                         │          "
+" ▾ 🗁 proje│ Enter runs what is typed                                                     │          "
+" │ ▸ 🗀 src└ Enter run · Tab fill in · ? help · Esc close ────────────────────────────────┘          "
+" │   ⚑ .gitignore          │   Open folder…                                                         "
 " │   🗎 README.md           │   Connect to host…                                                     "
 "                           │   Recent workspaces…      Alt+O                                        "
 "                           │                                                                        "
@@ -19,7 +20,6 @@ expression: value
 "                           │ top right      show files, git, term, agent                            "
 "                           │ Alt+Q          quit                                                    "
 "                           │ Alt+K          All keys                                                "
-"                           │                                                                        "
 "                           │                                                                        "
 "                           │                                                                        "
 "                           │                                                                        "

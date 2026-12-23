@@ -3814,7 +3814,7 @@ fn a_long_pane_origin_cannot_hide_the_message_in_the_menu() {
     let mut app = App::new_default();
     let source = format!("Pane 42: {}file", "路径/".repeat(50));
     for text in ["save failed", "read failed"] {
-        app.alert_from(text, "pane:42".into(), source.clone());
+        app.record_notice_from(text.into(), true, "pane:42".into(), source.clone(), "Files");
     }
     app.run_status_item(crate::statusbar::StatusItem::Message, (0, 0));
     let Mode::Context(menu) = &app.mode else {
@@ -4342,6 +4342,34 @@ fn hot_workspaces_keep_unsaved_buffers_locks_and_slot_identity() {
     assert_eq!(app.session_name, "renamed");
     assert_eq!(app.desk.tabs.len(), 1);
     assert!(crate::workspaces::SessionLock::acquire("beta").is_ok());
+}
+
+#[test]
+fn restored_terminal_follows_workspace_changes_but_preserves_shell_subdirectories() {
+    let root = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let sub = root.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    for stale in [true, false] {
+        let mut file = App::new_with_root(root.path()).capture();
+        let term = file
+            .panes
+            .iter_mut()
+            .find(|r| r.kind == PaneKind::Terminal)
+            .unwrap();
+        term.state = serde_json::json!({
+            "root": if stale { other.path() } else { root.path() },
+            "sessions": [{"name":"shell", "cwd": if stale { other.path() } else { &sub }, "kept":"old"}]
+        });
+        let restored = App::from_session(file, "test", Keymap::defaults());
+        let state = restored.panes[&restored.docks.terminal].save_state();
+        assert_eq!(state["root"], serde_json::json!(root.path()));
+        assert_eq!(
+            state["sessions"][0]["cwd"],
+            serde_json::json!(if stale { root.path() } else { &sub })
+        );
+        assert_eq!(state["sessions"][0]["kept"].is_null(), stale);
+    }
 }
 
 #[test]
@@ -5154,49 +5182,37 @@ fn menus_show_keys_dim_what_does_not_apply_and_arrows_move_between_them() {
 #[test]
 fn a_narrow_top_row_folds_the_menus_into_the_menu_symbol() {
     let mut app = App::new_default();
-    let top_at = |app: &mut App, width: u16| -> String {
+    for width in [100, 80, 60, 45, 40, 14] {
         let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
-        terminal.draw(|frame| ui::render(frame, app)).unwrap();
-        (0..width)
-            .map(|x| terminal.backend().buffer()[(x, 0)].symbol().to_string())
-            .collect::<String>()
-            .trim_end()
-            .to_string()
-    };
-    let top = top_at(&mut app, 100);
-    assert!(
-        top.contains("Edit Sessions View") && top.contains("⚷ OTP") && top.contains("⚙ Settings"),
-        "{top}"
-    );
-    #[cfg(feature = "mail")]
-    assert!(top.contains("✉ Mail"), "{top}");
-    let top = top_at(&mut app, 80);
-    assert!(top.starts_with(" ≡ ") && !top.contains("File"), "{top}");
-    assert!(top.contains("⚷ OTP") && top.contains("⚙ Settings"), "{top}");
-    assert!(top.contains("agent"), "{top}");
-    // Narrower, the launchers keep their symbols from the right, then the panel words shrink
-    // to letters from the right; none is cut.
-    let top = top_at(&mut app, 60);
-    #[cfg(feature = "mail")]
-    assert!(
-        top.contains("⛁ DB   ✉ Mail   ⚷ ") && top.ends_with("⚙"),
-        "{top}"
-    );
-    #[cfg(not(feature = "mail"))]
-    assert!(top.contains("⛁ DB   ⚷ OTP") && top.ends_with("⚙"), "{top}");
-    assert!(top.contains("agent") && top.ends_with("⚙"), "{top}");
-    let top = top_at(&mut app, 45);
-    assert!(!top.contains("OTP") && top.contains(" ⚷ "), "{top}");
-    #[cfg(feature = "mail")]
-    assert!(top.contains(" a   ⚙") && !top.contains("agent"), "{top}");
-    #[cfg(not(feature = "mail"))]
-    assert!(top.contains("agent") && top.ends_with("⚙"), "{top}");
-    assert!(top.contains("files"), "{top}");
-    let toggle = rect_of(&app, &Hit::DockToggle("agent"));
-    assert!(toggle.right() <= rect_of(&app, &Hit::Launcher("settings")).x);
-    let top = top_at(&mut app, 40);
-    let last = top.split_whitespace().last().unwrap();
-    assert_eq!(last.chars().count(), 1, "whole letters only: {top}");
+        terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+        let row = |y| {
+            (0..width)
+                .map(|x| terminal.backend().buffer()[(x, y)].symbol().to_string())
+                .collect::<String>()
+        };
+        let top = row(0);
+        let plugins = row(1);
+        if width >= 90 {
+            assert!(top.contains("Edit Sessions View"), "{top}");
+        } else {
+            assert!(top.starts_with(" ≡ ") && !top.contains("File"), "{top}");
+        }
+        assert!(!top.contains("⚷") && !top.contains("⛁"), "{top}");
+        assert!(plugins.contains("⚷") && plugins.contains("⛁"), "{plugins}");
+        #[cfg(feature = "mail")]
+        assert!(plugins.contains("✉"), "{plugins}");
+        assert!(!plugins.contains("files") && !plugins.contains("agent"));
+        if width >= 40 {
+            assert!(
+                top.contains("agent") && top.contains("files") && top.contains("⚙"),
+                "{top}"
+            );
+            assert!(plugins.contains("⚷ OTP"), "{plugins}");
+            let toggle = rect_of(&app, &Hit::DockToggle("agent"));
+            assert!(toggle.right() <= rect_of(&app, &Hit::Launcher("settings")).x);
+        }
+        assert_eq!(rect_of(&app, &Hit::Launcher("db")).y, 1);
+    }
 }
 
 #[test]
@@ -5394,7 +5410,7 @@ fn launcher_badge_caps_the_full_and_compact_mail_labels() {
     let (mut app, commands) = app_with_recording_mail_panel();
     for width in [200, 80] {
         let screen = screen_at(&mut app, width);
-        let row = screen.lines().next().unwrap();
+        let row = screen.lines().nth(1).unwrap();
         assert!(row.contains("99+") && !row.contains("134"), "{row}");
         if width == 200 {
             assert!(row.contains("Mail 99+"), "{row}");
@@ -5488,6 +5504,26 @@ fn mail_is_a_box_with_the_panel_beside_one_mail_pane() {
         app.boxes[&Launcher::Mail].pane_ids(),
         [app.docks.mail, mail]
     );
+    let panel_width = |app: &App| {
+        app.boxes[&Launcher::Mail]
+            .layout
+            .rects(ratatui::layout::Rect::new(0, 0, 100, 30))[0]
+            .1
+            .width
+    };
+    assert_eq!(panel_width(&app), 19);
+    for (old, expected) in [(0.25, 19), (0.30, 19), (0.37, 37)] {
+        let mut saved = app.capture();
+        saved
+            .boxes
+            .iter_mut()
+            .find(|area| area.name == "mail")
+            .unwrap()
+            .layout
+            .set_ratio_at(&[], old);
+        let back = App::from_session(saved, "test", Keymap::defaults());
+        assert_eq!(panel_width(&back), expected);
+    }
     for (command, with) in [
         ("mail.open_message", args(&[me, "INBOX", "7"])),
         ("mail.compose", args(&[me])),
@@ -10003,9 +10039,10 @@ fn terminal_right_click_closes_only_the_clicked_tab() {
 fn launcher_order_changes_live_with_settings_last_and_menu_arrows_in_visual_order() {
     let mut app = App::new_default();
     let top = screen(&mut app);
+    let plugins = top.lines().nth(1).unwrap();
     let top = top.lines().next().unwrap();
     assert!(top.contains("File Edit Sessions View Go Run Help"), "{top}");
-    assert!(top.find("DB").unwrap() < top.find("OTP").unwrap());
+    assert!(plugins.find("DB").unwrap() < plugins.find("OTP").unwrap());
     assert!(top.trim_matches('"').trim_end().ends_with("Settings"));
     app.execute(
         "ui.reload_status_metrics",
@@ -10013,8 +10050,9 @@ fn launcher_order_changes_live_with_settings_last_and_menu_arrows_in_visual_orde
     )
     .unwrap();
     let top = screen(&mut app);
+    let plugins = top.lines().nth(1).unwrap();
     let top = top.lines().next().unwrap();
-    assert!(top.find("OTP").unwrap() < top.find("DB").unwrap());
+    assert!(plugins.find("OTP").unwrap() < plugins.find("DB").unwrap());
     assert!(top.trim_matches('"').trim_end().ends_with("Settings"));
     for bad in ["otp OTP", "settings", "db,mail"] {
         assert!(
@@ -10355,6 +10393,36 @@ fn preview_and_source_share_one_editor_tab_and_preserve_drafts() {
             app.panes[&editor].open_file_text(&file),
             Some(draft.clone())
         );
+    }
+}
+
+#[test]
+fn editor_toolbar_splits_both_ways_and_keeps_the_original_draft() {
+    for (index, dir) in [robotou_core::SplitDir::Right, robotou_core::SplitDir::Down]
+        .into_iter()
+        .enumerate()
+    {
+        let mut app = App::new_default();
+        let first = app.focused_id();
+        let file = TempFile::new("before.txt", "original");
+        app.open_file(file.path.clone());
+        app.execute("editor.insert_text", vec!["draft before split".into()])
+            .unwrap();
+        draw_sized(&mut app, 140, 40);
+        let tool = rect_of(&app, &Hit::Tool(first, index));
+        click(&mut app, tool.x, tool.y);
+        let second = app.focused_id();
+        assert_ne!(first, second);
+        assert_eq!(app.panes[&second].kind(), PaneKind::Editor);
+        assert!(
+            matches!(app.ws.active_tab().layout, robotou_core::Layout::Split {dir: actual, ..} if actual == dir)
+        );
+        assert_eq!(
+            app.panes[&first].open_file_text(&file.path).as_deref(),
+            Some("draft before splitoriginal")
+        );
+        app.execute("pane.close", vec![]).unwrap();
+        assert_eq!(app.focused_id(), first);
     }
 }
 

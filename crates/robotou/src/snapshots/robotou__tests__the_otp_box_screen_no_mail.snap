@@ -2,8 +2,9 @@
 source: crates/robotou/src/tests.rs
 expression: value
 ---
-" File Edit Sessions View Go Run Help │  ⛁ DB   ⚷ OTP       files   git   term   agent   ⚙ Settings  "
-" files ────── +  +/  ⟳  .* ┐ editor ────────────────────────────────────────────────────────────────"
+" File Edit Sessions View Go Run Help │                     files   git   term   agent   ⚙ Settings  "
+" ⛁ DB   ⚷ OTP                                                                                       "
+" files ────── +  +/  ⟳  .* ┐ editor ────────────────────────────────────────────────────────── ◫  ⬒ "
 "   ..┌ ⚷ OTP · Esc closes ───────────────────────────────────────────────────────── Actions ▾ ┐     "
 " ▾ 🗁 │New 2FA vault                                                                           │     "
 " │ ▸ │Codes are kept encrypted with this passphrase (Argon2id + XChaCha20). It cannot be      │     "
@@ -12,7 +13,6 @@ expression: value
 "     │One passphrase for the 2FA and mail vaults: unlocking either unlocks both.              │     "
 "     │                                                                                        │     "
 "     │Choose a passphrase:                                                                    │     "
-"     │                                                                                        │     "
 "     │                                                                                        │     "
 "     │                                                                                        │     "
 "     │                                                                                        │     "

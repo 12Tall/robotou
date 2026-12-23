@@ -107,6 +107,12 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 ("Project language server downloads", "lsp.project", Always),
                 ("Format", "lsp.format", Editor),
                 ("Rename", "lsp.rename", Editor),
+                #[cfg(feature = "desktop")]
+                (
+                    "Screenshot, scrolling capture and OCR",
+                    "screen.capture",
+                    Always,
+                ),
             ]
         }
         2 => {

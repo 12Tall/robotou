@@ -262,7 +262,17 @@ impl AgentPane {
     pub fn configure(&mut self, config_toml: &str, root: &Path) -> Result<(), String> {
         let (settings, providers) = AgentSettings::from_toml(config_toml)?;
         self.providers = providers;
+        self.refresh_keys();
         self.default_provider = settings.provider;
+        if self.key_errors.contains_key(&self.default_provider) {
+            if let Some(cfg) = self
+                .providers
+                .iter()
+                .find(|cfg| !self.key_errors.contains_key(&cfg.name))
+            {
+                self.default_provider.clone_from(&cfg.name);
+            }
+        }
         self.default_effort = Some(settings.effort);
         self.max_tool_rounds = settings.max_tool_rounds;
         self.root = root.to_path_buf();
@@ -287,7 +297,6 @@ impl AgentPane {
                 }
             }
         }
-        self.refresh_keys();
         Ok(())
     }
 
@@ -306,6 +315,13 @@ impl AgentPane {
                     None => format!("{err:#}"),
                 };
                 self.key_errors.insert(cfg.name.clone(), message);
+            } else if (cfg.api_key_file.is_some() || cfg.api_key_command.is_some())
+                && !crate::provider::source_available(cfg)
+            {
+                self.key_errors.insert(
+                    cfg.name.clone(),
+                    t!("Check the provider key file or command."),
+                );
             }
         }
     }
@@ -326,6 +342,12 @@ impl AgentPane {
         &mut self.chats
     }
 
+    fn selectable(&self) -> impl Iterator<Item = &ProviderConfig> {
+        self.providers
+            .iter()
+            .filter(|p| !self.key_errors.contains_key(&p.name))
+    }
+
     /// The configured providers.
     pub fn providers(&self) -> &[ProviderConfig] {
         &self.providers
@@ -344,6 +366,11 @@ impl AgentPane {
     /// index.
     fn push_chat(&mut self, provider: Option<&str>) -> Result<usize, String> {
         let name = provider.unwrap_or(&self.default_provider).to_string();
+        if provider.is_some() || !self.chats.is_empty() {
+            if let Some(error) = self.key_errors.get(&name) {
+                return Err(error.clone());
+            }
+        }
         let cfg = self
             .providers
             .iter()
@@ -367,8 +394,7 @@ impl AgentPane {
     }
 
     fn provider_names(&self) -> String {
-        self.providers
-            .iter()
+        self.selectable()
             .map(|p| p.name.as_str())
             .collect::<Vec<_>>()
             .join(", ")
@@ -492,6 +518,9 @@ impl AgentPane {
 
     /// Sets the provider of the active chat; its model becomes that provider's model.
     fn set_provider(&mut self, name: &str) -> Result<(), String> {
+        if let Some(error) = self.key_errors.get(name) {
+            return Err(error.clone());
+        }
         let cfg = self
             .providers
             .iter()
@@ -514,17 +543,16 @@ impl AgentPane {
 
     /// Next provider in the configured order, for the model row click and the menu.
     fn cycle_provider(&mut self) {
-        if self.providers.is_empty() {
-            return;
-        }
-        let current = self.active_chat().provider.clone();
+        let current = &self.active_chat().provider;
         let next = self
-            .providers
-            .iter()
-            .position(|p| p.name == current)
-            .map_or(0, |i| (i + 1) % self.providers.len());
-        let name = self.providers[next].name.clone();
-        let _ = self.set_provider(&name);
+            .selectable()
+            .skip_while(|cfg| &cfg.name != current)
+            .nth(1)
+            .or_else(|| self.selectable().next())
+            .map(|cfg| cfg.name.clone());
+        if let Some(name) = next.filter(|name| name != current) {
+            let _ = self.set_provider(&name);
+        }
     }
 
     fn active_chat(&self) -> &Chat {
@@ -609,8 +637,14 @@ impl AgentPane {
 
     /// Handles the end of a stream. When the model asked for tools, its calls are dispatched.
     fn finish(&mut self, index: usize, result: Result<crate::types::Turn, String>, ctx: &mut Ctx) {
+        let reply = result.as_ref().is_ok_and(|turn| {
+            matches!(turn.stop, crate::types::StopReason::EndTurn)
+                && turn.message.blocks.iter().any(|block| matches!(block, crate::types::Block::Text(text) if !text.trim().is_empty()))
+        });
         if self.chats[index].on_done(result, self.max_tool_rounds) {
             self.dispatch(index, ctx);
+        } else if reply {
+            ctx.notify(t!("Agent replied in chat {n}", n = index + 1));
         }
     }
 
@@ -1090,10 +1124,10 @@ impl AgentPane {
         }
         let mut opened = Vec::new();
         let mut skipped = Vec::new();
+        self.refresh_keys();
         for cfg in self.providers.clone() {
-            match (self.factory)(&cfg) {
-                Ok(_) => {
-                    let index = self.push_chat(Some(&cfg.name))?;
+            match self.push_chat(Some(&cfg.name)) {
+                Ok(index) => {
                     self.chats[index].push_user(&task, &[]);
                     opened.push(index);
                 }
@@ -1312,14 +1346,12 @@ impl Pane for AgentPane {
     fn palette_values(&self, id: &str) -> Vec<String> {
         match id {
             "agent.new_chat" | "agent.provider" => self
-                .providers
-                .iter()
+                .selectable()
                 .map(|provider| provider.name.clone())
                 .collect(),
             "agent.model" => {
                 let provider = &self.active_chat().provider;
-                self.providers
-                    .iter()
+                self.selectable()
                     .filter(|config| &config.name == provider)
                     .map(|config| config.model.clone())
                     .filter(|model| !model.is_empty())

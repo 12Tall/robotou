@@ -139,9 +139,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aeb9553e62312c8756a5979254fc6d7da8bbeb5986a1e17037fab932f7037917"
 dependencies = [
  "clipboard-win",
+ "image",
  "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
@@ -954,6 +957,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "crunchy"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
+
+[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1388,6 +1397,12 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
+name = "fax"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "caf1079563223d5d59d83c85886a56e586cfd5c1a26292e971a0fa266531ac5a"
 
 [[package]]
 name = "fdeflate"
@@ -1966,6 +1981,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "half"
+version = "2.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ea2d84b969582b4b1864a92dc5d27cd2b77b622a8d79306834f1be5ba20d84b"
+dependencies = [
+ "cfg-if",
+ "crunchy",
+ "zerocopy",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2247,6 +2273,7 @@ dependencies = [
  "moxcms",
  "num-traits",
  "png 0.18.1",
+ "tiff",
  "zune-core",
  "zune-jpeg",
 ]
@@ -4387,7 +4414,7 @@ dependencies = [
 
 [[package]]
 name = "robotou"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4432,6 +4459,7 @@ dependencies = [
  "robotou-term",
  "robotou-usb",
  "robotou-vault",
+ "robotou-web-images",
  "rqrr",
  "rusqlite",
  "rustix 1.1.6",
@@ -4470,7 +4498,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-addon-api"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -4480,7 +4508,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-agent"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "anyhow",
  "insta",
@@ -4498,7 +4526,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-browser"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "anyhow",
  "directories",
@@ -4516,7 +4544,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-capture"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "png 0.18.1",
  "windows-sys 0.61.2",
@@ -4525,7 +4553,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-core"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -4549,7 +4577,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-dap"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "robotou-core",
  "robotou-dap",
@@ -4560,7 +4588,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-editor"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "insta",
  "nucleo-matcher",
@@ -4598,7 +4626,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-files"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "ignore",
  "ratatui",
@@ -4610,7 +4638,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-git"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "anyhow",
  "insta",
@@ -4622,7 +4650,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-lsp"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "anyhow",
  "flate2",
@@ -4642,7 +4670,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-mail"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4657,6 +4685,7 @@ dependencies = [
  "ring",
  "robotou-core",
  "robotou-otp",
+ "robotou-web-images",
  "rustls",
  "scraper",
  "serde",
@@ -4673,7 +4702,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-mail-addon"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4696,7 +4725,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-otp"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "base64 0.22.1",
  "data-encoding",
@@ -4716,7 +4745,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-otp-addon"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "qrcode",
  "ratatui",
@@ -4733,7 +4762,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-plugin"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "anyhow",
  "serde",
@@ -4745,7 +4774,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-quark-addon"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "base64 0.22.1",
  "keyring",
@@ -4764,7 +4793,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-remote"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "directories",
  "flate2",
@@ -4788,7 +4817,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-server"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "getrandom 0.2.17",
  "image",
@@ -4808,7 +4837,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-sql"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "anyhow",
  "robotou-core",
@@ -4820,7 +4849,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-term"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4843,7 +4872,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-usb"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "getrandom 0.2.17",
  "libc",
@@ -4856,7 +4885,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-vault"
-version = "0.10.0-linux.4"
+version = "0.10.0-linux.5"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -4871,6 +4900,17 @@ dependencies = [
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "robotou-web-images"
+version = "0.10.0-linux.5"
+dependencies = [
+ "base64 0.22.1",
+ "scraper",
+ "ureq",
+ "url",
  "zeroize",
 ]
 
@@ -5846,6 +5886,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "tiff"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63feaf3343d35b6ca4d50483f94843803b0f51634937cc2ec519fc32232bc52"
+dependencies = [
+ "fax",
+ "flate2",
+ "half",
+ "quick-error",
+ "weezl",
+ "zune-jpeg",
 ]
 
 [[package]]

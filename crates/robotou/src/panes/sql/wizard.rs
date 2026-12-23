@@ -74,6 +74,7 @@ pub(super) struct Wizard {
     pub(super) error: Option<String>,
     /// Local database paths. A remote form deliberately never lists this machine's files.
     local_paths: bool,
+    root: PathBuf,
     known_names: Vec<String>,
     suggestions: SuggestionList,
     layout: super::FormLayout,
@@ -120,6 +121,7 @@ impl Wizard {
             editing: None,
             error: None,
             local_paths,
+            root: PathBuf::from("."),
             known_names: Vec::new(),
             suggestions: SuggestionList::default(),
             layout: Default::default(),
@@ -141,6 +143,14 @@ impl Wizard {
             color: COLORS.iter().position(|c| Some(*c) == color).unwrap_or(0),
             editing: Some(path.to_path_buf()),
             ..Self::new(local_paths)
+        }
+    }
+
+    pub(super) fn set_workspace(&mut self, root: &Path, local: bool) {
+        if self.root != root || self.local_paths != local {
+            self.suggestions.close();
+            self.local_paths = local;
+            self.root = root.to_owned();
         }
     }
 
@@ -320,11 +330,11 @@ impl Wizard {
             self.suggestions.close();
             return;
         }
-        let cwd = std::env::current_dir().unwrap_or_default();
         if after_folder {
-            self.suggestions.path_after_folder(&self.path, &cwd, false);
+            self.suggestions
+                .path_after_folder(&self.path, &self.root, false);
         } else {
-            self.suggestions.path(&self.path, &cwd, false);
+            self.suggestions.path(&self.path, &self.root, false);
         }
     }
 
@@ -503,6 +513,22 @@ mod tests {
             form.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
             Action::Submit
         ));
+    }
+
+    #[test]
+    fn database_suggestions_follow_the_workspace_instead_of_the_process() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("only-here.sqlite"), "").unwrap();
+        let mut form = Wizard::new(true);
+        form.set_workspace(dir.path(), true);
+        key(&mut form, KeyCode::Tab);
+        form.paste("only-h");
+        wait(&mut form);
+        key(&mut form, KeyCode::Tab);
+        assert_eq!(
+            dir.path().join(&form.path),
+            dir.path().join("only-here.sqlite")
+        );
     }
 
     #[test]

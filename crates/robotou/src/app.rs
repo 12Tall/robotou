@@ -132,6 +132,26 @@ pub struct BoxArea {
 }
 
 impl BoxArea {
+    const MAIL_PANEL_RATIO: f32 = 0.19;
+
+    /// Upgrade only the original two-pane Mail layout. Leave custom splits alone.
+    pub(crate) fn update_mail_width(&mut self, panel: PaneId, main: PaneId) {
+        if let Layout::Split {
+            dir: SplitDir::Right,
+            ratio,
+            a,
+            b,
+        } = &mut self.layout
+        {
+            if (*ratio == 0.25 || *ratio == 0.3)
+                && **a == Layout::leaf(panel)
+                && **b == Layout::leaf(main)
+            {
+                *ratio = Self::MAIL_PANEL_RATIO;
+            }
+        }
+    }
+
     /// A box of one pane.
     pub fn leaf(id: PaneId) -> BoxArea {
         BoxArea {
@@ -478,6 +498,8 @@ pub struct App {
     pub scrollbars_drawn: Vec<(PaneId, ScrollbarRegion)>,
     /// A scrollbar thumb being dragged.
     pub scrollbar_drag: Option<(PaneId, robotou_core::scrollbar::ScrollDrag)>,
+    #[cfg(feature = "desktop")]
+    capture: crate::capture::Capture,
     /// Raw pointer height for the duration of a desktop scrollbar press.
     #[cfg(feature = "desktop")]
     pub scrollbar_press: Option<(usize, u16)>,
@@ -658,7 +680,7 @@ impl App {
     ) -> App {
         let local_publication_gate = crate::publication_gate::PublicationGate::default();
         Self::attach_publication_hooks(&local_publication_gate, panes.values_mut());
-        App {
+        let mut app = App {
             ws,
             panes,
             docks,
@@ -733,6 +755,8 @@ impl App {
             scrollbars_drawn: Vec::new(),
             scrollbar_drag: None,
             #[cfg(feature = "desktop")]
+            capture: Default::default(),
+            #[cfg(feature = "desktop")]
             scrollbar_press: None,
             scrollbars: true,
             moving: None,
@@ -774,7 +798,9 @@ impl App {
             remote_file_batches: crate::remote_files::RemoteFileBatches::default(),
             debug: crate::debug::DebugState::new(),
             sessions: crate::term_sessions::SessionsState::default(),
-        }
+        };
+        app.tell_sql_panes(false);
+        app
     }
 
     /// Replaces the language manager, e.g. with one that has the user's server table.
@@ -1480,8 +1506,35 @@ impl App {
     pub fn tick(&mut self) -> bool {
         self.refresh_replace_open_epochs();
         let mut dirty = self.poll_git_badge();
-        if let Some(message) = self.reminders.poll() {
-            self.notify(message);
+        #[cfg(feature = "desktop")]
+        if let Some(result) = self.capture.poll() {
+            match result {
+                Err(message) => self.record_notice_from(
+                    message,
+                    true,
+                    "capture".into(),
+                    t!("Screenshot"),
+                    "Screenshot",
+                ),
+                Ok(message) if !message.is_empty() => self.record_notice_from(
+                    message,
+                    false,
+                    "capture".into(),
+                    t!("Screenshot"),
+                    "Screenshot",
+                ),
+                _ => {}
+            }
+            dirty = true;
+        }
+        if let Some((module, message)) = self.reminders.poll() {
+            self.record_notice_from(
+                message,
+                false,
+                "reminders".into(),
+                robotou_core::i18n::tr(module).into(),
+                module,
+            );
             dirty = true;
         }
         dirty |= self.poll_properties();
@@ -2002,27 +2055,32 @@ impl App {
                 let key = format!("pane:{}:{}", pane_id.0, path.as_deref().unwrap_or_default());
                 let object = path.unwrap_or_else(|| pane.map(|p| p.title()).unwrap_or_default());
                 let label = t!("Pane {id}: {name}", id = pane_id.0, name = object);
-                (key, label)
+                let module = pane.map_or("Workspace", |p| crate::notices::pane_module(&p.kind()));
+                (key, label, module)
             });
         self.process_requests_from(source, requests);
     }
 
-    fn process_requests_from(&mut self, source: Option<(String, String)>, requests: Vec<Request>) {
+    fn process_requests_from(
+        &mut self,
+        source: Option<(String, String, &'static str)>,
+        requests: Vec<Request>,
+    ) {
         for request in requests {
             match request {
                 Request::Run { command, args } => self.run_command(command.as_str(), args),
                 Request::Confirm(confirm) => self.ask(confirm),
                 Request::Job(job) => self.add_job(job),
                 Request::Notify(message) => {
-                    if let Some((key, label)) = &source {
-                        self.notify_from(message, key.clone(), label.clone());
+                    if let Some((key, label, module)) = &source {
+                        self.record_notice_from(message, false, key.clone(), label.clone(), module);
                     } else {
                         self.notify(message);
                     }
                 }
                 Request::Alert(message) => {
-                    if let Some((key, label)) = &source {
-                        self.alert_from(message, key.clone(), label.clone());
+                    if let Some((key, label, module)) = &source {
+                        self.record_notice_from(message, true, key.clone(), label.clone(), module);
                     } else {
                         self.alert(message);
                     }
@@ -2618,6 +2676,17 @@ impl App {
     /// `sql.open_console <path> [table]` (`--new`: the new connection form): a console as a tab
     /// of the DB box, from the db panel.
     fn open_sql_console(&mut self, args: &[String]) -> anyhow::Result<()> {
+        let mut resolved = args.to_vec();
+        if let Some(path) = resolved.first_mut().filter(|path| *path != "--new") {
+            if self.remote.workspace.is_none() {
+                *path = self
+                    .files_root()
+                    .join(robotou_core::cmdline::expand_home(path))
+                    .to_string_lossy()
+                    .into_owned();
+            }
+        }
+        let args = resolved.as_slice();
         // The same table again goes to its console.
         if let [path, table] = args {
             let name = std::path::Path::new(path)
@@ -2699,7 +2768,11 @@ impl App {
                 if !self.ensure_box(host).insert_beside(
                     panel,
                     pane,
-                    if host == Launcher::Mail { 0.25 } else { 0.3 },
+                    if host == Launcher::Mail {
+                        BoxArea::MAIL_PANEL_RATIO
+                    } else {
+                        0.3
+                    },
                 ) {
                     self.panes.remove(&pane);
                     bail!(t!("cannot place add-on pane in its box"));
@@ -3054,6 +3127,7 @@ impl App {
             || matches!(
                 id,
                 "cmdline.prefill"
+                    | "screen.capture"
                     | "menu.bar"
                     | "cmdline.open"
                     | "palette.open"
@@ -3961,6 +4035,8 @@ impl App {
                 self.lsp.shutdown_all();
                 self.quit = true;
             }
+            #[cfg(feature = "desktop")]
+            "screen.capture" => self.capture.start()?,
             "keys.show" => self.show_keys(),
             "lsp.jump" => {
                 let path = args
@@ -4681,6 +4757,11 @@ impl App {
         for (command, label) in [
             ("goto.file", t!("Search everywhere")),
             ("palette.open", t!("Actions")),
+            #[cfg(feature = "desktop")]
+            (
+                "screen.capture",
+                t!("Screenshot, scrolling capture and OCR"),
+            ),
             ("keys.show", t!("Shortcuts")),
             ("sync.now", t!("Sync now")),
         ] {
@@ -5140,6 +5221,9 @@ fn build_registry() -> CommandRegistry {
             "Detach: quit, leaving its terminals running (robotou resumes them)",
         )
         .slash("detach"),
+        #[cfg(feature = "desktop")]
+        CommandSpec::new("screen.capture", "Screenshot, scrolling capture and OCR")
+            .slash("screenshot"),
         CommandSpec::new("keys.show", "Show all keys").slash("keys"),
         CommandSpec::new("git.commit", "Git commit")
             .slash("git commit")

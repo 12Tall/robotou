@@ -291,6 +291,8 @@ impl Keymap {
         add(&mut km, "ctrl+f4", "pane.close");
         add(&mut km, "alt+z", "pane.zoom");
         add(&mut km, "shift+f10", "context.open");
+        #[cfg(feature = "image-clipboard")]
+        add(&mut km, "ctrl+alt+a", "screen.capture");
         add(&mut km, "alt+a", "palette.open");
         add(&mut km, "alt+n", "goto.file");
         add(&mut km, "ctrl+shift+f", "project.find");

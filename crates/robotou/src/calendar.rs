@@ -718,7 +718,7 @@ pub struct Reminders {
     last: Option<Instant>,
 }
 impl Reminders {
-    pub fn poll(&mut self) -> Option<String> {
+    pub fn poll(&mut self) -> Option<(&'static str, String)> {
         if self
             .last
             .is_some_and(|t| t.elapsed() < Duration::from_secs(20))
@@ -738,10 +738,11 @@ impl Reminders {
         now: DateTime<Utc>,
         calendar: Option<PathBuf>,
         tasks: Option<PathBuf>,
-    ) -> Option<String> {
+    ) -> Option<(&'static str, String)> {
         // Each add-on can run alone. A missing or locked store must not mask
         // the other's alerts. Do not put private titles into global notices.
         let mut messages = Vec::new();
+        let mut module = "Calendar";
         if let Some(root) = calendar.filter(|p| p.join("local.sqlite3").is_file()) {
             if let Ok(n) =
                 crate::personal::open(&root, Calendar::SCHEMA).and_then(|db| due(&db, now))
@@ -756,11 +757,16 @@ impl Reminders {
                 .and_then(|db| crate::todo::timing::due(&db, now))
             {
                 if n > 0 {
+                    module = if messages.is_empty() {
+                        "Todo"
+                    } else {
+                        "Reminders"
+                    };
                     messages.push(format!("{}: {n}", tr("Task reminders · Todo → 7")));
                 }
             }
         }
-        (!messages.is_empty()).then(|| messages.join(" · "))
+        (!messages.is_empty()).then(|| (module, messages.join(" · ")))
     }
 }
 
@@ -1000,7 +1006,8 @@ mod tests {
         db.execute("INSERT INTO task_timing(task_id,snooze) VALUES(1,1)", [])?;
         let now = Utc::now();
         assert!(Reminders::collect(now, None, None).is_none());
-        let notice = Reminders::collect(now, None, Some(root.clone())).unwrap();
+        let (module, notice) = Reminders::collect(now, None, Some(root.clone())).unwrap();
+        assert_eq!(module, "Todo");
         assert!(notice.contains('7') && !notice.contains("hidden personal text"));
         assert!(Reminders::collect(now, None, Some(root)).is_none());
         Ok(())

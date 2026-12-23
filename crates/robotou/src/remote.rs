@@ -1788,12 +1788,16 @@ impl App {
     /// Tells the SQL panes whether a remote workspace is open: then a database their form names
     /// that is not a file here is opened from the host.
     pub(crate) fn tell_sql_panes(&mut self, remote: bool) {
-        let arg = [if remote { "on" } else { "off" }.to_string()];
-        for pane in self
-            .panes
-            .values_mut()
-            .filter(|p| p.kind() == robotou_core::PaneKind::Sql)
-        {
+        let arg = [
+            if remote { "on" } else { "off" }.to_string(),
+            self.local_root().to_string_lossy().into_owned(),
+        ];
+        for pane in self.panes.values_mut().filter(|p| {
+            matches!(
+                p.kind(),
+                robotou_core::PaneKind::Sql | robotou_core::PaneKind::SqlPanel
+            )
+        }) {
             pane.run_command("sql.remote_mode", &arg, &mut robotou_core::Ctx::new());
         }
         self.tell_sql_deletes();

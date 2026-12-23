@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = ["mail", "desktop"]
-desktop = ["robotou-core/wayland-clipboard", "dep:winit", "dep:unicode-segmentation", "dep:softbuffer", "dep:cosmic-text", "dep:tiny-skia", "dep:ksni", "dep:tray-icon", "dep:x11rb", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr", "dep:objc2", "dep:objc2-foundation"]
+desktop = ["robotou-core/wayland-clipboard", "robotou-core/image-clipboard", "dep:winit", "dep:unicode-segmentation", "dep:softbuffer", "dep:cosmic-text", "dep:tiny-skia", "dep:ksni", "dep:tray-icon", "dep:x11rb", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr", "dep:objc2", "dep:objc2-foundation"]
 mail = ["dep:robotou-mail-addon"]
 quark-sandbox = ["robotou-quark-addon/sandbox"]
 
@@ -16,6 +16,7 @@ name = "robotou"
 path = "src/main.rs"
 
 [dependencies]
+robotou-web-images = { path = "../robotou-web-images" }
 crossterm = { version = "0.29", default-features = false, features = ["serde"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 winit = { version = "0.30", optional = true }

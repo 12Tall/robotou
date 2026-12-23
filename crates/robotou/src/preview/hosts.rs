@@ -146,6 +146,9 @@ impl crate::app::App {
 
     pub(crate) fn preview_file_command(&mut self, args: &[String]) -> Result<(), String> {
         let path = self.preview_path(args)?;
+        if self.preview_settings.rule(&path).is_none() && Self::desktop_document(&path) {
+            return self.preview_document(path);
+        }
         let source = self.preview_source(path)?;
         self.open_preview_source(source)?;
         Ok(())

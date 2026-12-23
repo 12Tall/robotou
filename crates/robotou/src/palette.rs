@@ -94,10 +94,10 @@ enum MarkKind {
 enum PathSource {
     /// Relative to the workspace root; on a host, use its backend.
     Workspace,
+    /// Relative to the local project even when connected to a host.
+    LocalRoot,
     /// Relative to this process's working directory, always on this machine.
     LocalCwd,
-    /// SQL uses the workspace host remotely and this process's working directory locally.
-    Sql,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -896,8 +896,7 @@ impl App {
                 before: path.before,
                 typed: path.typed.clone(),
             });
-            let on_host = self.remote.workspace.is_some()
-                && matches!(path.source, PathSource::Workspace | PathSource::Sql);
+            let on_host = self.remote.workspace.is_some() && path.source == PathSource::Workspace;
             st.picker = Some(robotou_core::suggest::picker::Picker {
                 remote: on_host,
                 folders_only: path.folders_only,
@@ -912,10 +911,10 @@ impl App {
                     false,
                 );
             } else {
-                let cwd = if path.source == PathSource::Workspace {
-                    self.files_root()
-                } else {
-                    std::env::current_dir().unwrap_or_default()
+                let cwd = match path.source {
+                    PathSource::Workspace => self.files_root(),
+                    PathSource::LocalRoot => self.local_root(),
+                    PathSource::LocalCwd => std::env::current_dir().unwrap_or_default(),
                 };
                 st.path_suggestions
                     .path(&path.typed, &cwd, path.folders_only);
@@ -1808,8 +1807,10 @@ fn path_argument(id: &str, rest: &str) -> Option<PathArgument> {
         }
         "files.new_file" => Some(make(String::new(), rest, false, PathSource::Workspace)),
         "files.new_folder" => Some(make(String::new(), rest, true, PathSource::Workspace)),
-        "sql.connect" | "sql.create" => Some(make(String::new(), rest, false, PathSource::Sql)),
-        "workspace.open" => Some(make(String::new(), rest, true, PathSource::LocalCwd)),
+        "sql.connect" | "sql.create" => {
+            Some(make(String::new(), rest, false, PathSource::Workspace))
+        }
+        "workspace.open" => Some(make(String::new(), rest, true, PathSource::LocalRoot)),
         "files.download_marked" => Some(make(String::new(), rest, true, PathSource::LocalCwd)),
         "files.upload" | "files.download" => {
             let (before, path) = match parsed.first().filter(|word| word.value == "--overwrite") {
@@ -2118,7 +2119,7 @@ mod path_tests {
     fn path_policies_keep_local_and_host_commands_separate() {
         assert_eq!(
             path_argument("workspace.open", "folder").unwrap().source,
-            PathSource::LocalCwd
+            PathSource::LocalRoot
         );
         assert_eq!(
             path_argument("files.new_file", "file").unwrap().source,
@@ -2126,7 +2127,7 @@ mod path_tests {
         );
         assert_eq!(
             path_argument("sql.connect", "database.db").unwrap().source,
-            PathSource::Sql
+            PathSource::Workspace
         );
         let moved = path_argument("files.move_marked", "folder").unwrap();
         assert_eq!(moved.source, PathSource::Workspace);

@@ -428,6 +428,10 @@ impl App {
         let launcher = crate::app::Launcher::Messages;
         self.open_modal(launcher);
         if let Some(id) = self.modal_pane() {
+            #[cfg(feature = "desktop")]
+            if self.modal == Some(launcher) {
+                self.notices.tray_seen_at = Some(now);
+            }
             self.panes
                 .insert(id, Box::new(crate::information::Info::messages(text)));
         }

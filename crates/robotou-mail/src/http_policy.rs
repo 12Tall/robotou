@@ -19,112 +19,15 @@ pub(crate) struct Endpoint {
 }
 impl Endpoint {
     pub fn parse(input: &str) -> Option<Self> {
-        if input.len() > 2048
-            || !input.is_ascii()
-            || input.bytes().any(|b| b <= 32 || b == 127)
-            || input.contains(['#', '\\', '<', '>', '"'])
-        {
-            return None;
-        }
-        let (scheme, rest) = input.split_once("://")?;
-        if !scheme.eq_ignore_ascii_case("https") {
-            return None;
-        }
-        let end = rest.find(['/', '?']).unwrap_or(rest.len());
-        let authority = &rest[..end];
-        let host = authority
-            .strip_suffix(":443")
-            .unwrap_or(authority)
-            .to_ascii_lowercase();
-        if host.len() > 253
-            || !host.contains('.')
-            || host.split('.').any(|s| {
-                s.is_empty()
-                    || s.len() > 63
-                    || s.starts_with('-')
-                    || s.ends_with('-')
-                    || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-            || [
-                "localhost",
-                "local",
-                "internal",
-                "home.arpa",
-                "onion",
-                "invalid",
-            ]
-            .iter()
-            .any(|zone| host == *zone || host.ends_with(&format!(".{zone}")))
-        {
-            return None;
-        }
-        // Also reject alternate numeric IPv4 spellings accepted by URL parsers.
-        let url = url::Url::parse(input).ok()?;
-        if !matches!(url.host(),Some(url::Host::Domain(d)) if d==host) {
-            return None;
-        }
-        let raw = &rest[end..];
-        let target = if raw.starts_with('/') {
-            raw.to_owned()
-        } else {
-            format!("/{raw}")
-        };
-        if target != url[url::Position::BeforePath..] {
-            return None;
-        }
-        for (i, b) in target.bytes().enumerate() {
-            if b == b'%' {
-                let hex = target.get(i + 1..i + 3)?;
-                if !hex.bytes().all(|v| v.is_ascii_hexdigit())
-                    || matches!(u8::from_str_radix(hex, 16).ok()?, 0 | 10 | 13)
-                {
-                    return None;
-                }
-            }
-        }
-        Some(Self {
-            host,
-            target: Zeroizing::new(target),
-        })
+        let (host, target) = robotou_web_images::endpoint(input)?;
+        Some(Self { host, target })
     }
     fn request(&self) -> Zeroizing<String> {
         Zeroizing::new(format!("POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{FORM}",self.target.as_str(),self.host,FORM.len()))
     }
 }
 
-// Conservative subset of global unicast. Exclude the IANA special-use
-// registries, including documentation, translation and transition space.
-pub(crate) fn public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => !matches!(
-            ip.octets(),
-            [0 | 10 | 127 | 224..=255, ..]
-                | [100, 64..=127, ..]
-                | [169, 254, ..]
-                | [172, 16..=31, ..]
-                | [192, 0, 0 | 2, _]
-                | [192, 31, 196, _]
-                | [192, 52, 193, _]
-                | [192, 88, 99, _]
-                | [192, 168, ..]
-                | [192, 175, 48, _]
-                | [198, 18 | 19, ..]
-                | [198, 51, 100, _]
-                | [203, 0, 113, _]
-        ),
-        IpAddr::V6(ip) => {
-            let [a, b, c, ..] = ip.segments();
-            (0x2000..=0x3fff).contains(&a)
-                && !matches!(
-                    (a, b, c),
-                    (0x2001, 0..=0x1ff | 0xdb8, _)
-                        | (0x2002, _, _)
-                        | (0x2620, 0x4f, 0x8000)
-                        | (0x3fff, 0..=0xfff, _)
-                )
-        }
-    }
-}
+use robotou_web_images::public;
 
 fn remaining(end: Instant) -> io::Result<Duration> {
     end.checked_duration_since(Instant::now())

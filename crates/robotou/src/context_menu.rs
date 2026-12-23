@@ -202,6 +202,16 @@ impl App {
             return;
         };
         let (mut items, mut alternate) = pane.context_menu_groups();
+        if self.focus == crate::app::Focus::Center
+            && pane.kind() == robotou_core::PaneKind::Editor
+            && !items.is_empty()
+        {
+            items.extend(pane.toolbar().into_iter().map(|tool| MenuItem {
+                key: String::new(),
+                label: tool.tip,
+                command: tool.command.as_str().into(),
+            }));
+        }
         // A desktop file list can be pasted even with no in-app clipboard.
         // Do not query the OS clipboard just to display a menu.
         let mut dimmed = vec![false; items.len()];

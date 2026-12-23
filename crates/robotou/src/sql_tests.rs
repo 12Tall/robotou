@@ -437,6 +437,31 @@ fn sql_text_given_to_the_pane_runs_and_leaves_the_draft_alone() {
 }
 
 #[test]
+fn relative_database_commands_follow_each_workspace_even_after_restore() {
+    for command in ["sql.connect", "sql.open_console", "sql.create"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace-only.db");
+        if command != "sql.create" {
+            robotou_sql::Database::create(&path).unwrap();
+        }
+        let mut app = App::new_with_root(dir.path());
+        app.ensure_box(Launcher::Db);
+        let mut restored = App::from_session(app.capture(), "restored", Keymap::defaults());
+        restored
+            .execute(command, vec!["workspace-only.db".into()])
+            .unwrap();
+        tick_until(&mut restored, "database path did not resolve", |app| {
+            path.is_file()
+                && app
+                    .panes
+                    .values()
+                    .any(|p| p.kind() == PaneKind::Sql && p.save_state()["path"] == json!(path))
+        });
+        assert!(path.is_file());
+    }
+}
+
+#[test]
 fn a_sqlite_file_opened_from_the_files_tree_opens_a_console() {
     let dir = crate::test_temp::dir("sql-open");
     let path = dir.join("shop.db");

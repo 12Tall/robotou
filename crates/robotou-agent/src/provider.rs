@@ -274,6 +274,47 @@ pub(crate) fn key_command(cfg: &ProviderConfig) -> Option<crate::credential::Key
     })
 }
 
+/// Check deferred credential sources for the provider picker. Do not run helpers
+/// or make a network request just to populate a menu.
+pub fn source_available(cfg: &ProviderConfig) -> bool {
+    let present = |key: &str| std::env::var(key).is_ok_and(|v| !v.trim().is_empty());
+    if cfg.api_key_env.as_deref().is_some_and(present)
+        || (cfg.kind == ProviderKind::Claude
+            && (present("ANTHROPIC_API_KEY") || present("ANTHROPIC_AUTH_TOKEN")))
+    {
+        return true;
+    }
+    if let Some(file) = &cfg.api_key_file {
+        return crate::credential::check_key_file(file).is_ok();
+    }
+    let Some(program) = cfg.api_key_command.as_ref().and_then(|args| args.first()) else {
+        return cfg.api_key_env.is_none() && cfg.kind == ProviderKind::OpenAi;
+    };
+    let executable = |path: &std::path::Path| {
+        #[cfg(windows)]
+        if path.extension().is_none() && path.with_extension("exe").is_file() {
+            return true;
+        }
+        let Ok(meta) = path.metadata() else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                return false;
+            }
+        }
+        meta.is_file()
+    };
+    let path = std::path::Path::new(program);
+    if path.components().count() > 1 {
+        return executable(path);
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| executable(&dir.join(path))))
+}
+
 /// Builds the provider for a config with `key` instead of the key its config names: how the
 /// provider wizard tries a key before it is saved anywhere.
 pub fn build_with_key(cfg: &ProviderConfig, key: &crate::credential::Secret) -> Box<dyn Provider> {
@@ -628,6 +669,12 @@ mod key_command_tests {
             ..presets().into_iter().find(|c| c.name == "openai").unwrap()
         };
         assert!(build(&cfg).is_ok());
+        assert!(!source_available(&cfg));
+        let missing = ProviderConfig {
+            api_key_file: Some("robotou-no-such-file".into()),
+            ..cfg.clone()
+        };
+        assert!(!source_available(&missing));
         let claude = ProviderConfig {
             api_key_env: Some("ROBOTOU_TEST_NO_SUCH_VARIABLE".into()),
             api_key_command: Some(vec!["robotou-no-such-helper".into()]),

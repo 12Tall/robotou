@@ -310,6 +310,22 @@ impl TerminalPane {
         pane
     }
 
+    /// Called before the first render. An old session may lack a terminal dock
+    /// or still refer to the workspace from before a folder change.
+    pub fn restore_workspace_root(&mut self, root: PathBuf) {
+        if self.root == root || self.started {
+            return;
+        }
+        if !matches!((self.root.canonicalize(), root.canonicalize()), (Ok(a), Ok(b)) if a == b) {
+            for spec in &mut self.pending {
+                spec.cwd = root.clone();
+                // A kept process still runs in the old workspace.
+                spec.kept = None;
+            }
+        }
+        self.root = root;
+    }
+
     /// Names of the sessions in sub-tab order.
     pub fn session_names(&self) -> Vec<String> {
         self.sessions.iter().map(|s| s.name.clone()).collect()
@@ -623,6 +639,7 @@ impl TerminalPane {
             .sessions
             .get(self.active)
             .map(session_cwd)
+            .filter(|cwd| cwd.is_dir())
             .unwrap_or_else(|| self.root.clone());
         let name = name.unwrap_or_else(|| self.fresh_name());
         self.add_session(name, cwd, None)

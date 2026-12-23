@@ -70,6 +70,7 @@ pub(super) fn run(app: &mut App, desk: &mut Desk) -> Result<()> {
         desk,
         window: None,
         tray: None,
+        indicator: Default::default(),
         tray_enabled,
         integrated: cfg!(any(target_os = "linux", windows, target_os = "macos"))
             && desktop
@@ -240,6 +241,7 @@ struct Desktop<'a> {
     desk: &'a mut Desk,
     window: Option<View>,
     tray: Option<tray::Tray>,
+    indicator: tray::Indicator,
     tray_enabled: bool,
     integrated: bool,
     calendar: Option<calendar::Wallpaper>,
@@ -547,6 +549,22 @@ impl ApplicationHandler for Desktop<'_> {
             }
             if let Some(calendar) = &mut self.calendar {
                 calendar.tick(events, self.window.as_mut().map(|v| &mut v.painter));
+                if calendar.take_calendar_request() {
+                    self.show(events);
+                    if matches!(self.app.mode, crate::modes::Mode::Normal)
+                        && self.app.modal.is_none()
+                    {
+                        self.app.run_command("calendar.open", vec![]);
+                    } else {
+                        self.app.notify(robotou_core::t!(
+                            "Finish the open dialog before opening Calendar."
+                        ));
+                    }
+                }
+            }
+            if let Some(tray) = &mut self.tray {
+                self.indicator
+                    .update(tray, self.desk.tray_notices(self.app), Instant::now());
             }
             let action = self.tray.as_ref().and_then(tray::Tray::poll);
             let lost = self.hidden && !self.tray.as_mut().is_some_and(tray::Tray::available);

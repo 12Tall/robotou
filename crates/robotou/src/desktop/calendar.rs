@@ -95,6 +95,7 @@ struct Snapshot {
     date: NaiveDate,
     lang: Lang,
     enabled: bool,
+    plain_double_click: bool,
     month: Option<Month>,
     clocks: Vec<String>,
 }
@@ -125,6 +126,8 @@ pub(super) struct Wallpaper {
     config_stamp: Option<SystemTime>,
     zones: Vec<chrono_tz::Tz>,
     last_click: Option<(Instant, NaiveDate)>,
+    plain_double_click: bool,
+    request_calendar: bool,
     popup: Option<popup::Popup>,
 }
 fn zones(value: &str) -> Vec<chrono_tz::Tz> {
@@ -167,15 +170,12 @@ impl Wallpaper {
     fn click(&mut self, events: &ActiveEventLoop, click: Click) {
         let previous = self.last_click.take();
         let Some(snapshot) = &self.last else { return };
-        if !snapshot.enabled {
-            return;
-        }
         let Some(day) = draw::date_at(snapshot.date, click.size, click.x, click.y) else {
             return;
         };
-        if click.ctrl
+        if (click.ctrl || snapshot.plain_double_click)
             && previous.is_some_and(|(at, old)| {
-                old == day && click.at.saturating_duration_since(at) < Duration::from_millis(450)
+                old == day && click.at.saturating_duration_since(at) < Duration::from_millis(500)
             })
         {
             if let Some(popup) = &self.popup {
@@ -186,15 +186,26 @@ impl Wallpaper {
             }
             if let Some(root) = crate::calendar::data_root("calendar") {
                 match popup::Popup::new(events, day, root) {
-                    Ok(popup) => self.popup = Some(popup),
+                    Ok(popup) => {
+                        popup.focus();
+                        self.popup = Some(popup);
+                        return;
+                    }
                     Err(error) => tracing::warn!("Calendar day window unavailable: {error}"),
                 }
             }
+            // The wallpaper is visible even on a fresh profile. Show the
+            // normal enablement prompt instead of ignoring the gesture.
+            self.request_calendar = true;
         } else {
             // With on-demand focus Wayland can deliver the first press
             // before the keyboard enters. Require Ctrl on the second press.
             self.last_click = Some((click.at, day));
         }
+    }
+
+    pub(super) fn take_calendar_request(&mut self) -> bool {
+        std::mem::take(&mut self.request_calendar)
     }
 
     pub(super) fn event(&mut self, events: &ActiveEventLoop, id: WindowId, event: &WindowEvent) {
@@ -241,15 +252,22 @@ impl Wallpaper {
                 .and_then(|p| p.metadata().ok()?.modified().ok());
             if stamp != self.config_stamp {
                 self.config_stamp = stamp;
-                self.zones = crate::persist::user_config_text()
+                let cfg = crate::persist::user_config_text()
                     .parse::<toml::Table>()
-                    .ok()
-                    .and_then(|cfg| Some(zones(cfg.get("desktop")?.get("world_clocks")?.as_str()?)))
                     .unwrap_or_default();
+                let desktop = cfg.get("desktop");
+                self.zones = desktop
+                    .and_then(|d| d.get("world_clocks")?.as_str())
+                    .map(zones)
+                    .unwrap_or_default();
+                self.plain_double_click = desktop
+                    .and_then(|d| d.get("calendar_plain_double_click")?.as_bool())
+                    .unwrap_or(false);
             }
             if let Some(last) = &mut self.last {
                 let time = clocks(&self.zones);
-                if last.clocks != time {
+                if last.clocks != time || last.plain_double_click != self.plain_double_click {
+                    last.plain_double_click = self.plain_double_click;
                     last.clocks = time;
                     self.rendered = None;
                 }
@@ -297,6 +315,7 @@ impl Wallpaper {
                 date: source.date,
                 lang: source.lang,
                 enabled: source.path.is_some(),
+                plain_double_click: self.plain_double_click,
                 month: result.ok(),
                 clocks: clocks(&self.zones),
             };

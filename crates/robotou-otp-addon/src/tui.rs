@@ -330,6 +330,7 @@ enum Prompt {
     },
     /// Edit one entry's group memberships without changing the official vault value until save.
     EditGroups(GroupEditor),
+    Badge(String, Input),
 }
 
 struct Open {
@@ -602,6 +603,7 @@ impl OtpPane {
                     Prompt::Add(_)
                         | Prompt::ImportPath(..)
                         | Prompt::ImportPassword(..)
+                        | Prompt::Badge(..)
                         | Prompt::Filter
                         | Prompt::NotePassphrase { .. }
                         | Prompt::EditNote { .. }
@@ -621,7 +623,8 @@ impl OtpPane {
             State::Locked(input) => Some(input),
             State::Create { first, again } => Some(again.as_mut().unwrap_or(first)),
             State::Open(open) => match &mut open.prompt {
-                Some(Prompt::Add(i))
+                Some(Prompt::Badge(_, i))
+                | Some(Prompt::Add(i))
                 | Some(Prompt::ImportPath(i, _))
                 | Some(Prompt::ImportPassword(_, i))
                 | Some(Prompt::NotePassphrase { input: i, .. })
@@ -973,7 +976,13 @@ impl OtpPane {
                 if entries[*entry_index] != original {
                     return Err(GroupPersistConflict::Changed(*entry_index));
                 }
-                entries[*entry_index].set_tags(candidates);
+                let badges = Self::badges(entries);
+                entries[*entry_index].set_tags(&candidates);
+                for tag in candidates {
+                    if let Some(mark) = badges.get(&tag.to_lowercase()) {
+                        entries[*entry_index].set_group_badge(&tag, mark);
+                    }
+                }
                 Ok(*entry_index)
             }),
             None => return,
@@ -1040,6 +1049,31 @@ impl OtpPane {
         }
     }
 
+    fn badges(entries: &[Entry]) -> std::collections::BTreeMap<String, String> {
+        entries
+            .iter()
+            .flat_map(Entry::group_badges)
+            .filter(|(_, v)| Self::valid_badge(v) && !v.is_empty())
+            .collect()
+    }
+
+    fn valid_badge(value: &str) -> bool {
+        value.len() <= 64
+            && !value.chars().any(char::is_control)
+            && (value.is_empty() || (1..=8).contains(&robotou_core::cells::width(value)))
+    }
+
+    fn edit_badge(open: &mut Open) {
+        let TagFilter::Tag(group) = &open.tag_filter else {
+            return;
+        };
+        let current = Self::badges(&open.vault.entries)
+            .remove(&group.to_lowercase())
+            .unwrap_or_default();
+        open.prompt = Some(Prompt::Badge(group.clone(), Input::with_text(&current)));
+        open.clear_revealed();
+    }
+
     fn draw_groups(&mut self, area: Rect, buf: &mut Buffer) -> Rect {
         let State::Open(open) = &self.state else {
             return area;
@@ -1067,6 +1101,7 @@ impl OtpPane {
             .saturating_sub(capacity / 2)
             .min(groups.len().saturating_sub(capacity));
         self.sidebar = (width, first);
+        let badges = Self::badges(&open.vault.entries);
         let edge = area.x + width - 1;
         let dim = Style::default().fg(Color::DarkGray);
         for y in area.y..area.bottom() {
@@ -1100,7 +1135,15 @@ impl OtpPane {
                     _ => None,
                 },
             };
-            if let Some((symbol, color)) = icon {
+            let mut indent = 4;
+            if let Some(custom) = badges
+                .get(&name)
+                .filter(|_| matches!(filter, TagFilter::Tag(_)))
+            {
+                let label = robotou_core::cells::cut(custom, if width == 5 { 3 } else { 8 });
+                indent = 4.max(robotou_core::cells::width(&label) as u16 + 2);
+                buf.set_string(area.x + 1, y, label, style.fg(Color::Cyan));
+            } else if let Some((symbol, color)) = icon {
                 buf.set_string(area.x + 1, y, symbol, style.fg(color));
                 robotou_core::graphics::icon(area.x + 1, y, symbol, color);
             } else {
@@ -1128,9 +1171,11 @@ impl OtpPane {
             }
             if width > 5 {
                 let num = count.to_string();
-                let text =
-                    robotou_core::cells::cut(label, (width as usize).saturating_sub(7 + num.len()));
-                buf.set_string(area.x + 4, y, text, style);
+                let text = robotou_core::cells::cut(
+                    label,
+                    (width as usize).saturating_sub(indent as usize + 3 + num.len()),
+                );
+                buf.set_string(area.x + indent, y, text, style);
                 buf.set_string(edge - 1 - num.len() as u16, y, num, style.fg(Color::Cyan));
             }
         }
@@ -1457,6 +1502,40 @@ impl OtpPane {
         let enter = key.code == KeyCode::Enter;
         let esc = key.code == KeyCode::Esc;
         match prompt {
+            Prompt::Badge(group, mut input) => {
+                if esc {
+                    return;
+                }
+                let value = input.text.trim();
+                if !enter && !robotou_core::keymap::control(key, 's') {
+                    input.key(key);
+                    open.prompt = Some(Prompt::Badge(group, input));
+                } else if !Self::valid_badge(value) {
+                    open.prompt = Some(Prompt::Badge(group, input));
+                    self.warn(t!("Use an icon or up to 8 display columns."));
+                } else {
+                    let mut previous = Vec::new();
+                    for (i, entry) in open.vault.entries.iter_mut().enumerate() {
+                        if entry
+                            .tags()
+                            .iter()
+                            .any(|t| t.to_lowercase() == group.to_lowercase())
+                        {
+                            previous.push((i, entry.clone()));
+                            entry.set_group_badge(&group, value);
+                        }
+                    }
+                    if let Err(e) = open.vault.save() {
+                        for (i, entry) in previous {
+                            open.vault.entries[i] = entry;
+                        }
+                        open.prompt = Some(Prompt::Badge(group, input));
+                        self.warn(t!("not saved: {e}", e));
+                    } else {
+                        self.say(t!("Group badge saved"));
+                    }
+                }
+            }
             Prompt::Filter => {
                 match key.code {
                     KeyCode::Esc => {
@@ -1760,6 +1839,7 @@ impl OtpPane {
             KeyCode::Char('v') => self.toggle_or_ask_note(),
             KeyCode::Char('e') => self.start_edit_note(),
             KeyCode::Char('y') if open.revealed.is_some() => self.copy_revealed_note(),
+            KeyCode::F(2) if matches!(open.tag_filter, TagFilter::Tag(_)) => Self::edit_badge(open),
             KeyCode::Char('t') => self.start_edit_groups(),
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 Self::cycle_tag_filter(open, false);
@@ -1972,6 +2052,7 @@ impl OtpPane {
                 let groups = Self::tag_groups(&open.vault.entries);
                 if !groups.is_empty() && !matches!(open.prompt, Some(Prompt::EditGroups(_))) {
                     let row = header.len();
+                    let badges = Self::badges(&open.vault.entries);
                     let mut spans = vec![Span::raw("  ")];
                     let mut col: u16 = 2;
                     for (idx, (filter, name, count)) in groups.into_iter().enumerate() {
@@ -1980,9 +2061,12 @@ impl OtpPane {
                             col = col.saturating_add(1);
                         }
                         let active = filter.matches(&open.tag_filter);
+                        let prefix = badges
+                            .get(&name.to_lowercase())
+                            .map_or("#".to_string(), |v| format!("{v} "));
                         let chip = match &filter {
-                            TagFilter::Tag(_) if active => format!("[#{name} {count}]"),
-                            TagFilter::Tag(_) => format!("#{name} ({count})"),
+                            TagFilter::Tag(_) if active => format!("[{prefix}{name} {count}]"),
+                            TagFilter::Tag(_) => format!("{prefix}{name} ({count})"),
                             _ if active => format!("[{name} {count}]"),
                             _ => format!("{name} ({count})"),
                         };
@@ -2099,6 +2183,10 @@ impl OtpPane {
                                 NoteGoal::Edit => tr("Enter vault passphrase to edit note:"),
                             };
                             ask(&mut header, heading, input);
+                        }
+                        Some(Prompt::Badge(group, input)) => {
+                            header.push(Line::styled(format!("  {group}"), dim));
+                            ask(&mut header, tr("Group icon or text (empty resets):"), input);
                         }
                         Some(Prompt::EditNote { entry_index, input }) => {
                             if let Some(e) = open.vault.entries.get(*entry_index) {
@@ -3039,11 +3127,16 @@ impl Pane for OtpPane {
                 .filter(|o| o.prompt.is_none() && o.verifying.is_none())
             {
                 match ev.kind {
-                    MouseEventKind::Down(MouseButton::Left) if ev.row > 0 => {
+                    MouseEventKind::Down(button @ (MouseButton::Left | MouseButton::Right))
+                        if ev.row > 0 =>
+                    {
                         if let Some((filter, _, _)) =
                             Self::tag_groups(&open.vault.entries).get(first + ev.row as usize - 1)
                         {
                             open.set_tag_filter(filter.clone());
+                            if button == MouseButton::Right {
+                                Self::edit_badge(open);
+                            }
                         }
                     }
                     MouseEventKind::ScrollUp => Self::cycle_tag_filter(open, false),
@@ -3442,6 +3535,7 @@ impl Pane for OtpPane {
                             ("Enter", "ok"),
                             ("Esc", "cancel"),
                         ],
+                        Some(Prompt::Badge(..)) => &[("Ctrl+S", "save"), ("Esc", "cancel")],
                         Some(Prompt::EditGroups(_)) => &[
                             ("Tab", "next field"),
                             ("Space", "toggle group"),
@@ -3479,6 +3573,7 @@ impl Pane for OtpPane {
                             ("Esc", "hide note"),
                             ("Ctrl+C", "Copy code or double-click a row"),
                             ("t", "edit groups"),
+                            ("F2", "group icon or text"),
                             ("Tab", "group filter"),
                             ("L", "lock"),
                         ],
@@ -3490,6 +3585,7 @@ impl Pane for OtpPane {
                             ("v", "note"),
                             ("e", "edit note"),
                             ("t", "edit groups"),
+                            ("F2", "group icon or text"),
                             ("Tab", "group filter"),
                             ("Ctrl+F", "filter"),
                             ("n", "add"),
@@ -4548,6 +4644,53 @@ mod tests {
         pane.lock();
         pane.handle_mouse(click(row, 2), &mut double);
         assert_eq!(pane.clipboard.get().as_deref(), Some("unchanged"));
+    }
+
+    #[test]
+    fn mixed_case_group_badge_is_visible_in_both_sidebar_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked_rich(dir.path());
+        let first = &mut p.open_mut().unwrap().vault.entries[0];
+        first.set_tags(["Work"]);
+        first.set_group_badge("work", "XY");
+        for width in [45, 96] {
+            let screen = render_screen(&mut p, width, 16);
+            assert!(
+                screen
+                    .lines()
+                    .any(|line| line.chars().take(4).collect::<String>().contains("XY")),
+                "{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn group_badges_keep_tag_identity_and_reset_for_all_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = unlocked_rich(dir.path());
+        let mut ctx = Ctx::new();
+        for code in [KeyCode::Tab, KeyCode::Tab, KeyCode::F(2)] {
+            p.handle_key(key(code), &mut ctx);
+        }
+        typed(&mut p, "研发");
+        ctrl_s(&mut p);
+        assert!(text(&p).contains("研发 work"));
+        let entries = &p.open_mut().unwrap().vault.entries;
+        for entry in &entries[..2] {
+            let restored = Entry::parse(&entry.to_uri()).unwrap();
+            assert_eq!(restored.group_badges(), [("work".into(), "研发".into())]);
+        }
+        p.handle_key(key(KeyCode::F(2)), &mut ctx);
+        typed(&mut p, "☀");
+        p.handle_key(key(KeyCode::Esc), &mut ctx);
+        assert!(text(&p).contains("研发 work"));
+        p.handle_key(key(KeyCode::F(2)), &mut ctx);
+        p.handle_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &mut ctx,
+        );
+        ctrl_s(&mut p);
+        assert!(text(&p).contains("[#work 2]"));
     }
 
     #[test]

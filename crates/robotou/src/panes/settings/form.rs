@@ -1512,6 +1512,13 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
                 ("ui", "hints", choice(&["smart", "always", "off"]), "smart"),
                 ("ui", "scrollbars", choice(&["auto", "off"]), "auto"),
                 ("ui", "tooltips", Control::Toggle, "true"),
+                ("desktop", "calendar_wallpaper", Control::Toggle, "true"),
+                (
+                    "desktop",
+                    "calendar_plain_double_click",
+                    Control::Toggle,
+                    "false",
+                ),
                 ("desktop", "world_clocks", Control::Text, ""),
                 ("desktop", "integrated_titlebar", Control::Toggle, "true"),
                 ("mail", "remote_images", Control::Toggle, "true"),
@@ -1622,6 +1629,8 @@ pub(crate) fn fixed_fields() -> impl Iterator<Item = (&'static str, &'static str
 pub fn help_of(section: &str, key: &str) -> &'static str {
     match (section, key) {
         ("desktop","world_clocks")=>"World clocks · up to two zones, e.g. Europe/London,Asia/Tokyo",
+        ("desktop","calendar_wallpaper")=>"Show desktop calendar (restart)",
+        ("desktop","calendar_plain_double_click")=>"Allow double-click without Ctrl on desktop calendar",
         ("desktop","integrated_titlebar")=>"Integrated Linux title bar (restart)",
         ("mail","remote_images")=>"Load remote HTTPS images in mail (restart)",
         ("ui", "language") => "Language of robotou's text: auto, en, zh-CN",
@@ -1679,13 +1688,16 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
             let set = lookup(table, &at);
             let mut default = default.to_string();
             if (section, key) == ("agent", "provider") {
-                let mut names: Vec<String> = robotou_agent::provider::configured(text)
-                    .map(|list| list.into_iter().map(|p| p.name).collect())
-                    .unwrap_or_else(|_| vec!["claude".to_string()]);
-                if let Some(now) = set.and_then(toml::Value::as_str) {
-                    if !names.iter().any(|n| n == now) {
-                        names.push(now.to_string());
-                    }
+                let names: Vec<String> = robotou_agent::config::AgentSettings::from_toml(text)
+                    .map(|(_, list)| {
+                        list.into_iter()
+                            .filter(robotou_agent::provider::source_available)
+                            .map(|cfg| cfg.name)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !names.contains(&default) {
+                    default = names.first().cloned().unwrap_or_default();
                 }
                 control = Control::Choice(names);
             }
@@ -2355,11 +2367,17 @@ mod tests {
         let keep = field(&form, "keep_running");
         assert!(keep.value.is_none() && keep.on);
         assert_eq!(field(&form, "max_tool_rounds").default, "25");
-        // The providers to choose from are the presets.
+        // The built-in local endpoint needs an explicit opt-in.
         let Control::Choice(names) = &field(&form, "provider").control else {
             panic!()
         };
-        assert!(names.iter().any(|n| n == "claude") && names.iter().any(|n| n == "ollama"));
+        assert!(!names.iter().any(|n| n == "ollama"));
+        let form = Form::new("[providers.ollama]\nmodel='local-model'\n[providers.missing]\nkind='openai'\nbase_url='https://example.org'\nmodel='test'\napi_key_env='ROBOTOU_TEST_NO_SUCH_VARIABLE'");
+        let Control::Choice(names) = &field(&form, "provider").control else {
+            panic!()
+        };
+        assert!(names.iter().any(|n| n == "ollama"));
+        assert!(!names.iter().any(|n| n == "missing"));
     }
 
     #[cfg(feature = "mail")]

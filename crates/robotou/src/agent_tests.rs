@@ -445,6 +445,10 @@ fn the_agent_dock_screen() {
     type_text(&mut app, "What is robotou?");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     wait_idle(&mut app);
+    // Verify the notification then dismiss it to inspect the unobstructed chat title.
+    assert_eq!(app.notices.active.front().unwrap().module, "Agent");
+    assert!(screen(&mut app).contains("Agent replied in chat 1"));
+    app.run_command("messages.dismiss", vec![]);
     let name = if cfg!(feature = "mail") {
         "the_agent_dock_screen"
     } else {

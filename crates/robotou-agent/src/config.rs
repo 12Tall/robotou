@@ -48,10 +48,16 @@ impl AgentSettings {
         struct File {
             #[serde(default)]
             agent: AgentSettings,
+            #[serde(default)]
+            providers: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
         }
         let settings: File = toml::from_str(text).map_err(|e| format!("[agent]: {e}"))?;
-        let providers = configured(text).map_err(|e| t!("providers: {e}", e))?;
+        let mut providers = configured(text).map_err(|e| t!("providers: {e}", e))?;
         let agent = settings.agent;
+        // The keyless local preset builds even when no server was configured.
+        if agent.provider != "ollama" && !settings.providers.contains_key("ollama") {
+            providers.retain(|cfg| cfg.name != "ollama");
+        }
         if !providers.iter().any(|p| p.name == agent.provider) {
             return Err(t!(
                 "[agent] provider '{name}' is not configured",

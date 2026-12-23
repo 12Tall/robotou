@@ -1333,6 +1333,17 @@ impl EditorPane {
 }
 
 impl Pane for EditorPane {
+    fn toolbar(&self) -> Vec<robotou_core::Tool> {
+        use robotou_core::Tool;
+        if self.embedded {
+            return Vec::new();
+        }
+        vec![
+            Tool::new("◫", "pane.split_right", "Split right"),
+            Tool::new("⬒", "pane.split_down", "Split down"),
+        ]
+    }
+
     fn kind(&self) -> PaneKind {
         PaneKind::Editor
     }

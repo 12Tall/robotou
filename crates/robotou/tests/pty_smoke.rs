@@ -14,6 +14,81 @@ use std::time::{Duration, Instant};
 
 use common::{run_command_bounded, scratch_dir, stop_server, App, CommandOutcome, TIMEOUT};
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "exercises launch, rename and a local shell in a real pseudo terminal"]
+fn named_launch_restores_the_folder_and_terminal_after_a_workspace_change() {
+    let project = scratch_dir("cli-project");
+    let home = scratch_dir("cli-home");
+    let child = project.join("child");
+    fs::create_dir(&child).unwrap();
+    fs::write(project.join("outer.txt"), "").unwrap();
+    fs::write(child.join("inner.txt"), "").unwrap();
+    let start = |args: &[&str]| App::start_args(&project, &home, args, &[]);
+    let mut app = start(&["--session", "Before"]);
+    app.wait_for("outer.txt");
+    app.send(b"\x1ba");
+    app.send(b"workspace open child\r");
+    app.wait_for("inner.txt");
+    app.send(b"\x1ba");
+    app.send(b"session rename Before After\r");
+    app.wait_for("◆ After");
+    app.quit();
+    assert!(app.wait_exit());
+
+    let mut restored = start(&["--session", "after"]);
+    restored.wait_for("inner.txt");
+    restored.send(b"\x1ba");
+    restored.send(b"term run pwd > actual.txt\r");
+    let deadline = Instant::now() + TIMEOUT;
+    while !fs::read_to_string(child.join("actual.txt")).is_ok_and(|value| value.ends_with('\n'))
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        fs::read_to_string(child.join("actual.txt")).unwrap().trim(),
+        child.to_str().unwrap()
+    );
+    restored.quit();
+    assert!(restored.wait_exit());
+    let mut explicit = start(&["."]);
+    explicit.wait_for("outer.txt");
+    explicit.quit();
+    assert!(explicit.wait_exit());
+}
+
+#[test]
+#[ignore = "starts the binary in a pseudo terminal; run explicitly"]
+fn plain_launch_after_forgetting_the_current_folder_uses_the_default_session() {
+    let project = scratch_dir("forget-project");
+    let other = scratch_dir("other-project");
+    let home = scratch_dir("forget-home");
+    fs::write(project.join("original.txt"), "").unwrap();
+    fs::write(other.join("fallback.txt"), "").unwrap();
+    let mut app = App::start_args(&project, &home, &["."], &[]);
+    app.wait_for("original.txt");
+    app.send(b"\x1bo");
+    app.wait_for("Del remove");
+    app.send(b"forget-project");
+    app.send(b"\x1b[3~");
+    app.send(b"\x1b");
+    app.quit();
+    assert!(app.wait_exit());
+    let marker = home.join("data/last-session");
+    assert!(
+        !marker.exists(),
+        "still restoring {:?}",
+        fs::read_to_string(&marker)
+    );
+
+    let mut plain = App::start_args(&other, &home, &[], &[]);
+    plain.wait_for("fallback.txt");
+    plain.quit();
+    assert!(plain.wait_exit());
+    assert_eq!(fs::read_to_string(marker).unwrap(), "default");
+}
+
 #[test]
 #[ignore = "starts the binary in a pseudo terminal; run explicitly"]
 fn inherited_server_directory_is_never_touched() {

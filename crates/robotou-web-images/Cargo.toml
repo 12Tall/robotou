@@ -1,0 +1,13 @@
+[package]
+name = "robotou-web-images"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Bounded public HTTPS image loading for static documents"
+
+[dependencies]
+base64 = "0.22"
+scraper.workspace = true
+ureq.workspace = true
+url.workspace = true
+zeroize = "1"

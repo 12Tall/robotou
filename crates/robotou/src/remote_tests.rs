@@ -15505,7 +15505,17 @@ fn remote_status_bar_shows_rtt_quality_degraded_place_menu_and_older_server_fall
     let deg_tip = app.metrics_tooltip_lines().join("\n");
     assert!(deg_tip.contains("RTT: offline (degraded)"), "{deg_tip}");
 
-    // Older server without CAN_METRICS degrades cleanly: hides metrics pill and shows graceful notice.
+    // A host-only daemon cannot provide workspace readings. Never substitute local values.
+    assert!(
+        deg_tip.contains("No readable CPU sensor") && deg_tip.contains("Check workspace access")
+    );
+    app.metrics.support = crate::host_metrics::MetricsSupport::HostOnly;
+    assert!(app
+        .metrics_tooltip_lines()
+        .join(" ")
+        .contains("Update robotou-server"));
+
+    // Without CAN_METRICS the missing readings still give access to the diagnostic card.
     app.set_metrics_unsupported_for_test();
     let buf_old = draw_buf(&mut app);
     let row2_old = row_of(&buf_old, 29);
@@ -15513,10 +15523,14 @@ fn remote_status_bar_shows_rtt_quality_degraded_place_menu_and_older_server_fall
         !row2_old.contains("CPU") && !row2_old.contains("RTT") && !row2_old.contains("offline"),
         "{row2_old}"
     );
+    assert!(
+        row2_old.contains("♨ —°C") && row2_old.contains("▤ —%"),
+        "{row2_old}"
+    );
     assert!(app
         .status_targets
         .iter()
-        .all(|(_, k)| *k != StatusItem::Metrics));
+        .any(|(_, k)| *k == StatusItem::Metrics));
     let old_tip = app.metrics_tooltip_lines().join("\n");
     assert!(
         old_tip.contains("Host telemetry unavailable on this server"),

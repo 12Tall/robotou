@@ -86,7 +86,7 @@ def verify(exe, home, output, fallback):
         for char in "localtest":
             x11.key(char)
         x11.key("Return")
-        x11.wait_for(lambda: frame().getpixel((87, 91)) == (219, 230, 243),
+        x11.wait_for(lambda: frame().getpixel((87, 109)) == (219, 230, 243),
                      "mail vault did not open")
         time.sleep(.4)
         x11.key("Down")
@@ -111,13 +111,13 @@ def verify(exe, home, output, fallback):
             x11.key("Escape")
             x11.key("Escape")
             x11.key("Home")
-        click(590, 153)
+        click(590, 171)
         if fallback:
             # The broken helper must leave the text part readable.
             time.sleep(1)
             failed = snapshot("fallback")
             assert not pixels(failed, banner)
-            assert pixels(failed.crop((790, 162, 1268, 180)), (114, 204, 220)) > 100
+            assert pixels(failed.crop((660, 180, 1268, 198)), (114, 204, 220)) > 100
             assert len(failed.crop((790, 250, 1250, 400)).getcolors(65536)) > 20
             print("Mail text fallback passed")
             return
@@ -140,7 +140,7 @@ def verify(exe, home, output, fallback):
         assert pixels(intermediate, banner) > 4000, "HTML disappeared during resize"
         time.sleep(.5)
         assert visible(badge) and renders.read_bytes() == before, "return to known size rerendered"
-        click(875, 675)
+        click(875, 693)
         x11.wait_for(lambda: not visible(footer) and visible(badge), "Agent did not expand")
         snapshot("agent")
         x11.key("x")
@@ -165,22 +165,22 @@ def verify(exe, home, output, fallback):
         x11.key("h")
         text = snapshot("text")
         assert not pixels(text, badge) and not pixels(text, banner)
-        click(823, 169)
+        click(718, 189)
         x11.wait_for(lambda: visible(banner), "mouse did not restore HTML")
         resize(810, 540)
         x11.wait_for(lambda: visible(badge), "narrow reader missing inline image")
         snapshot("compact")
-        click(340, 81)
+        click(300, 99)
         x11.wait_for(lambda: not visible(badge), "HTML leaked onto the message list")
         tabs = snapshot("compact-list")
-        assert tabs.getpixel((280, 75)) == (114, 204, 220)
-        click(630, 81)
+        assert tabs.getpixel((212, 93)) == (114, 204, 220)
+        click(630, 99)
         agent = snapshot("compact-agent")
-        assert agent.getpixel((570, 75)) == (114, 204, 220) and not pixels(agent, badge)
+        assert agent.getpixel((549, 93)) == (114, 204, 220) and not pixels(agent, badge)
         x11.key("F6")
-        x11.wait_for(lambda: frame().getpixel((280, 75)) == (114, 204, 220),
+        x11.wait_for(lambda: frame().getpixel((212, 93)) == (114, 204, 220),
                      "F6 did not return to the list")
-        click(485, 81)
+        click(451, 99)
         x11.wait_for(lambda: visible(badge), "reader tab did not restore HTML")
         x11.key("F10", "Shift_L")
         x11.key("Right")
@@ -193,20 +193,20 @@ def verify(exe, home, output, fallback):
         x11.key("End")
         end = snapshot("end")
         assert pixels(end, footer) > 4000 and not pixels(end, banner)
-        click(340, 81)
+        click(300, 99)
         x11.wait_for(lambda: not visible(footer), "footer leaked into list")
         x11.key("F6")
         x11.wait_for(lambda: visible(footer), "switching regions lost scroll position")
         x11.key("g", "Control_L")
         # Sample the right padding, clear of the centered reader glyphs.
-        x11.wait_for(lambda: frame().getpixel((685, 75)) == (114, 204, 220),
+        x11.wait_for(lambda: frame().getpixel((685, 93)) == (114, 204, 220),
                      "reader tab did not fill the hidden Agent's space")
-        click(340, 81)
+        click(300, 99)
         x11.wait_for(lambda: not visible(footer), "two-tab layout did not switch")
         x11.key("Escape")
         x11.wait_for(lambda: visible(footer), "Esc did not return to the open message")
         x11.key("g", "Control_L")
-        x11.wait_for(lambda: frame().getpixel((685, 75)) != (114, 204, 220),
+        x11.wait_for(lambda: frame().getpixel((685, 93)) != (114, 204, 220),
                      "Ctrl+G did not restore the Agent tab")
         x11.key("Home")
         x11.wait_for(lambda: visible(badge), "Home did not restore image")

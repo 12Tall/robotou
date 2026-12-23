@@ -1891,6 +1891,31 @@ fn type_in(p: &mut SqlPane, text: &str) {
 }
 
 #[test]
+fn remote_form_resolves_relative_paths_on_the_host_even_with_a_local_namesake() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("shop.db");
+    std::fs::write(&local, "local project file").unwrap();
+    for (name, create, command) in [
+        ("shop.db", false, "sql.connect"),
+        ("new.db", true, "sql.create"),
+    ] {
+        let mut pane = SqlPane::console_with_wizard();
+        pane.run_command(
+            "sql.remote_mode",
+            &["on".into(), dir.path().display().to_string()],
+            &mut Ctx::new(),
+        );
+        let form = pane.wizard.as_mut().unwrap();
+        form.path = name.into();
+        form.create = create;
+        pane.submit_wizard().unwrap();
+        assert_eq!(pane.handoff, Some((command, name.to_string())));
+        assert!(pane.saved.databases.is_empty());
+        assert!(!dir.path().join("new.db").exists());
+    }
+}
+
+#[test]
 fn the_connection_form_saves_entries_that_the_tree_lists() {
     let f = Fixture::new();
     let _db = people(&f);

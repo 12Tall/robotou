@@ -9,20 +9,20 @@ Ctrl+F Search settings · [ ] Sections
   Agent                   │  hints                  ▾ smart (default)             Key hints row: smart (learns), always or off             █
   Files                   │  scrollbars             ▾ auto (default)              Vertical scrollbars when content does not fit: auto or o…█
   Terminal                │  tooltips               [x] on (default)              Tooltips when the pointer rests on a button, tab or stat…█
-  Updates                 │  Keys                                                                                                          █
-  Web                     │  preset                 ▾ jetbrains (default)         Key preset: jetbrains (default), vscode or mac           │
-  File previews           │  Agent                                                                                                         │
-  Vault                   │  provider               ▾ claude (default)            The agent's provider: claude, ollama, …                  │
-  Automatic sync          │  effort                 ▾ medium (default)            How hard the agent thinks: low to max                    │
-  Status bar              │  max_tool_rounds        25 (default)                  Most tool rounds the agent takes for one reply           │
-  Language servers        │  show_pages             [x] on (default)              Show web pages the agent reads                           │
-  Add-ons                 │    Set up an agent provider…                                                                                   │
-  Advanced features       │  Files                                                                                                         │
-  Plugins                 │  icons                  [x] on (default)              Icons before names in the files tree                     │
-  Remote hosts            │  watch                  [x] on (default)              The files tree follows changes on disk and on the host   │
-  As text                 │  Terminal                                                                                                      │
-                          │  keep_running           [x] on (default)              Keep shells running after robotou quits                  │
-                          │  suggestions            [x] on (default)              Shell-confirmed terminal suggestions and command recordi…│
-                          │  history_exclude        — (default)                   Command globs never kept in robotou terminal history     │
-                          │  Updates                                                                                                       │
+  Updates                 │  calendar_wallpaper     [x] on (default)              Show desktop calendar (restart)                          │
+  Web                     │  calendar_plain_double… [ ] off (default)             Allow double-click without Ctrl on desktop calendar      │
+  File previews           │  world_clocks           — (default)                   World clocks · up to two zones, e.g. Europe/London,Asia/…│
+  Vault                   │  integrated_titlebar    [x] on (default)              Integrated Linux title bar (restart)                     │
+  Automatic sync          │  remote_images          [x] on (default)              Load remote HTTPS images in mail (restart)               │
+  Status bar              │  Keys                                                                                                          │
+  Language servers        │  preset                 ▾ jetbrains (default)         Key preset: jetbrains (default), vscode or mac           │
+  Add-ons                 │  Agent                                                                                                         │
+  Advanced features       │  provider               ▾  (default)                  The agent's provider: claude, ollama, …                  │
+  Plugins                 │  effort                 ▾ medium (default)            How hard the agent thinks: low to max                    │
+  Remote hosts            │  max_tool_rounds        25 (default)                  Most tool rounds the agent takes for one reply           │
+  As text                 │  show_pages             [x] on (default)              Show web pages the agent reads                           │
+                          │    Set up an agent provider…                                                                                   │
+                          │  Files                                                                                                         │
+                          │  icons                  [x] on (default)              Icons before names in the files tree                     │
+                          │  watch                  [x] on (default)              The files tree follows changes on disk and on the host   │
 Changes are saved to config.toml as you make them.  ·  Space choose/toggle · Ctrl+S save · Esc back · Del default · c config · k keys · p pr

@@ -218,14 +218,13 @@ pub struct SqlPane {
     /// The db panel: the saved connection a first Delete asked about; the next forgets it.
     forget_armed: Option<String>,
     editor: EditorPane,
-    /// A command for the app to run on the next tick: a database the form named that is not a
-    /// file here, which the app opens (from the remote workspace's host, say).
+    /// A database the app should open or create on the workspace host on the next tick.
     handoff: Option<(&'static str, String)>,
     /// `sql disconnect` waits for a worker answer so a committed write is reported first.
     disconnect_when_idle: bool,
-    /// A remote workspace is open (`sql.remote_mode`): the form hands a path that is not a
-    /// file here to the app.
+    /// Relative paths in the form belong to the remote workspace (`sql.remote_mode`).
     remote: bool,
+    workspace_root: PathBuf,
     /// Copies of the files and folders being deleted on the host (`sql.remote_deletes`).
     remote_deletes: Vec<PathBuf>,
     /// The databases, in the order they were opened; never empty. `active` is the one the
@@ -446,6 +445,7 @@ impl SqlPane {
             handoff: None,
             disconnect_when_idle: false,
             remote: false,
+            workspace_root: std::env::current_dir().unwrap_or_default(),
             remote_deletes: Vec::new(),
         };
         if !cfg!(test) {
@@ -571,7 +571,9 @@ impl SqlPane {
             .iter()
             .map(|entry| entry.name.clone())
             .collect();
-        self.wizard = Some(wizard::Wizard::new(!self.remote).with_names(names));
+        let mut form = wizard::Wizard::new(!self.remote).with_names(names);
+        form.set_workspace(&self.workspace_root, !self.remote);
+        self.wizard = Some(form);
         Ok(())
     }
 
@@ -586,16 +588,16 @@ impl SqlPane {
             .iter()
             .map(|entry| entry.name.clone())
             .collect();
-        self.wizard = Some(
-            wizard::Wizard::edit(
-                &conn.name(),
-                &path,
-                entry.is_some_and(|e| e.read_only),
-                entry.and_then(|e| e.color.as_deref()),
-                !self.remote,
-            )
-            .with_names(names),
-        );
+        let mut form = wizard::Wizard::edit(
+            &conn.name(),
+            &path,
+            entry.is_some_and(|e| e.read_only),
+            entry.and_then(|e| e.color.as_deref()),
+            !self.remote,
+        )
+        .with_names(names);
+        form.set_workspace(&self.workspace_root, !self.remote);
+        self.wizard = Some(form);
         Ok(())
     }
 
@@ -611,24 +613,19 @@ impl SqlPane {
         } else {
             robotou_core::cmdline::expand_home(typed)
         };
-        // Not a file here: the app opens it, from the remote workspace's host when it is one
-        // there (or says it is not found).
-        let local = if path.is_absolute() {
-            path.clone()
-        } else {
-            std::env::current_dir()?.join(&path)
-        };
-        if self.remote && !form.create && !local.is_file() {
+        // A local namesake must never shadow a relative path on the host.
+        if self.remote && (path.is_relative() || (!form.create && !path.is_file())) {
+            let command = if form.create {
+                "sql.create"
+            } else {
+                "sql.connect"
+            };
             self.wizard = None;
-            self.handoff = Some(("sql.connect", typed.to_string()));
+            self.handoff = Some((command, typed.to_string()));
             self.message = format!("Opening {typed}...");
             return Ok(());
         }
-        let path = if path.is_absolute() {
-            path
-        } else {
-            std::env::current_dir()?.join(path)
-        };
+        let path = self.workspace_root.join(path);
         if form.create && path.exists() {
             bail!(t!(
                 "{path} exists; untick Create to open it",
@@ -1745,11 +1742,7 @@ impl SqlPane {
         }
         self.check_no_transaction()?;
         self.check_no_edits()?;
-        let path = if path.is_absolute() {
-            path
-        } else {
-            std::env::current_dir()?.join(path)
-        };
+        let path = self.workspace_root.join(path);
         if self.conns[self.active].path.as_ref() != Some(&path) {
             self.data = None;
             self.edits = None;
@@ -1787,11 +1780,7 @@ impl SqlPane {
         } else {
             robotou_core::cmdline::expand_home(&path.to_string_lossy())
         };
-        let path = if path.is_absolute() {
-            path
-        } else {
-            std::env::current_dir()?.join(path)
-        };
+        let path = self.workspace_root.join(path);
         let known = self
             .conns
             .iter()
@@ -2789,6 +2778,12 @@ impl Pane for SqlPane {
         }
         if id == "sql.remote_mode" {
             self.remote = args.first().is_some_and(|a| a == "on");
+            if let Some(root) = args.get(1) {
+                self.workspace_root = PathBuf::from(root);
+            }
+            if let Some(form) = &mut self.wizard {
+                form.set_workspace(&self.workspace_root, !self.remote);
+            }
             return true;
         }
         if id == "sql.remote_deletes" {

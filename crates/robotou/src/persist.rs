@@ -174,6 +174,7 @@ pub(crate) fn start_with_setup(
     } else {
         match saved_session {
             Ok(Some(mut file)) => match check_openable(&file, session_name).and_then(|()| {
+                crate::workspaces::check_local_root(&file, session_name)?;
                 if let Some(lock) = session_lock.as_mut() {
                     lock.bind_saved(session_name, &file)?;
                 }
@@ -189,7 +190,7 @@ pub(crate) fn start_with_setup(
                 Err(err) => {
                     notice = Some(t!("{err}; this local workspace is not saved over it (session save <name> keeps it)", err = format!("{err:#}")));
                     keep_saved = true;
-                    App::fresh(keymap, session_name)
+                    new_workspace(keymap)
                 }
             },
             Ok(None) => new_workspace(keymap),
@@ -622,6 +623,7 @@ impl App {
         app.unresolved_boxes = unresolved_boxes;
         app.preserved_box_records = preserved_boxes;
         app.preserved_session_records = preserved_records;
+        app.restore_terminal_root();
         app
     }
 
@@ -646,6 +648,8 @@ impl App {
         self.ws = ws;
         self.panes = panes;
         self.docks = docks;
+        self.tell_sql_panes(false);
+        self.restore_terminal_root();
         self.focus = crate::app::Focus::Center;
         // The boxes are the new session's: the old ones' pane ids may be others' now.
         self.modal = None;
@@ -654,6 +658,13 @@ impl App {
         self.preserved_box_records = preserved_boxes;
         self.preserved_session_records = preserved_records;
         self.zoomed = false;
+    }
+
+    fn restore_terminal_root(&mut self) {
+        let root = self.files_root();
+        if let Some(terminal) = self.terminal_pane_mut() {
+            terminal.restore_workspace_root(root);
+        }
     }
 
     /// Captures the whole state: tabs, layouts, docks and every pane's saved state.
@@ -1014,6 +1025,15 @@ fn restore_parts(mut file: SessionFile) -> Restored {
         let moved = take_box_panes(&mut ws, &mut panes, &kind, None, most);
         if !moved.is_empty() {
             boxes.insert(launcher, BoxArea::beside(panel, &moved, moved[0]));
+        }
+    }
+    if let Some(area) = boxes.get_mut(&Launcher::Mail) {
+        if let Some(main) = area.pane_ids().into_iter().find(|id| {
+            panes.get(id).is_some_and(|pane| {
+                crate::addons::canonical_kind(pane.kind()) == crate::addons::mail_kind("main")
+            })
+        }) {
+            area.update_mail_width(docks.mail, main);
         }
     }
 

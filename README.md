@@ -6,7 +6,7 @@
 
 > **Windows and macOS preview 0.10.0-preview.1** · [Downloads and setup](https://github.com/12Tall/robotou/releases/tag/v0.10.0-preview.1)
 >
-> **Linux preview 0.10.0-linux.4** · [Download and try with a separate profile](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.4). This desktop branch diverged at v0.4.1. The online installer below follows the stable release channel.
+> **Linux preview 0.10.0-linux.5** · [Download and try with a separate profile](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.5). This desktop branch diverged at v0.4.1. The online installer below follows the stable release channel.
 
 English | [简体中文](README.zh-CN.md)
 
@@ -135,6 +135,8 @@ The default build includes the experimental desktop window. Interactive launches
 Set `ROBOTOU_DISPLAY=tui` to stay in the terminal or `ROBOTOU_DISPLAY=gui` to require a window.
 For a terminal build with mail, use `cargo build --no-default-features --features mail`.
 
+A blinking red dot on the tray icon signals unseen notifications. Hover or open the tray menu for the count and latest source.
+Open Notifications to acknowledge the current session.
 When the system tray is available, closing the window hides it. Launch again or use the tray to restore the workspace.
 Use Quit to close the active project. A [desktop calendar](docs/usage.md#desktop-calendar) stays visible behind windows.
 It shows Chinese lunar dates, festivals and solar terms offline. Enabling Calendar adds event markers and today's titles. Set `calendar_wallpaper = false` under `[desktop]` to hide it.

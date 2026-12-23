@@ -7,6 +7,7 @@ publish = false
 
 [features]
 wayland-clipboard = ["arboard/wayland-data-control"]
+image-clipboard = ["arboard/image-data"]
 
 [dependencies]
 arboard.workspace = true

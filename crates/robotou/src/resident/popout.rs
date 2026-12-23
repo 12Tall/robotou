@@ -439,11 +439,11 @@ mod tests {
         assert!(app.plugins_running().is_empty());
         assert!(screen(&mut app).contains("↗ beta*"));
         // The same OTP box follows its launcher, with at most one owner.
-        let click = |x| {
+        let click = |(x, y)| {
             Event::Mouse(crossterm::event::MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 column: x,
-                row: 0,
+                row: y,
                 modifiers: KeyModifiers::NONE,
             })
         };
@@ -453,7 +453,7 @@ mod tests {
             .iter()
             .find_map(|(rect, hit)| {
                 matches!(hit,robotou_core::Hit::AddonLauncher { addon, .. } if addon=="otp")
-                    .then_some(rect.x + 1)
+                    .then_some((rect.x + 1, rect.y))
             })
             .unwrap();
         turn(&tx, &mut app, &mut desk, click(otp));

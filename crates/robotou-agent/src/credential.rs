@@ -148,6 +148,18 @@ pub fn expand_home(text: &str) -> PathBuf {
 /// only, so a key left readable by others is refused rather than used. Errors never contain
 /// the file's text.
 pub fn read_key_file(path: &Path) -> std::result::Result<Secret, String> {
+    check_key_file(path)?;
+    let shown = path.display();
+    let text = Secret(std::fs::read_to_string(path).map_err(|e| format!("{shown}: {e}"))?);
+    let first = text.expose().lines().next().unwrap_or_default().trim();
+    if first.is_empty() {
+        return Err(t!("{shown} has no key on its first line", shown));
+    }
+    Ok(Secret(first.to_string()))
+}
+
+/// Validate the source for the picker without reading the secret.
+pub(crate) fn check_key_file(path: &Path) -> std::result::Result<(), String> {
     let shown = path.display();
     let meta = std::fs::metadata(path).map_err(|e| format!("{shown}: {e}"))?;
     if !meta.is_file() {
@@ -166,12 +178,10 @@ pub fn read_key_file(path: &Path) -> std::result::Result<Secret, String> {
     if meta.len() > 64 * 1024 {
         return Err(t!("{shown} is too big for a key", shown));
     }
-    let text = Secret(std::fs::read_to_string(path).map_err(|e| format!("{shown}: {e}"))?);
-    let first = text.expose().lines().next().unwrap_or_default().trim();
-    if first.is_empty() {
+    if meta.len() == 0 {
         return Err(t!("{shown} has no key on its first line", shown));
     }
-    Ok(Secret(first.to_string()))
+    Ok(())
 }
 
 /// Writes `key` to `path` (and its folder), readable by its owner only, replacing what was

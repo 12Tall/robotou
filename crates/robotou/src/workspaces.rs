@@ -209,28 +209,35 @@ pub fn remember(place: Place) {
     }
 }
 
-/// Takes `place` off the recent workspaces.
+/// Forget the automatic reopen as well as the row, without deleting the layout
+/// or changing a named session that happens to use this same directory.
 pub fn forget(place: &Place) -> anyhow::Result<()> {
     let _registry = RegistryLock::acquire_current()?;
     let mut list = read_recent_for_write()?;
+    if let Some(marker) = data_file("last-session") {
+        clear_last_session_if_at(&marker, &folder_session(place))?;
+    }
     list.retain(|r| r.place != *place);
     write_recent(&list)
 }
 
 /// The session a plain `robotou` starts with: the last one used, else `default`.
 pub fn last_session() -> String {
-    let Some(name) = data_file("last-session")
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .map(|text| text.trim().to_string())
-        .filter(|name| robotou_core::session::session_path(name).is_some())
-    else {
+    let Some(dir) = data_dir() else {
         return "default".to_string();
     };
-    if is_folder_session(&name) && resolve_session_name(&name).ok().flatten().is_none() {
-        "default".to_string()
-    } else {
-        name
+    let Ok(text) = std::fs::read_to_string(dir.join("last-session")) else {
+        return "default".to_string();
+    };
+    let name = text.trim();
+    // Only explicit --session may create a missing name. A stale startup marker
+    // must not recreate a session after a rename or deletion.
+    if !robotou_core::session::valid_session_name(name)
+        || matches!(resolve_session_name_at(&dir, name), Ok(None))
+    {
+        return "default".to_string();
     }
+    name.to_owned()
 }
 
 /// Notes `name` as the session to start with next time.
@@ -263,6 +270,39 @@ fn clear_last_session_if_at(path: &Path, name: &str) -> anyhow::Result<()> {
 /// The session of a local folder: `folder-<name>-<hash of its path>`, a valid session name for
 /// any path.
 pub fn session_for_folder(folder: &Path) -> String {
+    // The picker strips the Windows verbatim prefix while CLI canonicalization keeps it.
+    #[cfg(windows)]
+    {
+        let folder = strip_verbatim(folder.to_owned());
+        let normalized = folder_key(&folder);
+        // Older CLI versions hashed canonical drive paths including the prefix.
+        // Reuse their file and lock without moving any session data.
+        if matches!(folder.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+            && folder.is_absolute()
+        {
+            if let Some(data) = data_dir() {
+                let mut verbatim = std::ffi::OsString::from(r"\\?\");
+                verbatim.push(&folder);
+                return existing_folder_key(&data, normalized, folder_key(Path::new(&verbatim)));
+            }
+        }
+        normalized
+    }
+    #[cfg(not(windows))]
+    folder_key(folder)
+}
+
+#[cfg(any(windows, test))]
+fn existing_folder_key(data: &Path, normalized: String, legacy: String) -> String {
+    let exists = |name: &str| data.join("sessions").join(format!("{name}.json")).is_file();
+    if !exists(&normalized) && exists(&legacy) {
+        legacy
+    } else {
+        normalized
+    }
+}
+
+fn folder_key(folder: &Path) -> String {
     let name: String = folder
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1226,8 +1266,19 @@ fn confirmed_absent(path: &Path) -> bool {
             .is_some_and(|parent| std::fs::read_dir(parent).is_ok())
 }
 
-fn usable_local_root(path: &Path) -> bool {
-    path.is_dir() && std::fs::read_dir(path).is_ok()
+pub(crate) fn check_local_root(file: &SessionFile, name: &str) -> anyhow::Result<()> {
+    if file.reopen.is_none() {
+        if let Some(root) =
+            root_from_file(file).filter(|root| !root.is_dir() || std::fs::read_dir(root).is_err())
+        {
+            anyhow::bail!(t!(
+                "session {name} cannot open because its folder is missing: {root}",
+                name,
+                root = root.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1576,25 +1627,13 @@ pub struct Switch {
 }
 
 fn switch_for_session(name: &str, path: &Path) -> anyhow::Result<Switch> {
-    let metadata = metadata_for_path(name.to_string(), path)?;
-    if metadata.remote_target.is_none()
-        && metadata
-            .local_root
-            .as_ref()
-            .is_some_and(|root| !usable_local_root(root))
-    {
-        anyhow::bail!(t!(
-            "session {name} cannot open because its folder is missing: {root}",
-            name,
-            root = metadata.local_root.as_ref().unwrap().display()
-        ));
-    }
     let file = load_session(path).with_context(|| t!("cannot load session {name}", name))?;
     crate::persist::check_openable(&file, name)?;
-    let folder = if metadata.remote_target.is_some() {
+    check_local_root(&file, name)?;
+    let folder = if file.reopen.is_some() {
         std::env::current_dir().ok().filter(|root| root.is_dir())
     } else {
-        metadata.local_root
+        root_from_file(&file)
     };
     Ok(Switch {
         session: name.to_string(),
@@ -1969,7 +2008,8 @@ impl App {
     /// `workspace open <folder>`: switches to the folder, with its own session (made fresh the
     /// first time).
     pub(crate) fn workspace_open(&mut self, folder: &Path) {
-        self.open_local_folder(folder, !is_folder_session(&self.session_name));
+        let folder = self.local_root().join(folder);
+        self.open_local_folder(&folder, !is_folder_session(&self.session_name));
     }
 
     fn open_local_folder(&mut self, folder: &Path, follow_named: bool) {
@@ -1985,7 +2025,11 @@ impl App {
             }
         };
         let folder = strip_verbatim(folder);
-        if self.remote.workspace.is_none()
+        if (follow_named
+            || self
+                .session_name
+                .eq_ignore_ascii_case(&session_for_folder(&folder)))
+            && self.remote.workspace.is_none()
             && self.session_reopen.is_none()
             && !self.remote.opening_outstanding()
             && same_folder(&self.files_root(), &folder)
@@ -2388,6 +2432,19 @@ mod tests {
             .err()
             .unwrap();
         assert!(!error.to_string().contains(&busy_session_hint()), "{error}");
+    }
+
+    #[test]
+    fn old_windows_folder_key_is_reused_only_until_a_normalized_session_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let resolve = || existing_folder_key(dir.path(), "current".into(), "legacy".into());
+        assert_eq!(resolve(), "current");
+        std::fs::write(sessions.join("legacy.json"), b"{}").unwrap();
+        assert_eq!(resolve(), "legacy");
+        std::fs::write(sessions.join("current.json"), b"{}").unwrap();
+        assert_eq!(resolve(), "current");
     }
 
     #[test]
@@ -2795,6 +2852,31 @@ mod tests {
         let final_list = read_recent_at(&recent_path).unwrap();
         assert_eq!(final_list.len(), 3);
         assert!(final_list.iter().any(|entry| entry.place == first.place));
+    }
+
+    #[test]
+    fn forgetting_only_clears_the_matching_automatic_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = test_data_dir(dir.path());
+        let place = Place::Local(dir.path().to_owned());
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        let automatic = folder_session(&place);
+        let layout = sessions.join(format!("{automatic}.json"));
+        std::fs::write(&layout, "{}").unwrap();
+        std::fs::write(sessions.join("Named.json"), "{}").unwrap();
+        remember(place.clone());
+        set_last_session("Named").unwrap();
+        forget(&place).unwrap();
+        assert_eq!(last_session(), "Named");
+        set_last_session("Deleted").unwrap();
+        assert_eq!(last_session(), "default");
+        remember(place.clone());
+        set_last_session(&automatic).unwrap();
+        assert_eq!(last_session(), automatic);
+        forget(&place).unwrap();
+        assert_eq!(last_session(), "default");
+        assert!(layout.exists());
     }
 
     #[test]

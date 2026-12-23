@@ -14,6 +14,65 @@ fn logo() -> Option<image::RgbaImage> {
 
 pub(super) use platform::Tray;
 
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub(super) struct Indicator {
+    current: Option<(usize, &'static str)>,
+    lit: bool,
+    next: Option<Instant>,
+}
+
+impl Indicator {
+    pub(super) fn update<'a>(
+        &mut self,
+        tray: &mut Tray,
+        notices: impl Iterator<Item = &'a crate::notices::Notice>,
+        now: Instant,
+    ) {
+        if !tray.available() {
+            return;
+        }
+        let mut count = 0;
+        let current = notices
+            .inspect(|_| count += 1)
+            .max_by_key(|n| n.occurred_at)
+            .map(|n| (count, n.module));
+        if current == self.current && self.next.is_none_or(|next| now < next) {
+            return;
+        }
+        let lit = current.is_some() && (!self.lit || self.current != current);
+        let hint = current.map(|(n, module)| {
+            robotou_core::t!(
+                "{n} pending · Latest from {source}",
+                n,
+                source = robotou_core::i18n::tr(module)
+            )
+        });
+        if tray.display(lit, hint) {
+            self.current = current;
+            self.lit = lit;
+            self.next = current.map(|_| now + Duration::from_millis(650));
+        }
+    }
+}
+
+// Keep the carrot recognizable and clickable throughout the pulse.
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+fn marked(mut icon: image::RgbaImage) -> image::RgbaImage {
+    for (x, y, pixel) in icon.enumerate_pixels_mut() {
+        let d = (x as i32 - 36).pow(2) + (y as i32 - 11).pow(2);
+        if d <= 121 {
+            *pixel = image::Rgba(if d <= 81 {
+                [239, 50, 69, 255]
+            } else {
+                [255; 4]
+            });
+        }
+    }
+    icon
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
     use super::{logo, Action};
@@ -26,7 +85,9 @@ mod platform {
     struct Item {
         online: Arc<AtomicBool>,
         actions: mpsc::SyncSender<Action>,
-        icon: ksni::Icon,
+        icons: [ksni::Icon; 2],
+        lit: bool,
+        hint: Option<String>,
         show: String,
         quit: String,
     }
@@ -35,10 +96,19 @@ mod platform {
             "robotou".into()
         }
         fn title(&self) -> String {
-            "Robotou".into()
+            self.hint
+                .as_ref()
+                .map_or_else(|| "Robotou".into(), |hint| format!("Robotou · {hint}"))
+        }
+        fn tool_tip(&self) -> ksni::ToolTip {
+            ksni::ToolTip {
+                title: "Robotou".into(),
+                description: self.hint.clone().unwrap_or_default(),
+                ..Default::default()
+            }
         }
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-            vec![self.icon.clone()]
+            vec![self.icons[self.lit as usize].clone()]
         }
         fn activate(&mut self, _: i32, _: i32) {
             let _ = self.actions.try_send(Action::Show);
@@ -53,7 +123,13 @@ mod platform {
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
             use ksni::menu::StandardItem;
             [
-                (self.show.clone(), Action::Show),
+                (
+                    self.hint.as_ref().map_or_else(
+                        || self.show.clone(),
+                        |hint| format!("{} · {hint}", self.show),
+                    ),
+                    Action::Show,
+                ),
                 (self.quit.clone(), Action::Quit),
             ]
             .into_iter()
@@ -75,27 +151,34 @@ mod platform {
         actions: mpsc::Receiver<Action>,
         online: Arc<AtomicBool>,
         pending: mpsc::Receiver<Handle<Item>>,
+        updates: mpsc::SyncSender<(bool, Option<String>)>,
         handle: Option<Handle<Item>>,
     }
 
     impl Tray {
         pub(in crate::desktop) fn start() -> Option<Self> {
             use robotou_core::t;
-            let mut icon = logo()?;
-            for pixel in icon.pixels_mut() {
-                pixel.0.rotate_right(1);
-            }
+            let icon = logo()?;
+            let icons = [icon.clone(), super::marked(icon)].map(|mut icon| {
+                for pixel in icon.pixels_mut() {
+                    pixel.0.rotate_right(1);
+                }
+                ksni::Icon {
+                    width: icon.width() as i32,
+                    height: icon.height() as i32,
+                    data: icon.into_raw(),
+                }
+            });
+            let (updates, frames) = mpsc::sync_channel(1);
             let (tx, actions) = mpsc::sync_channel(8);
             let (ready, pending) = mpsc::sync_channel(1);
             let online = Arc::new(AtomicBool::new(true));
             let item = Item {
                 online: online.clone(),
                 actions: tx,
-                icon: ksni::Icon {
-                    width: icon.width() as i32,
-                    height: icon.height() as i32,
-                    data: icon.into_raw(),
-                },
+                icons,
+                lit: false,
+                hint: None,
                 show: t!("Show Robotou"),
                 quit: t!("Quit"),
             };
@@ -104,7 +187,22 @@ mod platform {
                 .name("tray-register".into())
                 .spawn(move || {
                     if let Ok(handle) = item.spawn() {
-                        let _ = ready.send(handle);
+                        if ready.send(handle.clone()).is_err() {
+                            let _ = handle.shutdown();
+                            return;
+                        }
+                        // Handle::update waits for D-Bus. Keep it off the event loop.
+                        for (lit, hint) in frames {
+                            if handle
+                                .update(|item| {
+                                    item.lit = lit;
+                                    item.hint = hint;
+                                })
+                                .is_none()
+                            {
+                                break;
+                            }
+                        }
                     }
                 })
                 .ok()?;
@@ -112,8 +210,12 @@ mod platform {
                 actions,
                 online,
                 pending,
+                updates,
                 handle: None,
             })
+        }
+        pub(super) fn display(&self, lit: bool, hint: Option<String>) -> bool {
+            self.updates.try_send((lit, hint)).is_ok()
         }
         pub(in crate::desktop) fn available(&mut self) -> bool {
             if self.handle.is_none() {
@@ -146,19 +248,22 @@ mod platform {
 
     pub(crate) struct Tray {
         icon: TrayIcon,
-        show: MenuId,
+        show: MenuItem,
+        images: [Icon; 2],
+        hint: Option<String>,
         quit: MenuId,
     }
     impl Tray {
         pub(in crate::desktop) fn start() -> Option<Self> {
             let pixels = logo()?;
             let (w, h) = pixels.dimensions();
+            let dot = Icon::from_rgba(super::marked(pixels.clone()).into_raw(), w, h).ok()?;
             let image = Icon::from_rgba(pixels.into_raw(), w, h).ok()?;
             let show = MenuItem::new(t!("Show Robotou"), true, None);
             let quit = MenuItem::new(t!("Quit"), true, None);
             let menu = Menu::with_items(&[&show, &quit]).ok()?;
             let icon = TrayIconBuilder::new()
-                .with_icon(image)
+                .with_icon(image.clone())
                 .with_tooltip("Robotou")
                 .with_menu(Box::new(menu))
                 .with_menu_on_left_click(false)
@@ -166,9 +271,22 @@ mod platform {
                 .ok()?;
             Some(Self {
                 icon,
-                show: show.id().clone(),
+                show,
+                images: [image, dot],
+                hint: None,
                 quit: quit.id().clone(),
             })
+        }
+        pub(super) fn display(&mut self, lit: bool, hint: Option<String>) -> bool {
+            if self.hint != hint {
+                let suffix = hint.as_ref().map(|s| format!(" · {s}")).unwrap_or_default();
+                let _ = self.icon.set_tooltip(Some(format!("Robotou{suffix}")));
+                self.show
+                    .set_text(format!("{}{suffix}", t!("Show Robotou")));
+                self.hint = hint;
+            }
+            let _ = self.icon.set_icon(Some(self.images[lit as usize].clone()));
+            true
         }
         pub(in crate::desktop) fn available(&mut self) -> bool {
             true
@@ -178,7 +296,7 @@ mod platform {
                 if event.id == self.quit {
                     return Some(Action::Quit);
                 }
-                if event.id == self.show {
+                if &event.id == self.show.id() {
                     return Some(Action::Show);
                 }
             }
@@ -199,6 +317,9 @@ mod platform {
     impl Tray {
         pub(in crate::desktop) fn start() -> Option<Self> {
             None
+        }
+        pub(super) fn display(&self, _: bool, _: Option<String>) -> bool {
+            false
         }
         pub(in crate::desktop) fn available(&mut self) -> bool {
             false

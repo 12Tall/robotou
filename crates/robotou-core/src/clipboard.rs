@@ -120,6 +120,28 @@ impl Clipboard {
         })
     }
 
+    #[cfg(feature = "image-clipboard")]
+    pub fn set_image(&mut self, width: usize, height: usize, rgba: &[u8]) -> bool {
+        self.with(|inner| {
+            let Some(system) = inner.system() else {
+                return false;
+            };
+            if system
+                .set_image(arboard::ImageData {
+                    width,
+                    height,
+                    bytes: rgba.into(),
+                })
+                .is_err()
+            {
+                return false;
+            }
+            inner.internal.clear();
+            inner.editor_copy = None;
+            true
+        })
+    }
+
     /// Puts editor text and its pieces on the clipboard as one shared value.
     pub fn set_editor(&mut self, copy: EditorCopy) -> Copied {
         self.with(|inner| {

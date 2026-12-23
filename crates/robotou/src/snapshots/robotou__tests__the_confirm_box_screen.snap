@@ -2,14 +2,14 @@
 source: crates/robotou/src/tests.rs
 expression: value
 ---
-" File Edit Sessions View Go Run Help │ ⛁ DB ✉ Mail ⚷ OTP            files git term agent ⚙ Settings "
-" files ────── +  +/  ⟳  .* ┐ editor ● ──────────────────────────────────────────────────────────────"
+" File Edit Sessions View Go Run Help │                     files   git   term   agent   ⚙ Settings  "
+" ⛁ DB   ✉ Mail   ⚷ OTP                                                                              "
+" files ────── +  +/  ⟳  .* ┐ editor ● ──────────────────────────────────────────────────────── ◫  ⬒ "
 "   ..                      │  confirm_snapshot.txt ● ×                                              "
 " ▾ 🗁 project               │  1 !x                                                                  "
 " │ ▸ 🗀 src                 │  2                                                                     "
 " │   ⚑ .gitignore          │                                                                        "
 " │   🗎 README.md           │                                                                        "
-"                           │                                                                        "
 "                  ┌ Quit robotou? ───────────────────────────────────────────────┐                  "
 "                  │ These files have unsaved changes; quitting loses them.       │                  "
 "                  │                                                              │                  "

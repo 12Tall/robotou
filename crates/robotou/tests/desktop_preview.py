@@ -67,8 +67,8 @@ def verify(executable, home, output=None):
         time.sleep(.1)
 
     def drag(y=80):
-        # The integrated title bar adds 14 px above the 18 px grid at 1x.
-        mouse(x11.X.ButtonPress, 80, y + 14)
+        # Allow 14 px for the integrated title bar and 18 px for the plugin toolbar.
+        mouse(x11.X.ButtonPress, 80, y + 32)
         for x in (110, 350, 900, 1200):
             mouse(None, x, 190)
         mouse(x11.X.ButtonRelease, 1200, 190)

@@ -19,6 +19,9 @@ pub(crate) struct Notice {
     pub important: bool,
     /// Human-readable origin captured when the notice was produced.
     pub source: String,
+    /// Safe for the desktop shell. Detailed source labels can contain private file names.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    pub module: &'static str,
     /// Stable business origin used for deduplication; unlike `source`, this need not be displayed.
     source_key: String,
     pub occurred_at: Instant,
@@ -31,6 +34,8 @@ pub(crate) struct Notices {
     pub active: VecDeque<Notice>,
     closed: VecDeque<Notice>,
     serial: u64,
+    #[cfg(feature = "desktop")]
+    pub tray_seen_at: Option<Instant>,
     // Hit-test against the last painted frame, not a queue that might have changed.
     targets: Vec<(Rect, u64)>,
 }
@@ -42,6 +47,7 @@ impl Notices {
         important: bool,
         source_key: String,
         source: String,
+        module: &'static str,
         now: Instant,
     ) {
         if text.trim().is_empty() {
@@ -62,6 +68,7 @@ impl Notices {
             text: text.into(),
             important,
             source,
+            module,
             source_key,
             occurred_at: now,
             closed_at: None,
@@ -135,6 +142,25 @@ impl Notices {
     }
 }
 
+pub(crate) fn pane_module(kind: &robotou_core::PaneKind) -> &'static str {
+    match kind.context() {
+        "mail" | "mailpanel" => "Mail",
+        "otp" => "OTP",
+        "sql" | "db" => "Database",
+        "terminal" => "Terminal",
+        "agent" => "Agent",
+        "editor" | "replace" | "usages" | "problems" => "Editor",
+        "git" | "history" => "Git",
+        "files" => "Files",
+        "browser" => "Web",
+        "preview" => "Preview",
+        "debug" => "Debug",
+        "settings" => "Settings",
+        "sessions" => "Sessions",
+        alias => crate::addons::launcher_chrome(alias).map_or("Workspace", |(_, title)| title),
+    }
+}
+
 impl App {
     #[track_caller]
     pub fn notify(&mut self, message: impl Into<String>) {
@@ -161,37 +187,29 @@ impl App {
         let caller = std::panic::Location::caller();
         let file = caller.file().rsplit(['/', '\\']).next().unwrap_or_default();
         let source = format!("{file}:{}", caller.line());
-        self.record_notice_from(message, important, source.clone(), source);
+        let module = match file {
+            "remote.rs" | "remote_files.rs" => "Remote",
+            "desk.rs" | "workspaces.rs" | "persist.rs" => "Sessions",
+            "calendar.rs" => "Calendar",
+            "sync_hub.rs" => "Sync center",
+            "agent_tools.rs" => "Agent",
+            "term_sessions.rs" => "Terminal",
+            _ => "Workspace",
+        };
+        self.record_notice_from(message, important, source.clone(), source, module);
     }
 
-    pub(crate) fn notify_from(
-        &mut self,
-        message: impl Into<String>,
-        source_key: String,
-        source: String,
-    ) {
-        self.record_notice_from(message.into(), false, source_key, source);
-    }
-
-    pub(crate) fn alert_from(
-        &mut self,
-        message: impl Into<String>,
-        source_key: String,
-        source: String,
-    ) {
-        self.record_notice_from(message.into(), true, source_key, source);
-    }
-
-    fn record_notice_from(
+    pub(crate) fn record_notice_from(
         &mut self,
         message: String,
         important: bool,
         source_key: String,
         source: String,
+        module: &'static str,
     ) {
         let now = Instant::now();
         self.notices
-            .push(&message, important, source_key, source, now);
+            .push(&message, important, source_key, source, module, now);
         self.status = Some((message, now));
     }
 
@@ -309,7 +327,10 @@ mod tests {
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
         let rect = app.notices.targets[0].0;
         assert_eq!(rect.right(), 60);
-        assert_eq!(rect.y, 2);
+        assert_eq!(
+            rect.y,
+            crate::ui::workspace_regions(app.screen, &app).body.y + 1
+        );
         assert!(app.click_notice(rect.right() - 2, rect.y));
         assert!(app.notices.active.is_empty());
         assert_eq!(app.notices.history().count(), 3);

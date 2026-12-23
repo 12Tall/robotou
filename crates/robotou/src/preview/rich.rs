@@ -71,7 +71,32 @@ struct Picture {
 
 type RenderRequest = (u32, u32, usize);
 
-type MailCache = Arc<std::sync::OnceLock<Option<Arc<[u8]>>>>;
+#[derive(Default)]
+struct ImageCache(std::sync::Mutex<Option<Arc<[u8]>>>);
+
+impl ImageCache {
+    // Only snapshot workers wait here. A resize may cancel one while another
+    // is waiting to render the same document at its new size.
+    fn resolve(
+        &self,
+        data: Arc<[u8]>,
+        stopped: &AtomicBool,
+        load: robotou_core::graphics::MailImages,
+    ) -> Option<Arc<[u8]>> {
+        let mut cache = self.0.lock().ok()?;
+        if stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        if cache.is_none() {
+            let enriched = load(&data, stopped);
+            if stopped.load(Ordering::Acquire) {
+                return None;
+            }
+            *cache = Some(enriched.map(Arc::from).unwrap_or(data));
+        }
+        cache.clone()
+    }
+}
 
 struct Snapshot {
     request: RenderRequest,
@@ -80,7 +105,12 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn start(kind: Kind, data: Arc<[u8]>, request: RenderRequest, mail: Option<MailCache>) -> Self {
+    fn start(
+        kind: Kind,
+        data: Arc<[u8]>,
+        request: RenderRequest,
+        images: Option<(Arc<ImageCache>, robotou_core::graphics::MailImages)>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&cancel);
@@ -88,16 +118,14 @@ impl Snapshot {
             if stopped.load(Ordering::Acquire) {
                 return;
             }
-            let data =
-                if let (Some(cache), Some(load)) = (mail, robotou_core::graphics::mail_images()) {
-                    let enriched = cache.get_or_init(|| load(&data, &stopped).map(Arc::from));
-                    if stopped.load(Ordering::Acquire) {
-                        return;
-                    }
-                    enriched.clone().unwrap_or(data)
-                } else {
-                    data
+            let data = if let Some((cache, load)) = images {
+                let Some(enriched) = cache.resolve(data, &stopped, load) else {
+                    return;
                 };
+                enriched
+            } else {
+                data
+            };
             let result = rasterize(kind, data, request, &stopped);
             let _ = tx.send(result);
         });
@@ -138,7 +166,8 @@ pub(super) struct RichPane {
     scroll: u32,
     visible_pixels: u32,
     mail_generation: Option<u64>,
-    mail_images: Option<MailCache>,
+    image_cache: Option<Arc<ImageCache>>,
+    has_https_images: bool,
     hidden_since: Option<Instant>,
 }
 
@@ -171,7 +200,8 @@ impl RichPane {
             scroll: 0,
             visible_pixels: 1,
             mail_generation: None,
-            mail_images: None,
+            image_cache: None,
+            has_https_images: false,
             hidden_since: None,
         }
     }
@@ -196,7 +226,8 @@ impl RichPane {
             scroll: 0,
             visible_pixels: 1,
             mail_generation: None,
-            mail_images: None,
+            image_cache: None,
+            has_https_images: false,
             hidden_since: None,
         };
         if html.len() as u64 > FILE_LIMIT {
@@ -214,7 +245,7 @@ impl RichPane {
         {
             self.invalidate();
             self.mail_generation = None;
-            self.mail_images = None;
+            self.image_cache = None;
             self.data = None;
             self.error = Some(t!("Mail preview locked. Reopen the message."));
             return true;
@@ -283,10 +314,20 @@ impl RichPane {
 
     fn start_render(&mut self, request: RenderRequest) {
         if let Some(data) = &self.data {
-            let cache = self.mail_generation.map(|_| {
-                self.mail_images
-                    .get_or_insert_with(Default::default)
-                    .clone()
+            let loader = if self.mail_generation.is_some() {
+                robotou_core::graphics::mail_images()
+            } else if self.path.is_some() && self.image_cache.is_some() {
+                Some(robotou_web_images::inline as robotou_core::graphics::MailImages)
+            } else {
+                None
+            };
+            let cache = loader.map(|load| {
+                (
+                    self.image_cache
+                        .get_or_insert_with(Default::default)
+                        .clone(),
+                    load,
+                )
             });
             self.snapshot = Some(Snapshot::start(self.kind, data.clone(), request, cache));
         }
@@ -323,12 +364,17 @@ impl RichPane {
             .clamp(0, i64::from(self.max_scroll())) as u32;
     }
 
+    fn can_load_images(&self) -> bool {
+        self.path.is_some() && self.kind == Kind::Html && self.has_https_images
+    }
+
     fn controls(&mut self, area: Rect, buf: &mut Buffer) {
         use unicode_width::UnicodeWidthStr;
         self.buttons.clear();
         let compact = area.width < 58;
         let ready = self.picture.is_some();
         let max_scroll = self.max_scroll();
+        let offer_images = self.can_load_images() && self.image_cache.is_none();
         let mut x = 0;
         let mut add = |label: String, key: Option<KeyCode>, enabled: bool| {
             let len = label.width() as u16;
@@ -362,6 +408,17 @@ impl RichPane {
                     format!(" e {} ", t!("Edit source"))
                 },
                 Some(KeyCode::Char('e')),
+                true,
+            );
+        }
+        if offer_images {
+            add(
+                if compact {
+                    " i HTTPS ".into()
+                } else {
+                    format!(" i {} ", t!("Load HTTPS images"))
+                },
+                Some(KeyCode::Char('i')),
                 true,
             );
         }
@@ -595,6 +652,10 @@ impl Pane for RichPane {
             KeyCode::Enter if self.selected_link.is_some() => {
                 self.follow(self.selected_link.unwrap(), ctx)
             }
+            KeyCode::Char('i') if key.modifiers.is_empty() && self.can_load_images() => {
+                self.image_cache = Some(Default::default());
+                self.invalidate();
+            }
             KeyCode::Char('e') if key.modifiers.is_empty() && self.kind != Kind::Pdf => {
                 let Some(path) = &self.path else {
                     return Handled::No;
@@ -687,6 +748,13 @@ impl Pane for RichPane {
         let loaded = self.load.as_ref().map(Receiver::try_recv);
         match loaded {
             Some(Ok(Ok(data))) => {
+                if self.data.is_some() {
+                    self.invalidate();
+                }
+                self.image_cache = None;
+                self.has_https_images = self.kind == Kind::Html
+                    && data.windows(4).any(|w| w.eq_ignore_ascii_case(b"<img"))
+                    && data.windows(8).any(|w| w.eq_ignore_ascii_case(b"https://"));
                 self.data = Some(Arc::from(data));
                 self.load = None;
                 changed = true;
@@ -1072,6 +1140,51 @@ impl crate::app::App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn https_images_require_an_explicit_action_on_a_file() {
+        let mut pane = RichPane::html(
+            "preview".into(),
+            "<img src='https://example.org/a.png'>".into(),
+        );
+        pane.has_https_images = true;
+        pane.handle_key(KeyCode::Char('i').into(), &mut Ctx::new());
+        assert!(pane.image_cache.is_none());
+        pane.path = Some("page.html".into());
+        assert!(pane.image_cache.is_none());
+        pane.handle_key(KeyCode::Char('i').into(), &mut Ctx::new());
+        assert!(pane.image_cache.is_some());
+    }
+
+    #[test]
+    fn resizing_does_not_cache_an_interrupted_image_load() {
+        let cache = ImageCache::default();
+        let data = Arc::<[u8]>::from(b"page".as_slice());
+        assert!(cache
+            .resolve(data.clone(), &AtomicBool::new(false), |_, stop| {
+                stop.store(true, Ordering::Release);
+                None
+            })
+            .is_none());
+        let loaded = cache.resolve(data, &AtomicBool::new(false), |_, _| {
+            Some(b"images".to_vec())
+        });
+        assert_eq!(loaded.as_deref(), Some(b"images".as_slice()));
+    }
+
+    #[test]
+    fn a_new_document_starts_without_previous_images_or_permission() {
+        let mut pane = RichPane::html("preview".into(), "old".into());
+        pane.path = Some("page.html".into());
+        pane.image_cache = Some(Default::default());
+        let (tx, rx) = mpsc::channel();
+        let next = b"<img src='https://example.org/new.png'>";
+        tx.send(Ok(next.to_vec())).unwrap();
+        pane.load = Some(rx);
+        assert!(pane.tick());
+        assert!(pane.can_load_images() && pane.image_cache.is_none());
+        assert_eq!(pane.data.as_deref(), Some(next.as_slice()));
+    }
+
     #[test]
     fn linked_heading_scrolls_once_when_the_new_file_is_rendered() {
         let mut pane = RichPane::html("sample".into(), "test".into());

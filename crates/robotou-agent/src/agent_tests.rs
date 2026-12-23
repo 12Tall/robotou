@@ -168,7 +168,10 @@ fn send_streams_text_incrementally_then_finishes() {
     let shown = screen(&mut pane, 40, 8);
     assert!(shown.contains("Hel"), "partial text is drawn:\n{shown}");
     gate_tx.send(()).unwrap();
-    wait_idle(&mut pane);
+    let notices = collect_until(&mut pane, "reply", idle);
+    assert!(
+        matches!(notices.as_slice(), [Request::Notify(text)] if text == "Agent replied in chat 1")
+    );
     assert_eq!(replies(&pane), ["Hello"]);
     assert!(matches!(pane.chats()[0].state, ChatState::Idle));
 }
@@ -645,6 +648,30 @@ fn configure_takes_the_default_provider_and_effort_from_config() {
     assert!(pane
         .configure("[providers.mine]\nmodel = \"x\"\n", root)
         .is_err());
+}
+
+#[test]
+fn configured_choices_skip_missing_keys_and_unconfigured_local_servers() {
+    let fake = Fake::new();
+    let mut pane = AgentPane::restore(
+        &serde_json::Value::Null,
+        fake.factory(&["claude", "openrouter", "gemini"]),
+    );
+    let root = std::path::Path::new("/work");
+    pane.configure("", root).unwrap();
+    assert_eq!(pane.palette_values("agent.provider"), ["openai"]);
+    assert_eq!(pane.chats()[0].provider, "openai");
+    assert!(pane.new_chat(Some("claude")).is_err());
+    pane.run_command("agent.provider", &["gemini".into()], &mut Ctx::new());
+    assert_eq!(pane.chats()[0].provider, "openai");
+    pane.configure("[providers.ollama]\nmodel='demo'", root)
+        .unwrap();
+    assert_eq!(pane.palette_values("agent.new_chat"), ["openai", "ollama"]);
+    pane.run_command("agent.cycle_provider", &[], &mut Ctx::new());
+    assert_eq!(pane.chats()[0].provider, "ollama");
+    pane.run_command("agent.cycle_provider", &[], &mut Ctx::new());
+    assert_eq!(pane.chats()[0].provider, "openai");
+    assert!(fake.requests().is_empty());
 }
 
 #[test]
@@ -1323,6 +1350,28 @@ fn agent_log_opens_the_decisions_of_the_chat() {
         text.contains("auto") && text.contains("fn main() {}"),
         "{text}"
     );
+}
+
+#[test]
+fn compare_skips_missing_deferred_credentials_without_abandoning_other_chats() {
+    let fake = Fake::new();
+    fake.push(Reply::text(&["ok"]));
+    let mut pane = AgentPane::with_factory(fake.factory(&["claude", "gemini", "openrouter"]));
+    pane.configure(
+        "[providers.missing]\nkind='openai'\nbase_url='https://example.org'\nmodel='demo'\napi_key_command=['robotou-no-such-test-command']",
+        std::path::Path::new("/work"),
+    ).unwrap();
+    assert_eq!(pane.palette_values("agent.provider"), ["openai"]);
+    let mut ctx = Ctx::new();
+    assert!(pane.run_command("agent.compare", &["hello".into()], &mut ctx));
+    assert_eq!(pane.chats().len(), 2);
+    assert_eq!(pane.active_index(), 1);
+    wait_idle(&mut pane);
+    assert_eq!(fake.requests().len(), 1);
+    assert!(ctx
+        .take_requests()
+        .iter()
+        .any(|request| matches!(request, Request::Notify(m) if m.contains("missing"))));
 }
 
 #[test]

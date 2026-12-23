@@ -187,6 +187,30 @@ impl Entry {
         normalize_tags(arr.iter().filter_map(|v| v.as_str()))
     }
 
+    /// Display overrides belong to encrypted entry metadata, never the group name.
+    pub fn group_badges(&self) -> Vec<(String, String)> {
+        self.code_display_map()
+            .and_then(|mut m| m.remove("robotouGroupBadges"))
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_group_badge(&mut self, group: &str, value: &str) {
+        let key = group.to_lowercase();
+        let mut items = self.group_badges();
+        items.retain(|(name, _)| name != &key);
+        if !value.is_empty() {
+            items.push((key, value.to_string()));
+        }
+        self.update_code_display(|map| {
+            if items.is_empty() {
+                map.remove("robotouGroupBadges");
+            } else {
+                map.insert("robotouGroupBadges".into(), serde_json::json!(items));
+            }
+        });
+    }
+
     /// Sets `codeDisplay.tags` after normalization (trimmed, non-empty, case-insensitively
     /// deduplicated in first-seen order), using canonical `"codeDisplay"` key.
     /// An empty list clears the `tags` field. Unknown `codeDisplay` fields are preserved;
@@ -197,6 +221,11 @@ impl Entry {
         S: AsRef<str>,
     {
         let normalized = normalize_tags(tags);
+        for (name, _) in self.group_badges() {
+            if !normalized.iter().any(|t| t.to_lowercase() == name) {
+                self.set_group_badge(&name, "");
+            }
+        }
         if normalized.is_empty() && self.code_display_map().is_none() {
             return;
         }

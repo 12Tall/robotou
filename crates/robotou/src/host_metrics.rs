@@ -79,11 +79,12 @@ pub enum MetricsSupport {
     #[default]
     Unknown,
     Supported,
+    HostOnly,
     Unsupported,
 }
 
 enum PollOutcome {
-    Sample(Box<TelemetrySnapshot>),
+    Sample(Box<TelemetrySnapshot>, MetricsSupport),
     Unsupported,
     Unavailable,
 }
@@ -432,8 +433,8 @@ impl App {
                     self.metrics.asking = None;
                     if matches_target {
                         match outcome {
-                            PollOutcome::Sample(snap) => {
-                                self.metrics.support = MetricsSupport::Supported;
+                            PollOutcome::Sample(snap, support) => {
+                                self.metrics.support = support;
                                 self.metrics.snapshot = Some(*snap);
                                 dirty = true;
                             }
@@ -488,16 +489,22 @@ impl App {
                 let outcome = if !client.supports_metrics() {
                     PollOutcome::Unsupported
                 } else {
+                    let support = if client.can(robotou_server::proto::CAN_WORKSPACE_METRICS) {
+                        MetricsSupport::Supported
+                    } else {
+                        MetricsSupport::HostOnly
+                    };
                     match client.workspace_metrics(root.to_str()) {
-                        Ok(Some((metrics, rtt))) => {
-                            PollOutcome::Sample(Box::new(TelemetrySnapshot {
+                        Ok(Some((metrics, rtt))) => PollOutcome::Sample(
+                            Box::new(TelemetrySnapshot {
                                 metrics,
                                 rtt: Some(rtt),
                                 remote: true,
                                 target: dest,
                                 collected_at: Instant::now(),
-                            }))
-                        }
+                            }),
+                            support,
+                        ),
                         Ok(None) => PollOutcome::Unsupported,
                         Err(_) => PollOutcome::Unavailable,
                     }
@@ -510,7 +517,8 @@ impl App {
                 .local_link
                 .as_ref()
                 .and_then(|link| link.connected())
-                .filter(|c| c.supports_metrics());
+                // Older local daemons omit CPU temperature. Sample locally instead.
+                .filter(|c| c.can(robotou_server::proto::CAN_WORKSPACE_METRICS));
             let sampler = Arc::clone(&self.metrics.local_sampler);
             let (tx, rx) = channel();
             std::thread::spawn(move || {
@@ -528,13 +536,16 @@ impl App {
                         s.sample()
                     });
                 sampled.workspace_disk = robotou_server::metrics::disk_space(&root);
-                let _ = tx.send(PollOutcome::Sample(Box::new(TelemetrySnapshot {
-                    metrics: sampled,
-                    rtt: None,
-                    remote: false,
-                    target: String::from("local"),
-                    collected_at: Instant::now(),
-                })));
+                let _ = tx.send(PollOutcome::Sample(
+                    Box::new(TelemetrySnapshot {
+                        metrics: sampled,
+                        rtt: None,
+                        remote: false,
+                        target: String::from("local"),
+                        collected_at: Instant::now(),
+                    }),
+                    MetricsSupport::Supported,
+                ));
             });
             self.metrics.asking = Some((target_key, rx));
         }
@@ -549,9 +560,6 @@ impl App {
             return Vec::new();
         }
         let is_remote = self.remote.workspace.is_some();
-        if is_remote && self.metrics.support == MetricsSupport::Unsupported {
-            return Vec::new();
-        }
         let snap = self
             .metrics
             .snapshot
@@ -559,6 +567,22 @@ impl App {
             .filter(|s| s.remote == is_remote);
 
         let mut segments = Vec::new();
+
+        if is_remote && snap.is_none() {
+            for (enabled, text) in [(cfg.temperature, "♨ —°C"), (cfg.disk, "▤ —%")] {
+                if enabled {
+                    segments.push(MetricSegment {
+                        priority: 2,
+                        text: text.into(),
+                        style: base.fg(Color::Gray),
+                        compact: None,
+                    });
+                }
+            }
+            if self.metrics.support == MetricsSupport::Unsupported {
+                return segments;
+            }
+        }
 
         if let Some(snap) = snap {
             let m = &snap.metrics;
@@ -696,6 +720,21 @@ impl App {
         segments
     }
 
+    fn missing_reading(&self, temp: bool) -> &'static str {
+        if self.remote.workspace.is_some()
+            && matches!(
+                self.metrics.support,
+                MetricsSupport::HostOnly | MetricsSupport::Unsupported
+            )
+        {
+            tr("Update robotou-server and reconnect")
+        } else if temp {
+            tr("No readable CPU sensor")
+        } else {
+            tr("Check workspace access or retry")
+        }
+    }
+
     /// Detailed multi-line tooltip for `StatusItem::Metrics`.
     pub(crate) fn metrics_tooltip_lines(&self) -> Vec<String> {
         let is_remote = self.remote.workspace.is_some();
@@ -710,6 +749,7 @@ impl App {
 
         if is_remote && self.metrics.support == MetricsSupport::Unsupported {
             lines.push(tr("Host telemetry unavailable on this server").to_string());
+            lines.push(self.missing_reading(false).into());
         } else if let Some(snap) = snap {
             let m = &snap.metrics;
             if let Some(pct) = m.cpu_percent {
@@ -724,12 +764,24 @@ impl App {
             }
             if let Some(t) = temperature(m) {
                 lines.push(format!("{}: {t}°C", tr("CPU temp")));
+            } else {
+                lines.push(format!(
+                    "{}: {}",
+                    tr("CPU temp"),
+                    self.missing_reading(true)
+                ));
             }
             if let Some((pct, disk)) = disk_usage(m) {
                 lines.push(format!(
                     "{}: {}",
                     tr("Workspace disk"),
                     disk_detail(pct, disk)
+                ));
+            } else {
+                lines.push(format!(
+                    "{}: {}",
+                    tr("Workspace disk"),
+                    self.missing_reading(false)
                 ));
             }
             if let (Some(used), Some(total)) = (m.mem_used_bytes, m.mem_total_bytes) {
@@ -936,6 +988,7 @@ pub(crate) fn card_layout(screen: Rect, app: &App, state: &MetricsCardState) -> 
             format!(" {}", tr("Host telemetry unavailable on this server")),
             label_style,
         )));
+        rows.push(Line::from(format!(" {}", app.missing_reading(false))));
     } else if let Some(snap) = snap {
         let m = &snap.metrics;
         let cpu_val = match m.cpu_percent {
@@ -961,12 +1014,12 @@ pub(crate) fn card_layout(screen: Rect, app: &App, state: &MetricsCardState) -> 
         rows.push(kv("CPU", cpu_val.0, cpu_val.1));
 
         let (temp, style) = temperature(m).map_or_else(
-            || ("—".into(), label_style),
+            || (app.missing_reading(true).into(), label_style),
             |t| (format!("{t}°C"), reading_style(bg, t, 85, 95)),
         );
         rows.push(kv(tr("CPU temp"), temp, style));
         let (disk, style) = disk_usage(m).map_or_else(
-            || ("—".into(), label_style),
+            || (app.missing_reading(false).into(), label_style),
             |(pct, d)| (disk_detail(pct, d), reading_style(bg, pct as i32, 90, 95)),
         );
         rows.push(kv(tr("Workspace disk"), disk, style));

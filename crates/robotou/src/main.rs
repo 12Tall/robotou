@@ -7,6 +7,8 @@ mod agent_remote;
 mod agent_tools;
 mod app;
 mod calendar;
+#[cfg(feature = "desktop")]
+mod capture;
 mod changes;
 mod cmdbar;
 mod completions;

@@ -37,7 +37,7 @@ pub fn regions(area: Rect, hint_row: bool) -> Regions {
         2
     };
     let [tabs, body, hint, status] = RLayout::vertical([
-        Constraint::Length(1),
+        Constraint::Length(if area.height >= 12 { 2 } else { 1 }),
         Constraint::Min(0),
         Constraint::Length(u16::from(hint_row)),
         Constraint::Length(status_height),
@@ -53,19 +53,6 @@ pub fn regions(area: Rect, hint_row: bool) -> Regions {
 
 pub(crate) fn workspace_regions(screen: Rect, app: &App) -> Regions {
     let mut r = regions(screen, app.hint_row());
-    if screen.height >= 12 && robotou_core::graphics::cell_size().is_some() {
-        let count = crate::addons::descriptors()
-            .iter()
-            .filter(|d| show_launcher(d.id.as_str(), crate::addons::is_enabled(d.id.as_str())))
-            .map(|d| d.launchers.len())
-            .sum::<usize>()
-            + 1;
-        if separate_launchers(screen.width, count) {
-            r.tabs.height += 1;
-            r.body.y += 1;
-            r.body.height = r.body.height.saturating_sub(1);
-        }
-    }
     if app.desk.has_bar(screen) {
         r.body.y += 1;
         r.body.height = r.body.height.saturating_sub(1);
@@ -705,10 +692,6 @@ fn launcher_count(
 
 fn show_launcher(id: &str, enabled: bool) -> bool {
     enabled || !matches!(id, "todo" | "calendar" | "memo" | "contacts")
-}
-
-fn separate_launchers(width: u16, count: usize) -> bool {
-    count >= 7 || (count >= 5 && usize::from(width) < 48 + count * 16)
 }
 
 /// Draws the tab bar and returns the rectangle of every tab label and dock toggle.
