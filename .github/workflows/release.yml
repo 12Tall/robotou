@@ -20,6 +20,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - run: python3 -B ci/test_release_packages.py
       - name: Validate release branch or tag
         run: |
           python3 - <<'PYTHON'
@@ -53,26 +54,8 @@ jobs:
         with:
           path: packages
           pattern: desktop-*
-      - name: Verify and assemble all nine downloads
-        run: |
-          set -eu
-          mkdir dist
-          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
-              x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
-              x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-msvc; do
-            dir="packages/desktop-$target"
-            (cd "$dir" && sha256sum --strict -c SHA256SUMS)
-            case "$target" in
-              *windows*) cp "$dir/robotou-$target.zip" dist/ ;;
-              *) cp "$dir/robotou-$target.tar.gz" dist/ ;;
-            esac
-          done
-          cp packages/desktop-x86_64-apple-darwin/Robotou-x86_64.app.zip dist/
-          cp packages/desktop-aarch64-apple-darwin/Robotou-arm64.app.zip dist/
-          cp install.sh install.ps1 dist/
-          cd dist
-          sha256sum -- * > SHA256SUMS
-          sha256sum --strict -c SHA256SUMS
+      - name: Verify and assemble the selected downloads
+        run: python3 ci/release_packages.py assemble
       - uses: actions/upload-artifact@v4
         with:
           name: stable-downloads
@@ -112,6 +95,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          python3 ci/release_packages.py verify
           (cd dist && sha256sum --strict -c SHA256SUMS)
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --target "$GITHUB_SHA" \
             --latest --title "robotou $GITHUB_REF_NAME" \

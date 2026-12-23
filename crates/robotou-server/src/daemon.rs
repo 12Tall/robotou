@@ -1254,7 +1254,7 @@ pub(crate) fn serve_with_kept_idle(
         kept_processes: Mutex::new(HashMap::new()),
         lsp_installs: Mutex::new(HashMap::new()),
         metrics: Mutex::new(crate::metrics::MetricsSampler::new()),
-        drafts: Arc::default(),
+        drafts: Arc::new(crate::collab::Hub::persistent(place.dir())?),
         kept_process_idle,
         clients: AtomicUsize::new(0),
         conns: Mutex::new(HashMap::new()),
@@ -1798,6 +1798,12 @@ fn serve_conn(server: &Arc<Server>, conn: &Arc<Conn>) {
                             "collaborative drafts are unsaved or busy; save them before stopping the server"));
                     }
                     Op::Stop | Op::StopDiscardDrafts => {
+                        if matches!(request.op, Op::StopDiscardDrafts) {
+                            if let Err(err) = server.drafts.discard_and_close() {
+                                let _ = conn.reply(&io_error(request.id, &err));
+                                continue;
+                            }
+                        }
                         let _ = conn.reply(&Reply::ok(request.id, ()));
                         server.shut_down();
                         break;
@@ -1875,6 +1881,17 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
     let rid = request.id;
     match request.op {
         Op::Info => conn.reply(&Reply::ok(rid, crate::host::info())),
+        Op::WorkspaceLayout {
+            root,
+            save,
+            expected,
+        } => {
+            let place = server.place.clone();
+            in_background(conn, rid, move || {
+                crate::workspace_layout::exchange_checked(&place, &root, save, expected)
+            });
+            Ok(())
+        }
         Op::CollabProgress { root, session } => {
             let drafts = server.drafts.clone();
             in_background(conn, rid, move || drafts.progress(&root, &session));

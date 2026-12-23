@@ -869,6 +869,41 @@ impl Client {
         self.typed(Op::Collaborate { request })
     }
 
+    /// Explicitly replace or retrieve the last layout saved for this project.
+    pub fn workspace_layout(
+        &self,
+        root: &str,
+        save: Option<&crate::workspace_layout::Snapshot>,
+    ) -> io::Result<Option<crate::workspace_layout::Snapshot>> {
+        self.workspace_layout_checked(root, save, None)
+    }
+
+    /// With an expected fingerprint, a competing update returns its current
+    /// layout instead of being overwritten. [0; 32] expects no prior layout.
+    pub fn workspace_layout_checked(
+        &self,
+        root: &str,
+        save: Option<&crate::workspace_layout::Snapshot>,
+        expected: Option<[u8; 32]>,
+    ) -> io::Result<Option<crate::workspace_layout::Snapshot>> {
+        if !self.can(crate::proto::CAN_WORKSPACE_LAYOUT) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        if let Some(layout) = save {
+            layout.paths()?;
+        }
+        let snapshot: Option<crate::workspace_layout::Snapshot> =
+            self.typed(Op::WorkspaceLayout {
+                root: root.into(),
+                save: save.cloned(),
+                expected,
+            })?;
+        if let Some(layout) = &snapshot {
+            layout.paths()?;
+        }
+        Ok(snapshot)
+    }
+
     /// Read a collaboration bookmark. Older daemons still support explicit file joins.
     pub fn collab_progress(
         &self,

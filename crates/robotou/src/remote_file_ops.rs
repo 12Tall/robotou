@@ -29,6 +29,7 @@ use crate::replace_files::{process_remote_replace_fetch, ReplaceFetchPlan, Repla
 pub(crate) enum FetchPurpose {
     Open,
     Preview,
+    Layout,
     /// One fetch started by a marked palette open.
     OpenBatch {
         batch: u64,
@@ -1182,10 +1183,13 @@ impl RemoteFileOps {
         let permit = self.reserve(vec![HeldPath::file(rel.clone())], None, RunningKind::Fetch)?;
         let files = Arc::clone(&self.files);
         spawn_finished(permit, move || {
-            let result = if matches!(purpose, FetchPurpose::Review(_) | FetchPurpose::Restore(..)) {
+            let result = if matches!(
+                purpose,
+                FetchPurpose::Review(_) | FetchPurpose::Restore(..) | FetchPurpose::Layout
+            ) {
                 // A failed path check is never evidence that a new file can be created.
                 files
-                    .check_inside(&rel, true)
+                    .check_inside(&rel, !matches!(purpose, FetchPurpose::Layout))
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))
                     .and_then(|()| files.fetch(&rel, limit))
             } else {

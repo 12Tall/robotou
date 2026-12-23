@@ -4,6 +4,15 @@ on:
   push:
     branches: ['ci/desktop-preview-*']
   workflow_dispatch:
+    inputs:
+      targets:
+        description: Comma-separated Rust targets (empty selects the channel defaults)
+        type: string
+        required: false
+      stable:
+        description: Test a stable version without publishing
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       stable:
@@ -21,24 +30,32 @@ env:
   CARGO_PROFILE_RELEASE_LTO: "off"
 
 jobs:
+  selection:
+    name: Select build targets
+    runs-on: ubuntu-latest
+    outputs:
+      native: ${{ steps.plan.outputs.native }}
+      static: ${{ steps.plan.outputs.static }}
+      native_count: ${{ steps.plan.outputs.native_count }}
+      static_count: ${{ steps.plan.outputs.static_count }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          TARGETS: ${{ inputs.targets }}
+        run: python3 ci/release_packages.py matrix >> "$GITHUB_OUTPUT"
+
   native:
+    needs: selection
+    if: needs.selection.outputs.native_count != '0'
     name: Test and package ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - os: macos-15
-            target: aarch64-apple-darwin
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
+      matrix: ${{ fromJSON(needs.selection.outputs.native) }}
     env:
       TARGET: ${{ matrix.target }}
     defaults:
@@ -64,7 +81,7 @@ jobs:
       - name: Test platform integration and workspace controls
         run: |
           cargo test --locked -p robotou-core --lib -- sticky:: staged_bytes_are_verified native_creation_modes_are_private ssh_config::store::routing_tests:: scrollbar::
-          cargo test --locked -p robotou-server --lib -- metrics:: client_metrics_returns_live_host_telemetry_and_rtt older_server_without_metrics pixels:: collab_tests:: stopping_a_kept_process_ends_what_it_started
+          cargo test --locked -p robotou-server --lib -- metrics:: client_metrics_returns_live_host_telemetry_and_rtt older_server_without_metrics pixels:: collab_tests:: collab::recovery:: workspace_layout:: stopping_a_kept_process_ends_what_it_started
           cargo test --locked -p robotou-remote --lib -- route:: address::
           cargo test --locked -p robotou-files --lib
           cargo test --locked -p robotou --bin robotou -- connections:: desktop:: update::tests:: webview:: memo:: preview::rich:: preview::inline:: preview::markdown:: ssh_html_preview host_metrics:: git_dock_drag autostart:: desk::lifecycle:: live:: key_prefix:: collab_accepts
@@ -133,17 +150,14 @@ jobs:
           compression-level: 0
 
   static:
+    needs: selection
+    if: needs.selection.outputs.static_count != '0'
     name: Static terminal and server ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
+      matrix: ${{ fromJSON(needs.selection.outputs.static) }}
     env:
       TARGET: ${{ matrix.target }}
     steps:

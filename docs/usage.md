@@ -997,12 +997,12 @@ that edit. If the file changed, the new view starts at the top. Opening a file, 
 cursor, polling and saving unchanged text leave the bookmark alone. A failed disk save
 can still leave an accepted edit in the shared draft. Check the save indicator.
 
-The host keeps up to 64 project and collaboration bookmarks in memory until restart.
+The host keeps up to 64 project and collaboration bookmarks in memory. After a restart,
+v0.10.2 rebuilds bookmarks from the latest unsaved draft in each collaboration.
 An edit adds a character offset to the existing SSH request. Resuming uses one extra read
 on `collab-progress-v1` hosts. No new accounts, ports or periodic requests are needed.
-Use an explicit relative file on older hosts, after a restart, or if the file was removed.
-Older clients can update the shared file without providing a cursor. Only the collaborative
-draft is shared. Regular workspace tabs, terminals and settings remain local to each device.
+Use an explicit relative file on older hosts, if no bookmark remains, or if the file was removed.
+Older clients can update the shared file without providing a cursor. Regular SSH editor layouts are shared separately. Terminals and settings stay local.
 
 The project host needs a running or startable robotou server supporting `collab-v1`.
 Use a known SSH host with noninteractive login. There is no new listening port, account or
@@ -1025,10 +1025,14 @@ separate from the `--session` workspace and its lock.
 The host daemon shares unsaved text, not the cursor, selection, terminal or keyboard. **Ctrl+S**
 saves the displayed text on the host, from any device. If another edit wins the race, review the
 combined text before pressing Ctrl+S again. **Alt+Q** leaves just this view. A draft marked
-**Not saved** survives client exits in host memory, not a host crash or reboot. Save before
-restarting the host. Ordinary `server stop` refuses unsaved or busy drafts. The explicit
-`server stop --discard-drafts` also ends terminal sessions and permanently discards **all**
-unsaved collaboration drafts on that server; it is not needed to leave an editor.
+**Not saved** can survive client exits and daemon restarts. Starting with host v0.10.2,
+each changed draft is checkpointed as plaintext in the user's private Robotou server directory
+before acknowledgement. The record includes the draft version, base file identity, edit position
+and recent write receipts. Recovery requires that directory to persist. Save before upgrading
+older hosts or restarting a machine with a temporary server directory.
+On recovery, conflicting disk changes block saving. Saving removes the recovery file.
+Ordinary `server stop` refuses unsaved or busy drafts. The explicit
+`server stop --discard-drafts` ends terminal sessions and deletes **all** draft recovery files.
 
 During a polling outage, keep typing in the current view. Offline edits stay in this process's
 memory. Robotou retries reads automatically. **Ctrl+R** requests an earlier retry. It verifies
@@ -1048,7 +1052,7 @@ reconnect and merges compatible edits. Review the result before pressing **Ctrl+
 If the reply was lost, **Checking last write** means you can keep typing while Robotou
 reconnects and checks the outcome. It never resends the uncertain write. A host with
 `collab-receipts-v1` keeps receipts for the last 128 successful tracked writes per document
-in memory. These contain no file contents. Once the host confirms the write, Robotou resumes
+in memory. Unsaved drafts also retain receipts as of their last checkpoint. Receipts contain no file contents. Once the host confirms the write, Robotou resumes
 synchronization and checks for changes made by other devices.
 
 If the receipt is unavailable, the host is too old to confirm the write, edits overlap
@@ -2121,6 +2125,27 @@ Check the host, folder and intended route before confirming. Terminals, forwarde
 running jobs can be interrupted. Cancel to keep the current connection.
 An active transfer or workspace operation may need to finish first.
 
+### Continue an SSH editor layout on another device
+
+1. Open a regular SSH workspace and a synced text file. Pause for a few seconds to let the layout save.
+   To save immediately or override a previous layout, choose **File → Save editor layout on host**.
+   Review the relative file names. Confirm to replace this account's previous layout for the project, or press Esc to cancel.
+2. On the second device, open the same project with the same SSH account.
+   Choose **File → Restore editor layout from host**. Both actions are also in the actions palette.
+
+The host stores one layout per canonical project directory in its private Robotou server directory.
+It includes remote text tabs, their order, cursor and scroll positions,
+the active editor and split directions and proportions. A layout is limited to 32 files, eight split levels and 64 KiB.
+It survives a server restart. The host must support `workspace-layout-v1`. Update it with `remote server install` if needed.
+
+Restoring reads the current versions of these files. Missing, already open and unsent files are skipped.
+If your editor already has files, the restored panes open beside them. Cursor positions adapt to shorter files.
+Save your edits separately. The layout excludes text, local paths, previews, terminals, credentials and unsaved drafts.
+The active workspace checks the host on open. It samples locally every two seconds and sends only
+a changed nonempty layout after two matching samples. Another device's different layout pauses automatic writes.
+Use the File menu to restore the saved layout or explicitly replace it. Set `ROBOTOU_NO_AUTO_LAYOUT=1`
+before launching to disable automatic reads and writes. Manual commands remain available.
+
 ### Remote workspace commands
 
 | Action | Command |
@@ -2131,6 +2156,8 @@ An active transfer or workspace operation may need to finish first.
 | Back to the local project (the connection stays) | `remote close` |
 | A terminal on the host, in the workspace's root | `remote terminal` |
 | Run a build or test on the host | `term run <command>` (in a remote workspace) |
+| Save editor tabs and splits on the host | `remote layout-save` |
+| Restore editor tabs and splits from the host | `remote layout-restore` |
 | Send files whose save did not reach the host | `remote push` |
 | After a conflict: replace the host's file with yours | `remote overwrite` |
 | After a conflict: take the host's file instead of yours | `remote revert` |

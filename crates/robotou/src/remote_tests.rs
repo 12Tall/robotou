@@ -15706,3 +15706,6 @@ fn desktop_paste_uploads_to_host_and_text_checks_destination_on_confirmation() {
     );
     assert!(tree.join("a").exists() && note.exists());
 }
+
+#[cfg(unix)]
+mod remote_layout;

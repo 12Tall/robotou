@@ -430,6 +430,35 @@ impl EditorPane {
         true
     }
 
+    /// Do not discard deferred files whose server was unavailable at startup.
+    pub fn empty_for_layout(&self) -> bool {
+        self.buffers.is_empty() && self.unopened.is_empty() && !self.embedded
+    }
+
+    /// Reopen freshly fetched remote copies without making them local session files.
+    pub fn restore_remote_position(
+        &mut self,
+        path: &Path,
+        cursor: (usize, usize),
+        scroll: (usize, usize),
+    ) -> bool {
+        if self.try_open(path).is_err() {
+            return false;
+        }
+        let b = &mut self.buffers[self.active];
+        b.remote_copy = true;
+        b.cursor = b.clamp(cursor);
+        b.scroll = (
+            scroll.0.min(b.line_count() - 1),
+            scroll.1.min(b.line_len(b.cursor.0)),
+        );
+        true
+    }
+
+    pub fn select_restored_file(&mut self, index: usize) {
+        self.active = index.min(self.buffers.len().saturating_sub(1));
+    }
+
     /// Rebuilds the open files from a saved state. Files that no longer exist are skipped.
     pub fn from_state(state: &Value) -> Self {
         let mut pane = EditorPane::new();

@@ -29,6 +29,7 @@ pub mod shell_launch;
 pub mod stdio;
 pub mod terminal_completion;
 pub mod window;
+pub mod workspace_layout;
 
 pub use client::{
     AttachOptions, Attached, Channel, ChannelEvent, Client, Incoming, KeptProcess, Process, Ran,

@@ -62,6 +62,7 @@ mod remote;
 mod remote_dirs;
 mod remote_file_ops;
 mod remote_files;
+mod remote_layout;
 mod remote_server;
 mod replace_files;
 #[cfg(any(target_os = "linux", windows))]

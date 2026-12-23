@@ -167,6 +167,10 @@ pub enum Then {
     /// Quit with an extra option to leave resumable terminals running.
     Quit,
     ExitDesk(crate::desk::ExitPlan),
+    SaveRemoteLayout {
+        generation: u64,
+        snapshot: Box<robotou_server::workspace_layout::Snapshot>,
+    },
     /// Choose a source for unsaved files without submitting the chat.
     AgentFiles(Box<crate::agent::DraftBatch>),
     /// Open another workspace.
@@ -615,6 +619,16 @@ impl App {
         }
         match state.then {
             Then::ExitDesk(plan) => self.desk.confirmed_exit = Some(plan),
+            Then::SaveRemoteLayout {
+                generation,
+                snapshot,
+            } => {
+                if generation != self.workspace_generation {
+                    self.alert(tr("Workspace changed. Save the layout again."));
+                } else if let Err(e) = self.share_layout(Some(*snapshot)) {
+                    self.alert(e.to_string());
+                }
+            }
             Then::Quit if choice == Choice::Keep => {
                 self.run_command("app.detach", vec![CONFIRMED.to_string()]);
             }

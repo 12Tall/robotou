@@ -2239,8 +2239,12 @@ impl App {
                         Purpose::OpenBatch { batch, index } => Some((*batch, *index)),
                         _ => None,
                     };
+                    let restoring = matches!(purpose, Purpose::Layout);
                     let opened = matches!(purpose, Purpose::Open);
                     let success = self.fetch_done(&path, purpose, generation, result);
+                    if restoring {
+                        self.layout_file_ready(&path, success);
+                    }
                     if let Some((batch, index)) = batch {
                         self.remote_file_batch_finished(batch, index, success);
                     }
@@ -2436,6 +2440,11 @@ impl App {
             .as_ref()
             .and_then(|ws| ws.file_ops.pending_generation(path))
             .is_some_and(|saved| saved > generation);
+        if matches!(purpose, Purpose::Layout)
+            && (saved_after_start || !self.layout_path_available(path))
+        {
+            return false;
+        }
         if let Purpose::Restore(chat_id, change) = purpose {
             self.finish_remote_restore(chat_id, change, path, result, saved_after_start);
             return false;
@@ -2531,7 +2540,7 @@ impl App {
                 self.view_remote_copy(path, purpose == Purpose::Preview);
                 true
             }
-            Purpose::OpenBatch { .. } => true,
+            Purpose::Layout | Purpose::OpenBatch { .. } => true,
             Purpose::Database => {
                 if let Some(ws) = self.remote.workspace.as_mut() {
                     ws.file_ops.record_database(path.to_path_buf());

@@ -1,4 +1,5 @@
-//! In-memory collaborative drafts for scoped host text files.
+//! Collaborative drafts with per-user recovery for scoped host text files.
+mod recovery;
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -62,6 +63,7 @@ pub enum Tracking {
 }
 
 // Retain the original acknowledgement, never another copy of the text.
+#[derive(Clone, Serialize, Deserialize)]
 struct Receipt {
     id: [u8; 16],
     device: String,
@@ -81,7 +83,7 @@ pub struct Snapshot {
     pub labels: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct Key {
     root: String,
     session: String,
@@ -92,7 +94,9 @@ struct Document {
     state: Mutex<DocumentState>,
 }
 
+#[derive(Clone)]
 struct DocumentState {
+    recovered: bool,
     generation: [u8; 16],
     epoch: u64,
     text: String,
@@ -106,12 +110,28 @@ struct DocumentState {
 
 #[derive(Default)]
 pub(crate) struct Hub {
+    directory: Option<std::path::PathBuf>,
     documents: Mutex<HashMap<Key, Arc<Document>>>,
     dirty_documents: AtomicUsize,
     // One per project/session, newest first. Independent of clean draft eviction.
     progress: Mutex<VecDeque<(String, String, Progress)>>,
     // A stop (including an automatic upgrade) must not race an accepted edit.
     closed: std::sync::RwLock<bool>,
+}
+
+impl DocumentState {
+    fn record(&mut self, id: [u8; 16], device: String, base_epoch: u64) {
+        if self.receipts.len() == MAX_RECEIPTS {
+            self.receipts.pop_front();
+        }
+        self.receipts.push_back(Receipt {
+            id,
+            device,
+            base_epoch,
+            epoch: self.epoch,
+            dirty: self.dirty,
+        });
+    }
 }
 
 impl Hub {
@@ -160,6 +180,7 @@ impl Hub {
                 if req.known.is_some() {
                     return Err(invalid("unknown collaboration generation"));
                 }
+                self.check_unloaded(&key)?;
                 let document = Arc::new(Document {
                     state: Mutex::new(load_document(&key, None)?),
                 });
@@ -170,6 +191,20 @@ impl Hub {
         let mut state = lock(&document.state);
         let now = Instant::now();
 
+        if state.recovered {
+            // Recheck on first access, never follow stored paths at server startup.
+            match scoped_files::read(&key.root, &key.path, MAX_TEXT as u64) {
+                Ok((bytes, base)) if bytes == state.text.as_bytes() => {
+                    // The project save reached disk just before the daemon stopped.
+                    self.forget(&key)?;
+                    state.base = base;
+                    self.mark_clean(&mut state);
+                }
+                Ok((_, base)) if base == state.base => {}
+                _ => state.conflicted = true,
+            }
+            state.recovered = false;
+        }
         if req.known.is_none() {
             if !state.dirty {
                 refresh_clean_document(&key, &mut state)?;
@@ -179,6 +214,7 @@ impl Hub {
                 if let Ok((bytes, base)) = scoped_files::read(&key.root, &key.path, MAX_TEXT as u64)
                 {
                     if bytes == state.text.as_bytes() {
+                        self.forget(&key)?;
                         state.base = base;
                         self.mark_clean(&mut state);
                     }
@@ -219,15 +255,26 @@ impl Hub {
             return Ok(snapshot(&state, Some(state.text.clone()), false));
         }
 
+        let mut recorded = false;
         if let Some(edit) = req.edit {
             if edit != state.text {
                 let epoch = state
                     .epoch
                     .checked_add(1)
                     .ok_or_else(|| invalid("the collaboration epoch is exhausted"))?;
-                state.text = edit;
-                state.epoch = epoch;
+                let mut next = state.clone();
+                next.text = edit;
+                next.epoch = epoch;
+                next.dirty = true;
+                if !req.save {
+                    if let Some(Tracking::Apply(id)) = tracking {
+                        next.record(id, req.device.clone(), known.epoch);
+                        recorded = true;
+                    }
+                }
+                self.checkpoint(&key, &next, req.cursor)?;
                 self.mark_dirty(&mut state);
+                *state = next;
                 // Serialize progress with the actual edit, never with a later read,
                 // stale writer, receipt lookup or explicit save of unchanged text.
                 let mut recent = lock(&self.progress);
@@ -255,6 +302,7 @@ impl Hub {
             match upload.commit() {
                 Ok(version) => {
                     state.base = version;
+                    self.forget(&key)?;
                     self.mark_clean(&mut state);
                 }
                 Err(NotWritten::Conflict(_)) => {
@@ -265,18 +313,8 @@ impl Hub {
                 Err(NotWritten::Failed(error)) => return Err(error),
             }
         }
-        if let Some(Tracking::Apply(id)) = tracking {
-            let receipt = Receipt {
-                id,
-                device: req.device,
-                base_epoch: known.epoch,
-                epoch: state.epoch,
-                dirty: state.dirty,
-            };
-            if state.receipts.len() == MAX_RECEIPTS {
-                state.receipts.pop_front();
-            }
-            state.receipts.push_back(receipt);
+        if let Some(Tracking::Apply(id)) = tracking.filter(|_| !recorded) {
+            state.record(id, req.device, known.epoch);
         }
         Ok(snapshot(&state, None, false))
     }
@@ -467,6 +505,7 @@ fn load_document(key: &Key, previous_generation: Option<[u8; 16]>) -> io::Result
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "the scoped file is not UTF-8"))?;
     validate_text(&text)?;
     Ok(DocumentState {
+        recovered: false,
         generation: random_generation(previous_generation)?,
         epoch: 0,
         text,
@@ -568,6 +607,7 @@ mod tests {
 
     fn state() -> DocumentState {
         DocumentState {
+            recovered: false,
             generation: [0; 16],
             epoch: 0,
             text: String::new(),

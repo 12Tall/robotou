@@ -3180,6 +3180,8 @@ impl App {
                     | "file.open_prompt"
                     | "menu.main"
                     | "panel.hide_terminal"
+                    | "remote.layout_save"
+                    | "remote.layout_restore"
                     | "remote.push"
                     | "remote.overwrite"
                     | "remote.revert"
@@ -3764,6 +3766,8 @@ impl App {
             "remote.close" => self.remote_close(),
             "remote.terminal" => self.remote_terminal(),
             "remote.terminal_new" => self.remote_terminal_new(args.first().map(String::as_str)),
+            "remote.layout_save" => self.ask_layout_save()?,
+            "remote.layout_restore" => self.share_layout(None)?,
             "remote.push" => self.remote_push(),
             "remote.overwrite" => self.remote_overwrite(),
             "remote.revert" => self.remote_revert(),
@@ -5141,6 +5145,13 @@ fn build_registry() -> CommandRegistry {
             "Remote: a terminal on the host (kept by its server)",
         )
         .slash("remote terminal"),
+        CommandSpec::new("remote.layout_save", "Remote: save editor layout on host")
+            .slash("remote layout-save"),
+        CommandSpec::new(
+            "remote.layout_restore",
+            "Remote: restore editor layout from host",
+        )
+        .slash("remote layout-restore"),
         CommandSpec::new("remote.push", "Remote: send unsent files to the host")
             .slash("remote push"),
         CommandSpec::new(

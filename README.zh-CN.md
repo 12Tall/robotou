@@ -4,7 +4,7 @@
 
 # robotou
 
-> **Linux、Windows 与 macOS** · [下载 v0.10.1 和查看升级说明](https://github.com/12Tall/robotou/releases/tag/v0.10.1)
+> **Linux、Windows 与 macOS** · [下载 v0.10.2 和查看升级说明](https://github.com/12Tall/robotou/releases/tag/v0.10.2)
 
 [English](README.md) | 简体中文
 
@@ -119,8 +119,14 @@ Windows 使用当前用户的 DPAPI 加密密钥文件。异常退出后用
 额外设置 `ROBOTOU_REMOTE_DRAFTS=1` 可备份远程文件的未保存编辑，恢复副本只保存到本地，不会上传。
 用 `robotou session list --json` 查看已分配的 `session_id`。详见[工作区说明](docs/usage.md#workspaces)。
 
+普通 SSH 工作区会自动保存文件标签、光标和拆分布局。设置 `ROBOTOU_NO_AUTO_LAYOUT=1` 可改为手动保存。
+另一台设备用相同账号打开同一项目，选择「文件 → 从主机恢复编辑器布局」。也可使用
+`remote layout-save` 和 `remote layout-restore`。只同步布局，文件内容需另行保存。
+每个项目保留一份布局，旧主机端需先运行 `remote server install` 更新。
+
 两台设备可用同一 SSH 账号运行 `robotou collab work dev@box:/srv/project notes.txt`，共同编辑主机上的已有文件。
 换设备后可用 `robotou collab work dev@box:/srv/project --resume` 接续主机最近接受的编辑，版本一致时恢复编辑位置。
+v0.10.2 起，主机在用户私有目录保存未保存协作草稿的明文恢复文件。保存或明确丢弃草稿后会删除恢复文件。
 各自的光标和文件视图独立。断线时输入暂存在本端内存中。重连后，一端增删整行、另一端修改保留段落的编辑可以自动合并。
 核对内容后按 **Ctrl+S** 保存。若同一行被一端删除、另一端修改，先按 **Alt+Q** 复制本端草稿，在外部确认副本后再退出。
 
@@ -431,7 +437,7 @@ Windows PowerShell
 ## 发布
 
 [最新正式版](https://github.com/12Tall/robotou/releases/latest) 提供 Linux（x86_64、ARM64）、Windows x64、
-macOS（Intel、Apple Silicon）及 Linux 静态终端和服务端。例如：
+macOS（Intel）及 Linux 静态终端和服务端。例如：
 
 ```sh
 curl -L https://github.com/12Tall/robotou/releases/latest/download/robotou-x86_64-unknown-linux-gnu.tar.gz | tar xz

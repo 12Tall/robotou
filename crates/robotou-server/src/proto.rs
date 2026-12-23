@@ -62,6 +62,7 @@ pub const CAN_COLLAB_RECEIPTS: &str = "collab-receipts-v1";
 
 /// Query the last accepted edit without joining or mutating a draft.
 pub const CAN_COLLAB_PROGRESS: &str = "collab-progress-v1";
+pub const CAN_WORKSPACE_LAYOUT: &str = "workspace-layout-v1";
 
 /// Optional: Attach can negotiate shell integration and a local launch environment.
 pub const CAN_SHELL_INTEGRATION: &str = "shell-integration-v1";
@@ -98,6 +99,7 @@ pub const CAN: &[&str] = &[
     CAN_COLLAB,
     CAN_COLLAB_RECEIPTS,
     CAN_COLLAB_PROGRESS,
+    CAN_WORKSPACE_LAYOUT,
 ];
 
 /// A whole environment, for a program to run as if the client had started it. It can hold keys:
@@ -474,6 +476,12 @@ pub enum Op {
     Collaborate { request: crate::collab::Request },
     /// Look up the last edit for one project and collaboration.
     CollabProgress { root: String, session: String },
+    WorkspaceLayout {
+        root: String,
+        save: Option<crate::workspace_layout::Snapshot>,
+        #[serde(default)]
+        expected: Option<[u8; 32]>,
+    },
     CollaborateTracked {
         request: crate::collab::Request,
         tracking: crate::collab::Tracking,

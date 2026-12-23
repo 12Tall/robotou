@@ -4,7 +4,7 @@
 
 # robotou
 
-> **Linux, Windows and macOS** · [Download v0.10.1 and read the upgrade notes](https://github.com/12Tall/robotou/releases/tag/v0.10.1)
+> **Linux, Windows and macOS** · [Download v0.10.2 and read the upgrade notes](https://github.com/12Tall/robotou/releases/tag/v0.10.2)
 
 English | [简体中文](README.zh-CN.md)
 
@@ -124,8 +124,13 @@ name create independent sessions. Also set `ROBOTOU_REMOTE_DRAFTS=1` to include
 unsaved remote file edits. Recovered copies save locally only, never to the host.
 See [Workspaces](docs/usage.md#workspaces) for behavior and limits.
 
+[SSH editor layouts](docs/usage.md#continue-an-ssh-editor-layout-on-another-device) save automatically on updated hosts.
+Open the same project with the same SSH account and choose **File → Restore editor layout from host**.
+Tabs, splits and positions travel together. Save file contents separately. Set `ROBOTOU_NO_AUTO_LAYOUT=1` for manual sharing.
+
 Use `robotou collab work dev@box:/srv/project notes.txt` to edit a shared host draft.
 On another device, run `robotou collab work dev@box:/srv/project --resume` to continue the last edit.
+From v0.10.2, the host keeps private plaintext recovery files for unsaved collaborative drafts until saved or discarded.
 
 Git features require `git` on PATH. Agent network providers require their configured credentials.
 Robotou [detects languages](docs/usage.md#language-servers) from the project and open files.
@@ -323,7 +328,7 @@ See [offline uninstall and cleanup details](docs/install.md#uninstall).
 ## Releases
 
 The [latest stable release](https://github.com/12Tall/robotou/releases/latest) includes Linux
-(x86_64 and ARM64), Windows x64, macOS (Intel and Apple Silicon), and static Linux builds for servers.
+(x86_64 and ARM64), Windows x64, macOS (Intel), and static Linux builds for servers.
 For example:
 
 ```sh

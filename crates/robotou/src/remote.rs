@@ -131,6 +131,8 @@ pub struct RemoteWorkspace {
     local_panes: Vec<(robotou_core::PaneId, Box<dyn Pane>)>,
     /// The local copies of the workspace's files and where each stands with the host.
     pub copies: Copies,
+    pub(crate) auto_layout: Option<crate::remote_layout::Auto>,
+    pub(crate) layout_job: Option<crate::remote_layout::Job>,
 }
 
 impl RemoteWorkspace {
@@ -1364,6 +1366,8 @@ impl App {
             windows,
             file_ops,
             local_panes: previous,
+            auto_layout: crate::remote_layout::Auto::new(),
+            layout_job: None,
             copies,
         });
         self.session_reopen = None;
@@ -2112,6 +2116,8 @@ impl App {
         }
         dirty |= self.poll_opening_workspace();
         dirty |= self.poll_remote_files();
+        dirty |= self.poll_remote_layout();
+        dirty |= self.poll_auto_layout();
         let saves_reported =
             self.remote.workspace.as_ref().is_some_and(|workspace| {
                 workspace.retry_unsent && workspace.file_ops.busy().1 == 0
@@ -2205,6 +2211,8 @@ mod tests {
             file_ops: RemoteFileOps::new(Arc::new(NoFiles), cache.clone()),
             local_panes: Vec::new(),
             copies: Copies::load(&cache).0,
+            auto_layout: None,
+            layout_job: None,
         }
     }
 

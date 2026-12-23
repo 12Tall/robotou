@@ -61,6 +61,12 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 list.push(("USB mapping: inspect local devices", "remote.usb", Always));
             }
             if app.remote.workspace.is_some() {
+                list.push(("Save editor layout on host", "remote.layout_save", Always));
+                list.push((
+                    "Restore editor layout from host",
+                    "remote.layout_restore",
+                    Always,
+                ));
                 list.push(("Terminal on the host", "remote.terminal", Always));
                 list.push(("Close remote workspace", "remote.close", Always));
             }
@@ -257,6 +263,8 @@ pub fn chrome(app: &App) -> Vec<&'static str> {
     }
     out.extend([
         "Ports: forward one here…",
+        "Save editor layout on host",
+        "Restore editor layout from host",
         "Terminal on the host",
         "Close remote workspace",
         "not here: focus an editor",
