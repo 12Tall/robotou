@@ -116,7 +116,7 @@ const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--v
        robotou --resident [<folder>] [--session <name>] [--fresh]   (Linux/Windows)
        robotou --resume | --resident-status                       (Linux/Windows)
        robotou --outlook-client | --outlook-sync | --outlook-diagnose
-       robotou update [--check] [--force] [--from <archive>]
+       robotou update [--check] [--force] [--preview | --from <archive>]
        robotou collab <name> <folder|user@host:/folder> <relative-file> [--device <label>]
        robotou session list [--json]
        robotou session rename <old> <new>
@@ -138,6 +138,7 @@ const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--v
   --outlook-diagnose inspect skipped Outlook events (read-only)
   update            install the latest stable release over this one
     --check         only say whether there is a newer one
+    --preview       use the latest compatible preview for this command only
     --force         install it even over a local build, or the same build
     --from <archive>  install a release archive copied here (no internet); checked
                     against the SHA256SUMS beside it when there is one
@@ -269,6 +270,7 @@ enum Parsed {
     Update {
         check: bool,
         force: bool,
+        preview: bool,
         /// A release archive copied here, installed without internet.
         from: Option<std::path::PathBuf>,
     },
@@ -401,16 +403,22 @@ fn parse_grammar<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, Stri
     }
     if iter.peek().is_some_and(|a| a == "update") {
         iter.next();
-        let (mut check, mut force, mut from) = (false, false, None);
+        let (mut check, mut force, mut preview, mut from) = (false, false, false, None);
         while let Some(arg) = iter.next() {
             match arg.as_str() {
                 "--check" if !check => check = true,
                 "--force" if !force => force = true,
+                "--preview" if !preview => preview = true,
                 "--from" if from.is_none() => match iter.next() {
+                    Some(path) if path == "--preview" => {
+                        return Err(t!("--preview cannot be combined with --from"))
+                    }
                     Some(path) => from = Some(std::path::PathBuf::from(path)),
                     None => return Err(format!("{}\n{USAGE}", t!("--from needs an archive"))),
                 },
-                "-h" | "--help" if !check && !force && from.is_none() && iter.peek().is_none() => {
+                "-h" | "--help"
+                    if !check && !force && !preview && from.is_none() && iter.peek().is_none() =>
+                {
                     return Ok(Parsed::Help);
                 }
                 other => {
@@ -421,7 +429,15 @@ fn parse_grammar<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, Stri
                 }
             }
         }
-        return Ok(Parsed::Update { check, force, from });
+        if preview && from.is_some() {
+            return Err(t!("--preview cannot be combined with --from"));
+        }
+        return Ok(Parsed::Update {
+            check,
+            force,
+            preview,
+            from,
+        });
     }
     #[cfg(any(target_os = "linux", windows))]
     let resident = match iter.peek().map(String::as_str) {
@@ -739,9 +755,10 @@ fn main() -> Result<()> {
         Ok(Parsed::Update {
             check,
             force,
+            preview,
             from: None,
         }) => {
-            return update::run(check, force, &mut |line| println!("{line}"));
+            return update::run(check, force, preview, &mut |line| println!("{line}"));
         }
         Ok(Parsed::Completions(args)) => {
             if let Err(message) = completions::command(&args) {
@@ -1180,6 +1197,7 @@ mod main_tests {
         assert_eq!(
             args(&["update"]),
             Ok(Parsed::Update {
+                preview: false,
                 check: false,
                 force: false,
                 from: None
@@ -1188,6 +1206,7 @@ mod main_tests {
         assert_eq!(
             args(&["update", "--check", "--force"]),
             Ok(Parsed::Update {
+                preview: false,
                 check: true,
                 force: true,
                 from: None
@@ -1201,12 +1220,30 @@ mod main_tests {
                 "robotou-x86_64-unknown-linux-gnu.tar.gz"
             ]),
             Ok(Parsed::Update {
+                preview: false,
                 check: false,
                 force: false,
                 from: Some("robotou-x86_64-unknown-linux-gnu.tar.gz".into())
             })
         );
         assert!(args(&["update", "--from"]).is_err());
+        assert_eq!(
+            args(&["update", "--force", "--preview", "--check"]),
+            Ok(Parsed::Update {
+                preview: true,
+                check: true,
+                force: true,
+                from: None
+            })
+        );
+        for invalid in [
+            &["update", "--preview", "--preview"][..],
+            &["update", "--from", "archive", "--preview"],
+            &["update", "--preview", "--from", "archive"],
+            &["update", "--from", "--preview"],
+        ] {
+            assert!(args(invalid).is_err(), "{invalid:?}");
+        }
     }
 
     #[test]

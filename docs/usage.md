@@ -571,6 +571,23 @@ in that pane, and a dimmed one does not apply now:
 Some terminals cannot tell Ctrl+Shift+letter from Ctrl+letter; Alt+N and Alt+A open the palette
 there. For push, open the palette, type `git push`, then press Enter.
 
+### Preview updates
+
+Run `robotou update --preview --check` to see the compatible preview and your current version.
+Run `robotou update --preview` to install a newer preview, then restart robotou.
+These commands are available starting with `0.10.0-linux.2`.
+On `linux.1`, download the matching archive and `SHA256SUMS` together and first run
+`robotou update --from <archive>`. Use either `--from` or `--preview` in one command.
+
+The preview check matches the platform, including glibc or musl on Linux, and selects the
+highest prerelease version from up to 200 recent GitHub releases. It skips drafts and stable
+builds. If there is no matching preview it stops. Downloads use the same SHA-256 and startup
+checks as stable updates. `--preview --force` also permits reinstalling or downgrading, or
+replacing a local build. `--check` never installs, even with `--force`.
+
+The flag applies to one command. It leaves startup checks, the Help menu and SSH server
+installation unchanged. To return to stable from a preview, run `robotou update --force`.
+
 ### Shell completion
 
 Run `robotou completions install` to install completion for the shell named by `$SHELL` (PowerShell

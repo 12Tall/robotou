@@ -10,7 +10,7 @@ binary=${ROBOTOU_TEST_EXE:-"$root/target/debug/robotou"}
 sh "$root/ci/package-linux.sh" x86_64-unknown-linux-gnu "$binary" "$work/copy"
 (cd "$work/copy" && sha256sum "$name.tar.gz" >SHA256SUMS)
 run() {
-    env -i PATH=/usr/bin:/bin HOME="$work/home" ROBOTOU_INSTALL_DIR="$1" ROBOTOU_NO_MODIFY_PATH=1 \
+    env -i PATH=/usr/bin:/bin TMPDIR="$work" HOME="$work/home" ROBOTOU_INSTALL_DIR="$1" ROBOTOU_NO_MODIFY_PATH=1 \
         XDG_DATA_HOME="$work/data home" ROBOTOU_NO_DESKTOP="${2:-0}" \
         sh "$root/install.sh" "$work/copy/$name.tar.gz"
 }
@@ -18,6 +18,7 @@ mkdir -p "$work/home"
 run "$work/good" | tee "$work/good.log"
 grep -q "checked $name.tar.gz against" "$work/good.log"
 "$work/good/robotou" --version
+"$work/good/robotou" update --help | grep -q -- '--preview'
 entry="$work/data home/applications/robotou.desktop"
 icon="$work/data home/icons/hicolor/256x256/apps/robotou.png"
 cmp "$icon" "$root/assets/icon/robotou.png"
@@ -68,7 +69,7 @@ case "$*" in
 esac
 EOF
 chmod +x "$work/bin/curl"
-env -i PATH="$work/bin:/usr/bin:/bin" HOME="$work/home" ROBOTOU_INSTALL_DIR="$work/stable" \
+env -i PATH="$work/bin:/usr/bin:/bin" TMPDIR="$work" HOME="$work/home" ROBOTOU_INSTALL_DIR="$work/stable" \
     ROBOTOU_NO_MODIFY_PATH=1 FIXTURE="$work/copy/$name.tar.gz" sh "$root/install.sh"
 "$work/stable/robotou" --version
 test -f "$work/home/.local/share/applications/robotou.desktop"
@@ -87,7 +88,7 @@ check_asset() {
     home="$work/$1-$2-$3"
     mkdir -p "$home"
     sh "$root/ci/package-linux.sh" "$target" /usr/bin/true "$work/copy"
-    env -i PATH="$work/bin:/usr/bin:/bin" HOME="$home" ARCH="$1" LIBC="$2" \
+    env -i PATH="$work/bin:/usr/bin:/bin" TMPDIR="$work" HOME="$home" ARCH="$1" LIBC="$2" \
         ROBOTOU_NO_MODIFY_PATH=1 FIXTURE="$work/copy/robotou-$target.tar.gz" \
         sh "$root/install.sh" >"$home/log"
     test -x "$home/.local/bin/robotou"

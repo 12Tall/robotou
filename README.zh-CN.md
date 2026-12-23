@@ -4,7 +4,7 @@
 
 # robotou
 
-> **Linux 预览版 0.10.0-linux.1** · [下载并使用独立配置试用](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.1)。本桌面分支从 v0.4.1 分出，下方在线安装命令指向稳定版。
+> **Linux 预览版 0.10.0-linux.2** · [下载并使用独立配置试用](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.2)。本桌面分支从 v0.4.1 分出，下方在线安装命令指向稳定版。
 
 [English](README.md) | 简体中文
 
@@ -371,13 +371,20 @@ irm https://raw.githubusercontent.com/12Tall/robotou/main/install.ps1 | iex
 `robotou update` 在其所在文件夹不在 PATH 中时，也会用同样的方式把它加入。之后：
 
 ```sh
-robotou update           # 用最新构建覆盖当前版本（下次启动时生效）
+robotou update           # 默认使用稳定版
 robotou update --check   # 只告知是否有更新的版本
+robotou update --preview --check  # 只检查适合当前平台的预览版
+robotou update --preview          # 安装更新的预览版，下次启动生效
 robotou completions install bash  # 为指定 shell 安装补全
 robotou --version        # robotou 0.1.0 (7248187)：构建所用的提交
 ```
 
-已安装的 robotou 每天启动时也会检查一次是否有更新的构建，并在状态栏提示；在 `config.toml` 中设置
+**Linux 预览版**从 `0.10.0-linux.2` 起支持 `--preview`。使用 `linux.1` 时，先[下载对应压缩包和 SHA256SUMS](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.2)，
+放在同一目录，运行一次 `robotou update --from <压缩包路径>`。
+预览参数只对本次命令生效，更新会保留当前 CPU 架构和 libc 类型。
+用 `robotou update --preview --force` 重装预览版或替换本地构建，用 `robotou update --force` 切回稳定版。
+
+稳定版每天启动时会检查一次是否有更新的构建，并在状态栏提示。在 `config.toml` 中设置
 `[update] auto = true` 会同时安装它，`check = false` 则不再检查。自己构建的版本（`cargo build`）
 从不检查，`robotou update` 只有加上 `--force` 才会替换它。
 
@@ -391,4 +398,5 @@ curl -L https://github.com/12Tall/robotou/releases/latest/download/robotou-x86_6
 ./robotou-x86_64-unknown-linux-gnu/robotou
 ```
 
-仅推送与工作区版本一致的版本标签（如 `v0.1.0`）才会发布。推送到 `main` 只运行 CI，不自动发布。
+仅推送与工作区版本一致的稳定版标签（如 `v0.1.0`）才会自动发布。推送到 `main` 只运行 CI。
+手动发布预览版时，构建阶段设置 `ROBOTOU_PREVIEW=1`，并保持 `ROBOTOU_COMMIT` 未设置。

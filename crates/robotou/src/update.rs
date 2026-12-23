@@ -1,4 +1,4 @@
-//! `robotou update`: replaces this binary with the latest stable release for this
+//! `robotou update`: replaces this binary with the latest stable release (or an explicit preview) for this
 //! platform. The download is checked against
 //! the SHA-256 digest GitHub lists for it, and the new binary must run (`--version`) before it
 //! takes the old one's place. At start, a release build also looks for a newer one once a day and
@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
 use robotou_core::t;
+use semver::Version;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -21,6 +22,12 @@ const REPO: &str = "12Tall/robotou";
 
 /// The commit this binary was built from, when a release workflow built it.
 pub const BUILD_COMMIT: Option<&str> = option_env!("ROBOTOU_COMMIT");
+
+// Preview packages have no stable build commit. Keep local builds protected even
+// when their Cargo version happens to match a published preview.
+fn preview_build() -> bool {
+    option_env!("ROBOTOU_PREVIEW") == Some("1")
+}
 
 /// How often the start-up check asks GitHub.
 const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -89,17 +96,20 @@ fn commit_sha(value: &Value) -> Option<&str> {
         .filter(|c| c.len() == 40 && c.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// Reads the stable release API answer for `target`'s asset.
-pub fn parse_release(json: &Value, target: &str) -> Result<Release> {
-    let tag = stable_tag(json)?;
-    let commit =
-        commit_sha(&json["target_commitish"]).context(t!("the release names no commit"))?;
+fn asset_name(target: &str) -> String {
     let extension = if target.contains("-windows-") {
         "zip"
     } else {
         "tar.gz"
     };
-    let name = format!("robotou-{target}.{extension}");
+    format!("robotou-{target}.{extension}")
+}
+
+/// Both channels pin the download URL to a validated tag, repository and target.
+fn parse_asset(json: &Value, tag: &str, target: &str) -> Result<Release> {
+    let commit =
+        commit_sha(&json["target_commitish"]).context(t!("the release names no commit"))?;
+    let name = asset_name(target);
     let asset = json["assets"]
         .as_array()
         .into_iter()
@@ -268,14 +278,68 @@ fn release_json(path: &str) -> Result<Value> {
 
 /// A release created from an existing tag can name a branch as its target.
 /// Resolve the immutable tag, never the current tip of that branch.
-fn latest_with(target: &str, get: impl Fn(&str) -> Result<Value>) -> Result<Release> {
-    let mut json = get("releases/latest")?;
-    let tag = stable_tag(&json)?;
+fn resolve_release(
+    mut json: Value,
+    tag: &str,
+    target: &str,
+    get: impl Fn(&str) -> Result<Value>,
+) -> Result<Release> {
     if commit_sha(&json["target_commitish"]).is_none() {
         let commit = get(&format!("commits/{tag}"))?;
         json["target_commitish"] = commit["sha"].clone();
     }
-    parse_release(&json, target)
+    parse_asset(&json, tag, target)
+}
+
+fn latest_with(target: &str, get: impl Fn(&str) -> Result<Value>) -> Result<Release> {
+    let json = get("releases/latest")?;
+    let tag = stable_tag(&json)?.to_owned();
+    resolve_release(json, &tag, target, get)
+}
+
+/// GitHub's latest endpoint omits previews. Ignore drafts, stable releases and
+/// other platforms. Never fall back to a different asset after validation fails.
+fn preview_with(target: &str, get: impl Fn(&str) -> Result<Value>) -> Result<(Version, Release)> {
+    let name = asset_name(target);
+    // Bound both the size of each response and the number of API requests.
+    let mut best: Option<(Version, Value)> = None;
+    for page in 1..=10 {
+        let json = get(&format!("releases?per_page=20&page={page}"))?;
+        let entries = json
+            .as_array()
+            .context(t!("unreadable answer from GitHub"))?;
+        let candidate = entries
+            .iter()
+            .filter_map(|entry| {
+                if entry["draft"] != false || entry["prerelease"] != true {
+                    return None;
+                }
+                let tag = entry["tag_name"].as_str()?;
+                let version = Version::parse(tag.strip_prefix('v')?).ok()?;
+                if version.pre.is_empty()
+                    || !version.build.is_empty()
+                    || !entry["assets"]
+                        .as_array()?
+                        .iter()
+                        .any(|asset| asset["name"] == name)
+                {
+                    return None;
+                }
+                Some((version, entry))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0));
+        if let Some((version, entry)) = candidate {
+            if best.as_ref().is_none_or(|(v, _)| version > *v) {
+                best = Some((version, entry.clone()));
+            }
+        }
+        if entries.len() < 20 {
+            break;
+        }
+    }
+    let (version, entry) = best.with_context(|| t!("no published preview for {target}", target))?;
+    let release = resolve_release(entry, &format!("v{version}"), target, get)?;
+    Ok((version, release))
 }
 
 /// Shared by local updates and remote server installation.
@@ -288,7 +352,37 @@ pub type Say<'a> = &'a mut dyn FnMut(&str);
 
 /// `robotou update`: installs the latest stable release unless it is the one running
 /// (or, without `force`, unless this is a local build). With `check`, only says what it would do.
-pub fn run(check: bool, force: bool, say: Say) -> Result<()> {
+pub fn run(check: bool, force: bool, preview: bool, say: Say) -> Result<()> {
+    if preview {
+        let target = target().context(t!("no robotou build is published for this platform"))?;
+        let (version, release) = preview_with(target, release_json)?;
+        let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
+        say(&t!(
+            "preview v{version} ({commit}), running v{current}",
+            version,
+            commit = release.short(),
+            current
+        ));
+        if !force && (release.is_current() || version <= current) {
+            say(&t!("no newer preview available"));
+            return Ok(());
+        }
+        if !force && BUILD_COMMIT.is_none() && !preview_build() {
+            say(&t!(
+                "local build: use robotou update --preview --force to replace it"
+            ));
+            return Ok(());
+        }
+        if check {
+            say(if force {
+                "robotou update --preview --force"
+            } else {
+                "robotou update --preview"
+            });
+            return Ok(());
+        }
+        return install_here(&release, say);
+    }
     let release = latest()?;
     let current = BUILD_COMMIT.map(|c| &c[..c.len().min(7)]);
     match current {
@@ -297,9 +391,13 @@ pub fn run(check: bool, force: bool, say: Say) -> Result<()> {
                 "robotou is up to date ({release})",
                 release = release.short()
             ));
-            if let Ok(exe) = std::env::current_exe() {
+            if let (false, Ok(exe)) = (check, std::env::current_exe()) {
                 ensure_on_path(&exe, say);
             }
+            return Ok(());
+        }
+        None if preview_build() && !force => {
+            say(&t!("preview build: use robotou update --preview to update or robotou update --force for stable"));
             return Ok(());
         }
         None if !force => {
@@ -335,13 +433,17 @@ pub fn run(check: bool, force: bool, say: Say) -> Result<()> {
         }
         return Ok(());
     }
+    install_here(&release, say)
+}
+
+fn install_here(release: &Release, say: Say) -> Result<()> {
     let exe = std::env::current_exe().context(t!("cannot tell where this robotou is"))?;
     say(&format!(
         "downloading {} ({})…",
         release.asset,
         release.short()
     ));
-    install(&release, &exe)?;
+    install(release, &exe)?;
     say(&t!(
         "updated {exe} to {release}; it is used from the next start",
         exe = exe.display(),
@@ -968,6 +1070,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    fn parse_release(json: &Value, target: &str) -> Result<Release> {
+        parse_asset(json, stable_tag(json)?, target)
+    }
+
     fn answer() -> Value {
         json!({
             "tag_name": "v0.1.0",
@@ -987,6 +1093,73 @@ mod tests {
                 }
             ]
         })
+    }
+
+    #[test]
+    fn preview_selection_pins_the_tag_and_compares_numeric_versions_across_pages() {
+        let linux = "x86_64-unknown-linux-gnu";
+        let mut later = preview("v0.10.0-linux.10");
+        later["target_commitish"] = json!("main");
+        let (version, release) = preview_with(linux, |path| match path {
+            "releases?per_page=20&page=1" => Ok(json!(vec![preview("v0.10.0-linux.9"); 20])),
+            "releases?per_page=20&page=2" => Ok(json!([later, preview("v0.9.0-linux.20")])),
+            "commits/v0.10.0-linux.10" => Ok(json!({"sha": "a".repeat(40)})),
+            _ => panic!("unexpected request: {path}"),
+        })
+        .unwrap();
+        assert_eq!(version.to_string(), "0.10.0-linux.10");
+        assert_eq!(release.short(), "aaaaaaa");
+        assert_eq!(release.sha256, "b".repeat(64));
+    }
+
+    fn preview(tag: &str) -> Value {
+        let mut entry = answer();
+        entry["tag_name"] = json!(tag);
+        entry["prerelease"] = json!(true);
+        for asset in entry["assets"].as_array_mut().unwrap() {
+            let url = asset["browser_download_url"].as_str().unwrap();
+            asset["browser_download_url"] = json!(url.replace("v0.1.0", tag));
+        }
+        entry
+    }
+
+    #[test]
+    fn previews_skip_drafts_stable_malformed_tags_and_missing_platforms() {
+        let mut draft = preview("v3.0.0-linux.1");
+        draft["draft"] = json!(true);
+        let mut other = preview("v2.0.0-linux.1");
+        other["assets"].as_array_mut().unwrap().pop();
+        let mut unmarked = preview("v1.0.0-linux.2");
+        unmarked["prerelease"] = json!(false);
+        let skipped = json!([
+            draft,
+            other,
+            unmarked,
+            answer(),
+            preview("v1.1.1"),
+            preview("v1.0.0-a/b")
+        ]);
+        let linux = "x86_64-unknown-linux-gnu";
+        assert!(preview_with(linux, |_| Ok(skipped.clone())).is_err());
+        let mut entries = skipped;
+        entries
+            .as_array_mut()
+            .unwrap()
+            .push(preview("v0.10.0-linux.1"));
+        let (version, _) = preview_with(linux, |_| Ok(entries.clone())).unwrap();
+        assert_eq!(version.to_string(), "0.10.0-linux.1");
+    }
+
+    #[test]
+    fn a_bad_preview_asset_stops_the_update() {
+        for field in ["digest", "browser_download_url"] {
+            let mut invalid = preview("v0.10.0-linux.2");
+            invalid["assets"][1][field] = json!("wrong");
+            assert!(preview_with("x86_64-unknown-linux-gnu", |_| {
+                Ok(json!([invalid, preview("v0.10.0-linux.1")]))
+            })
+            .is_err());
+        }
     }
 
     #[test]

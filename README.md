@@ -4,7 +4,7 @@
 
 # robotou
 
-> **Linux preview 0.10.0-linux.1** · [Download and try with a separate profile](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.1). This desktop branch diverged at v0.4.1. The online installer below follows the stable release channel.
+> **Linux preview 0.10.0-linux.2** · [Download and try with a separate profile](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.2). This desktop branch diverged at v0.4.1. The online installer below follows the stable release channel.
 
 English | [简体中文](README.zh-CN.md)
 
@@ -247,13 +247,22 @@ startup files alone. `robotou update` puts its folder on PATH the same way when 
 Then:
 
 ```sh
-robotou update           # install the newest build over this one (used from the next start)
+robotou update           # stable channel
 robotou update --check   # only say whether there is a newer one, when it was published and what changed
+robotou update --preview --check  # show the latest compatible preview without installing
+robotou update --preview          # install a newer preview for the next start
 robotou completions install bash  # install completion for a particular shell
 robotou --version        # robotou 0.1.0 (7248187): the commit it was built from
 ```
 
-An installed robotou also looks for a newer build once a day when it starts and says so on the
+**Linux previews** support `--preview` from `0.10.0-linux.2`. On `linux.1`, first download the
+[matching archive and SHA256SUMS](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.2)
+and run `robotou update --from <archive>` once. Keep the two files together.
+The flag applies to one command. It preserves the CPU architecture and libc variant.
+Use `robotou update --preview --force` to reinstall or replace a local build.
+On a preview, `robotou update --force` switches back to stable.
+
+A stable release also looks for a newer build once a day when it starts and says so on the
 status line; `[update] auto = true` in `config.toml` installs it too, and `check = false` stops
 looking. A build of your own (`cargo build`) never looks, and `robotou update` replaces it only
 with `--force`.
@@ -273,5 +282,6 @@ curl -L https://github.com/12Tall/robotou/releases/latest/download/robotou-x86_6
 ./robotou-x86_64-unknown-linux-gnu/robotou
 ```
 
-Only version tags matching the workspace version (for example `v0.1.0`) publish a release.
+Only stable version tags matching the workspace version (for example `v0.1.0`) trigger automatic releases.
+For a manual preview, set `ROBOTOU_PREVIEW=1` at build time and leave `ROBOTOU_COMMIT` unset.
 Pushing to `main` runs CI without publishing.

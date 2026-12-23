@@ -714,7 +714,7 @@ impl CompletionContext {
                     self.add_flag("--from");
                     pending = Some("--from");
                 }
-                "--check" | "--force" => {
+                "--check" | "--force" | "--preview" => {
                     self.roles[index] = Role::Flag;
                     self.add_flag(word);
                 }
@@ -1161,6 +1161,7 @@ fn update_candidates(context: &CompletionContext, data: &CompletionData) -> Vec<
         Role::Flag => vec![
             Candidate::new("--check", t!("only check for an update")),
             Candidate::new("--force", t!("replace any build")),
+            Candidate::new("--preview", t!("use the latest compatible preview")),
             Candidate::new("--from", t!("release archive")),
             Candidate::new("--help", t!("show help")),
             Candidate::new("-h", t!("show help")),
@@ -2026,6 +2027,10 @@ mod tests {
         assert!(!values(&["alpha/", "-"], 1).contains(&"--session".into()));
         assert!(values(&["update", "-"], 1).contains(&"--check".into()));
         assert!(values(&["update", "-"], 1).contains(&"--from".into()));
+        assert_eq!(values(&["update", "--check", "--pr"], 2), ["--preview"]);
+        assert!(!values(&["update", "--preview", "-"], 2).contains(&"--from".into()));
+        assert!(!values(&["update", "--preview", "-"], 2).contains(&"--preview".into()));
+        assert!(!values(&["update", "-", "--from", "release.zip"], 1).contains(&"--preview".into()));
         assert_eq!(values(&["update", "--from", "rel"], 2), ["release.zip"]);
         assert!(values(&["session", ""], 1).contains(&"list".into()));
         let delete = values(&["session", "delete", ""], 2);
