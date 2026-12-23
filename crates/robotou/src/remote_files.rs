@@ -28,8 +28,9 @@ use serde::{Deserialize, Serialize};
 use crate::app::App;
 use crate::remote::RemoteWorkspace;
 use crate::remote_file_ops::{
-    AgentWait, FetchError, FetchPurpose as Purpose, FetchResult, FileWebPreviewPermit, Finished,
-    OpError, RemoteTransferCompletion, RemoteTransferRef, RemoteTransferRequest, TreeUploadOptions,
+    AgentSave, AgentWait, FetchError, FetchPurpose as Purpose, FetchResult, FileWebPreviewPermit,
+    Finished, OpError, RemoteTransferCompletion, RemoteTransferRef, RemoteTransferRequest,
+    TreeUploadOptions,
 };
 use crate::workspaces::strip_verbatim;
 
@@ -111,7 +112,7 @@ pub struct Copies {
 
 impl CopyEntry {
     /// Whether the host has this text, so that nothing is lost with the copy.
-    fn is_the_hosts(&self) -> bool {
+    pub(crate) fn is_the_hosts(&self) -> bool {
         self.state == CopyState::OnHost && !self.new_file
     }
 }
@@ -1627,7 +1628,7 @@ impl App {
                 rel
             );
             for wait in waits {
-                self.answer_agent(wait.chat_id, wait.call_id, false, message.clone());
+                self.finish_agent_save(wait, AgentSave::Failed(message.clone()));
             }
         }
         // Only what moved: a copy that stayed keeps its buffers on the old path, with their text.
@@ -1823,7 +1824,7 @@ impl App {
                     rel = rel.as_str()
                 );
                 if let Some(wait) = wait {
-                    self.answer_agent(wait.chat_id, wait.call_id, false, message);
+                    self.finish_agent_save(wait, AgentSave::Failed(message));
                 } else {
                     self.alert(message);
                 }
@@ -1838,7 +1839,7 @@ impl App {
                 );
                 ws.file_ops.note_save(&path, None);
                 if let Some(wait) = wait.take() {
-                    agent_answer = Some((wait, false, message));
+                    agent_answer = Some((wait, AgentSave::Failed(message)));
                 } else {
                     notice = Some(message);
                 }
@@ -1849,8 +1850,7 @@ impl App {
                 };
                 if held {
                     if let Some(wait) = wait.take() {
-                        let done = wait.done.clone();
-                        agent_answer = Some((wait, true, done));
+                        agent_answer = Some((wait, AgentSave::Queued));
                     }
                     ws.file_ops.note_save(&path, None);
                 } else {
@@ -1860,8 +1860,8 @@ impl App {
             web_upload_generation = ws.file_ops.pending_generation(&path);
             save_error = ws.copies.save().err();
         }
-        if let Some((wait, ok, message)) = agent_answer {
-            self.answer_agent(wait.chat_id, wait.call_id, ok, message);
+        if let Some((wait, result)) = agent_answer {
+            self.finish_agent_save(wait, result);
         }
         if let Some(message) = notice {
             self.alert(message);
@@ -2405,6 +2405,10 @@ impl App {
             .as_ref()
             .and_then(|ws| ws.file_ops.pending_generation(path))
             .is_some_and(|saved| saved > generation);
+        if let Purpose::Restore(chat_id, change) = purpose {
+            self.finish_remote_restore(chat_id, change, path, result, saved_after_start);
+            return false;
+        }
         if let Purpose::Review(read) = purpose {
             self.finish_remote_review(path, *read, result, saved_after_start);
             return false;
@@ -2516,7 +2520,7 @@ impl App {
                     .map_or_else(Vec::new, |ws| ws.file_ops.cancel_save(path));
                 let message = t!("{rel}: took the host's file", rel = rel.as_str());
                 for wait in waits {
-                    self.answer_agent(wait.chat_id, wait.call_id, false, message.clone());
+                    self.finish_agent_save(wait, AgentSave::Failed(message.clone()));
                 }
                 self.reload_in_editors(path);
                 let epoch = self.file_web_saved_epoch(path);
@@ -2525,7 +2529,10 @@ impl App {
                 self.notify(message);
                 false
             }
-            Purpose::Review(_) | Purpose::Agent { .. } | Purpose::Follow { .. } => {
+            Purpose::Restore(..)
+            | Purpose::Review(_)
+            | Purpose::Agent { .. }
+            | Purpose::Follow { .. } => {
                 unreachable!("handled above")
             }
         }
@@ -2691,7 +2698,7 @@ impl App {
                         files = files.join(", ")
                     );
                     for wait in waits {
-                        self.answer_agent(wait.chat_id, wait.call_id, false, message.clone());
+                        self.finish_agent_save(wait, AgentSave::Failed(message.clone()));
                     }
                     if !queued {
                         self.notify(message);
@@ -2827,12 +2834,12 @@ impl App {
 
     fn report_upload_outcome(&mut self, outcome: UploadOutcome) {
         for wait in outcome.waits {
-            let answer = if outcome.on_host {
-                format!("{} ({})", wait.done, tr("saved on the host"))
+            let result = if outcome.on_host {
+                AgentSave::Uploaded
             } else {
-                outcome.message.clone()
+                AgentSave::Failed(outcome.message.clone())
             };
-            self.answer_agent(wait.chat_id, wait.call_id, outcome.on_host, answer);
+            self.finish_agent_save(wait, result);
         }
         if outcome.on_host {
             self.notify(outcome.message);

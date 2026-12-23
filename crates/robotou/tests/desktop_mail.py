@@ -28,6 +28,12 @@ def verify(exe, home, output, fallback):
     env["PATH"] = str(home) + os.pathsep + env["PATH"]
     if fallback:
         env["ROBOTOU_PREVIEW_PYTHON"] = "/usr/bin/false"
+    else:
+        # Count helper launches without recording arguments or message bodies.
+        renderer = home / "preview-python"
+        renderer.write_text('#!/bin/sh\necho render >> "$HOME/renders"\nexec /usr/bin/python3 "$@"\n')
+        renderer.chmod(0o755)
+        env["ROBOTOU_PREVIEW_PYTHON"] = str(renderer)
     screen = x11.screen = x11.display.Display()
     app = subprocess.Popen([exe, "--fresh", str(project)], cwd=project, env=env)
 
@@ -120,6 +126,20 @@ def verify(exe, home, output, fallback):
         assert pixels(image, badge) > 200, "missing embedded CID image"
         assert pixels(image, (224, 238, 241)) > 4000, "table missing"
         assert visible(footer), "idle Agent took space from the reader"
+        renders = home / "renders"
+        before = renders.read_bytes()
+        # A brief change and immediate return should keep the same pixels.
+        window.configure(width=1296, height=774)
+        screen.sync()
+        time.sleep(.06)
+        intermediate = frame()
+        window.configure(width=1350, height=810)
+        screen.sync()
+        if output:
+            intermediate.save(output / "resize.png")
+        assert pixels(intermediate, banner) > 4000, "HTML disappeared during resize"
+        time.sleep(.5)
+        assert visible(badge) and renders.read_bytes() == before, "return to known size rerendered"
         click(875, 675)
         x11.wait_for(lambda: not visible(footer) and visible(badge), "Agent did not expand")
         snapshot("agent")

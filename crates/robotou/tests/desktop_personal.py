@@ -5,7 +5,6 @@ import os
 import sqlite3
 from pathlib import Path
 import secrets
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -16,6 +15,8 @@ import desktop_tray as x11
 
 
 def verify(exe, home, output):
+    if output:
+        output.mkdir(parents=True, exist_ok=True)
     project = home / "northstar"
     project.mkdir()
     config = home / "config"
@@ -148,10 +149,12 @@ def verify(exe, home, output):
         click(x + 13, y + 26)
         x11.key("d", "Shift_L")
         x11.wait_for(lambda: completed() == [("整理设计评审记录",)], "wrong task completed")
+        snapshot("todo-completed")
         x11.key("4")
         snapshot("todo-done")
         x11.key("d", "Shift_L")
         x11.wait_for(lambda: not completed(), "task not reopened")
+        snapshot("todo-reopened")
         x11.key("1")
         resize(1350, 810)
         snapshot("todo")

@@ -238,7 +238,7 @@ pub(crate) struct FileBatch {
     pub marked: BTreeSet<usize>,
     pub undo: Vec<usize>,
     pub confirming: bool,
-    /// Present only for local file history. Cache the current diff while navigating.
+    /// Present only for file history. Cache the current diff while navigating.
     pub history_preview: Option<Vec<String>>,
 }
 
@@ -294,6 +294,7 @@ pub struct Chat {
     /// What the tools did, oldest first.
     pub log: Vec<LogEntry>,
     pub(crate) changes: Vec<robotou_core::pane::AgentFileChange>,
+    pub(crate) restoring: usize,
     pub(crate) confirmed_changes: Vec<robotou_core::pane::AgentFileChange>,
 }
 
@@ -320,6 +321,7 @@ impl Chat {
             approve_all: BTreeSet::new(),
             log: Vec::new(),
             changes: Vec::new(),
+            restoring: 0,
             confirmed_changes: Vec::new(),
         }
     }

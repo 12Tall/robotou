@@ -62,6 +62,70 @@ fn bound(db: &Connection) -> Result<bool> {
     )?)
 }
 
+pub(crate) fn local_events(db: &Connection) -> Result<i64> {
+    if !bound(db)? {
+        return Ok(db.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?);
+    }
+    Ok(db.query_row(
+        "SELECT count(*) FROM events e WHERE NOT EXISTS(
+            SELECT 1 FROM sync_link WHERE local_id=e.id)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// The calendar needs per-event state. The sync center only needs counters.
+/// Classify once so an unconfirmed upload can never appear as queued in either view.
+fn visit_statuses(db: &Connection, mut visit: impl FnMut(i64, Status) -> Result<()>) -> Result<()> {
+    let mut query = db.prepare(
+        "SELECT l.local_id, e.id IS NULL OR c.local_id IS NOT NULL OR u.remote_id IS NOT NULL,
+                    l.sent IS NOT NULL, l.remote_id IS NULL, e.spec IS NOT l.base
+             FROM sync_link l LEFT JOIN events e ON e.id=l.local_id
+             LEFT JOIN sync_conflicts c ON c.local_id=l.local_id
+             LEFT JOIN sync_unsupported u ON u.remote_id=l.remote_id
+             WHERE e.id IS NOT NULL OR l.remote_id IS NOT NULL OR l.sent IS NOT NULL",
+    )?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let status = if row.get(1)? {
+            Status::Review
+        } else if row.get(2)? {
+            Status::Unconfirmed
+        } else if row.get(3)? {
+            Status::Queued
+        } else if row.get(4)? {
+            Status::Changed
+        } else {
+            Status::Synced
+        };
+        visit(row.get(0)?, status)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn summary(
+    db: &Connection,
+    root: &Path,
+    cancelled: impl Fn() -> bool,
+) -> Result<(Access, [usize; 4])> {
+    let mut counts = [0; 4];
+    if !bound(db)? {
+        return Ok((Access::Setup, counts));
+    }
+    visit_statuses(db, |_, status| {
+        ensure!(!cancelled(), "calendar summary closed");
+        counts[match status {
+            Status::Queued | Status::Changed => 0,
+            Status::Unconfirmed => 1,
+            Status::Review => 2,
+            Status::Synced => 3,
+            Status::Local => return Ok(()),
+        }] += 1;
+        Ok(())
+    })?;
+    Ok((sync::calendar_direction(root), counts))
+}
+
 impl Overview {
     pub fn load(db: &Connection, root: &Path) -> Result<Self> {
         let mut info = Self {
@@ -75,49 +139,16 @@ impl Overview {
             return Ok(info);
         }
         info.direction = sync::calendar_direction(root);
-        let mut query = db.prepare(
-            "SELECT l.local_id, e.id IS NULL OR c.local_id IS NOT NULL OR u.remote_id IS NOT NULL,
-                    l.sent IS NOT NULL, l.remote_id IS NULL, e.spec IS NOT l.base
-             FROM sync_link l LEFT JOIN events e ON e.id=l.local_id
-             LEFT JOIN sync_conflicts c ON c.local_id=l.local_id
-             LEFT JOIN sync_unsupported u ON u.remote_id=l.remote_id
-             WHERE e.id IS NOT NULL OR l.remote_id IS NOT NULL OR l.sent IS NOT NULL",
-        )?;
-        let mut rows = query.query([])?;
-        while let Some(row) = rows.next()? {
-            let status = if row.get(1)? {
-                Status::Review
-            } else if row.get(2)? {
-                Status::Unconfirmed
-            } else if row.get(3)? {
-                Status::Queued
-            } else if row.get(4)? {
-                Status::Changed
-            } else {
-                Status::Synced
-            };
+        visit_statuses(db, |id, status| {
             match status {
                 Status::Review | Status::Unconfirmed => info.review += 1,
                 Status::Queued | Status::Changed => info.pending += 1,
                 _ => (),
             }
-            info.events.insert(row.get(0)?, status);
-        }
+            info.events.insert(id, status);
+            Ok(())
+        })?;
         Ok(info)
-    }
-
-    pub(crate) fn counts(&self) -> [usize; 4] {
-        let mut counts = [0; 4];
-        for state in self.events.values() {
-            counts[match state {
-                Status::Queued | Status::Changed => 0,
-                Status::Unconfirmed => 1,
-                Status::Review => 2,
-                Status::Synced => 3,
-                Status::Local => continue,
-            }] += 1;
-        }
-        counts
     }
 
     pub fn status(&self, Key(id, _): Key) -> Status {

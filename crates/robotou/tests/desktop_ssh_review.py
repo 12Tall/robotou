@@ -34,9 +34,12 @@ def verify(binary, home, output, provider):
         ImageGrab.grab(xdisplay=env["DISPLAY"], bbox=(0, 0, size.width, size.height)).save(output / f"{name}.png")
 
     def diff():
-        area = ImageGrab.grab(xdisplay=env["DISPLAY"], bbox=(995, 70, 1350, 740))
+        area = ImageGrab.grab(xdisplay=env["DISPLAY"], bbox=(995, 100, 1350, 740))
         colors = {rgb: n for n, rgb in area.getcolors(1 << 20)}
-        return min(colors.get(rgb, 0) for rgb in ((20, 50, 43), (60, 33, 42))) > 400
+        # A single file preview can arrive before the other SSH reads.
+        # Wait for the cyan selection row of the actual batch before marking.
+        return (colors.get((114, 204, 220), 0) > 4000 and
+                min(colors.get(rgb, 0) for rgb in ((20, 50, 43), (60, 33, 42))) > 400)
 
     try:
         win = x11.window()
@@ -95,7 +98,52 @@ def verify(binary, home, output, provider):
         x11.key("Escape")
         x11.wait_for(notices_gone, "save notifications did not clear")
         shot("ssh-result")
-        print("SSH review, conflict, skipped file and confirmed create passed")
+        # A second round edits existing files. Only the user drives history.
+        from desktop_connections import command
+        budget = root / "budget.txt"
+        limits = root / "limits.txt"
+        budget.write_text("Preview: 32\n")
+        limits.write_text("Limit: 32\n")
+        provider.revisions = [("budget.txt", "Preview: 32", "Preview: 48"),
+                              ("limits.txt", "Limit: 32", "Limit: 48")]
+        x11.xtest.fake_input(screen, x11.X.MotionNotify, x=1150, y=740)
+        for event in (x11.X.ButtonPress, x11.X.ButtonRelease):
+            x11.xtest.fake_input(screen, event, 1)
+        screen.sync()
+        for key in "revise":
+            x11.key(key)
+        x11.key("Return")
+        x11.wait_for(lambda: provider.proposals == 5 and diff(), "SSH edits missing")
+
+        def confirm_pair():
+            x11.key("space")
+            x11.key("Down")
+            x11.key("space")
+            x11.key("Return")
+            x11.key("s", "Control_L")
+
+        confirm_pair()
+        x11.wait_for(lambda: len(provider.results) == 2, "no SSH edits")
+        assert budget.read_text() == "Preview: 48\n" and limits.read_text() == "Limit: 48\n"
+        time.sleep(.6)
+        command("agent history")
+        shot("ssh-undo")
+        confirm_pair()
+        x11.wait_for(lambda: budget.read_text() == "Preview: 32\n" and limits.read_text() == "Limit: 32\n",
+                     "SSH undo did not reach host")
+        time.sleep(.6)
+        command("agent history")
+        x11.wait_for(notices_gone, "undo notifications did not clear")
+        shot("ssh-redo")
+        limits.write_text("Manual edit\n")
+        confirm_pair()
+        x11.wait_for(lambda: budget.read_text() == "Preview: 48\n", "SSH redo missing")
+        time.sleep(.6)
+        assert limits.read_text() == "Manual edit\n"
+        assert provider.proposals == 5 and len(provider.results) == 2
+        x11.wait_for(notices_gone, "redo notifications did not clear")
+        shot("ssh-history-result")
+        print("SSH review, conflict, skipped file, create, undo and independent redo passed")
     except Exception:
         if app.poll() is None:
             shot("failure")

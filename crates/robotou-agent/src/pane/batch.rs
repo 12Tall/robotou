@@ -107,16 +107,16 @@ pub(super) fn start_if_ready(chat: &mut Chat) {
 
 impl AgentPane {
     pub(super) fn open_changes(&mut self) -> Result<(), String> {
-        if self.host.is_some() {
-            return Err(t!("File history is available in local workspaces only."));
-        }
         let chat = self.active_chat_mut();
+        if chat.restoring > 0 {
+            return Err(t!("Waiting for SSH file changes to finish."));
+        }
         if chat.is_busy() || chat.run.batch.is_some() {
             return Err(t!("Finish the current review or reply first."));
         }
         let Some(first) = chat.changes.first() else {
             return Err(t!(
-                "No local changes yet. Approve a file edit in this chat first."
+                "No file changes yet. Approve a file edit in this chat first."
             ));
         };
         chat.run.batch = Some(FileBatch {

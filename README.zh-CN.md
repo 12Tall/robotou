@@ -4,6 +4,8 @@
 
 # robotou
 
+> **Linux 预览版 0.10.0-linux.1** · [下载并使用独立配置试用](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.1)。本桌面分支从 v0.4.1 分出，下方在线安装命令指向稳定版。
+
 [English](README.md) | 简体中文
 
 一个用 Rust 编写的桌面与终端工作区，用于编程、AI 智能体和 SQL。
@@ -56,14 +58,14 @@
 - Agent 同一轮请求修改多个独立文件时，可[逐个查看差异](docs/architecture/desktop-agent-batch.png)。**空格** 勾选，**Ctrl+Z** 撤销勾选，**Enter** 核对。
   [确认页](docs/architecture/desktop-agent-batch-confirm.png)按 **Ctrl+S** 应用勾选项并拒绝其余项，**Esc** 返回修改选择。
   审批时按 **d** 打开完整差异。[SSH 审查](docs/architecture/desktop-agent-ssh-review.png)先读取主机文件，确认时再检查版本。主机或编辑器内容变化会阻止该项写入。
-- 在智能体面板右键打开[本地文件修改](docs/architecture/desktop-agent-history.png)，或运行 `agent history`。按 **d** 核对差异，**空格** 多选，**Enter** 核对，**Ctrl+S** 确认。
-  可撤销或重做本次对话中每个文件的最近一次修改。保留新建文件，跳过有冲突的文件。关闭会话后释放快照。
+- 在智能体面板右键打开[本地文件修改](docs/architecture/desktop-agent-history.png)或 [SSH 文件修改](docs/architecture/desktop-agent-ssh-undo.png)，也可运行 `agent history`。按 **d** 核对差异，**空格** 多选，**Enter** 核对，**Ctrl+S** 确认。
+  可撤销或重做本次对话中每个文件的最近一次修改。保留新建文件，跳过有冲突的文件。SSH 修改等待主机确认。关闭会话后释放快照。
 - [命令审批](docs/architecture/desktop-agent-command-review.png)显示执行主机、目录、Shell 和超时。按 **d** 查看详情，**Enter** 仅运行一次，**Esc** 拒绝。
   在智能体面板右键打开[操作历史](docs/architecture/desktop-agent-command-history.png)，核对执行位置、耗时和退出码。
 - 在 **视图 → 备忘录** 选中条目即可[分栏预览](docs/architecture/desktop-memo-list.png)。窄窗按 **空格** 预览，按 **a** 将编号加入 Agent 草稿。
   按 **Enter** 打开[所见即所得编辑器](docs/architecture/desktop-memo.png)。**Ctrl+M** 切换 Markdown 源码，**Ctrl+S** 保存到本机 SQLite。支持行内和独立 LaTeX 公式。
 - 工作区 Agent 可查询邮件、日程、待办和备忘录的标题与日期。读取正文、修改记录和发信都要[逐次确认](docs/architecture/desktop-personal-review.png)。
-- 在 **视图 → [同步中心](docs/architecture/desktop-sync.png)** 选中模块，按 **F5** 单独同步。日历分开显示待上传、上传待确认、待处理和已确认条数。
+- 在 **视图 → [同步中心](docs/architecture/desktop-sync.png)** 选中模块，按 **F5** 单独同步。[窄窗](docs/architecture/desktop-sync-compact.png)也能查看最近结果。选中日历或[待办](docs/architecture/desktop-sync-todo.png)后，可查看上传状态与本地数量。
 - 按 **Alt+S** [同步所选的邮件、日历和待办](docs/usage.md#automatic-sync-experimental)。点击状态栏的“重试失败项”可仅重试失败的模块。
 - 智能体面板和邮件智能体的齿轮打开「智能体设置」，可选服务商、调整参数或打开服务商向导。
 - 「设置 → 导出配置」把已保存的配置打包到配置目录的 exports 文件夹。关闭新客户端，解压后将 config 内的文件放入新配置目录，再启动。
@@ -126,6 +128,7 @@ cargo run --no-default-features --features mail
 - 按 **Alt+9** 查看[彩色 Git 历史](docs/architecture/desktop-git.png)。文件树打开且空间足够时，Git 横跨文件树和编辑区下方。打开终端后，Git 回到左栏。
 - 右键选择「在工作区预览」打开 PNG、JPEG 或 GIF 首帧。滚轮缩放，拖动平移，F 适应窗口，1 显示原始像素。
 - Linux [邮件阅读区](docs/architecture/desktop-mail-body.png)可直接显示 HTML 正文，默认阻止远程图片。按 **h** 切换文本，按 **o** 在工作区预览。仅登录授权会打开系统浏览器。
+- [拖动窗口](docs/architecture/desktop-mail-body-resize.png)时，邮件正文和 HTML、PDF 预览会保留当前页不超过 4 MiB 的画面，停下后按最终尺寸重排。
 - 阅读时，空闲的邮件代理收成一行，点击或按 **Ctrl+J** 展开。[窄窗](docs/architecture/desktop-mail-body-compact.png)可点击标签或按 **F6** 切换列表、正文和邮件代理。
 - HTML 邮件、HTML 文件和 PDF 也可在工作区预览。用工具栏或左右键翻页。保留文本预览与独立窗口。
 - HTML 和 PDF 预览按需启动 Python 3 子进程。Linux 可用 WebKitGTK 4.1 与 Poppler。三端通用路径可选 PyQt6 与 pypdfium2。

@@ -8,7 +8,7 @@
 use std::io;
 use std::path::Path;
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -303,6 +303,7 @@ struct SharedLink {
 
 /// The connection to a host's server, made when first needed and made again when it ended.
 pub struct HostLink {
+    instance_id: u64,
     pub(crate) usb_probe_busy: Arc<AtomicBool>,
     shared: Arc<SharedLink>,
 }
@@ -320,7 +321,9 @@ impl HostLink {
     }
 
     fn from_parts(open: Opener, status: ConnectionStatus, generation: u64) -> HostLink {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         HostLink {
+            instance_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             usb_probe_busy: Arc::default(),
             shared: Arc::new(SharedLink {
                 open,
@@ -429,6 +432,12 @@ impl HostLink {
             }
         });
         attempt
+    }
+
+    /// Process-local identity for pending approvals. A replacement link can
+    /// reuse both the previous allocation address and its generation number.
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
     }
 
     /// The number of connections installed here. It changes only after an ended connection has a

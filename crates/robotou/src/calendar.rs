@@ -19,7 +19,7 @@ use std::{
 };
 #[cfg(test)]
 pub(crate) use sync::bind as bind_test_calendar;
-pub(crate) use sync::{outlook_sync, scheduled, SyncPanel};
+pub(crate) use sync::{outlook_sync, scheduled, todo_summary, SyncPanel};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outlook {

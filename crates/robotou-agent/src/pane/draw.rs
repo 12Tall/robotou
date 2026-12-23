@@ -409,7 +409,7 @@ fn view_lines(
         .filter(|b| b.history_preview.is_some())
     {
         let mut out = Vec::new();
-        batch_rows(chat, batch, None, width, &mut out, &mut buttons);
+        batch_rows(chat, batch, host, width, &mut out, &mut buttons);
         return (out, buttons);
     }
     if chat.view.is_empty() {
@@ -701,6 +701,8 @@ fn batch_rows(
     }
     let heading = if batch.confirming {
         t!("Confirm decisions")
+    } else if history && host.is_some() {
+        t!("SSH file changes")
     } else if history {
         t!("Local file changes")
     } else {

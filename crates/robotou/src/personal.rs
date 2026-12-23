@@ -483,6 +483,7 @@ struct Planner<B> {
     rows: Vec<Row>,
     selected: usize,
     marked: std::collections::BTreeMap<i64, Key>,
+    toggled_tasks: usize,
     mode: Mode,
     sync_panel: Option<crate::calendar::SyncPanel>,
     typing_value: bool,
@@ -503,6 +504,7 @@ impl<B: Board> Planner<B> {
             rows: vec![],
             selected: 0,
             marked: Default::default(),
+            toggled_tasks: 0,
             mode: Mode::Browse,
             sync_panel: None,
             typing_value: false,
@@ -527,6 +529,7 @@ impl<B: Board> Planner<B> {
         }
     }
     fn refresh(&mut self) {
+        self.toggled_tasks = 0;
         self.suggestions.close();
         self.slot = None;
         self.marked.clear();
@@ -609,6 +612,7 @@ impl<B: Board> Planner<B> {
         Ok(Handled::Yes)
     }
     fn apply(&mut self, code: KeyCode) -> Result<Handled> {
+        self.toggled_tasks = 0;
         if self.suggestions.is_open() {
             let action = self.suggestions.key(&code.into());
             if self.complete_action(action) {
@@ -888,6 +892,9 @@ impl<B: Board> Planner<B> {
                                 follow = key.map(|k| k.0);
                             }
                             self.refresh_following(follow);
+                            if B::BATCH && other == KeyCode::Char('D') && key.is_some() {
+                                self.toggled_tasks = 1;
+                            }
                         }
                         return Ok(Handled::Yes);
                     }

@@ -58,10 +58,10 @@ class Provider(BaseHTTPRequestHandler):
                     {"index": i, "id": f"revision-{i}", "type": "function",
                      "function": {"name": "edit_file", "arguments": json.dumps({
                          "path": path, "old_text": old, "new_text": new})}}
-                    for i, (path, old, new) in enumerate([
+                    for i, (path, old, new) in enumerate(getattr(self.server, "revisions", [
                         ("budget.txt", "Preview: 32", "Preview: 48"),
                         ("main.rs", "limit = 32", "limit = 48"),
-                    ])
+                    ]))
                 ]}
             reason = "tool_calls"
         event = {"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}

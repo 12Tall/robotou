@@ -248,7 +248,7 @@ pub(crate) struct Display {
     pub reload: bool,
     pub running: bool,
     pub configured: bool,
-    pub history: String,
+    pub history: Arc<str>,
     pub progress: Option<(usize, usize)>,
     failed: [bool; 3],
 }
@@ -265,7 +265,7 @@ impl Display {
             || self.configured != primary.configured
             || self.progress != primary.progress
             || self.failed != primary.failed
-            || self.history != primary.history;
+            || !Arc::ptr_eq(&self.history, &primary.history);
         if changed {
             self.states = primary.states;
             self.running = primary.running;
@@ -301,6 +301,7 @@ pub(crate) struct Hub {
     last: [Option<(chrono::NaiveDateTime, Outcome)>; 3],
     jobs: [Option<Job>; 3],
     history: std::collections::VecDeque<String>,
+    history_text: Option<Arc<str>>,
     next_check: Instant,
 }
 impl Hub {
@@ -342,6 +343,7 @@ impl Hub {
             last: [None; 3],
             jobs: [None, None, None],
             history: Default::default(),
+            history_text: None,
             next_check: now,
         }
     }
@@ -380,6 +382,7 @@ impl Hub {
             outcome.label()
         ));
         self.history.truncate(50);
+        self.history_text = None;
     }
     fn take_report(&mut self) -> Option<String> {
         let (done, total) = self.manual.as_ref()?.progress();
@@ -553,18 +556,25 @@ impl Hub {
         });
         dirty |= states != app.sync_view.states;
         app.sync_view.states = states;
-        if let crate::modes::Mode::SyncCenter(center) = &mut app.mode {
-            center.update(&app.sync_view);
-        }
         dirty |= app.sync_view.running != running
             || app.sync_view.progress != progress
             || app.sync_view.failed != failed;
         app.sync_view.running = running;
         app.sync_view.progress = progress;
         app.sync_view.failed = failed;
-        if dirty || app.sync_view.history.lines().next() != self.history.front().map(String::as_str)
-        {
-            app.sync_view.history = self.history.iter().cloned().collect::<Vec<_>>().join("\n");
+        // Share the same immutable history across workspaces, even when two
+        // successive results format to identical lines within the same second.
+        let history = self.history_text.get_or_insert_with(|| {
+            self.history
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into()
+        });
+        if !Arc::ptr_eq(&app.sync_view.history, history) {
+            app.sync_view.history = history.clone();
+            dirty = true;
         }
         dirty
     }

@@ -500,6 +500,41 @@ impl<B: Board> Planner<B> {
             accent()
         };
         let mut lines = vec![Line::styled(header, header_style)];
+        if self.toggled_tasks > 0 && self.message.is_empty() && matches!(self.mode, Mode::Browse) {
+            let count = self.toggled_tasks;
+            let (result, target, key) = if self.board.completed_view() {
+                (
+                    robotou_core::t!("Reopened {count}", count),
+                    tr("1 Open"),
+                    '1',
+                )
+            } else {
+                (
+                    robotou_core::t!("Completed {count}", count),
+                    tr("4 Done"),
+                    '4',
+                )
+            };
+            let mut receipt = format!("{result}  → {target}");
+            if receipt.width() > area.width as usize {
+                receipt = result;
+            }
+            let width = receipt.width();
+            let x = if lines[0].width() + width < area.width as usize {
+                let x = area.width as usize - width;
+                let gap = x - lines[0].width();
+                lines[0].push_span(" ".repeat(gap));
+                x
+            } else {
+                lines[0] = Line::default();
+                0
+            };
+            lines[0].push_span(Span::styled(receipt, accent().fg(Color::LightGreen)));
+            self.hits.push((
+                Rect::new(x as u16, 0, width.min(area.width as usize) as u16, 1),
+                Hit::Key(KeyCode::Char(key)),
+            ));
+        }
         if let (Some(info), Mode::Browse) = (&self.calendar, &self.mode) {
             let mut status = info.direction.label().to_string();
             if info.pending > 0 {

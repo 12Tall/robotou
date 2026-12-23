@@ -229,3 +229,40 @@ fn calendar_menu_never_deletes_linked_tasks_or_bypasses_revoked_consent() -> Res
     );
     Ok(())
 }
+
+#[test]
+fn task_result_header_links_to_completed_and_open_even_in_narrow_windows() -> Result<()> {
+    for lang in [Lang::En, Lang::ZhCn] {
+        with_lang(lang, || -> Result<()> {
+            let home = tempfile::tempdir()?;
+            let mut p = Planner::<Tasks>::new(Some(home.path().to_owned()));
+            for task in ["First", "Second"] {
+                p.board.save(p.db.as_ref().unwrap(), None, task)?;
+            }
+            p.refresh();
+            p.apply(KeyCode::Char('a'))?;
+            p.apply(KeyCode::Char('D'))?;
+            assert_eq!(p.toggled_tasks, 2);
+            let buf = paint(&mut p, 24, 10);
+            let text = buf
+                .content
+                .iter()
+                .take(24)
+                .map(|c| c.symbol())
+                .collect::<String>();
+            assert!(text.contains('2') && text.contains('4'), "{text}");
+            assert!(p.rows.is_empty());
+            tap(&mut p, KeyCode::Char('4'));
+            assert_eq!(p.rows.len(), 2);
+            assert_eq!(p.toggled_tasks, 0);
+            p.apply(KeyCode::Char('D'))?;
+            assert_eq!(p.toggled_tasks, 1);
+            paint(&mut p, 80, 10);
+            tap(&mut p, KeyCode::Char('1'));
+            assert_eq!(p.rows.len(), 1);
+            assert_eq!(p.toggled_tasks, 0);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}

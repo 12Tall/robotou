@@ -14,13 +14,37 @@ pub(super) const FILE: &str = "microsoft.grant";
 // Display the saved direction only. This never starts sign-in, unlocks
 // the vault or changes the authorization used by the worker.
 pub(crate) fn calendar_direction(root: &Path) -> Access {
+    direction(root, "calendar")
+}
+
+pub(crate) fn todo_summary(
+    db: &Connection,
+    root: &Path,
+    cancelled: impl Fn() -> bool,
+) -> Result<(Access, [usize; 4])> {
+    let bound: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='todo_scope')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !bound {
+        let local: i64 = db.query_row(
+            "SELECT count(*) FROM tasks t LEFT JOIN task_info i ON i.task_id=t.id WHERE i.parent_id IS NULL",
+            [], |r| r.get(0))?;
+        return Ok((Access::Setup, [0, 0, usize::try_from(local)?, 0]));
+    }
+    let counts = tasks::counts(db, cancelled)?;
+    Ok((direction(root, "todo"), counts))
+}
+
+fn direction(root: &Path, module: &str) -> Access {
     if !root.join(FILE).is_file() {
         return Access::Manual;
     }
     let Some(unlocked) = Keyring::shared().get().0 else {
         return Access::Locked;
     };
-    match Grant::load(root, "calendar", &unlocked.key) {
+    match Grant::load(root, module, &unlocked.key) {
         Ok(grant) if grant.upload => Access::TwoWay,
         Ok(_) => Access::Download,
         Err(_) => Access::Setup,

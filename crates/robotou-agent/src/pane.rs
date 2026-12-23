@@ -1195,9 +1195,25 @@ impl AgentPane {
                     chat.approve_all.remove("write_file");
                 }
                 // `[place, windows|unix]` while a remote workspace is open; nothing after.
-                self.host = args
+                let host = args
                     .first()
                     .map(|place| (place.clone(), args.get(1).is_some_and(|os| os == "windows")));
+                if self.host != host {
+                    for chat in &mut self.chats {
+                        if chat
+                            .run
+                            .batch
+                            .as_ref()
+                            .is_some_and(|b| b.history_preview.is_some())
+                        {
+                            chat.run.batch = None;
+                        }
+                        chat.changes.clear();
+                        chat.confirmed_changes.clear();
+                        chat.restoring = 0;
+                    }
+                }
+                self.host = host;
                 Ok(())
             }
             "agent.configure" => {
@@ -1533,7 +1549,9 @@ impl Pane for AgentPane {
     fn take_agent_restore(&mut self, id: u64) -> Vec<robotou_core::pane::AgentFileChange> {
         let chat = self.active_chat_mut();
         if chat.id == id {
-            std::mem::take(&mut chat.confirmed_changes)
+            let changes = std::mem::take(&mut chat.confirmed_changes);
+            chat.restoring += changes.len();
+            changes
         } else {
             Vec::new()
         }
@@ -1541,7 +1559,9 @@ impl Pane for AgentPane {
 
     fn agent_restore_result(&mut self, id: u64, file: &Path, result: Result<(), String>) {
         if let Some(index) = self.chat_index(id) {
-            batch::restored(&mut self.chats[index], file, result);
+            let chat = &mut self.chats[index];
+            chat.restoring = chat.restoring.saturating_sub(1);
+            batch::restored(chat, file, result);
         }
     }
 
@@ -1630,7 +1650,15 @@ impl Pane for AgentPane {
             ("Alt+W", "close chat", "subtab.close"),
             ("b", "stop reply", "agent.cancel"),
             ("y", "next provider", "agent.cycle_provider"),
-            ("", "Local file changes", "agent.history"),
+            (
+                "",
+                if self.host.is_some() {
+                    "SSH file changes"
+                } else {
+                    "Local file changes"
+                },
+                "agent.history",
+            ),
             ("", "Action history", "agent.log"),
             ("", "Agent settings", "settings.agent"),
         ]

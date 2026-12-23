@@ -511,6 +511,50 @@ fn approval_cannot_link_a_different_version_of_a_local_item() -> Result<()> {
 }
 
 #[test]
+fn task_summary_is_read_only_across_binding_pause_and_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let db = crate::personal::open(root, crate::todo::Tasks::SCHEMA)?;
+    db.execute_batch(
+        "INSERT INTO tasks(title,tags,priority) VALUES('private','',2),('step','',1);
+         INSERT INTO task_info(task_id,parent_id) VALUES(2,1);",
+    )?;
+    let before = db.total_changes();
+    assert_eq!(
+        todo_summary(&db, root, || false)?,
+        (Access::Setup, [0, 0, 1, 0])
+    );
+    assert_eq!(db.total_changes(), before);
+    tasks::bind_list(&db, "fixture", true)?;
+    db.execute_batch(
+        "WITH RECURSIVE series(i) AS (VALUES(3) UNION ALL SELECT i+1 FROM series WHERE i<10002)
+         INSERT INTO tasks(id,title,tags,priority) SELECT i,'private','',2 FROM series;
+         INSERT INTO todo_lists(id,name,cutoff,enabled) VALUES('a','paused',0,0),('b','old',7,1);
+         UPDATE todo_link SET remote='linked',bucket='' WHERE local=3;
+         UPDATE todo_link SET sent='uncertain',bucket='' WHERE local=4;
+         UPDATE todo_link SET remote='linked',bucket='paused' WHERE local=5;
+         UPDATE todo_link SET sent='uncertain',bucket='paused' WHERE local=6;
+         INSERT INTO task_info(task_id,list_name) VALUES(7,'old'),(8,'old'),(9,'unbound');
+         INSERT INTO task_info(task_id,parent_id) VALUES(10,1);
+         UPDATE tasks SET title='edited' WHERE id=3;",
+    )?;
+    drop(db);
+    let db = Connection::open_with_flags(
+        root.join("local.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    db.execute_batch("PRAGMA trusted_schema=OFF")?;
+    assert_eq!(tasks::local_tasks(&db)?, 5);
+    assert!(todo_summary(&db, root, || true).is_err());
+    assert_eq!(
+        todo_summary(&db, root, || false)?,
+        (Access::Manual, [9993, 2, 4, 1])
+    );
+    assert_eq!(db.total_changes(), 0);
+    Ok(())
+}
+
+#[test]
 fn new_task_after_binding_needs_write_access_then_uploads_exactly_once() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = open_bound(dir.path(), "todo", "fixture", true)?;
@@ -552,6 +596,8 @@ fn new_task_after_binding_needs_write_access_then_uploads_exactly_once() -> Resu
         )?;
         assert!(outcome == expected);
         assert_eq!(posts, usize::from(upload));
+        let counts = if upload { [0, 0, 0, 1] } else { [1, 0, 0, 0] };
+        assert_eq!(todo_summary(&db, dir.path(), || false)?.1, counts);
     }
     Ok(())
 }

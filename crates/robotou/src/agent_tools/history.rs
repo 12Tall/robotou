@@ -1,7 +1,9 @@
-//! Local user-initiated undo/redo. Never call a provider or turn a missing file into a new one.
+//! User-initiated undo/redo. Never call a provider or turn a missing file into a new one.
 use super::{diff, str_arg, App, PaneKind, Path, Value};
+use crate::remote_file_ops::{AgentSave, AgentWait, FetchPurpose, FetchResult};
 use robotou_core::{pane::AgentFileChange, t};
 use robotou_editor::buffer::{read_text, OpenError};
+use robotou_remote::Version;
 
 const LIMIT: u64 = 1024 * 1024;
 
@@ -31,15 +33,20 @@ impl App {
         Ok(text)
     }
 
-    pub(super) fn capture_agent_change(
+    fn history_link(&self) -> Option<(u64, u64)> {
+        self.remote.workspace.as_ref().map(|ws| {
+            ws.host_link().map_or((0, ws.generation), |link| {
+                (link.instance_id(), link.generation())
+            })
+        })
+    }
+
+    pub(crate) fn capture_agent_change(
         &self,
         root: &Path,
         name: &str,
         input: &Value,
     ) -> Option<AgentFileChange> {
-        if self.remote.workspace.is_some() {
-            return None;
-        }
         let path = str_arg(input, "path").ok()?;
         let file = self.resolve_tool_path(root, path, true).ok()?;
         let versions = self.clean_agent_text(&file).and_then(|before| {
@@ -67,6 +74,7 @@ impl App {
             file,
             path: path.to_owned(),
             workspace_generation: self.workspace_generation,
+            remote_link: self.history_link(),
             versions,
             undone: false,
         })
@@ -74,7 +82,7 @@ impl App {
 
     fn restore_agent_file(&mut self, change: &AgentFileChange) -> Result<(), String> {
         let (expected, replacement) = change.replacement().ok_or_else(conflict)?;
-        if self.remote.workspace.is_some()
+        if self.history_link() != change.remote_link
             || change.workspace_generation != self.workspace_generation
             || self
                 .resolve_tool_path(&self.files_root(), &change.path, true)
@@ -92,6 +100,108 @@ impl App {
         )
     }
 
+    // Lock this path with the same gate as preview reads. Validate again when
+    // the fetch completes, before changing either the editor or the cache.
+    fn restore_target(
+        &self,
+        change: &AgentFileChange,
+    ) -> Option<(robotou_core::workspace_fs::RelPath, Version)> {
+        let ws = self.remote.workspace.as_ref()?;
+        let (rel, path) = self.remote_target(&change.path, true).ok()?;
+        let entry = ws.copies.entries.get(rel.as_str())?;
+        (change.workspace_generation == self.workspace_generation
+            && change.remote_link == self.history_link()
+            && path == change.file
+            && entry.is_the_hosts()
+            && ws.file_ops.pending_generation(&path).is_none())
+        .then_some((rel, entry.base))
+    }
+
+    fn restore_result(&mut self, chat_id: u64, path: &Path, result: Result<(), String>) {
+        if let Some(agent) = self.panes.get_mut(&self.docks.agent) {
+            agent.agent_restore_result(chat_id, path, result);
+        }
+    }
+
+    pub(crate) fn finish_remote_restore(
+        &mut self,
+        chat_id: u64,
+        change: Box<AgentFileChange>,
+        path: &Path,
+        fetched: FetchResult,
+        saved_after_start: bool,
+    ) {
+        let checked = (|| {
+            let (_, base) = self.restore_target(&change).ok_or_else(conflict)?;
+            let (expected, _) = change.replacement().ok_or_else(conflict)?;
+            let data = fetched.map_err(|e| e.message)?;
+            if saved_after_start
+                || path != change.file
+                || base != data.version
+                || data.data != expected.as_bytes()
+            {
+                return Err(conflict());
+            }
+            self.restore_agent_file(&change)
+        })();
+        if let Err(reason) = checked {
+            self.restore_result(chat_id, &change.file, Err(reason));
+            return;
+        }
+        self.show_in_editor(
+            "editor.open_remote_copy",
+            vec![path.to_string_lossy().into_owned()],
+        );
+        self.remote_agent_file_saved(path, AgentWait::Restore { chat_id, change });
+    }
+
+    // Only a matching host acknowledgement can publish history or flip undo
+    // to redo. The journal may still retain a later local save for this path.
+    fn acknowledged(&self, change: &AgentFileChange, restore: bool) -> bool {
+        let Some((_, version)) = self.restore_target(change) else {
+            return false;
+        };
+        let Some((after, replacement)) = change.replacement() else {
+            return !restore;
+        };
+        let text = if restore { replacement } else { after };
+        version == Version::of(text.as_bytes(), version.mtime)
+    }
+
+    pub(crate) fn finish_agent_save(&mut self, wait: AgentWait, saved: AgentSave) {
+        match wait {
+            AgentWait::Tool {
+                chat_id,
+                call_id,
+                done,
+                change,
+            } => {
+                let (ok, answer) = match saved {
+                    AgentSave::Uploaded => {
+                        if let Some(change) = change.filter(|c| self.acknowledged(c, false)) {
+                            if let Some(agent) = self.panes.get_mut(&self.docks.agent) {
+                                agent.agent_file_changed(chat_id, *change);
+                            }
+                        }
+                        (true, format!("{done} ({})", t!("saved on the host")))
+                    }
+                    AgentSave::Queued => (true, done),
+                    AgentSave::Failed(message) => (false, message),
+                };
+                self.answer_agent(chat_id, call_id, ok, answer);
+            }
+            AgentWait::Restore { chat_id, change } => {
+                let result =
+                    if matches!(saved, AgentSave::Uploaded) && self.acknowledged(&change, true) {
+                        Ok(())
+                    } else {
+                        Err(t!("SSH upload not confirmed · check sync status"))
+                    };
+                self.restore_result(chat_id, &change.file, result);
+            }
+        }
+    }
+
     pub(crate) fn restore_agent_files(&mut self, chat_id: u64) {
         let Some(agent) = self.panes.get_mut(&self.docks.agent) else {
             return;
@@ -99,11 +209,28 @@ impl App {
         let changes = agent.take_agent_restore(chat_id);
         let mut changed = false;
         for change in changes {
+            if change.remote_link.is_some() {
+                let path = change.file.clone();
+                let result = self.restore_target(&change).and_then(|(rel, _)| {
+                    self.remote
+                        .workspace
+                        .as_mut()?
+                        .file_ops
+                        .start_fetch(rel, FetchPurpose::Restore(chat_id, Box::new(change)))
+                        .ok()
+                });
+                if result.is_none() {
+                    self.restore_result(
+                        chat_id,
+                        &path,
+                        Err(t!("SSH file or connection changed · skipped")),
+                    );
+                }
+                continue;
+            }
             let result = self.restore_agent_file(&change);
             changed |= result.is_ok();
-            if let Some(agent) = self.panes.get_mut(&self.docks.agent) {
-                agent.agent_restore_result(chat_id, &change.file, result);
-            }
+            self.restore_result(chat_id, &change.file, result);
         }
         if changed && self.ws.active_tab().docks.git {
             let _ = self.run_git_command("git.refresh", Vec::new());

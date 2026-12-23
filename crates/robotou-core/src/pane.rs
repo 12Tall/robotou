@@ -37,15 +37,26 @@ pub enum AgentFileReview {
     Unavailable(String),
 }
 
-/// A local write retained in memory only. Never serialize the snapshots into a session.
-#[derive(Clone)]
+/// A workspace write retained in memory only. Never serialize the snapshots into a session.
+#[derive(Clone, PartialEq)]
 pub struct AgentFileChange {
     pub file: PathBuf,
     pub path: String,
     pub workspace_generation: u64,
+    /// SSH link identity and generation at approval. None for local changes.
+    pub remote_link: Option<(u64, u64)>,
     /// Before and after, or a reason to leave this file alone.
     pub versions: Result<(Arc<str>, Arc<str>), String>,
     pub undone: bool,
+}
+
+impl std::fmt::Debug for AgentFileChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentFileChange")
+            .field("path", &self.path)
+            .field("undone", &self.undone)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AgentFileChange {

@@ -33,7 +33,11 @@ const NO_SERVER: &str = "no connection to the host's robotou server";
 impl App {
     /// The workspace path of the agent's `path`, and its copy in the cache. An error when it
     /// leaves the project (or, with `writing`, is in `.git`).
-    fn remote_target(&self, path: &str, writing: bool) -> Result<(RelPath, PathBuf), String> {
+    pub(crate) fn remote_target(
+        &self,
+        path: &str,
+        writing: bool,
+    ) -> Result<(RelPath, PathBuf), String> {
         let workspace = self
             .remote
             .workspace
@@ -284,6 +288,11 @@ impl App {
             let (ok, text) = self.read_file_tool(&root, input);
             return self.answer_agent(chat_id, call_id, ok, text);
         }
+        let change = if chat_id < crate::plugin_requests::PLUGIN_CHAT {
+            self.capture_agent_change(&root, name, input).map(Box::new)
+        } else {
+            None
+        };
         let (ok, text) = if name == "write_file" {
             self.write_tool(&root, input)
         } else {
@@ -296,17 +305,13 @@ impl App {
         // sent to local language servers.
         let arg = local.to_string_lossy().into_owned();
         self.show_in_editor("editor.open_remote_copy", vec![arg]);
-        self.send_agent_write(chat_id, call_id, &local, text);
-    }
-
-    /// Saves the copy the agent wrote to the host; the agent is answered with the outcome.
-    fn send_agent_write(&mut self, chat_id: u64, call_id: String, local: &Path, done: String) {
         self.remote_agent_file_saved(
-            local,
-            AgentWait {
+            &local,
+            AgentWait::Tool {
                 chat_id,
                 call_id,
-                done,
+                done: text,
+                change,
             },
         );
     }

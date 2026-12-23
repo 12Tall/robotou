@@ -49,6 +49,7 @@ pub(crate) enum FetchPurpose {
     Database,
     /// Neither pass publishes a copy until the confirmed version has been checked.
     Review(Box<crate::agent_remote::ReviewRead>),
+    Restore(u64, Box<robotou_core::pane::AgentFileChange>),
     /// An agent tool call that needs the file first.
     Agent {
         chat_id: u64,
@@ -58,12 +59,25 @@ pub(crate) enum FetchPurpose {
     },
 }
 
+pub(crate) enum AgentSave {
+    Uploaded,
+    Queued,
+    Failed(String),
+}
+
 /// An agent or plugin call waiting for its saved text to reach the host.
 #[derive(Debug, Clone)]
-pub(crate) struct AgentWait {
-    pub chat_id: u64,
-    pub call_id: String,
-    pub done: String,
+pub(crate) enum AgentWait {
+    Tool {
+        chat_id: u64,
+        call_id: String,
+        done: String,
+        change: Option<Box<robotou_core::pane::AgentFileChange>>,
+    },
+    Restore {
+        chat_id: u64,
+        change: Box<robotou_core::pane::AgentFileChange>,
+    },
 }
 
 /// An I/O error that can be kept while an uncertain move is reconciled.
@@ -1165,7 +1179,7 @@ impl RemoteFileOps {
         let permit = self.reserve(vec![HeldPath::file(rel.clone())], None, RunningKind::Fetch)?;
         let files = Arc::clone(&self.files);
         spawn_finished(permit, move || {
-            let result = if matches!(purpose, FetchPurpose::Review(_)) {
+            let result = if matches!(purpose, FetchPurpose::Review(_) | FetchPurpose::Restore(..)) {
                 // A failed path check is never evidence that a new file can be created.
                 files
                     .check_inside(&rel, true)

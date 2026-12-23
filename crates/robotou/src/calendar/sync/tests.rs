@@ -312,3 +312,51 @@ fn calendar_destination_uploads_once_and_cannot_detach_a_frozen_post() -> Result
     assert!(events(&db)?[0].1.title == "Private");
     Ok(())
 }
+
+#[test]
+fn summary_counts_large_calendars_without_changing_upload_state() -> Result<()> {
+    use crate::calendar::destination::{summary, Access};
+    let (db, _) = setup()?;
+    let home = tempfile::tempdir()?;
+    db.execute_batch(
+        "WITH RECURSIVE series(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM series WHERE i<10000)
+         INSERT INTO events(id,spec) SELECT i,'2027-01-01 | private' FROM series;
+         UPDATE sync_link SET remote_id=local_id,base='2027-01-01 | private' WHERE local_id>10;
+         UPDATE sync_link SET sent='unconfirmed' WHERE local_id IN (1,2,3);
+         INSERT INTO sync_conflicts(local_id) VALUES(2);
+         INSERT INTO sync_unsupported(remote_id) VALUES('12');
+         UPDATE events SET spec='2027-01-02 | changed' WHERE id=11;
+         DELETE FROM events WHERE id IN (10,13);",
+    )?;
+    let rows_before = db.total_changes();
+    let calls = std::cell::Cell::new(0);
+    assert!(summary(&db, home.path(), || {
+        calls.set(calls.get() + 1);
+        calls.get() == 50
+    })
+    .is_err());
+    assert_eq!(calls.get(), 50);
+    // Six unsent creates, one edit, two uncertain creates, three reviews.
+    assert_eq!(
+        summary(&db, home.path(), || false)?,
+        (Access::Manual, [7, 2, 3, 9987])
+    );
+    assert_eq!(db.total_changes(), rows_before);
+    Ok(())
+}
+
+#[test]
+fn local_count_survives_binding_without_enrolling_private_events() -> Result<()> {
+    use crate::calendar::destination::local_events;
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(Calendar::SCHEMA)?;
+    db.execute(
+        "INSERT INTO events(spec) VALUES('2027-01-01 | private')",
+        [],
+    )?;
+    assert_eq!(local_events(&db)?, 1);
+    bind(&db, "account", "calendar")?;
+    db.execute("INSERT INTO events(spec) VALUES('2027-01-02 | queued')", [])?;
+    assert_eq!(local_events(&db)?, 1);
+    Ok(())
+}

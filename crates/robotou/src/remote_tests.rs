@@ -7892,6 +7892,53 @@ mod ssh_review {
 
     #[cfg(unix)]
     #[test]
+    fn file_review_rejects_a_different_ssh_link_even_at_the_same_generation() {
+        let (host, mut app, fake) = setup("review-replace");
+        let (_server, first) = crate::agent_remote::server_for_tests();
+        let (_other, second) = crate::agent_remote::server_for_tests();
+        first.client().unwrap();
+        second.client().unwrap();
+        assert_eq!(first.generation(), second.generation());
+        *host.link.lock().unwrap() = Some(first);
+        ask(&mut app, &fake, vec![edit()]);
+        wait_for_text(&mut app, "[Approve]");
+        *host.link.lock().unwrap() = Some(second);
+        press(&mut app, KeyCode::Enter);
+        wait_until(&mut app, "review result", |_| fake.requests().len() == 2);
+        wait_idle(&mut app);
+        let results = result_text(&fake, 1);
+        assert!(
+            results[0].0 && results[0].1.contains("fresh review"),
+            "{results:?}"
+        );
+        assert_eq!(host.stores.load(Ordering::SeqCst), 0);
+        assert!(!app.files_root().join("README.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_the_link_while_fetching_cannot_produce_an_approval() {
+        let (host, mut app, fake) = setup("review-fetch-replace");
+        let (_server, first) = crate::agent_remote::server_for_tests();
+        let (_other, second) = crate::agent_remote::server_for_tests();
+        first.client().unwrap();
+        second.client().unwrap();
+        *host.link.lock().unwrap() = Some(first);
+        host.hold_fetches.store(true, Ordering::SeqCst);
+        ask(&mut app, &fake, vec![edit()]);
+        wait_until(&mut app, "no review read", |_| {
+            host.fetch_started.load(Ordering::SeqCst)
+        });
+        *host.link.lock().unwrap() = Some(second);
+        host.hold_fetches.store(false, Ordering::SeqCst);
+        let shown = wait_for_text(&mut app, "SSH review unavailable");
+        assert!(!shown.contains("[Approve"), "{shown}");
+        assert_eq!(host.stores.load(Ordering::SeqCst), 0);
+        assert!(!app.files_root().join("README.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn command_review_rejects_a_different_ssh_link_even_at_the_same_generation() {
         let (host, mut app, fake) = setup("command-review");
         let (_server, first) = crate::agent_remote::server_for_tests();
@@ -8060,6 +8107,131 @@ mod ssh_review {
             if dirty {
                 assert!(app.current_text(&path).unwrap().contains('x'));
             }
+        }
+    }
+
+    fn history_edit(name: &str) -> (Arc<DirFiles>, App, Fake) {
+        let (host, mut app, fake) = setup(name);
+        ask(&mut app, &fake, vec![edit()]);
+        wait_for_text(&mut app, "[Approve]");
+        press(&mut app, KeyCode::Enter);
+        wait_until(&mut app, "saved on host", |_| fake.requests().len() == 2);
+        wait_idle(&mut app);
+        (host, app, fake)
+    }
+
+    fn review_history(app: &mut App) {
+        app.run_cmdline("agent history");
+        let shown = screen_text_sized(app, 150, 38);
+        assert!(
+            shown.contains("SSH file changes") && shown.contains("README.md"),
+            "{shown}"
+        );
+        press(app, KeyCode::Char(' '));
+        press(app, KeyCode::Enter);
+        let shown = screen_text_sized(app, 150, 38);
+        assert!(
+            shown.contains("Confirm decisions") && shown.contains("SSH · dev:"),
+            "{shown}"
+        );
+    }
+
+    fn confirm_history(app: &mut App) {
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    }
+
+    #[test]
+    fn ssh_history_undo_redo_waits_for_receipts_without_model_calls() {
+        let (host, mut app, fake) = history_edit("history-ssh");
+        review_history(&mut app);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(host.stores.load(Ordering::SeqCst), 1);
+        for (index, text, label) in [
+            (2, "remote readme\n", "Undone"),
+            (3, "new title\n", "Reapplied"),
+        ] {
+            review_history(&mut app);
+            host.hold_save_replies.store(true, Ordering::SeqCst);
+            confirm_history(&mut app);
+            wait_until(&mut app, "history upload", |_| {
+                host.stores.load(Ordering::SeqCst) == index
+            });
+            let early = screen_text_sized(&mut app, 150, 38);
+            host.hold_save_replies.store(false, Ordering::SeqCst);
+            assert!(!early.contains(label), "{early}");
+            wait_for_text(&mut app, label);
+            assert_eq!(
+                std::fs::read_to_string(host.root.join("README.md")).unwrap(),
+                text
+            );
+            assert_eq!(fake.requests().len(), 2);
+        }
+    }
+
+    #[test]
+    fn ssh_history_conflict_after_fetch_never_reports_a_successful_undo() {
+        let (host, mut app, fake) = history_edit("history-store-race");
+        review_history(&mut app);
+        host.store_started.store(false, Ordering::SeqCst);
+        host.hold_saves.store(true, Ordering::SeqCst);
+        confirm_history(&mut app);
+        wait_until(&mut app, "checked upload", |_| {
+            host.store_started.load(Ordering::SeqCst)
+        });
+        std::fs::write(host.root.join("README.md"), "concurrent").unwrap();
+        host.hold_saves.store(false, Ordering::SeqCst);
+        wait_until(&mut app, "conflicted upload", |app| files_idle(app));
+        assert_eq!(
+            std::fs::read_to_string(host.root.join("README.md")).unwrap(),
+            "concurrent"
+        );
+        assert_eq!(fake.requests().len(), 2);
+        review_history(&mut app);
+        let shown = screen_text_sized(&mut app, 150, 38);
+        assert!(shown.contains("Undo 1 · Redo 0"), "{shown}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_history_rechecks_the_link_after_a_delayed_fetch() {
+        let (host, mut app, fake) = history_edit("history-reconnect");
+        review_history(&mut app);
+        host.fetch_started.store(false, Ordering::SeqCst);
+        host.hold_fetches.store(true, Ordering::SeqCst);
+        confirm_history(&mut app);
+        wait_until(&mut app, "pending undo", |_| {
+            host.fetch_started.load(Ordering::SeqCst)
+        });
+        let (_server, replacement) = crate::agent_remote::server_for_tests();
+        *host.link.lock().unwrap() = Some(replacement);
+        host.hold_fetches.store(false, Ordering::SeqCst);
+        wait_until(&mut app, "stale restore", |app| files_idle(app));
+        assert_eq!(host.stores.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            std::fs::read_to_string(host.root.join("README.md")).unwrap(),
+            "new title\n"
+        );
+        assert_eq!(fake.requests().len(), 2);
+    }
+
+    #[test]
+    fn ssh_history_leaves_concurrent_changes_and_offline_copies_alone() {
+        for offline in [true, false] {
+            let (host, mut app, fake) = history_edit("history-race");
+            review_history(&mut app);
+            host.offline.store(offline, Ordering::SeqCst);
+            if !offline {
+                std::fs::write(host.root.join("README.md"), "another edit").unwrap();
+            }
+            confirm_history(&mut app);
+            wait_until(&mut app, "history recheck", |app| files_idle(app));
+            assert_eq!(host.stores.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                std::fs::read_to_string(app.files_root().join("README.md")).unwrap(),
+                "new title\n"
+            );
+            assert_eq!(fake.requests().len(), 2);
         }
     }
 

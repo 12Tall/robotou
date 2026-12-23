@@ -433,7 +433,12 @@ impl App {
         let changed = false;
         #[cfg(any(target_os = "linux", windows))]
         let changed = changed | self.poll_drafts();
-        self.tick() | changed
+        let center_changed = if let Mode::SyncCenter(center) = &mut self.mode {
+            center.update(&self.sync_view)
+        } else {
+            false
+        };
+        self.tick() | changed | center_changed
     }
 }
 
@@ -602,10 +607,7 @@ impl Desk {
             // Only one slot handles input at a time. Lend it the desk clipboard,
             // including any cut's original slot and generation, without cloning it.
             slot.desk.clipboard = app.desk.clipboard.take();
-            let dirty = slot.tick_slot() | slot.sync_view.follow(&mut app.sync_view);
-            if let Mode::SyncCenter(center) = &mut slot.mode {
-                center.update(&slot.sync_view);
-            }
+            let dirty = slot.sync_view.follow(&mut app.sync_view) | slot.tick_slot();
             let can_return = app.modal.is_none()
                 && matches!(app.mode, Mode::Normal)
                 && app.desk.request.is_none()

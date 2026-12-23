@@ -151,6 +151,11 @@ Scroll with the wheel, arrows or PgUp/PgDn. Use the toolbar or Left and Right to
 At the bottom of a PDF page, PgDn advances to the next page. At the top, PgUp goes back.
 F5 renders the same snapshot again.
 Reopen to read source edits. A mail tab clears its contents when the vault locks.
+The first render starts as soon as the content and view size are available.
+While you resize a window, the [mail reader](architecture/desktop-mail-body-resize.png)
+and rich preview tabs keep the current page visible if its pixels fit within 4 MiB.
+The final size is rendered after 150 ms without another size change.
+Returning to the original size during that interval reuses the retained page.
 When you switch tabs or workspaces, pending renders stop. Hidden pages above 4 MiB release their pixels immediately.
 Smaller pages remain cached for up to 15 seconds. A returning tab renders the same snapshot at the saved page and scroll position.
 
@@ -2522,9 +2527,10 @@ Repeated paths, mixed tools and incomplete previews use the regular cards.
 | **Ctrl+S** on confirmation | Apply marked changes once and reject the rest. No marks means reject all. |
 
 Each file is checked immediately before writing. A failed write leaves earlier successful changes in place.
-### Undo and redo local Agent edits
+### Undo and redo Agent edits
 
-Right-click the Agent pane and choose **Local file changes** or run `agent history`.
+Right-click the Agent pane and choose **Local file changes** or [SSH file changes](architecture/desktop-agent-ssh-undo.png).
+The command `agent history` opens the same view.
 The [file list](architecture/desktop-agent-history.png) shows the latest successful edit for each path in this chat.
 The highlighted diff compares the two recorded versions in the direction of the proposed change.
 
@@ -2536,7 +2542,12 @@ The highlighted diff compares the two recorded versions in the direction of the 
   The app checks the workspace, file path, disk and open editor again before each write.
   A conflict skips that file and leaves earlier successes in place. Inspect the [individual results](architecture/desktop-agent-history-result.png).
 
-This history covers local UTF-8 files. Newly created files are kept. Files with unsaved edits at approval,
+For SSH, review the host and project on the confirmation screen. Each change is tied to its original connection.
+Robotou checks the host file before touching the cache and uploads with the original version check.
+Wait for the host to confirm before reopening history. After reconnecting, old entries cannot write to the new connection.
+If a save loses its reply, check the SSH sync status before retrying. The journal can still hold a pending upload.
+
+This history covers local and remote UTF-8 files. Newly created files are kept. Files with unsaved edits at approval,
 multiple open editors or either version above 1 MiB are kept too. Each chat holds up to 24 paths and
 4 MiB of text across both versions, evicting older entries first. The snapshots stay in memory until
 the chat closes. They are not sent to the model or saved for session restore.
@@ -2552,6 +2563,7 @@ reconnect or resolve any sync conflict and ask for a new proposal.
 
 SSH file approvals apply once. On [confirmation](architecture/desktop-agent-ssh-confirm.png)
 the app reads the host file again and checks the workspace, connection, synced copy and editor text.
+Reconnecting or replacing the SSH connection requires a fresh review, even at the same path.
 Saving an edited buffer includes its unsaved changes. A new file may only be created at a missing path.
 If one proposal is stale, that file is skipped and the other approved changes can still succeed.
 Inspect the [per-file results](architecture/desktop-agent-ssh-result.png) before retrying.
@@ -2888,7 +2900,9 @@ open. If any row fails, nothing is added. A batch can contain up to 100 items,
   tasks in the current filtered view, including rows off screen. Shift+D
   completes the selection (reopens it in Done). Esc clears marks without
   saving. If another session changed a selected task, the entire batch
-  rolls back; Esc then F5 reloads the list.
+  rolls back. Esc then F5 reloads the list.
+  After a successful change, click the [count in the header](architecture/desktop-todo-completed.png)
+  or press **4** for Done or **1** for Open to see the destination list.
 - t opens timing for an open task. Use Tab, F2 or clicks to set the date,
   local time, repeat rule and optional alert (0–1439 minutes before the
   deadline). Date-only tasks become overdue the next day. Clearing the
@@ -3827,8 +3841,21 @@ Open **View → [Sync center](architecture/desktop-sync.png)** or run `sync cent
 Choose Mail, Calendar or Microsoft To Do with the mouse or **↑/↓**. **Enter** opens the module.
 **S** opens its sync settings. **F5** runs just that module if selected in settings.
 **H** opens the scheduler history. **Esc** returns without starting a job.
-The table shows timer and explicit scheduler results in this session. The calendar detail uses
-local series counts. An unconfirmed upload stays separate from pending changes and confirmed items.
+The table shows the latest scheduled or manual result for each module in this session.
+In a [narrow window](architecture/desktop-sync-compact.png), select a row to see more detail.
+Yellow indicates that a module needs attention or only downloads changes. A zero write count
+means no cloud write was acknowledged. Press **H** for a detailed report.
+
+Select Calendar or [To Do](architecture/desktop-sync-todo.png) to read counts from local storage.
+Changing rows or closing the center drops the result without interrupting an active sync.
+Viewing counts never starts sign-in or sends an upload.
+
+- Calendar counts event series, including entries kept local before linking Outlook.
+- To Do counts top-level tasks once each. **Not uploaded** covers new tasks in enabled lists.
+  **Upload unconfirmed** means a create request still needs a receipt, even if its list is now paused.
+  **Local / paused** includes private tasks and tasks outside the active lists.
+  **Linked** means a cloud record exists. Further edits may still need syncing.
+
 Use **Shift+S** inside Calendar or Todo to review permissions and conflicts.
 
 Press **Alt+S** or click **Sync now** in the status bar to run the selected
@@ -4032,8 +4059,10 @@ client secret, password or token.
    remote write. Declined changes remain pending. A deletion can affect an
    entire series. Confirmed remote deletions remove the local row and keep a
    recovery copy in the local SQLite database. Missing pages are not deletions.
-4. For conflicts, keep the local version private and track the Outlook
-   version separately, or decline and leave the conflict blocked. Calendar
+4. For conflicts, compare both versions. **Y Apply** keeps the local version private and tracks
+   the Outlook version separately. If one side deleted the event, only the remaining version is kept.
+   This decision leaves Outlook unchanged. **N Later** or **Enter** leaves the conflict pending.
+   If the link changes during review, reopen sync and review it again. Calendar
    data, synchronization state and recovery copies are **not encrypted**.
    If automatic sync is enabled, turn it off separately in Settings.
 

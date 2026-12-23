@@ -341,3 +341,29 @@ fn opening_center_does_not_select_or_run_sync_and_esc_returns_to_the_pane() {
     assert!(matches!(app.mode, crate::modes::Mode::Normal));
     assert_eq!(app.focused_id(), focused);
 }
+
+#[test]
+fn history_is_shared_across_ticks_and_replaced_only_after_receipts() {
+    let mut app = App::new_default();
+    let now = Instant::now();
+    let mut hub = Hub::with_settings(Settings::read("[sync]\ncalendar=true").unwrap(), now);
+    for _ in 0..55 {
+        hub.record(1, Outcome::Failed);
+    }
+    hub.tick(&mut app, now, None, no_start);
+    let previous = app.sync_view.history.clone();
+    assert_eq!(previous.lines().count(), 50);
+    assert!(!hub.tick(&mut app, now, None, no_start));
+    assert!(Arc::ptr_eq(&previous, &app.sync_view.history));
+    hub.record(1, Outcome::Synced);
+    assert!(hub.tick(&mut app, now, None, no_start));
+    assert!(!Arc::ptr_eq(&previous, &app.sync_view.history));
+    assert!(app
+        .sync_view
+        .history
+        .lines()
+        .next()
+        .unwrap()
+        .contains(tr("Synced")));
+    assert_eq!(app.sync_view.history.lines().count(), 50);
+}

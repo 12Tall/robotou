@@ -40,7 +40,7 @@ impl App {
             host,
             &place.root,
             place.windows,
-            std::sync::Arc::as_ptr(&place.link) as usize,
+            place.link.instance_id(),
             generation,
             input,
         ))

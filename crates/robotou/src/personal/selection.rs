@@ -33,7 +33,9 @@ impl<B: Board> Planner<B> {
                     self.board.action(code, Some((&tx, key)))?;
                 }
                 tx.commit()?;
+                let count = self.marked.len();
                 self.refresh();
+                self.toggled_tasks = count;
                 return Ok(());
             }
             _ => return Ok(()),

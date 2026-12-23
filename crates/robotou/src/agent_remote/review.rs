@@ -18,6 +18,7 @@ pub(crate) struct ReviewRead {
     input: Value,
     expected: Option<Review>,
     workspace: u64,
+    link: Option<(u64, u64)>,
 }
 
 fn changed() -> String {
@@ -40,6 +41,12 @@ impl App {
             input,
             expected,
             workspace: self.workspace_generation,
+            link: self
+                .remote
+                .workspace
+                .as_ref()
+                .and_then(|ws| ws.host_link())
+                .map(|link| (link.instance_id(), link.generation())),
         };
         let result = (|| {
             let (rel, file) = self.remote_target(str_arg(&read.input, "path")?, true)?;
@@ -178,9 +185,18 @@ impl App {
         let old = editor.as_deref().unwrap_or(original);
         let mut hash = Sha256::new();
         // A reconnect can finish on the worker before the next UI poll.
-        let generation = ws
+        let link = ws
             .host_link()
-            .map_or(ws.generation, |link| link.generation());
+            .map(|link| (link.instance_id(), link.generation()));
+        // A first preview can itself open a lazy connection.
+        if link != read.link
+            && !matches!((read.link, link),
+            (Some((a, 0)), Some((b, 1))) if a == b && read.expected.is_none())
+        {
+            return Err(changed());
+        }
+        let (instance, generation) = link.unwrap_or((0, ws.generation));
+        hash.update(instance.to_le_bytes());
         hash.update(generation.to_le_bytes());
         hash.update(
             serde_json::to_vec(&(&ws.destination, &ws.root, &read.name, &read.input, host))

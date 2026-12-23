@@ -3908,7 +3908,7 @@ impl App {
                 let history = if self.sync_view.history.is_empty() {
                     t!("No sync attempts yet.")
                 } else {
-                    self.sync_view.history.clone()
+                    self.sync_view.history.to_string()
                 };
                 self.show_in_editor(
                     "editor.open_scratch",
@@ -4713,7 +4713,7 @@ fn build_registry() -> CommandRegistry {
             "Agent: copy the text selected in the messages",
         )
         .slash("agent copy"),
-        CommandSpec::new("agent.history", "Agent: review local file changes")
+        CommandSpec::new("agent.history", "Agent: review workspace file changes")
             .slash("agent history"),
         CommandSpec::new("agent.log", "Agent: action log of this chat").slash("agent log"),
         CommandSpec::new("agent.compare", "Agent: same task on every provider")

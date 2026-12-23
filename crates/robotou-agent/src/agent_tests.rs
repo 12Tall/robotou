@@ -1998,6 +1998,7 @@ fn file_history_is_bounded_private_and_confirmations_are_consumed_once() {
         file: format!("/workspace/{i}").into(),
         path: format!("text-{i}"),
         workspace_generation: 77,
+        remote_link: None,
         versions: Ok(("original-private".into(), "x".repeat(size).into())),
         undone: false,
     };

@@ -70,6 +70,18 @@ fn keep_both_detaches_local_copy_and_tracks_only_the_remote_version() -> Result<
     receive(&db, &Change::Put(record))?;
     resolve(&db, |_, _| Ok(false))?;
     assert_eq!(events(&db)?.len(), 1);
+    // The same text on a newly bound link does not inherit earlier consent.
+    assert!(resolve(&db, |_, _| {
+        db.execute("UPDATE sync_link SET txid='replacement'", [])?;
+        Ok(true)
+    })
+    .is_err());
+    assert_eq!(events(&db)?.len(), 1);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM sync_conflicts", [], |r| r
+            .get::<_, i64>(0))?,
+        1
+    );
     resolve(&db, |local, remote| {
         ensure!(
             local.unwrap().contains("Private") && remote.unwrap().contains("From cloud"),

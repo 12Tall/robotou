@@ -531,16 +531,42 @@ fn reconcile(
     Ok(pending)
 }
 
+// Share the scheduler's eligibility rules without reading titles, notes or payloads.
+// A paused list may still contain a create awaiting its first acknowledgement.
+const TASK_STATUS: &str = "SELECT l.local IS NULL OR b.enabled IS NOT 1
+        OR (l.remote IS NULL AND l.sent IS NULL AND l.local<=b.cutoff) AS local_only,
+        l.sent IS NOT NULL, l.remote IS NOT NULL
+     FROM tasks t LEFT JOIN task_info i ON i.task_id=t.id
+     LEFT JOIN todo_link l ON l.local=t.id
+     LEFT JOIN todo_lists b ON b.name=coalesce(l.bucket,i.list_name,'')
+     WHERE i.parent_id IS NULL";
+
 pub(super) fn local_tasks(db: &Connection) -> Result<i64> {
     Ok(db.query_row(
-        "SELECT count(*) FROM tasks t LEFT JOIN task_info i ON i.task_id=t.id
-         LEFT JOIN todo_link l ON l.local=t.id
-         LEFT JOIN todo_lists b ON b.name=coalesce(l.bucket,i.list_name,'')
-         WHERE i.parent_id IS NULL AND (l.local IS NULL OR b.enabled IS NOT 1
-            OR (l.remote IS NULL AND l.sent IS NULL AND l.local<=b.cutoff))",
+        &format!("SELECT count(*) FROM ({TASK_STATUS}) WHERE local_only"),
         [],
         |r| r.get(0),
     )?)
+}
+
+pub(super) fn counts(db: &Connection, cancelled: impl Fn() -> bool) -> Result<[usize; 4]> {
+    let mut counts = [0; 4];
+    let mut query = db.prepare(TASK_STATUS)?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        ensure!(!cancelled(), "task summary closed");
+        let index = if row.get(1)? {
+            1 // Unconfirmed takes precedence even when the list is now paused.
+        } else if row.get(0)? {
+            2 // Local or paused
+        } else if row.get(2)? {
+            3 // Linked, possibly with local edits
+        } else {
+            0 // Not uploaded
+        };
+        counts[index] += 1;
+    }
+    Ok(counts)
 }
 
 // Never infer a cloud list from the local label. Only the explicitly

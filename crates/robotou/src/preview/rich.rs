@@ -17,6 +17,7 @@ use super::{hosts::ReadFile, FILE_LIMIT};
 const MAX_PIXELS: usize = 16_000_000;
 const MAX_HEADER: u64 = 8192;
 const SMALL_PAGE: usize = 4 * 1024 * 1024;
+const RESIZE_DELAY: Duration = Duration::from_millis(150);
 const WARM_TAB: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,20 +56,20 @@ struct Picture {
     rgba: Arc<Vec<u8>>,
 }
 
+type RenderRequest = (u32, u32, usize);
+
 struct Snapshot {
-    request: (u32, u32, usize),
+    request: RenderRequest,
     rx: Receiver<Result<Picture, String>>,
     cancel: Arc<AtomicBool>,
 }
 
 impl Snapshot {
-    fn start(kind: Kind, data: Arc<[u8]>, request: (u32, u32, usize)) -> Self {
+    fn start(kind: Kind, data: Arc<[u8]>, request: RenderRequest) -> Self {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&cancel);
         std::thread::spawn(move || {
-            // Coalesce intermediate geometry updates during a window drag.
-            std::thread::sleep(Duration::from_millis(150));
             if stopped.load(Ordering::Acquire) {
                 return;
             }
@@ -101,7 +102,8 @@ pub(super) struct RichPane {
     data: Option<Arc<[u8]>>,
     snapshot: Option<Snapshot>,
     picture: Option<Picture>,
-    rendered_request: Option<(u32, u32, usize)>,
+    rendered_request: Option<RenderRequest>,
+    resize: Option<(RenderRequest, Instant)>,
     buttons: Vec<Button>,
     page_count: usize,
     error: Option<String>,
@@ -131,6 +133,7 @@ impl RichPane {
             snapshot: None,
             picture: None,
             rendered_request: None,
+            resize: None,
             buttons: Vec::new(),
             page_count: 0,
             error: None,
@@ -152,6 +155,7 @@ impl RichPane {
             snapshot: None,
             picture: None,
             rendered_request: None,
+            resize: None,
             buttons: Vec::new(),
             page_count: 0,
             error: None,
@@ -194,30 +198,69 @@ impl RichPane {
             height.clamp(64, 4096)
         };
         let request = (width.clamp(64, 4096), height, self.page);
-        if self
-            .snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.request == request)
-            || self.rendered_request == Some(request)
+        if self.rendered_request == Some(request)
+            && self.resize.is_none()
+            && self.snapshot.is_none()
         {
             return;
         }
-        let Some(data) = self.data.as_ref().map(Arc::clone) else {
+        self.queue_render(request, Instant::now());
+    }
+
+    fn queue_render(&mut self, request: RenderRequest, now: Instant) {
+        if self.data.is_none()
+            || self.resize.is_some_and(|(size, _)| size == request)
+            || self.snapshot.as_ref().is_some_and(|s| s.request == request)
+        {
             return;
-        };
+        }
+        let resizing = self.resize.is_some() || self.snapshot.is_some() || self.picture.is_some();
+        self.cancel_render();
+        // Going back to the original geometry during a drag needs no new process.
+        if self.rendered_request == Some(request) {
+            return;
+        }
+        if resizing {
+            // Retain only a small frame of this very page during reflow. The
+            // desktop painter clips it to the new viewport without making a copy.
+            if self
+                .picture
+                .as_ref()
+                .is_some_and(|p| p.rgba.len() > SMALL_PAGE)
+            {
+                self.picture = None;
+                self.rendered_request = None;
+            }
+            self.resize = Some((request, now + RESIZE_DELAY));
+        } else {
+            self.start_render(request);
+        }
+    }
+
+    fn take_resize(&mut self, now: Instant) -> Option<RenderRequest> {
+        let (request, deadline) = self.resize?;
+        if now < deadline {
+            return None;
+        }
+        self.resize = None;
+        Some(request)
+    }
+
+    fn start_render(&mut self, request: RenderRequest) {
+        if let Some(data) = &self.data {
+            self.snapshot = Some(Snapshot::start(self.kind, data.clone(), request));
+        }
+    }
+
+    fn cancel_render(&mut self) {
+        self.resize = None;
         if let Some(snapshot) = self.snapshot.take() {
             snapshot.stop();
         }
-        self.picture = None;
-        self.rendered_request = None;
-        self.error = None;
-        self.snapshot = Some(Snapshot::start(self.kind, data, request));
     }
 
     fn discard_pixels(&mut self) {
-        if let Some(snapshot) = self.snapshot.take() {
-            snapshot.stop();
-        }
+        self.cancel_render();
         self.picture = None;
         self.buttons.clear();
         self.rendered_request = None;
@@ -378,9 +421,7 @@ impl robotou_core::graphics::HtmlBody for RichPane {
 
 impl Drop for RichPane {
     fn drop(&mut self) {
-        if let Some(snapshot) = &self.snapshot {
-            snapshot.stop();
-        }
+        self.cancel_render();
     }
 }
 
@@ -515,6 +556,7 @@ impl Pane for RichPane {
             self.hidden_since = None;
             return;
         }
+        self.cancel_render();
         // Keep small finished pages warm for rapid tab switches. Never start
         // or finish a renderer in the background just to populate the cache.
         if let Some(picture) = &self.picture {
@@ -551,6 +593,12 @@ impl Pane for RichPane {
             Some(Err(TryRecvError::Empty)) => {}
             None => {}
         }
+        if self.resize.is_some() {
+            if let Some(request) = self.take_resize(Instant::now()) {
+                self.start_render(request);
+                changed = true;
+            }
+        }
         let rendered = self
             .snapshot
             .as_ref()
@@ -564,16 +612,14 @@ impl Pane for RichPane {
                 self.scroll = self.scroll.min(self.max_scroll());
                 changed = true;
             }
-            Some((request, Ok(Err(error)))) => {
+            Some((_, Ok(Err(error)))) => {
+                self.discard_pixels();
                 self.error = Some(error);
-                self.rendered_request = Some(request);
-                self.snapshot = None;
                 changed = true;
             }
-            Some((request, Err(TryRecvError::Disconnected))) => {
+            Some((_, Err(TryRecvError::Disconnected))) => {
+                self.discard_pixels();
                 self.error = Some(t!("Rich preview renderer stopped."));
-                self.rendered_request = Some(request);
-                self.snapshot = None;
                 changed = true;
             }
             Some((_, Err(TryRecvError::Empty))) => {}
@@ -621,9 +667,7 @@ impl Pane for RichPane {
     }
 
     fn prepare_close(&mut self) {
-        if let Some(snapshot) = self.snapshot.take() {
-            snapshot.stop();
-        }
+        self.cancel_render();
     }
 }
 
@@ -651,7 +695,7 @@ fn python() -> Command {
 fn rasterize(
     kind: Kind,
     data: Arc<[u8]>,
-    request: (u32, u32, usize),
+    request: RenderRequest,
     cancel: &AtomicBool,
 ) -> Result<Picture, String> {
     let mut child = python()
@@ -979,6 +1023,114 @@ mod tests {
         assert!(cancel.load(Ordering::Acquire));
         assert!(tx.send(Err("late".into())).is_err());
         assert!(!pane.tick());
+    }
+
+    fn ready_page() -> RichPane {
+        let mut pane = RichPane::html("sample".into(), "<p>same message</p>".into());
+        pane.picture = Some(Picture {
+            width: 800,
+            height: 900,
+            pages: 1,
+            rgba: Arc::new(vec![0; 800 * 900 * 4]),
+        });
+        pane.rendered_request = Some((800, 480, 1));
+        pane.scroll = 120;
+        pane
+    }
+
+    #[test]
+    fn drag_keeps_one_small_frame_and_only_runs_the_final_size_once() {
+        let mut pane = ready_page();
+        let frame = pane.picture.as_ref().unwrap().rgba.clone();
+        let now = Instant::now();
+        for i in 1..=100 {
+            pane.queue_render(
+                (800 + i, 480, 1),
+                now + Duration::from_millis(u64::from(i) * 140),
+            );
+            assert!(pane.snapshot.is_none());
+            assert!(Arc::ptr_eq(&frame, &pane.picture.as_ref().unwrap().rgba));
+        }
+        let last = now + Duration::from_secs(14);
+        // A repaint without a geometry change must not extend the wait.
+        pane.queue_render((900, 480, 1), last + Duration::from_millis(149));
+        assert_eq!(pane.take_resize(last + Duration::from_millis(149)), None);
+        assert_eq!(pane.take_resize(last + RESIZE_DELAY), Some((900, 480, 1)));
+        assert_eq!(pane.take_resize(last + RESIZE_DELAY), None);
+        assert_eq!(pane.scroll, 120);
+    }
+
+    #[test]
+    fn restoring_geometry_cancels_pending_and_running_reflows() {
+        let mut pane = ready_page();
+        pane.request(720, 480);
+        assert!(pane.resize.is_some());
+        pane.request(800, 480);
+        assert!(pane.resize.is_none() && pane.snapshot.is_none());
+        let (send, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        pane.snapshot = Some(Snapshot {
+            request: (720, 480, 1),
+            rx,
+            cancel: cancel.clone(),
+        });
+        pane.request(800, 480);
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(send.send(Err("late failure".into())).is_err());
+        assert!(!pane.tick());
+        assert!(pane.error.is_none() && pane.picture.is_some());
+        assert_eq!(pane.scroll, 120);
+    }
+
+    #[test]
+    fn resizing_drops_large_frames_and_hiding_stops_any_pending_reflow() {
+        let mut pane = ready_page();
+        let p = pane.picture.as_mut().unwrap();
+        p.height = 1400;
+        p.rgba = Arc::new(vec![0; 800 * 1400 * 4]);
+        pane.request(700, 480);
+        assert!(pane.picture.is_none() && pane.rendered_request.is_none());
+        assert!(pane.resize.is_some() && pane.snapshot.is_none());
+        pane.set_preview_visible(false);
+        assert!(pane.resize.is_none());
+        let mut pane = ready_page();
+        pane.request(720, 480);
+        pane.set_preview_visible(false);
+        assert!(pane.resize.is_none() && pane.picture.is_some());
+        let (send, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        pane.snapshot = Some(Snapshot {
+            request: (720, 480, 1),
+            rx,
+            cancel: cancel.clone(),
+        });
+        pane.set_preview_visible(false);
+        assert!(cancel.load(Ordering::Acquire) && pane.picture.is_some());
+        assert!(send.send(Err("late error".into())).is_err());
+    }
+
+    #[test]
+    fn lock_and_failed_reflow_each_clear_the_retained_frame() {
+        let mut pane = ready_page();
+        pane.queue_render((600, 480, 1), Instant::now() - RESIZE_DELAY);
+        pane.mail_generation = Some(u64::MAX);
+        assert!(pane.tick());
+        assert!(pane.picture.is_none() && pane.resize.is_none() && pane.snapshot.is_none());
+        assert!(pane.data.is_none() && pane.error.is_some());
+
+        let mut pane = ready_page();
+        let (send, rx) = mpsc::channel();
+        pane.snapshot = Some(Snapshot {
+            request: (600, 480, 1),
+            rx,
+            cancel: Arc::default(),
+        });
+        send.send(Err("failed".into())).unwrap();
+        assert!(pane.tick());
+        assert!(pane.picture.is_none() && pane.rendered_request.is_none());
+        assert_eq!(pane.error.as_deref(), Some("failed"));
+        pane.handle_key(KeyCode::F(5).into(), &mut Ctx::new());
+        assert!(pane.error.is_none() && pane.resize.is_none());
     }
 
     #[test]

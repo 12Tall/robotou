@@ -112,7 +112,15 @@ def verify(exe, home, output, server):
         x11.key("F5")
         time.sleep(.8)
         shot("sync-result")
+        win.configure(width=468, height=432)
+        screen.sync()
+        x11.key("Down")
+        x11.key("Up")
+        shot("sync-compact")
         x11.key("Escape")
+        win.configure(width=1350, height=810)
+        screen.sync()
+        time.sleep(.3)
         x11.key("9", "Alt_L")
         time.sleep(.35)
         x11.key("Right", "Alt_L")
@@ -174,6 +182,35 @@ def verify(exe, home, output, server):
         time.sleep(.5)
         x11.key("Escape")
         assert "rejected" in result(7)
+        # The agent created one private task. Add a minimal read-only snapshot
+        # of the three cloud states in this test's temporary profile.
+        with sqlite3.connect(home / "data/todo/local.sqlite3") as db:
+            assert db.execute("SELECT count(*) FROM tasks").fetchone() == (1,)
+            db.executescript("""
+                CREATE TABLE todo_scope(singleton INTEGER PRIMARY KEY, list TEXT);
+                INSERT INTO todo_scope VALUES(1,'fixture');
+                CREATE TABLE todo_lists(name TEXT PRIMARY KEY, cutoff INTEGER, enabled INTEGER);
+                INSERT INTO todo_lists VALUES('',0,1);
+                CREATE TABLE todo_link(local INTEGER PRIMARY KEY, remote TEXT, sent TEXT, bucket TEXT);
+                INSERT INTO tasks(id,title,tags,priority) VALUES
+                    (2,'Draft','',2),(3,'Pending','',2),(4,'Project','',2),
+                    (5,'Review','',2),(6,'Planning','',2),(7,'Schedule','',2);
+                INSERT INTO todo_link VALUES
+                    (2,NULL,NULL,NULL),(3,NULL,NULL,NULL),(4,NULL,'pending',''),
+                    (5,'a',NULL,''),(6,'b',NULL,''),(7,'c',NULL,'');
+            """)
+        x11.key("a", "Alt_L")
+        type_text("sync center")
+        x11.key("Return")
+        shot("sync-local-calendar")
+        x11.key("Down")
+        shot("sync-todo")
+        win.configure(width=468, height=432)
+        screen.sync()
+        x11.key("Up")
+        x11.key("Down")
+        shot("sync-todo-compact")
+        x11.key("Escape")
         print("Personal tools, title projection, approval, rejection, task and calendar passed")
     finally:
         app.terminate()

@@ -20,6 +20,7 @@ enum Screen {
     Client(String),
     Waiting(String),
     Question(String, mpsc::Sender<bool>),
+    Conflict(String, mpsc::Sender<bool>),
     Done(String),
     Enrolled(String),
     Settings,
@@ -32,6 +33,17 @@ struct Worker {
     cancelled: Arc<AtomicBool>,
 }
 impl Worker {
+    fn question(
+        &self,
+        message: String,
+        screen: fn(String, mpsc::Sender<bool>) -> Screen,
+    ) -> Result<bool> {
+        let (tx, rx) = mpsc::channel();
+        self.show(screen(message, tx))?;
+        let answer = rx.recv()?;
+        ensure!(self.active(), "cancelled");
+        Ok(answer)
+    }
     fn show(&self, screen: Screen) -> Result<()> {
         ensure!(self.active(), "cancelled");
         self.send
@@ -47,11 +59,10 @@ impl Dialog for Worker {
         self.show(Screen::Waiting(message))
     }
     fn ask(&self, message: String) -> Result<bool> {
-        let (tx, rx) = mpsc::channel();
-        self.show(Screen::Question(message, tx))?;
-        let answer = rx.recv()?;
-        ensure!(self.active(), "cancelled");
-        Ok(answer)
+        self.question(message, Screen::Question)
+    }
+    fn conflict(&self, message: String) -> Result<bool> {
+        self.question(message, Screen::Conflict)
     }
     fn finish(&self, message: String) -> Result<()> {
         self.show(Screen::Done(message))
@@ -295,7 +306,10 @@ impl SyncPanel {
                 }
                 self.start(Some(&input))
             }
-            (Screen::Question(_, reply), KeyCode::Char('y' | 'Y' | 'n' | 'N') | KeyCode::Enter) => {
+            (
+                Screen::Question(_, reply) | Screen::Conflict(_, reply),
+                KeyCode::Char('y' | 'Y' | 'n' | 'N') | KeyCode::Enter,
+            ) => {
                 let yes = matches!(key.code, KeyCode::Char('y' | 'Y'));
                 if yes && !self.reviewed {
                     return false;
@@ -350,7 +364,7 @@ impl SyncPanel {
                 tr("Use only a Microsoft app authorized for robotou. Do not enter a client secret."),
                 tr("Application (client) ID for this run (Enter to cancel):")
             ),
-            Screen::Question(s, _) | Screen::Waiting(s) | Screen::Done(s) | Screen::Enrolled(s) => s.clone(),
+            Screen::Question(s, _) | Screen::Conflict(s, _) | Screen::Waiting(s) | Screen::Done(s) | Screen::Enrolled(s) => s.clone(),
             Screen::Settings => tr("Automatic sync").into(),
         };
         let lines: Vec<String> = text
@@ -405,6 +419,14 @@ impl SyncPanel {
             }
         };
         match self.screen {
+            Screen::Conflict(..) => {
+                if self.reviewed {
+                    button("Y Apply", KeyCode::Char('y'));
+                } else {
+                    button("↓ More", KeyCode::PageDown);
+                }
+                button("N Later", KeyCode::Char('n'));
+            }
             Screen::Question(..) | Screen::Start | Screen::Linked => {
                 if self.reviewed {
                     button("Y Yes", KeyCode::Char('y'));
@@ -478,6 +500,45 @@ mod tests {
     fn render(p: &mut SyncPanel, width: u16, height: u16) {
         let area = Rect::new(7, 4, width, height);
         p.draw(area, &mut Buffer::empty(area));
+    }
+
+    #[test]
+    fn calendar_conflicts_explain_each_deletion_and_require_explicit_review() {
+        let mut p = SyncPanel::new(PathBuf::new());
+        let mut questions = std::collections::BTreeSet::new();
+        for (local, remote) in [
+            (Some("local"), Some("cloud")),
+            (None, Some("cloud")),
+            (Some("local"), None),
+            (None, None),
+        ] {
+            let text = conflict_message(local, remote);
+            assert!(text.contains(local.unwrap_or(tr("(deleted)"))));
+            assert!(text.contains(remote.unwrap_or(tr("(deleted)"))));
+            assert!(questions.insert(text.lines().last().unwrap().to_string()));
+            let (tx, rx) = mpsc::channel();
+            p.replace(Screen::Conflict(text, tx));
+            render(&mut p, 26, 5);
+            p.key(KeyCode::Char('y').into());
+            assert!(rx.try_recv().is_err());
+            p.key(KeyCode::Enter.into());
+            assert!(!rx.try_recv().unwrap());
+        }
+        let (tx, rx) = mpsc::channel();
+        p.replace(Screen::Conflict(
+            conflict_message(Some("one"), Some("two")),
+            tx,
+        ));
+        render(&mut p, 88, 16);
+        let rect = p.buttons[0].0;
+        p.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(rx.try_recv().unwrap());
+        assert!(p.buttons.is_empty());
     }
 
     #[test]

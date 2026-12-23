@@ -4,6 +4,8 @@
 
 # robotou
 
+> **Linux preview 0.10.0-linux.1** · [Download and try with a separate profile](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.1). This desktop branch diverged at v0.4.1. The online installer below follows the stable release channel.
+
 English | [简体中文](README.zh-CN.md)
 
 A desktop and terminal workspace for coding, AI agents and SQL, written in Rust.
@@ -55,8 +57,8 @@ A desktop and terminal workspace for coding, AI agents and SQL, written in Rust.
 - [Review multiple files](docs/architecture/desktop-agent-batch.png) from one Agent reply. Press **Space** to mark a file and **Enter** to review your choices.
   On the [confirmation screen](docs/architecture/desktop-agent-batch-confirm.png), **Ctrl+S** applies marked changes and rejects the rest.
   Press **d** to see the full diff. [SSH reviews](docs/architecture/desktop-agent-ssh-review.png) read the host file first and recheck it before applying your choice.
-- Right-click Agent and choose **Local file changes** or run `agent history` to [review undo and redo](docs/architecture/desktop-agent-history.png).
-  Mark files with **Space**, check with **Enter** and confirm with **Ctrl+S**. New files are kept.
+- Run `agent history` or right-click Agent to review [local edits](docs/architecture/desktop-agent-history.png) or [SSH file changes](docs/architecture/desktop-agent-ssh-undo.png).
+  Mark files with **Space**, check with **Enter** and confirm undo or redo with **Ctrl+S**. New files are kept. SSH changes require host confirmation.
 - [Review a command](docs/architecture/desktop-agent-command-review.png) before it runs locally or over SSH.
   **d** opens the full request. **Enter** runs it once. **Esc** rejects it. Use **Agent → Action history** to check the exit code.
 - Open **View → Memos** for a [local preview](docs/architecture/desktop-memo-list.png). Press **Space** to expand it.
@@ -64,7 +66,7 @@ A desktop and terminal workspace for coding, AI agents and SQL, written in Rust.
   Use **Ctrl+M** for source and **Ctrl+S** to save to local SQLite. Inline and display LaTeX work offline.
 - The workspace Agent can find titles and dates in Mail, Calendar, Todo and Memos.
   Each body read, change and outgoing message needs [individual approval](docs/architecture/desktop-personal-review.png).
-- **View → [Sync center](docs/architecture/desktop-sync.png)** shows recent results. Press **F5** to sync one selected module.
+- **View → [Sync center](docs/architecture/desktop-sync.png)** shows each module’s latest result, even in [narrow windows](docs/architecture/desktop-sync-compact.png). Select Calendar or [To Do](docs/architecture/desktop-sync-todo.png) to see upload status and local counts. Press **F5** to sync the selected module.
 - Press **Alt+S** to [sync selected modules](docs/usage.md#automatic-sync-experimental) in Mail, Calendar and Todo.
   Click **Retry failed** in the status bar to retry just the modules that failed.
 - Mail and OTP stay open when idle. Press **L** in OTP to lock codes separately. Right-click selected entries to export.
@@ -127,6 +129,7 @@ Drag files to the built-in Agent or add an editor selection from its context men
 On a [file review](docs/architecture/desktop-agent.png), press Enter to approve once or Esc to reject. A local edit needs a fresh review if its file or editor text changes while you decide.
 Press Alt+9 to see [Git history](docs/architecture/desktop-git.png) below Files and the editor when space permits. Opening the terminal moves Git back to the left.
 The Linux [mail reader](docs/architecture/desktop-mail-body.png) renders HTML inline and blocks remote pictures. Press **h** to switch to text.
+During a [window resize](docs/architecture/desktop-mail-body-resize.png), the reader and rich preview tabs keep the current page visible when its pixels fit within 4 MiB.
 Press **o** to preview an HTML message in a workspace tab. Only account sign-in opens the system browser from Mail.
 Click the folded Mail Agent or press **Ctrl+J** to expand it. In [narrow windows](docs/architecture/desktop-mail-body-compact.png), click a tab or press **F6** to switch regions.
 Use **Preview in workspace** for PNG, JPEG, GIF, HTML, PDF or an HTML email.

@@ -268,7 +268,7 @@ fn poll(
 
 mod automatic;
 mod tasks;
-pub(crate) use automatic::{calendar_direction, scheduled};
+pub(crate) use automatic::{calendar_direction, scheduled, todo_summary};
 mod panel;
 pub(crate) use panel::SyncPanel;
 
@@ -278,6 +278,9 @@ trait Dialog {
     }
     fn challenge(&self, message: String) -> Result<()>;
     fn ask(&self, message: String) -> Result<bool>;
+    fn conflict(&self, message: String) -> Result<bool> {
+        self.ask(message)
+    }
     fn finish(&self, message: String) -> Result<()>;
     fn enrolled(&self, message: String) -> Result<()> {
         self.finish(message)
@@ -390,6 +393,26 @@ fn confirm(label: &str) -> Result<bool> {
     Ok(prompt(&format!("{label} [y/N]"))?
         .trim()
         .eq_ignore_ascii_case("y"))
+}
+
+fn conflict_message(local: Option<&str>, remote: Option<&str>) -> String {
+    let action = match (local, remote) {
+        (Some(_), Some(_)) => {
+            "Keep the local version private and track the Outlook version separately?"
+        }
+        (Some(_), None) => "Keep the local event private without recreating it in Outlook?",
+        (None, Some(_)) => "Restore the Outlook event locally and resume sync?",
+        (None, None) => "Clear the conflict for this deleted event?",
+    };
+    let deleted = tr("(deleted)");
+    format!(
+        "{}\nrobotou: {}\nOutlook: {}\n{}\n{}",
+        tr("Calendar conflict"),
+        local.unwrap_or(deleted),
+        remote.unwrap_or(deleted),
+        tr("Outlook stays unchanged. Choose No to decide later."),
+        tr(action)
+    )
 }
 
 fn review(ui: &dyn Dialog, write: &Write, base: &str) -> Result<bool> {
@@ -505,14 +528,7 @@ pub(crate) fn outlook_sync(command: Outlook) -> Result<()> {
     execute(&root, &client, diagnostics, &Terminal)
 }
 
-fn local_events(db: &Connection) -> Result<i64> {
-    Ok(db.query_row(
-        "SELECT count(*) FROM events e WHERE NOT EXISTS(
-            SELECT 1 FROM sync_link WHERE local_id=e.id)",
-        [],
-        |r| r.get(0),
-    )?)
-}
+use crate::calendar::destination::local_events;
 
 // Only an interactive, write-authorized session may enroll a private row.
 // Freeze exactly the version shown, using the same durable outbox as new events.
@@ -630,12 +646,7 @@ fn execute(
     reviewed_run(&db, &mut peer, |write, base, _| review(ui, write, base))?;
     offer_events(&db, &mut peer, ui)?;
     resolve(&db, |local, remote| {
-        ui.ask(format!(
-            "robotou: {}\nOutlook: {}\n{}",
-            local.unwrap_or(tr("(deleted)")),
-            remote.unwrap_or(tr("(deleted)")),
-            tr("Keep the local version private and track the Outlook version separately?")
-        ))
+        ui.conflict(conflict_message(local, remote))
     })?;
     let (summary, _) = diagnostics::summary(&db)?;
     let (pending, conflicts): (i64, i64) = db.query_row(

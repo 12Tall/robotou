@@ -70,7 +70,10 @@ fn outlook_destination_is_part_of_approval_and_is_not_a_cloud_receipt() -> Resul
     let rows = answer(root, "personal_list", &json!({"module":"calendar"}), None)?;
     assert!(rows.contains("Review") && !rows.contains("once"));
     db.execute_batch("UPDATE sync_link SET sent='frozen'")?;
-    assert_eq!(Overview::load(&db, root)?.counts(), [0, 1, 0, 0]);
+    assert_eq!(
+        calendar::destination::summary(&db, root, || false)?.1,
+        [0, 1, 0, 0]
+    );
     Ok(())
 }
 #[test]

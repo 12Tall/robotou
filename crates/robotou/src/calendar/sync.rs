@@ -1,6 +1,6 @@
 //! Local reconciliation boundary. No tokens, HTTP or automatic account enrollment.
 use super::*;
-pub(crate) use graph::{calendar_direction, outlook_sync, scheduled, SyncPanel};
+pub(crate) use graph::{calendar_direction, outlook_sync, scheduled, todo_summary, SyncPanel};
 use rusqlite::OptionalExtension;
 
 mod graph;
@@ -304,7 +304,7 @@ fn resolve(
 ) -> Result<()> {
     let conflicts = db
         .prepare(
-            "SELECT c.local_id,l.remote_id,e.spec,c.remote_spec,c.remote_etag
+            "SELECT c.local_id,l.remote_id,e.spec,c.remote_spec,c.remote_etag,l.txid
         FROM sync_conflicts c JOIN sync_link l ON l.local_id=c.local_id
         LEFT JOIN events e ON e.id=c.local_id
         WHERE l.remote_id NOT IN (SELECT remote_id FROM sync_unsupported) ORDER BY c.local_id",
@@ -316,10 +316,11 @@ fn resolve(
                 r.get::<_, Option<String>>(2)?,
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (local, id, current, remote, etag) in conflicts {
+    for (local, id, current, remote, etag, link) in conflicts {
         if !ask(current.as_deref(), remote.as_deref())? {
             continue;
         }
@@ -327,8 +328,9 @@ fn resolve(
         changed(tx.execute(
             "DELETE FROM sync_conflicts WHERE local_id=? AND remote_spec IS ? AND remote_etag IS ?
             AND (SELECT spec FROM events WHERE id=local_id) IS ?
-            AND NOT EXISTS(SELECT 1 FROM sync_unsupported WHERE remote_id=?)",
-            params![local, remote, etag, current, id],
+            AND NOT EXISTS(SELECT 1 FROM sync_unsupported WHERE remote_id=?)
+            AND EXISTS(SELECT 1 FROM sync_link WHERE local_id=? AND remote_id=? AND txid=?)",
+            params![local, remote, etag, current, id, local, id, link],
         )?)?;
         forget(&tx, local)?;
         if let Some(spec) = remote {

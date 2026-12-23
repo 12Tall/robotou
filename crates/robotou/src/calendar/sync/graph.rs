@@ -11,7 +11,7 @@ mod event;
 mod session;
 mod zones;
 use event::{decode, encode};
-pub(crate) use session::{calendar_direction, outlook_sync, scheduled, SyncPanel};
+pub(crate) use session::{calendar_direction, outlook_sync, scheduled, todo_summary, SyncPanel};
 #[cfg(test)]
 mod tests;
 

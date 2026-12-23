@@ -80,6 +80,7 @@ fn lost_post_and_later_edits_reconcile_without_another_create() -> Result<()> {
         None,
     );
     assert!(fail.is_err());
+    assert_eq!(counts(&db, || false)?, [0, 1, 1, 0]);
     db.execute("UPDATE tasks SET title='later' WHERE title='new'", [])?;
     let mut patches = 0;
     assert!(!run(
@@ -99,6 +100,7 @@ fn lost_post_and_later_edits_reconcile_without_another_create() -> Result<()> {
         None
     )?);
     assert_eq!(patches, 1);
+    assert_eq!(counts(&db, || false)?, [0, 0, 1, 1]);
     assert_eq!(
         db.query_row("SELECT count(*) FROM tasks", [], |r| r.get::<_, i64>(0))?,
         2
