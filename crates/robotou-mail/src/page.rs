@@ -1,5 +1,7 @@
 //! Extract message HTML and embed MIME pictures for the local reader.
 
+pub mod images;
+
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use mail_parser::MessageParser;

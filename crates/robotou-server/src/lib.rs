@@ -36,8 +36,8 @@ pub use client::{
 pub use daemon::{default_shell, take_queries};
 pub use place::Place;
 pub use proto::{
-    HostInfo, HostMetrics, ScopedFileKind, ScopedIssueCode, ScopedListItem, ScopedListReply,
-    ScopedMetadata, ScopedMkdirReply, SessionInfo, CAN_METRICS, CAN_SCOPED_FILES,
+    DiskSpace, HostInfo, HostMetrics, ScopedFileKind, ScopedIssueCode, ScopedListItem,
+    ScopedListReply, ScopedMetadata, ScopedMkdirReply, SessionInfo, CAN_METRICS, CAN_SCOPED_FILES,
 };
 
 #[cfg(test)]

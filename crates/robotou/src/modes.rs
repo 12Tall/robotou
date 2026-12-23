@@ -572,14 +572,15 @@ impl App {
         let matches = st.matches();
         let count = matches.len();
         match key.code {
+            KeyCode::Esc if st.deleting_sessions => return self.management_menu(),
             KeyCode::Esc => return,
-            KeyCode::Enter => {
+            KeyCode::Enter if !st.deleting_sessions => {
                 if let Some(choice) = matches.get(st.selected).map(|&i| st.choices[i].clone()) {
                     self.pick_workspace(choice);
                 }
                 return;
             }
-            KeyCode::Delete => {
+            KeyCode::Delete | KeyCode::Enter => {
                 if let Some(&index) = matches.get(st.selected) {
                     self.delete_workspace_choice(&mut st, index);
                     if !matches!(self.mode, Mode::Normal) {
@@ -587,7 +588,7 @@ impl App {
                     }
                 }
             }
-            KeyCode::F(2) => {
+            KeyCode::F(2) if !st.deleting_sessions => {
                 if let Some(choice) = matches.get(st.selected).map(|&i| st.choices[i].clone()) {
                     self.rename_workspace_choice(&choice);
                     if !matches!(self.mode, Mode::Normal) {

@@ -73,7 +73,7 @@ toml_edit = "0.25.21"
 rustix = { version = "1", features = ["termios"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-x11rb = { version = "0.13", optional = true }
+x11rb = { version = "0.13", optional = true, features = ["shape"] }
 wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", features = ["client", "staging"], optional = true }
 wayland-protocols-wlr = { version = "0.3", features = ["client"], optional = true }

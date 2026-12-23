@@ -157,6 +157,7 @@ pub(crate) fn clamped_scroll(requested: u16, content_rows: u16, viewport_rows: u
 pub enum Then {
     /// Run the command with [`CONFIRMED`] added.
     Run,
+    PickerDelete(Box<crate::workspaces::PickerState>),
     /// Continue the requested form after enabling its add-on.
     NewItem {
         addon: String,
@@ -588,6 +589,23 @@ impl App {
             self.decide_project_downloads(*batch, answer);
             return;
         }
+        if let Then::PickerDelete(picker) = state.then {
+            if choice == Choice::Yes {
+                let mut args = state.confirm.args;
+                args.push(CONFIRMED.to_string());
+                self.run_command(state.confirm.command.as_str(), args);
+                if matches!(self.mode, Mode::Normal) {
+                    self.restore_workspace_picker(
+                        picker.deleting_sessions,
+                        picker.query,
+                        picker.selected,
+                    );
+                }
+            } else {
+                self.mode = Mode::Workspaces(*picker);
+            }
+            return;
+        }
         if choice == Choice::Cancel {
             // Nothing is left half-agreed.
             self.quit_armed = false;
@@ -618,7 +636,10 @@ impl App {
             }
             Then::InstallServer(job) => self.start_server_install(*job),
             Then::InstallRecommendations(batch) => self.install_recommendations(*batch),
-            Then::LspPackage(_) | Then::ProjectDownloads(_) | Then::AgentFiles(_) => unreachable!(),
+            Then::PickerDelete(_)
+            | Then::LspPackage(_)
+            | Then::ProjectDownloads(_)
+            | Then::AgentFiles(_) => unreachable!(),
             Then::PasteUpload(plan) => {
                 if let Err(err) = self.confirm_paste_upload(*plan) {
                     self.alert(err.to_string());

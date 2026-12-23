@@ -222,7 +222,10 @@ impl App {
         Ok(())
     }
     fn make_image_viewer(&mut self, path: &std::path::Path) -> Result<Viewer, String> {
-        if !robotou_core::links::terminal_image(path) {
+        if !robotou_core::links::terminal_image(path)
+            && !(robotou_core::graphics::cell_size().is_some()
+                && robotou_core::links::preview_image_mime(path).is_some())
+        {
             return Err(t!("Select a PNG, JPEG or GIF image."));
         }
         let name = path

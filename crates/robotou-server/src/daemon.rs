@@ -1882,6 +1882,17 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             in_background(conn, rid, move || drafts.handle(request, Some(tracking)));
             Ok(())
         }
+        Op::WorkspaceMetrics { root } => {
+            let server = Arc::clone(server);
+            in_background(conn, rid, move || {
+                // A slow mount must never hold the sampler lock or the connection reader.
+                let disk = crate::metrics::disk_space(std::path::Path::new(&root));
+                let mut metrics = lock(&server.metrics).sample();
+                metrics.workspace_disk = disk;
+                Ok(metrics)
+            });
+            Ok(())
+        }
         Op::Metrics => {
             let metrics = lock(&server.metrics).sample();
             conn.reply(&Reply::ok(rid, metrics))

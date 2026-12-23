@@ -92,6 +92,13 @@ impl App {
             return false;
         };
         let (at, rested) = (hover.at, now.saturating_duration_since(hover.since));
+        if self
+            .notices
+            .visible_area()
+            .is_some_and(|rect| rect.contains(at.into()))
+        {
+            return false;
+        }
         if hover.shown.is_none() && rested >= REST {
             let text = self.tooltip_at(at).unwrap_or_default();
             if let Some(hover) = &mut self.hover {
@@ -356,16 +363,14 @@ impl App {
     }
 }
 
-/// Draws the tooltip under the pointer (above it near the bottom), inside `screen`, with
-/// high-contrast styling so it stands out clearly over underlying panes.
-pub fn render(frame: &mut Frame, screen: Rect, app: &App) {
-    let Some(lines) = app.hover.as_ref().and_then(|h| h.shown.as_ref()) else {
-        return;
-    };
+/// Both the text grid and the desktop image layer need the same tooltip bounds.
+pub(crate) fn layout(screen: Rect, app: &App) -> Option<(Rect, &[String])> {
+    let hover = app.hover.as_ref()?;
+    let lines = hover.shown.as_deref()?;
     if lines.is_empty() || !matches!(app.mode, Mode::Normal) {
-        return;
+        return None;
     }
-    let (x, y) = app.hover.as_ref().map(|h| h.at).unwrap_or_default();
+    let (x, y) = hover.at;
     let width = lines.iter().map(|l| l.width()).max().unwrap_or(0) as u16 + 4;
     let width = width.min(screen.width);
     let height = (lines.len() as u16 + 2).min(screen.height);
@@ -376,7 +381,13 @@ pub fn render(frame: &mut Frame, screen: Rect, app: &App) {
         y.saturating_sub(height)
     };
     let left = x.min(screen.right().saturating_sub(width));
-    let area = Rect::new(left, top, width, height);
+    Some((Rect::new(left, top, width, height), lines))
+}
+
+pub fn render(frame: &mut Frame, screen: Rect, app: &App) {
+    let Some((area, lines)) = layout(screen, app) else {
+        return;
+    };
 
     let bg = Style::default().fg(Color::White).bg(Color::Black);
     let header_style = Style::default()

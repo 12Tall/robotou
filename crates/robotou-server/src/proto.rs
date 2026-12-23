@@ -47,6 +47,8 @@ pub fn valid_session_label(label: &str) -> bool {
 
 /// [`Welcome::can`]: there is [`Op::Metrics`].
 pub const CAN_METRICS: &str = "metrics";
+/// Can sample the filesystem containing a workspace directory.
+pub const CAN_WORKSPACE_METRICS: &str = "workspace_metrics";
 
 /// [`Welcome::can`]: confined host file operations are available for previews and transfers.
 pub const CAN_SCOPED_FILES: &str = "scoped-files";
@@ -78,6 +80,7 @@ pub const CAN: &[&str] = &[
     CAN_KEEP_PROCESS,
     CAN_LSP_INSTALL,
     CAN_METRICS,
+    CAN_WORKSPACE_METRICS,
     CAN_SESSION_LABELS,
     CAN_SCOPED_FILES,
     crate::pixels::CAP,
@@ -367,9 +370,22 @@ pub struct HostInfo {
     pub lsp_root: Option<String>,
 }
 
+/// Capacity of the workspace filesystem. Reserved space may be free but unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskSpace {
+    pub total: u64,
+    pub used: u64,
+    pub available: u64,
+}
+
 /// Live resource telemetry of the machine a server runs on, as [`Op::Metrics`] reports it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HostMetrics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_disk: Option<DiskSpace>,
+    /// Hottest CPU package reading, in degrees Celsius.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_temp_c: Option<f32>,
     /// Overall CPU utilization in percent (`0.0..=100.0`), from the delta since the previous
     /// sample.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -420,6 +436,8 @@ pub enum Op {
     Info,
     /// Live host telemetry: [`HostMetrics`].
     Metrics,
+    /// Like Metrics, with capacity for the specified host directory.
+    WorkspaceMetrics { root: String },
     /// Exchange one versioned draft with the host; never implies a disk write unless requested.
     Collaborate { request: crate::collab::Request },
     CollaborateTracked {

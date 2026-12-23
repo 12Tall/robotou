@@ -470,6 +470,9 @@ pub struct App {
     pub scrollbars_drawn: Vec<(PaneId, ScrollbarRegion)>,
     /// A scrollbar thumb being dragged.
     pub scrollbar_drag: Option<(PaneId, robotou_core::scrollbar::ScrollDrag)>,
+    /// Raw pointer height for the duration of a desktop scrollbar press.
+    #[cfg(feature = "desktop")]
+    pub scrollbar_press: Option<(usize, u16)>,
     /// `[ui] scrollbars`.
     pub scrollbars: bool,
     /// A tab being dragged (a top-row tab or a stack's tab), and the tab it last changed
@@ -721,6 +724,8 @@ impl App {
             drag: None,
             scrollbars_drawn: Vec::new(),
             scrollbar_drag: None,
+            #[cfg(feature = "desktop")]
+            scrollbar_press: None,
             scrollbars: true,
             moving: None,
             hover: None,
@@ -2183,6 +2188,12 @@ impl App {
             }
             return;
         }
+        if Self::desktop_document(&path) {
+            if let Err(message) = self.preview_document(path) {
+                self.notify(message);
+            }
+            return;
+        }
         if crate::preview::previews_on_open(&path) {
             if let Err(message) = self.preview_file_command(&[path.to_string_lossy().into_owned()])
             {
@@ -2295,9 +2306,14 @@ impl App {
         })
     }
 
-    /// Root of the files tree, read from the files pane's saved state. Falls back to the
+    /// Root of the files tree. Falls back to saved state for other panes, then the
     /// working directory.
     pub fn files_root(&self) -> PathBuf {
+        if let Some(files) = self.panes.get(&self.docks.files).and_then(|pane| {
+            (pane.as_ref() as &dyn std::any::Any).downcast_ref::<robotou_files::FilesPane>()
+        }) {
+            return files.root().to_owned();
+        }
         self.panes
             .get(&self.docks.files)
             .and_then(|p| {
@@ -3204,6 +3220,23 @@ impl App {
                 .preview_file_command(&args)
                 .map_err(anyhow::Error::msg)?,
             "file.preview_follow" => self.toggle_preview_follow().map_err(anyhow::Error::msg)?,
+            "file.edit_source" => {
+                let (path, _) = self
+                    .selected_preview_path(&args)
+                    .map_err(anyhow::Error::msg)?;
+                if !self.fetch_remote_file(&path) {
+                    self.show_in_editor(
+                        "editor.open_path",
+                        vec![path.to_string_lossy().into_owned()],
+                    );
+                }
+            }
+            "file.preview_web" | "file.preview_image"
+                if robotou_core::graphics::cell_size().is_some() =>
+            {
+                self.preview_rich_command(&args)
+                    .map_err(anyhow::Error::msg)?;
+            }
             "file.preview_image" => self.preview_image(&args).map_err(anyhow::Error::msg)?,
             "file.preview_rich" => {
                 if robotou_core::graphics::cell_size().is_none() {
@@ -3401,7 +3434,7 @@ impl App {
                 );
             }
             "session.delete_prompt" => {
-                self.run_command("cmdline.prefill", vec!["session delete ".into()]);
+                self.restore_workspace_picker(true, String::new(), 0);
             }
             "menu.main" => self.open_main_menu((0, 1)),
             "vault.forget" => {
@@ -3917,6 +3950,7 @@ impl App {
             }
             "messages.show" => self.show_messages(),
             "messages.dismiss" => self.notices.dismiss(),
+            "messages.clear" => self.notices.clear(),
             "ui.reload_status_metrics" => {
                 self.sync_view.reload = true;
                 if let Some(text) = args.first() {
@@ -4766,6 +4800,7 @@ fn build_registry() -> CommandRegistry {
             "Toggle preview following file selection",
         )
         .slash("file preview_follow"),
+        CommandSpec::new("file.edit_source", "Edit source").slash("file edit_source"),
         CommandSpec::new("file.preview_image", "Preview image in terminal")
             .slash("file preview_image")
             .args("[path]"),
@@ -5041,6 +5076,8 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("sync.history", "Sync history"),
         CommandSpec::new("messages.show", "Show the last messages").slash("messages"),
         CommandSpec::new("messages.dismiss", "Dismiss the first notification"),
+        CommandSpec::new("messages.clear", "Clear all notifications and history")
+            .slash("messages clear"),
         CommandSpec::new(
             "menu.bar",
             "Open a menu of the top row (0 File … 6 Sessions)",

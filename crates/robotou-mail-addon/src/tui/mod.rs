@@ -7453,7 +7453,6 @@ impl MailPane {
     fn whole_list_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
         let hits = self.whole_layout.list_hits.clone();
         let at = Position::new(ev.column, ev.row);
-        let mut activate = false;
         let Some(open) = self.open_mut() else {
             return Handled::No;
         };
@@ -7518,11 +7517,9 @@ impl MailPane {
         }
         if ev.kind == MouseEventKind::Down(MouseButton::Left)
             && ev.modifiers.is_empty()
-            && ctx.double_click()
+            && !checkbox
+            && !ctx.double_click()
         {
-            activate = true;
-        }
-        if activate {
             self.open_selected(Then::Read);
         }
         Handled::Yes
@@ -7568,7 +7565,14 @@ impl MailPane {
         };
         let old_selected = cursor.selected;
         let rows = rows_from(line - cursor.selected, count);
-        let action = cursor.mouse(&ev, ctx.double_click(), &rows);
+        let activate = if message_list {
+            ev.kind == MouseEventKind::Down(MouseButton::Left)
+                && ev.modifiers.is_empty()
+                && !ctx.double_click()
+        } else {
+            ctx.double_click()
+        };
+        let action = cursor.mouse(&ev, activate, &rows);
         if message_list
             && matches!(
                 ev.kind,

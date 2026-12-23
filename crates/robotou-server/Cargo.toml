@@ -6,7 +6,7 @@ description = "robotou server: keeps terminal sessions running across robotou re
 publish = false
 
 [dependencies]
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 robotou-core = { path = "../robotou-core" }
 robotou-lsp = { path = "../robotou-lsp" }
 interprocess = "2.4"

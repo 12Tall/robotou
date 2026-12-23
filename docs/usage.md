@@ -88,6 +88,11 @@ The desktop positions the candidate window using the cursor reported by the inpu
 Some X11 input methods only report the end of the draft. Near the right edge the draft moves left to stay visible.
 Cancelling clears the draft. Only confirmed text goes to the active input.
 
+On Linux the menus share the title bar with three window controls.
+The low leaves minimize the window. The whole carrot maximizes it or restores its previous size.
+The crossed-out hole closes it. Drag the title to move the window or double-click it to maximize or restore.
+Set `integrated_titlebar = false` under `[desktop]` and restart to use the system title bar.
+
 The window uses the same seven menus, command bindings and session manager as the terminal.
 Alt+I opens Sessions. Alt+4 shows the terminal. Closing the window hides it if the tray is available.
 Launch Robotou again with the same profile or use **Show Robotou** from the tray to return.
@@ -107,8 +112,15 @@ Use a direct transfer for SSH. Programs may require explicit graphics settings.
 ### Desktop calendar
 
 The GUI opens a [translucent month view](architecture/desktop-wallpaper.png) at the lower right of the desktop.
-It stays behind application windows and lets mouse clicks pass through. Hiding the workspace in the tray keeps it visible.
-Quitting the last project closes it. Edit events in the Calendar add-on in the main window.
+It stays behind application windows and remains visible when the workspace is in the tray.
+With Calendar enabled, hold Ctrl and double-click a date to open its day agenda.
+Use the Calendar controls to add, edit or delete events. Esc backs out one level.
+The date grid accepts clicks on X11 and on Wayland compositors that support layer-shell v4.
+Quitting the last project closes the calendar.
+
+The calendar shows ISO week numbers, today’s date and local time.
+In Settings, search for `world_clocks` and enter up to two comma-separated time zones,
+such as `Europe/London,America/New_York`. Leave it empty for local time only.
 
 On small displays the calendar shrinks to fit the available area. Changes to desktop scaling can take a few seconds to appear.
 On X11, the calendar follows the current workspace's reported work area, including panel changes.
@@ -135,6 +147,9 @@ On X11, transparency requires a compositor. On Wayland, the calendar needs the l
 If it is unavailable, the workspace still opens. Terminal mode does not create a calendar window.
 
 ### Rich preview setup
+
+On the desktop, opening Markdown, HTML, PDF or a supported image previews it in the editor area.
+Choose **Edit source** in the Files menu for Markdown or HTML.
 
 Use **Preview in workspace** from View, a file context menu or the context menu of an open HTML message.
 Alt+A also accepts `file preview_rich [path]`. Text and separate-window actions remain available.
@@ -363,9 +378,22 @@ The bottom of the screen holds keyboard hints and the **status bar**, with click
 | Cursor | in an editor, `Ln, Col` and the problem under the cursor | go to a line (the palette on `:`) |
 | Language | the file's language and its server: `✓` running, `⟳` starting, `✗` failed | `lsp status` |
 
-Notifications appear at the top right, not over the bottom rows. Ordinary notices disappear
+The second status row monitors the active workspace host. Click its readings to open **Host monitor**.
+F5 refreshes the sample. Tab switches actions, Enter runs the selected action and Esc closes the card.
+
+- **Disk** shows the share of the workspace filesystem in use. The card shows used, total and available space.
+  The read and write rates cover the whole host. Free space reserved by the filesystem may be unavailable to your account.
+- **CPU temp** uses Linux CPU sensors where available. A dash marks a missing reading.
+  SSH workspaces use the remote server’s measurements. Older servers may omit the new readings.
+- In Settings → Status bar, toggle `status_metrics_disk` and `status_metrics_temperature` independently.
+  The default interval is two seconds. Narrow windows hide lower-priority readings first.
+  Disk use changes color at 90% and 95%. Temperature changes color at 85°C and 95°C.
+
+Notifications appear above workspace content at the top right. Ordinary notices disappear
 after a few seconds. Important alerts such as a failed save stay ahead of successes. Click `×`
-or use Alt+Shift+M to dismiss the first notice. Dismissing a notice does not retry the operation.
+on a card to dismiss it or use Alt+Shift+M to dismiss the first notice.
+Click a card to see pending messages. Choose **Clear all notifications and history** to clear both lists.
+Dismissing a notice does not retry the operation.
 The count opens pending items with a reference number and source. Identical notices from different panes stay separate. Match that number in Alt+M to see the
 full text, source, age and whether the notice was closed. Repeated notices from the same source
 share one card. Pending important alerts stay available even when the recent history fills up.
@@ -1367,6 +1395,11 @@ The Agent stays full height. Drag the horizontal divider or focus Git and use
 Ctrl+Alt+Shift+↑/↓ to adjust its height. Double-click the divider to reset it.
 Alt+4 opens the terminal and moves Git under Files. Hiding the terminal restores the previous Git height.
 Small windows and the TUI keep the side layout.
+
+Drag the scrollbar in **Log** or **Changes** to move through the list.
+On the desktop, small pointer movements scroll within a character row.
+Refreshing the same rows keeps the thumb under the pointer.
+Release the button to stop, even if the pointer has left the panel.
 
 Alt+9 (or `git` in the top row) shows it: the log and the changes, a click on `log` or `changes`
 in its first row (or Alt+←/→) switches between them. In the changes, Space marks or unmarks a
@@ -3619,12 +3652,14 @@ Each list row includes sender, date, subject and a real preview extracted from a
 prefix of the message body. Preview fetching uses IMAP `BODY.PEEK`, does not mark the message read,
 does not load remote pictures, and does not invoke AI. Plain, encoded MIME and HTML-only bodies are
 decoded to text. If no preview can be obtained, the row says so instead of repeating the subject.
-A single click or the arrow keys only selects a row; Enter or a double click opens it and marks it
-read. An already opened reader remains visible while list selection changes.
+Click a message or press Enter to open it and mark it read.
+Use the arrow keys to change selection without opening a message. Click a checkbox to mark a row.
 
 In the Linux desktop reader, opening an HTML message renders a static view of the body.
-WebKitGTK can show tables and embedded CID images. Remote pictures are blocked in this
-view. Use **h**, the button above the body, or the context menu to switch between HTML
+WebKitGTK can show tables and embedded CID images. Mail can also load public HTTPS images.
+Loading a remote image can tell the sender you opened the message.
+To disable this, set `remote_images = false` under `[mail]` and restart.
+Use **h**, the button above the body, or the context menu to switch between HTML
 and plain text. The wheel, arrows, Page Up/Down, Home and End scroll the body.
 The subject and sender stay at the top. Right-click **Preview in workspace** for a
 separate tab. The desktop reader shows text during loading and if rendering fails.
@@ -3635,8 +3670,8 @@ The text view lists numbered attachments. Press `1` to `9` to save one. Choose a
 work as in the list. Sending or discarding a reply returns to the message.
 
 In the desktop reader, `o` opens the HTML message in a workspace preview tab.
-The older `O` shortcut uses the same internal preview. Both block remote
-pictures. In a terminal both keys leave the message open as text.
+The older `O` shortcut uses the same internal preview and image setting.
+In a terminal both keys leave the message open as text.
 Only account sign-in can open the system browser from Mail.
 
 While writing, Tab moves between To, Cc, Bcc, Subject, Attachments and the message; addresses are

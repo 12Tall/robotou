@@ -67,7 +67,8 @@ def verify(executable, home, output=None):
         time.sleep(.1)
 
     def drag(y=80):
-        mouse(x11.X.ButtonPress, 80, y)
+        # The integrated title bar adds 14 px above the 18 px grid at 1x.
+        mouse(x11.X.ButtonPress, 80, y + 14)
         for x in (110, 350, 900, 1200):
             mouse(None, x, 190)
         mouse(x11.X.ButtonRelease, 1200, 190)
@@ -112,7 +113,9 @@ def verify(executable, home, output=None):
         mouse(None, 550, top - 90)
         mouse(x11.X.ButtonRelease, 550, top - 90)
         x11.wait_for(lambda: divider() == top - 90, "Git divider did not move")
-        assert 0 < pixels() < shared and removals() == buttons
+        # The divider can move before the resized preview finishes rendering.
+        x11.wait_for(lambda: 0 < pixels() < shared and removals() == buttons,
+                     "resized preview or draft lost after Git drag")
         x11.key("4", "Alt_L")
         x11.wait_for(lambda: divider() > top, "terminal did not use its own height")
         x11.key("4", "Alt_L")

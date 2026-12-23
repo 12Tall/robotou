@@ -2233,11 +2233,22 @@ dependencies = [
  "byteorder-lite",
  "color_quant",
  "gif",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png 0.18.1",
  "zune-core",
  "zune-jpeg",
+]
+
+[[package]]
+name = "image-webp"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
 ]
 
 [[package]]
@@ -4072,6 +4083,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ace1a365f55004297f2cf24acfd96d02966246ca423385273b58a7dc873ee14d"
 
 [[package]]
+name = "quick-error"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
+
+[[package]]
 name = "quick-xml"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4358,7 +4375,7 @@ dependencies = [
 
 [[package]]
 name = "robotou"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4441,7 +4458,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-addon-api"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -4451,7 +4468,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-agent"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "anyhow",
  "insta",
@@ -4469,7 +4486,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-browser"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "anyhow",
  "directories",
@@ -4487,7 +4504,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-capture"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "png 0.18.1",
  "windows-sys 0.61.2",
@@ -4496,7 +4513,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-core"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -4520,7 +4537,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-dap"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "robotou-core",
  "robotou-dap",
@@ -4531,7 +4548,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-editor"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "insta",
  "nucleo-matcher",
@@ -4569,7 +4586,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-files"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "ignore",
  "ratatui",
@@ -4581,7 +4598,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-git"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "anyhow",
  "insta",
@@ -4593,7 +4610,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-lsp"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "anyhow",
  "flate2",
@@ -4613,7 +4630,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-mail"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4629,6 +4646,7 @@ dependencies = [
  "robotou-core",
  "robotou-otp",
  "rustls",
+ "scraper",
  "serde",
  "serde_json",
  "sha2",
@@ -4643,7 +4661,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-mail-addon"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4657,6 +4675,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "toml 1.2.3+spec-1.1.0",
  "unicode-width",
  "url",
  "windows-sys 0.61.2",
@@ -4665,7 +4684,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-otp"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "base64 0.22.1",
  "data-encoding",
@@ -4685,7 +4704,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-otp-addon"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "qrcode",
  "ratatui",
@@ -4702,7 +4721,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-plugin"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "anyhow",
  "serde",
@@ -4714,7 +4733,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-quark-addon"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "base64 0.22.1",
  "keyring",
@@ -4733,7 +4752,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-remote"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "directories",
  "flate2",
@@ -4757,7 +4776,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-server"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "getrandom 0.2.17",
  "image",
@@ -4777,7 +4796,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-sql"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "anyhow",
  "robotou-core",
@@ -4789,7 +4808,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-term"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4812,7 +4831,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-usb"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "getrandom 0.2.17",
  "libc",
@@ -4825,7 +4844,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-vault"
-version = "0.10.0-linux.2"
+version = "0.10.0-linux.3"
 dependencies = [
  "argon2",
  "base64 0.22.1",

@@ -14,6 +14,7 @@ serde_json.workspace = true
 url.workspace = true
 sha2.workspace = true
 ureq.workspace = true
+scraper.workspace = true
 imap = { version = "3.0.0-alpha.15", default-features = false }
 imap-proto = "0.16"
 mail-parser = "1"

@@ -7,6 +7,8 @@
 use std::time::{Duration, Instant};
 
 use crate::proto::HostMetrics;
+mod workspace;
+pub use workspace::disk_space;
 
 /// Minimum elapsed time between two counter snapshots for computing delta rates.
 const MIN_SAMPLE_DT: Duration = Duration::from_millis(50);
@@ -98,7 +100,9 @@ impl MetricsSampler {
 
     /// Collects current host telemetry, computing delta rates against the previous snapshot.
     pub fn sample(&mut self) -> HostMetrics {
-        self.sample_at(Instant::now(), collect_raw())
+        let mut sample = self.sample_at(Instant::now(), collect_raw());
+        sample.cpu_temp_c = workspace::cpu_temperature();
+        sample
     }
 
     fn sample_at(&mut self, now: Instant, raw: RawSample) -> HostMetrics {
@@ -151,6 +155,8 @@ impl MetricsSampler {
             };
 
         HostMetrics {
+            workspace_disk: None,
+            cpu_temp_c: None,
             cpu_percent: rates.cpu_percent,
             cpu_cores: raw.cpu_cores,
             mem_used_bytes: raw.mem_used_bytes,

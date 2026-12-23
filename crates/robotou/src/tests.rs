@@ -10191,3 +10191,70 @@ fn mac_prefix_respects_overrides_focus_and_literal_input() {
     assert!(!app.prefix.pending);
     assert_eq!(palette(&app).text(), ">å中文");
 }
+
+#[cfg(feature = "desktop")]
+#[test]
+fn git_dock_drag_tracks_pixels_across_redraw_and_stops_on_release() {
+    let mut app = App::new_default();
+    let id = app.docks.git;
+    app.ws.active_tab_mut().docks.git = true;
+    let commits = (0..500)
+        .map(|i| robotou_git::Commit {
+            hash: format!("{i:040}"),
+            subject: format!("entry {i}"),
+            time: i,
+            refs: vec![],
+            parents: vec![],
+            author: "test".into(),
+        })
+        .collect();
+    app.panes.insert(
+        id,
+        Box::new(robotou_git::GitPane::preloaded(
+            std::path::Path::new("/repo"),
+            commits,
+            vec![],
+        )),
+    );
+    let bar = |app: &mut App| {
+        draw_sized(app, 114, 33);
+        app.scrollbars_drawn
+            .iter()
+            .find(|(pane, _)| *pane == id)
+            .unwrap()
+            .1
+            .bar
+    };
+    let press = |app: &mut App, b: robotou_core::Scrollbar, y: usize| {
+        app.scrollbar_press = Some((y, 18));
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            b.track.x,
+            (y / 18) as u16,
+        ));
+        app.scrollbar_press = None;
+        assert!(app.scrollbar_drag.is_some());
+    };
+    let b = bar(&mut app);
+    let start = b.pixel_thumb(18).start;
+    press(&mut app, b, start + 4);
+    for dy in [1, 3, 7, 12, 18, 50, 12, 3] {
+        assert!(app.drag_git_scrollbar(dy, 18));
+        let b = bar(&mut app);
+        assert_eq!(b.pixel_thumb(18).start, start + dy as usize);
+    }
+    let b = bar(&mut app);
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 0, 0));
+    assert!(!app.drag_git_scrollbar(70, 18));
+    // Re-grip the partial cell of the smooth thumb above the grid's rounded row.
+    press(&mut app, b, b.pixel_thumb(18).start);
+    assert!(app.drag_git_scrollbar(0, 18));
+    assert_eq!(bar(&mut app).position.first, b.position.first);
+    assert!(app.drag_git_scrollbar(5000, 18));
+    assert_eq!(bar(&mut app).position.first, b.position.last());
+    assert!(app.drag_git_scrollbar(-5000, 18));
+    assert_eq!(bar(&mut app).position.first, 0);
+    draw_sized(&mut app, 90, 18);
+    assert!(app.drag_git_scrollbar(30, 18));
+    assert!(app.scrollbar_drag.is_none());
+}

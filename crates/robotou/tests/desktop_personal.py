@@ -55,9 +55,12 @@ def verify(exe, home, output):
     screen = x11.screen = x11.display.Display()
     app = subprocess.Popen([exe, "--fresh", str(project)], cwd=project, env=env)
 
+    # Keep all agenda assertions and input in grid coordinates at 1x.
+    padding = 32 - 18
+
     def frame():
         g = window.get_geometry()
-        return ImageGrab.grab(xdisplay=env["DISPLAY"], bbox=(0, 0, g.width, g.height))
+        return ImageGrab.grab(xdisplay=env["DISPLAY"], bbox=(0, padding, g.width, g.height))
 
     def snapshot(name):
         time.sleep(.3)
@@ -80,7 +83,7 @@ def verify(exe, home, output):
         time.sleep(.35)
 
     def click(x, y):
-        x11.xtest.fake_input(screen, x11.X.MotionNotify, x=x, y=y)
+        x11.xtest.fake_input(screen, x11.X.MotionNotify, x=x, y=y + padding)
         for event in (x11.X.ButtonPress, x11.X.ButtonRelease):
             x11.xtest.fake_input(screen, event, 1)
         screen.sync()

@@ -210,6 +210,15 @@ impl Scrollbar {
         })
     }
 
+    /// Exact vertical interval shared by desktop drawing and pointer hit testing.
+    pub fn pixel_thumb(self, cell_height: u16) -> std::ops::Range<usize> {
+        let ch = usize::from(cell_height);
+        let travel = usize::from(self.track.height - self.thumb.height) * ch;
+        let top = usize::from(self.track.y) * ch
+            + edge_position(self.position.first, self.position.last(), travel);
+        top..top + usize::from(self.thumb.height) * ch
+    }
+
     pub fn on_thumb(self, column: u16, row: u16) -> bool {
         self.thumb.contains((column, row).into())
     }
@@ -288,6 +297,7 @@ pub fn draw(
 /// A thumb drag. The row where it was gripped stays under the pointer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScrollDrag {
+    first: usize,
     grip: usize,
     part: ScrollbarPart,
     content: u64,
@@ -300,7 +310,8 @@ pub struct ScrollDrag {
 impl ScrollDrag {
     pub fn start(region: ScrollbarRegion, row: u16) -> Option<Self> {
         let bar = region.bar;
-        (region.draggable && bar.on_thumb(bar.thumb.x, row)).then_some(Self {
+        (region.draggable && bar.on_thumb(bar.thumb.x, row)).then(|| Self {
+            first: bar.position.first,
             grip: usize::from(row - bar.thumb.y),
             part: region.part,
             content: region.content,
@@ -311,8 +322,7 @@ impl ScrollDrag {
         })
     }
 
-    /// Returns `None` when the area or content changed since the press.
-    pub fn first_at(self, region: ScrollbarRegion, row: u16) -> Option<usize> {
+    fn travel(self, region: ScrollbarRegion) -> Option<usize> {
         let bar = region.bar;
         if region.part != self.part
             || region.content != self.content
@@ -323,7 +333,44 @@ impl ScrollDrag {
         {
             return None;
         }
-        let travel = usize::from(self.track.height).saturating_sub(self.thumb_len);
+        Some(usize::from(self.track.height).saturating_sub(self.thumb_len))
+    }
+
+    /// Physical motion since the press, independent of character boundaries.
+    /// Anchor to the exact first item, not the thumb's rounded display row.
+    pub fn first_at_pixel_delta(
+        self,
+        region: ScrollbarRegion,
+        dy: i32,
+        cell_height: u16,
+    ) -> Option<usize> {
+        let travel = self.travel(region)? * usize::from(cell_height);
+        if travel == 0 {
+            return None;
+        }
+        let last = region.bar.position.last();
+        // A rounded pixel can stand for several first rows. Snap to an exact
+        // endpoint when the visible thumb gets there, without requiring overshoot.
+        let origin = edge_position(self.first, last, travel);
+        let distance = dy.unsigned_abs() as usize;
+        if dy < 0 && distance >= origin {
+            return Some(0);
+        }
+        if dy > 0 && distance >= travel - origin {
+            return Some(last);
+        }
+        let moved = first_for_top(distance, travel, last);
+        Some(if dy < 0 {
+            self.first.saturating_sub(moved)
+        } else {
+            self.first.saturating_add(moved).min(last)
+        })
+    }
+
+    /// Returns `None` when the area or content changed since the press.
+    pub fn first_at(self, region: ScrollbarRegion, row: u16) -> Option<usize> {
+        let travel = self.travel(region)?;
+        let bar = region.bar;
         let pointer = i64::from(row);
         let start = i64::from(self.track.y);
         let top = (pointer - start - self.grip as i64).clamp(0, travel as i64) as usize;
@@ -436,6 +483,37 @@ mod tests {
         );
         let changed = bar(12, 101, 10, 30).unwrap();
         assert_eq!(drag.first_at(region(changed, 7), changed.thumb.y), None);
+    }
+
+    #[test]
+    fn fine_drag_uses_the_exact_press_and_tracks_pixels_between_cells() {
+        let start = bar(8, 708, 8, 117).unwrap();
+        let drag = ScrollDrag::start(region(start, 7), start.thumb.y).unwrap();
+        let at = |dy| drag.first_at_pixel_delta(region(start, 7), dy, 20);
+        assert_eq!(at(0), Some(117));
+        assert_eq!(at(1), Some(122));
+        assert_eq!(at(-1), Some(112));
+        assert_eq!(at(-500), Some(0));
+        assert_eq!(at(500), Some(700));
+        assert_eq!(drag.first_at_pixel_delta(region(start, 8), 1, 20), None);
+    }
+
+    #[test]
+    fn pixel_drag_reaches_both_ends_after_regripping_a_rounded_thumb() {
+        // Five items share a pixel. Releasing exactly at either end must
+        // reveal the first or last item, even after scrolling with the wheel.
+        for first in [1, 117, 118, 699] {
+            let start = bar(8, 708, 8, first).unwrap();
+            let thumb = start.pixel_thumb(20);
+            let up = thumb.start - usize::from(start.track.y) * 20;
+            let down = usize::from(start.track.bottom()) * 20 - thumb.end;
+            let region = region(start, 7);
+            let drag = ScrollDrag::start(region, start.thumb.y).unwrap();
+            let at = |dy| drag.first_at_pixel_delta(region, dy, 20);
+            assert_eq!(at(0), Some(first));
+            assert_eq!(at(-(up as i32)), Some(0));
+            assert_eq!(at(down as i32), Some(700));
+        }
     }
 
     #[test]

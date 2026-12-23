@@ -204,6 +204,17 @@ fn render_modal(
 
 /// Draws one frame. Also records the screen size, which focus movement uses.
 pub fn render(frame: &mut Frame, app: &mut App) {
+    render_window(frame, app, None);
+}
+
+/// Space shared by the window manager controls and the workspace's menu row.
+pub(crate) struct WindowTitle<'a> {
+    pub name: &'a str,
+    pub buttons: u16,
+    pub drag: std::ops::Range<u16>,
+}
+
+pub(crate) fn render_window(frame: &mut Frame, app: &mut App, title: Option<&mut WindowTitle<'_>>) {
     let area = frame.area();
     #[cfg(any(target_os = "linux", windows))]
     if app.desk.away() {
@@ -311,7 +322,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 
     let mut words = Vec::new();
-    for (rect, hit) in render_tab_bar(frame, r.tabs, app) {
+    for (rect, hit) in render_tab_bar(frame, r.tabs, app, title) {
         if let Hit::Menu(index) = hit {
             words.resize(crate::menubar::MENUS.len(), 0);
             words[index] = rect.x;
@@ -680,7 +691,21 @@ fn launcher_count(
 }
 
 /// Draws the tab bar and returns the rectangle of every tab label and dock toggle.
-fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> {
+fn render_tab_bar(
+    frame: &mut Frame,
+    mut area: Rect,
+    app: &App,
+    title: Option<&mut WindowTitle<'_>>,
+) -> Vec<(Rect, Hit)> {
+    let full = area;
+    let mut reserve = 0;
+    if let Some(title) = &title {
+        area.width = area.width.saturating_sub(title.buttons);
+        reserve = (area.width / 6)
+            .clamp(6, 20)
+            .min(area.width.saturating_sub(9));
+        area.width -= reserve;
+    }
     let mut tabs = Vec::new();
     if area.width >= crate::menubar::WORDS_FROM {
         for index in crate::menubar::ORDER {
@@ -692,7 +717,9 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
                 Some(Hit::Menu(index)),
             ));
         }
-        tabs.push(("│".to_string(), Style::default().fg(Color::DarkGray), None));
+        if title.is_none() {
+            tabs.push(("│".to_string(), Style::default().fg(Color::DarkGray), None));
+        }
     } else {
         tabs.push((
             " ≡ ".to_string(),
@@ -783,7 +810,7 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
             Style::default().fg(Color::DarkGray)
         };
         docks.push((
-            if robotou_core::graphics::cell_size().is_some() && area.width >= 120 {
+            if robotou_core::graphics::cell_size().is_some() && full.width >= 120 {
                 format!(
                     " ◇ {} ",
                     match kind.label() {
@@ -893,11 +920,24 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
         tabs.pop();
     }
     let used = width_of(&tabs, &docks);
-    let pad = (area.width as usize).saturating_sub(used);
+    let mut pad = (area.width as usize).saturating_sub(used);
 
     let mut spans = Vec::new();
     let mut hits = Vec::new();
     let mut x = area.x;
+    let mut title = title;
+    let mut tabs = tabs.into_iter();
+    for (text, style, hit) in tabs.by_ref().take(first_launcher) {
+        x = push_label(&mut spans, &mut hits, x, area.y, text, style, hit);
+    }
+    if let Some(title) = &mut title {
+        // Leave the same gap in the drawn row and in the pointer hit map.
+        let width = reserve + pad as u16;
+        title.drag = x..x + width;
+        spans.push(Span::raw(" ".repeat(width as usize)));
+        x += width;
+        pad = 0;
+    }
     for (text, style, hit) in tabs {
         x = push_label(&mut spans, &mut hits, x, area.y, text, style, hit);
     }
@@ -906,7 +946,21 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, Hit)> 
     for (text, style, hit) in docks {
         x = push_label(&mut spans, &mut hits, x, area.y, text, style, hit);
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    frame.render_widget(Paragraph::new(Line::from(spans)), full);
+    if let Some(title) = title {
+        let name = Rect::new(
+            title.drag.start + 1,
+            area.y,
+            title.drag.len().saturating_sub(2) as u16,
+            1,
+        );
+        frame.render_widget(
+            Paragraph::new(title.name)
+                .centered()
+                .style(Style::default().fg(Color::Rgb(164, 186, 209))),
+            name,
+        );
+    }
     hits
 }
 
@@ -930,7 +984,15 @@ fn render_workspace_picker(
     render_popup(
         frame,
         screen,
-        " Open a workspace — F2 rename · Del remove ",
+        if state.deleting_sessions {
+            if rows.is_empty() {
+                " No matching saved sessions · Esc back "
+            } else {
+                " Delete session · Enter / Del · Esc back "
+            }
+        } else {
+            " Open a workspace — F2 rename · Del remove "
+        },
         &state.query,
         &rows,
         state.selected,

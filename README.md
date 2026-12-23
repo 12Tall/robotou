@@ -4,7 +4,7 @@
 
 # robotou
 
-> **Linux preview 0.10.0-linux.2** · [Download and try with a separate profile](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.2). This desktop branch diverged at v0.4.1. The online installer below follows the stable release channel.
+> **Linux preview 0.10.0-linux.3** · [Download and try with a separate profile](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.3). This desktop branch diverged at v0.4.1. The online installer below follows the stable release channel.
 
 English | [简体中文](README.zh-CN.md)
 

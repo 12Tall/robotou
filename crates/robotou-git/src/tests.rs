@@ -1290,3 +1290,62 @@ fn the_history_shows_a_commits_files_as_a_tree_and_opens_their_diffs() {
 fn screen_has(pane: &mut HistoryPane, needle: &str) -> bool {
     screen_of(pane).contains(needle)
 }
+
+#[test]
+fn dragging_survives_background_refresh_only_while_the_same_list_is_shown() {
+    use robotou_core::scrollbar::ScrollDrag;
+    let commits: Vec<_> = (0..80)
+        .map(|i| Commit {
+            hash: format!("{i:040}"),
+            ..sample_commits().remove(0)
+        })
+        .collect();
+    let changes: Vec<_> = (0..80)
+        .map(|i| Change {
+            path: format!("{i:03}.rs").into(),
+            ..sample_changes().remove(0)
+        })
+        .collect();
+    let draw = |pane: &mut GitPane| {
+        let area = Rect::new(2, 7, 64, 10);
+        let mut bars = vec![];
+        pane.render(area, &mut Buffer::empty(area), true, &mut bars);
+        bars[0]
+    };
+    for sub in [SubTab::Log, SubTab::Changes] {
+        let mut pane = GitPane::preloaded(Path::new("/repo"), commits.clone(), changes.clone());
+        pane.sub = sub;
+        let initial = draw(&mut pane);
+        let drag = ScrollDrag::start(initial, initial.bar.thumb.y).unwrap();
+        let mut next_commits = commits.clone();
+        let mut next_changes = changes.clone();
+        for step in 1..=5 {
+            if sub == SubTab::Log {
+                next_changes[0].path = format!("renamed-{step}").into();
+            } else {
+                next_commits[0].hash = format!("{step:040}");
+            }
+            pane.apply(
+                GitResult::Refreshed {
+                    commits: Ok(next_commits.clone()),
+                    changes: Ok(next_changes.clone()),
+                },
+                &mut Ctx::new(),
+            );
+            let bar = draw(&mut pane);
+            let first = drag
+                .first_at(bar, bar.bar.track.y + step)
+                .expect("refresh must keep the grip");
+            assert!(first > bar.bar.position.first);
+            pane.set_scrollbar(bar.part, first);
+            assert_eq!(draw(&mut pane).bar.position.first, first);
+        }
+        next_changes[1].path = "replaced.rs".into();
+        next_commits[1].hash = "abcdef".into();
+        pane.set_data(next_commits, next_changes);
+        assert_eq!(
+            drag.first_at(draw(&mut pane), initial.bar.track.bottom()),
+            None
+        );
+    }
+}

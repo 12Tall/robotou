@@ -66,8 +66,8 @@ def verify(executable, home):
 
         app = subprocess.Popen([executable, "--fresh", str(sample)], env=env)
         try:
-            sizes = [(2, (680, 410), (374, 12)), (1.25, (1088, 656), (742, 206)),
-                     (1, (1360, 820), (1014, 370))]
+            sizes = [(2, (680, 410), (316, 12)), (1.25, (1088, 656), (642, 168)),
+                     (1, (1360, 820), (914, 332))]
             # Rapid reversals exercise coalesced configure and scale events.
             for scale, output, corner in (sizes + sizes[-2::-1]) * 3:
                 subprocess.run(["swaymsg", "-q", "output", "HEADLESS-1", "scale", str(scale)],

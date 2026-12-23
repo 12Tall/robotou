@@ -94,7 +94,7 @@ impl Endpoint {
 
 // Conservative subset of global unicast. Exclude the IANA special-use
 // registries, including documentation, translation and transition space.
-fn public(ip: IpAddr) -> bool {
+pub(crate) fn public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => !matches!(
             ip.octets(),

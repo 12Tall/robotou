@@ -2365,27 +2365,28 @@ impl Pane for FilesPane {
                 entries.extend([
                     ("o", "open", "files.open_selected"),
                     ("p", "preview as text", "files.preview"),
-                    ("", "Preview image in terminal", "file.preview_image"),
                 ]);
-                if robotou_core::graphics::cell_size().is_some()
-                    && (robotou_core::links::terminal_image(&self.selected)
-                        || self
-                            .selected
-                            .extension()
-                            .and_then(|v| v.to_str())
-                            .is_some_and(|ext| {
-                                matches!(
-                                    ext.to_ascii_lowercase().as_str(),
-                                    "html" | "htm" | "xhtml" | "pdf"
-                                )
-                            }))
-                {
-                    entries.push(("", "Preview in workspace", "file.preview_rich"));
+                if robotou_core::graphics::cell_size().is_some() {
+                    let text = self
+                        .selected
+                        .extension()
+                        .and_then(|v| v.to_str())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if matches!(
+                        text.as_str(),
+                        "html" | "htm" | "xhtml" | "md" | "mdown" | "markdown" | "mkd"
+                    ) {
+                        entries.push(("", "Edit source", "file.edit_source"));
+                    }
+                    entries.push(("P", "Preview in workspace", "files.preview_web"));
+                } else {
+                    entries.extend([
+                        ("", "Preview image in terminal", "file.preview_image"),
+                        ("P", "preview in web view", "files.preview_web"),
+                    ]);
                 }
-                entries.extend([
-                    ("", "Preview in separate window", "file.preview_window"),
-                    ("P", "preview in web view", "files.preview_web"),
-                ]);
+                entries.push(("", "Preview in separate window", "file.preview_window"));
             }
             if !root {
                 entries.push(("a", "Add to Agent draft", "agent.add_files"));

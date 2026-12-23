@@ -5,6 +5,7 @@ mod icons;
 mod ime;
 mod input;
 mod paint;
+mod titlebar;
 mod tray;
 
 use crate::{
@@ -70,6 +71,11 @@ pub(super) fn run(app: &mut App, desk: &mut Desk) -> Result<()> {
         window: None,
         tray: None,
         tray_enabled,
+        integrated: cfg!(target_os = "linux")
+            && desktop
+                .and_then(|t| t.get("integrated_titlebar"))
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(true),
         calendar: desktop
             .and_then(|t| t.get("calendar_wallpaper"))
             .and_then(toml::Value::as_bool)
@@ -80,6 +86,8 @@ pub(super) fn run(app: &mut App, desk: &mut Desk) -> Result<()> {
         modifiers: Modifiers::default(),
         held: None,
         pos: (0, 0),
+        pointer_y: 0,
+        press_y: 0,
         scroll: input::Wheel::default(),
         next: Instant::now() + TICK,
         compose: ime::Preedit::default(),
@@ -98,9 +106,14 @@ struct View {
     terminal: Terminal<grid::Grid>,
     painter: paint::Painter,
     title: String,
+    bar: Option<titlebar::Bar>,
 }
 impl View {
-    fn new(events: &ActiveEventLoop, last_size: Option<PhysicalSize<u32>>) -> Result<Self> {
+    fn new(
+        events: &ActiveEventLoop,
+        last_size: Option<PhysicalSize<u32>>,
+        integrated: bool,
+    ) -> Result<Self> {
         let icon = image::load_from_memory(include_bytes!("../../../assets/icon/robotou-48.png"))
             .ok()
             .and_then(|img| {
@@ -117,6 +130,7 @@ impl View {
             events.create_window(
                 attributes
                     .with_title("robotou")
+                    .with_decorations(!integrated)
                     .with_window_icon(icon)
                     .with_inner_size(
                         last_size
@@ -141,6 +155,7 @@ impl View {
             terminal,
             painter,
             title: String::new(),
+            bar: integrated.then(titlebar::Bar::default),
         })
     }
     fn draw(&mut self, app: &mut App, compose: &ime::Preedit, zoom: f64) -> Result<()> {
@@ -148,10 +163,8 @@ impl View {
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
             return Ok(());
         };
-        let title = format!(
-            "robotou — {}",
-            crate::workspace_title(&app.workspace_place())
-        );
+        let name = crate::workspace_title(&app.workspace_place());
+        let title = format!("robotou — {name}");
         if self.title != title {
             self.window.set_title(&title);
             self.title = title;
@@ -163,32 +176,57 @@ impl View {
         let cell = (cw, ch);
         graphics::set_cell_size(Some(cell));
         let cols = (w.get() / u32::from(cw)).clamp(1, 1024) as u16;
-        let rows = (h.get() / u32::from(ch)).clamp(1, 512) as u16;
+        let mut titlebar = self.bar.as_mut().map(|bar| {
+            let buttons = bar.layout(w.get() as usize, cell, self.window.scale_factor());
+            ui::WindowTitle {
+                name: &name,
+                buttons,
+                drag: 0..cols.saturating_sub(buttons),
+            }
+        });
+        let padding = self
+            .bar
+            .as_ref()
+            .map_or(0, |b| b.padding.min(h.get() as usize - 1));
+        let rows = ((h.get() - padding as u32) / u32::from(ch)).clamp(1, 512) as u16;
         self.terminal.backend_mut().size = ratatui::layout::Size::new(cols, rows);
         app.image_display = crate::preview::inline::graphics::Display {
             cell,
             protocol: crate::preview::inline::graphics::Protocol::Desktop,
         };
         let caret = self.terminal.backend().cursor.clone();
-        let (result, scene) = graphics::capture(|| self.terminal.draw(|f| ui::render(f, app)));
+        let (result, scene) = graphics::capture(|| {
+            self.terminal
+                .draw(|f| ui::render_window(f, app, titlebar.as_mut()))
+        });
         let grid = result?.buffer;
         let cursor = caret.get().map(|pos| compose.layout(pos, cols));
         if let Some(layout) = &cursor {
             let c = layout.anchor;
             self.window.set_ime_cursor_area(
-                PhysicalPosition::new(u32::from(c.x) * cw as u32, u32::from(c.y) * ch as u32),
+                PhysicalPosition::new(
+                    u32::from(c.x) * cw as u32,
+                    u32::from(c.y) * ch as u32 + padding as u32,
+                ),
                 PhysicalSize::new(cw as u32, ch as u32),
             );
         }
         self.surface.resize(w, h).map_err(|e| anyhow!("{e}"))?;
         let mut frame = self.surface.buffer_mut().map_err(|e| anyhow!("{e}"))?;
         self.painter.draw(
-            paint::Canvas::new(&mut frame, w.get() as usize, cell),
+            paint::Canvas::new(
+                &mut frame[padding * w.get() as usize..],
+                w.get() as usize,
+                cell,
+            ),
             grid,
             app,
             scene,
             cursor,
         );
+        if let (Some(bar), Some(title)) = (&mut self.bar, titlebar) {
+            bar.paint(&mut frame, cell, title.drag, self.window.is_maximized());
+        }
         self.window.pre_present_notify();
         frame.present().map_err(|e| anyhow!("{e}"))
     }
@@ -200,12 +238,15 @@ struct Desktop<'a> {
     window: Option<View>,
     tray: Option<tray::Tray>,
     tray_enabled: bool,
+    integrated: bool,
     calendar: Option<calendar::Wallpaper>,
     hidden: bool,
     last_size: Option<PhysicalSize<u32>>,
     modifiers: Modifiers,
     held: Option<Button>,
     pos: (u16, u16),
+    pointer_y: i32,
+    press_y: i32,
     scroll: input::Wheel,
     next: Instant,
     compose: ime::Preedit,
@@ -215,7 +256,7 @@ struct Desktop<'a> {
 impl Desktop<'_> {
     fn show(&mut self, events: &ActiveEventLoop) {
         if self.window.is_none() {
-            match View::new(events, self.last_size) {
+            match View::new(events, self.last_size, self.integrated) {
                 Ok(view) => self.window = Some(view),
                 Err(e) => return self.fail(events, e),
             }
@@ -316,7 +357,7 @@ impl ApplicationHandler for Desktop<'_> {
     }
     fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if let Some(calendar) = &mut self.calendar {
-            calendar.event(id, &event);
+            calendar.event(events, id, &event);
         }
         let Some(v) = &mut self.window else { return };
         if v.window.id() != id {
@@ -331,7 +372,13 @@ impl ApplicationHandler for Desktop<'_> {
                 }
             }
             WindowEvent::Focused(on) => {
+                if !on {
+                    if let Some(bar) = &mut v.bar {
+                        bar.reset(&v.window);
+                    }
+                }
                 self.held = None;
+                self.app.scrollbar_drag = None;
                 self.scroll = input::Wheel::default();
                 self.compose.clear();
                 self.modifiers = Modifiers::default();
@@ -404,20 +451,55 @@ impl ApplicationHandler for Desktop<'_> {
                 self.compose.clear();
                 self.invalidate()
             }
+            WindowEvent::CursorLeft { .. } => {
+                if let Some(bar) = &mut v.bar {
+                    bar.reset(&v.window);
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let Some((cw, ch)) = graphics::cell_size() else {
                     return;
                 };
-                let pos = (
-                    (position.x / cw as f64) as u16,
-                    (position.y / ch as f64) as u16,
-                );
+                let y = position.y - v.bar.as_ref().map_or(0, |bar| bar.padding) as f64;
+                let pos = ((position.x / cw as f64) as u16, (y / ch as f64) as u16);
+                if let Some(bar) = &mut v.bar {
+                    // A full-width Git dock shares its last column with the resize
+                    // margin. The entire visible track must accept the press.
+                    let on_track = self.app.bar_at(self.app.docks.git, pos.0, pos.1).is_some();
+                    if bar.motion(&v.window, position, self.held.is_some() || on_track) {
+                        return;
+                    }
+                }
+                self.pointer_y = y.floor() as i32;
+                if self.held == Some(Button::Left)
+                    && self
+                        .app
+                        .drag_git_scrollbar(self.pointer_y.saturating_sub(self.press_y), ch)
+                {
+                    self.pos = pos;
+                    self.invalidate();
+                    return;
+                }
                 if self.pos != pos {
                     self.pos = pos;
                     self.mouse(events, self.held.map_or(Mouse::Moved, Mouse::Drag))
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if let Some(bar) = &mut v.bar {
+                    let (handled, action) = bar.click(&v.window, button, state);
+                    if handled {
+                        match action {
+                            Some(titlebar::Action::Close) => self.close(events),
+                            Some(titlebar::Action::Minimize) => v.window.set_minimized(true),
+                            Some(titlebar::Action::Maximize) => {
+                                v.window.set_maximized(!v.window.is_maximized())
+                            }
+                            None => {}
+                        }
+                        return;
+                    }
+                }
                 let b = match button {
                     MouseButton::Left => Button::Left,
                     MouseButton::Middle => Button::Middle,
@@ -425,14 +507,21 @@ impl ApplicationHandler for Desktop<'_> {
                     _ => return,
                 };
                 if state == ElementState::Pressed {
+                    self.press_y = self.pointer_y;
                     self.held = Some(b);
-                    self.mouse(events, Mouse::Down(b))
+                    self.app.scrollbar_press =
+                        graphics::cell_size().map(|(_, ch)| (self.press_y.max(0) as usize, ch));
+                    self.mouse(events, Mouse::Down(b));
+                    self.app.scrollbar_press = None;
                 } else {
                     self.held = None;
                     self.mouse(events, Mouse::Up(b))
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if v.bar.as_ref().is_some_and(titlebar::Bar::captures_pointer) {
+                    return;
+                }
                 let cell = graphics::cell_size().unwrap_or((9, 18));
                 let workspace = self.app.desk.id;
                 for direction in self.scroll.events(delta, cell) {

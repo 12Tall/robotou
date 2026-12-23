@@ -51,7 +51,7 @@ def windows():
     active = []
     for win in screen.screen().root.query_tree().children:
         try:
-            if win.get_attributes().map_state == X.IsViewable and win.get_geometry().width > 350:
+            if win.get_attributes().map_state == X.IsViewable and win.get_geometry().width > 350 and win.get_wm_name() != "Robotou Calendar":
                 active.append(win)
         except (error.BadWindow, error.BadDrawable):
             # The UI thread can release a hidden window between X requests.
@@ -107,8 +107,8 @@ def check_calendar(main):
     assert tree.index(cal) < tree.index(main)
     geo = cal.get_geometry()
     print("calendar", geo.x, geo.y, geo.width, geo.height, geo.depth, flush=True)
-    assert (geo.x, geo.y, geo.width, geo.height, geo.depth) == (1014, 370, 334, 438, 32)
-    assert not cal.shape_get_rectangles(shape.SK.Input).rectangles
+    assert (geo.x, geo.y, geo.width, geo.height, geo.depth) == (914, 332, 434, 476, 32)
+    assert len(cal.shape_get_rectangles(shape.SK.Input).rectangles) == 1
     assert cal.get_wm_hints().input == 0
     for prop, values in (("_NET_WM_WINDOW_TYPE", ["DESKTOP"]),
                          ("_NET_WM_STATE", ["BELOW", "STICKY", "SKIP_TASKBAR", "SKIP_PAGER"])):
@@ -124,7 +124,7 @@ def check_almanac(cal):
     step = 252 // max(5, (start + length + 6) // 7)
     for day in range(length):
         week, col = divmod(start + day, 7)
-        x = 32 + col * 45
+        x = 73 + col * 51
         y = 70 + week * step + (step - 34) // 2
         line = cal.get_image(x - 21, y + 20, 42, 14, X.ZPixmap, 0xffffffff).data
         assert len(set(zip(*[iter(line)] * 4))) > 1, f"no lunar caption on day {day + 1}"
@@ -132,6 +132,44 @@ def check_almanac(cal):
             dot = cal.get_image(x + 11, y + 7, 4, 4, X.ZPixmap, 0xffffffff).data
             assert dot != cal.get_image(x - 16, y + 7, 4, 4, X.ZPixmap, 0xffffffff).data
     print("lunar captions and today's event marker visible", flush=True)
+
+
+def check_day_editor(cal):
+    day = datetime.date.today()
+    start, length = dates.monthrange(day.year, day.month)
+    step = 252 // max(5, (start + length + 6) // 7)
+    row, col = divmod(start + day.day - 1, 7)
+    geo = cal.get_geometry()
+    xtest.fake_input(screen, X.MotionNotify, x=geo.x + 73 + col * 51,
+                     y=geo.y + 70 + row * step + step // 2)
+    ctrl = screen.keysym_to_keycode(XK.string_to_keysym("Control_L"))
+    for modified in (False, True):
+        if modified:
+            xtest.fake_input(screen, X.KeyPress, ctrl)
+        for _ in range(2):
+            xtest.fake_input(screen, X.ButtonPress, 1)
+            xtest.fake_input(screen, X.ButtonRelease, 1)
+            screen.sync()
+            time.sleep(.10)
+        if not modified:
+            assert not windows()
+            time.sleep(.5)
+    xtest.fake_input(screen, X.KeyRelease, ctrl)
+    screen.sync()
+    win = window()
+    assert len(windows()) == 1
+    assert str(day) in win.get_full_property(screen.intern_atom("_NET_WM_NAME"), X.AnyPropertyType).value.decode()
+    if len(sys.argv) > 2:
+        from PIL import ImageGrab
+        g = win.get_geometry()
+        ImageGrab.grab(xdisplay=os.environ["DISPLAY"], bbox=(g.x, g.y, g.x+g.width, g.y+g.height)).save(
+            Path(sys.argv[2]).with_name("agenda.png"))
+    key("n")
+    key("Escape")
+    assert windows() == [win]
+    key("Escape")
+    wait_for(lambda: not windows(), "day window did not close")
+    print("Ctrl double-click opened a standalone day editor", flush=True)
 
 
 def check_work_area(cal):
@@ -146,23 +184,23 @@ def check_work_area(cal):
         return g.x, g.y, g.width, g.height
 
     def pixels():
-        return cal.get_image(0, 0, 334, 438, X.ZPixmap, 0xffffffff).data
+        return cal.get_image(0, 0, 434, 435, X.ZPixmap, 0xffffffff).data
 
     before = pixels()
     try:
         root.change_property(area, Xatom.CARDINAL, 32, [0, 40, 1360, 740, 80, 60, 1100, 360])
         screen.sync()
-        wait_for(lambda: geometry() == (1014, 330, 334, 438), "bottom panel overlaps calendar")
+        wait_for(lambda: geometry() == (914, 292, 434, 476), "bottom panel overlaps calendar")
         root.change_property(desktop, Xatom.CARDINAL, 32, [1])
         screen.sync()
-        wait_for(lambda: geometry() == (912, 72, 256, 336), "calendar did not fit workspace")
-        assert not cal.shape_get_rectangles(shape.SK.Input).rectangles
+        wait_for(lambda: geometry() == (862, 72, 306, 336), "calendar did not fit workspace")
+        assert len(cal.shape_get_rectangles(shape.SK.Input).rectangles) == 1
         assert calendars() == [cal]
     finally:
         root.delete_property(desktop)
         root.delete_property(area)
         screen.sync()
-    wait_for(lambda: geometry() == (1014, 370, 334, 438), "calendar did not return to corner")
+    wait_for(lambda: geometry() == (914, 332, 434, 476), "calendar did not return to corner")
     wait_for(lambda: pixels() == before, "calendar frame did not recover after resize")
     check_almanac(cal)
     print("calendar tracked panels and workspace changes", flush=True)
@@ -231,7 +269,8 @@ def test(root):
         wait_for(lambda: agenda_pixels() != before, "calendar did not refresh while hidden")
         if len(sys.argv) > 2:
             from PIL import ImageGrab
-            ImageGrab.grab(xdisplay=os.environ["DISPLAY"], bbox=(968, 324, 1360, 820)).save(sys.argv[2])
+            ImageGrab.grab(xdisplay=os.environ["DISPLAY"], bbox=(898, 316, 1360, 820)).save(sys.argv[2])
+        check_day_editor(calendar)
         check_work_area(calendar)
         dbus.Interface(item, "org.kde.StatusNotifierItem").Activate(0, 0)
         win = window()

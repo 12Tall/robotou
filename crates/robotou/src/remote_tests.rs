@@ -15375,6 +15375,8 @@ fn remote_status_bar_shows_rtt_quality_degraded_place_menu_and_older_server_fall
     };
     let make_snap = |rtt_ms: u64| TelemetrySnapshot {
         metrics: HostMetrics {
+            workspace_disk: None,
+            cpu_temp_c: None,
             cpu_percent: Some(33.0),
             cpu_cores: Some(4),
             load_avg: Some([0.5, 0.4, 0.3]),

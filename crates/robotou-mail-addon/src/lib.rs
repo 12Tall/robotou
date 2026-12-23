@@ -40,6 +40,14 @@ fn launcher(value: &str) -> LauncherId {
 
 /// Registers every host-visible Mail contribution with the generic add-on registry.
 pub fn register(registry: &mut Registry) -> Result<(), robotou_addon_api::RegistryError> {
+    if robotou_core::config::user_config_text()
+        .parse::<toml::Table>()
+        .ok()
+        .and_then(|cfg| cfg.get("mail")?.get("remote_images")?.as_bool())
+        .unwrap_or(true)
+    {
+        robotou_core::graphics::register_mail_images(robotou_mail::page::images::inline);
+    }
     let pane_factory = |panel: bool| {
         Arc::new(move |state: &serde_json::Value| {
             let pane: Box<dyn Pane> = if panel {

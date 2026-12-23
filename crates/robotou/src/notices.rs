@@ -111,10 +111,23 @@ impl Notices {
         self.active.len() != n
     }
 
+    pub(crate) fn visible_area(&self) -> Option<Rect> {
+        self.targets
+            .iter()
+            .map(|(rect, _)| *rect)
+            .reduce(Rect::union)
+    }
+
     pub fn badge(&self) -> Option<String> {
         let first = self.active.front()?;
         let symbol = if first.important { "!" } else { "i" };
         Some(format!(" {symbol}{} ", self.active.len()))
+    }
+
+    pub fn clear(&mut self) {
+        self.active.clear();
+        self.closed.clear();
+        self.targets.clear();
     }
 
     pub fn dismiss(&mut self) {
@@ -209,7 +222,11 @@ pub(crate) fn render(frame: &mut Frame, body: Rect, app: &mut App, caret: Option
     if app.notices.active.is_empty()
         || !matches!(app.mode, Mode::Normal)
         || app.modal.is_some()
-        || app.hover.as_ref().is_some_and(|h| h.shown.is_some())
+        || app
+            .hover
+            .as_ref()
+            .and_then(|h| h.shown.as_ref())
+            .is_some_and(|lines| !lines.is_empty())
         || body.width < 18
         || body.height < 4
         || app
@@ -236,6 +253,7 @@ pub(crate) fn render(frame: &mut Frame, body: Rect, app: &mut App, caret: Option
         if caret.is_some_and(|(cx, cy)| contains(area, cx, cy)) {
             break;
         }
+        frame.render_widget(ratatui::widgets::Clear, area);
         // A modal or a queue of important alerts may have kept this card off screen.
         notice.shown_at.get_or_insert(now);
         let (icon, color) = if notice.important {

@@ -907,11 +907,25 @@ impl Client {
     /// Returns `Ok(None)` without sending a request when talking to an older server that does not
     /// advertise [`CAN_METRICS`].
     pub fn metrics(&self) -> io::Result<Option<(HostMetrics, Duration)>> {
+        self.workspace_metrics(None)
+    }
+
+    /// Older daemons continue to serve host counters without a disk capacity reading.
+    pub fn workspace_metrics(
+        &self,
+        root: Option<&str>,
+    ) -> io::Result<Option<(HostMetrics, Duration)>> {
         if !self.supports_metrics() {
             return Ok(None);
         }
+        let op = match root {
+            Some(path) if self.can(crate::proto::CAN_WORKSPACE_METRICS) => {
+                Op::WorkspaceMetrics { root: path.into() }
+            }
+            _ => Op::Metrics,
+        };
         let started = Instant::now();
-        let metrics: HostMetrics = self.typed(Op::Metrics)?;
+        let metrics: HostMetrics = self.typed(op)?;
         Ok(Some((metrics, started.elapsed())))
     }
 

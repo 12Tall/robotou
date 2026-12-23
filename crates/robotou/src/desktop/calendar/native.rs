@@ -83,6 +83,8 @@ fn placement(events: &ActiveEventLoop, work: Option<Bounds>) -> Option<Placement
 pub(super) struct Window {
     surface: softbuffer::Surface<Arc<Native>, Arc<Native>>,
     window: Arc<Native>,
+    pointer: PhysicalPosition<f64>,
+    ctrl: bool,
     repaint: bool,
     shown: bool,
     placement: Placement,
@@ -120,13 +122,16 @@ impl Window {
         #[cfg(target_os = "macos")]
         let attrs = winit::platform::macos::WindowAttributesExtMacOS::with_has_shadow(attrs, false);
         let window = Arc::new(events.create_window(attrs)?);
-        window.set_cursor_hittest(false)?;
+        #[cfg(target_os = "linux")]
+        work.grid_input(&window, initial.size)?;
         let context = softbuffer::Context::new(window.clone()).map_err(|e| anyhow!("{e}"))?;
         let surface =
             softbuffer::Surface::new(&context, window.clone()).map_err(|e| anyhow!("{e}"))?;
         Ok(Self {
             window,
             surface,
+            pointer: PhysicalPosition::new(0., 0.),
+            ctrl: false,
             repaint: true,
             shown: false,
             placement: initial,
@@ -134,7 +139,32 @@ impl Window {
             work,
         })
     }
-    pub(super) fn event(&mut self, id: WindowId, event: &WindowEvent) {
+    pub(super) fn event(&mut self, id: WindowId, event: &WindowEvent) -> Option<super::Click> {
+        if id != self.window.id() {
+            return None;
+        }
+        match event {
+            WindowEvent::CursorMoved { position, .. } => self.pointer = *position,
+            WindowEvent::ModifiersChanged(mods) => self.ctrl = mods.state().control_key(),
+            WindowEvent::MouseInput {
+                state: winit::event::ElementState::Pressed,
+                button: winit::event::MouseButton::Left,
+                ..
+            } => {
+                #[cfg(target_os = "linux")]
+                let ctrl = self.work.control();
+                #[cfg(not(target_os = "linux"))]
+                let ctrl = self.ctrl;
+                return Some(super::Click {
+                    size: self.placement.size,
+                    x: self.pointer.x,
+                    y: self.pointer.y,
+                    ctrl,
+                    at: std::time::Instant::now(),
+                });
+            }
+            _ => {}
+        }
         if id == self.window.id()
             && matches!(
                 event,
@@ -145,6 +175,7 @@ impl Window {
         {
             self.repaint = true;
         }
+        None
     }
 
     pub(super) fn prepare(
@@ -161,6 +192,8 @@ impl Window {
                 if next != self.placement {
                     if next.size != self.placement.size {
                         let _ = self.window.request_inner_size(next.size);
+                        #[cfg(target_os = "linux")]
+                        self.work.grid_input(&self.window, next.size)?;
                     }
                     #[cfg(not(windows))]
                     self.window.set_outer_position(next.position);
@@ -407,8 +440,8 @@ mod tests {
         };
         let usable = display.intersect(panels).unwrap();
         let p = usable.fit(1.5);
-        assert_eq!(p.size, Size::new(386, 506));
-        assert_eq!(p.position, PhysicalPosition::new(-398, -28));
+        assert_eq!(p.size, Size::new(461, 506));
+        assert_eq!(p.position, PhysicalPosition::new(-473, -28));
         assert!(display.intersect(Bounds { x: 0, ..panels }).is_none());
     }
 
@@ -425,7 +458,10 @@ mod tests {
             for scale in [1., 1.25, 1.5, 2., 4., f64::INFINITY] {
                 let p = Bounds { x: 0, y: 0, w, h }.fit(scale);
                 assert!(p.size.width > 0 && p.size.height > 0);
-                assert!(p.size.width <= 334 * 3 && p.size.height <= 438 * 3);
+                assert!(
+                    p.size.width <= super::super::WIDTH * 3
+                        && p.size.height <= super::super::HEIGHT * 3
+                );
                 assert!(p.position.x >= 0 && p.position.y >= 0);
                 assert!(p.position.x as u32 + p.size.width <= w);
                 assert!(p.position.y as u32 + p.size.height <= h);

@@ -475,7 +475,16 @@ enum Mode {
     Filter(Draft),
     Delete(Key),
 }
+#[cfg(feature = "desktop")]
+pub(crate) fn day_planner(root: PathBuf, date: NaiveDate) -> Box<dyn Pane> {
+    let mut planner = Planner::<crate::calendar::Calendar>::new(Some(root));
+    planner.board = crate::calendar::Calendar::day(date);
+    planner.day_popup = true;
+    planner.refresh();
+    Box::new(planner)
+}
 struct Planner<B> {
+    day_popup: bool,
     calendar: Option<crate::calendar::destination::Overview>,
     board: B,
     root: Option<PathBuf>,
@@ -497,6 +506,7 @@ struct Planner<B> {
 impl<B: Board> Planner<B> {
     fn new(root: Option<PathBuf>) -> Self {
         let mut pane = Self {
+            day_popup: false,
             calendar: None,
             board: B::default(),
             root,
@@ -852,6 +862,9 @@ impl<B: Board> Planner<B> {
                         }
                     }
                     other => {
+                        if self.day_popup && matches!(other, KeyCode::Char('1'..='4')) {
+                            return Ok(Handled::Yes);
+                        }
                         if matches!(other, KeyCode::Char('1'..='3')) {
                             if let Some(date) = row.and_then(|r| r.date) {
                                 self.board.focus_date(date);

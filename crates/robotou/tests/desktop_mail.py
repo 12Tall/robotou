@@ -15,7 +15,7 @@ def verify(exe, home, output, fallback):
     config = home / "config"
     config.mkdir()
     (config / "config.toml").write_text(
-        '[ui]\nlanguage="zh-CN"\n[desktop]\ntray=false\ncalendar_wallpaper=false\n'
+        '[ui]\nlanguage="zh-CN"\n[desktop]\ntray=false\nintegrated_titlebar=false\ncalendar_wallpaper=false\n'
         '[vault]\nremember=false\n[addons.mail]\nenabled=true\n')
     env = {k: os.environ[k] for k in ("PATH", "DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
                                      "LD_LIBRARY_PATH", "XDG_RUNTIME_DIR") if k in os.environ}
@@ -111,7 +111,7 @@ def verify(exe, home, output, fallback):
             x11.key("Escape")
             x11.key("Escape")
             x11.key("Home")
-        x11.key("Return")
+        click(590, 153)
         if fallback:
             # The broken helper must leave the text part readable.
             time.sleep(1)

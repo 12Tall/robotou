@@ -17,7 +17,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 pub(super) const BG: u32 = 0x10161f;
-const BAR: u32 = 0x1b2736;
+pub(super) const BAR: u32 = 0x1b2736;
 const FG: u32 = 0xdbe6f3;
 const PALETTE: [u32; 16] = [
     0x0b111b, 0xf77f82, 0x6cd9a9, 0xeac083, 0x72aff7, 0xc6a1f6, 0x72ccdc, 0xcedaea, 0x8194ab,
@@ -94,7 +94,7 @@ impl<'a> Canvas<'a> {
             self.pixels[i..i + w.min(self.width - x)].fill(c);
         }
     }
-    fn pixel(&mut self, x: usize, y: usize, c: u32, a: u8) {
+    pub(super) fn pixel(&mut self, x: usize, y: usize, c: u32, a: u8) {
         if x < self.width && y < self.height {
             let p = &mut self.pixels[y * self.width + x];
             *p = blend(*p, c, a);
@@ -218,6 +218,44 @@ pub(super) struct Painter {
     cw: usize,
     bytes: usize,
 }
+// Resolve both passes identically. The status rows have no synthetic bold
+// overstrike: it closes counters in small digits and CJK glyphs.
+fn cell_colors(fg: Color, bg: Color, base: u32, status: bool) -> (u32, u32) {
+    if status && bg == Color::Gray {
+        return (
+            match fg {
+                Color::Red => 0xff9299,
+                Color::Blue => 0x88d5ff,
+                Color::DarkGray => 0xa5bbcf,
+                _ => 0xe8f1fb,
+            },
+            0x22354a,
+        );
+    }
+    if status && bg == Color::Black {
+        return (
+            match fg {
+                Color::DarkGray => 0xadbed0,
+                Color::Gray => 0xdce7f5,
+                _ => rgb(fg, FG),
+            },
+            0x101b29,
+        );
+    }
+    (
+        if bg == Color::Gray && fg == Color::Red {
+            0x9a243f
+        } else {
+            rgb(fg, FG)
+        },
+        if bg == Color::DarkGray {
+            0x2c3e55
+        } else {
+            rgb(bg, base)
+        },
+    )
+}
+
 impl Painter {
     pub(super) fn new() -> Self {
         let mut fonts = FontSystem::new();
@@ -301,7 +339,7 @@ impl Painter {
         let key = if graph {
             format!("g{id}")
         } else {
-            id.to_owned()
+            format!("{id}:{}", buf.ch)
         };
         let w = if graph { buf.cw } else { buf.ch - 2 };
         let h = if graph { buf.ch } else { w };
@@ -355,8 +393,6 @@ impl Painter {
         cursor: Option<ime::Layout<'_>>,
     ) {
         let (cw, ch) = (buf.cw, buf.ch);
-        self.set_cell(cw, ch);
-        buf.pixels.fill(BG);
         let area = grid.area;
         let plain = matches!(app.mode, Mode::Normal);
         let workspace = app.inline_image.is_none();
@@ -369,7 +405,9 @@ impl Painter {
         let menu = if let Mode::Context(ctx) = &app.mode {
             Some(ctx.area(area))
         } else {
-            None
+            app.notices
+                .visible_area()
+                .or_else(|| crate::tooltip::layout(area, app).map(|(rect, _)| rect))
         };
         if (plain || menu.is_some()) && workspace {
             for g in scene {
@@ -383,7 +421,10 @@ impl Painter {
                         || (matches!(
                             (app.modal, symbol),
                             (Some(crate::app::Launcher::Db), "⛁" | "▦")
-                                | (Some(crate::app::Launcher::Otp), "⚷")
+                                | (
+                                    Some(crate::app::Launcher::Otp),
+                                    "⚷" | "▦" | "☁" | "▣" | "◇" | "⌂" | "✉" | "⛁"
+                                )
                                 | (Some(crate::app::Launcher::Mail), "✉")
                         ) && modal.is_some_and(|area| area.contains((x, y).into()))))
                         && grid.cell((x, y)).is_some_and(|c| c.symbol() == symbol) =>
@@ -461,93 +502,46 @@ impl Painter {
                 }
             }
         }
-        for row in 0..area.height {
-            let y = row as usize * ch;
-            let base = if row == 0 || row + 2 >= area.height {
-                BAR
-            } else {
-                BG
-            };
-            if base != BG {
-                buf.rect(0, y, buf.width, ch, base);
-            }
-            // A wide glyph owns its trailing cells. Ratatui can leave the
-            // paragraph's background there, even under a differently styled span.
-            let mut painted_until = 0;
-            for col in 0..area.width {
-                if col < painted_until {
-                    continue;
-                }
-                let c = &grid[(col, row)];
-                let cells = if c.symbol().len() == 1 {
-                    1
-                } else {
-                    c.symbol().width().max(1)
-                };
-                painted_until = col.saturating_add(cells as u16);
-                let x = col as usize * cw;
-                let (mut fg, mut bg) = (
-                    rgb(c.fg, FG),
-                    match c.bg {
-                        Color::DarkGray => 0x2c3e55,
-                        _ => rgb(c.bg, base),
-                    },
-                );
-                if c.modifier.contains(Modifier::REVERSED) {
-                    std::mem::swap(&mut fg, &mut bg)
-                }
-                if c.modifier.contains(Modifier::DIM) {
-                    fg = blend(bg, fg, 150)
-                }
-                if bg != base {
-                    buf.rect(x, y, cw * cells, ch, bg);
-                }
-                if c.modifier.contains(Modifier::UNDERLINED) {
-                    buf.rect(x, y + ch - 2, cw * cells, 1, fg);
-                }
-                if c.modifier.contains(Modifier::CROSSED_OUT) {
-                    buf.rect(x, y + ch / 2, cw * cells, 1, fg);
-                }
-            }
+        if let Some(rect) = menu {
+            decor.retain(|&(x, y), _| !rect.intersects(Rect::new(x, y, 2, 1)));
+            nodes.retain(|&(x, y), _| !rect.contains((x, y).into()));
         }
-        for row in 0..area.height {
-            for col in 0..area.width {
-                let c = &grid[(col, row)];
-                if c.modifier.contains(Modifier::HIDDEN)
-                    || c.symbol() == " "
-                    || decor.contains_key(&(col, row))
-                    || nodes.contains_key(&(col, row))
-                {
+        self.draw_cells(&mut buf, grid, |x, y| {
+            decor.contains_key(&(x, y)) || nodes.contains_key(&(x, y))
+        });
+        if plain && workspace && modal.is_none() {
+            // The Git dock can show hundreds of rows on a track just a few cells tall.
+            // Draw the thumb at the exact position used for its pixel hit test.
+            for (id, region) in &app.scrollbars_drawn {
+                if *id != app.docks.git {
                     continue;
                 }
-                let mut fg = rgb(c.fg, FG);
-                if c.bg == Color::Gray && c.fg == Color::Red {
-                    fg = 0x9a243f;
-                }
-                let bg = match c.bg {
-                    Color::DarkGray => 0x2c3e55,
-                    _ => rgb(c.bg, BG),
-                };
-                if c.modifier.contains(Modifier::REVERSED) {
-                    fg = bg
-                }
-                if c.modifier.contains(Modifier::DIM) {
-                    fg = blend(bg, fg, 150)
-                }
-                let (x, y) = (col as usize * cw, row as usize * ch);
-                match c.symbol() {
-                    "│" => buf.rect(x + cw / 2, y, 1, ch, fg),
-                    "─" => buf.rect(x, y + ch / 2, cw, 1, fg),
-                    "▀" => buf.rect(x, y, cw, ch / 2, fg),
-                    "█" => buf.rect(x, y, cw, ch, fg),
-                    s => self.glyph(&mut buf, s, x, y, fg, c.modifier.contains(Modifier::BOLD)),
+                let track = region.bar.track;
+                let x = usize::from(track.x) * cw;
+                let thumb = region.bar.pixel_thumb(ch as u16);
+                let (line, grip) = robotou_core::theme::scrollbar_styles(app.focused_id() == *id);
+                for row in track.y..track.bottom() {
+                    if menu.is_some_and(|r| r.contains((track.x, row).into())) {
+                        continue;
+                    }
+                    let y = usize::from(row) * ch;
+                    buf.rect(x, y, cw, ch, BG);
+                    buf.rect(x + cw / 2, y, 1, ch, rgb(line.fg.unwrap_or_default(), FG));
+                    let start = thumb.start.max(y);
+                    let end = thumb.end.min(y + ch);
+                    if start < end {
+                        buf.rect(
+                            x,
+                            start,
+                            cw,
+                            end - start,
+                            rgb(grip.fg.unwrap_or_default(), FG),
+                        );
+                    }
                 }
             }
         }
         for ((col, row), (id, color, graph)) in decor {
-            if menu.is_some_and(|r| r.contains((col, row).into())) {
-                continue;
-            }
             self.shape(
                 &mut buf,
                 &id,
@@ -558,9 +552,7 @@ impl Painter {
             );
         }
         for ((col, row), (tint, node)) in nodes {
-            if menu.is_none_or(|r| !r.contains((col, row).into())) {
-                buf.commit(col as usize * cw, row as usize * ch, tint, node);
-            }
+            buf.commit(col as usize * cw, row as usize * ch, tint, node);
         }
         for image in images {
             match image {
@@ -614,7 +606,92 @@ impl Painter {
         }
     }
 
-    fn draw_input(&mut self, buf: &mut Canvas<'_>, cursor: ime::Layout<'_>) {
+    pub(super) fn draw_cells(
+        &mut self,
+        buf: &mut Canvas<'_>,
+        grid: &Buffer,
+        skip: impl Fn(u16, u16) -> bool,
+    ) {
+        let (cw, ch) = (buf.cw, buf.ch);
+        self.set_cell(cw, ch);
+        let area = grid.area;
+        buf.pixels.fill(BG);
+        for row in 0..area.height {
+            let y = row as usize * ch;
+            let base = if row == 0 || row + 2 >= area.height {
+                BAR
+            } else {
+                BG
+            };
+            if base != BG {
+                buf.rect(0, y, buf.width, ch, base);
+            }
+            // A wide glyph owns its trailing cells. Ratatui can leave the
+            // paragraph's background there, even under a differently styled span.
+            let mut painted_until = 0;
+            for col in 0..area.width {
+                if col < painted_until {
+                    continue;
+                }
+                let c = &grid[(col, row)];
+                let cells = if c.symbol().len() == 1 {
+                    1
+                } else {
+                    c.symbol().width().max(1)
+                };
+                painted_until = col.saturating_add(cells as u16);
+                let x = col as usize * cw;
+                let (mut fg, mut bg) = cell_colors(c.fg, c.bg, base, row + 2 >= area.height);
+                if c.modifier.contains(Modifier::REVERSED) {
+                    std::mem::swap(&mut fg, &mut bg)
+                }
+                if c.modifier.contains(Modifier::DIM) {
+                    fg = blend(bg, fg, 150)
+                }
+                if bg != base {
+                    buf.rect(x, y, cw * cells, ch, bg);
+                }
+                if c.modifier.contains(Modifier::UNDERLINED) {
+                    buf.rect(x, y + ch - 2, cw * cells, 1, fg);
+                }
+                if c.modifier.contains(Modifier::CROSSED_OUT) {
+                    buf.rect(x, y + ch / 2, cw * cells, 1, fg);
+                }
+            }
+        }
+        for row in 0..area.height {
+            for col in 0..area.width {
+                let c = &grid[(col, row)];
+                if c.modifier.contains(Modifier::HIDDEN) || c.symbol() == " " || skip(col, row) {
+                    continue;
+                }
+                let (mut fg, bg) = cell_colors(c.fg, c.bg, BG, row + 2 >= area.height);
+                if c.modifier.contains(Modifier::REVERSED) {
+                    fg = bg
+                }
+                if c.modifier.contains(Modifier::DIM) {
+                    fg = blend(bg, fg, 150)
+                }
+                let (x, y) = (col as usize * cw, row as usize * ch);
+                match c.symbol() {
+                    "│" => buf.rect(x + cw / 2, y, 1, ch, fg),
+                    "─" => buf.rect(x, y + ch / 2, cw, 1, fg),
+                    "▀" => buf.rect(x, y, cw, ch / 2, fg),
+                    "█" => buf.rect(x, y, cw, ch, fg),
+                    s => self.glyph(
+                        buf,
+                        s,
+                        x,
+                        y,
+                        fg,
+                        row + 2 < area.height && c.modifier.contains(Modifier::BOLD),
+                    ),
+                }
+            }
+        }
+    }
+
+    pub(super) fn draw_input(&mut self, buf: &mut Canvas<'_>, cursor: ime::Layout<'_>) {
         let (cw, ch) = (buf.cw, buf.ch);
         let y = usize::from(cursor.anchor.y) * ch;
         let mut col = usize::from(cursor.start);
@@ -736,6 +813,61 @@ mod tests {
                 painter.glyphs["A"].as_ptr()
             )
         );
+    }
+
+    #[test]
+    fn notice_card_and_its_menu_occlude_images_until_dismissed() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = App::new_default();
+        let mut terminal = Terminal::new(TestBackend::new(70, 20)).unwrap();
+        let mut painter = Painter::new();
+        let mut paint = |app: &mut App| {
+            terminal.draw(|f| ui::render(f, app)).unwrap();
+            let grid = terminal.backend().buffer();
+            let mut pixels = vec![0; 630 * 360];
+            let image = Graphic::Image {
+                area: grid.area,
+                width: 1,
+                height: 1,
+                rgba: Arc::from([1, 2, 3, 255]),
+            };
+            painter.draw(
+                Canvas::new(&mut pixels, 630, (9, 18)),
+                grid,
+                app,
+                vec![image],
+                None,
+            );
+            pixels
+        };
+        app.alert("save failed");
+        let pixels = paint(&mut app);
+        let card = app.notices.visible_area().unwrap();
+        let check = |pixels: &[u32], rect: Rect| {
+            for row in pixels
+                .chunks(630)
+                .skip(rect.y as usize * 18)
+                .take(rect.height as usize * 18)
+            {
+                assert!(!row[rect.x as usize * 9..rect.right() as usize * 9].contains(&0x010203));
+            }
+        };
+        check(&pixels, card);
+        assert_eq!(pixels[card.y as usize * 18 * 630], 0x010203);
+        let now = std::time::Instant::now();
+        app.pointer_moved((card.x, card.y), now);
+        assert!(!app.hover_tick(now + crate::tooltip::REST));
+        check(&paint(&mut app), card);
+        assert!(app.click_notice(card.x, card.y));
+        let pixels = paint(&mut app);
+        let Mode::Context(menu) = &app.mode else {
+            panic!("missing notification menu")
+        };
+        check(&pixels, menu.area(app.screen));
+        app.handle_key(ratatui::crossterm::event::KeyCode::Esc.into());
+        paint(&mut app);
+        assert!(app.click_notice(card.right() - 2, card.y));
+        assert!(paint(&mut app).iter().all(|p| *p == 0x010203));
     }
 
     #[test]

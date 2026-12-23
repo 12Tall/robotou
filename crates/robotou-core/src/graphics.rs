@@ -24,6 +24,15 @@ pub trait HtmlBody {
     fn tick(&mut self) -> bool;
 }
 
+pub type MailImages = fn(&[u8], &std::sync::atomic::AtomicBool) -> Option<Vec<u8>>;
+static MAIL_IMAGES: OnceLock<MailImages> = OnceLock::new();
+pub fn register_mail_images(loader: MailImages) {
+    let _ = MAIL_IMAGES.set(loader);
+}
+pub fn mail_images() -> Option<MailImages> {
+    MAIL_IMAGES.get().copied()
+}
+
 pub type BodyRenderer = fn(String, u64) -> Box<dyn HtmlBody>;
 static BODY_RENDERER: OnceLock<BodyRenderer> = OnceLock::new();
 

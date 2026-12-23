@@ -1,6 +1,7 @@
 //! One read-only desktop surface per process, independent of workspace visibility.
 mod draw;
 mod native;
+mod popup;
 #[cfg(target_os = "linux")]
 mod wayland;
 
@@ -16,8 +17,8 @@ use std::{
 };
 use winit::{dpi::PhysicalSize, event::WindowEvent, event_loop::ActiveEventLoop, window::WindowId};
 
-const WIDTH: u32 = 334;
-const HEIGHT: u32 = 438;
+const WIDTH: u32 = 434;
+const HEIGHT: u32 = 476;
 const MARGIN: i32 = 12;
 
 type Size = PhysicalSize<u32>;
@@ -95,6 +96,20 @@ struct Snapshot {
     lang: Lang,
     enabled: bool,
     month: Option<Month>,
+    clocks: Vec<String>,
+}
+
+#[cfg(target_os = "linux")]
+fn grid_input(size: Size) -> ratatui::layout::Rect {
+    let px = |v: u32| (v * size.width / WIDTH) as u16;
+    ratatui::layout::Rect::new(px(47), px(70), px(357), px(252))
+}
+struct Click {
+    size: Size,
+    x: f64,
+    y: f64,
+    ctrl: bool,
+    at: Instant,
 }
 
 #[derive(Default)]
@@ -107,16 +122,104 @@ pub(super) struct Wallpaper {
     rendered: Option<Size>,
     last: Option<Snapshot>,
     unavailable: bool,
+    config_stamp: Option<SystemTime>,
+    zones: Vec<chrono_tz::Tz>,
+    last_click: Option<(Instant, NaiveDate)>,
+    popup: Option<popup::Popup>,
 }
+fn zones(value: &str) -> Vec<chrono_tz::Tz> {
+    let mut zones = Vec::new();
+    for tz in value.split(',').filter_map(|s| s.trim().parse().ok()) {
+        if !zones.contains(&tz) {
+            zones.push(tz);
+        }
+        if zones.len() == 2 {
+            break;
+        }
+    }
+    zones
+}
+
+fn clocks(zones: &[chrono_tz::Tz]) -> Vec<String> {
+    let here = Local::now();
+    let mut labels = vec![format!("{} {}", i18n::tr("Local"), here.format("%H:%M"))];
+    for &zone in zones {
+        let there = here.with_timezone(&zone);
+        let shift = (there.date_naive() - here.date_naive()).num_days();
+        let suffix = if shift == 0 {
+            String::new()
+        } else {
+            format!("{shift:+}")
+        };
+        let city = zone
+            .name()
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .replace('_', " ");
+        let label = robotou_core::cells::cut(&city, if suffix.is_empty() { 8 } else { 6 });
+        labels.push(format!("{label} {}{suffix}", there.format("%H:%M")));
+    }
+    labels
+}
+
 impl Wallpaper {
-    pub(super) fn event(&mut self, id: WindowId, event: &WindowEvent) {
+    fn click(&mut self, events: &ActiveEventLoop, click: Click) {
+        let previous = self.last_click.take();
+        let Some(snapshot) = &self.last else { return };
+        if !snapshot.enabled {
+            return;
+        }
+        let Some(day) = draw::date_at(snapshot.date, click.size, click.x, click.y) else {
+            return;
+        };
+        if click.ctrl
+            && previous.is_some_and(|(at, old)| {
+                old == day && click.at.saturating_duration_since(at) < Duration::from_millis(450)
+            })
+        {
+            if let Some(popup) = &self.popup {
+                if popup.busy() || popup.date == day {
+                    popup.focus();
+                    return;
+                }
+            }
+            if let Some(root) = crate::calendar::data_root("calendar") {
+                match popup::Popup::new(events, day, root) {
+                    Ok(popup) => self.popup = Some(popup),
+                    Err(error) => tracing::warn!("Calendar day window unavailable: {error}"),
+                }
+            }
+        } else if click.ctrl {
+            self.last_click = Some((click.at, day));
+        }
+    }
+
+    pub(super) fn event(&mut self, events: &ActiveEventLoop, id: WindowId, event: &WindowEvent) {
+        if let Some(popup) = &mut self.popup {
+            if popup.event(id, event) {
+                self.popup = None;
+                self.next = None;
+            }
+        }
         if let Some(Target::Native(window)) = &mut self.target {
-            window.event(id, event);
+            if let Some(click) = window.event(id, event) {
+                self.click(events, click);
+            }
         }
     }
     pub(super) fn tick(&mut self, events: &ActiveEventLoop, painter: Option<&mut Painter>) {
         if self.unavailable {
             return;
+        }
+        if let Some(popup) = &mut self.popup {
+            popup.tick();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(Target::Layer(layer)) = &mut self.target {
+            for click in layer.clicks() {
+                self.click(events, click);
+            }
         }
         if let Err(error) = self.refresh(events, painter) {
             tracing::warn!("Desktop calendar unavailable: {error}");
@@ -132,6 +235,26 @@ impl Wallpaper {
         if check {
             self.next = Some(Instant::now() + Duration::from_secs(2));
             let source = Source::current();
+            let stamp = robotou_core::config::config_path()
+                .and_then(|p| p.metadata().ok()?.modified().ok());
+            if stamp != self.config_stamp {
+                self.config_stamp = stamp;
+                self.zones = crate::persist::user_config_text()
+                    .parse::<toml::Table>()
+                    .ok()
+                    .and_then(|cfg| Some(zones(cfg.get("desktop")?.get("world_clocks")?.as_str()?)))
+                    .unwrap_or_default();
+            }
+            if let Some(last) = &mut self.last {
+                let time = clocks(&self.zones);
+                if last.clocks != time {
+                    last.clocks = time;
+                    self.rendered = None;
+                }
+            }
+            if source.path.is_none() {
+                self.popup = None;
+            }
             if self.target.is_none() {
                 self.target = Some(Target::new(events)?);
             }
@@ -173,6 +296,7 @@ impl Wallpaper {
                 lang: source.lang,
                 enabled: source.path.is_some(),
                 month: result.ok(),
+                clocks: clocks(&self.zones),
             };
             if snapshot.month.is_none() {
                 self.source = None; // retry transient locks without a busy loop

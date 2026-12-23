@@ -4,7 +4,7 @@
 
 # robotou
 
-> **Linux 预览版 0.10.0-linux.2** · [下载并使用独立配置试用](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.2)。本桌面分支从 v0.4.1 分出，下方在线安装命令指向稳定版。
+> **Linux 预览版 0.10.0-linux.3** · [下载并使用独立配置试用](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.3)。本桌面分支从 v0.4.1 分出，下方在线安装命令指向稳定版。
 
 [English](README.md) | 简体中文
 

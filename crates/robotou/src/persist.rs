@@ -483,6 +483,8 @@ pub fn ui_status_metrics(text: &str) -> Result<crate::host_metrics::StatusMetric
     };
     parse_bool("status_metrics", &mut cfg.enabled)?;
     parse_bool("status_metrics_cpu", &mut cfg.cpu)?;
+    parse_bool("status_metrics_temperature", &mut cfg.temperature)?;
+    parse_bool("status_metrics_disk", &mut cfg.disk)?;
     parse_bool("status_metrics_mem", &mut cfg.mem)?;
     parse_bool("status_metrics_io", &mut cfg.io)?;
     parse_bool("status_metrics_net", &mut cfg.net)?;

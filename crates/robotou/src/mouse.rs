@@ -43,6 +43,10 @@ fn dock_size(value: i32, lo: u16, hi: u16) -> u16 {
 impl App {
     /// Handles a mouse event using the current time for double clicks.
     pub fn handle_mouse(&mut self, ev: MouseEvent) {
+        // Release belongs to the grabbed thumb even over another view.
+        if ev.kind == MouseEventKind::Up(MouseButton::Left) {
+            self.scrollbar_drag = None;
+        }
         if let Some(viewer) = &mut self.inline_image {
             if viewer.mouse(ev) {
                 self.inline_image = None;
@@ -396,20 +400,28 @@ impl App {
         if !contains(inner, ev.column, ev.row) {
             return;
         }
-        if let Some(region) = self
-            .scrollbars_drawn
-            .iter()
-            .find(|(pane, region)| {
-                *pane == id && region.bar.track.contains((ev.column, ev.row).into())
-            })
-            .map(|(_, region)| *region)
-        {
-            if region.bar.on_thumb(ev.column, ev.row) {
-                if let Some(drag) = robotou_core::scrollbar::ScrollDrag::start(region, ev.row) {
+        if let Some(region) = self.bar_at(id, ev.column, ev.row) {
+            let row = ev.row;
+            #[cfg(feature = "desktop")]
+            let row = match self.scrollbar_press {
+                Some((y, ch)) if id == self.docks.git => {
+                    let thumb = region.bar.pixel_thumb(ch);
+                    if thumb.contains(&y) {
+                        region.bar.thumb.y
+                    } else if y < thumb.start {
+                        region.bar.track.y
+                    } else {
+                        region.bar.track.bottom() - 1
+                    }
+                }
+                _ => row,
+            };
+            if region.bar.on_thumb(ev.column, row) {
+                if let Some(drag) = robotou_core::scrollbar::ScrollDrag::start(region, row) {
                     self.scrollbar_drag = Some((id, drag));
                 }
             } else if let Some(pane) = self.panes.get_mut(&id) {
-                pane.set_scrollbar(region.part, region.bar.page_at(ev.row));
+                pane.set_scrollbar(region.part, region.bar.page_at(row));
             }
             return;
         }
@@ -417,25 +429,48 @@ impl App {
         self.forward(id, ev, double);
     }
 
+    // Desktop Git lists can contain hundreds of commits in a short dock. Keep
+    // the ordinary press/release handling, but don't quantize motion to whole cells.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn drag_git_scrollbar(&mut self, dy: i32, cell_height: u16) -> bool {
+        let Some((id, drag)) = self.scrollbar_drag else {
+            return false;
+        };
+        if id != self.docks.git {
+            return false;
+        }
+        if !matches!(self.mode, Mode::Normal) || self.modal.is_some() || self.inline_image.is_some()
+        {
+            self.scrollbar_drag = None;
+            return true;
+        }
+        self.move_scrollbar(id, |region| {
+            drag.first_at_pixel_delta(region, dy, cell_height)
+        });
+        true
+    }
+
+    fn move_scrollbar(
+        &mut self,
+        id: PaneId,
+        first_at: impl Fn(robotou_core::ScrollbarRegion) -> Option<usize>,
+    ) {
+        let next = self
+            .scrollbars_drawn
+            .iter()
+            .filter(|(pane, _)| *pane == id)
+            .find_map(|(_, region)| first_at(*region).map(|first| (region.part, first)));
+        if let (Some((part, first)), Some(pane)) = (next, self.panes.get_mut(&id)) {
+            pane.set_scrollbar(part, first);
+        } else {
+            self.scrollbar_drag = None;
+        }
+    }
+
     /// A drag moves the divider being dragged, or else goes to the pane that got the press.
     fn mouse_drag(&mut self, ev: MouseEvent) {
         if let Some((id, drag)) = self.scrollbar_drag {
-            let Some((region, first)) = self
-                .scrollbars_drawn
-                .iter()
-                .filter(|(pane, _)| *pane == id)
-                .find_map(|(_, region)| {
-                    drag.first_at(*region, ev.row).map(|first| (*region, first))
-                })
-            else {
-                self.scrollbar_drag = None;
-                return;
-            };
-            if let Some(pane) = self.panes.get_mut(&id) {
-                pane.set_scrollbar(region.part, first);
-            } else {
-                self.scrollbar_drag = None;
-            }
+            self.move_scrollbar(id, |region| drag.first_at(region, ev.row));
         } else if let Some((moving, swapped)) = self.moving.clone() {
             self.move_tab_to(moving, swapped, ev);
         } else if let Some(drag) = self.drag.clone() {
@@ -595,7 +630,12 @@ impl App {
         handled
     }
 
-    fn bar_at(&self, id: PaneId, column: u16, row: u16) -> Option<robotou_core::ScrollbarRegion> {
+    pub(crate) fn bar_at(
+        &self,
+        id: PaneId,
+        column: u16,
+        row: u16,
+    ) -> Option<robotou_core::ScrollbarRegion> {
         self.scrollbars_drawn
             .iter()
             .find(|(pane, region)| *pane == id && region.bar.track.contains((column, row).into()))
@@ -981,8 +1021,15 @@ impl App {
             Mode::Workspaces(state) => {
                 let matches = state.matches();
                 let row = ui::popup_row_at(area, state.selected, matches.len(), ev.column, ev.row);
-                if let Some(choice) = row.map(|i| state.choices[matches[i]].clone()) {
-                    self.pick_workspace(choice);
+                if let Some(i) = row {
+                    let mut state = state;
+                    state.selected = i;
+                    self.mode = Mode::Workspaces(state);
+                    self.handle_workspace_picker_key(
+                        ratatui::crossterm::event::KeyCode::Enter.into(),
+                    );
+                } else if state.deleting_sessions {
+                    self.management_menu();
                 }
             }
             Mode::HostPicker(state) => {

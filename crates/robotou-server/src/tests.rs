@@ -2697,6 +2697,18 @@ fn client_metrics_returns_live_host_telemetry_and_rtt() {
         .metrics()
         .unwrap()
         .expect("server advertises metrics");
+    let dir = tempfile::tempdir().unwrap();
+    let (workspace, _) = client
+        .workspace_metrics(dir.path().to_str())
+        .unwrap()
+        .unwrap();
+    assert!(workspace
+        .workspace_disk
+        .is_some_and(|d| d.total > 0 && d.used <= d.total));
+    assert!(first.workspace_disk.is_none());
+    let missing = dir.path().join("missing");
+    let (missing, _) = client.workspace_metrics(missing.to_str()).unwrap().unwrap();
+    assert!(missing.workspace_disk.is_none());
     assert!(second_rtt < Duration::from_secs(5), "rtt={second_rtt:?}");
 
     #[cfg(any(target_os = "linux", windows))]

@@ -64,6 +64,39 @@ impl WorkArea {
         }
         Ok(self.bounds)
     }
+    pub(super) fn control(&self) -> bool {
+        self.c
+            .query_pointer(self.root)
+            .ok()
+            .and_then(|q| q.reply().ok())
+            .is_some_and(|reply| reply.mask.contains(KeyButMask::CONTROL))
+    }
+    pub(super) fn grid_input(&self, window: &Native, size: Size) -> Result<()> {
+        use x11rb::protocol::shape::{self, ConnectionExt as _};
+        let id = match window.window_handle()?.as_raw() {
+            RawWindowHandle::Xlib(x) => x.window as u32,
+            RawWindowHandle::Xcb(x) => x.window.get(),
+            _ => anyhow::bail!("expected X11 window"),
+        };
+        let area = super::super::grid_input(size);
+        self.c
+            .shape_rectangles(
+                shape::SO::SET,
+                shape::SK::INPUT,
+                ClipOrdering::UNSORTED,
+                id,
+                0,
+                0,
+                &[Rectangle {
+                    x: area.x as i16,
+                    y: area.y as i16,
+                    width: area.width,
+                    height: area.height,
+                }],
+            )?
+            .check()?;
+        Ok(())
+    }
     pub(super) fn show(&self, window: &Native) -> Result<()> {
         let id = match window.window_handle()?.as_raw() {
             RawWindowHandle::Xlib(x) => x.window as u32,

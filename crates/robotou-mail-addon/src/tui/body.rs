@@ -230,7 +230,11 @@ pub(super) fn draw(
     let note = if view.failed {
         tr("HTML unavailable · showing text")
     } else if view.position.is_some() {
-        tr("Remote images blocked")
+        if robotou_core::graphics::mail_images().is_some() {
+            tr("Remote HTTPS images enabled")
+        } else {
+            tr("Remote images blocked")
+        }
     } else if view.renderer.is_some() {
         tr("Rendering rich preview…")
     } else {

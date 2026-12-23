@@ -335,12 +335,25 @@ impl GitPane {
 
     /// Stores a new log and status and rebuilds what is drawn from them.
     fn set_data(&mut self, commits: Vec<Commit>, changes: Vec<Change>) {
-        self.graph = layout_graph(&commits);
-        self.commits = commits;
-        self.log_content.changed();
-        self.changes = changes;
-        self.log_sel = self.log_sel.min(self.commits.len().saturating_sub(1));
-        self.rebuild_rows();
+        // Focusing the dock queues a refresh, including when pressing its thumb.
+        // Only a different ordered list of rows invalidates an active drag.
+        if commits != self.commits {
+            if !self
+                .commits
+                .iter()
+                .map(|c| &c.hash)
+                .eq(commits.iter().map(|c| &c.hash))
+            {
+                self.log_content.changed();
+            }
+            self.graph = layout_graph(&commits);
+            self.commits = commits;
+            self.log_sel = self.log_sel.min(self.commits.len().saturating_sub(1));
+        }
+        if changes != self.changes {
+            self.changes = changes;
+            self.rebuild_rows();
+        }
     }
 
     /// Rebuilds the changes rows, keeping the selected row when it still exists.
@@ -348,8 +361,16 @@ impl GitPane {
         let old_key = self.rows.get(self.changes_sel).map(|r| r.key.clone());
         let staged = changes::entries(&self.changes, Section::Staged);
         let unstaged = changes::entries(&self.changes, Section::Changes);
-        self.rows = changes::build_rows(&staged, &unstaged, self.flat, &self.collapsed);
-        self.changes_content.changed();
+        let rows = changes::build_rows(&staged, &unstaged, self.flat, &self.collapsed);
+        if !self
+            .rows
+            .iter()
+            .map(|r| &r.key)
+            .eq(rows.iter().map(|r| &r.key))
+        {
+            self.changes_content.changed();
+        }
+        self.rows = rows;
         self.changes_sel = old_key
             .and_then(|key| self.rows.iter().position(|r| r.key == key))
             .unwrap_or_else(|| self.first_file_row());
@@ -1020,6 +1041,7 @@ impl Pane for GitPane {
                     .unwrap_or(0);
                 match self.sub {
                     SubTab::Log => {
+                        self.log_top = position.first;
                         follow(&mut self.log_top, self.log_sel, height);
                         view::draw_log(
                             content,
@@ -1032,6 +1054,7 @@ impl Pane for GitPane {
                         );
                     }
                     SubTab::Changes => {
+                        self.changes_top = position.first;
                         follow(&mut self.changes_top, self.changes_sel, height);
                         if self.rows.is_empty() {
                             view::message(content, buf, &t!("no changes"));
@@ -1368,7 +1391,7 @@ fn set_list_top(top: &mut usize, selected: &mut usize, len: usize, height: usize
         return;
     };
     let height = height.max(1);
-    *top = first.min(last);
+    *top = first.min(len.saturating_sub(height));
     if *selected < *top {
         *selected = *top;
     } else if *selected >= *top + height {

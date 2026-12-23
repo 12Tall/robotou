@@ -15,13 +15,13 @@ const CELL: usize = 9;
 const SMALL: usize = 7;
 const FESTIVAL: u32 = 0xffd178;
 const LUNAR: u32 = 0x8ea7bf;
-const AGENDA: usize = HEIGHT as usize - 116;
+const AGENDA: usize = 322;
 
 fn center(col: usize) -> usize {
-    32 + col * 45
+    73 + col * 51
 }
 
-// Each caption has 45 pixels. Three Chinese characters or seven narrow letters fit.
+// Each caption has 51 pixels. Three Chinese characters or seven narrow letters fit.
 // English names are expanded in today's heading.
 fn caption(name: &str) -> &str {
     match name {
@@ -61,6 +61,14 @@ fn caption(name: &str) -> &str {
         "Qingming" => "Qingm.",
         _ => name,
     }
+}
+
+pub(super) fn date_at(date: NaiveDate, size: Size, x: f64, y: f64) -> Option<NaiveDate> {
+    let factor = WIDTH as f64 / size.width.max(1) as f64;
+    let (x, y) = (x * factor, y * factor);
+    grid(date)
+        .find(|(_, cx, cy)| (x - *cx as f64).abs() < 25.5 && (y - (*cy + 17) as f64).abs() < 20.)
+        .map(|(day, _, _)| day)
 }
 
 fn grid(date: NaiveDate) -> impl Iterator<Item = (NaiveDate, usize, usize)> {
@@ -215,18 +223,18 @@ fn paint(painter: &mut Painter, snapshot: &Snapshot, size: Size, pixels: &mut [u
             }
         };
     // A one-pixel frame with a terminal-style title inset.
-    for x in [1, 332] {
+    for x in [1, WIDTH as usize - 2] {
         canvas.rect(x, 1, 1, HEIGHT as usize - 2, LINE);
     }
     for y in [1, 39, HEIGHT as usize - 2] {
-        canvas.rect(1, y, 332, 1, LINE);
+        canvas.rect(1, y, WIDTH as usize - 2, 1, LINE);
     }
     canvas.rect(1, 1, 70, 2, TEAL);
     text(
         &mut canvas,
         18,
         12,
-        &date.format("%Y / %m").to_string(),
+        &date.format("%Y-%m-%d  %a").to_string(),
         TEAL,
         true,
     );
@@ -238,12 +246,14 @@ fn paint(painter: &mut Painter, snapshot: &Snapshot, size: Size, pixels: &mut [u
     };
     text(
         &mut canvas,
-        316 - label.width() * CELL,
+        WIDTH as usize - 18 - label.width() * CELL,
         12,
         label,
         TEXT,
         true,
     );
+    text(&mut canvas, 14, 49, tr("Wk"), DIM, false);
+    canvas.rect(43, 47, 1, AGENDA - 55, LINE);
     for (col, day) in tr("Mo  Tu  We  Th  Fr  Sa  Su")
         .split_whitespace()
         .take(7)
@@ -259,6 +269,21 @@ fn paint(painter: &mut Painter, snapshot: &Snapshot, size: Size, pixels: &mut [u
         );
     }
     for (d, x, y) in grid(date) {
+        if d.day() == 1 || d.weekday() == chrono::Weekday::Mon {
+            let ink = if d.iso_week() == date.iso_week() {
+                TEAL
+            } else {
+                DIM
+            };
+            text(
+                &mut canvas,
+                14,
+                y,
+                &format!("{:02}", d.iso_week().week()),
+                ink,
+                false,
+            );
+        }
         let index = d.day0() as usize;
         let today = d == date;
         if today {
@@ -284,7 +309,34 @@ fn paint(painter: &mut Painter, snapshot: &Snapshot, size: Size, pixels: &mut [u
             canvas.rect(x + 11, y + 7, 4, 4, if today { BG } else { TEAL });
         }
     }
-    canvas.rect(18, AGENDA, 298, 1, LINE);
+    canvas.rect(18, AGENDA, WIDTH as usize - 36, 1, LINE);
+    canvas.rect(18, 435, WIDTH as usize - 36, 1, LINE);
+    for (index, label) in snapshot.clocks.iter().enumerate() {
+        let x = match index {
+            0 => 18,
+            1 => 140,
+            _ => WIDTH as usize - 18 - label.width() * CELL,
+        };
+        text(
+            &mut canvas,
+            x,
+            447,
+            label,
+            if index == 0 { TEAL } else { TEXT },
+            false,
+        );
+    }
+    if snapshot.clocks.len() == 1 {
+        let hint = tr("Ctrl + double-click a date");
+        text(
+            &mut canvas,
+            WIDTH as usize - 18 - hint.width() * CELL,
+            447,
+            hint,
+            DIM,
+            false,
+        );
+    }
     text(&mut canvas, 18, AGENDA + 10, tr("Today"), TEAL, true);
     let agenda = month.map(|m| m.today.as_slice()).unwrap_or_default();
     let extra = if agenda.len() > 3 {
@@ -292,7 +344,7 @@ fn paint(painter: &mut Painter, snapshot: &Snapshot, size: Size, pixels: &mut [u
     } else {
         String::new()
     };
-    let space = 25usize.saturating_sub(extra.len());
+    let space = 36usize.saturating_sub(extra.len());
     let occasion = occasion(&today_info.names, space);
     text(
         &mut canvas,
@@ -315,7 +367,7 @@ fn paint(painter: &mut Painter, snapshot: &Snapshot, size: Size, pixels: &mut [u
     if !extra.is_empty() {
         text(
             &mut canvas,
-            316 - extra.len() * CELL,
+            WIDTH as usize - 18 - extra.len() * CELL,
             AGENDA + 10,
             &extra,
             DIM,
@@ -325,7 +377,7 @@ fn paint(painter: &mut Painter, snapshot: &Snapshot, size: Size, pixels: &mut [u
     for (i, (time, title)) in agenda.iter().take(3).enumerate() {
         let y = AGENDA + 36 + i * 24;
         text(&mut canvas, 18, y, &fit(time, 7), DIM, false);
-        text(&mut canvas, 90, y, &fit(title, 25), TEXT, false);
+        text(&mut canvas, 90, y, &fit(title, 36), TEXT, false);
     }
     // ARGB8888 premultiplied channels. Keep the glyphs legible over bright wallpaper.
     for p in pixels {

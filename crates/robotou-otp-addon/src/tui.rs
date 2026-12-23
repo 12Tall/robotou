@@ -451,6 +451,7 @@ pub struct OtpPane {
     availability_generation: fn() -> u64,
     path_exists: fn(&Path) -> bool,
     /// The second last drawn, so the tick redraws once a second.
+    sidebar: (u16, usize),
     drawn_second: u64,
     now: fn() -> u64,
 }
@@ -504,6 +505,7 @@ impl OtpPane {
             sibling_lookup: registered_sibling,
             availability_generation: registry_generation,
             path_exists,
+            sidebar: (0, 0),
             drawn_second: 0,
             now: unix_now,
         };
@@ -1036,6 +1038,103 @@ impl OtpPane {
         } else {
             self.say(t!("Groups saved for {label}", label));
         }
+    }
+
+    fn draw_groups(&mut self, area: Rect, buf: &mut Buffer) -> Rect {
+        let State::Open(open) = &self.state else {
+            return area;
+        };
+        if open.prompt.is_some()
+            || open.verifying.is_some()
+            || area.width < 36
+            || area.height < 4
+            || open.vault.entries.is_empty()
+        {
+            return area;
+        }
+        let groups = Self::tag_groups(&open.vault.entries);
+        let width = if area.width < 62 {
+            5
+        } else {
+            (area.width / 4).clamp(15, 24)
+        };
+        let selected = groups
+            .iter()
+            .position(|g| g.0.matches(&open.tag_filter))
+            .unwrap_or_default();
+        let capacity = usize::from(area.height - 1);
+        let first = selected
+            .saturating_sub(capacity / 2)
+            .min(groups.len().saturating_sub(capacity));
+        self.sidebar = (width, first);
+        let edge = area.x + width - 1;
+        let dim = Style::default().fg(Color::DarkGray);
+        for y in area.y..area.bottom() {
+            buf.set_string(edge, y, "│", dim);
+        }
+        let title = if width == 5 { " #" } else { tr("Groups") };
+        buf.set_string(area.x + 1, area.y, title, Style::default().fg(Color::Cyan));
+        for (offset, (filter, label, count)) in groups.iter().skip(first).take(capacity).enumerate()
+        {
+            let y = area.y + 1 + offset as u16;
+            let active = first + offset == selected;
+            let style = if active {
+                Style::default().fg(Color::White).bg(Color::DarkGray)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            buf.set_style(Rect::new(area.x, y, width - 1, 1), style);
+            if active {
+                buf.set_string(area.x, y, "▌", style.fg(Color::Cyan));
+            }
+            let name = label.to_lowercase();
+            let icon = match filter {
+                TagFilter::All => Some(("▦", Color::Cyan)),
+                TagFilter::Untagged => Some(("◇", Color::Gray)),
+                _ => match name.as_str() {
+                    "work" | "office" | "工作" | "公司" => Some(("▣", Color::LightBlue)),
+                    "cloud" | "云" | "云服务" => Some(("☁", Color::Cyan)),
+                    "mail" | "email" | "邮箱" => Some(("✉", Color::LightYellow)),
+                    "personal" | "home" | "个人" | "家庭" => Some(("⌂", Color::LightGreen)),
+                    "bank" | "banking" | "银行" | "金融" => Some(("⛁", Color::Yellow)),
+                    _ => None,
+                },
+            };
+            if let Some((symbol, color)) = icon {
+                buf.set_string(area.x + 1, y, symbol, style.fg(color));
+                robotou_core::graphics::icon(area.x + 1, y, symbol, color);
+            } else {
+                let colors = [
+                    Color::LightRed,
+                    Color::LightMagenta,
+                    Color::LightBlue,
+                    Color::LightGreen,
+                    Color::LightYellow,
+                    Color::LightCyan,
+                ];
+                let hash = name
+                    .bytes()
+                    .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
+                let badge = robotou_core::cells::cut(
+                    &name.to_uppercase().chars().take(2).collect::<String>(),
+                    2,
+                );
+                buf.set_string(
+                    area.x + 1,
+                    y,
+                    badge,
+                    style.fg(colors[hash as usize % colors.len()]),
+                );
+            }
+            if width > 5 {
+                let num = count.to_string();
+                let text =
+                    robotou_core::cells::cut(label, (width as usize).saturating_sub(7 + num.len()));
+                buf.set_string(area.x + 4, y, text, style);
+                buf.set_string(edge - 1 - num.len() as u16, y, num, style.fg(Color::Cyan));
+            }
+        }
+        Rect::new(area.x + width, area.y, area.width - width, area.height)
     }
 
     fn cycle_tag_filter(open: &mut Open, forward: bool) {
@@ -2704,10 +2803,23 @@ impl Pane for OtpPane {
             self.keyring.recall(self.vaults());
         }
         self.drawn_second = (self.now)();
+        self.sidebar = (0, 0);
         if self.draw_card(area, buf, focused) {
             return;
         }
-        let layout = self.layout();
+        let area = self.draw_groups(area, buf);
+        let mut layout = self.layout();
+        if self.sidebar.0 > 0 {
+            if let (Some(chip), State::Open(open)) = (layout.tag_chips.first(), &self.state) {
+                let name = match &open.tag_filter {
+                    TagFilter::All => tr("All"),
+                    TagFilter::Untagged => tr("Untagged"),
+                    TagFilter::Tag(name) => name.as_str(),
+                };
+                layout.header[chip.row] =
+                    Line::styled(format!("  {name}"), Style::default().fg(Color::Cyan));
+            }
+        }
         let header_height = (layout.header.len() as u16).min(area.height);
         let header_area = Rect::new(area.x, area.y, area.width, header_height);
         let body_area = Rect::new(
@@ -2903,7 +3015,7 @@ impl Pane for OtpPane {
 
     /// The codes, tag chips, and note controls take clicks while no prompt is open; a double
     /// click on an entry copies its code.
-    fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+    fn handle_mouse(&mut self, mut ev: MouseEvent, ctx: &mut Ctx) -> Handled {
         if matches!(self.state, State::Open(_))
             && (self.keyring.otp_reauthentication_required()
                 || !self.keyring.is_generation_unlocked(self.seen))
@@ -2920,6 +3032,28 @@ impl Pane for OtpPane {
         if self.card_click(ev, ctx) {
             return Handled::Yes;
         }
+        let (width, first) = self.sidebar;
+        if ev.column < width {
+            if let Some(open) = self
+                .open_mut()
+                .filter(|o| o.prompt.is_none() && o.verifying.is_none())
+            {
+                match ev.kind {
+                    MouseEventKind::Down(MouseButton::Left) if ev.row > 0 => {
+                        if let Some((filter, _, _)) =
+                            Self::tag_groups(&open.vault.entries).get(first + ev.row as usize - 1)
+                        {
+                            open.set_tag_filter(filter.clone());
+                        }
+                    }
+                    MouseEventKind::ScrollUp => Self::cycle_tag_filter(open, false),
+                    MouseEventKind::ScrollDown => Self::cycle_tag_filter(open, true),
+                    _ => {}
+                }
+            }
+            return Handled::Yes;
+        }
+        ev.column -= width;
         if let Some(open) = self.open_mut() {
             if let Some(Prompt::ImportPath(input, suggestions)) = &mut open.prompt {
                 match suggestions.mouse(&ev) {
@@ -2991,11 +3125,12 @@ impl Pane for OtpPane {
                 return Handled::Yes;
             }
             if ev_row < header_rows {
-                if let Some(chip) = layout
-                    .tag_chips
-                    .iter()
-                    .find(|c| c.row == ev_row && ev.column >= c.col_start && ev.column < c.col_end)
-                {
+                if let Some(chip) = layout.tag_chips.iter().find(|c| {
+                    width == 0
+                        && c.row == ev_row
+                        && ev.column >= c.col_start
+                        && ev.column < c.col_end
+                }) {
                     let filter = chip.filter.clone();
                     if let Some(open) = self.open_mut() {
                         open.set_tag_filter(filter);
@@ -4456,32 +4591,14 @@ mod tests {
         );
         assert!(text(&p).contains("[#work 2]"));
 
-        // Mouse click on `Untagged` chip switches filter directly.
-        shown(&mut p);
-        let layout = p.layout();
-        let untagged_chip = layout
-            .tag_chips
-            .iter()
-            .find(|c| c.filter == TagFilter::Untagged)
-            .expect("Untagged chip");
-        let handled = p.handle_mouse(
-            click(untagged_chip.row as u16, untagged_chip.col_start),
-            &mut Ctx::new(),
+        let screen = render_screen(&mut p, 80, 20);
+        assert!(
+            screen.contains("Groups") && screen.contains("☁"),
+            "{screen}"
         );
-        assert_eq!(handled, Handled::Yes);
+        assert_eq!(p.handle_mouse(click(4, 2), &mut Ctx::new()), Handled::Yes);
         assert!(text(&p).contains("[Untagged 1]"));
-
-        // Mouse click on `All` chip returns to all entries.
-        let layout = p.layout();
-        let all_chip = layout
-            .tag_chips
-            .iter()
-            .find(|c| c.filter == TagFilter::All)
-            .expect("All chip");
-        p.handle_mouse(
-            click(all_chip.row as u16, all_chip.col_start),
-            &mut Ctx::new(),
-        );
+        p.handle_mouse(click(1, 2), &mut Ctx::new());
         assert!(text(&p).contains("[All 3]"));
 
         // Mouse click on `🔒 Note` badge of entry 1 (GitHub) opens passphrase prompt for entry 1.
@@ -4502,7 +4619,7 @@ mod tests {
         p.handle_mouse(
             click(
                 (layout.header.len() + bob_badge.row) as u16,
-                bob_badge.col_start,
+                bob_badge.col_start + p.sidebar.0,
             ),
             &mut Ctx::new(),
         );
@@ -4522,7 +4639,7 @@ mod tests {
         p.handle_mouse(
             click(
                 (layout.header.len() + copy_hit.row) as u16,
-                copy_hit.col_start,
+                copy_hit.col_start + p.sidebar.0,
             ),
             &mut Ctx::new(),
         );
@@ -4537,7 +4654,7 @@ mod tests {
         p.handle_mouse(
             click(
                 (layout.header.len() + hide_hit.row) as u16,
-                hide_hit.col_start,
+                hide_hit.col_start + p.sidebar.0,
             ),
             &mut Ctx::new(),
         );
@@ -4955,7 +5072,10 @@ mod tests {
             .find(|hit| matches!(hit.action, GroupAction::OpenEditor))
             .expect("visible Edit groups mouse target");
         assert_eq!(
-            p.handle_mouse(click(edit.row as u16, edit.col_start), &mut Ctx::new()),
+            p.handle_mouse(
+                click(edit.row as u16, edit.col_start + p.sidebar.0),
+                &mut Ctx::new()
+            ),
             Handled::Yes
         );
         let compact_form = render_screen(&mut p, 42, 9);
@@ -5131,7 +5251,7 @@ mod tests {
         }
         let scrolled = render_screen(&mut p, 80, 10);
         assert!(
-            scrolled.contains("[All 25]"),
+            scrolled.contains("▌▦  All") && scrolled.contains("25 │"),
             "tag bar pinned while scrolled: {scrolled}"
         );
         assert!(
@@ -5176,20 +5296,18 @@ mod tests {
         );
         p.handle_key(key(KeyCode::Esc), &mut Ctx::new());
 
-        // Clicking a tag chip in the pinned header works while scrolled down.
-        let layout = p.layout();
-        let ops_chip = layout
-            .tag_chips
-            .iter()
-            .find(|c| matches!(&c.filter, TagFilter::Tag(t) if t == "ops"))
-            .expect("ops tag chip");
-        let handled = p.handle_mouse(
-            click(ops_chip.row as u16, ops_chip.col_start),
-            &mut Ctx::new(),
-        );
-        assert_eq!(handled, Handled::Yes);
+        // The group sidebar remains clickable while the entry list scrolls.
+        render_screen(&mut p, 80, 10);
+        assert_eq!(p.handle_mouse(click(3, 2), &mut Ctx::new()), Handled::Yes);
         let filtered = render_screen(&mut p, 80, 10);
-        assert!(filtered.contains("[#ops 5]"), "{filtered}");
+        assert!(
+            filtered.contains("▌OP ops") && filtered.contains("5 │"),
+            "{filtered}"
+        );
+        assert!(
+            filtered.contains("Service05") && !filtered.contains("Service19"),
+            "{filtered}"
+        );
     }
 
     #[test]

@@ -33,6 +33,8 @@ pub struct StatusMetricsConfig {
     pub enabled: bool,
     pub interval_secs: u64,
     pub cpu: bool,
+    pub temperature: bool,
+    pub disk: bool,
     pub mem: bool,
     pub io: bool,
     pub net: bool,
@@ -46,6 +48,8 @@ impl Default for StatusMetricsConfig {
             enabled: true,
             interval_secs: DEFAULT_INTERVAL_SECS,
             cpu: true,
+            temperature: true,
+            disk: true,
             mem: true,
             io: true,
             net: true,
@@ -90,6 +94,7 @@ pub struct MetricsPoll {
     pub snapshot: Option<TelemetrySnapshot>,
     pub support: MetricsSupport,
     target_key: String,
+    workspace_root: std::path::PathBuf,
     link_generation: u64,
     asking: Option<(String, Receiver<PollOutcome>)>,
     asked: Option<Instant>,
@@ -103,6 +108,7 @@ impl Default for MetricsPoll {
             snapshot: None,
             support: MetricsSupport::Unknown,
             target_key: String::from("local"),
+            workspace_root: Default::default(),
             link_generation: 0,
             asking: None,
             asked: None,
@@ -271,6 +277,38 @@ pub struct MetricSegment {
     pub compact: Option<String>,
 }
 
+fn temperature(m: &HostMetrics) -> Option<i32> {
+    m.cpu_temp_c
+        .filter(|t| (-40.0..=150.0).contains(t))
+        .map(|t| t.round() as i32)
+}
+
+fn disk_usage(m: &HostMetrics) -> Option<(u32, robotou_server::DiskSpace)> {
+    let d = m.workspace_disk?;
+    (d.total > 0 && d.used <= d.total && d.available <= d.total - d.used)
+        .then(|| (mem_percent(d.used, d.total), d))
+}
+
+fn disk_detail(pct: u32, d: robotou_server::DiskSpace) -> String {
+    format!(
+        "{pct}% · {}/{} · {} {}",
+        format_rate(d.used),
+        format_rate(d.total),
+        format_rate(d.available),
+        tr("available")
+    )
+}
+
+fn reading_style(base: Style, value: i32, warning: i32, high: i32) -> Style {
+    if value >= high {
+        base.fg(Color::Red).add_modifier(Modifier::BOLD)
+    } else if value >= warning {
+        base.fg(Color::Yellow)
+    } else {
+        base
+    }
+}
+
 impl App {
     /// Target key and current link generation for telemetry invalidation.
     fn metrics_target(&self) -> (String, bool, u64) {
@@ -339,12 +377,23 @@ impl App {
     /// Returns `true` when telemetry state changed and the screen should redraw.
     pub(crate) fn poll_host_metrics(&mut self) -> bool {
         let (target_key, is_remote, generation) = self.metrics_target();
+        let root = self.remote.workspace.as_ref().map_or_else(
+            || self.files_root(),
+            |ws| std::path::PathBuf::from(&ws.root),
+        );
         let mut dirty = false;
 
         if self.metrics.target_key != target_key
+            || self.metrics.workspace_root != root
+            || self
+                .metrics
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.remote != is_remote)
             || (is_remote && self.metrics.link_generation != generation)
         {
             self.metrics.target_key = target_key.clone();
+            self.metrics.workspace_root.clone_from(&root);
             self.metrics.link_generation = generation;
             self.metrics.snapshot = None;
             self.metrics.support = MetricsSupport::Unknown;
@@ -356,6 +405,24 @@ impl App {
         if !self.metrics.config.enabled {
             self.metrics.asking = None;
             return dirty;
+        }
+
+        // Do not present an old temperature or disk reading as live after missed polls.
+        let max_age = Duration::from_secs(
+            self.metrics
+                .config
+                .interval_secs
+                .clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS)
+                * 3,
+        );
+        if self
+            .metrics
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.collected_at.elapsed() > max_age)
+        {
+            self.metrics.snapshot = None;
+            dirty = true;
         }
 
         if let Some((asked_for, rx)) = &self.metrics.asking {
@@ -421,7 +488,7 @@ impl App {
                 let outcome = if !client.supports_metrics() {
                     PollOutcome::Unsupported
                 } else {
-                    match client.metrics() {
+                    match client.workspace_metrics(root.to_str()) {
                         Ok(Some((metrics, rtt))) => {
                             PollOutcome::Sample(Box::new(TelemetrySnapshot {
                                 metrics,
@@ -447,7 +514,7 @@ impl App {
             let sampler = Arc::clone(&self.metrics.local_sampler);
             let (tx, rx) = channel();
             std::thread::spawn(move || {
-                let sampled = client
+                let mut sampled = client
                     .and_then(|c| c.metrics().ok().flatten().map(|(m, _)| m))
                     .unwrap_or_else(|| {
                         let mut guard = sampler.lock().unwrap_or_else(|e| e.into_inner());
@@ -460,6 +527,7 @@ impl App {
                         }
                         s.sample()
                     });
+                sampled.workspace_disk = robotou_server::metrics::disk_space(&root);
                 let _ = tx.send(PollOutcome::Sample(Box::new(TelemetrySnapshot {
                     metrics: sampled,
                     rtt: None,
@@ -513,6 +581,14 @@ impl App {
                 }
             }
 
+            if let Some(t) = temperature(m).filter(|_| cfg.temperature) {
+                segments.push(MetricSegment {
+                    priority: if t >= 85 { 2 } else { 6 },
+                    text: format!("{t}°C"),
+                    style: reading_style(base, t, 85, 95),
+                    compact: None,
+                });
+            }
             if cfg.mem {
                 if let (Some(used), Some(total)) = (m.mem_used_bytes, m.mem_total_bytes) {
                     if total > 0 {
@@ -534,11 +610,19 @@ impl App {
                 }
             }
 
+            if let Some((pct, _)) = disk_usage(m).filter(|_| cfg.disk) {
+                segments.push(MetricSegment {
+                    priority: if pct >= 90 { 2 } else { 5 },
+                    text: format!("{} {pct}%", tr("Disk")),
+                    style: reading_style(base, pct as i32, 90, 95),
+                    compact: None,
+                });
+            }
             if cfg.io && (m.disk_read_bps.is_some() || m.disk_write_bps.is_some()) {
                 let r = format_rate(m.disk_read_bps.unwrap_or(0));
                 let w = format_rate(m.disk_write_bps.unwrap_or(0));
                 segments.push(MetricSegment {
-                    priority: 6,
+                    priority: 8,
                     text: format!("R {r} W {w}"),
                     style: base.fg(Color::Gray),
                     compact: None,
@@ -549,7 +633,7 @@ impl App {
                 let rx = format_rate(m.net_rx_bps.unwrap_or(0));
                 let tx = format_rate(m.net_tx_bps.unwrap_or(0));
                 segments.push(MetricSegment {
-                    priority: 5,
+                    priority: 7,
                     text: format!("↓{rx} ↑{tx}"),
                     style: base.fg(Color::Cyan),
                     compact: None,
@@ -631,6 +715,16 @@ impl App {
                     cpu.push_str(&format!(" · {} {l1:.2} {l5:.2} {l15:.2}", tr("load")));
                 }
                 lines.push(cpu);
+            }
+            if let Some(t) = temperature(m) {
+                lines.push(format!("{}: {t}°C", tr("CPU temp")));
+            }
+            if let Some((pct, disk)) = disk_usage(m) {
+                lines.push(format!(
+                    "{}: {}",
+                    tr("Workspace disk"),
+                    disk_detail(pct, disk)
+                ));
             }
             if let (Some(used), Some(total)) = (m.mem_used_bytes, m.mem_total_bytes) {
                 if total > 0 {
@@ -822,9 +916,11 @@ pub(crate) fn card_layout(screen: Rect, app: &App, state: &MetricsCardState) -> 
         header_style,
     )));
 
+    let label_width = tr("Workspace disk").width().max(9);
     let kv = |key: &str, val: String, val_style: Style| -> Line<'static> {
+        let pad = " ".repeat(label_width.saturating_sub(key.width()));
         Line::from(vec![
-            Span::styled(format!(" {:<9} ", key), label_style),
+            Span::styled(format!(" {key}{pad} "), label_style),
             Span::styled(val, val_style),
         ])
     };
@@ -857,6 +953,17 @@ pub(crate) fn card_layout(screen: Rect, app: &App, state: &MetricsCardState) -> 
             None => ("—".into(), label_style),
         };
         rows.push(kv("CPU", cpu_val.0, cpu_val.1));
+
+        let (temp, style) = temperature(m).map_or_else(
+            || ("—".into(), label_style),
+            |t| (format!("{t}°C"), reading_style(bg, t, 85, 95)),
+        );
+        rows.push(kv(tr("CPU temp"), temp, style));
+        let (disk, style) = disk_usage(m).map_or_else(
+            || ("—".into(), label_style),
+            |(pct, d)| (disk_detail(pct, d), reading_style(bg, pct as i32, 90, 95)),
+        );
+        rows.push(kv(tr("Workspace disk"), disk, style));
 
         let mem_val = match (m.mem_used_bytes, m.mem_total_bytes) {
             (Some(used), Some(total)) if total > 0 => {
@@ -972,6 +1079,13 @@ pub(crate) fn card_layout(screen: Rect, app: &App, state: &MetricsCardState) -> 
         Span::styled(settings_label.clone(), settings_style),
     ]));
 
+    // Keep the visible footer aligned with its mouse targets on short screens.
+    let capacity = screen.height.saturating_sub(2) as usize;
+    if rows.len() > capacity && capacity > 0 {
+        let footer = rows.pop().unwrap();
+        rows.truncate(capacity - 1);
+        rows.push(footer);
+    }
     let content_width = rows
         .iter()
         .map(Line::width)
@@ -1057,6 +1171,8 @@ mod tests {
 
     fn sample_metrics(battery: Option<(u8, bool)>) -> HostMetrics {
         HostMetrics {
+            workspace_disk: None,
+            cpu_temp_c: None,
             cpu_percent: Some(42.4),
             cpu_cores: Some(8),
             load_avg: Some([1.25, 0.90, 0.75]),
@@ -1110,6 +1226,46 @@ mod tests {
             row,
             modifiers: KeyModifiers::NONE,
         }
+    }
+
+    #[test]
+    fn disk_and_temperature_have_independent_toggles_and_fallbacks() {
+        let mut app = App::new_default();
+        let mut snap = local_snapshot(None);
+        snap.metrics.workspace_disk = Some(robotou_server::DiskSpace {
+            total: 100 << 30,
+            used: 91 << 30,
+            available: 7 << 30,
+        });
+        snap.metrics.cpu_temp_c = Some(62.6);
+        app.set_metrics_snapshot_for_test(snap);
+        let row = row_text(&draw_size(&mut app, 160, 25), 24);
+        assert!(row.contains("63°C") && row.contains("Disk 91%"), "{row}");
+        let tip = app.metrics_tooltip_lines().join(" ");
+        assert!(
+            tip.contains("7.0G available") && tip.contains("CPU temp: 63°C"),
+            "{tip}"
+        );
+        app.apply_status_metrics_config(
+            crate::persist::ui_status_metrics(
+                "[ui]\nstatus_metrics_disk=false\nstatus_metrics_temperature=false",
+            )
+            .unwrap(),
+        );
+        let row = row_text(&draw_size(&mut app, 160, 25), 24);
+        assert!(
+            !row.contains("°C") && !row.contains("Disk 91%") && row.contains("CPU 42%"),
+            "{row}"
+        );
+        app.open_metrics_card((20, 9));
+        let short = draw_size(&mut app, 40, 10);
+        assert!(row_text(&short, 8).contains("Refresh now"));
+        let full = draw_size(&mut app, 100, 24);
+        assert!((0..24).any(|y| row_text(&full, y).contains("91%")));
+        let m = &mut app.metrics.snapshot.as_mut().unwrap().metrics;
+        m.workspace_disk.as_mut().unwrap().total = 0;
+        m.cpu_temp_c = Some(f32::NAN);
+        assert!(disk_usage(m).is_none() && temperature(m).is_none());
     }
 
     #[test]

@@ -343,6 +343,20 @@ impl App {
                     "messages.show",
                 ));
                 dimmed.push(false);
+                if !self.notices.active.is_empty() {
+                    items.push(entry(
+                        tr("Dismiss the first notification").to_string(),
+                        "messages.dismiss",
+                    ));
+                    dimmed.push(false);
+                }
+                if self.notices.history().next().is_some() {
+                    items.push(entry(
+                        tr("Clear all notifications and history").to_string(),
+                        "messages.clear",
+                    ));
+                    dimmed.push(false);
+                }
                 self.open_status_menu(tr("Notifications").to_string(), items, dimmed, at);
             }
             StatusItem::Cursor => self.open_palette(":"),
@@ -791,8 +805,8 @@ fn fit_segments(mut segments: Vec<MetricSegment>, budget: usize) -> (Vec<MetricS
         return (Vec::new(), false);
     }
     let mut compact = false;
-    // Drop lowest-priority rates (Disk I/O=6, Net=5) first before compacting MEM.
-    for drop_prio in [6u8, 5u8] {
+    // Drop I/O rates before compacting memory.
+    for drop_prio in [8u8, 7u8] {
         if segments_width(&segments, compact) <= budget {
             return (segments, compact);
         }
@@ -801,8 +815,8 @@ fn fit_segments(mut segments: Vec<MetricSegment>, budget: usize) -> (Vec<MetricS
     if segments_width(&segments, compact) > budget {
         compact = true;
     }
-    // Continue dropping by descending priority (Battery=4, RTT=3, MEM=2, CPU=1).
-    for drop_prio in [4u8, 3u8, 2u8, 1u8] {
+    // Hot CPUs and nearly full disks share the memory priority.
+    for drop_prio in (1..=6).rev() {
         if segments_width(&segments, compact) <= budget {
             return (segments, compact);
         }

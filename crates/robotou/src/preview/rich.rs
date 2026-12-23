@@ -22,6 +22,7 @@ const WARM_TAB: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    Markdown,
     Html,
     Pdf,
 }
@@ -35,15 +36,16 @@ impl Kind {
             .to_ascii_lowercase()
             .as_str()
         {
+            "md" | "markdown" | "mdown" | "mkd" => Ok(Self::Markdown),
             "html" | "htm" | "xhtml" => Ok(Self::Html),
             "pdf" => Ok(Self::Pdf),
-            _ => Err(t!("Choose an HTML, PDF, PNG, JPEG or GIF file.")),
+            _ => Err(t!("Choose a Markdown, HTML, PDF or image file.")),
         }
     }
 
     fn argument(self) -> &'static str {
         match self {
-            Self::Html => "html",
+            Self::Html | Self::Markdown => "html",
             Self::Pdf => "pdf",
         }
     }
@@ -58,6 +60,8 @@ struct Picture {
 
 type RenderRequest = (u32, u32, usize);
 
+type MailCache = Arc<std::sync::OnceLock<Option<Arc<[u8]>>>>;
+
 struct Snapshot {
     request: RenderRequest,
     rx: Receiver<Result<Picture, String>>,
@@ -65,7 +69,7 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn start(kind: Kind, data: Arc<[u8]>, request: RenderRequest) -> Self {
+    fn start(kind: Kind, data: Arc<[u8]>, request: RenderRequest, mail: Option<MailCache>) -> Self {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&cancel);
@@ -73,6 +77,16 @@ impl Snapshot {
             if stopped.load(Ordering::Acquire) {
                 return;
             }
+            let data =
+                if let (Some(cache), Some(load)) = (mail, robotou_core::graphics::mail_images()) {
+                    let enriched = cache.get_or_init(|| load(&data, &stopped).map(Arc::from));
+                    if stopped.load(Ordering::Acquire) {
+                        return;
+                    }
+                    enriched.clone().unwrap_or(data)
+                } else {
+                    data
+                };
             let result = rasterize(kind, data, request, &stopped);
             let _ = tx.send(result);
         });
@@ -111,6 +125,7 @@ pub(super) struct RichPane {
     scroll: u32,
     visible_pixels: u32,
     mail_generation: Option<u64>,
+    mail_images: Option<MailCache>,
     hidden_since: Option<Instant>,
 }
 
@@ -141,6 +156,7 @@ impl RichPane {
             scroll: 0,
             visible_pixels: 1,
             mail_generation: None,
+            mail_images: None,
             hidden_since: None,
         }
     }
@@ -163,6 +179,7 @@ impl RichPane {
             scroll: 0,
             visible_pixels: 1,
             mail_generation: None,
+            mail_images: None,
             hidden_since: None,
         };
         if html.len() as u64 > FILE_LIMIT {
@@ -180,6 +197,7 @@ impl RichPane {
         {
             self.invalidate();
             self.mail_generation = None;
+            self.mail_images = None;
             self.data = None;
             self.error = Some(t!("Mail preview locked. Reopen the message."));
             return true;
@@ -248,7 +266,12 @@ impl RichPane {
 
     fn start_render(&mut self, request: RenderRequest) {
         if let Some(data) = &self.data {
-            self.snapshot = Some(Snapshot::start(self.kind, data.clone(), request));
+            let cache = self.mail_generation.map(|_| {
+                self.mail_images
+                    .get_or_insert_with(Default::default)
+                    .clone()
+            });
+            self.snapshot = Some(Snapshot::start(self.kind, data.clone(), request, cache));
         }
     }
 
@@ -314,6 +337,17 @@ impl RichPane {
             buf.set_string(area.x + x, area.y, label, style);
             x += len + 1;
         };
+        if self.path.is_some() && self.kind != Kind::Pdf {
+            add(
+                if compact {
+                    " e ".into()
+                } else {
+                    format!(" e {} ", t!("Edit source"))
+                },
+                Some(KeyCode::Char('e')),
+                true,
+            );
+        }
         if self.kind == Kind::Pdf {
             let pages = if self.page_count == 0 {
                 "…".into()
@@ -506,9 +540,18 @@ impl Pane for RichPane {
         );
     }
 
-    fn handle_key(&mut self, key: KeyEvent, _ctx: &mut Ctx) -> Handled {
+    fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         let line = robotou_core::graphics::cell_size().map_or(24, |(_, height)| u32::from(height));
         match key.code {
+            KeyCode::Char('e') if key.modifiers.is_empty() && self.kind != Kind::Pdf => {
+                let Some(path) = &self.path else {
+                    return Handled::No;
+                };
+                ctx.run(
+                    "file.edit_source",
+                    vec![path.to_string_lossy().into_owned()],
+                );
+            }
             KeyCode::Up => self.scroll_by(-i64::from(line)),
             KeyCode::Down => self.scroll_by(i64::from(line)),
             KeyCode::Home => self.scroll_by(-i64::MAX),
@@ -633,6 +676,9 @@ impl Pane for RichPane {
             ("↑/↓".into(), t!("Scroll document")),
             ("F5".into(), t!("Render again")),
         ];
+        if self.path.is_some() && self.kind != Kind::Pdf {
+            hints.insert(0, ("e".into(), t!("Edit source")));
+        }
         if self.kind == Kind::Pdf {
             hints.insert(0, ("←/→".into(), t!("Change page")));
         }
@@ -698,6 +744,17 @@ fn rasterize(
     request: RenderRequest,
     cancel: &AtomicBool,
 ) -> Result<Picture, String> {
+    let data = if kind == Kind::Markdown {
+        use crate::file_web::markdown::{render_markdown, ReferenceMap};
+        let html = render_markdown(&String::from_utf8_lossy(&data), &ReferenceMap::default())
+            .map_err(|_| t!("Markdown exceeds the preview limit."))?;
+        if html.len() as u64 > FILE_LIMIT {
+            return Err(t!("Rich preview is limited to 16 MiB."));
+        }
+        Arc::from(html.into_bytes())
+    } else {
+        data
+    };
     let mut child = python()
         .args([
             kind.argument(),
@@ -734,7 +791,9 @@ fn rasterize(
                     .map_err(|_| t!("Rich preview renderer stopped."))?;
                 if !status.success() {
                     return Err(match kind {
-                        Kind::Html => t!("Cannot render HTML. Check WebKitGTK 4.1 or PyQt6."),
+                        Kind::Html | Kind::Markdown => {
+                            t!("Cannot render HTML. Check WebKitGTK 4.1 or PyQt6.")
+                        }
                         Kind::Pdf => t!("Cannot render PDF. Check Poppler or pypdfium2."),
                     });
                 }
@@ -816,15 +875,40 @@ fn read_picture(input: impl Read) -> Result<Picture, String> {
 }
 
 impl crate::app::App {
+    pub(crate) fn desktop_document(path: &Path) -> bool {
+        robotou_core::graphics::cell_size().is_some()
+            && (Kind::for_path(path).is_ok()
+                || robotou_core::links::preview_image_mime(path).is_some())
+    }
+
+    fn focus_preview_editor(&mut self) -> Result<(), String> {
+        if !self.allow_leave_focused() {
+            return Err(t!("Not available now"));
+        }
+        if !self.ws.select_tab_named("code") {
+            return Err(t!("no code tab to open the file in"));
+        }
+        self.after_tab_change();
+        if let Some(target) = self.editor_target() {
+            self.focus_pane(target);
+        }
+        Ok(())
+    }
+
     pub(crate) fn preview_rich_command(&mut self, args: &[String]) -> Result<(), String> {
         let (path, _) = self.selected_preview_path(args)?;
+        self.preview_document(path)
+    }
+
+    pub(crate) fn preview_document(&mut self, path: PathBuf) -> Result<(), String> {
         #[cfg(feature = "desktop")]
-        if robotou_core::links::terminal_image(&path) {
+        if robotou_core::links::preview_image_mime(&path).is_some() {
+            self.focus_preview_editor()?;
             return self.open_image_tab(path);
         }
         let kind = Kind::for_path(&path)?;
         let read = self.preview_window_reader(&path)?;
-        let data = if kind == Kind::Html {
+        let data = if kind != Kind::Pdf {
             self.panes
                 .values()
                 .find_map(|pane| pane.open_file_text(&path))
@@ -839,12 +923,31 @@ impl crate::app::App {
         let pane = match data {
             Some(html) => {
                 let mut pane = RichPane::html(title, html);
-                pane.path = Some(path);
+                pane.kind = kind;
+                pane.path = Some(path.clone());
                 pane
             }
-            None => RichPane::loading(title, path, kind, read),
+            None => RichPane::loading(title, path.clone(), kind, read),
         };
-        self.open_in_stack(Box::new(pane));
+        self.focus_preview_editor()?;
+        let existing = self
+            .ws
+            .active_tab()
+            .layout
+            .pane_ids()
+            .into_iter()
+            .find(|id| {
+                self.panes
+                    .get(id)
+                    .and_then(|p| (p.as_ref() as &dyn std::any::Any).downcast_ref::<RichPane>())
+                    .is_some_and(|p| p.path.as_ref() == Some(&path))
+            });
+        if let Some(id) = existing {
+            self.panes.insert(id, Box::new(pane));
+            self.focus_pane(id);
+        } else {
+            self.open_in_stack(Box::new(pane));
+        }
         Ok(())
     }
 

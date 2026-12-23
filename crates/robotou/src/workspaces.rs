@@ -1538,6 +1538,7 @@ impl Choice {
 /// State of the workspace picker.
 #[derive(Debug, Default)]
 pub struct PickerState {
+    pub deleting_sessions: bool,
     pub query: String,
     pub selected: usize,
     pub choices: Vec<Choice>,
@@ -1715,6 +1716,26 @@ impl App {
         });
     }
 
+    pub(crate) fn restore_workspace_picker(
+        &mut self,
+        deleting: bool,
+        query: String,
+        selected: usize,
+    ) {
+        self.open_workspace_picker();
+        if let Mode::Workspaces(state) = &mut self.mode {
+            state.deleting_sessions = deleting;
+            if deleting {
+                state.choices.retain(|row| {
+                    matches!(row,Choice::Session{name,open:false,..}
+                    if self.session_before_host.as_deref()!=Some(name.as_str()))
+                });
+            }
+            state.query = query;
+            state.selected = selected.min(state.matches().len().saturating_sub(1));
+        }
+    }
+
     /// Runs a picker row.
     pub(crate) fn pick_workspace(&mut self, choice: Choice) {
         self.mode = Mode::Normal;
@@ -1800,6 +1821,10 @@ impl App {
             Choice::Session { name, .. } => {
                 self.mode = Mode::Normal;
                 self.run_command("session.delete", vec![name]);
+                if let Mode::Confirm(confirm) = &mut self.mode {
+                    confirm.then =
+                        crate::confirm::Then::PickerDelete(Box::new(std::mem::take(state)));
+                }
                 return;
             }
             Choice::Running { .. }

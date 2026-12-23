@@ -153,6 +153,14 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
             ];
             if robotou_core::graphics::cell_size().is_none() {
                 list.retain(|(_, command, _)| *command != "file.preview_rich");
+            } else {
+                list.retain(|(_, command, _)| {
+                    !matches!(
+                        *command,
+                        "file.preview_image" | "file.preview_web" | "files.preview_web"
+                    )
+                });
+                list.push(("Edit source", "file.edit_source", Always));
             }
             let at = 3.min(list.len());
             for descriptor in crate::addons::descriptors().into_iter().rev() {
@@ -223,6 +231,11 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
             ("All keys", "keys.show", Always),
             ("What to type in the palette", "palette.open ?", Always),
             ("Messages", "messages.show", Always),
+            (
+                "Clear all notifications and history",
+                "messages.clear",
+                Always,
+            ),
             ("Check for updates…", "app.update", Always),
         ],
     }

@@ -343,6 +343,10 @@ fn due_tasks(path: &Path, from: NaiveDate, end: NaiveDate) -> Result<Vec<(NaiveD
 }
 
 impl Calendar {
+    #[cfg(feature = "desktop")]
+    pub(crate) fn day(date: NaiveDate) -> Self {
+        Self { date, view: 2 }
+    }
     fn period(&self) -> (NaiveDate, NaiveDate) {
         let date = self.date;
         match self.view {

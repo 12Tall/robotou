@@ -10,7 +10,10 @@ use wayland_client::{
     backend::WaylandError,
     delegate_noop,
     globals::{registry_queue_init, GlobalListContents},
-    protocol::{wl_buffer, wl_compositor, wl_region, wl_registry, wl_shm, wl_shm_pool, wl_surface},
+    protocol::{
+        wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm,
+        wl_shm_pool, wl_surface,
+    },
     Connection, Dispatch, EventQueue, Proxy, QueueHandle,
 };
 use wayland_protocols::wp::{
@@ -27,6 +30,11 @@ use winit::event_loop::ActiveEventLoop;
 
 #[derive(Default)]
 struct State {
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pos: (f64, f64),
+    ctrl: bool,
+    clicks: Vec<super::Click>,
     logical: Option<Size>,
     scale: Option<u32>,
     fractional: Option<u32>,
@@ -57,6 +65,7 @@ impl State {
 }
 
 pub(super) struct Layer {
+    compositor: wl_compositor::WlCompositor,
     queue: EventQueue<State>,
     state: State,
     surface: wl_surface::WlSurface,
@@ -93,13 +102,16 @@ impl Layer {
             _ => None,
         };
         measure(&role);
-        role.set_keyboard_interactivity(layer::KeyboardInteractivity::None);
+        if role.version() >= 4 && globals.bind::<wl_seat::WlSeat, _, _>(q, 1..=7, ()).is_ok() {
+            role.set_keyboard_interactivity(layer::KeyboardInteractivity::OnDemand);
+        }
         let empty = compositor.create_region(q, ());
         surface.set_input_region(Some(&empty));
         empty.destroy();
         surface.commit();
         queue.flush()?;
         Ok(Self {
+            compositor,
             queue,
             state: State::default(),
             surface,
@@ -108,6 +120,9 @@ impl Layer {
             viewport,
             outputs: outputs(events),
         })
+    }
+    pub(super) fn clicks(&mut self) -> Vec<super::Click> {
+        std::mem::take(&mut self.state.clicks)
     }
     pub(super) fn prepare(
         &mut self,
@@ -171,6 +186,13 @@ impl Layer {
                 self.surface
                     .set_buffer_scale((size.width / logical.width) as i32);
             }
+            if self.role.version() >= 4 {
+                let r = super::grid_input(logical);
+                let region = self.compositor.create_region(&self.queue.handle(), ());
+                region.add(r.x.into(), r.y.into(), r.width.into(), r.height.into());
+                self.surface.set_input_region(Some(&region));
+                region.destroy();
+            }
             self.role.set_size(logical.width, logical.height);
             self.role
                 .set_anchor(layer::Anchor::Bottom | layer::Anchor::Right);
@@ -209,6 +231,87 @@ impl Layer {
         }
         self.queue.flush()?;
         Ok(())
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for State {
+    fn event(
+        s: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        q: &QueueHandle<Self>,
+    ) {
+        use wl_seat::Capability;
+        if let wl_seat::Event::Capabilities {
+            capabilities: wayland_client::WEnum::Value(c),
+        } = event
+        {
+            if c.contains(Capability::Pointer) && s.pointer.is_none() {
+                s.pointer = Some(seat.get_pointer(q, ()));
+            }
+            if c.contains(Capability::Keyboard) && s.keyboard.is_none() {
+                s.keyboard = Some(seat.get_keyboard(q, ()));
+            }
+        }
+    }
+}
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
+    fn event(
+        s: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Modifiers { mods_depressed, .. } => {
+                s.ctrl = mods_depressed & 4 != 0
+            }
+            wl_keyboard::Event::Leave { .. } => s.ctrl = false,
+            _ => {}
+        }
+    }
+}
+impl Dispatch<wl_pointer::WlPointer, ()> for State {
+    fn event(
+        s: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            }
+            | wl_pointer::Event::Enter {
+                surface_x,
+                surface_y,
+                ..
+            } => s.pos = (surface_x, surface_y),
+            wl_pointer::Event::Button {
+                button: 0x110,
+                state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } => {
+                if let Some(size) = s.logical {
+                    s.clicks.push(super::Click {
+                        size,
+                        x: s.pos.0,
+                        y: s.pos.1,
+                        ctrl: s.ctrl,
+                        at: std::time::Instant::now(),
+                    });
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -309,7 +412,7 @@ mod tests {
     fn rapid_scale_changes_commit_the_latest_work_area_once() {
         let mut state = State::default();
         state.configure(1064, 632);
-        assert_eq!(state.logical, Some(Size::new(334, 438)));
+        assert_eq!(state.logical, Some(Size::new(434, 476)));
         state.dirty = false; // first buffer committed
         state.remeasure = true;
         assert!(state.needs_measurement());
@@ -321,15 +424,15 @@ mod tests {
         state.configure(656, 386);
         assert!(!state.needs_measurement());
         assert!(state.dirty);
-        assert_eq!(state.logical, Some(Size::new(294, 386)));
+        assert_eq!(state.logical, Some(Size::new(352, 386)));
 
         state.dirty = false;
-        state.configure(294, 386); // acknowledgement of the fitted size
+        state.configure(352, 386); // acknowledgement of the fitted size
         assert!(!state.dirty);
         assert!(!state.needs_measurement());
         state.remeasure = true;
         assert!(state.needs_measurement());
         state.configure(1336, 796);
-        assert_eq!(state.logical, Some(Size::new(334, 438)));
+        assert_eq!(state.logical, Some(Size::new(434, 476)));
     }
 }

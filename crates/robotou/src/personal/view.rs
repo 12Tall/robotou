@@ -588,7 +588,9 @@ impl<B: Board> Planner<B> {
                     lines[0].push_span(" ".repeat(spare));
                     lines[0].style = header_style.bg(STRIP);
                 }
-                lines.push(self.tabs(area.width, lines.len() as u16));
+                if !self.day_popup {
+                    lines.push(self.tabs(area.width, lines.len() as u16));
+                }
                 lines.push(self.controls(area, lines.len() as u16));
                 if self.grid.len() > 7 && area.height as usize >= lines.len() + 3 {
                     self.draw_month(area, buf, lines);

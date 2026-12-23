@@ -289,7 +289,7 @@ impl crate::app::App {
         })
     }
 
-    pub(super) fn selected_preview_path(&self, args: &[String]) -> Result<(PathBuf, bool), String> {
+    pub(crate) fn selected_preview_path(&self, args: &[String]) -> Result<(PathBuf, bool), String> {
         let from_files = args.is_empty() && self.focused_id() == self.docks.files;
         let path = if from_files {
             self.panes[&self.docks.files]

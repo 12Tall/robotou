@@ -1512,6 +1512,9 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
                 ("ui", "hints", choice(&["smart", "always", "off"]), "smart"),
                 ("ui", "scrollbars", choice(&["auto", "off"]), "auto"),
                 ("ui", "tooltips", Control::Toggle, "true"),
+                ("desktop", "world_clocks", Control::Text, ""),
+                ("desktop", "integrated_titlebar", Control::Toggle, "true"),
+                ("mail", "remote_images", Control::Toggle, "true"),
             ],
         ),
         (
@@ -1594,7 +1597,9 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
                 ("ui", "status_metrics", Control::Toggle, "true"),
                 ("ui", "status_metrics_interval", Control::Number(1, 60), "2"),
                 ("ui", "status_metrics_cpu", Control::Toggle, "true"),
+                ("ui", "status_metrics_temperature", Control::Toggle, "true"),
                 ("ui", "status_metrics_mem", Control::Toggle, "true"),
+                ("ui", "status_metrics_disk", Control::Toggle, "true"),
                 ("ui", "status_metrics_io", Control::Toggle, "true"),
                 ("ui", "status_metrics_net", Control::Toggle, "true"),
                 ("ui", "status_metrics_battery", Control::Toggle, "true"),
@@ -1616,6 +1621,9 @@ pub(crate) fn fixed_fields() -> impl Iterator<Item = (&'static str, &'static str
 /// What each fixed setting does.
 pub fn help_of(section: &str, key: &str) -> &'static str {
     match (section, key) {
+        ("desktop","world_clocks")=>"World clocks · up to two zones, e.g. Europe/London,Asia/Tokyo",
+        ("desktop","integrated_titlebar")=>"Integrated Linux title bar (restart)",
+        ("mail","remote_images")=>"Load remote HTTPS images in mail (restart)",
         ("ui", "language") => "Language of robotou's text: auto, en, zh-CN",
         ("terminal", "suggestions") => "Shell-confirmed terminal suggestions and command recording",
         ("terminal", "history_exclude") => "Command globs never kept in robotou terminal history",
@@ -1626,6 +1634,8 @@ pub fn help_of(section: &str, key: &str) -> &'static str {
         ("ui", "status_metrics_interval") => "Host telemetry refresh interval in seconds (1 to 60)",
         ("ui", "status_metrics_cpu") => "Show target host CPU usage in the status bar",
         ("ui", "status_metrics_mem") => "Show target host memory usage in the status bar",
+        ("ui", "status_metrics_temperature") => "Show CPU temperature when available",
+        ("ui", "status_metrics_disk") => "Show usage of the workspace disk",
         ("ui", "status_metrics_io") => "Show target host disk read/write rate in the status bar",
         ("ui", "status_metrics_net") => "Show target host network RX/TX rate in the status bar",
         ("ui", "status_metrics_battery") => "Show battery level when a battery is present",
