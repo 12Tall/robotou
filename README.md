@@ -13,6 +13,18 @@ A desktop and terminal workspace for coding, AI agents and SQL, written in Rust.
 > Status: early. Milestones 1–7, SQLite and the settings editor are implemented. See the
 > [roadmap](docs/roadmap.md) for remaining work and validation.
 
+## Linux desktop
+
+Review an agent’s proposed edits in the editor and choose which files to update on the SSH host.
+
+[![File tree, full Rust diff and agent review with two of three files selected](docs/architecture/desktop-agent-ssh-review.png)](docs/architecture/desktop-agent-ssh-review.png)
+
+| HTML mail | Calendar and tasks |
+|:---:|:---:|
+| [![Inbox with a meeting invitation rendered in the reading pane](docs/architecture/desktop-mail-body.png)](docs/architecture/desktop-mail-body.png) | [![Month view with lunar dates, tasks and the selected day’s agenda](docs/architecture/desktop-planner-month.png)](docs/architecture/desktop-planner-month.png) |
+| **SQL console** | **Markdown and LaTeX** |
+| [![SQLite query and its results in a grid](docs/architecture/desktop-sql.png)](docs/architecture/desktop-sql.png) | [![A research note with a typeset equation and a task list](docs/architecture/desktop-memo.png)](docs/architecture/desktop-memo.png) |
+
 ## Available now
 
 - Right-click a file tab to close it, other files, tabs to its left or right, or all files in that editor. Press **Shift+F10** then **t** for the active file.

@@ -13,6 +13,18 @@
 > 状态：早期。里程碑 1–7、SQLite 和设置编辑器已经实现。剩余工作和验证情况见
 > [路线图](docs/roadmap.md)。
 
+## Linux 桌面预览
+
+在编辑器里对照智能体建议的修改，逐个勾选要写入 SSH 主机的文件。
+
+[![左侧是文件树，中间展示 Rust 代码差异，右侧已勾选三个文件中的两个](docs/architecture/desktop-agent-ssh-review.png)](docs/architecture/desktop-agent-ssh-review.png)
+
+| HTML 邮件正文 | 月历与待办 |
+|:---:|:---:|
+| [![在收件箱右侧直接阅读带排版的会议邀请](docs/architecture/desktop-mail-body.png)](docs/architecture/desktop-mail-body.png) | [![按月查看农历和节气，右侧列出选中日期的待办和日程](docs/architecture/desktop-planner-month.png)](docs/architecture/desktop-planner-month.png) |
+| **SQL 控制台** | **Markdown 备忘与 LaTeX 公式** |
+| [![上方编写 SQLite 查询，下方查看结果表格](docs/architecture/desktop-sql.png)](docs/architecture/desktop-sql.png) | [![带有行间公式和任务清单的实验笔记](docs/architecture/desktop-memo.png)](docs/architecture/desktop-memo.png) |
+
 ## 现有功能
 
 - 右击编辑器文件标签可关闭它、其他文件、左侧、右侧或全部文件。按 **Shift+F10** 再按 **t** 操作当前标签。批量关闭前请核对带 * 的未保存文件，按 **Esc** 取消。

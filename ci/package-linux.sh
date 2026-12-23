@@ -16,4 +16,9 @@ mkdir -p "$output" "$work/$name/assets/icon"
 cp "$binary" "$work/$name/robotou"
 cp "$root/README.md" "$root/README.zh-CN.md" "$work/$name/"
 cp "$root/assets/icon/robotou.png" "$work/$name/assets/icon/"
+# Keep the README gallery usable after offline extraction.
+mkdir -p "$work/$name/docs/architecture"
+for view in agent-ssh-review mail-body planner-month sql memo; do
+    cp "$root/docs/architecture/desktop-$view.png" "$work/$name/docs/architecture/"
+done
 tar czf "$output/$name.tar.gz" -C "$work" "$name"
