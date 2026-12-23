@@ -2,6 +2,9 @@
 import importlib.util
 import io
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -13,6 +16,41 @@ spec.loader.exec_module(preview)
 
 
 class PreviewRenderer(unittest.TestCase):
+    def test_qt_formula_preserves_escaped_source(self):
+        markup = '<math alttext="a &lt; b"><mi>a</mi><mi>b</mi></math>'
+        self.assertEqual(preview.qt_markup(markup), '<code>a &lt; b</code>')
+
+    def test_long_page_strips_stay_inside_the_pixel_budget(self):
+        for width in (64, 800, 1920, 4096):
+            self.assertLessEqual(width * preview.page_height(width), preview.MAX_PIXELS)
+
+    def test_real_renderer_long_document_links(self):
+        if sys.platform == "linux" and os.environ.get("DISPLAY") and importlib.util.find_spec("gi"):
+            mode = "webkit"
+        elif importlib.util.find_spec("PyQt6"):
+            mode = "qt"
+        else:
+            self.skipTest("needs WebKitGTK with a display or PyQt6")
+        data = (b'<a href="#last">begin</a>' + b'<p>line</p>' * 1000 +
+                b'<h1 id="last">Last</h1><a href="#last">end</a>')
+
+        def render(page):
+            result = subprocess.run(
+                [sys.executable, "-B", source, "html", "480", "350", str(page)],
+                input=data, stdout=subprocess.PIPE, check=True, timeout=35,
+                env=dict(os.environ, ROBOTOU_HTML_RENDERER=mode))
+            header, pixels = result.stdout.split(b"\n", 1)
+            info = json.loads(header)
+            self.assertEqual(len(pixels), info["height"] * info["width"] * 4)
+            return info
+
+        first = render(1)
+        self.assertGreater(first["pages"], 1)
+        last = render(first["pages"])
+        self.assertEqual(first["links"][0]["anchor"], last["anchors"]["last"])
+        self.assertGreater(last["anchors"]["last"], first["height"])
+        self.assertLess(last["links"][-1]["y"], last["height"])
+
     def test_qt_stylesheet_does_not_hide_following_links_and_images(self):
         before = '<!-- <link> -->\n<link href="a.css" />\n'
         after = '<p><a href="other.html">Open</a></p><img src="sample.png">'
@@ -32,13 +70,13 @@ class PreviewRenderer(unittest.TestCase):
     def test_auto_can_render_without_importing_the_browser(self):
         with patch.object(preview, "rich_text") as render:
             preview.html(b"<p>hello</p>", 640, 480)
-            render.assert_called_once_with(b"<p>hello</p>", 640)
+            render.assert_called_once_with(b"<p>hello</p>", 640, 1)
 
     @patch.dict(preview.os.environ, ROBOTOU_HTML_RENDERER="qt")
     def test_static_mode_skips_the_browser_even_for_tables(self):
         with patch.object(preview, "rich_text") as render:
             preview.html(b"<table/>", 640, 480)
-            render.assert_called_once_with(b"<table/>", 640)
+            render.assert_called_once_with(b"<table/>", 640, 1)
 
     @patch.object(preview.sys, "platform", "linux")
     @patch.object(preview.shutil, "which", side_effect=lambda name: name)

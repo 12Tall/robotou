@@ -187,8 +187,19 @@ F5 reads the image again. Esc closes the image tab.
 Switching away releases the decoded image and its worker. Returning reads the file again at the previous zoom and position.
 This can require another SSH read. Split panes that remain visible keep their images.
 
-HTML files, HTML mail and PDFs use a read-only snapshot of up to 16 MiB and 16 million pixels.
-Scroll with the wheel, arrows or PgUp/PgDn. Use the toolbar or Left and Right to switch PDF pages.
+Markdown supports tables, tasks, strikethrough, footnotes, definition lists and GitHub alerts.
+Label fenced code with its language for syntax highlighting.
+Write inline math as `$x^2$` and display math as `$$\frac{a}{b}$$`.
+The Linux WebKit renderer displays MathML. The Qt fallback shows formula source.
+A fenced `mermaid` block draws a diagram locally. Unsupported diagrams remain readable as code.
+Each document can render up to 12 diagrams.
+Each diagram is limited to 8 KiB, 160 lines, 160 nodes and 320 edges.
+Use `![label](<images/a b.png>)` or encode spaces as `%20` in image paths.
+
+Markdown, HTML, HTML mail and PDFs use a read-only snapshot of up to 16 MiB.
+Each page can contain up to 16 million pixels.
+Scroll with the wheel, arrows or PgUp/PgDn. Use the toolbar or Left and Right to switch pages.
+Long Markdown and HTML documents continue on the next page when you scroll past the bottom.
 At the bottom of a PDF page, PgDn advances to the next page. At the top, PgUp goes back.
 F5 renders the same snapshot again.
 Reopen to read source edits. A mail tab clears its contents when the vault locks.
@@ -2686,9 +2697,26 @@ to the console used last, which opens the box and gets focus. The box always has
 one is there until something opens, and the last one closed gives way to a blank one. A `.db`
 opened from the files tree gets a console of its own in the box. Closing a console whose draft is
 not empty asks in the confirm box first. `stack next` and `stack prev` go
-through the consoles, and `focus left` and `focus right` move between the panel and the consoles. Paths are literal file paths; no SQLite URI parameters or
-remote databases. A session saved with the old SQL tab, or with consoles in the code tab, opens
+through the consoles, and `focus left` and `focus right` move between the panel and the consoles.
+A session saved with the old SQL tab, or with consoles in the code tab, opens
 them in the box, with their drafts and connections.
+
+Click a SQLite file in Files to open its console and see its tables in the DB panel.
+Opening the same file again keeps your draft. Press F5 in the panel to refresh the schema.
+
+Use the File field of **New connection** or `sql connect` to open an existing SQLite file.
+Relative paths start in the workspace. Quote arguments containing spaces in the command palette.
+
+| Example | Meaning |
+|---|---|
+| `sql connect data/shop.db` | A literal file path |
+| `sql connect sqlite://data/shop.db` | A workspace-relative SQLite URL |
+| `sql connect sqlite:///tmp/shop.db` | An absolute path |
+| `sql connect file:data/my%20shop.db?mode=ro` | A local read-only URI with an encoded space |
+| `sql connect "Data Source=data/shop.db;Mode=ReadOnly;"` | A local read-only connection string |
+
+Connections start read-only. Explicit read-only options prevent switching to writable mode.
+On SSH, use workspace paths. Use `sql create` with a plain path to create a new file.
 
 With the db panel focused, `sql connect <path>` adds a database to it. Enter on a table opens its
 rows as a console tab of the box (`shop.db: people`), or goes to that tab when it is already open;

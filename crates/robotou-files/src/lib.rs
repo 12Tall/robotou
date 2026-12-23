@@ -124,12 +124,42 @@ struct ActiveTransfer {
     status: Option<Arc<TransferStatus>>,
 }
 
+/// Auto-open only a readable SQLite file, including one with a nonstandard extension.
+pub fn is_sqlite(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    if !path.is_file() {
+        return false;
+    }
+    let mut head = [0u8; 100];
+    if std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_err()
+    {
+        return false;
+    }
+    let size = u16::from_be_bytes([head[16], head[17]]);
+    &head[..16] == b"SQLite format 3\0"
+        && (size == 1 || (size >= 512 && size.is_power_of_two()))
+        && matches!(head[18], 1 | 2)
+        && matches!(head[19], 1 | 2)
+        && head[21..24] == [64, 32, 32]
+}
+
+pub fn database_name(path: &std::path::Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        ["db", "sqlite", "sqlite3", "db3"]
+            .iter()
+            .any(|x| e.eq_ignore_ascii_case(x))
+    })
+}
+
 #[derive(Debug)]
 struct Dragging {
     sources: Vec<PathBuf>,
     into: Option<PathBuf>,
     moved: bool,
     clear_on_release: bool,
+    database_click: bool,
 }
 
 /// The files pane: a lazily read directory tree with a selection.
@@ -742,6 +772,12 @@ impl FilesPane {
                     sources,
                     into: None,
                     moved: false,
+                    database_click: !ctrl
+                        && !shift
+                        && !ctx.double_click()
+                        && !row.is_dir
+                        && self.marks.is_empty()
+                        && database_name(&row.path),
                     clear_on_release: !ctrl && !shift && self.marks.contains(&row.path),
                 });
                 if !ctrl && !shift {
@@ -805,6 +841,13 @@ impl FilesPane {
                                 self.move_prompt_for_group(&into, ctx);
                             } else if let Some(source) = drag.sources.first() {
                                 self.move_prompt_for(source, &into, ctx);
+                            }
+                        }
+                    } else if drag.database_click {
+                        if let Some(path) = drag.sources.first() {
+                            // The app checks the content again after fetching a remote copy.
+                            if self.app_file_operations || is_sqlite(path) {
+                                ctx.open_file(path.clone());
                             }
                         }
                     } else if drag.clear_on_release {
@@ -2981,6 +3024,34 @@ mod tests {
             pane.tree.rows().iter().any(|r| r.name == "main.rs"),
             "second click expands"
         );
+    }
+
+    #[test]
+    fn only_a_database_opens_on_plain_mouse_release() {
+        let project = Project::new("db-click");
+        let mut head = [0u8; 100];
+        head[..16].copy_from_slice(b"SQLite format 3\0");
+        head[16..20].copy_from_slice(&[16, 0, 1, 1]);
+        head[21..24].copy_from_slice(&[64, 32, 32]);
+        for name in ["shop.db", "test.sqlite"] {
+            std::fs::write(project.0.join(name), head).unwrap();
+        }
+        std::fs::write(project.0.join("text.db"), "text").unwrap();
+        let mut pane = ready(FilesPane::new(&project.0));
+        let area = Rect::new(0, 0, 40, 20);
+        pane.render(area, &mut Screen::empty(area), true, &mut Vec::new());
+        for name in ["text.db", "shop.db", "test.sqlite", "README.md"] {
+            let row = row_of(&pane, name);
+            assert!(click(&mut pane, row, false).is_empty());
+            let mut ctx = Ctx::new();
+            pane.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), row), &mut ctx);
+            let expected = if matches!(name, "shop.db" | "test.sqlite") {
+                vec![Request::OpenFile(project.0.join(name))]
+            } else {
+                vec![]
+            };
+            assert_eq!(ctx.take_requests(), expected);
+        }
     }
 
     #[test]

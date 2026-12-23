@@ -424,7 +424,10 @@ impl Wizard {
                 },
                 Style::default().add_modifier(Modifier::BOLD),
             ),
-            Line::raw(""),
+            Line::styled(
+                tr("SQLite file or connection string · sqlite://data.db"),
+                Style::default().fg(Color::DarkGray),
+            ),
         ];
         let focus = FIELDS.iter().position(|f| *f == self.field).unwrap_or(0);
         self.layout = super::FormLayout::new(lines.len(), focus, area.height);

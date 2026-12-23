@@ -111,7 +111,7 @@ impl Tree {
             }
             if conn.opening {
                 out.push(Node::Note(ci, tr("opening…")));
-            } else if !conn.connected {
+            } else if !conn.connected && !conn.mirrored {
                 out.push(Node::Note(ci, tr("closed: Enter opens it")));
             } else if conn.schema.tables.is_empty() {
                 out.push(Node::Note(
@@ -124,7 +124,7 @@ impl Tree {
                 ));
             }
             for (ti, table) in conn.schema.tables.iter().enumerate() {
-                if !conn.connected {
+                if !conn.connected && !conn.mirrored {
                     break;
                 }
                 out.push(Node::Table(ci, ti));
@@ -157,7 +157,7 @@ fn row_text(
             let conn = &conns[*i];
             let state = if conn.opening {
                 "…"
-            } else if conn.connected {
+            } else if conn.connected || conn.mirrored {
                 "●"
             } else {
                 "○"
@@ -358,6 +358,9 @@ impl SqlPane {
                     _ => None,
                 };
                 let result = match c {
+                    Some(c) if self.conns[c].worker.is_none() => {
+                        self.use_command(&(c + 1).to_string())
+                    }
                     Some(c) => self.switch(c).and_then(|()| self.tables()),
                     None => Err(anyhow::anyhow!(t!("choose an open database first"))),
                 };
@@ -423,7 +426,7 @@ impl SqlPane {
         match *node {
             Node::Conn(c) => {
                 self.tree.set_conn(&self.conns[c], open);
-                if open && self.conns[c].worker.is_none() {
+                if open && !self.conns[c].mirrored && self.conns[c].worker.is_none() {
                     let result = self.use_command(&(c + 1).to_string());
                     self.report(result, ctx);
                 }

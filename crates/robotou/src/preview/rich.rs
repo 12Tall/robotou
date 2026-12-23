@@ -359,7 +359,38 @@ impl RichPane {
         })
     }
 
+    fn jump_to(&mut self, y: u32) {
+        if let Some(picture) = self
+            .picture
+            .as_ref()
+            .filter(|p| p.pages > 1 && self.kind != Kind::Pdf)
+        {
+            let stride = (15_000_000 / picture.width.max(1)).min(10_000);
+            let page = (y / stride + 1).min(picture.pages as u32);
+            if page as usize != self.page {
+                self.page = page as usize;
+                self.invalidate();
+                self.scroll = y % stride;
+                return;
+            }
+            self.scroll = (y % stride).min(self.max_scroll());
+        } else {
+            self.scroll = y.min(self.max_scroll());
+        }
+    }
+
     fn scroll_by(&mut self, pixels: i64) {
+        if self.kind != Kind::Pdf && self.picture.is_some() && self.page_count > 1 {
+            if pixels > 0 && self.scroll == self.max_scroll() && self.page < self.page_count {
+                self.turn(1);
+                return;
+            }
+            if pixels < 0 && self.scroll == 0 && self.page > 1 {
+                self.turn(-1);
+                self.scroll = u32::MAX;
+                return;
+            }
+        }
         self.scroll = (i64::from(self.scroll).saturating_add(pixels))
             .clamp(0, i64::from(self.max_scroll())) as u32;
     }
@@ -422,7 +453,7 @@ impl RichPane {
                 true,
             );
         }
-        if self.kind == Kind::Pdf {
+        if self.kind == Kind::Pdf || self.page_count > 1 {
             let pages = if self.page_count == 0 {
                 "…".into()
             } else {
@@ -475,7 +506,7 @@ impl RichPane {
             return;
         };
         if let Some(y) = link.anchor {
-            self.scroll = y.min(self.max_scroll());
+            self.jump_to(y);
         } else if !link.href.starts_with('#') {
             ctx.run(
                 "file.follow_preview_link",
@@ -485,7 +516,7 @@ impl RichPane {
     }
     fn turn(&mut self, delta: isize) {
         let pages = self.picture.as_ref().map_or(0, |picture| picture.pages);
-        if self.kind != Kind::Pdf || pages == 0 {
+        if pages == 0 {
             return;
         }
         let page = (self.page as isize + delta).clamp(1, pages as isize) as usize;
@@ -786,17 +817,20 @@ impl Pane for RichPane {
             Some((request, Ok(Ok(picture)))) => {
                 self.selected_link = None;
                 self.page_count = picture.pages;
-                if let Some(top) = self
+                let anchor = self
                     .fragment
                     .take()
-                    .and_then(|id| picture.anchors.get(&id).copied())
-                {
-                    self.scroll = top;
+                    .and_then(|id| picture.anchors.get(&id).copied());
+                if self.kind != Kind::Pdf {
+                    self.page = self.page.min(picture.pages.max(1));
                 }
                 self.picture = Some(picture);
                 self.rendered_request = Some(request);
                 self.snapshot = None;
                 self.scroll = self.scroll.min(self.max_scroll());
+                if let Some(top) = anchor {
+                    self.jump_to(top);
+                }
                 changed = true;
             }
             Some((_, Ok(Err(error)))) => {
@@ -826,7 +860,7 @@ impl Pane for RichPane {
             }
             hints.insert(0, ("e".into(), t!("Edit source")));
         }
-        if self.kind == Kind::Pdf {
+        if self.kind == Kind::Pdf || self.page_count > 1 {
             hints.insert(0, ("←/→".into(), t!("Change page")));
         }
         hints
@@ -845,7 +879,7 @@ impl Pane for RichPane {
                     .collect(),
             );
         }
-        if self.kind == Kind::Pdf {
+        if self.kind == Kind::Pdf || self.page_count > 1 {
             let pages = self.page_count;
             Some(format!(
                 "{} {}/{} · {}",
@@ -889,8 +923,7 @@ fn rasterize(
     cancel: &AtomicBool,
 ) -> Result<Picture, String> {
     let data = if kind == Kind::Markdown {
-        use crate::file_web::markdown::{render_markdown, ReferenceMap};
-        let html = render_markdown(&String::from_utf8_lossy(&data), &ReferenceMap::default())
+        let html = super::markdown::render(&String::from_utf8_lossy(&data))
             .map_err(|_| t!("Markdown exceeds the preview limit."))?;
         if html.len() as u64 > FILE_LIMIT {
             return Err(t!("Rich preview is limited to 16 MiB."));
@@ -1394,6 +1427,28 @@ mod tests {
         pane.rendered_request = Some((800, 480, 1));
         pane.scroll = 120;
         pane
+    }
+
+    #[test]
+    fn long_html_scroll_and_anchor_cross_page_boundaries() {
+        let mut pane = ready_page();
+        pane.page_count = 3;
+        pane.picture.as_mut().unwrap().pages = 3;
+        pane.jump_to(21_100);
+        assert_eq!((pane.page, pane.scroll), (3, 1100));
+        assert!(pane.picture.is_none());
+
+        pane.picture = ready_page().picture.take();
+        pane.picture.as_mut().unwrap().pages = 3;
+        pane.scroll = 0;
+        pane.scroll_by(-30);
+        assert_eq!(pane.page, 2);
+        assert!(pane.picture.is_none());
+        pane.picture = ready_page().picture.take();
+        pane.picture.as_mut().unwrap().pages = 3;
+        pane.scroll = pane.max_scroll();
+        pane.scroll_by(30);
+        assert_eq!((pane.page, pane.scroll), (3, 0));
     }
 
     #[test]

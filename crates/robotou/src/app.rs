@@ -1549,6 +1549,9 @@ impl App {
                 &mut ctx,
             );
         }
+        let mut db_panel = None;
+        let mut schemas = Vec::new();
+        let mut connected = Vec::new();
         let mut pane_requests = Vec::new();
         let mail_box = self.boxes.get(&Launcher::Mail);
         for (id, pane) in &mut self.panes {
@@ -1566,7 +1569,22 @@ impl App {
                 );
             }
             dirty |= pane.tick_ctx(&mut ctx);
+            if let Some(sql) = (pane.as_mut() as &mut dyn std::any::Any)
+                .downcast_mut::<crate::panes::sql::SqlPane>()
+            {
+                if *id == self.docks.db {
+                    db_panel = Some(sql);
+                } else {
+                    sql.collect_schemas(&mut schemas, &mut connected);
+                }
+            }
             pane_requests.push((*id, ctx.take_requests()));
+        }
+        if let Some(panel) = db_panel {
+            for (path, schema) in schemas {
+                panel.show_schema(path, schema);
+            }
+            dirty |= panel.clear_closed_schemas(&connected);
         }
         for (id, requests) in pane_requests {
             self.process_pane_requests(id, requests);
@@ -2687,8 +2705,12 @@ impl App {
             }
         }
         let args = resolved.as_slice();
-        // The same table again goes to its console.
-        if let [path, table] = args {
+        // Reopening the same file or table keeps the existing draft.
+        if let [path, ..] = args {
+            let table = args
+                .get(1)
+                .map(String::as_str)
+                .unwrap_or_else(|| robotou_core::i18n::tr("console"));
             let name = std::path::Path::new(path)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -2699,6 +2721,9 @@ impl App {
                     self.panes.get(id).is_some_and(|p| {
                         let state = p.save_state();
                         p.kind() == PaneKind::Sql
+                            && (p.as_ref() as &dyn std::any::Any)
+                                .downcast_ref::<crate::panes::sql::SqlPane>()
+                                .is_some_and(|pane| pane.is_open())
                             && state["console"] == console.as_str()
                             && state["path"] == path.as_str()
                     })
@@ -3456,7 +3481,14 @@ impl App {
             id if id.starts_with("git.") => self.run_git_command(id, args)?,
             id if id.starts_with("agent.") => self.run_agent_command(id, args)?,
             id if id.starts_with("browser.") => self.run_browser_command(id, args)?,
-            "sql.connect" | "sql.create" if self.remote_sql_open(id, &args) => {}
+            "sql.connect" | "sql.create" if self.remote.workspace.is_some() && !args.is_empty() => {
+                let target =
+                    crate::panes::sql::target::parse(&args.join(" "), true, id == "sql.create")?;
+                let args = vec![target.path];
+                if !self.remote_sql_open(id, &args) {
+                    self.run_sql_command(id, args)?;
+                }
+            }
             "sql.open_console" => self.open_sql_console(&args)?,
             id if id.starts_with("sql.") => self.run_sql_command(id, args)?,
             id if id.starts_with("plugin.") || id.starts_with("plugins.") => {
@@ -5321,34 +5353,7 @@ fn build_registry() -> CommandRegistry {
     r
 }
 
-/// Auto-open only a readable SQLite file, including one with a nonstandard extension.
-pub(crate) fn is_sqlite(path: &std::path::Path) -> bool {
-    use std::io::Read;
-    if !path.is_file() {
-        return false;
-    }
-    let mut head = [0u8; 100];
-    if std::fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut head))
-        .is_err()
-    {
-        return false;
-    }
-    let size = u16::from_be_bytes([head[16], head[17]]);
-    &head[..16] == b"SQLite format 3\0"
-        && (size == 1 || (size >= 512 && size.is_power_of_two()))
-        && matches!(head[18], 1 | 2)
-        && matches!(head[19], 1 | 2)
-        && head[21..24] == [64, 32, 32]
-}
-
-fn database_name(path: &std::path::Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        ["db", "sqlite", "sqlite3", "db3"]
-            .iter()
-            .any(|x| e.eq_ignore_ascii_case(x))
-    })
-}
+pub(crate) use robotou_files::{database_name, is_sqlite};
 
 /// Whether a change at `path` can change what the git panel shows: anything in the work tree,
 /// and in `.git` a commit or a checkout (`HEAD`, `refs`, `packed-refs`), not git's own index,

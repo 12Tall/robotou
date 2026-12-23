@@ -3,7 +3,6 @@
 use super::{hosts::ReadFile, FILE_LIMIT};
 use crate::file_web::{
     assets::{self, AssetKind, FrozenAssetSource, LocalAssetSource},
-    markdown::{render_markdown, ReferenceMap},
     wiring::asset_wiring::rewrite_preview_assets,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -136,8 +135,7 @@ impl crate::app::App {
             let bytes = read(limit)?;
             let text = String::from_utf8_lossy(&bytes);
             let html = if markdown {
-                render_markdown(&text, &ReferenceMap::default())
-                    .map_err(|_| io::ErrorKind::FileTooLarge)?
+                super::markdown::render(&text).map_err(|_| io::ErrorKind::FileTooLarge)?
             } else {
                 text.into_owned()
             };

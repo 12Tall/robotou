@@ -116,6 +116,9 @@ def pdfium(data, width, page):
 
 
 def qt_markup(source):
+    # Qt flattens MathML (e.g. x² becomes x2). Keep the escaped TeX source.
+    source = re.sub(r'<math alttext="([^"<>]*)"[^>]*>.*?</math>',
+                    lambda m: "<code>" + m[1] + "</code>", source, flags=re.S)
     # QTextDocument can hide every sibling after an unclosed HTML link tag.
     # Preserve text, comments, quoted attributes and already closed tags verbatim.
     if not re.search(r"<link\b", source, re.I):
@@ -152,7 +155,12 @@ def qt_markup(source):
     return output.getvalue()
 
 
-def rich_text(data, width):
+def page_height(width):
+    # Keep in sync with RichPane::jump_to. Leave room for layout rounding.
+    return min(10000, 15000000 // width)
+
+
+def rich_text(data, width, page=1):
     # A portable, static HTML subset. Never let the default loader open a URL or path.
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     from PyQt6.QtGui import QGuiApplication, QTextDocument, QImage, QPainter
@@ -176,14 +184,21 @@ def rich_text(data, width):
     doc.setHtml(qt_markup(data.decode("utf-8", "replace")))
     doc.setTextWidth(width)
     height = max(1, math.ceil(doc.size().height()))
-    if width * height > MAX_PIXELS:
-        raise ValueError("document is too tall")
+    stride = page_height(width)
+    pages = math.ceil(height / stride)
+    offset = (max(1, min(page, pages)) - 1) * stride
+    height = min(height - offset, stride)
     # QTextDocument gives link fragments in logical document coordinates.
+    duplicates = {}
     block = doc.begin()
     while block.isValid() and (len(links) < 256 or len(anchors) < 256):
         box = doc.documentLayout().blockBoundingRect(block)
         if block.blockFormat().headingLevel():
             slug = re.sub(r"\s+", "-", re.sub(r"[^\w\s-]", "", block.text().strip().lower()))
+            count = duplicates.get(slug, 0)
+            duplicates[slug] = count + 1
+            if count:
+                slug += "-" + str(count)
             if len(anchors) < 256 and len(slug.encode()) <= 384:
                 anchors.setdefault(slug, max(0, int(box.y())))
         it = block.begin()
@@ -205,8 +220,11 @@ def rich_text(data, width):
                     if hi <= lo:
                         continue
                     x1, x2 = line.cursorToX(lo)[0], line.cursorToX(hi)[0]
+                    y = int(box.y() + line.y()) - offset
+                    if y < 0 or y >= height:
+                        continue
                     links.append(dict(href=href, x=max(0,int(box.x()+min(x1,x2))),
-                                      y=max(0,int(box.y()+line.y())), w=math.ceil(abs(x2-x1)), h=math.ceil(line.height())))
+                                      y=y, w=math.ceil(abs(x2-x1)), h=math.ceil(line.height())))
                     if len(links) >= 256:
                         break
             it += 1
@@ -217,11 +235,12 @@ def rich_text(data, width):
     picture = QImage(width, height, QImage.Format.Format_RGBA8888)
     picture.fill(0xffffffff)
     painter = QPainter(picture)
+    painter.translate(0, -offset)
     doc.drawContents(painter)
     painter.end()
     bits = picture.constBits()
     bits.setsize(picture.sizeInBytes())
-    emit(width, height, 0, memoryview(bits))
+    emit(width, height, pages if pages > 1 else 0, memoryview(bits))
 
 
 def simple_html(data):
@@ -235,15 +254,15 @@ def simple_html(data):
         data, re.IGNORECASE)
 
 
-def html(data, width, viewport_height):
+def html(data, width, viewport_height, page=1):
     mode = os.environ.get("ROBOTOU_HTML_RENDERER", "auto").lower()
     if mode == "qt":
-        return rich_text(data, width)
+        return rich_text(data, width, page)
     if sys.platform != "linux" or not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-        return rich_text(data, width)
+        return rich_text(data, width, page)
     if mode == "auto" and simple_html(data):
         try:
-            return rich_text(data, width)
+            return rich_text(data, width, page)
         except ImportError:
             pass
     try:
@@ -253,7 +272,7 @@ def html(data, width, viewport_height):
         gi.require_version("WebKit2", "4.1")
         from gi.repository import GLib, Gtk, WebKit2
     except (ImportError, ValueError):
-        return rich_text(data, width)
+        return rich_text(data, width, page)
 
     context = WebKit2.WebContext.new_ephemeral()
     context.set_cache_model(WebKit2.CacheModel.DOCUMENT_VIEWER)
@@ -282,7 +301,7 @@ def html(data, width, viewport_height):
 
     view.connect("decide-policy", policy)
     window = Gtk.OffscreenWindow()
-    window.set_default_size(min(4096, max(64, width)), min(4096, max(64, viewport_height)))
+    window.set_default_size(min(4096, max(64, width)), min(4096, page_height(width), max(64, viewport_height)))
     window.add(view)
     window.show_all()
     loop = GLib.MainLoop()
@@ -297,22 +316,30 @@ def html(data, width, viewport_height):
 
     def measured(web, result, _):
         try:
-            rects, positions = json.loads(web.evaluate_javascript_finish(result).to_string())
+            rects, positions, state["pages"] = json.loads(web.evaluate_javascript_finish(result).to_string())
             anchors.update((name, y) for name, y in positions if len(name.encode()) <= 384)
             links.extend(r for r in rects if len(r["href"].encode()) <= 384)
-        except Exception:
-            pass
+        except Exception as exc:
+            state["error"] = exc
+            loop.quit()
+            return
         finally:
             settings.set_enable_javascript(False)
-            web.get_snapshot(WebKit2.SnapshotRegion.FULL_DOCUMENT,
-                             WebKit2.SnapshotOptions.NONE,
-                             None, snap_done)
+        web.get_snapshot(WebKit2.SnapshotRegion.FULL_DOCUMENT,
+                         WebKit2.SnapshotOptions.NONE,
+                         None, snap_done)
 
     def loaded(web, event):
         if event == WebKit2.LoadEvent.FINISHED:
-            # Fixed read-only query. Page scripts remain disabled.
+            # Only the isolated measurement world runs this fixed script. Keep
+            # anchors in document coordinates and link hit boxes page-local.
             script = """(() => {
               const rows = [];
+              const stride = STRIDE;
+              const total = document.documentElement.scrollHeight;
+              const pages = Math.max(1, Math.ceil(total / stride));
+              const offset = (Math.min(PAGE_NUMBER, pages) - 1) * stride;
+              const duplicates = new Map();
               const headings = new Map();
               for (const node of document.querySelectorAll('[id],a[name]')) {
                 const id = node.id || node.getAttribute('name');
@@ -321,14 +348,18 @@ def html(data, width, viewport_height):
               }
               for (const node of document.querySelectorAll('h1,h2,h3,h4,h5,h6')) {
                 const slug = node.textContent.trim().toLowerCase().replace(/[^\\p{L}\\p{N}_\\s-]/gu,'').replace(/\\s+/g,'-');
-                if (!headings.has(slug)) headings.set(slug, node);
+                const count = duplicates.get(slug) || 0;
+                duplicates.set(slug, count + 1);
+                const id = count ? slug + '-' + count : slug;
+                if (!headings.has(id)) headings.set(id, node);
+                if (headings.size >= 256) break;
               }
               const positions = [];
               for (const [name, node] of headings) {
                 if (name.length <= 384) positions.push([name, Math.max(0, Math.floor(node.getBoundingClientRect().top))]);
                 if (positions.length >= 256) break;
               }
-              for (const a of document.querySelectorAll('a[href]')) {
+              outer: for (const a of document.querySelectorAll('a[href]')) {
                 const href = a.getAttribute('href');
                 if (!href || href.length > 384) continue;
                 let dest = null;
@@ -338,20 +369,32 @@ def html(data, width, viewport_height):
                   dest = document.getElementById(id) || headings.get(id);
                 }
                 for (const r of a.getClientRects()) {
-                  rows.push({href, x: Math.max(0,Math.floor(r.x)), y: Math.max(0,Math.floor(r.y)),
+                  if (r.y < offset || r.y >= offset + stride) continue;
+                  rows.push({href, x: Math.max(0,Math.floor(r.x)), y: Math.max(0,Math.floor(r.y - offset)),
                       w: Math.ceil(r.width), h: Math.ceil(r.height),
                       anchor: dest ? Math.max(0,Math.floor(dest.getBoundingClientRect().top)) : null});
-                  if (rows.length >= 256) return JSON.stringify([rows, positions]);
+                  if (rows.length >= 256) break outer;
                 }
               }
-              return JSON.stringify([rows, positions]);
+              if (pages > 1 || document.documentElement.scrollWidth > innerWidth) {
+                const clip = document.createElement("div");
+                clip.style.cssText = "margin:0!important;padding:0!important;border:0!important;display:block!important;overflow:hidden!important;position:relative!important;height:" +
+                    Math.min(total-offset, stride) + "px!important";
+                const body = document.body;
+                document.documentElement.appendChild(clip);
+                clip.appendChild(body);
+                clip.scrollTop = offset;
+              }
+              return JSON.stringify([rows, positions, pages > 1 ? pages : 0]);
             })()"""
+            script = script.replace("STRIDE", str(page_height(width))).replace("PAGE_NUMBER", str(max(1, page)))
             settings.set_enable_javascript(True)
             web.evaluate_javascript(script, -1, "robotou-measure", None, None, measured, None)
 
     view.connect("load-changed", loaded)
     prefix = ('<!doctype html><meta charset="utf-8">'
-              '<meta http-equiv="Content-Security-Policy" content="' + POLICY + '">')
+              '<meta http-equiv="Content-Security-Policy" content="' + POLICY + '">'
+              '<style>:where(img){max-width:100%;height:auto} :where(pre){white-space:pre-wrap;overflow-wrap:anywhere}</style>')
     view.load_html(prefix + data.decode("utf-8", "replace").replace("\0", ""), None)
     GLib.timeout_add_seconds(20, lambda: (state.__setitem__("error", TimeoutError()), loop.quit(), False)[2])
     loop.run()
@@ -364,7 +407,7 @@ def html(data, width, viewport_height):
     surface.flush()
     source = memoryview(surface.get_data())
     channels = (2, 1, 0, 3) if sys.byteorder == "little" else (1, 2, 3, 0)
-    header(w, h, 0)
+    header(w, h, state.get("pages", 0))
     rgba = bytearray(w * 4)
     for y in range(h):
         row = bytes(source[y * stride:y * stride + w * 4])
@@ -384,7 +427,7 @@ def main():
     if kind == "pdf":
         pdf(data, width, page)
     elif kind == "html":
-        html(data, width, height)
+        html(data, width, height, page)
     else:
         raise ValueError("invalid kind")
 

@@ -16,6 +16,9 @@ name = "robotou"
 path = "src/main.rs"
 
 [dependencies]
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
+latex2mathml = "0.2.3"
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 robotou-web-images = { path = "../robotou-web-images" }
 crossterm = { version = "0.29", default-features = false, features = ["serde"] }
 rand_core = { version = "0.6", features = ["getrandom"] }

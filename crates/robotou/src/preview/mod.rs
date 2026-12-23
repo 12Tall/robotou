@@ -4,6 +4,7 @@ mod hosts;
 pub(crate) mod inline;
 mod kinds;
 mod linked;
+mod markdown;
 mod outside;
 mod pane;
 mod rich;

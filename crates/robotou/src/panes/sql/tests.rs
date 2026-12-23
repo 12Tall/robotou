@@ -2231,3 +2231,73 @@ fn a_sort_refused_during_a_delete_keeps_the_cell_text_being_typed() {
     assert!(error.contains("database is being deleted"), "{error}");
     assert_eq!(kept, Some(typed));
 }
+
+#[test]
+fn sqlite_connection_strings_open_existing_files_and_enforce_read_only() {
+    let dir = Fixture::new();
+    let path = dir.0.join("目录 test.sqlite");
+    Database::create(&path).unwrap();
+    for input in [
+        "sqlite://目录%20test.sqlite?mode=ro".to_string(),
+        format!("{}?mode=ro", url::Url::from_file_path(&path).unwrap()),
+        "Data Source=目录 test.sqlite;Mode=ReadOnly;".to_string(),
+    ] {
+        let mut pane = SqlPane::blank_console();
+        pane.workspace_root = dir.0.clone();
+        pane.command("sql.connect", &[input]).unwrap();
+        wait(&mut pane);
+        assert!(pane.is_open(), "{}", pane.message);
+        assert_eq!(pane.conns[pane.active].path.as_ref(), Some(&path));
+        assert!(pane.command("sql.writable", &[]).is_err());
+        assert!(!pane.confirm_write);
+        close(&mut pane);
+    }
+}
+
+#[test]
+fn sqlite_connection_strings_keep_paths_literal_and_reject_other_options() {
+    for path in ["temp%20db.sqlite", "a b.db", "./file:literal.db"] {
+        assert_eq!(target::parse(path, false, false).unwrap().path, path);
+    }
+    for input in [
+        "file://host/db",
+        "sqlite://",
+        "sqlite://bad%2",
+        "file:a%00.db",
+        "file:a.db?mode=rwc",
+        "Data Source=a;Password=secret",
+        "mysql://user:secret@host/db",
+    ] {
+        let error = target::parse(input, false, false)
+            .err()
+            .expect("refuse")
+            .to_string();
+        assert!(!error.contains("secret"));
+    }
+    assert!(target::parse("sqlite://new.db", false, true).is_err());
+}
+
+#[test]
+fn sqlite_wizard_saves_decoded_file_and_retains_failed_input() {
+    let dir = Fixture::new();
+    Database::create(&dir.path()).unwrap();
+    let mut pane = SqlPane::console_with_wizard();
+    pane.workspace_root = dir.0.clone();
+    let file = dir.0.join("connections.toml");
+    pane.connections_file = Some(file.clone());
+    pane.wizard.as_mut().unwrap().path = "file:db.sqlite?mode=rwc".into();
+    assert!(pane.submit_wizard().is_err());
+    assert_eq!(
+        pane.wizard.as_ref().unwrap().path,
+        "file:db.sqlite?mode=rwc"
+    );
+    assert!(!file.exists());
+    pane.wizard.as_mut().unwrap().path = "sqlite://db.sqlite?mode=ro".into();
+    pane.submit_wizard().unwrap();
+    wait(&mut pane);
+    assert!(pane.is_open());
+    let saved = std::fs::read_to_string(file).unwrap();
+    assert!(saved.contains("db.sqlite") && !saved.contains("mode=ro"));
+    assert!(pane.command("sql.writable", &[]).is_err());
+    close(&mut pane);
+}

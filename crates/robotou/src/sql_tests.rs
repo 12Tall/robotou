@@ -466,15 +466,31 @@ fn a_sqlite_file_opened_from_the_files_tree_opens_a_console() {
     let dir = crate::test_temp::dir("sql-open");
     let path = dir.join("shop.db");
     robotou_sql::Database::create(&path).unwrap();
+    let db = robotou_sql::Database::open(&path, robotou_sql::OpenMode::ReadWrite).unwrap();
+    db.execute(
+        "CREATE TABLE inventory(id INTEGER)",
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+    .unwrap();
+    drop(db);
     // A `.db` that is not SQLite stays a file for the editor.
     let notes = dir.join("notes.db");
     std::fs::write(&notes, "just text\n").unwrap();
 
     let mut app = App::new_default();
-    app.open_file(path);
+    app.open_file(path.clone());
     tick_until(&mut app, "never connected", |app| {
         sql_status(app).starts_with("Connected")
     });
+    tick_until(&mut app, "table missing from DB panel", |app| {
+        crate::tests::screen(app).contains("inventory")
+    });
+    let id = app.focused_id();
+    app.handle_paste("SELECT 42");
+    app.open_file(path);
+    assert_eq!(app.focused_id(), id);
+    assert_eq!(app.panes[&id].save_state()["draft"], "SELECT 42");
+    assert!(app.panes[&app.docks.db].sql_snapshot().is_none());
     app.open_file(notes.clone());
     assert!(app
         .panes

@@ -4724,3 +4724,7 @@
 "Open" = "打开"
 "Link outside the workspace or unavailable" = "链接位于工作区外或不可用"
 "Select / open link" = "选择或打开链接"
+"SQLite file or connection string · sqlite://data.db" = "SQLite 文件或连接字符串 · sqlite://data.db"
+"Use a SQLite path, sqlite://path, file:path or Data Source=path. Only read-only options are supported." = "请使用 SQLite 文件路径、sqlite://路径、file:路径 或 Data Source=路径。仅支持只读模式选项。"
+"Use a workspace file path for a remote SQLite connection." = "远程 SQLite 连接请使用工作区文件路径。"
+"This connection string requires read-only mode." = "该连接字符串指定了只读模式。"

@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.10.0-linux.5"
+version = "0.10.0-linux.6"
 edition = "2021"
 
 [workspace.dependencies]

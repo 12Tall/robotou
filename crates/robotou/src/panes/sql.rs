@@ -3,6 +3,7 @@
 mod draw;
 mod log;
 mod params;
+pub(crate) mod target;
 #[cfg(test)]
 mod tests;
 mod tree;
@@ -177,11 +178,14 @@ struct Conn {
     /// it opened (it follows the opening).
     schema: Schema,
     schema_read: bool,
+    mirrored: bool,
+    schema_changed: bool,
     /// From its saved entry in `connections.toml`, if it has one: name, colour, and whether
     /// writable mode is refused.
     label: Option<String>,
     color: Option<String>,
     locked: bool,
+    uri_read_only: bool,
     /// The database file's size and modification time when last seen, so a write is noticed
     /// and reported as a save (a remote workspace's copy then goes to the host).
     stamp: Option<(u64, std::time::SystemTime)>,
@@ -472,6 +476,72 @@ impl SqlPane {
         pane
     }
 
+    pub(crate) fn collect_schemas<'a>(
+        &'a mut self,
+        updates: &mut Vec<(PathBuf, Schema)>,
+        open: &mut Vec<&'a std::path::Path>,
+    ) {
+        for conn in &mut self.conns {
+            let Some(path) = conn
+                .path
+                .as_deref()
+                .filter(|_| conn.connected || conn.opening)
+            else {
+                continue;
+            };
+            open.push(path);
+            if std::mem::take(&mut conn.schema_changed) && conn.connected {
+                updates.push((path.to_owned(), conn.schema.clone()));
+            }
+        }
+    }
+
+    pub(crate) fn clear_closed_schemas(&mut self, open: &[&std::path::Path]) -> bool {
+        let mut changed = false;
+        for conn in &mut self.conns {
+            if conn.mirrored && !conn.path.as_deref().is_some_and(|p| open.contains(&p)) {
+                conn.schema = Schema::default();
+                conn.mirrored = false;
+                conn.schema_read = false;
+                changed = true;
+            }
+        }
+        if changed {
+            self.tree_content.changed();
+        }
+        changed
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        let conn = &self.conns[self.active];
+        conn.connected || conn.opening
+    }
+
+    // The console owns the worker. The panel only needs a snapshot until the
+    // user asks it to refresh independently.
+    pub(crate) fn show_schema(&mut self, path: PathBuf, schema: Schema) {
+        let i = self
+            .conns
+            .iter()
+            .position(|c| c.path.as_ref() == Some(&path))
+            .or_else(|| self.conns.iter().position(|c| c.path.is_none()))
+            .unwrap_or_else(|| {
+                self.conns.push(Conn::default());
+                self.conns.len() - 1
+            });
+        let conn = &mut self.conns[i];
+        if conn.worker.is_some() {
+            return;
+        }
+        conn.path = Some(path);
+        conn.mirrored = true;
+        conn.schema_read = true;
+        conn.schema = schema;
+        self.tree.set_conn(conn, true);
+        self.apply_saved();
+        self.tree_content.changed();
+    }
+
     /// A console on the database `path`, read only, named `<database>: <table>` (or
     /// `<database>: console`). With a table, its rows are loaded at once.
     pub fn console(path: PathBuf, table: Option<&str>) -> Self {
@@ -603,8 +673,10 @@ impl SqlPane {
 
     /// Enter in the form: checks it, saves the entry and opens the database.
     fn submit_wizard(&mut self) -> Result<()> {
-        let form = self.wizard.clone().context(t!("no form"))?;
-        let typed = form.path.trim();
+        let mut form = self.wizard.clone().context(t!("no form"))?;
+        let target = target::parse(form.path.trim(), self.remote, form.create)?;
+        form.read_only |= target.read_only;
+        let typed = target.path.as_str();
         if typed.is_empty() {
             bail!(t!("enter the database file"));
         }
@@ -1758,6 +1830,7 @@ impl SqlPane {
         };
         self.conns[self.active].worker = Some(worker);
         self.conns[self.active].schema_read = false;
+        self.conns[self.active].mirrored = false;
         self.end_batch();
         self.running = None;
         self.conns[self.active].path = Some(path);
@@ -2139,6 +2212,7 @@ impl SqlPane {
         }
         match id {
             "sql.connect" | "sql.create" => {
+                let mut locked = false;
                 let path = if args.is_empty() && id == "sql.connect" {
                     self.conns[self.active]
                         .path
@@ -2148,12 +2222,20 @@ impl SqlPane {
                     if args.is_empty() {
                         bail!(t!("usage: sql create <new-path>"));
                     }
-                    PathBuf::from(args.join(" "))
+                    let target = target::parse(&args.join(" "), self.remote, id == "sql.create")?;
+                    locked = target.read_only;
+                    PathBuf::from(target.path)
                 };
                 if args.is_empty() {
                     self.connect(path, OpenMode::ReadOnly, false)
                 } else {
-                    self.open_database(path, id == "sql.create")
+                    self.open_database(path, id == "sql.create")?;
+                    if locked && self.conns[self.active].mode == OpenMode::ReadWrite {
+                        let path = self.conns[self.active].path.clone().expect("open");
+                        self.connect(path, OpenMode::ReadOnly, false)?;
+                    }
+                    self.conns[self.active].uri_read_only = locked;
+                    Ok(())
                 }
             }
             "sql.use" => self.use_command(&args.join(" ")),
@@ -2213,6 +2295,9 @@ impl SqlPane {
                 }
                 if !self.conns[self.active].connected {
                     bail!(t!("connect a database first"));
+                }
+                if self.conns[self.active].uri_read_only {
+                    bail!(t!("This connection string requires read-only mode."));
                 }
                 if self.conns[self.active].locked {
                     bail!(t!("saved as read only in connections.toml (sql edit)"));
@@ -3419,6 +3504,7 @@ impl Pane for SqlPane {
                     }
                     Event::Schema(Ok(result)) => {
                         conn.schema = Schema::from_result(&result);
+                        conn.schema_changed = true;
                         conn.schema_read = true;
                     }
                     Event::Schema(Err(_)) => conn.schema_read = true,
@@ -3492,6 +3578,7 @@ impl Pane for SqlPane {
                 Event::Schema(Ok(result)) => {
                     let schema = Schema::from_result(&result);
                     *self.schema.borrow_mut() = schema.clone();
+                    self.conns[self.active].schema_changed = true;
                     self.conns[self.active].schema = schema;
                     self.conns[self.active].schema_read = true;
                 }
