@@ -199,7 +199,7 @@ This can require another SSH read. Split panes that remain visible keep their im
 Markdown supports tables, tasks, strikethrough, footnotes, definition lists and GitHub alerts.
 Label fenced code with its language for syntax highlighting.
 Write inline math as `$x^2$` and display math as `$$\frac{a}{b}$$`.
-The Linux WebKit renderer displays MathML. The Qt fallback shows formula source.
+The desktop WebView renders mathematical notation with MathML.
 A fenced `mermaid` block draws a diagram locally. Unsupported diagrams remain readable as code.
 Each document can render up to 12 diagrams.
 Each diagram is limited to 8 KiB, 160 lines, 160 nodes and 320 edges.
@@ -220,38 +220,21 @@ Returning to the original size during that interval reuses the retained page.
 When you switch tabs or workspaces, pending renders stop. Hidden pages above 4 MiB release their pixels immediately.
 Smaller pages remain cached for up to 15 seconds. A returning tab renders the same snapshot at the saved page and scroll position.
 
-The renderer runs only when requested. Linux uses system Python 3 with GTK 3, PyGObject,
-GI Cairo and WebKitGTK 4.1 for HTML, and Poppler tools for PDF.
-The portable renderer uses the Qt rich text subset and PDFium. It works without a running browser.
+Desktop builds use Wry. Document previews and the memo editor no longer need Python or Qt.
+The screen capture tool has its own dependencies. SSH servers and static Linux terminal builds need no GUI libraries.
 
-`ROBOTOU_HTML_RENDERER` controls HTML only. Set it before launching the desktop app.
+| Platform | HTML, Markdown, mail and memos | PDF |
+|---|---|---|
+| Linux desktop | GTK 3 and WebKitGTK 4.1 runtime libraries are required at startup | `/usr/bin/pdfinfo` and `/usr/bin/pdftoppm` from Poppler |
+| Windows x64 | Microsoft Edge WebView2 Runtime | Bundled Rust renderer |
+| macOS | System WKWebView | Bundled Rust renderer |
 
-| Value | Behavior |
-|---|---|
-| `auto` (default) | Prefer Qt for simple unstyled markup up to 1 MiB when installed. Use WebKitGTK for complex layouts on Linux when available. |
-| `qt` | Require PyQt6 for static rich text. Some CSS, images and complex layouts are omitted. |
-| `webkit` | Prefer WebKitGTK even for simple markup on Linux. Use Qt if the WebKitGTK bindings or graphical environment are unavailable. |
+To build the desktop on Debian or Ubuntu, install `libgtk-3-dev` and `libwebkit2gtk-4.1-dev`.
+For a terminal-only build, use `cargo build --locked -p robotou --no-default-features --features mail`.
 
-The selected Python interpreter must provide the modules. The application does not install packages or switch environments automatically.
-WebKitGTK renders a single snapshot with hardware acceleration disabled.
-Install into a separate environment and set the interpreter to its absolute path, for example on Unix
-
-```sh
-python3 -m venv "$HOME/.venvs/robotou-preview"
-"$HOME/.venvs/robotou-preview/bin/python" -m pip install PyQt6 pypdfium2
-export ROBOTOU_PREVIEW_PYTHON="$HOME/.venvs/robotou-preview/bin/python"
-```
-
-On Windows PowerShell use
-
-```powershell
-py -3 -m venv "$HOME\robotou-preview"
-$env:ROBOTOU_PREVIEW_PYTHON = "$HOME\robotou-preview\Scripts\python.exe"
-& $env:ROBOTOU_PREVIEW_PYTHON -m pip install PyQt6 pypdfium2
-```
-
-Scripts and network resources are disabled. Qt supports a subset of CSS and image formats.
-Linux prefers Poppler when available.
+The renderer uses a private process for each page. Markdown, memo previews and mail keep page scripts disabled.
+HTML file previews allow scripts by default. Press **j** to toggle scripts for that document.
+The editor displays a snapshot with clickable document links. Use a browser for interactive page controls.
 
 ## Navigation
 
@@ -1364,7 +1347,17 @@ On the desktop, preview and source share the same tab. Press **e** in Markdown o
 edit the source. Reopen the preview to render the current draft. An unsaved buffer stays intact.
 Click a relative file link, or select it with Tab or Shift+Tab and press Enter.
 Images and local styles resolve relative to the document. A leading slash can address the workspace root.
-Local absolute paths and file URLs must stay inside the workspace. Scripts remain blocked.
+Local absolute paths and file URLs must stay inside the workspace.
+SSH preview assets must stay in the document's directory or its subdirectories.
+
+Desktop WebViews run scripts by default when previewing local and SSH HTML files.
+Press **j** or click **Disable scripts** or **Run scripts** to change this for the current tab.
+Robotou supplies explicitly linked assets, including local `.js` and `.mjs` files.
+Page scripts cannot fetch network resources or read files directly.
+Each render uses a temporary context and captures the [result](architecture/desktop-workspace-ux-preview.png).
+Open the original in a browser to interact with page controls.
+Markdown, memos and mail keep page scripts disabled.
+
 Press **i** in desktop HTML preview to request public HTTPS images in `img src` tags.
 This sends a request to each image host. No redirects are followed. Plain HTTP and private addresses are blocked.
 
@@ -3724,7 +3717,7 @@ Click a message or press Enter to open it and mark it read.
 Use the arrow keys to change selection without opening a message. Click a checkbox to mark a row.
 
 In the Linux desktop reader, opening an HTML message renders a static view of the body.
-WebKitGTK can show tables and embedded CID images. Mail can also load public HTTPS images.
+The desktop WebView can show tables and embedded CID images. Mail can also load public HTTPS images.
 Loading a remote image can tell the sender you opened the message.
 To disable this, set `remote_images = false` under `[mail]` and restart.
 Use **h**, the button above the body, or the context menu to switch between HTML
@@ -3938,8 +3931,12 @@ Cancel a filter or deletion with **Esc**.
 At 72 columns or wider, selecting a row shows a [local preview](architecture/desktop-memo-list.png).
 Press **Space** to expand it or [preview in a narrow window](architecture/desktop-memo-compact.png).
 Use **PgUp** and **PgDn** or scroll over the preview. **Esc** returns to the list before clearing the filter.
-The preview renders basic Markdown and shows formula source. Open the editor for typeset math or text
-beyond the first 8,192 characters.
+Desktop memos use the same styles and renderer as Markdown files, including tables, highlighted code,
+Mermaid diagrams and math. Scrolling past a page boundary loads the next part of the memo.
+Click a link or use **Tab** and **Enter** to follow it. Anchors jump inside the memo.
+Relative images and links use the active local workspace root. File links open in the editor.
+Memo previews never fetch network images or read SSH workspace files. Embedded images work offline.
+Without a desktop renderer, the full memo remains scrollable as basic Markdown with formula source.
 
 Choose **Actions → Add memo ID to Agent draft** to append a summary request to the [active Agent draft](architecture/desktop-memo-agent.png).
 The request contains the memo ID and leaves the title and body out. Review the entire draft before pressing
@@ -3956,13 +3953,9 @@ The table stores the title, Markdown body (up to 1 MiB), modification time and r
 It is a local SQLite database, outside the mail vault. Protect it with your usual profile backups.
 A stale save leaves your draft open. Copy your edits before reopening the newer version.
 
-On Linux, the visual editor uses Python 3, GTK 3, PyGObject and WebKitGTK 4.1.
-Tiptap and KaTeX are bundled for offline use. If the GTK dependencies are missing,
-Robotou tries PyQt6. Set `ROBOTOU_MEMO_RENDERER=qt` to select it directly.
-The Qt editor supports basic Markdown and displays formulas as source. Use **Ctrl+M**
-to edit source directly when preserving specialized Markdown formatting matters.
-Set `ROBOTOU_MEMO_PYTHON` to the absolute path of a Python interpreter to override
-`ROBOTOU_PREVIEW_PYTHON` or the system default.
+The visual editor uses the system WebView with bundled Tiptap and KaTeX.
+Keep the workspace open while saving. The workspace holds the database connection and checks the memo revision.
+Use **Ctrl+M** for Markdown source when preserving specialized formatting matters.
 The terminal editor uses Markdown source with a title on the first line.
 Press **F9** to toggle formatting, **Ctrl+S** to save or **Esc** to cancel.
 KaTeX supports mathematical expressions. Full LaTeX documents and custom packages are outside this editor's scope.

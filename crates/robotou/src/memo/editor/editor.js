@@ -35,7 +35,7 @@ const TOOLS = [
   { id: 'source', glyph: 'MD', zh: '切换源码 Ctrl+M', en: 'Toggle source Ctrl+M' },
 ];
 const CSS = `
-:root{color-scheme:dark;--bg:#101822;--panel:#192431;--line:#2a394a;--text:#d9e4ec;--dim:#8296a8;--accent:#7de2ca;--bad:#ff9a8f}
+:root{color-scheme:dark;--bg:#10161f;--panel:#1b2736;--line:#2a394a;--text:#dbe6f3;--dim:#a5b8ce;--accent:#7de2ca;--bad:#ff9a8f}
 *{box-sizing:border-box}[hidden]{display:none!important}html,body{height:100%;margin:0}
 body{display:flex;flex-direction:column;background:var(--bg);color:var(--text);font:14px/1.7 'JetBrains Mono','Noto Sans Mono CJK SC',ui-monospace,monospace}
 button,input,textarea{font:inherit;color:inherit}
@@ -43,7 +43,7 @@ button{border:1px solid transparent;border-radius:4px;background:none;padding:2p
 button:hover:not(:disabled){color:var(--text);background:#223142}button:disabled{opacity:.35;cursor:default}
 button:focus-visible{outline:1px solid var(--accent)}button[aria-pressed=true]{color:var(--accent);border-color:#3b6d68;background:#1d3339}
 header{display:flex;gap:12px;align-items:center;padding:12px 18px 8px}header::before{content:'▍';color:var(--accent)}
-#title{flex:1;min-width:0;border:0;outline:0;background:none;font-size:18px;font-weight:700}::placeholder{color:#5b6e80;opacity:1}
+#title{flex:1;min-width:0;border:0;outline:0;background:none;font-size:18px;font-weight:700}::placeholder{color:#95a9c1;opacity:1}
 #save,.apply{color:var(--bg)!important;background:var(--accent)!important;font-weight:700;padding:3px 14px}
 nav{display:flex;flex-wrap:wrap;gap:2px;align-items:center;padding:5px 14px;background:var(--panel);border-block:1px solid var(--line)}
 nav i{width:1px;height:16px;margin:0 6px;background:var(--line)}#bold{font-weight:800}#italic{font-style:italic}#source{margin-left:auto}
@@ -52,16 +52,11 @@ nav i{width:1px;height:16px;margin:0 6px;background:var(--line)}#bold{font-weigh
 .formula textarea:focus{border-color:var(--accent)}.formula div{display:flex;gap:4px;align-items:start}
 .formula output{grid-column:1/-1;min-height:28px;max-height:140px;overflow:auto;white-space:normal}.formula output.bad{color:var(--bad);font-size:12px}
 main{flex:1;min-height:0;display:flex}.stage{flex:1;min-width:0;overflow:auto}
-.tiptap{min-height:100%;max-width:860px;margin:auto;padding:20px 28px 48px;outline:0;caret-color:var(--accent);overflow-wrap:anywhere}
-.stage.empty .tiptap::before{content:attr(data-placeholder);float:left;height:0;color:#5b6e80;pointer-events:none}
-.tiptap>*{margin:0 0 .75em}.tiptap h1,.tiptap h2,.tiptap h3,.tiptap h4{line-height:1.35;margin:1.1em 0 .5em;color:#f1f7fa}.tiptap>:first-child{margin-top:0}
-.tiptap h1{font-size:1.6em}.tiptap h2{font-size:1.35em}.tiptap h3{font-size:1.15em;color:var(--accent)}
-.tiptap ul,.tiptap ol{padding-left:1.8em}.tiptap li p{margin:.15em 0}.tiptap li::marker{color:var(--accent)}
-.tiptap code{background:#223142;color:var(--accent);padding:1px 5px;border-radius:3px}
-.tiptap pre{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:12px 14px;overflow:auto}.tiptap pre code{background:none;color:var(--text);padding:0}
-.tiptap blockquote{border-left:2px solid var(--accent);padding-left:14px;color:var(--dim)}.tiptap hr{border:0;border-top:1px solid var(--line);margin:1.4em 0}
-.lnk{color:var(--accent);text-decoration:underline dotted}::selection{background:#31596199}
-.tiptap-mathematics-render{cursor:pointer;border-radius:4px;padding:0 3px;white-space:normal}.tiptap-mathematics-render:hover,.ProseMirror-selectednode{background:#223b43}
+.tiptap{min-height:100%;outline:0;caret-color:#86caff;box-sizing:content-box}
+.stage.empty .tiptap::before{content:attr(data-placeholder);float:left;height:0;color:#95a9c1;pointer-events:none}
+.tiptap li p{margin:.15em 0}
+.lnk{color:#86caff;text-decoration:underline}::selection{background:#77aeff66}
+.tiptap-mathematics-render{cursor:pointer;border-radius:4px;padding:0 3px;white-space:normal}.tiptap-mathematics-render:hover,.ProseMirror-selectednode{background:#31516c}
 .tiptap [data-type=block-math]{text-align:center;padding:10px;overflow-x:auto}math{font-family:'STIX Two Math','Latin Modern Math','Noto Sans Math',math;font-size:1.15em}annotation{display:none}
 #raw{flex:1;border:0;outline:0;resize:none;background:var(--bg);padding:20px 28px;tab-size:4;caret-color:var(--accent)}
 footer{display:flex;gap:16px;padding:5px 18px;background:var(--panel);border-top:1px solid var(--line);color:var(--dim);font-size:12px}
@@ -251,7 +246,10 @@ function save() {
   if (!editor || !applyFormula()) return;
   if (pending) { again = true; return; }
   note(); pending = snapshot(); refresh();
-  try { window.webkit.messageHandlers.save.postMessage(JSON.stringify(pending)); } catch (e) { window.savedMemo(false, String(e?.message || e)); }
+  try {
+    const message = JSON.stringify(pending);
+    window.ipc.postMessage(message);
+  } catch (e) { window.savedMemo(false, String(e?.message || e)); }
 }
 window.savedMemo = (ok, message) => {
   if (!pending) return;
@@ -263,6 +261,9 @@ window.savedMemo = (ok, message) => {
   if (retry && window.memoDirty) save();
 };
 window.startMemo = data => {
+  // Use the file preview stylesheet for the writing surface. Keep the toolbar and source view independent.
+  const sheet = data.markdownCss.replace(/^body /m, '.stage ').replace(/^article /m, '.tiptap ');
+  document.head.append(el('style', { textContent: sheet }));
   zh = !!data?.zh; T = zh ? TEXT.zh : TEXT.en; document.documentElement.lang = zh ? 'zh-CN' : 'en';
   title.placeholder = T.title; title.setAttribute('aria-label', T.title); area.setAttribute('aria-label', T.source); field.placeholder = T.field;
   saveButton.textContent = T.save; applyButton.textContent = T.apply; cancelButton.textContent = T.cancel; removeButton.textContent = T.remove; keys.textContent = T.keys;
@@ -295,10 +296,29 @@ field.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey &&
 for (const type of ['dragover', 'drop']) window.addEventListener(type, e => { if (e.dataTransfer?.types.includes('Files')) { e.preventDefault(); e.stopPropagation(); } }, true);
 window.addEventListener('keydown', e => {
   if (e.isComposing || e.keyCode === 229) return;
+  if (document.querySelector('dialog[open]')) return;
   const key = e.key.toLowerCase(), ctrl = e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey;
   if (!(ctrl && (key === 's' || key === 'm')) && key !== 'escape') return;
   e.preventDefault(); e.stopPropagation();
   if (e.repeat) return;
   if (key === 's') save(); else if (key === 'm') toggleSource(); else if (formula) closeFormula(true);
-  else window.webkit?.messageHandlers?.close?.postMessage('close');
+  else if (!document.querySelector('dialog[open]')) window.ipc.postMessage('close');
 }, true);
+
+// The native window close button and Escape share the same draft guard.
+window.requestMemoClose = () => {
+  if (pending || document.querySelector('dialog[open]')) return;
+  const discard = () => window.ipc.postMessage('discard');
+  if (!window.memoDirty) return discard();
+  const prompt = el('dialog', {});
+  prompt.style.cssText = 'background:#1b2736;color:#dbe6f3;border:1px solid #34475e;border-radius:8px;padding:18px';
+  const keep = el('button', { textContent: zh ? '继续编辑' : 'Keep editing' });
+  const drop = el('button', { textContent: zh ? '放弃修改' : 'Discard' });
+  keep.onclick = () => prompt.close();
+  drop.onclick = discard;
+  prompt.onclose = () => prompt.remove();
+  prompt.append(el('p', { textContent: zh ? '放弃尚未保存的更改？' : 'Discard unsaved changes?' }), keep, drop);
+  document.body.append(prompt);
+  prompt.showModal();
+  keep.focus();
+};

@@ -1,4 +1,4 @@
-//! Local, bounded preview. Never open a web view or send note content on selection.
+//! Local memo tree and read-only preview inside the plugin.
 use super::*;
 use robotou_core::hitmap::contains;
 
@@ -25,6 +25,7 @@ impl Notebook {
         if matches!((&self.preview, key), (Some((old,_)), Some(k)) if (old.0,old.1)==(k.0,k.1)) {
             return;
         }
+        self.rich.clear();
         self.preview = None;
         self.wrapped = None;
         self.offset = 0;
@@ -35,20 +36,13 @@ impl Notebook {
         };
         let body = self.db().and_then(|db| {
             Ok(db.query_row(
-                "SELECT substr(body,1,8193) FROM memos WHERE id=? AND revision=?",
-                [key.0, key.1],
+                "SELECT body FROM memos WHERE id=? AND revision=? AND length(CAST(body AS BLOB)) <= ?",
+                params![key.0, key.1, MAX_BODY_BYTES as i64],
                 |r| r.get::<_, String>(0),
             )?)
         });
         match body {
-            Ok(mut text) => {
-                if let Some((end, _)) = text.char_indices().nth(8192) {
-                    text.truncate(end);
-                    text.push_str("\n\n");
-                    text.push_str(tr("Open the memo to continue reading."));
-                }
-                self.preview = Some((key, text));
-            }
+            Ok(text) => self.preview = Some((key, text)),
             Err(err) => self.note = err.to_string(),
         }
     }
@@ -84,6 +78,14 @@ impl Notebook {
         }
         if !matches!(self.mode, Mode::Browse) {
             return Handled::No;
+        }
+        if over(self.layout.preview) {
+            if let Some(pane) = self.rich.active() {
+                let mut local = ev;
+                local.column -= self.layout.preview.x;
+                local.row -= self.layout.preview.y;
+                return pane.handle_mouse(local, ctx);
+            }
         }
         match ev.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
@@ -233,6 +235,7 @@ impl Notebook {
             }
         }
         if left == width {
+            self.rich.clear();
             return;
         }
         if left > 0 {
@@ -248,16 +251,32 @@ impl Notebook {
         if w == 0 {
             return;
         }
-        Line::from(vec![
-            Span::styled(self.rows[self.selected].1.as_str(), accent),
-            Span::styled(format!("  {}", self.rows[self.selected].2), muted),
-            Span::styled(
-                format!("   {}", self.tags.get(&key.0).map_or("", String::as_str)),
+        let title = if let Some(href) = self.rich.link() {
+            let safe: String = href.chars().filter(|c| !c.is_control()).take(150).collect();
+            Line::styled(format!("↗ {safe}"), accent)
+        } else {
+            let mut title = Line::default();
+            if self.rich.failed() {
+                title.push_span(Span::styled(format!("{} · ", tr("Text preview")), muted));
+            }
+            title.push_span(Span::styled(self.rows[self.selected].1.as_str(), accent));
+            title.push_span(Span::styled(
+                format!("  {}", self.rows[self.selected].2),
                 muted,
-            ),
-        ])
-        .render(row(start, y, w), buf);
+            ));
+            if let Some(tags) = self.tags.get(&key.0) {
+                title.push_span(Span::styled(format!("   {tags}"), muted));
+            }
+            title
+        };
+        title.render(row(start, y, w), buf);
         self.layout.preview = Rect::new(start, top, w, height);
+        if self
+            .rich
+            .draw(Rect::new(area.x + start, area.y + top, w, height), buf)
+        {
+            return;
+        }
         if self.wrapped.as_ref().is_some_and(|(width, _)| *width != w) {
             self.wrapped = None;
         }

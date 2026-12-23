@@ -148,9 +148,9 @@ impl<'a> Canvas<'a> {
         );
         let (bytes, channels, top, offset): (&[u8], usize, usize, usize) = match pixels {
             Raster::Photo(rgb) | Raster::ModalPhoto(rgb) => (rgb, 3, 0, ah.saturating_sub(h) / 2),
-            Raster::Page { rgba, top } | Raster::MailBody { rgba, top } => {
-                (rgba, 4, *top as usize, 0)
-            }
+            Raster::Page { rgba, top }
+            | Raster::MemoBody { rgba, top }
+            | Raster::MailBody { rgba, top } => (rgba, 4, *top as usize, 0),
         };
         let x = area.x as usize * self.cw + aw.saturating_sub(w) / 2;
         let y = area.y as usize * self.ch + offset;
@@ -453,6 +453,17 @@ impl Painter {
                             nodes.insert((x, y), (rgb(color, FG), node));
                         } else {
                             decor.insert((x, y), (glyph.to_string(), rgb(color, FG), true));
+                        }
+                    }
+                    Graphic::Raster {
+                        area: body,
+                        pixels: Raster::MemoBody { .. },
+                        ..
+                    } => {
+                        if app.modal == Some(crate::app::Launcher::Addon("memo"))
+                            && modal.is_some_and(|rect| rect.intersection(body) == body)
+                        {
+                            images.push(g);
                         }
                     }
                     Graphic::Raster {

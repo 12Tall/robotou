@@ -1555,9 +1555,17 @@ impl App {
         let mut schemas = Vec::new();
         let mut connected = Vec::new();
         let mut pane_requests = Vec::new();
+        let memo_open = !self.desk.parked && self.modal == Some(Launcher::Addon("memo"));
+        let memo_root = (memo_open && self.remote.workspace.is_none()).then(|| self.files_root());
         let mail_box = self.boxes.get(&Launcher::Mail);
         for (id, pane) in &mut self.panes {
             let mut ctx = Ctx::new();
+            if let Some(memo) =
+                (pane.as_mut() as &mut dyn std::any::Any).downcast_mut::<crate::memo::Notebook>()
+            {
+                memo.set_preview_visible(memo_open);
+                dirty |= memo.preview_workspace(memo_root.as_deref());
+            }
             if pane.kind() == PaneKind::Mail {
                 pane.set_preview_visible(
                     !self.desk.parked
@@ -3360,6 +3368,18 @@ impl App {
             "files.copy" | "files.cut" | "files.paste" => self.file_clipboard(id)?,
             "files.copy_path" | "files.properties" => self.file_action(id, &args)?,
             "files.path_menu" => self.path_menu((1, 2)),
+            "file.follow_memo_link"
+                if args.len() == 1 && self.modal == Some(Launcher::Addon("memo")) =>
+            {
+                if self.remote.workspace.is_some() {
+                    bail!(t!("Link outside the workspace or unavailable"));
+                }
+                self.follow_link_from(&self.files_root(), &args[0])
+                    .map_err(anyhow::Error::msg)?;
+                if self.modal == Some(Launcher::Addon("memo")) {
+                    self.close_modal();
+                }
+            }
             "file.follow_preview_link"
                 if args.len() == 2
                     && self.panes[&self.focused_id()]

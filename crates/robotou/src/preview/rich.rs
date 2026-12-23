@@ -24,6 +24,7 @@ const WARM_TAB: Duration = Duration::from_secs(15);
 enum Kind {
     Markdown,
     Html,
+    ScriptedHtml,
     Pdf,
 }
 
@@ -46,6 +47,7 @@ impl Kind {
     fn argument(self) -> &'static str {
         match self {
             Self::Html | Self::Markdown => "html",
+            Self::ScriptedHtml => "html-js",
             Self::Pdf => "pdf",
         }
     }
@@ -147,7 +149,9 @@ struct Button {
     key: KeyCode,
 }
 
-pub(super) struct RichPane {
+pub(crate) struct RichPane {
+    memo: bool,
+    scripts_disabled: bool,
     title: String,
     path: Option<PathBuf>,
     kind: Kind,
@@ -173,6 +177,14 @@ pub(super) struct RichPane {
 
 impl RichPane {
     fn loading(title: String, path: PathBuf, kind: Kind, read: ReadFile) -> Self {
+        let mut pane = Self::empty(title);
+        pane.path = Some(path);
+        pane.kind = kind;
+        pane.load_document(read);
+        pane
+    }
+
+    fn load_document(&mut self, read: ReadFile) {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let result = read(FILE_LIMIT).map_err(|error| match error.kind() {
@@ -181,33 +193,40 @@ impl RichPane {
             });
             let _ = tx.send(result);
         });
-        Self {
-            title,
-            path: Some(path),
-            kind,
-            load: Some(rx),
-            data: None,
-            snapshot: None,
-            picture: None,
-            rendered_request: None,
-            resize: None,
-            buttons: Vec::new(),
-            selected_link: None,
-            fragment: None,
-            page_count: 0,
-            error: None,
-            page: 1,
-            scroll: 0,
-            visible_pixels: 1,
-            mail_generation: None,
-            image_cache: None,
-            has_https_images: false,
-            hidden_since: None,
-        }
+        self.load = Some(rx);
     }
 
-    fn html(title: String, html: String) -> Self {
-        let mut pane = Self {
+    pub(crate) fn memo(text: &str, root: Option<PathBuf>) -> Self {
+        let mut pane = Self::empty(String::new());
+        pane.memo = true;
+        pane.load_document(super::linked::memo_reader(text, root));
+        pane
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.error.is_some()
+    }
+
+    pub(crate) fn has_links(&self) -> bool {
+        self.picture.as_ref().is_some_and(|p| !p.links.is_empty())
+    }
+
+    pub(crate) fn clear_link(&mut self) {
+        self.selected_link = None;
+    }
+
+    pub(crate) fn selected_href(&self) -> Option<&str> {
+        self.picture
+            .as_ref()?
+            .links
+            .get(self.selected_link?)
+            .map(|l| l.href.as_str())
+    }
+
+    fn empty(title: String) -> Self {
+        Self {
+            memo: false,
+            scripts_disabled: false,
             title,
             path: None,
             kind: Kind::Html,
@@ -229,7 +248,11 @@ impl RichPane {
             image_cache: None,
             has_https_images: false,
             hidden_since: None,
-        };
+        }
+    }
+
+    fn html(title: String, html: String) -> Self {
+        let mut pane = Self::empty(title);
         if html.len() as u64 > FILE_LIMIT {
             pane.error = Some(t!("Rich preview is limited to 16 MiB."));
         } else {
@@ -329,7 +352,12 @@ impl RichPane {
                     load,
                 )
             });
-            self.snapshot = Some(Snapshot::start(self.kind, data.clone(), request, cache));
+            let kind = if self.script_document() && !self.scripts_disabled {
+                Kind::ScriptedHtml
+            } else {
+                self.kind
+            };
+            self.snapshot = Some(Snapshot::start(kind, data.clone(), request, cache));
         }
     }
 
@@ -395,6 +423,17 @@ impl RichPane {
             .clamp(0, i64::from(self.max_scroll())) as u32;
     }
 
+    // Markdown has already been converted to HTML here. Only an actual
+    // HTML file can opt into page scripts, never a memo, mail or Markdown.
+    fn script_document(&self) -> bool {
+        cfg!(feature = "desktop")
+            && self.kind == Kind::Html
+            && self
+                .path
+                .as_deref()
+                .is_some_and(|path| matches!(Kind::for_path(path), Ok(Kind::Html)))
+    }
+
     fn can_load_images(&self) -> bool {
         self.path.is_some() && self.kind == Kind::Html && self.has_https_images
     }
@@ -406,6 +445,7 @@ impl RichPane {
         let ready = self.picture.is_some();
         let max_scroll = self.max_scroll();
         let offer_images = self.can_load_images() && self.image_cache.is_none();
+        let offer_scripts = self.script_document();
         let mut x = 0;
         let mut add = |label: String, key: Option<KeyCode>, enabled: bool| {
             let len = label.width() as u16;
@@ -439,6 +479,22 @@ impl RichPane {
                     format!(" e {} ", t!("Edit source"))
                 },
                 Some(KeyCode::Char('e')),
+                true,
+            );
+        }
+        if offer_scripts {
+            let label = if self.scripts_disabled {
+                t!("Run scripts")
+            } else {
+                t!("Disable scripts")
+            };
+            add(
+                if compact {
+                    format!(" j JS{} ", if self.scripts_disabled { "○" } else { "●" })
+                } else {
+                    format!(" j {label} ")
+                },
+                Some(KeyCode::Char('j')),
                 true,
             );
         }
@@ -499,19 +555,23 @@ impl RichPane {
     }
 
     fn follow(&mut self, index: usize, ctx: &mut Ctx) {
-        let Some(path) = self.path.as_ref() else {
-            return;
-        };
+        if self.memo {
+            self.clear_link();
+        }
         let Some(link) = self.picture.as_ref().and_then(|p| p.links.get(index)) else {
             return;
         };
         if let Some(y) = link.anchor {
             self.jump_to(y);
         } else if !link.href.starts_with('#') {
-            ctx.run(
-                "file.follow_preview_link",
-                vec![path.to_string_lossy().into_owned(), link.href.clone()],
-            );
+            if self.memo {
+                ctx.run("file.follow_memo_link", vec![link.href.clone()]);
+            } else if let Some(path) = &self.path {
+                ctx.run(
+                    "file.follow_preview_link",
+                    vec![path.to_string_lossy().into_owned(), link.href.clone()],
+                );
+            }
         }
     }
     fn turn(&mut self, delta: isize) {
@@ -654,9 +714,16 @@ impl Pane for RichPane {
             area,
             picture.width,
             picture.height,
-            robotou_core::graphics::Raster::Page {
-                rgba: Arc::clone(&picture.rgba),
-                top: self.scroll,
+            if self.memo {
+                robotou_core::graphics::Raster::MemoBody {
+                    rgba: Arc::clone(&picture.rgba),
+                    top: self.scroll,
+                }
+            } else {
+                robotou_core::graphics::Raster::Page {
+                    rgba: Arc::clone(&picture.rgba),
+                    top: self.scroll,
+                }
             },
         );
     }
@@ -664,7 +731,7 @@ impl Pane for RichPane {
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         let line = robotou_core::graphics::cell_size().map_or(24, |(_, height)| u32::from(height));
         match key.code {
-            KeyCode::Tab | KeyCode::BackTab if self.path.is_some() => {
+            KeyCode::Tab | KeyCode::BackTab if self.path.is_some() || self.memo => {
                 let Some(p) = &self.picture else {
                     return Handled::No;
                 };
@@ -682,6 +749,14 @@ impl Pane for RichPane {
             }
             KeyCode::Enter if self.selected_link.is_some() => {
                 self.follow(self.selected_link.unwrap(), ctx)
+            }
+            KeyCode::Char('j') if key.modifiers.is_empty() && self.script_document() => {
+                if key.kind == ratatui::crossterm::event::KeyEventKind::Press {
+                    self.scripts_disabled = !self.scripts_disabled;
+                    self.page = 1;
+                    self.page_count = 0;
+                    self.invalidate();
+                }
             }
             KeyCode::Char('i') if key.modifiers.is_empty() && self.can_load_images() => {
                 self.image_cache = Some(Default::default());
@@ -731,7 +806,7 @@ impl Pane for RichPane {
                     return self.handle_key(key.into(), ctx);
                 }
             }
-            MouseEventKind::Down(MouseButton::Left) if self.path.is_some() => {
+            MouseEventKind::Down(MouseButton::Left) if self.path.is_some() || self.memo => {
                 if let (Some(pic), Some((cw, ch))) =
                     (&self.picture, robotou_core::graphics::cell_size())
                 {
@@ -855,10 +930,20 @@ impl Pane for RichPane {
             ("F5".into(), t!("Render again")),
         ];
         if self.path.is_some() && self.kind != Kind::Pdf {
-            if self.picture.as_ref().is_some_and(|p| !p.links.is_empty()) {
+            if self.has_links() {
                 hints.insert(0, ("Tab / Enter".into(), t!("Select / open link")));
             }
             hints.insert(0, ("e".into(), t!("Edit source")));
+            if self.script_document() {
+                hints.push((
+                    "j".into(),
+                    if self.scripts_disabled {
+                        t!("Run scripts")
+                    } else {
+                        t!("Disable scripts")
+                    },
+                ));
+            }
         }
         if self.kind == Kind::Pdf || self.page_count > 1 {
             hints.insert(0, ("←/→".into(), t!("Change page")));
@@ -910,10 +995,23 @@ impl Pane for RichPane {
     }
 }
 
-fn python() -> Command {
-    let mut child = super::python_process("ROBOTOU_PREVIEW_PYTHON");
-    child.args(["-u", "-c", include_str!("rich.py")]);
-    child
+fn renderer() -> std::io::Result<Command> {
+    let mut child = Command::new(std::env::current_exe()?);
+    child.arg("__render_v1");
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        child
+            .process_group(0)
+            .env("GDK_SCALE", "1")
+            .env("GDK_DPI_SCALE", "1");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        child.creation_flags(0x08000000);
+    }
+    Ok(child)
 }
 
 fn rasterize(
@@ -932,7 +1030,8 @@ fn rasterize(
     } else {
         data
     };
-    let mut child = python()
+    let mut child = renderer()
+        .map_err(|_| t!("Rich preview renderer stopped."))?
         .args([
             kind.argument(),
             &request.0.to_string(),
@@ -944,7 +1043,7 @@ fn rasterize(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| t!("Rich preview needs Python 3 and a desktop renderer."))?;
+        .map_err(|_| t!("Rich preview renderer stopped."))?;
     let mut stdin = child.stdin.take().unwrap();
     let started = Instant::now();
     std::thread::spawn(move || {
@@ -957,6 +1056,13 @@ fn rasterize(
     });
     loop {
         if cancel.load(Ordering::Acquire) || started.elapsed() > Duration::from_secs(35) {
+            // This worker owns an isolated group. Reap Poppler and WebKit
+            // helpers too, before the child PID can be reused.
+            #[cfg(target_os = "linux")]
+            {
+                use rustix::process::{kill_process_group, Pid, Signal};
+                let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
+            }
             let _ = child.kill();
             let _ = child.wait();
             return Err(t!("Rich preview stopped."));
@@ -967,11 +1073,10 @@ fn rasterize(
                     .recv_timeout(Duration::from_secs(1))
                     .map_err(|_| t!("Rich preview renderer stopped."))?;
                 if !status.success() {
-                    return Err(match kind {
-                        Kind::Html | Kind::Markdown => {
-                            t!("Cannot render HTML. Check WebKitGTK 4.1 or PyQt6.")
-                        }
-                        Kind::Pdf => t!("Cannot render PDF. Check Poppler or pypdfium2."),
+                    return Err(if kind == Kind::Pdf {
+                        t!("Cannot render this PDF page.")
+                    } else {
+                        t!("Cannot render HTML. Check the system WebView.")
                     });
                 }
                 let picture = output?;
@@ -1173,6 +1278,22 @@ impl crate::app::App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(feature = "desktop")]
+    fn scripts_are_enabled_only_in_html_file_previews_and_toggle_per_document() {
+        let mut pane = RichPane::html("mail".into(), "<p>mail</p>".into());
+        assert!(!pane.script_document());
+        pane.path = Some("readme.md".into());
+        assert!(!pane.script_document());
+        pane.path = Some("docs/architecture/workspace-ux.HTML".into());
+        assert!(pane.script_document() && !pane.scripts_disabled);
+        pane.handle_key(KeyCode::Char('j').into(), &mut Ctx::new());
+        assert!(pane.scripts_disabled);
+        pane.handle_key(KeyCode::Char('j').into(), &mut Ctx::new());
+        assert!(!pane.scripts_disabled);
+        assert!(!RichPane::memo("note", None).script_document());
+    }
+
     #[test]
     fn https_images_require_an_explicit_action_on_a_file() {
         let mut pane = RichPane::html(
@@ -1562,5 +1683,29 @@ mod tests {
         pane.request(800, 300);
         pane.request(800, 600);
         assert!(pane.snapshot.is_none() && pane.picture.is_some());
+    }
+    #[test]
+    fn memo_anchors_cross_pages_without_exposing_file_or_mail_controls() {
+        let mut pane = ready_page();
+        pane.memo = true;
+        pane.has_https_images = true;
+        assert!(!pane.can_load_images());
+        let frame = pane.picture.as_mut().unwrap();
+        frame.pages = 3;
+        frame.links.push(Link {
+            href: "#last".into(),
+            x: 1,
+            y: 1,
+            w: 10,
+            h: 20,
+            anchor: Some(21100),
+        });
+        let mut ctx = Ctx::new();
+        pane.handle_key(KeyCode::Tab.into(), &mut ctx);
+        assert_eq!(pane.selected_href(), Some("#last"));
+        pane.handle_key(KeyCode::Enter.into(), &mut ctx);
+        assert_eq!((pane.page, pane.scroll), (3, 1100));
+        assert!(pane.selected_href().is_none());
+        assert!(ctx.take_requests().is_empty());
     }
 }

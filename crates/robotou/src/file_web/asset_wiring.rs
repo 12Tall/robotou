@@ -522,6 +522,7 @@ fn rewrite_stylesheets(
 
 #[derive(Debug, Clone)]
 struct ReferenceSpan {
+    script_src: bool,
     start: usize,
     end: usize,
     destination: String,
@@ -530,20 +531,28 @@ struct ReferenceSpan {
 pub(crate) fn rewrite_preview_assets(
     source: &str,
     css: bool,
-    replace: impl FnMut(&str) -> Option<String>,
+    replace: impl FnMut(&str, bool) -> Option<String>,
 ) -> String {
     let spans = if css {
         css_reference_spans(source)
     } else {
         html_reference_spans(source)
     };
-    rewrite_spans(source, spans, replace)
+    rewrite_typed_spans(source, spans, replace)
 }
 
 fn rewrite_spans(
     source: &str,
-    mut spans: Vec<ReferenceSpan>,
+    spans: Vec<ReferenceSpan>,
     mut replacement: impl FnMut(&str) -> Option<String>,
+) -> String {
+    rewrite_typed_spans(source, spans, |url, _| replacement(url))
+}
+
+fn rewrite_typed_spans(
+    source: &str,
+    mut spans: Vec<ReferenceSpan>,
+    mut replacement: impl FnMut(&str, bool) -> Option<String>,
 ) -> String {
     spans.sort_by_key(|span| span.start);
     let mut output = String::with_capacity(source.len());
@@ -553,7 +562,7 @@ fn rewrite_spans(
             continue;
         }
         output.push_str(&source[cursor..span.start]);
-        if let Some(value) = replacement(&span.destination) {
+        if let Some(value) = replacement(&span.destination, span.script_src) {
             output.push_str(&value);
         } else {
             output.push_str(&source[span.start..span.end]);
@@ -611,6 +620,7 @@ fn css_reference_spans(source: &str) -> Vec<ReferenceSpan> {
                 }
                 if end > start {
                     spans.push(ReferenceSpan {
+                        script_src: false,
                         start,
                         end,
                         destination: source[start..end].trim().to_owned(),
@@ -634,6 +644,7 @@ fn css_reference_spans(source: &str) -> Vec<ReferenceSpan> {
                 }
                 if end > start {
                     spans.push(ReferenceSpan {
+                        script_src: false,
                         start,
                         end,
                         destination: source[start..end].to_owned(),
@@ -879,6 +890,11 @@ fn scan_html_attributes(tag: &str, offset: usize, spans: &mut Vec<ReferenceSpan>
         ) {
             if let Some(destination) = decode_html_reference(&tag[value_start..index]) {
                 spans.push(ReferenceSpan {
+                    script_src: name.eq_ignore_ascii_case("src")
+                        && starts_ascii_case(bytes, b"<script")
+                        && bytes
+                            .get(7)
+                            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/'),
                     start: offset + value_start,
                     end: offset + index,
                     destination,
@@ -895,6 +911,7 @@ fn scan_html_attributes(tag: &str, offset: usize, spans: &mut Vec<ReferenceSpan>
                     let start = value_start + cursor + relative;
                     if let Some(destination) = decode_html_reference(source_destination) {
                         spans.push(ReferenceSpan {
+                            script_src: false,
                             start: offset + start,
                             end: offset + start + source_destination.len(),
                             destination,

@@ -2,6 +2,7 @@
 //! Never serialize note titles or bodies into workspace or terminal history.
 mod browse;
 mod organize;
+mod preview;
 mod tree;
 use crate::personal::{self, Key};
 use anyhow::{ensure, Context, Result};
@@ -55,6 +56,8 @@ pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS memos(
         DELETE FROM memo_folders WHERE folder=old.id;
     END;";
 
+const MAX_BODY_BYTES: usize = 1 << 20;
+
 pub(crate) fn validate(title: &str, body: &str) -> Result<()> {
     ensure!(
         !title.trim().is_empty() && !title.chars().any(char::is_control) && title.len() <= 1024,
@@ -62,7 +65,7 @@ pub(crate) fn validate(title: &str, body: &str) -> Result<()> {
         tr("Enter a single-line title (up to 1 KiB).")
     );
     ensure!(
-        body.len() <= 1 << 20 && !body.contains('\0'),
+        body.len() <= MAX_BODY_BYTES && !body.contains('\0'),
         "{}",
         tr("Memo body must be at most 1 MiB.")
     );
@@ -125,7 +128,8 @@ enum Mode {
     Source(Option<Key>, Input),
     Organize(organize::Panel),
 }
-struct Notebook {
+pub(crate) struct Notebook {
+    rich: preview::Preview,
     root: Option<PathBuf>,
     db: Option<Connection>,
     mode: Mode,
@@ -164,6 +168,7 @@ impl Notebook {
             first: 0,
             tree: Default::default(),
             preview: None,
+            rich: Default::default(),
             wrapped: None,
             expanded: false,
             layout: Default::default(),
@@ -286,33 +291,16 @@ impl Notebook {
         );
         Ok(())
     }
+    #[cfg(feature = "desktop")]
     fn window(&self, key: Option<Key>) -> Result<std::process::Child> {
-        use std::{io::Write, process::Stdio};
-        let config = serde_json::json!({"file":self.root.as_ref().unwrap().join("local.sqlite3"),
-            "key":key.map(|Key(id,rev)|[id,rev]),"zh":robotou_core::i18n::current().code()=="zh-CN"});
-        let mut process = crate::preview::python_process("ROBOTOU_MEMO_PYTHON");
-        let mut child = process
-            .args([
-                "-c",
-                concat!(
-                    include_str!("memo/window.py"),
-                    "\n",
-                    include_str!("memo/portable.py"),
-                    "\n",
-                    include_str!("memo/gtk.py")
-                ),
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let mut pipe = child.stdin.take().unwrap();
-        std::thread::spawn(move || {
-            if writeln!(pipe, "{config}").is_ok() {
-                let _ = pipe.write_all(include_bytes!("memo/editor/app.js.gz"));
-            }
-        });
-        Ok(child)
+        crate::webview::editor::spawn(self.root.as_deref().context(tr("No local profile"))?, key)
+    }
+    #[cfg(not(feature = "desktop"))]
+    fn window(&self, _: Option<Key>) -> Result<std::process::Child> {
+        anyhow::bail!(
+            "{}",
+            tr("Rich editor unavailable. Editing Markdown source.")
+        )
     }
     fn act(&mut self, k: K) -> Result<()> {
         if matches!(self.mode, Mode::Organize(_)) {
@@ -343,7 +331,10 @@ impl Notebook {
                     })
                 }
                 K::F(3) | K::F(4) => self.start_organize(k == K::F(3))?,
-                K::F(5) => self.refresh(),
+                K::F(5) => {
+                    self.rich.clear();
+                    self.refresh()
+                }
                 K::Char(' ') if self.preview.is_some() => self.expanded = !self.expanded,
                 K::Esc if self.expanded => self.expanded = false,
                 K::PageUp => self.scroll(-self.layout.page()),
@@ -451,6 +442,7 @@ impl Pane for Notebook {
     }
     fn wants_esc(&self) -> bool {
         !matches!(self.mode, Mode::Browse)
+            || self.rich.link().is_some()
             || self.expanded
             || !self.filter.is_empty()
             || self.folder.is_some()
@@ -492,11 +484,16 @@ impl Pane for Notebook {
             Mode::Source(..) => &[("Ctrl+S", "Save"), ("Esc", "cancel")],
             Mode::Find(_) => &[("Enter", "apply"), ("Esc", "cancel")],
         };
-        keys.iter()
+        let mut hints: Vec<_> = keys
+            .iter()
             .map(|(k, l)| (k.to_string(), tr(l).into()))
-            .collect()
+            .collect();
+        if matches!(self.mode, Mode::Browse) && self.rich.has_links() {
+            hints.insert(0, ("Tab / Enter".into(), t!("Select / open link")));
+        }
+        hints
     }
-    fn handle_key(&mut self, k: KeyEvent, _ctx: &mut Ctx) -> Handled {
+    fn handle_key(&mut self, k: KeyEvent, ctx: &mut Ctx) -> Handled {
         if k.kind == KeyEventKind::Repeat && matches!(k.code, K::Esc | K::Enter | K::F(_)) {
             return Handled::Yes;
         }
@@ -520,6 +517,20 @@ impl Pane for Notebook {
         }
         if k.modifiers.intersects(M::CONTROL | M::ALT) {
             return Handled::No;
+        }
+        if matches!(self.mode, Mode::Browse) {
+            if let Some(pane) = self.rich.active() {
+                if k.code == K::Esc && pane.selected_href().is_some() {
+                    pane.clear_link();
+                    return Handled::Yes;
+                }
+                if matches!(k.code, K::PageUp | K::PageDown | K::Tab | K::BackTab)
+                    || (k.code == K::Enter && pane.selected_href().is_some())
+                    || (self.expanded && matches!(k.code, K::Left | K::Right | K::Up | K::Down))
+                {
+                    return pane.handle_key(k, ctx);
+                }
+            }
         }
         if matches!(self.mode, Mode::Browse)
             && !matches!(
@@ -600,9 +611,21 @@ impl Pane for Notebook {
         }
         true
     }
+    fn set_preview_visible(&mut self, visible: bool) {
+        if !visible {
+            self.rich.clear();
+        }
+    }
     fn tick(&mut self) -> bool {
+        let changed = if matches!(self.mode, Mode::Browse) {
+            self.rich
+                .tick(self.preview.as_ref().map(|(_, s)| s.as_str()))
+        } else {
+            self.rich.clear();
+            false
+        };
         if self.check > Instant::now() {
-            return false;
+            return changed;
         }
         self.check = Instant::now() + Duration::from_millis(500);
         if let Some((child, key)) = &mut self.editor {
@@ -644,7 +667,7 @@ impl Pane for Notebook {
             self.refresh();
             return true;
         }
-        false
+        changed
     }
     fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
         self.pointer(ev, ctx)
@@ -788,8 +811,7 @@ mod tests {
         p.refresh();
         let key = p.rows[0].0;
         let preview = &p.preview.as_ref().unwrap().1;
-        assert!(preview.starts_with(&"行\n".repeat(4096)));
-        assert!(preview.len() < long.len());
+        assert_eq!(preview, &long);
         let draw = |p: &mut Notebook, w| {
             let area = Rect::new(9, 6, w, 12);
             p.render(area, &mut Buffer::empty(area), true, &mut vec![]);

@@ -4,9 +4,9 @@
 
 # robotou
 
-> **Windows and macOS preview 0.10.0-preview.1** · [Downloads and setup](https://github.com/12Tall/robotou/releases/tag/v0.10.0-preview.1)
+> **Linux, Windows and macOS desktop preview** · [v0.10.0-preview.2 · Downloads, dependencies and setup](https://github.com/12Tall/robotou/releases/tag/v0.10.0-preview.2)
 >
-> **Linux preview 0.10.0-linux.7** · [Download and try with a separate profile](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.7). This desktop branch diverged at v0.4.1. The online installer below follows the stable release channel.
+> This branch diverged at v0.4.1. The online installer below follows the stable release channel.
 
 English | [简体中文](README.zh-CN.md)
 
@@ -75,10 +75,10 @@ Review an agent’s proposed edits in the editor and choose which files to updat
   Mark files with **Space**, check with **Enter** and confirm undo or redo with **Ctrl+S**. New files are kept. SSH changes require host confirmation.
 - [Review a command](docs/architecture/desktop-agent-command-review.png) before it runs locally or over SSH.
   **d** opens the full request. **Enter** runs it once. **Esc** rejects it. Use **Agent → Action history** to check the exit code.
-- Open **View → Memos** for a [local preview](docs/architecture/desktop-memo-list.png). Press **Space** to expand it.
-  Press **a** to add the memo ID to an Agent draft or **Enter** for the [Linux editor](docs/architecture/desktop-memo.png).
+- Open **View → Memos** for a [local preview](docs/architecture/desktop-memo-list.png). Desktop memos share the Markdown file renderer and pagination.
+  Press **Space** to expand the preview. Use **Actions** to add the memo ID to an Agent draft or **Enter** for the [Linux editor](docs/architecture/desktop-memo.png).
   Use **Ctrl+M** for source and **Ctrl+S** to save to local SQLite. The GTK editor typesets LaTeX offline.
-  With PyQt6, the [fallback editor](docs/usage.md#markdown-memos) keeps formulas as source.
+  Press **Ctrl+M** in the [visual editor](docs/usage.md#markdown-memos) to edit Markdown source.
 - The workspace Agent can find titles and dates in Mail, Calendar, Todo and Memos.
   Each body read, change and outgoing message needs [individual approval](docs/architecture/desktop-personal-review.png).
 - **View → [Sync center](docs/architecture/desktop-sync.png)** shows each module’s latest result, even in [narrow windows](docs/architecture/desktop-sync-compact.png). Select Calendar or [To Do](docs/architecture/desktop-sync-todo.png) to see upload status and local counts. Press **F5** to sync the selected module.
@@ -152,7 +152,9 @@ Click the folded Mail Agent or press **Ctrl+J** to expand it. In [narrow windows
 Use **Preview in workspace** for PNG, JPEG, GIF, HTML, PDF or an HTML email.
 Image tabs support zoom and drag. The PDF toolbar supports mouse and keyboard navigation.
 Hidden image tabs release decoded pixels and reload on return. HTML previews select an available renderer on demand.
+The desktop editor runs scripts in [local and SSH HTML previews](docs/architecture/desktop-workspace-ux-preview.png) by default. Press **j** to toggle scripts for that tab.
 See [preview setup](docs/usage.md#desktop-window) and the [desktop plan](docs/architecture/desktop.md).
+The [native WebView](docs/usage.md#rich-preview-setup) runs document previews and the memo editor without Python or Qt.
 
 The desktop app returns control to an interactive shell after launch. Use `robotou --wait` to keep it attached.
 Markdown and HTML previews share a tab with the source. Press **e** to edit.

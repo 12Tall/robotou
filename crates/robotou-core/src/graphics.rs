@@ -66,6 +66,11 @@ pub enum Raster {
         rgba: Arc<Vec<u8>>,
         top: u32,
     },
+    /// A private note is painted only in its own plugin window.
+    MemoBody {
+        rgba: Arc<Vec<u8>>,
+        top: u32,
+    },
     /// Reader pixels belong to Mail's layer, never to a document behind it.
     MailBody {
         rgba: Arc<Vec<u8>>,
@@ -152,7 +157,9 @@ pub fn graph(x: u16, y: u16, glyph: char, color: Color, node: Option<CommitNode>
 pub fn raster(area: Rect, width: u32, height: u32, pixels: Raster) {
     let (channels, len, start) = match &pixels {
         Raster::Photo(rgb) | Raster::ModalPhoto(rgb) => (3, rgb.len(), 0),
-        Raster::Page { rgba, top } | Raster::MailBody { rgba, top } => (4, rgba.len(), *top),
+        Raster::Page { rgba, top }
+        | Raster::MemoBody { rgba, top }
+        | Raster::MailBody { rgba, top } => (4, rgba.len(), *top),
     };
     if !area.is_empty()
         && width > 0

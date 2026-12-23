@@ -34,6 +34,9 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Install desktop WebKit
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libwebkit2gtk-4.1-dev poppler-utils
       - run: cargo clippy --workspace --all-targets --all-features
 
   test-no-mail:
@@ -64,6 +67,9 @@ jobs:
       - name: Shells used by completion tests
         if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq zsh fish
+      - name: Install desktop WebKit
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libwebkit2gtk-4.1-dev poppler-utils
       - run: cargo test --workspace --all-features
 
   musl:
@@ -115,6 +121,9 @@ jobs:
         run: cargo test -p robotou-lsp --test real_servers -- --ignored
       - name: A real language server through robotou's server
         run: cargo test -p robotou-remote --test real_tools -- --ignored --exact rust_analyzer_answers_through_the_server
+      - name: Install desktop WebKit
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libwebkit2gtk-4.1-dev poppler-utils
       - name: Terminal smoke test
         run: cargo test -p robotou --test pty_smoke -- --ignored
       - name: Linux desktop test tools
@@ -158,6 +167,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Install desktop WebKit
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libwebkit2gtk-4.1-dev poppler-utils
       - name: Build the tests
         run: |
           cargo test -p robotou-remote --test sshd --test sftp --test deploy --no-run

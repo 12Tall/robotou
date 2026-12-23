@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = ["mail", "desktop"]
-desktop = ["robotou-core/wayland-clipboard", "robotou-core/image-clipboard", "dep:winit", "dep:unicode-segmentation", "dep:softbuffer", "dep:cosmic-text", "dep:tiny-skia", "dep:ksni", "dep:tray-icon", "dep:x11rb", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr", "dep:objc2", "dep:objc2-foundation"]
+desktop = ["dep:wry", "dep:gtk", "dep:webkit2gtk", "dep:flate2", "dep:javascriptcore-rs", "dep:hayro", "dep:objc2-web-kit", "dep:objc2-app-kit", "dep:block2", "robotou-core/wayland-clipboard", "robotou-core/image-clipboard", "dep:winit", "dep:unicode-segmentation", "dep:softbuffer", "dep:cosmic-text", "dep:tiny-skia", "dep:ksni", "dep:tray-icon", "dep:x11rb", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr", "dep:objc2", "dep:objc2-foundation"]
 mail = ["dep:robotou-mail-addon"]
 quark-sandbox = ["robotou-quark-addon/sandbox"]
 
@@ -16,6 +16,7 @@ name = "robotou"
 path = "src/main.rs"
 
 [dependencies]
+flate2 = { workspace = true, optional = true }
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 latex2mathml = "0.2.3"
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
@@ -79,6 +80,10 @@ toml_edit = "0.25.21"
 rustix = { version = "1", features = ["termios"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+wry = { version = "0.57.4", default-features = false, features = ["os-webview"], optional = true }
+gtk = { version = "0.18", optional = true }
+webkit2gtk = { version = "2", features = ["v2_40"], optional = true }
+javascriptcore-rs = { version = "1", optional = true }
 x11rb = { version = "0.13", optional = true, features = ["shape"] }
 wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", features = ["client", "staging"], optional = true }
@@ -90,9 +95,14 @@ libc.workspace = true
 rustix = { version = "1", features = ["net", "process", "stdio", "fs"] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+wry = { version = "0.57.4", default-features = false, features = ["os-webview"], optional = true }
+hayro = { version = "0.10", optional = true }
 tray-icon = { version = "0.21.2", default-features = false, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6", optional = true }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["WKSnapshotConfiguration","WKWebView","block2","objc2-app-kit"], optional = true }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSImage","NSBitmapImageRep","NSImageRep"], optional = true }
 objc2 = { version = "0.6", optional = true }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "objc2-core-foundation"], optional = true }
 libc.workspace = true

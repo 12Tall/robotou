@@ -10,6 +10,7 @@ mod pane;
 mod rich;
 #[cfg(feature = "mail")]
 pub(crate) use rich::mail_body;
+pub(crate) use rich::RichPane;
 mod tools;
 mod window;
 #[cfg(windows)]
@@ -24,7 +25,8 @@ use robotou_core::t;
 pub use kinds::previews_on_open;
 pub use outside::OutsideJob;
 
-/// Both helpers use an absolute configured interpreter and run in isolated mode.
+/// The standalone screenshot tool uses its own isolated interpreter.
+#[cfg(feature = "desktop")]
 pub(crate) fn python_process(variable: &str) -> std::process::Command {
     use std::{path::PathBuf, process::Command};
     #[cfg(target_os = "linux")]
@@ -34,7 +36,6 @@ pub(crate) fn python_process(variable: &str) -> std::process::Command {
     #[cfg(not(any(target_os = "linux", windows)))]
     let command = "python3";
     let command = std::env::var_os(variable)
-        .or_else(|| std::env::var_os("ROBOTOU_PREVIEW_PYTHON"))
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| command.into());

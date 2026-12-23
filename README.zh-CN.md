@@ -4,9 +4,9 @@
 
 # robotou
 
-> **Windows 与 macOS 预览版 0.10.0-preview.1** · [下载和使用说明](https://github.com/12Tall/robotou/releases/tag/v0.10.0-preview.1)
+> **Linux、Windows 与 macOS 桌面预览版** · [v0.10.0-preview.2 · 下载、系统依赖和独立试用](https://github.com/12Tall/robotou/releases/tag/v0.10.0-preview.2)
 >
-> **Linux 预览版 0.10.0-linux.7** · [下载并使用独立配置试用](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.7)。本桌面分支从 v0.4.1 分出，下方在线安装命令指向稳定版。
+> 本桌面分支从 v0.4.1 分出，下方在线安装命令指向稳定版。
 
 [English](README.md) | 简体中文
 
@@ -76,9 +76,10 @@
   可撤销或重做本次对话中每个文件的最近一次修改。保留新建文件，跳过有冲突的文件。SSH 修改等待主机确认。关闭会话后释放快照。
 - [命令审批](docs/architecture/desktop-agent-command-review.png)显示执行主机、目录、Shell 和超时。按 **d** 查看详情，**Enter** 仅运行一次，**Esc** 拒绝。
   在智能体面板右键打开[操作历史](docs/architecture/desktop-agent-command-history.png)，核对执行位置、耗时和退出码。
-- 在 **视图 → 备忘录** 选中条目即可[分栏预览](docs/architecture/desktop-memo-list.png)。窄窗按 **空格** 预览，按 **a** 将编号加入 Agent 草稿。
+- 在 **视图 → 备忘录** 选中条目即可[分栏预览](docs/architecture/desktop-memo-list.png)。桌面版与 Markdown 文件共用排版，长文可翻页。
+  按 **空格** 展开预览。通过 **操作** 菜单可将编号加入 Agent 草稿。
   按 **Enter** 打开[所见即所得编辑器](docs/architecture/desktop-memo.png)。**Ctrl+M** 切换 Markdown 源码，**Ctrl+S** 保存到本机 SQLite。GTK 版可离线排版 LaTeX 公式。
-  缺少 WebKitGTK 时可使用 [PyQt6 编辑器](docs/usage.md#markdown-memos)，公式显示为源码。
+  在[可视化编辑器](docs/usage.md#markdown-memos)按 **Ctrl+M** 切换 Markdown 源码。
 - 工作区 Agent 可查询邮件、日程、待办和备忘录的标题与日期。读取正文、修改记录和发信都要[逐次确认](docs/architecture/desktop-personal-review.png)。
 - 在 **视图 → [同步中心](docs/architecture/desktop-sync.png)** 选中模块，按 **F5** 单独同步。[窄窗](docs/architecture/desktop-sync-compact.png)也能查看最近结果。选中日历或[待办](docs/architecture/desktop-sync-todo.png)后，可查看上传状态与本地数量。
 - 按 **Alt+S** [同步所选的邮件、日历和待办](docs/usage.md#automatic-sync-experimental)。点击状态栏的“重试失败项”可仅重试失败的模块。
@@ -147,9 +148,10 @@ cargo run --no-default-features --features mail
 - [拖动窗口](docs/architecture/desktop-mail-body-resize.png)时，邮件正文和 HTML、PDF 预览会保留当前页不超过 4 MiB 的画面，停下后按最终尺寸重排。
 - 阅读时，空闲的邮件代理收成一行，点击或按 **Ctrl+J** 展开。[窄窗](docs/architecture/desktop-mail-body-compact.png)可点击标签或按 **F6** 切换列表、正文和邮件代理。
 - HTML 邮件、HTML 文件和 PDF 也可在工作区预览。用工具栏或左右键翻页。文件预览与源码共用编辑器标签。
-- HTML 和 PDF 预览按需启动 Python 3 子进程。Linux 可用 WebKitGTK 4.1 与 Poppler。三端通用路径可选 PyQt6 与 pypdfium2。
+- 三端的[文档预览和备忘录编辑](docs/usage.md#rich-preview-setup)使用系统 WebView，无需 Python 或 Qt。
 - 图片标签隐藏时释放解码缓存，切回后重新读取，保留缩放和平移位置。SSH 图片可能需要再次传输。
-- 默认按内容选择 HTML 渲染器。安装 PyQt6 后可设置 `ROBOTOU_HTML_RENDERER=qt` 使用静态排版，复杂样式可能简化。
+- Linux 桌面程序启动需要 GTK 3 和 WebKitGTK 4.1。Windows 需 WebView2 运行时，macOS 使用 WKWebView。
+- 桌面版默认执行[本地和 SSH 的 HTML 预览](docs/architecture/desktop-workspace-ux-preview.png)脚本。按 **j** 切换当前标签的脚本开关。
 - 内置终端支持部分 Kitty 图片指令。完整范围、安装方法和实测见[桌面方案](docs/architecture/desktop.md)。
 
 从交互式命令行启动桌面版后，可继续使用原终端。加 `--wait` 可等待窗口退出。

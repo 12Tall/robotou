@@ -36,12 +36,12 @@ jobs:
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           test "$GITHUB_REF_NAME" = "v$version"
           test -s "docs/releases/$GITHUB_REF_NAME.md"
-      - name: Test HTML pagination and links with Qt and WebKitGTK
+      - name: Verify WebKitGTK rendering
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq python3-pyqt6 python3-gi-cairo gir1.2-webkit2-4.1 xvfb xauth dbus-x11
-          /usr/bin/python3 -B crates/robotou/tests/preview_renderer.py
-          dbus-run-session -- xvfb-run -a /usr/bin/python3 -B crates/robotou/tests/preview_renderer.py
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev poppler-utils xvfb xauth dbus-x11
+          cargo build --locked -p robotou --bin robotou
+          dbus-run-session -- xvfb-run -a python3 -B crates/robotou/tests/linux_wry.py target/debug/robotou
       - name: Test file tree, database and desktop preview
         run: |
           cargo test --locked -p robotou-files -p robotou-sql --lib
@@ -77,6 +77,9 @@ jobs:
       - name: Build native Linux binary
         run: |
           args=()
+          if [[ "$TARGET" == *-gnu ]]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq libwebkit2gtk-4.1-dev
+          fi
           if [[ "$TARGET" == *-musl ]]; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq musl-tools

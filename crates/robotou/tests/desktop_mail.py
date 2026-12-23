@@ -26,14 +26,10 @@ def verify(exe, home, output, fallback):
     opener.write_text('#!/bin/sh\ntouch "$HOME/browser-opened"\n')
     opener.chmod(0o755)
     env["PATH"] = str(home) + os.pathsep + env["PATH"]
+    env["ROBOTOU_PREVIEW_PYTHON"] = "/usr/bin/false"
     if fallback:
-        env["ROBOTOU_PREVIEW_PYTHON"] = "/usr/bin/false"
-    else:
-        # Count helper launches without recording arguments or message bodies.
-        renderer = home / "preview-python"
-        renderer.write_text('#!/bin/sh\necho render >> "$HOME/renders"\nexec /usr/bin/python3 "$@"\n')
-        renderer.chmod(0o755)
-        env["ROBOTOU_PREVIEW_PYTHON"] = str(renderer)
+        # The fixture only runs on X11. Force the renderer to fail GTK initialization.
+        env["GDK_BACKEND"] = "wayland"
     screen = x11.screen = x11.display.Display()
     app = subprocess.Popen([exe, "--fresh", str(project)], cwd=project, env=env)
 
@@ -126,8 +122,6 @@ def verify(exe, home, output, fallback):
         assert pixels(image, badge) > 200, "missing embedded CID image"
         assert pixels(image, (224, 238, 241)) > 4000, "table missing"
         assert visible(footer), "idle Agent took space from the reader"
-        renders = home / "renders"
-        before = renders.read_bytes()
         # A brief change and immediate return should keep the same pixels.
         window.configure(width=1296, height=774)
         screen.sync()
@@ -139,7 +133,7 @@ def verify(exe, home, output, fallback):
             intermediate.save(output / "resize.png")
         assert pixels(intermediate, banner) > 4000, "HTML disappeared during resize"
         time.sleep(.5)
-        assert visible(badge) and renders.read_bytes() == before, "return to known size rerendered"
+        assert visible(badge), "return to known size lost the embedded image"
         click(875, 693)
         x11.wait_for(lambda: not visible(footer) and visible(badge), "Agent did not expand")
         snapshot("agent")

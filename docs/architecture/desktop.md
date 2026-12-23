@@ -82,8 +82,8 @@ Linux 版点击底部工作区 → SSH 出口网卡。查看[网卡列表](deskt
 | ├─ [目录选择](desktop-picker-folders.png) | 标出本机或 SSH。Alt+↑ 返回上级，选中后 Enter 进入，Ctrl+Enter 打开为工作区。 |
 | └─ [窄窗](desktop-picker-compact.png) | 少于 72 列时，底边显示路径。长路径保留前缀和文件名末尾。 |
 | [Markdown 备忘录](desktop-memo.png) | 本地 SQLite 保存 Markdown 原文，按版本拒绝过期写入。图形窗口按需启动，终端可编辑源码。 |
-| ├─ [分栏浏览](desktop-memo-list.png) | 面板宽度达到 72 列时分栏。[窄窗](desktop-memo-compact.png)按空格预览，Esc 返回。仅取所选条目前 8,192 字符。 |
-| ├─ [Agent 草稿](desktop-memo-agent.png) | 按 a 将含编号的总结请求追加到当前草稿。按 Enter 才发送，读取正文仍须单独同意。 |
+| ├─ [分栏浏览](desktop-memo-list.png) | 面板宽度达到 72 列时分栏。[窄窗](desktop-memo-compact.png)按空格预览，Esc 返回。与 Markdown 文件共用样式和分页，支持整篇备忘录。 |
+| ├─ [Agent 草稿](desktop-memo-agent.png) | 从操作菜单将含编号的总结请求追加到当前草稿。按 Enter 才发送，读取正文仍须单独同意。 |
 | ├─ [源码视图](desktop-memo-source.png) | Ctrl+M 切换，Ctrl+S 保存。可视编辑器使用 Tiptap，公式由 KaTeX 输出 MathML。 |
 | └─ 离线构建 | 在 `crates/robotou/src/memo/editor` 执行 `npm ci --ignore-scripts` 和 `node build.mjs`，Rust 嵌入压缩包。 |
 | [同步中心](desktop-sync.png) · [窄窗](desktop-sync-compact.png) | F5 仅请求当前模块。日历区分仅本地、待上传、上传待确认、待处理和已确认的日程。 |
@@ -101,7 +101,7 @@ Linux 版点击底部工作区 → SSH 出口网卡。查看[网卡列表](deskt
 
 [正文二级菜单](desktop-mail-reader-more.png) · [窄窗二级菜单](desktop-mail-compact-more.png) · [窄窗正文](desktop-mail-body-compact.png) · [页尾](desktop-mail-body-end.png) · [文本视图](desktop-mail-body-text.png) · [渲染失败](desktop-mail-body-fallback.png)
 
-阅读区和独立标签使用同一套静态渲染器。Linux 的 WebKitGTK 可显示表格和邮件自带的图片。正文区禁用脚本和远程图片。按 h 或点击正文上方按钮切换文本，按 o 或右键在工作区打开预览。
+阅读区和独立标签使用同一套静态渲染器。系统 WebView 可显示表格和邮件自带的图片。正文区禁用脚本和远程图片。按 h 或点击正文上方按钮切换文本，按 o 或右键在工作区打开预览。
 
 邮件只在登录授权时打开系统浏览器。已移除独立网页邮箱和正文的本地 HTTP 服务。终端保留纯文本阅读，列表中的 O 仍打开离线邮件。
 
@@ -325,18 +325,44 @@ PDF 工具栏可以点击上一页和下一页，也可用左右键。窗口较�
 
 | 路径 | 组件 | 使用范围 |
 |---|---|---|
-| Linux HTML | Python 3、GTK 3、PyGObject、GI Cairo 和 WebKitGTK 4.1 | 临时网页上下文，禁用脚本和硬件加速，限制导航和外部资源 |
-| Linux PDF | Poppler 的 pdfinfo 和 pdftoppm | 每次渲染一页。左右键翻页，滚轮、上下键和翻页键滚动 |
-| 通用 HTML | Python 3 和 PyQt6 | 静态富文本，支持部分 HTML 和 CSS，不加载外链或图片 |
-| 通用 PDF | Python 3 和 pypdfium2 | 缺少 Poppler 或非 Linux 系统使用 PDFium |
+| Linux HTML | Wry、GTK 3、WebKitGTK 4.1 | 桌面程序启动需要系统运行库 |
+| Windows HTML | Wry、WebView2 | 需要 WebView2 Runtime |
+| macOS HTML | Wry、WKWebView | 使用系统框架 |
+| Linux PDF | Poppler 的 pdfinfo 和 pdftoppm | 每次渲染一页 |
+| Windows 和 macOS PDF | 内置 Hayro | 每次渲染一页 |
 
-默认 `ROBOTOU_HTML_RENDERER=auto`。当前解释器有 PyQt6 时，简单无样式 HTML 优先使用 Qt。复杂布局在 Linux 优先使用 WebKitGTK。
-设置为 `qt` 可强制使用静态排版。`webkit` 在 Linux 优先使用 WebKitGTK，缺少图形环境或对应绑定时回退 Qt。
+系统 WebView 默认执行本地和 SSH 工作区 HTML 文件中的脚本。按 **j** 或点击「禁用脚本」「运行脚本」切换当前标签的设置。
+预览器提供文档明确引用的资源。SSH 资源限于文档所在目录及其子目录。脚本不能自行联网或直接读取文件。Markdown、备忘录和邮件不执行页面脚本。
 
-[安装和解释器配置](../usage.md#rich-preview-setup)。渲染器仅在需要时启动，输出像素后退出。缩放与窗口调整合并短时间内的请求。
+[工作区原型实测](desktop-workspace-ux-preview.png)中的日落由 Canvas 绘制。编辑器显示脚本运行后的快照。要操作原型内的按钮，请用浏览器打开原文件。
+
+[系统依赖](../usage.md#rich-preview-setup)。渲染器仅在需要时启动，输出像素后退出。缩放与窗口调整合并短时间内的请求。
 HTML 和 PDF 输入上限 16 MiB，输出上限 1600 万像素。文档原始快照随标签保留。隐藏标签停止正在进行的渲染。超过 4 MiB 的页面像素立即释放，小页面最多保留 15 秒。
 切回时按原页码和滚动位置恢复。分屏中仍可见的标签不受影响。
 文档预览只读，F5 对已有内容重新渲染，源文件有变化时重新打开。邮箱锁定后清除正文与快照。长文、加密 PDF 或缺少依赖时可改用文本预览。
+
+### Wry 桌面架构
+
+三端桌面程序默认使用 Wry。静态 musl 终端和 SSH 服务端沿用原依赖。文档预览和备忘录编辑无需 Python 或 Qt。
+Linux 使用 GTK 离屏窗口，Windows 和 macOS 使用隐藏的原生窗口。备忘录编辑器保留独立窗口。
+
+| 进程 | 职责 |
+|---|---|
+| 主窗口 | winit 管理焦点、分屏与浮层。主进程按工作区权限读取资源，保留备忘录数据库连接并按版本写入。 |
+| ├─ `__render_v1` 网页 | Wry 在独立进程渲染单页，返回 RGBA、链接坐标和锚点。预览页没有保存接口。Linux 取消时终止该进程组。 |
+| ├─ `__render_v1` PDF | Rust 调用 Poppler 或 Hayro，只读取请求页。 |
+| └─ `__memo_v1` 编辑 | Wry 独立窗口运行内置 Tiptap。管道只传当前备忘的标题、正文、语言和保存结果。冲突时保留草稿。 |
+
+GTK 和 winit 各用自己的事件循环。编辑区继续合成文档快照，浮层可覆盖页面，X11 和 Wayland 共用布局。
+Wayland 会按屏幕倍率放大离屏窗口。渲染时同时换算窗口尺寸和网页缩放，保持链接与页面像素对齐。
+
+```sh
+bin=target/debug/robotou
+tests=crates/robotou/tests
+dbus-run-session -- xvfb-run -a python3 -B "$tests/linux_wry.py" "$bin"
+dbus-run-session -- python3 -B "$tests/linux_wry.py" "$bin" --wayland
+dbus-run-session -- xvfb-run -a -s "-screen 0 1360x820x24" python3 -B "$tests/desktop_memo.py" "$bin" target/memo-wry
+```
 
 ### 终端兼容范围
 
@@ -483,7 +509,7 @@ dbus-run-session -- xvfb-run -a -s "-screen 0 1360x820x24 -nolisten tcp" python3
 dbus-run-session -- xvfb-run -a -s "-screen 0 1360x820x24 -nolisten tcp" python3 -B crates/robotou/tests/desktop_sql.py target/debug/robotou
 dbus-run-session -- xvfb-run -a -s "-screen 0 1360x820x24 -nolisten tcp" python3 -B crates/robotou/tests/desktop_otp.py target/debug/robotou
 dbus-run-session -- xvfb-run -a -s "-screen 0 1360x820x24 -nolisten tcp" python3 -B crates/robotou/tests/desktop_personal.py target/debug/robotou
-# HTML 正文测试另需 WebKitGTK 4.1 与 GI Cairo
+# HTML 正文测试另需 WebKitGTK 4.1
 cargo build -p robotou-mail-addon --example desktop_mail_fixture
 dbus-run-session -- xvfb-run -a -s "-screen 0 1360x820x24 -nolisten tcp" python3 -B crates/robotou/tests/desktop_mail.py target/debug/robotou target/debug/examples/desktop_mail_fixture
 dbus-run-session -- xvfb-run -a -s "-screen 0 1360x820x24 -nolisten tcp" python3 -B crates/robotou/tests/desktop_menus.py target/debug/robotou
@@ -494,7 +520,7 @@ dbus-run-session -- xvfb-run -a -s "-screen 0 1360x820x24 -nolisten tcp" python3
 dbus-run-session -- xvfb-run -a -s "-screen 0 1360x820x24 -nolisten tcp" python3 -B crates/robotou/tests/desktop_ime.py target/debug/robotou
 dbus-run-session -- python3 -B crates/robotou/tests/desktop_calendar_wayland.py target/debug/robotou
 dbus-run-session -- python3 -B crates/robotou/tests/desktop_clipboard_wayland.py target/debug/robotou
-python3 -B crates/robotou/tests/preview_renderer.py
+dbus-run-session -- xvfb-run -a python3 -B ci/webview.py target/debug/robotou
 ```
 
 测试通过模拟托盘宿主接收真实图标和菜单。检查月历的位置、透明通道、窗口属性和输入区域。主窗口隐藏时写入测试日程，验证桌面更新。

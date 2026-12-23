@@ -12,6 +12,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
   CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_RELEASE_LTO: "off"
 
 jobs:
   native:
@@ -22,6 +23,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
           - os: windows-latest
             target: x86_64-pc-windows-msvc
           - os: macos-15
@@ -41,6 +46,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+      - name: Linux WebView and headless display
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev poppler-utils xvfb xauth dbus-x11
       - name: Confirm native host and preview version
         run: |
           rustc -vV | grep -Fx "host: $TARGET"
@@ -51,11 +61,21 @@ jobs:
         run: |
           cargo test --locked -p robotou-core --lib -- native_creation_modes_are_private ssh_config::store::routing_tests:: scrollbar::
           cargo test --locked -p robotou-server --lib -- metrics:: client_metrics_returns_live_host_telemetry_and_rtt older_server_without_metrics pixels::
-          cargo test --locked -p robotou --bin robotou -- desktop:: update::tests:: preview::rich:: preview::inline:: host_metrics:: git_dock_drag
+          cargo test --locked -p robotou --bin robotou -- desktop:: update::tests:: webview:: memo:: preview::rich:: preview::inline:: preview::markdown:: ssh_html_preview host_metrics:: git_dock_drag
       - name: Build desktop with preview updates
         env:
           ROBOTOU_PREVIEW: '1'
         run: cargo build --locked --release --bin robotou
+      - name: Package and verify Linux desktop
+        if: runner.os == 'Linux'
+        run: |
+          sh ci/package-linux.sh "$TARGET" target/release/robotou dist
+          tar -xzf "dist/robotou-$TARGET.tar.gz" -C "$RUNNER_TEMP"
+          exe="$RUNNER_TEMP/robotou-$TARGET/robotou"
+          test "$("$exe" --version)" = "robotou $VERSION"
+          dbus-run-session -- xvfb-run -a python3 -B ci/webview.py "$exe"
+          dbus-run-session -- xvfb-run -a python3 -B crates/robotou/tests/linux_wry.py "$exe"
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
       - name: Package and check Windows installation
         if: runner.os == 'Windows'
         shell: pwsh
@@ -65,7 +85,7 @@ jobs:
           New-Item -ItemType Directory -Path "stage/$name/assets/icon", "stage/$name/docs/architecture", "dist" | Out-Null
           Copy-Item target/release/robotou.exe, README.md, README.zh-CN.md "stage/$name/"
           Copy-Item assets/icon/robotou.png "stage/$name/assets/icon/"
-          foreach ($view in 'agent-ssh-review','mail-body','planner-month','sql','memo') {
+          foreach ($view in 'agent-ssh-review','mail-body','planner-month','sql','memo','workspace-ux-preview','memo-list') {
             Copy-Item "docs/architecture/desktop-$view.png" "stage/$name/docs/architecture/"
           }
           Compress-Archive -Path "stage/$name" -DestinationPath "dist/$name.zip"
@@ -79,6 +99,8 @@ jobs:
           if ((Get-FileHash $exe).Hash -ne (Get-FileHash target/release/robotou.exe).Hash) { throw 'Installed binary differs' }
           & $exe update --from "dist/$name.zip" --check
           if ($LASTEXITCODE) { throw 'Offline update failed' }
+          python -B ci/webview.py $exe
+          if ($LASTEXITCODE) { throw 'WebView2 rendering failed' }
           python -B ci/native-desktop.py $exe
           if ($LASTEXITCODE) { throw 'Desktop smoke failed' }
       - name: Package and check macOS application and CLI
@@ -97,7 +119,50 @@ jobs:
           app="$RUNNER_TEMP/gui/Robotou.app"
           codesign --verify --strict "$app"
           test "$("$app/Contents/MacOS/robotou" --version)" = "robotou $VERSION"
+          python3 -B ci/webview.py "$app/Contents/MacOS/robotou"
           python3 -B ci/native-desktop.py "$app/Contents/MacOS/robotou"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.target }}
+          if-no-files-found: error
+          path: dist/
+          compression-level: 0
+
+  static:
+    name: Static terminal and server ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    env:
+      TARGET: ${{ matrix.target }}
+      ROBOTOU_PREVIEW: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Package and verify static terminal
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+          cargo build --locked --release -p robotou --bin robotou --target "$TARGET" --no-default-features --features mail
+          sh ci/package-linux.sh "$TARGET" "target/$TARGET/release/robotou" dist
+          tar -xzf "dist/robotou-$TARGET.tar.gz" -C "$RUNNER_TEMP"
+          exe="$RUNNER_TEMP/robotou-$TARGET/robotou"
+          file "$exe" | grep -q static
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          test "$("$exe" --version)" = "robotou $version"
+          "$exe" --help > /dev/null
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.target }}

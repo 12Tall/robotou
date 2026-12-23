@@ -7394,6 +7394,30 @@ fn agent_draft_image_uses_synced_copy_and_revokes_preview_on_disconnect() {
 }
 
 #[test]
+fn ssh_html_preview_reads_relative_scripts_and_images_from_its_host_directory() {
+    let (host, mut app) = test_workspace("preview-html-assets");
+    let dir = host.root.join("docs/architecture");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("chart.js"), b"plot()").unwrap();
+    std::fs::write(dir.join("chart.png"), b"PNG").unwrap();
+    std::fs::write(host.root.join("docs/other.js"), b"ignored").unwrap();
+    let source = r#"<script src="chart.js"></script><img src="chart.png">
+        <a href="chart.js">source</a><script src="../other.js"></script>"#;
+    std::fs::write(dir.join("chart.html"), source).unwrap();
+    let path = app.files_root().join("docs/architecture/chart.html");
+    let reader = app.preview_window_reader(&path).unwrap();
+    let linked = app.linked_reader(&path, reader, false).unwrap();
+    let html = String::from_utf8(linked(65536).unwrap()).unwrap();
+    assert!(html.contains("data:text/javascript;base64,cGxvdCgp"));
+    assert!(html.contains("data:image/png;base64,UE5H"));
+    assert!(html.contains(r#"href="chart.js""#));
+    assert!(html.contains(r#"src="../other.js""#));
+    assert!(!path.exists());
+    app.ssh_disconnect();
+    assert!(linked(65536).is_err());
+}
+
+#[test]
 fn preview_window_reads_only_the_host_file_and_revokes_on_disconnect() {
     let (host, mut app) = test_workspace("window-pdf");
     std::fs::write(host.root.join("paper.pdf"), b"%PDF-sample").unwrap();

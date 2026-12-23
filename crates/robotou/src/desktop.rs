@@ -291,7 +291,8 @@ impl Desktop<'_> {
                 robotou_core::PaneKind::Preview
                     | robotou_core::PaneKind::Editor
                     | robotou_core::PaneKind::Mail
-            ) {
+            ) || matches!(pane.kind(), robotou_core::PaneKind::Addon { addon, .. } if addon.as_str() == "memo")
+            {
                 pane.set_preview_visible(false);
             }
         }

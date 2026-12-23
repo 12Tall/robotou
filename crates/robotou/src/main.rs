@@ -80,6 +80,8 @@ mod update;
 mod update_box;
 #[allow(dead_code)]
 mod web_local;
+#[cfg(feature = "desktop")]
+mod webview;
 mod workspaces;
 
 #[cfg(test)]
@@ -646,6 +648,12 @@ fn run_session_cli(command: SessionCommand) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(feature = "desktop")]
+    match args.first().map(String::as_str) {
+        Some("__render_v1") => return webview::render(&args[1..]),
+        Some("__memo_v1") if args.len() == 1 => return webview::editor::run(),
+        _ => {}
+    }
     #[cfg(target_os = "linux")]
     if args.len() == 1 && args[0] == "__ssh_route_v1" {
         if robotou_remote::route::helper().is_err() {

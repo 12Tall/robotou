@@ -56,9 +56,7 @@ $$
     env.update(HOME=str(home), XDG_CONFIG_HOME=str(config), ROBOTOU_HOME=str(home),
                ROBOTOU_DISPLAY="gui", ROBOTOU_SINGLE_INSTANCE="0", LANG="C.UTF-8",
                SHELL="/bin/bash", WINIT_X11_SCALE_FACTOR="1")
-    qt = os.environ.get("ROBOTOU_MEMO_RENDERER") == "qt"
-    if qt:
-        env.update(ROBOTOU_MEMO_RENDERER="qt", ROBOTOU_MEMO_PYTHON=os.environ["ROBOTOU_MEMO_PYTHON"])
+    env.update(ROBOTOU_PREVIEW_PYTHON="/usr/bin/false", ROBOTOU_MEMO_PYTHON="/usr/bin/false")
     screen = x11.screen = x11.display.Display()
     app = subprocess.Popen([exe, "--wait", "--fresh", str(project)], cwd=project, env=env)
 
@@ -70,11 +68,23 @@ $$
         screen.sync()
         time.sleep(.2)
 
-    def shot(name, win):
-        time.sleep(.4)
+    def capture(win):
         g = win.get_geometry()
         xy = screen.screen().root.translate_coords(win, 0, 0)
-        ImageGrab.grab(xdisplay=env["DISPLAY"], bbox=(xy.x, xy.y, xy.x+g.width, xy.y+g.height)).save(output/(name+".png"))
+        return ImageGrab.grab(xdisplay=env["DISPLAY"], bbox=(xy.x, xy.y, xy.x+g.width, xy.y+g.height))
+
+    def shot(name, win):
+        time.sleep(.4)
+        if name in ("list", "compact"):
+            def ready():
+                image = capture(win)
+                colors = dict((rgb, n) for n, rgb in image.getcolors(1 << 20))
+                # The Markdown heading underline is present only in the rich page.
+                return image if colors.get((52, 71, 94), 0) > 250 and colors.get((255, 255, 255), 0) < 3000 else None
+            image = x11.wait_for(ready, "Markdown page never appeared inside the memo pane")
+        else:
+            image = capture(win)
+        image.save(output/(name+".png"))
 
     try:
         win = x11.window()
@@ -128,17 +138,10 @@ $$
         for char in "proof":
             x11.key(char)
         x11.key("Return")
-        if qt:
-            x11.key("b", "Control_L")
-            x11.key("4", "Shift_L")
-        else:
-            click(editor, 472, 74)
+        click(editor, 472, 74)
         x11.key("x")
         x11.key("6", "Shift_L")
         x11.key("2")
-        if qt:
-            x11.key("4", "Shift_L")
-            x11.key("b", "Control_L")
         shot("formula", editor)
         x11.key("Return")
         time.sleep(.3)
@@ -147,8 +150,6 @@ $$
         shot("created", editor)
         row = db.execute("SELECT title,body FROM memos ORDER BY id DESC LIMIT 1").fetchone()
         assert row[0] == "proof" and "$x^2$" in row[1], row
-        if qt:
-            assert "**" in row[1], row
         x11.key("Escape")
         x11.wait_for(lambda: len(x11.windows()) == 1, "editor still open")
         win.set_input_focus(x11.X.RevertToParent, x11.X.CurrentTime)

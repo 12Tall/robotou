@@ -11,6 +11,7 @@ use std::{io, path::Path, sync::Arc};
 
 type Reader = Arc<dyn Fn(&ScopedPath, usize) -> Option<Vec<u8>> + Send + Sync>;
 struct Assets {
+    scripts: bool,
     local_root: Option<std::path::PathBuf>,
     platform: EndpointPlatform,
     read: Reader,
@@ -61,13 +62,17 @@ fn document_path(root: Option<&Path>, base: &str, reference: &str) -> Option<Str
 
 impl Assets {
     fn inline(&mut self, source: &str, base: &str, depth: usize) -> String {
-        rewrite_preview_assets(source, depth > 0, |reference| {
+        rewrite_preview_assets(source, depth > 0, |reference, script_src| {
             if depth > 4 || self.count >= 64 || self.remaining < 16 {
                 return None;
             }
             let name = document_path(self.local_root.as_deref(), base, reference)?;
             let (mime, kind) = assets::mime_for_name(&name).ok()?;
-            if !matches!(kind, AssetKind::Css | AssetKind::Image | AssetKind::Font) {
+            if script_src {
+                if !self.scripts || kind != AssetKind::Script {
+                    return None;
+                }
+            } else if !matches!(kind, AssetKind::Css | AssetKind::Image | AssetKind::Font) {
                 return None;
             }
             let path = ScopedPath::parse(Path::new(&name), self.platform).ok()?;
@@ -90,8 +95,76 @@ impl Assets {
         })
     }
 }
+
+fn local_assets(
+    root: Option<&Path>,
+    relative: Option<String>,
+) -> (EndpointPlatform, String, Reader) {
+    let platform = if cfg!(windows) {
+        EndpointPlatform::Windows
+    } else {
+        EndpointPlatform::Unix
+    };
+    let source = root
+        .filter(|_| relative.is_some())
+        .and_then(|dir| LocalAssetSource::open(dir).ok());
+    let base = relative.unwrap_or_default();
+    (
+        platform,
+        base,
+        Arc::new(move |path, limit| source.as_ref()?.read_frozen(path, limit).ok()),
+    )
+}
+
+// A memo has no filesystem path. Only the active local workspace may supply
+// static assets. An SSH workspace never receives references from private notes.
+pub(super) fn memo_reader(text: &str, root: Option<std::path::PathBuf>) -> ReadFile {
+    let bytes = text.as_bytes().to_vec();
+    let (platform, base, fetch) = local_assets(root.as_deref(), Some(String::new()));
+    document_reader(
+        Arc::new(move |_| Ok(bytes.clone())),
+        true,
+        root,
+        platform,
+        base,
+        fetch,
+    )
+}
+
+fn document_reader(
+    read: ReadFile,
+    markdown: bool,
+    local_root: Option<std::path::PathBuf>,
+    platform: EndpointPlatform,
+    base: String,
+    fetch: Reader,
+) -> ReadFile {
+    Arc::new(move |limit| {
+        let bytes = read(limit)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let html = if markdown {
+            super::markdown::render(&text).map_err(|_| io::ErrorKind::FileTooLarge)?
+        } else {
+            text.into_owned()
+        };
+        let mut assets = Assets {
+            scripts: !markdown,
+            local_root: local_root.clone(),
+            platform,
+            read: fetch.clone(),
+            count: 0,
+            remaining: (FILE_LIMIT as usize).saturating_sub(html.len()),
+        };
+        let html = assets.inline(&html, &base, 0);
+        if html.len() as u64 > limit {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(html.into_bytes())
+    })
+}
+
 impl crate::app::App {
-    pub(super) fn linked_reader(
+    pub(crate) fn linked_reader(
         &mut self,
         path: &Path,
         read: ReadFile,
@@ -114,53 +187,31 @@ impl crate::app::App {
                 Arc::new(move |path, limit| permit.read(path, limit as u64).ok().map(|v| v.bytes)),
             )
         } else {
-            let platform = if cfg!(windows) {
-                EndpointPlatform::Windows
-            } else {
-                EndpointPlatform::Unix
-            };
-            let relative = local_relative(parent, &root);
-            let source = relative
-                .as_ref()
-                .and_then(|_| LocalAssetSource::open(&root).ok());
-            let base = relative.unwrap_or_default();
-            (
-                platform,
-                base,
-                Arc::new(move |path, limit| source.as_ref()?.read_frozen(path, limit).ok()),
-            )
+            local_assets(Some(&root), local_relative(parent, &root))
         };
         let local_root = self.remote.workspace.is_none().then_some(root);
-        Ok(Arc::new(move |limit| {
-            let bytes = read(limit)?;
-            let text = String::from_utf8_lossy(&bytes);
-            let html = if markdown {
-                super::markdown::render(&text).map_err(|_| io::ErrorKind::FileTooLarge)?
-            } else {
-                text.into_owned()
-            };
-            let mut assets = Assets {
-                local_root: local_root.clone(),
-                platform,
-                read: fetch.clone(),
-                count: 0,
-                remaining: (FILE_LIMIT as usize).saturating_sub(html.len()),
-            };
-            let html = assets.inline(&html, &base, 0);
-            if html.len() as u64 > limit {
-                return Err(io::ErrorKind::FileTooLarge.into());
-            }
-            Ok(html.into_bytes())
-        }))
+        Ok(document_reader(
+            read, markdown, local_root, platform, base, fetch,
+        ))
     }
     pub(crate) fn follow_document_link(
         &mut self,
         path: &Path,
         reference: &str,
     ) -> Result<(), String> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| robotou_core::t!("Link outside the workspace or unavailable"))?;
+        self.follow_link_from(parent, reference)
+    }
+
+    pub(crate) fn follow_link_from(
+        &mut self,
+        parent: &Path,
+        reference: &str,
+    ) -> Result<(), String> {
         let invalid = || robotou_core::t!("Link outside the workspace or unavailable");
         let root = self.files_root();
-        let parent = path.parent().ok_or_else(invalid)?;
         let base = if self.remote.workspace.is_none() {
             local_relative(parent, &root).ok_or_else(invalid)?
         } else {
@@ -309,5 +360,68 @@ mod tests {
         assert!(app
             .follow_document_link(&path, "https://example.com")
             .is_err());
+    }
+    #[test]
+    fn memo_matches_markdown_file_and_only_inlines_local_workspace_assets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("sample image.png"), b"PNG").unwrap();
+        std::fs::write(tmp.path().join("outside.png"), b"PRIVATE").unwrap();
+        let text = r#"# Sample
+
+| Item | Count |
+| --- | --- |
+| Widget | 10 |
+
+- [x] done
+- [ ] next
+
+> [!NOTE]
+> Useful
+
+$x^2$
+
+```rust
+fn main() {}
+```
+
+![image](sample%20image.png)
+![outside](../outside.png)
+![net](https://example.org/image.png)
+[notes](intro.md#first)
+"#;
+        let path = root.join("page.md");
+        std::fs::write(&path, text).unwrap();
+        let mut app = crate::app::App::new_with_root(&root);
+        let reader = app.preview_window_reader(&path).unwrap();
+        let file = app.linked_reader(&path, reader, true).unwrap();
+        let memo = memo_reader(text, Some(root));
+        let bytes = memo(FILE_LIMIT).unwrap();
+        assert_eq!(bytes, file(FILE_LIMIT).unwrap());
+        let html = String::from_utf8(bytes).unwrap();
+        for part in [
+            "<table>",
+            "☑",
+            "<msup>",
+            "class=\"keyword\"",
+            "markdown-alert-note",
+            "data:image/png;base64,UE5H",
+            "intro.md#first",
+            include_str!("markdown.css"),
+        ] {
+            assert!(html.contains(part), "missing {part}");
+        }
+        assert_eq!(html.matches("data:image/png").count(), 1);
+        assert!(!html.contains(&STANDARD.encode(b"PRIVATE")));
+        let offline = memo_reader(text, None);
+        assert!(!String::from_utf8(offline(FILE_LIMIT).unwrap())
+            .unwrap()
+            .contains("data:image/png"));
+        assert!(memo(64).is_err());
+        let diagram = memo_reader("```mermaid\nflowchart LR\n A --> B\n```", None);
+        assert!(String::from_utf8(diagram(FILE_LIMIT).unwrap())
+            .unwrap()
+            .contains("data:image/svg+xml;base64,"));
     }
 }

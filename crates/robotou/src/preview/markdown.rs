@@ -41,7 +41,9 @@ fn formula(tex: &str, block: bool) -> String {
 // Require a diagram declaration. The renderer also accepts bare lines that
 // resemble arrows, which can silently turn a typo into an unrelated graph.
 fn diagram(text: &str) -> Option<String> {
-    use mermaid_rs_renderer::{compute_layout, parse_mermaid_strict, render_svg, RenderOptions};
+    use mermaid_rs_renderer::{
+        compute_layout, parse_mermaid_strict, render_svg, RenderOptions, Theme,
+    };
     let mut lines = text
         .lines()
         .map(str::trim)
@@ -92,7 +94,19 @@ fn diagram(text: &str) -> Option<String> {
     if graph.nodes.len() > 160 || graph.edges.len() > 320 {
         return None;
     }
-    let options = RenderOptions::default();
+    let options = RenderOptions {
+        theme: Theme {
+            background: "#10161f".into(),
+            primary_color: "#1b2736".into(),
+            primary_text_color: "#dbe6f3".into(),
+            primary_border_color: "#72ccdc".into(),
+            line_color: "#86caff".into(),
+            edge_label_background: "#10161f".into(),
+            text_color: "#dbe6f3".into(),
+            ..Theme::dark()
+        },
+        ..RenderOptions::default()
+    };
     let layout = compute_layout(&graph, &options.theme, &options.layout);
     Some(render_svg(&layout, &options.theme, &options.layout))
 }
@@ -170,7 +184,7 @@ pub(super) fn render(source: &str) -> Result<String, fmt::Error> {
     document.write_str(concat!(
         "<style>",
         include_str!("markdown.css"),
-        "</style><article>"
+        "</style><body><article>"
     ))?;
     let events = std::iter::from_fn(|| {
         let html = match parser.next()? {
@@ -193,7 +207,7 @@ pub(super) fn render(source: &str) -> Result<String, fmt::Error> {
         Some(Event::Html(html.into()))
     });
     html::write_html_fmt(&mut document, events)?;
-    document.write_str("</article>")?;
+    document.write_str("</article></body>")?;
     Ok(document.0)
 }
 
