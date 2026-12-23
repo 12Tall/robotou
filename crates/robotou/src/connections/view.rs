@@ -42,12 +42,15 @@ impl Center {
             add("Ctrl+S", "Save", KeyCode::Char('s'));
             add("Esc", "cancel", KeyCode::Esc);
             keys[1].1.modifiers = KeyModifiers::CONTROL;
-        } else {
-            add("Enter", "open", KeyCode::Enter);
+        } else if self.advanced.is_some() {
             if self.network(app).is_some_and(|s| s.scope.is_some()) {
                 add("E", "Workspace route", KeyCode::Char('e'));
             }
             add("G", "Global route", KeyCode::Char('g'));
+            add("Esc", "back", KeyCode::Esc);
+        } else {
+            add("Enter", "open", KeyCode::Enter);
+            add("A", "Advanced network settings", KeyCode::Char('a'));
             if self.network(app).is_some() {
                 add("R", "Reconnect", KeyCode::Char('r'));
             }
@@ -112,6 +115,14 @@ impl Center {
             .map(|(_, _, key)| Hit::Key(*key))
     }
 
+    fn global_label(&self) -> String {
+        if self.automatic && self.global.is_empty() {
+            t!("Automatic routing")
+        } else {
+            policy(&self.global)
+        }
+    }
+
     fn subtitle(&self, app: &App) -> String {
         if let Some(draft) = &self.draft {
             if draft.scope.is_some() {
@@ -119,6 +130,8 @@ impl Center {
             } else {
                 t!("Applies to workspaces without their own route")
             }
+        } else if self.advanced.is_some() {
+            self.tab(app).map(|t| t.place.clone()).unwrap_or_default()
         } else {
             let count = app.desk.tabs.len();
             let remote = app.desk.tabs.iter().filter(|s| s.network.is_some()).count();
@@ -126,16 +139,18 @@ impl Center {
                 "{count} workspaces · {remote} SSH · Global route   {route}",
                 count,
                 remote,
-                route = policy(&self.global)
+                route = self.global_label()
             )
         }
     }
 
     fn details(&self, app: &App) -> (String, String) {
-        let inherited = || t!("Inherit global · {route}", route = policy(&self.global));
+        let inherited = || t!("Inherit global · {route}", route = self.global_label());
         if let Some(draft) = &self.draft {
             let p = if draft.scope.is_some() && draft.names.is_empty() {
                 inherited()
+            } else if draft.names.is_empty() {
+                t!("Automatic routing")
             } else {
                 policy(&draft.names)
             };
@@ -147,16 +162,28 @@ impl Center {
                 t!("Select one to pin or several to balance. Clear to reset.")
             };
             (p, info)
+        } else if self.advanced.is_some() {
+            let detail = self
+                .network(app)
+                .and_then(|net| {
+                    net.addresses
+                        .get(self.selection(app).0)
+                        .map(|(name, ip)| format!("{ip}  {name}"))
+                })
+                .unwrap_or_else(|| t!("No host addresses reported"));
+            (detail, t!("Global route") + " · " + &self.global_label())
         } else if let Some(tab) = self.tab(app) {
             let desc = if let Some(net) = &tab.network {
                 let p = if net.scope.is_none() {
-                    policy(&self.global)
+                    self.global_label()
                 } else {
                     self.custom.as_deref().map(policy).unwrap_or_else(inherited)
                 };
-                t!("Next connection · {route}", route = p)
+                net.suggestion
+                    .clone()
+                    .unwrap_or_else(|| t!("Next connection · {route}", route = p))
             } else {
-                t!("Local workspace · use G to change the global SSH route")
+                self.global_label()
             };
             (tab.place.clone(), desc)
         } else {
@@ -172,6 +199,7 @@ impl Center {
             buttons,
         } = self.layout(screen, app);
         let title = match &self.draft {
+            None if self.advanced.is_some() => "Advanced network settings",
             None => "Connection center",
             Some(d) if d.scope.is_some() => "Workspace route",
             _ => "Global route",
@@ -227,6 +255,9 @@ impl Center {
                 (7, "Failures"),
             ],
             (true, _, _) => &[(18, "Interface"), (10, "Status")],
+            (false, _, _) if self.advanced.is_some() => {
+                &[(44, "Host IP address"), (16, "Interface")]
+            }
             (false, true, _) => &[
                 (22, "Workspace"),
                 (18, "Host"),
@@ -294,6 +325,13 @@ impl Center {
                     } else {
                         ("—".into(), DIM)
                     });
+                }
+            } else if self.advanced.is_some() {
+                if let Some(net) = self.network(app) {
+                    let (device, ip) = &net.addresses[i];
+                    let mark = if net.current == Some(*ip) { "●" } else { " " };
+                    fields.push((format!("{mark} {ip}"), ACCENT));
+                    fields.push((device.clone(), Color::Gray));
                 }
             } else {
                 let tab = &app.desk.tabs[i];
@@ -410,6 +448,62 @@ mod tests {
     use crate::desk::Desk;
     use crate::modes::Mode;
     use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn route_picker_is_nested_and_escape_leaves_the_session_unchanged() {
+        let desk = Desk::default();
+        let mut app = App::new_default();
+        desk.sync(&mut app);
+        app.screen = Rect::new(0, 0, 80, 24);
+        assert!(app
+            .palette_items("")
+            .iter()
+            .all(|s| s.id.as_str() != "ssh.route"));
+        assert!(app
+            .palette_items("ssh route")
+            .iter()
+            .any(|s| s.id.as_str() == "ssh.route"));
+        app.run_status_item(crate::statusbar::StatusItem::Place, (1, 1));
+        let Mode::Context(menu) = &app.mode else {
+            panic!()
+        };
+        assert!(menu.items.iter().all(|i| i.command.as_str() != "ssh.route"));
+        assert_eq!(
+            menu.items
+                .iter()
+                .filter(|i| i.command.as_str() == "session.connections")
+                .count(),
+            1
+        );
+        app.open_connections();
+        app.connection_key(KeyCode::Char('g').into());
+        let Mode::Connections(center) = &app.mode else {
+            panic!()
+        };
+        assert!(center.draft.is_none());
+        let (rect, _, _) = center
+            .layout(app.screen, &app)
+            .buttons
+            .into_iter()
+            .find(|(_, _, key)| key.code == KeyCode::Char('a'))
+            .unwrap();
+        app.connection_mouse(ratatui::crossterm::event::MouseEvent {
+            kind: ratatui::crossterm::event::MouseEventKind::Down(
+                ratatui::crossterm::event::MouseButton::Left,
+            ),
+            column: rect.x,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(matches!(&app.mode, Mode::Connections(c) if c.advanced.is_some()));
+        app.connection_key(KeyCode::Char('g').into());
+        assert!(matches!(&app.mode, Mode::Connections(c) if c.draft.is_some()));
+        for _ in 0..3 {
+            app.connection_key(KeyCode::Esc.into());
+        }
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.desk.request.is_none());
+    }
 
     #[test]
     fn center_layout_preserves_mouse_and_key_targets_on_resize() {

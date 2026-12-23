@@ -35,8 +35,10 @@ pub mod sessions;
 pub mod shell_integration;
 pub mod ssh_config;
 pub mod ssh_hosts;
+pub mod sticky;
 pub mod suggest;
 pub mod tabstrip;
+pub mod terminal_completion;
 pub mod terminal_config;
 pub mod text_search;
 pub mod theme;
@@ -65,6 +67,7 @@ pub use pane::{
 };
 pub use scrollbar::{ScrollPosition, Scrollbar, ScrollbarPart, ScrollbarRegion};
 pub use session::{PaneRecord, SessionError, SessionFile};
+pub use sticky::StickyRows;
 pub use transfer::{
     LocalPublicationGate, LocalPublicationGuard, TransferCollisionPolicy, TransferConflict,
     TransferConflictDecision, TransferConflictGeneration, TransferConflictId, TransferConflictRef,

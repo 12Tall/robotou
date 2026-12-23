@@ -51,6 +51,7 @@ pub const CAN_METRICS: &str = "metrics";
 pub const CAN_WORKSPACE_METRICS: &str = "workspace_metrics";
 /// Includes extended Linux CPU sensor discovery and the statvfs block-size fallback.
 pub const CAN_WORKSPACE_METRICS_V2: &str = "workspace-metrics-v2";
+pub const CAN_NETWORK_ADDRESSES: &str = "network-addresses-v1";
 
 /// [`Welcome::can`]: confined host file operations are available for previews and transfers.
 pub const CAN_SCOPED_FILES: &str = "scoped-files";
@@ -84,9 +85,13 @@ pub const CAN: &[&str] = &[
     CAN_METRICS,
     CAN_WORKSPACE_METRICS,
     CAN_WORKSPACE_METRICS_V2,
+    #[cfg(unix)]
+    CAN_NETWORK_ADDRESSES,
     CAN_SESSION_LABELS,
     CAN_SCOPED_FILES,
     crate::pixels::CAP,
+    crate::pixels::PAN_CAP,
+    crate::pixels::SCALED_PAN_CAP,
     CAN_COLLAB,
     CAN_COLLAB_RECEIPTS,
 ];
@@ -384,6 +389,9 @@ pub struct DiskSpace {
 /// Live resource telemetry of the machine a server runs on, as [`Op::Metrics`] reports it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HostMetrics {
+    /// Interface addresses reported by the workspace host. Never a list of dial targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_addresses: Option<Vec<(String, std::net::IpAddr)>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_disk: Option<DiskSpace>,
     /// Hottest CPU package reading, in degrees Celsius.
@@ -431,6 +439,18 @@ pub struct HostMetrics {
     pub uptime_secs: Option<u64>,
 }
 
+impl HostMetrics {
+    /// A per-client change token. Only computed during inventory refreshes.
+    pub fn address_version(&self) -> u64 {
+        use sha2::{Digest, Sha256};
+        let Some(rows) = &self.network_addresses else {
+            return 0;
+        };
+        let digest = Sha256::digest(serde_json::to_vec(rows).expect("IP tuples serialize"));
+        u64::from_be_bytes(digest[..8].try_into().unwrap()).max(1)
+    }
+}
+
 /// What a client asks for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -440,7 +460,12 @@ pub enum Op {
     /// Live host telemetry: [`HostMetrics`].
     Metrics,
     /// Like Metrics, with capacity for the specified host directory.
-    WorkspaceMetrics { root: String },
+    WorkspaceMetrics {
+        root: String,
+        /// Omit to skip interface enumeration. Zero requests a full inventory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        known_addresses: Option<u64>,
+    },
     /// Exchange one versioned draft with the host; never implies a disk write unless requested.
     Collaborate { request: crate::collab::Request },
     CollaborateTracked {
@@ -691,6 +716,8 @@ pub enum Op {
         root: String,
         path: String,
         view: crate::pixels::View,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous: Option<crate::pixels::Base>,
     },
     /// Makes one confined directory. Existing directories are successful and distinguished from
     /// newly created ones; an existing non-directory is an error.

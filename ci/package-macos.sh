@@ -22,7 +22,7 @@ mkdir -p "$out" "$dir/assets/icon" "$dir/docs/architecture"
 cp "$exe" "$dir/robotou"
 cp "$root/README.md" "$root/README.zh-CN.md" "$dir/"
 cp "$root/assets/icon/robotou.png" "$dir/assets/icon/"
-for view in agent-ssh-review mail-body planner-month sql memo workspace-ux-preview memo-list; do
+for view in agent-ssh-review mail-body planner-month sql memo workspace-ux-preview memo-list connections; do
     cp "$root/docs/architecture/desktop-$view.png" "$dir/docs/architecture/"
 done
 codesign --force --sign - --identifier com.12tall.robotou.cli "$dir/robotou"

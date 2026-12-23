@@ -13,7 +13,9 @@ use robotou_core::i18n::tr;
 use robotou_core::t;
 use robotou_core::{Ctx, Handled, MenuItem, Pane, PaneEvent, PaneKind};
 
-use super::list::{enter, menu_item, render_rows, row_tip, set_first, ListCursor, ListMouse, OPEN};
+use super::list::{
+    enter, menu_item, render_tree_rows, row_tip, set_first, ListCursor, ListMouse, OPEN,
+};
 
 const TOGGLE: &str = "replace.toggle";
 const APPLY: &str = "replace.apply";
@@ -327,15 +329,17 @@ impl Pane for ReplacePane {
             return;
         }
         self.cursor.clamp(items.len());
-        let selected_row = item_rows
-            .get(self.cursor.selected)
-            .copied()
-            .unwrap_or_default();
+        let first = item_rows.first().copied().unwrap_or(rows.len());
         let total = rows.len();
         let position =
             robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top);
         let content = robotou_core::scrollbar::content_area(area, position.total > position.shown);
-        render_rows(content, screen, rows, selected_row, &mut self.cursor);
+        render_tree_rows(content, screen, rows, &item_rows, &mut self.cursor, |i| {
+            usize::from(matches!(
+                i.checked_sub(first).and_then(|j| items.get(j)),
+                Some(Item::Line(..))
+            ))
+        });
         if let Some(region) = robotou_core::scrollbar::draw(
             area,
             robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top),

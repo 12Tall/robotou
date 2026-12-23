@@ -163,6 +163,7 @@ pub trait RemoteFiles: FileSystemBackend {
         &self,
         _path: &ScopedPath,
         _view: robotou_server::pixels::View,
+        _previous: Option<&robotou_server::pixels::Previous>,
         _cancel: &dyn Fn() -> bool,
     ) -> Result<Option<(robotou_server::pixels::Frame, Version)>, ScopedError> {
         Ok(None)

@@ -86,15 +86,6 @@ impl Mode {
             Mode::Normal => return Vec::new(),
             Mode::Lsp(state) => return state.keys(),
             Mode::SessionLabel(editor) => return editor.keys(),
-            #[cfg(target_os = "linux")]
-            Mode::Context(menu) if menu.is_ssh_route() => {
-                return vec![
-                    ("↑↓", "choose"),
-                    ("Space", "Toggle interface"),
-                    ("Ctrl+S", "Apply to new SSH connections"),
-                    ("Esc", "cancel"),
-                ];
-            }
             Mode::Context(menu) if menu.showing_more() => {
                 return vec![
                     ("↑↓", "choose"),
@@ -502,8 +493,11 @@ impl App {
     pub fn palette_items(&self, query: &str) -> Vec<CommandSpec> {
         let tab = self.tab_commands();
         let mut matches = self.registry.fuzzy(query);
-        matches.retain(|spec| self.command_visible(spec.id.as_str()));
         let q = query.trim();
+        matches.retain(|spec| {
+            self.command_visible(spec.id.as_str())
+                && (spec.id.as_str() != "ssh.route" || matches!(q, "ssh route" | "ssh.route"))
+        });
         matches.sort_by_cached_key(|spec| {
             let exact = spec.id.as_str().eq_ignore_ascii_case(q)
                 || spec.title.eq_ignore_ascii_case(q)

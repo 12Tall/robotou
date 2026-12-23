@@ -141,16 +141,17 @@ pub(crate) fn common_lines() -> Vec<String> {
             tr("Connection center"),
             &[
                 ("Enter", tr("Open session")),
-                ("E", tr("Workspace route")),
-                ("G", tr("Global route")),
+                ("A", tr("Advanced network settings")),
                 ("R", tr("Reconnect SSH…")),
                 ("F5", tr("refresh")),
             ][..],
         ),
         #[cfg(target_os = "linux")]
         (
-            tr("SSH network interfaces…"),
+            tr("Advanced network settings"),
             &[
+                ("E", tr("Workspace route")),
+                ("G", tr("Global route")),
                 ("Space / Enter", tr("Toggle interface")),
                 ("Ctrl+S", tr("Apply to new SSH connections")),
                 ("Esc", tr("cancel")),

@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use crate::{app::App, desk::Tab, modes::Mode};
 
+mod monitor;
 mod view;
+pub(crate) use monitor::Monitor;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Summary {
@@ -26,6 +28,9 @@ pub(crate) struct Summary {
     rtt: Option<Duration>,
     endpoint: Option<Endpoint>,
     error: Option<String>,
+    addresses: Vec<(String, std::net::IpAddr)>,
+    current: Option<std::net::IpAddr>,
+    suggestion: Option<String>,
 }
 
 impl Summary {
@@ -61,6 +66,9 @@ impl Summary {
             scope: app.remote.workspace_route(),
             state,
             color,
+            addresses: app.host_addresses(),
+            suggestion: app.route_monitor.suggestion(),
+            current: net.and_then(|n| n.ssh_address),
             device: net.and_then(|n| n.interface.clone()),
             family: net
                 .and_then(|n| n.ssh_address)
@@ -111,6 +119,8 @@ fn policy(names: &[String]) -> String {
 pub(crate) struct Center {
     slot: u64,
     global: Vec<String>,
+    automatic: bool,
+    advanced: Option<usize>,
     custom: Option<Vec<String>>,
     draft: Option<Draft>,
     note: Option<(String, Color)>,
@@ -128,6 +138,7 @@ impl Center {
     fn load(&mut self, app: &App) -> std::io::Result<()> {
         self.custom = None;
         self.global = route::selected()?;
+        self.automatic = route::automatic()?;
         if let Some(scope) = self.network(app).and_then(|s| s.scope.as_ref()) {
             self.custom = scope.selected()?;
         }
@@ -179,6 +190,8 @@ impl Center {
                 anyhow::bail!(t!("Workspace changed. Reopen the route picker."));
             }
             scope.save(&draft.names)?;
+        } else if draft.names.is_empty() {
+            route::reset_automatic()?;
         } else {
             route::save(&draft.names)?;
         }
@@ -194,6 +207,8 @@ impl Center {
     fn select(&mut self, app: &App, index: usize) {
         if let Some(draft) = &mut self.draft {
             draft.cursor = index.min(draft.devices.len().saturating_sub(1));
+        } else if self.advanced.is_some() {
+            self.advanced = Some(index);
         } else if let Some(tab) = app.desk.tabs.get(index) {
             self.slot = tab.id;
             self.refresh(app);
@@ -203,6 +218,9 @@ impl Center {
     fn selection(&self, app: &App) -> (usize, usize) {
         if let Some(draft) = &self.draft {
             (draft.cursor, draft.devices.len())
+        } else if let Some(i) = self.advanced {
+            let n = self.network(app).map_or(0, |net| net.addresses.len());
+            (i.min(n.saturating_sub(1)), n)
         } else {
             (
                 app.desk
@@ -223,12 +241,18 @@ impl Center {
                 ("Ctrl+S", "Save"),
                 ("Esc", "cancel"),
             ]
+        } else if self.advanced.is_some() {
+            vec![
+                ("↑↓", "choose"),
+                ("E", "Workspace route"),
+                ("G", "Global route"),
+                ("Esc", "back"),
+            ]
         } else {
             vec![
                 ("↑↓", "choose"),
                 ("Enter", "Open session"),
-                ("E", "Workspace route"),
-                ("G", "Global route"),
+                ("A", "Advanced network settings"),
                 ("R", "Reconnect"),
                 ("F5", "refresh"),
                 ("Esc", "close"),
@@ -238,10 +262,82 @@ impl Center {
 }
 
 impl App {
+    fn host_addresses(&self) -> Vec<(String, std::net::IpAddr)> {
+        let Some((host, caps)) = self.remote.connected_host() else {
+            return vec![];
+        };
+        let mut rows: Vec<_> = self
+            .metrics
+            .snapshot
+            .as_ref()
+            .filter(|s| {
+                s.remote && s.target == host && s.collected_at.elapsed() < Duration::from_secs(120)
+            })
+            .and_then(|s| s.metrics.network_addresses.as_ref())
+            .unwrap_or(&caps.network.addresses)
+            .iter()
+            .take(256)
+            .map(|(name, ip)| {
+                (
+                    name.chars()
+                        .filter(|c| !c.is_control())
+                        .take(48)
+                        .collect::<String>(),
+                    *ip,
+                )
+            })
+            .collect();
+        if let Some(ip) = caps.network.ssh_address {
+            if !rows.iter().any(|(_, a)| *a == ip) {
+                rows.push(("SSH".into(), ip));
+            }
+        }
+        rows.sort_unstable_by_key(|(_, ip)| (Some(*ip) != caps.network.ssh_address, *ip));
+        rows.dedup();
+        rows
+    }
+
+    pub(crate) fn ssh_route_menu(&mut self, args: &[String]) -> anyhow::Result<()> {
+        match args {
+            [] => {
+                self.open_connections();
+                if let Mode::Connections(mut center) = std::mem::take(&mut self.mode) {
+                    center.advanced = Some(0);
+                    let result = center.edit(self, true);
+                    self.mode = Mode::Connections(center);
+                    result?;
+                }
+            }
+            [op] if op == "system" => {
+                route::save(&[])?;
+                self.notify(t!("New SSH connections will use the system route"));
+            }
+            [op] if op == "auto" => {
+                route::reset_automatic()?;
+                self.notify(t!("Automatic routing"));
+            }
+            [op, names @ ..] if op == "use" && !names.is_empty() => {
+                route::save(names)?;
+                self.notify(t!(
+                    "New SSH connections will only use {names}",
+                    names = names.join(", ")
+                ));
+            }
+            _ => anyhow::bail!(t!("Usage: ssh route [auto | system | use <interface>…]")),
+        }
+        if !args.is_empty() {
+            self.route_monitor = Monitor::default();
+            self.remote.ssh.prefer_route(None);
+        }
+        Ok(())
+    }
+
     pub(crate) fn open_connections(&mut self) {
         let mut center = Center {
             slot: self.desk.id,
             global: vec![],
+            automatic: false,
+            advanced: None,
             custom: None,
             draft: None,
             note: None,
@@ -302,9 +398,17 @@ impl App {
             && key.code == KeyCode::Char('s')
             && editing
         {
-            center.save(self)
+            center.save(self).map(|()| {
+                self.route_monitor = Monitor::default();
+                self.remote.ssh.prefer_route(None);
+            })
         } else if key.modifiers.is_empty() {
             match key.code {
+                KeyCode::Esc if !editing && center.advanced.is_some() => {
+                    center.advanced = None;
+                    center.refresh(self);
+                    Ok(())
+                }
                 KeyCode::Esc if !editing => return,
                 KeyCode::Esc => {
                     center.draft = None;
@@ -329,6 +433,14 @@ impl App {
                     Ok(())
                 }
                 _ if editing => Ok(()),
+                KeyCode::Char('e') if center.advanced.is_some() => center.edit(self, false),
+                KeyCode::Char('g') if center.advanced.is_some() => center.edit(self, true),
+                _ if center.advanced.is_some() => Ok(()),
+                KeyCode::Char('a') => {
+                    center.advanced = Some(0);
+                    center.note = None;
+                    Ok(())
+                }
                 KeyCode::Enter if center.tab(self).is_some() => {
                     self.request_slot(center.slot, None);
                     return;
@@ -337,8 +449,6 @@ impl App {
                     self.request_slot(center.slot, Some("redial"));
                     return;
                 }
-                KeyCode::Char('e') => center.edit(self, false),
-                KeyCode::Char('g') => center.edit(self, true),
                 KeyCode::F(5) => {
                     center.refresh(self);
                     Ok(())
@@ -383,7 +493,9 @@ impl App {
             Some(names) => names,
             None => route::selected()?,
         };
+        let suggestion = self.route_monitor.suggestion().unwrap_or_default();
         let guard = vec![
+            suggestion.clone(),
             self.desk.id.to_string(),
             host.clone(),
             conn.generation().to_string(),
@@ -402,7 +514,18 @@ impl App {
             self.ask(robotou_core::Confirm {
                 title: t!("Reconnect {host}?", host),
                 message: t!("Terminals, port forwards and running tasks may be interrupted."),
-                items: vec![self.workspace_place().label(), policy(&names)],
+                items: vec![
+                    self.workspace_place().label(),
+                    if suggestion.is_empty() {
+                        if names.is_empty() && route::automatic()? {
+                            t!("Automatic routing")
+                        } else {
+                            policy(&names)
+                        }
+                    } else {
+                        suggestion
+                    },
+                ],
                 yes: t!("Reconnect"),
                 command: "ssh.redial".into(),
                 args: guard,

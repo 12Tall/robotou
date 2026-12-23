@@ -150,20 +150,22 @@ impl FileWebPreviewPermit {
         &self,
         path: &ScopedPath,
         view: robotou_server::pixels::View,
+        previous: Option<&robotou_server::pixels::Previous>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Option<(robotou_server::pixels::Frame, Version)>, String> {
         self.check_path(path)?;
-        if self
-            .files
-            .scoped_stat(path)
-            .map_err(|e| e.to_string())?
-            .is_some_and(|m| m.size <= 2 << 20)
+        if previous.is_none()
+            && self
+                .files
+                .scoped_stat(path)
+                .map_err(|e| e.to_string())?
+                .is_some_and(|m| m.size <= 2 << 20)
         {
             return Ok(None);
         }
         let result = self
             .files
-            .scoped_image(path, view, &|| cancel() || !self.active())
+            .scoped_image(path, view, previous, &|| cancel() || !self.active())
             .map_err(|e| e.to_string())?;
         self.check_path(path)?;
         Ok(result)

@@ -20,7 +20,7 @@ The default preset uses Alt+A and Alt+N so
 terminals that cannot distinguish Ctrl+Shift from Ctrl can use them directly.
 Your own keymap takes precedence. Text fields and shells keep their editing keys.
 
-In the Linux [SSH interface picker](#linux-ssh-interfaces), use ↑/↓ to move and Space or Enter to
+In the Linux [SSH interface picker](#automatic-ssh-routing-on-linux), use ↑/↓ to move and Space or Enter to
 toggle an interface. Ctrl+S applies the selection to future connections. Esc discards the changes.
 
 ### Mac keyboards and SSH
@@ -238,6 +238,17 @@ The editor displays a snapshot with clickable document links. Use a browser for 
 
 ## Navigation
 
+**Sticky scroll** keeps up to three parent rows visible as you scroll a tree.
+Click a pinned row to return to it. The branch stays open. Arrow keys keep the current item below the pinned rows.
+A one-row pane shows just the current item. The scrollbar still covers the full list.
+
+This works in local and SSH file trees, Git Changes and commit files, both database trees,
+memo folders, mail accounts and debug variables. Problems, Replace and Sessions also pin group headings.
+
+| Open `panels` | Scroll to `row_083.rs` | Click the pinned `panels` row |
+| --- | --- | --- |
+| ![Expanded tree](architecture/sticky-head.png) | ![Three pinned folders](architecture/sticky-scrolled.png) | ![Folder still open](architecture/sticky-clicked.png) |
+
 A new workspace shows the files tree and the editor. Git, the terminal and the agent are
 hidden until you open them: click `git`, `term` or `agent` at the right of the top row, or use
 Alt+4 for the terminal. Panes are separated by a line; the focused pane's title is highlighted.
@@ -266,7 +277,7 @@ Alt+4 for the terminal. Panes are separated by a line; the focused pane's title 
 | Open a folder, a host, a recent workspace or a session | Alt+O (`workspaces`), or the Sessions menu |
 | Switch or manage live projects | Alt+I (Sessions), Alt+Shift+PageUp/PageDown to cycle |
 | Move the active project to another terminal and back (Linux and Windows) | Sessions → Show project in a separate window / Return to main window (`session popout`) |
-| Open a folder / its parent | `workspace open <folder>` / `workspace parent` (folders are offered as you type) |
+| Open a folder | `workspace open <folder>` (folders are offered as you type) |
 | What you changed: this file (unsaved edits, then since the last commit), or everything | Alt+D (`changes`); again on the diff for every file |
 | Quote a read-only diff in the Agent draft | **a** uses the selection, or the entire diff if nothing is selected |
 | Commit / push (the palette asks or waits for Enter before doing it) | Ctrl+K / Ctrl+Shift+K; both stay in the shell in a terminal. If Shift is not reported, open the palette, type `git push`, then press Enter |
@@ -907,13 +918,12 @@ Inside Robotou, relative paths in `workspace open` use the local workspace. New 
 
 Automatic `folder-*` sessions are one per local or remote folder, so each folder's tabs, open
 files and panels come back when that folder is opened again. A session saved under a name instead
-**follows the window**: `workspace parent`, `workspace open`, `remote open`, and `remote close`
+**follows the window**: `workspace open`, `remote open`, and `remote close`
 keep that name and make it remember the new local or remote place. Picking a **recent**
 folder or host instead opens its own workspace; it cannot retarget the last named session.
 
-`workspace parent` opens the folder above the current local or remote workspace;
-the same action is the `..` row at the top of the files panel. Switching saves the layout of the
-one you leave. Replacing a workspace in place still asks about unsaved files. `robotou <folder>` starts in a
+Switching saves the layout of the workspace you leave.
+Replacing a workspace in place still asks about unsaved files. `robotou <folder>` starts in a
 local folder. `robotou host:path` and `robotou user@host:path` use the same remote-open path as the
 in-app command; an empty path (`user@host:`) means the host account's home folder, and bracketed
 IPv6 is accepted (`user@[2001:db8::1]:/srv/app`). An existing local path wins when it contains a
@@ -1053,16 +1063,16 @@ each one while locked and deletes only those still eligible.
 
 ### Files panel
 
-The first row is `..` when the workspace has a known parent; Enter or a double click opens that
-parent as the workspace, and selects the folder you came from. At `/`, a drive or a share there is
-no `..`. Backspace selects the folder holding an entry, and on the top folder selects `..`; it never
-opens anything. ↑↓ choose, ←/→ fold and unfold, Enter opens a file (or folds a folder), F5 reads the tree
-again. Space marks or unmarks the chosen entry and moves down; Shift+↑/↓ extends the marks in
+The first row is the workspace root, locally and over SSH. Home selects it.
+Backspace selects the containing folder and stops at the root. Folder pickers can still browse up.
+Use ↑/↓ to choose an entry and ←/→ to fold or expand a folder.
+Enter or a double click opens a file or toggles a folder. F5 refreshes the tree.
+Space marks or unmarks the chosen entry and moves down; Shift+↑/↓ extends the marks in
 either direction, Ctrl+A marks the shown entries in its folder, and Esc clears marks. Ctrl+click
 toggles a mark and Shift+click marks from the selected entry. A plain click clears marks; pressing
 a marked entry can instead drag all marked entries, and releasing without dragging clears them.
-Marked rows have a `✓`, and the panel title counts marks even inside folded folders. `..` is not
-an entry: it cannot be marked or used by file operations. Marks follow their paths through
+Marked rows have a `✓`, and the panel title counts marks even inside folded folders.
+The workspace root cannot be marked. Marks follow their paths through
 refreshes and are not saved in the session. Enter opens all marked files
 (folders are skipped, and more than 20 files asks again).
 
@@ -1982,23 +1992,51 @@ seven days without a refresh. An unreachable address is skipped for ten minutes.
 A new address learned during fallback is eligible on the next connection.
 Close the client and remove this cache to forget all learned addresses.
 
-### Linux SSH interfaces
+### Automatic SSH routing on Linux
 
-Click the workspace in the bottom status bar and choose **SSH network interfaces…**.
-Alternatively, open Actions (Alt+A by default) and run `ssh route`.
-Click an interface or press Space to toggle it. The final row describes what will be saved.
-Click that row or press Ctrl+S to apply. Press Esc to discard the selection.
+Open **Sessions → Connection center** or click the workspace in the status bar and choose
+**Connection center**. New installations use automatic routing. An established SSH session
+stays connected until you confirm a reconnect or the connection drops.
+
+**Advanced network settings** lists the SSH host's IPv4 and IPv6 addresses by interface.
+The dot marks the server side of the current connection. Updated Unix workspace servers
+send the list on the first workspace metrics request. Once a minute the client sends a change
+token with an ordinary status request. The server includes the list only when it has changed.
+Fast counters such as CPU utilization and I/O rates still share one sample every two seconds
+by default. Changing the workspace or reconnecting clears the previous address cache.
+With older servers or telemetry disabled,
+eligible POSIX logins use the address list collected at sign-in. At most 256 entries are shown.
+
+For direct connections the client checks every five minutes. It compares the current address
+with up to four alternatives on the configured SSH port. Each measurement opens and closes
+a TCP connection without sending login data. These connections may appear in server logs.
+The configured SSH hostname must resolve to both addresses. The current address can also
+be a learned IPv6 address already authenticated by SSH with strict host key checking.
+The alternate must also appear in the host inventory. Loopback, link-local and multicast
+addresses are excluded. A single literal IP without a previously authenticated alternative has no route to compare.
+
+The client suggests a reconnect when the same address saves at least 20 ms and 30% on TCP
+setup in three consecutive checks. Repeated notices for that address are muted for a day
+within the session. Open **Connection center → Reconnect** to review the suggestion.
+New logins and reconnects can use a recent winning address with strict host key checking
+against the original SSH identity. A connection failure before authentication can fall back to
+the original destination. Measured preferences expire after 11 minutes without a refresh.
+
+Automatic comparisons follow system routing, including VPN policies. Explicit routes, jumps,
+SSH proxies, fixed address families and explicit bindings disable direct comparison.
+Use `ssh route system` to turn off background comparisons and `ssh route auto` to restore them.
+
+#### Advanced interface settings
+
+Choose **Advanced network settings**, then **Workspace route** or **Global route**.
+Click a device or press Space to toggle it. Press Ctrl+S to save or Esc to cancel.
+Workspace settings take precedence over the client default. Offline selections stay visible.
 
 | Checked interfaces | What happens on the next connection |
 | --- | --- |
-| None (default) | Use the system and OpenSSH settings. |
+| None | Inherit the global setting, or reset the global setting to automatic. |
 | One | Use only that interface. If it goes offline, the connection fails. |
 | Two or more | Rank the checked interfaces and retry only within that set. |
-
-The `ssh route` picker sets the default on this Linux client. An explicit workspace selection
-takes precedence, even when the selected device goes offline. Clear the workspace selection
-to inherit the global default. Clear the global selection to restore system routing.
-Offline devices remain visible until removed. Existing sessions stay on their original interface.
 
 Smart selection compares recent TCP connection times and failures for each destination
 with the number of active workspace server connections on each interface. The history
@@ -2022,8 +2060,8 @@ Selecting another row leaves the current editor, terminal and drafts in place.
 | --- | --- |
 | Move between running workspaces | ↑ / ↓, Home / End or click a row |
 | Switch to the selected workspace | Enter |
-| Edit only that SSH workspace's route | E |
-| Edit the client-wide default | G |
+| View host addresses and advanced network settings | A |
+| Edit the selected SSH workspace or global default in advanced settings | E or G |
 | Toggle a device, then apply or discard | Space or Enter, then Ctrl+S or Esc |
 | Request a new login for the selected SSH session | R, then confirm |
 | Refresh the settings or close | F5 or Esc |
@@ -2032,7 +2070,7 @@ The main table shows the active interface, address family and recent round-trip 
 reported by workspace telemetry. A dash means no measurement is available.
 The interface picker shows active bound connections on this machine. TCP setup times and
 failures are recent observations for the selected connection's endpoint, including its port.
-They can differ from live application RTT. No extra network probes run when you browse this list.
+They can differ from live application RTT. Opening the list does not trigger a comparison.
 
 Overrides are local to a profile ID or SSH destination and its remote folder.
 For a connected workspace under the remote home folder, reopening by absolute path or
@@ -2068,7 +2106,8 @@ An active transfer or workspace operation may need to finish first.
 | Show the connection and route | `ssh status` |
 | Inspect running workspaces on Linux | `session connections` |
 | Confirm a new SSH login for this session on Linux | `ssh reconnect` |
-| Choose default local interfaces on Linux | `ssh route` |
+| Open the advanced global interface settings on Linux | `ssh route` |
+| Restore automatic routing | `ssh route auto` |
 | Restrict new connections to one interface | `ssh route use wlp4s0` |
 | Balance new connections across a set | `ssh route use wlp4s0 tun0` |
 | Restore system routing | `ssh route system` |

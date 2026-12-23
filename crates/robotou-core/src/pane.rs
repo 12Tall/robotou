@@ -1006,7 +1006,7 @@ pub trait Pane: std::any::Any {
         None
     }
 
-    /// File-tree command targets, in visible order. Never includes the synthetic `..` row.
+    /// File-tree command targets, in visible order.
     fn file_selection(&self) -> Vec<PathBuf> {
         Vec::new()
     }

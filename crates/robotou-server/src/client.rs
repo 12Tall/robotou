@@ -953,13 +953,23 @@ impl Client {
         &self,
         root: Option<&str>,
     ) -> io::Result<Option<(HostMetrics, Duration)>> {
+        self.workspace_metrics_since(root, None)
+    }
+
+    /// Request address changes on a slow cadence over the existing metrics channel.
+    pub fn workspace_metrics_since(
+        &self,
+        root: Option<&str>,
+        known: Option<u64>,
+    ) -> io::Result<Option<(HostMetrics, Duration)>> {
         if !self.supports_metrics() {
             return Ok(None);
         }
         let op = match root {
-            Some(path) if self.can(crate::proto::CAN_WORKSPACE_METRICS) => {
-                Op::WorkspaceMetrics { root: path.into() }
-            }
+            Some(path) if self.can(crate::proto::CAN_WORKSPACE_METRICS) => Op::WorkspaceMetrics {
+                root: path.into(),
+                known_addresses: known.filter(|_| self.can(crate::proto::CAN_NETWORK_ADDRESSES)),
+            },
             _ => Op::Metrics,
         };
         let started = Instant::now();
@@ -1191,12 +1201,32 @@ impl Client {
         view: crate::pixels::View,
         cancel: &dyn Fn() -> bool,
     ) -> io::Result<(crate::pixels::Frame, FileVersion)> {
+        self.scoped_image_after(root, path, view, None, cancel)
+    }
+
+    pub fn scoped_image_after(
+        &self,
+        root: &str,
+        path: &str,
+        view: crate::pixels::View,
+        previous: Option<&crate::pixels::Previous>,
+        cancel: &dyn Fn() -> bool,
+    ) -> io::Result<(crate::pixels::Frame, FileVersion)> {
         self.require_scoped_files()?;
         view.validate()?;
         if !self.can(crate::pixels::CAP) {
             return Err(io::ErrorKind::Unsupported.into());
         }
+        let previous = previous.filter(|p| {
+            p.base.view.zoom == view.zoom
+                && match view.zoom {
+                    0 => false,
+                    1000 => self.can(crate::pixels::PAN_CAP),
+                    _ => self.can(crate::pixels::SCALED_PAN_CAP),
+                }
+        });
         let (channel, reply) = self.open(Op::ScopedImage {
+            previous: previous.map(|p| p.base),
             root: root.into(),
             path: path.into(),
             view,
@@ -1205,7 +1235,15 @@ impl Client {
             serde_json::from_value(reply).map_err(io::Error::other)?;
         let shape = view.shape(opened.source)?;
         let bytes = read_cancellable(&channel, crate::pixels::MAX_WIRE, path, cancel)?;
-        Ok((crate::pixels::unpack(&bytes, shape)?, opened.version))
+        let reuse = if opened.reused {
+            let old = previous.ok_or(io::ErrorKind::InvalidData)?;
+            let overlap = crate::pixels::overlap(old.base, view, opened.version, opened.source)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            Some((old, overlap))
+        } else {
+            None
+        };
+        Ok((crate::pixels::unpack(&bytes, shape, reuse)?, opened.version))
     }
 
     /// Reads a confined regular file and returns the version of exactly the returned bytes.

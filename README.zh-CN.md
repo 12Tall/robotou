@@ -4,9 +4,7 @@
 
 # robotou
 
-> **Linux、Windows 与 macOS 桌面预览版** · [v0.10.0-preview.2 · 下载、系统依赖和独立试用](https://github.com/12Tall/robotou/releases/tag/v0.10.0-preview.2)
->
-> 本桌面分支从 v0.4.1 分出，下方在线安装命令指向稳定版。
+> **Linux、Windows 与 macOS** · [下载 v0.10.0 和查看升级说明](https://github.com/12Tall/robotou/releases/tag/v0.10.0)
 
 [English](README.md) | 简体中文
 
@@ -15,7 +13,7 @@
 > 状态：早期。里程碑 1–7、SQLite 和设置编辑器已经实现。剩余工作和验证情况见
 > [路线图](docs/roadmap.md)。
 
-## Linux 桌面预览
+## Linux 桌面效果
 
 在编辑器里对照智能体建议的修改，逐个勾选要写入 SSH 主机的文件。
 
@@ -26,6 +24,8 @@
 | [![在收件箱右侧直接阅读带排版的会议邀请](docs/architecture/desktop-mail-body.png)](docs/architecture/desktop-mail-body.png) | [![按月查看农历和节气，右侧列出选中日期的待办和日程](docs/architecture/desktop-planner-month.png)](docs/architecture/desktop-planner-month.png) |
 | **SQL 控制台** | **Markdown 备忘与 LaTeX 公式** |
 | [![上方编写 SQLite 查询，下方查看结果表格](docs/architecture/desktop-sql.png)](docs/architecture/desktop-sql.png) | [![带有行间公式和任务清单的实验笔记](docs/architecture/desktop-memo.png)](docs/architecture/desktop-memo.png) |
+| **SSH 连接中心** | **HTML 与 Canvas 预览** |
+| [![SSH 连接中心](docs/architecture/desktop-connections.png)](docs/architecture/desktop-connections.png) | [![HTML 与 Canvas 预览](docs/architecture/desktop-workspace-ux-preview.png)](docs/architecture/desktop-workspace-ux-preview.png) |
 
 ## 现有功能
 
@@ -140,6 +140,7 @@ cargo run --no-default-features --features mail
 - [半透明桌面月历](docs/architecture/desktop-wallpaper.png)在右下角显示农历、节日和二十四节气。启用日历插件后，标出有日程的日期，并列出今天的时间和标题。
 - 屏幕共享时能看到日程标题。如需隐藏桌面月历，在用户配置 `[desktop]` 下设置 `calendar_wallpaper = false` 并重启。
 - 通过 **Alt+I** 管理会话，**Alt+4** 切换内置终端，**Alt+A** 搜索操作。Ctrl 加减号缩放，Ctrl+0 复位，macOS 使用 Command。
+- 滚动文件树、Git、数据库、备忘录等树形列表时，[顶部最多固定三级父节点](docs/usage.md#navigation)。点击吸顶行可定位到该节点，保持分支展开。
 - 从文件树拖到内置智能体，或右键添加文件、编辑器选区到草稿。可先点引用预览，点 × 移除。图片仅附带元数据。
 - [审查文件修改](docs/architecture/desktop-agent.png)时，按 Enter 批准，Esc 拒绝。等待期间本地文件或编辑器内容有变化时，需重新审查。选「全部批准」会放行本次对话中同一工具的后续调用。
 - 按 **Alt+9** 查看[彩色 Git 历史](docs/architecture/desktop-git.png)。文件树打开且空间足够时，Git 横跨文件树和编辑区下方。打开终端后，Git 回到左栏。
@@ -186,16 +187,15 @@ Markdown 和 HTML 预览按 **e** 原位编辑。点击文件链接或按 Tab �
 
 跳板机、代理、绑定接口和显式地址族设置优先。认证失败或主机密钥异常时停止切换。详见[连接策略](docs/usage.md#workspace-ipv6)。
 
-## Linux 选择本机 SSH 出口
+## Linux SSH 自动选线
 
-点击底部工作区 → **SSH 出口网卡…**，或按 Alt+A 输入 `ssh route`。空格勾选，Ctrl+S 保存，Esc 取消。
-单选只走这一张网卡，多选只在勾选范围内按建连耗时、失败记录和连接数均衡。全部取消并保存可恢复系统默认出口。
+打开 **会话 → [连接中心](docs/architecture/desktop-connections.png)** 查看当前线路和延迟。
+默认每 5 分钟比较符合条件的 SSH 地址，连续 3 次明显更快才提醒。按 R 确认重连，可能中断终端、端口转发和运行中的任务。
 
-打开 **会话 → [连接中心](docs/architecture/desktop-connections.png)**，选中项目，按 E 设置该工作区出口，按 G 设置全局出口。
-单独设置的工作区优先使用自己的网卡。清空项目勾选并保存，恢复继承全局出口。
+按 A 打开高级网络设置，查看远端主机的 IPv4 和 IPv6。按 E 设置该工作区的出口，按 G 设置全局出口。
+空格勾选，Ctrl+S 保存，Esc 取消。单选固定网卡，多选只在所选范围内均衡。清空工作区设置后继承全局选择。
 
-新设置在下次连接时生效。按 R 可在确认后立即重连，可能中断终端、端口转发和运行中的任务。
-按 Enter 切换到选中的会话。详见[出口设置和限制](docs/usage.md#linux-ssh-interfaces)。
+代理、跳板机和手动绑定优先。详见[自动选线的条件和限制](docs/usage.md#automatic-ssh-routing-on-linux)。
 
 ## 远程服务端更新
 
@@ -404,10 +404,30 @@ robotou --version        # robotou 0.1.0 (7248187)：构建所用的提交
 `[update] auto = true` 会同时安装它，`check = false` 则不再检查。自己构建的版本（`cargo build`）
 从不检查，`robotou update` 只有加上 `--force` 才会替换它。
 
+## 卸载客户端
+
+先保存工作，断开网盘挂载并退出 Robotou。如需一并移除本机终端服务，请在卸载客户端前运行
+`robotou server uninstall`。这会结束该服务上的终端和任务。
+
+macOS 和 Linux
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/12Tall/robotou/main/install.sh | sh -s -- --uninstall
+```
+
+Windows PowerShell
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/12Tall/robotou/main/install.ps1))) -Uninstall
+```
+
+卸载保留设置、会话、凭据和项目文件。自定义安装目录请沿用安装时的 `ROBOTOU_INSTALL_DIR`。
+完成后重新打开终端。[离线卸载与清理范围](docs/install.md#uninstall)
+
 ## 发布
 
-[最新正式版](https://github.com/12Tall/robotou/releases/latest) 提供 Linux（x86_64）、Windows（x86_64）
-和不依赖系统 libc 的 Linux 静态构建（x86_64、aarch64）。例如：
+[最新正式版](https://github.com/12Tall/robotou/releases/latest) 提供 Linux（x86_64、ARM64）、Windows x64、
+macOS（Intel、Apple Silicon）及 Linux 静态终端和服务端。例如：
 
 ```sh
 curl -L https://github.com/12Tall/robotou/releases/latest/download/robotou-x86_64-unknown-linux-gnu.tar.gz | tar xz

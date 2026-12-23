@@ -97,13 +97,14 @@ impl Notebook {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) if over(self.layout.list) => {
-                let index = self.first + usize::from(ev.row - self.layout.list.y);
+                let slot = usize::from(ev.row - self.layout.list.y);
+                let index = self.tree.sticky.source(self.first, slot);
                 if matches!(self.tree.nodes.get(index), Some(tree::Node::Memo(_))) {
                     self.expanded = self.layout.list.width < 72
                         && self.layout.preview.is_empty()
                         && self.layout.list.width == self.layout.width;
                 }
-                self.tree_select(index, true);
+                self.tree_select(index, !self.tree.sticky.pinned(slot));
             }
             _ => return Handled::No,
         }
@@ -192,20 +193,19 @@ impl Notebook {
         if left > 0 {
             self.layout.list = Rect::new(0, top, left, height);
             let cursor = self.cursor();
-            self.first = self
-                .first
-                .min(cursor)
-                .max((cursor + 1).saturating_sub(height as usize));
+            let nodes = &self.tree.nodes;
+            self.tree.sticky = robotou_core::StickyRows::follow(
+                &mut self.first,
+                height.into(),
+                nodes.len(),
+                cursor,
+                |i| usize::from(matches!(nodes[i], tree::Node::Memo(_))),
+            );
             Line::styled(format!("  {}", tr("Folders")), muted).render(row(0, y, left), buf);
-            for (j, node) in self
-                .tree
-                .nodes
-                .iter()
-                .enumerate()
-                .skip(self.first)
-                .take(height as usize)
-            {
-                let line = row(0, top + (j - self.first) as u16, left);
+            for slot in 0..usize::from(height).min(nodes.len().saturating_sub(self.first)) {
+                let j = self.tree.sticky.source(self.first, slot);
+                let node = &nodes[j];
+                let line = row(0, top + slot as u16, left);
                 let (label, style) = match *node {
                     tree::Node::Folder(id) => {
                         let name = self
@@ -228,7 +228,7 @@ impl Notebook {
                 let style = if j == cursor {
                     accent.bg(Color::Rgb(34, 67, 83))
                 } else {
-                    style
+                    self.tree.sticky.style(slot, style)
                 };
                 buf.set_style(line, style);
                 Line::styled(label, style).render(line, buf);

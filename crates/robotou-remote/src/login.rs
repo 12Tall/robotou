@@ -185,13 +185,35 @@ pub fn connect(
         extra.extend(ssh.args(destination, &command));
         connect_once(ssh, destination, attempt, cancel, extra)
     };
-    let (mut found, route) = if let Some((ip, args)) = plan.preferred(ssh) {
+    #[cfg(target_os = "linux")]
+    let measured = ssh.measured_args(&plan, destination);
+    #[cfg(not(target_os = "linux"))]
+    let measured: Option<Vec<String>> = None;
+    let (mut found, route) = if let Some(args) = measured {
+        match run(&mut attempt, args) {
+            Err(err) if !attempt.reported && crate::address::can_fallback(&err) => {
+                #[cfg(target_os = "linux")]
+                ssh.prefer_route(None);
+                (run(&mut attempt, Vec::new())?, Some(SshRoute::Configured))
+            }
+            Ok(found) => (found, Some(SshRoute::Measured)),
+            Err(err) => return Err(err),
+        }
+    } else if let Some((ip, args)) = plan.preferred(ssh) {
         match run(&mut attempt, args) {
             Err(err) if !attempt.reported && crate::address::can_fallback(&err) => {
                 plan.cool_down(ip);
                 (run(&mut attempt, Vec::new())?, Some(SshRoute::Fallback))
             }
-            Ok(found) => (found, Some(SshRoute::Preferred)),
+            Ok(found) => {
+                #[cfg(target_os = "linux")]
+                let found = {
+                    let mut connected = found;
+                    connected.caps.network.authenticated_peer = Some(ip.into());
+                    connected
+                };
+                (found, Some(SshRoute::Preferred))
+            }
             Err(err) => return Err(err),
         }
     } else {

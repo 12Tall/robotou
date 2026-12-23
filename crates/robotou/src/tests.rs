@@ -4404,7 +4404,11 @@ fn named_session_persists_local_parent_and_child() {
     app.session_name = NAME.into();
     app.session_lock = Some(lock);
     app.save_now().unwrap();
-    app.execute("workspace.parent", Vec::new()).unwrap();
+    app.execute(
+        "workspace.open",
+        vec![parent_path.to_string_lossy().into_owned()],
+    )
+    .unwrap();
     let mut next = app.switch_to.take().expect("parent switch");
     assert_eq!(next.session, NAME);
     assert!(next.lock.is_some());
@@ -4453,7 +4457,7 @@ fn named_session_persists_local_parent_and_child() {
 }
 
 #[test]
-fn workspace_parent_asks_for_unsaved_text_then_selects_the_folder_left() {
+fn opening_a_folder_asks_for_unsaved_text() {
     let parent = tempfile::tempdir().unwrap();
     let child = parent.path().join("child");
     std::fs::create_dir(&child).unwrap();
@@ -4464,18 +4468,21 @@ fn workspace_parent_asks_for_unsaved_text_then_selects_the_folder_left() {
     app.execute("editor.insert_text", vec!["unsaved ".into()])
         .unwrap();
 
-    app.execute("workspace.parent", Vec::new()).unwrap();
+    app.execute(
+        "workspace.open",
+        vec![parent.path().to_string_lossy().into_owned()],
+    )
+    .unwrap();
     assert!(app.switch_to.is_none());
     assert!(crate::confirm::asked(&app).contains("Leave this workspace?"));
 
     app.answer_confirm(true);
     let switched = app.switch_to.expect("agreeing switches");
     assert_eq!(switched.folder, Some(real_path(parent.path())));
-    assert_eq!(switched.select, Some(real_path(&child)));
 }
 
 #[test]
-fn enter_on_parent_asks_cancel_is_chosen_first_and_y_goes_ahead() {
+fn opening_a_folder_defaults_to_cancel_and_y_goes_ahead() {
     let parent = tempfile::tempdir().unwrap();
     let child = parent.path().join("child");
     std::fs::create_dir(&child).unwrap();
@@ -4485,17 +4492,23 @@ fn enter_on_parent_asks_cancel_is_chosen_first_and_y_goes_ahead() {
     app.open_file(file);
     app.execute("editor.insert_text", vec!["unsaved ".into()])
         .unwrap();
-    press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
-    press(&mut app, KeyCode::Home, KeyModifiers::NONE);
 
-    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    app.execute(
+        "workspace.open",
+        vec![parent.path().to_string_lossy().into_owned()],
+    )
+    .unwrap();
     assert!(crate::confirm::asked(&app).contains("note.txt"));
     // Enter again presses Cancel, chosen at first: nothing is lost by a key pressed twice.
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(matches!(app.mode, Mode::Normal));
     assert!(app.switch_to.is_none());
 
-    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    app.execute(
+        "workspace.open",
+        vec![parent.path().to_string_lossy().into_owned()],
+    )
+    .unwrap();
     press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
     assert_eq!(
         app.switch_to
@@ -4508,7 +4521,7 @@ fn enter_on_parent_asks_cancel_is_chosen_first_and_y_goes_ahead() {
 }
 
 #[test]
-fn esc_cancels_the_parent_question_and_the_next_enter_asks_again() {
+fn esc_cancels_switching_folders_and_the_next_open_asks_again() {
     let parent = tempfile::tempdir().unwrap();
     let child = parent.path().join("child");
     std::fs::create_dir(&child).unwrap();
@@ -4518,19 +4531,25 @@ fn esc_cancels_the_parent_question_and_the_next_enter_asks_again() {
     app.open_file(file);
     app.execute("editor.insert_text", vec!["unsaved ".into()])
         .unwrap();
-    press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
-    press(&mut app, KeyCode::Home, KeyModifiers::NONE);
-    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    app.execute(
+        "workspace.open",
+        vec![parent.path().to_string_lossy().into_owned()],
+    )
+    .unwrap();
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(matches!(app.mode, Mode::Normal));
 
-    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    app.execute(
+        "workspace.open",
+        vec![parent.path().to_string_lossy().into_owned()],
+    )
+    .unwrap();
     assert!(app.switch_to.is_none());
     assert!(crate::confirm::asked(&app).contains("note.txt"));
 }
 
 #[test]
-fn parent_and_quit_questions_do_not_confirm_each_other() {
+fn open_folder_and_quit_questions_do_not_confirm_each_other() {
     let parent = tempfile::tempdir().unwrap();
     let child = parent.path().join("child");
     std::fs::create_dir(&child).unwrap();
@@ -4541,20 +4560,28 @@ fn parent_and_quit_questions_do_not_confirm_each_other() {
     app.execute("editor.insert_text", vec!["unsaved ".into()])
         .unwrap();
 
-    app.execute("workspace.parent", Vec::new()).unwrap();
+    app.execute(
+        "workspace.open",
+        vec![parent.path().to_string_lossy().into_owned()],
+    )
+    .unwrap();
     assert!(crate::confirm::asked(&app).contains("Leave this workspace?"));
     app.execute("app.quit", Vec::new()).unwrap();
     assert!(!app.quit);
     assert!(crate::confirm::asked(&app).contains("Quit robotou?"));
     app.answer_confirm(false);
 
-    app.execute("workspace.parent", Vec::new()).unwrap();
+    app.execute(
+        "workspace.open",
+        vec![parent.path().to_string_lossy().into_owned()],
+    )
+    .unwrap();
     assert!(app.switch_to.is_none());
     assert!(crate::confirm::asked(&app).contains("note.txt"));
 }
 
 #[test]
-fn a_double_click_on_parent_asks_in_the_box_and_its_button_goes_ahead() {
+fn double_clicking_the_root_stays_put_and_explicit_open_asks_first() {
     let parent = tempfile::tempdir().unwrap();
     let child = parent.path().join("child");
     std::fs::create_dir(&child).unwrap();
@@ -4579,6 +4606,13 @@ fn a_double_click_on_parent_asks_in_the_box_and_its_button_goes_ahead() {
         );
     }
     assert!(app.switch_to.is_none());
+    assert!(matches!(app.mode, Mode::Normal));
+    assert_eq!(real_path(&app.files_root()), real_path(&child));
+    app.execute(
+        "workspace.open",
+        vec![parent.path().to_string_lossy().into_owned()],
+    )
+    .unwrap();
     let asked = crate::confirm::asked(&app);
     assert!(
         asked.contains("Leave this workspace?") && asked.contains("note.txt"),
@@ -4590,7 +4624,6 @@ fn a_double_click_on_parent_asks_in_the_box_and_its_button_goes_ahead() {
     click(&mut app, x, y);
     let switched = app.switch_to.expect("the button goes ahead");
     assert_eq!(switched.folder, Some(real_path(parent.path())));
-    assert_eq!(switched.select, Some(real_path(&child)));
 }
 
 #[test]
@@ -4830,7 +4863,6 @@ fn a_failed_session_save_keeps_the_current_workspace_running() {
         fresh: true,
         follow_named: false,
         recent_remote: None,
-        select: None,
     });
     assert!(!app.quit);
     assert!(app.switch_to.is_none());
@@ -4904,29 +4936,19 @@ fn quit_and_workspace_switch_questions_do_not_confirm_each_other() {
 }
 
 #[test]
-fn going_up_from_git_keeps_it_hidden_and_selects_the_parent_root() {
-    let parent = tempfile::tempdir().unwrap();
-    let git = parent.path().join(".git");
-    std::fs::create_dir(&git).unwrap();
-    let mut app = App::new_with_root(&git);
+fn navigation_at_the_file_tree_root_keeps_the_workspace() {
+    let project = tempfile::tempdir().unwrap();
+    let mut app = App::new_with_root(project.path());
     press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT);
-    press(&mut app, KeyCode::Home, KeyModifiers::NONE);
-    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    let selected = app
-        .switch_to
-        .as_ref()
-        .and_then(|switch| switch.select.clone())
-        .expect("the departed folder");
-
-    let mut pane = robotou_files::FilesPane::new(parent.path());
-    pane.reveal(selected);
-    assert!(pane.wait_idle(Duration::from_secs(10)));
-    let state = robotou_core::Pane::save_state(&pane);
-    assert_eq!(state["selected"], "");
+    for key in [KeyCode::Home, KeyCode::Backspace, KeyCode::Enter] {
+        press(&mut app, key, KeyModifiers::NONE);
+        assert!(app.switch_to.is_none());
+        assert_eq!(real_path(&app.files_root()), real_path(project.path()));
+    }
 }
 
 #[test]
-fn parent_row_is_not_previewed_or_opened_outside() {
+fn files_root_is_not_previewed_or_opened_outside() {
     let project = tempfile::tempdir().unwrap();
     let child = project.path().join("child");
     std::fs::create_dir(&child).unwrap();
@@ -4950,31 +4972,12 @@ fn parent_row_is_not_previewed_or_opened_outside() {
 }
 
 #[test]
-fn workspace_parent_reports_a_top_or_an_unknown_root() {
-    let fixture = Fixture::new();
-    let backend = std::sync::Arc::new(robotou_core::workspace_fs::LocalBackend::new(
-        &fixture.root(),
-    ));
+fn removed_workspace_commands_cannot_trigger_a_switch() {
     let mut app = App::new_default();
-    app.panes.insert(
-        app.docks.files,
-        Box::new(robotou_files::FilesPane::with_backend(
-            std::path::Path::new("/"),
-            backend.clone(),
-        )),
-    );
-    app.execute("workspace.parent", Vec::new()).unwrap();
-    assert_eq!(status_text(&app), Some("there is no parent folder"));
-
-    app.panes.insert(
-        app.docks.files,
-        Box::new(robotou_files::FilesPane::with_backend(
-            std::path::Path::new("relative"),
-            backend,
-        )),
-    );
-    app.execute("workspace.parent", Vec::new()).unwrap();
-    assert_eq!(status_text(&app), Some("the parent folder is not known"));
+    for command in ["workspace.parent", "workspace.parent_selected"] {
+        assert!(app.execute(command, vec![]).is_err());
+        assert!(app.switch_to.is_none());
+    }
 }
 
 #[test]
@@ -8971,10 +8974,7 @@ fn a_pane_gives_the_tooltip_for_the_cell_under_the_pointer() {
     draw(&mut app);
     let files = app.docks.files;
     let inner = app.pane_inner(files).unwrap();
-    // The first row is the parent, then the root with its full path.
     let tip = app.tooltip_at((inner.x + 2, inner.y)).unwrap();
-    assert_eq!(tip[0], "..");
-    let tip = app.tooltip_at((inner.x + 2, inner.y + 1)).unwrap();
     assert_eq!(tip[0], app.files_root().display().to_string());
     // On the border, nothing.
     assert_eq!(app.tooltip_at((inner.x + 2, inner.y - 1)), None);

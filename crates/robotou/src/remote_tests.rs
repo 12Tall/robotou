@@ -169,10 +169,8 @@ fn mark_awkward_host_files(app: &mut App, host: &DirFiles) {
     }
     press(app, KeyCode::Home);
     press(app, KeyCode::Down);
-    press(app, KeyCode::Down);
     press(app, KeyCode::Left);
     press(app, KeyCode::Home);
-    press(app, KeyCode::Down);
     press(app, KeyCode::Down);
     let mut entries: Vec<(String, bool)> = std::fs::read_dir(&host.root)
         .unwrap()
@@ -2446,7 +2444,7 @@ fn named_session_persists_remote_parent_child_cross_host_and_close() {
     app.remote.open_files = open_host_or_subfolder;
     app.remote_open_at("dev", Some("/home/deb/p/src".into()));
     settle(&mut app);
-    app.execute("workspace.parent", Vec::new()).unwrap();
+    assert!(app.remote_open_at("dev", Some("/home/deb/p".into())));
     settle(&mut app);
     assert_eq!(app.session_name, NAME);
     assert_eq!(app.remote.workspace.as_ref().unwrap().root, "/home/deb/p");
@@ -3980,7 +3978,7 @@ fn open_folder_in_a_remote_workspace_stays_on_the_host() {
 }
 
 #[test]
-fn workspace_parent_on_a_linux_host_selects_the_folder_left() {
+fn files_navigation_stays_at_the_linux_host_root() {
     let _host = new_host("parent-linux");
     let mut app = remote_workspace_app(
         &scratch("parent-linux-local"),
@@ -3990,18 +3988,21 @@ fn workspace_parent_on_a_linux_host_selects_the_folder_left() {
     app.remote_open_at("dev", Some("/home/deb/p/src".into()));
     settle(&mut app);
 
-    app.execute("workspace.parent", Vec::new()).unwrap();
+    settle_files(&mut app);
+    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
+    for key in [KeyCode::Home, KeyCode::Backspace, KeyCode::Enter] {
+        app.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+    }
     settle(&mut app);
-    wait_until(&mut app, "the folder left was not selected", |app| {
-        app.panes[&app.docks.files].save_state()["selected"] == "src"
-    });
-
-    assert_eq!(app.remote.workspace.as_ref().unwrap().root, "/home/deb/p");
-    assert_eq!(app.panes[&app.docks.files].save_state()["selected"], "src");
+    assert_eq!(
+        app.remote.workspace.as_ref().unwrap().root,
+        "/home/deb/p/src"
+    );
+    assert_eq!(app.panes[&app.docks.files].save_state()["selected"], "");
 }
 
 #[test]
-fn workspace_parent_understands_a_windows_host_path() {
+fn files_navigation_stays_at_the_windows_host_root() {
     const WINDOWS: &str = "robotou-probe-begin\nos=Windows\narch=x86_64\nhome=C:/Users/deb\nshell=cmd.exe\nserver=C:/robotou.exe\nrobotou-probe-end\n";
     fn open_windows_parent_or_child(
         _: Option<Arc<robotou_remote::HostLink>>,
@@ -4036,19 +4037,17 @@ fn workspace_parent_understands_a_windows_host_path() {
     app.execute("remote.open", vec!["dev".into()]).unwrap();
     settle(&mut app);
 
-    app.execute("workspace.parent", Vec::new()).unwrap();
+    settle_files(&mut app);
+    app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
+    for key in [KeyCode::Home, KeyCode::Backspace, KeyCode::Enter] {
+        app.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+    }
     settle(&mut app);
-    wait_until(
-        &mut app,
-        "the Windows folder left was not selected",
-        |app| app.panes[&app.docks.files].save_state()["selected"] == "src",
-    );
-
     assert_eq!(
         app.remote.workspace.as_ref().unwrap().root,
-        "/C:/Users/deb/p"
+        "/C:/Users/deb/p/src"
     );
-    assert_eq!(app.panes[&app.docks.files].save_state()["selected"], "src");
+    assert_eq!(app.panes[&app.docks.files].save_state()["selected"], "");
 }
 
 #[test]
@@ -4578,7 +4577,7 @@ fn closing_a_remote_workspace_is_refused_while_replacements_are_applied() {
 }
 
 #[test]
-fn a_refused_parent_does_not_retarget_an_opening_already_in_progress() {
+fn a_refused_open_does_not_retarget_an_opening_already_in_progress() {
     let (host, mut app) = test_workspace("parent-refused-opening");
     std::fs::create_dir(host.root.join("p")).unwrap();
     std::fs::write(host.root.join("README.md"), "needle\n").unwrap();
@@ -4598,7 +4597,7 @@ fn a_refused_parent_does_not_retarget_an_opening_already_in_progress() {
         host.store_started.load(Ordering::SeqCst)
     });
 
-    app.execute("workspace.parent", Vec::new()).unwrap();
+    assert!(!app.remote_open_at("dev", Some("/home/deb".into())));
     assert!(message(&app).contains("replacements are still being applied"));
 
     host.hold_saves.store(false, Ordering::SeqCst);
@@ -5231,7 +5230,7 @@ fn start_marked_delete_with_first_entry_held(app: &mut App, host: &DirFiles) {
     });
     press(app, KeyCode::Home);
     press(app, KeyCode::Down);
-    for _ in 0..4 {
+    for _ in 0..3 {
         press(app, KeyCode::Char(' '));
     }
     press(app, KeyCode::Delete);
@@ -15458,6 +15457,7 @@ fn remote_status_bar_shows_rtt_quality_degraded_place_menu_and_older_server_fall
     };
     let make_snap = |rtt_ms: u64| TelemetrySnapshot {
         metrics: HostMetrics {
+            network_addresses: None,
             workspace_disk: None,
             cpu_temp_c: None,
             cpu_percent: Some(33.0),

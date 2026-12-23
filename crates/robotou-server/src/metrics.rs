@@ -78,6 +78,32 @@ pub struct MetricsSampler {
     cached: CachedRates,
 }
 
+#[cfg(unix)]
+type Addresses = Vec<(String, std::net::IpAddr)>;
+
+#[cfg(unix)]
+pub(crate) fn interface_addresses() -> Option<Addresses> {
+    use std::net::IpAddr;
+    let mut addresses = Vec::new();
+    for entry in nix::ifaddrs::getifaddrs().ok()? {
+        let Some(addr) = entry.address else { continue };
+        let ip = if let Some(v4) = addr.as_sockaddr_in() {
+            IpAddr::V4(v4.ip())
+        } else if let Some(v6) = addr.as_sockaddr_in6() {
+            IpAddr::V6(v6.ip())
+        } else {
+            continue;
+        };
+        if !ip.is_unspecified() && !ip.is_multicast() {
+            addresses.push((entry.interface_name, ip));
+        }
+    }
+    addresses.sort_unstable();
+    addresses.dedup();
+    addresses.truncate(256);
+    Some(addresses)
+}
+
 impl Default for MetricsSampler {
     fn default() -> Self {
         Self::new()
@@ -156,6 +182,7 @@ impl MetricsSampler {
             };
 
         HostMetrics {
+            network_addresses: None,
             workspace_disk: None,
             cpu_temp_c: None,
             cpu_percent: rates.cpu_percent,

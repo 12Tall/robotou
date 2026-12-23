@@ -2301,3 +2301,46 @@ fn sqlite_wizard_saves_decoded_file_and_retains_failed_input() {
     assert!(pane.command("sql.writable", &[]).is_err());
     close(&mut pane);
 }
+
+#[test]
+fn sticky_database_and_table_jump_without_collapsing() {
+    let f = Fixture::new();
+    let db = people(&f);
+    db.execute(
+        "CREATE TABLE many(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p)",
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+    .unwrap();
+    let mut pane = SqlPane::panel(&Value::Null);
+    pane.command("sql.connect", &[f.path().display().to_string()])
+        .unwrap();
+    wait(&mut pane);
+    let table = tree_rows(&mut pane)
+        .iter()
+        .position(|s| s.contains("many"))
+        .unwrap();
+    pane.tree.selected = table;
+    key(&mut pane, KeyCode::Right, KeyModifiers::NONE);
+    let area = Rect::new(6, 3, 35, 5);
+    let draw = |p: &mut SqlPane| {
+        let mut buf = Buffer::empty(area);
+        p.render(area, &mut buf, true, &mut Vec::new());
+        (area.y..area.bottom())
+            .map(|y| {
+                (area.x..area.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+    };
+    draw(&mut pane);
+    pane.set_scrollbar(robotou_core::ScrollbarPart::SqlTree, 8);
+    let rows = draw(&mut pane);
+    assert!(
+        rows[0].contains("db.sqlite") && rows[1].contains("many"),
+        "{rows:?}"
+    );
+    pane.tree_click(1, &mut Ctx::new());
+    assert_eq!(pane.tree.selected, table);
+    assert!(draw(&mut pane).iter().any(|line| line.contains("▾ many")));
+}

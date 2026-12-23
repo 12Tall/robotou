@@ -25,6 +25,16 @@ impl LaunchToken {
     pub fn expose(&self) -> &str {
         &self.0
     }
+
+    #[doc(hidden)]
+    pub fn retained_bytes(&self) -> usize {
+        self.0.capacity()
+    }
+
+    #[doc(hidden)]
+    pub fn allocation_capacity(&self) -> usize {
+        self.0.capacity()
+    }
 }
 
 impl fmt::Debug for LaunchToken {
@@ -40,7 +50,7 @@ pub enum ShellKind {
     Pwsh,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PathFlavor {
     Unix,

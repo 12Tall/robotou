@@ -25,7 +25,9 @@ pub(crate) fn usable(ip: Ipv6Addr) -> bool {
 #[derive(Debug, Default)]
 pub(crate) struct Plan {
     key_alias: Option<String>,
-    cache: Option<PathBuf>,
+    pub(crate) cache: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    pub(crate) endpoint: Option<(String, u16)>,
 }
 
 impl Plan {
@@ -48,7 +50,7 @@ impl Plan {
         .unwrap_or_default()
     }
 
-    fn parse(text: &str, destination: &str, data: Option<&Path>) -> Option<Self> {
+    pub(crate) fn parse(text: &str, destination: &str, data: Option<&Path>) -> Option<Self> {
         let get = |key: &str| {
             text.lines()
                 .filter_map(|s| s.split_once(' '))
@@ -88,7 +90,12 @@ impl Plan {
             );
             dir.join(format!("{:x}", Sha256::digest(id)))
         });
-        Some(Self { key_alias, cache })
+        Some(Self {
+            key_alias,
+            cache,
+            #[cfg(target_os = "linux")]
+            endpoint: Some((hostname.to_owned(), port)),
+        })
     }
 
     pub(crate) fn learn(&self) -> bool {
@@ -144,9 +151,17 @@ impl Plan {
         let (ip, false) = self.cached()? else {
             return None;
         };
+        Some((ip, self.direct_args(ssh, ip.into())))
+    }
+
+    pub(crate) fn direct_args(&self, ssh: &OpenSsh, ip: std::net::IpAddr) -> Vec<String> {
         let seconds = ssh.options.connect_timeout.as_secs().clamp(1, 3);
         let mut args = vec![
-            "-6".into(),
+            if ip.is_ipv6() {
+                "-6".into()
+            } else {
+                "-4".into()
+            },
             "-o".into(),
             format!("HostName={ip}"),
             "-o".into(),
@@ -159,7 +174,7 @@ impl Plan {
         if let Some(name) = &self.key_alias {
             args.extend(["-o".into(), format!("HostKeyAlias={name}")]);
         }
-        Some((ip, args))
+        args
     }
 }
 
@@ -401,10 +416,21 @@ exec /bin/sh -c "$last"
         std::fs::write(path("address"), V6).unwrap();
         let first = run("ok", false).unwrap().caps;
         assert!(first.summary().contains("IPv4"));
+        assert_eq!(first.network.addresses.len(), 5);
+        assert!(first
+            .network
+            .addresses
+            .contains(&("eth0".into(), "192.0.2.5".parse().unwrap())));
+        assert!(first
+            .network
+            .addresses
+            .contains(&("eth0".into(), "fe80::1".parse().unwrap())));
         assert_eq!(first.network.ssh_route, SshRoute::Learned);
         let next = run("ok", false).unwrap().caps;
         assert!(next.summary().contains("IPv6"));
         assert_eq!(next.network.ssh_route, SshRoute::Preferred);
+        #[cfg(target_os = "linux")]
+        assert_eq!(next.network.authenticated_peer, Some(V6.parse().unwrap()));
         assert!(matches!(run("auth", false), Err(SshError::AuthRequired(_))));
         assert!(matches!(
             run("changed", false),

@@ -326,22 +326,21 @@ pub fn draw_changes(
     marks: &Marking<ChangeKey>,
     sel: usize,
     top: usize,
+    sticky: robotou_core::StickyRows,
 ) {
-    for (offset, index) in (top..rows.len()).take(area.height as usize).enumerate() {
+    for offset in 0..usize::from(area.height).min(rows.len().saturating_sub(top)) {
+        let index = sticky.source(top, offset);
         let row = &rows[index];
         let y = area.y + offset as u16;
         let on = index == sel;
-        let base = selected(Style::default(), on);
-        buf.set_style(
-            Rect {
-                x: area.x,
-                y,
-                width: area.width,
-                height: 1,
-            },
-            base,
-        );
-        let indent = "  ".repeat(row.depth);
+        let base = sticky.style(offset, selected(Style::default(), on));
+        buf.set_style(Rect::new(area.x, y, area.width, 1), base);
+        let indent = if sticky.pinned(offset) {
+            offset.min(row.depth)
+        } else {
+            row.depth
+        };
+        let indent = "  ".repeat(indent.min(usize::from(area.width.saturating_sub(7)) / 2));
         let limit = area.right();
         match row.kind {
             RowKind::Header => {

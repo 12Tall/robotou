@@ -44,7 +44,10 @@
 
 `desktop_ssh_ipv6.py` 使用本地模拟 SSH 和独立的 robotou 服务端，检查启动顺序与工作区文件。真实公网连通性和路由切换仍需在双栈环境验收。
 
-Linux 版点击底部工作区 → SSH 出口网卡。查看[网卡列表](desktop-ssh-routes.png)、[仅用一张网卡](desktop-ssh-manual.png)、[多选均衡](desktop-ssh-smart.png)及[连接详情](desktop-ssh-details.png)。
+Linux 版通过「会话 → 连接中心 → 高级网络设置」查看远端地址和[网卡列表](desktop-connections-edit.png)。
+默认走系统路由，在原 SSH 目标的可信地址范围内比较 TCP 建连耗时。每 5 分钟检测一次，连续 3 次快至少 30% 且节省至少 20 毫秒才提示。
+
+新版 Unix 服务端在收到客户端请求时枚举本机地址。客户端每分钟随工作区指标请求携带上次地址表的版本，只有地址表变化时才返回列表。
 
 选中网卡后，客户端用 `SO_BINDTODEVICE` 绑定 TCP 套接字，经 `ProxyUseFdpass` 交给系统 OpenSSH。原入口回退也受相同限制。DNS 仍由系统解析。
 
@@ -57,7 +60,7 @@ Linux 版点击底部工作区 → SSH 出口网卡。查看[网卡列表](deskt
 从「会话 → 连接中心」打开[多工作区列表](desktop-connections.png)或[窄窗视图](desktop-connections-compact.png)。
 圆点标记当前工作区，浅色行标记选中项。按 Enter 才切换会话。
 
-选中 SSH 工作区按 E 编辑[项目出口](desktop-connections-edit.png)，按 G 编辑全局出口。
+选中 SSH 工作区按 A 打开高级网络设置，按 E 编辑[项目出口](desktop-connections-edit.png)，按 G 编辑全局出口。
 [保存后的预览](desktop-connections-saved.png)同时列出当前线路和下次连接策略。清空项目选择后继承全局设置。
 按 R 切换到目标会话，核对[重连提示](desktop-connections-confirm.png)后决定是否中断当前连接。
 

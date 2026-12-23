@@ -131,6 +131,8 @@ pub struct OpenSsh {
     pub(crate) workspace_cache: Option<PathBuf>,
     #[cfg(target_os = "linux")]
     pub workspace_route: Option<crate::route::Workspace>,
+    #[cfg(target_os = "linux")]
+    pub(crate) measured: Arc<std::sync::Mutex<Option<crate::route::Measurement>>>,
 }
 
 impl OpenSsh {

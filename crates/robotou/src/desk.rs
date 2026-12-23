@@ -584,9 +584,6 @@ impl Desk {
             false,
             |next| next.desk.cache_owners = app.desk.cache_owners.clone(),
         );
-        if let Some(path) = to.select {
-            next.broadcast(&robotou_core::PaneEvent::FilesChanged(Some(path)));
-        }
         if next.session_reopen.is_none() {
             workspaces::remember(workspaces::Place::Local(next.files_root()));
         }

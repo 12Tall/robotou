@@ -243,7 +243,6 @@ impl Intent {
             fresh: false,
             follow_named: false,
             recent_remote,
-            select: None,
         });
         if app.switch_to.is_none() {
             bail!("workspace switch refused");

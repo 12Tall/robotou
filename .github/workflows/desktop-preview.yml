@@ -4,11 +4,17 @@ on:
   push:
     branches: ['ci/desktop-preview-*']
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      stable:
+        type: boolean
+        required: true
 
 permissions:
   contents: read
 
 env:
+  STABLE: ${{ inputs.stable || false }}
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
   CARGO_INCREMENTAL: 0
@@ -51,20 +57,25 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libwebkit2gtk-4.1-dev poppler-utils xvfb xauth dbus-x11
-      - name: Confirm native host and preview version
+      - name: Confirm native host and build channel
         run: |
           rustc -vV | grep -Fx "host: $TARGET"
           version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
-          echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9]+$'
+          if [ "$STABLE" = true ]; then
+            echo "ROBOTOU_COMMIT=$GITHUB_SHA" >> "$GITHUB_ENV"
+          else
+            echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9]+$'
+            echo "ROBOTOU_PREVIEW=1" >> "$GITHUB_ENV"
+          fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Test platform integration and workspace controls
         run: |
-          cargo test --locked -p robotou-core --lib -- native_creation_modes_are_private ssh_config::store::routing_tests:: scrollbar::
+          cargo test --locked -p robotou-core --lib -- sticky:: native_creation_modes_are_private ssh_config::store::routing_tests:: scrollbar::
           cargo test --locked -p robotou-server --lib -- metrics:: client_metrics_returns_live_host_telemetry_and_rtt older_server_without_metrics pixels::
-          cargo test --locked -p robotou --bin robotou -- desktop:: update::tests:: webview:: memo:: preview::rich:: preview::inline:: preview::markdown:: ssh_html_preview host_metrics:: git_dock_drag
-      - name: Build desktop with preview updates
-        env:
-          ROBOTOU_PREVIEW: '1'
+          cargo test --locked -p robotou-remote --lib -- route:: address::
+          cargo test --locked -p robotou-files --lib
+          cargo test --locked -p robotou --bin robotou -- connections:: desktop:: update::tests:: webview:: memo:: preview::rich:: preview::inline:: preview::markdown:: ssh_html_preview host_metrics:: git_dock_drag
+      - name: Build desktop
         run: cargo build --locked --release --bin robotou
       - name: Package and verify Linux desktop
         if: runner.os == 'Linux'
@@ -85,7 +96,7 @@ jobs:
           New-Item -ItemType Directory -Path "stage/$name/assets/icon", "stage/$name/docs/architecture", "dist" | Out-Null
           Copy-Item target/release/robotou.exe, README.md, README.zh-CN.md "stage/$name/"
           Copy-Item assets/icon/robotou.png "stage/$name/assets/icon/"
-          foreach ($view in 'agent-ssh-review','mail-body','planner-month','sql','memo','workspace-ux-preview','memo-list') {
+          foreach ($view in 'agent-ssh-review','mail-body','planner-month','sql','memo','workspace-ux-preview','memo-list','connections') {
             Copy-Item "docs/architecture/desktop-$view.png" "stage/$name/docs/architecture/"
           }
           Compress-Archive -Path "stage/$name" -DestinationPath "dist/$name.zip"
@@ -142,7 +153,6 @@ jobs:
             target: aarch64-unknown-linux-musl
     env:
       TARGET: ${{ matrix.target }}
-      ROBOTOU_PREVIEW: '1'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -153,6 +163,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Package and verify static terminal
         run: |
+          if [ "$STABLE" = true ]; then
+            export ROBOTOU_COMMIT="$GITHUB_SHA"
+          else
+            export ROBOTOU_PREVIEW=1
+          fi
           sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
           cargo build --locked --release -p robotou --bin robotou --target "$TARGET" --no-default-features --features mail
           sh ci/package-linux.sh "$TARGET" "target/$TARGET/release/robotou" dist

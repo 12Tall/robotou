@@ -616,7 +616,7 @@ impl App {
     fn recent_row(&self, item: &Recent) -> Option<Row> {
         match item {
             Recent::Command { id, line } => {
-                if !self.command_visible(id) {
+                if id == "ssh.route" || !self.command_visible(id) {
                     return None;
                 }
                 let spec = self.registry.get(id)?;

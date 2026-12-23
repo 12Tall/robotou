@@ -126,6 +126,7 @@ fn load(
     view: View,
     cancel: &dyn Fn() -> bool,
     version: &mut Option<robotou_remote::Version>,
+    previous: &mut Option<pixels::Previous>,
 ) -> Result<pixels::Frame, String> {
     let bad = || t!("Cannot decode this image or it exceeds the preview limit.");
     if cache.is_none() {
@@ -134,10 +135,25 @@ fn load(
             Source::Local(read) => read(pixels::MAX_SOURCE)
                 .map_err(|_| t!("Cannot read the image within the preview limit."))?,
             Source::Remote(permit, path) => {
-                if let Some((frame, v)) = permit.image_frame(path, view, cancel)? {
-                    if version.replace(v).is_some_and(|old| old != v) {
+                if let Some((frame, v)) =
+                    permit.image_frame(path, view, previous.as_ref(), cancel)?
+                {
+                    if version.is_some_and(|old| old != v) {
+                        *previous = None;
                         return Err(t!("Image changed. Press F5 to reload."));
                     }
+                    *version = Some(v);
+                    *previous = (view.zoom != 0 && !cancel()).then(|| pixels::Previous {
+                        base: pixels::Base {
+                            view,
+                            version: robotou_server::proto::FileVersion {
+                                size: v.size,
+                                hash: v.hash,
+                                mtime: v.mtime,
+                            },
+                        },
+                        rgb: frame.rgb.clone(),
+                    });
                     return Ok(frame);
                 }
                 permit.read(path, super::FILE_LIMIT)?.bytes
@@ -159,6 +175,7 @@ fn worker(
 ) {
     let mut cache = None;
     let mut version = None;
+    let mut previous = None;
     let mut revision = 0;
     while let Ok((id, request)) = rx.recv() {
         let cancel = || latest.load(Ordering::Acquire) != id;
@@ -176,9 +193,17 @@ fn worker(
             revision = request.revision;
             cache = None;
             version = None;
+            previous = None;
         }
         let result = (|| {
-            let frame = load(&source, &mut cache, request.view, &cancel, &mut version)?;
+            let frame = load(
+                &source,
+                &mut cache,
+                request.view,
+                &cancel,
+                &mut version,
+                &mut previous,
+            )?;
             if cancel() {
                 return Err(String::new());
             }

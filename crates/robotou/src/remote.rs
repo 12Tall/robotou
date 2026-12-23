@@ -47,8 +47,6 @@ pub(crate) struct PendingOpen {
     key: String,
     /// The root on the host; the home directory when `None`.
     root: Option<String>,
-    /// A direct child to select after the workspace opens.
-    select: Option<String>,
     /// Host terminals restored with a resumed session, consumed only by this opening.
     terminals: Vec<String>,
 }
@@ -317,6 +315,7 @@ impl RemoteState {
             }
             let note = match caps.network.ssh_route {
                 SshRoute::Configured => None,
+                SshRoute::Measured => Some(t!("Used the faster SSH address")),
                 SshRoute::Preferred => Some(t!("Used the remembered IPv6 address")),
                 SshRoute::Learned => Some(t!("Saved IPv6 for the next connection")),
                 SshRoute::Fallback => Some(t!("IPv6 failed. Used the original SSH destination.")),
@@ -974,15 +973,6 @@ impl App {
     /// relative folders are in the home folder), else the profile's root, or the home folder of
     /// a destination that no profile names.
     pub(crate) fn remote_open_at(&mut self, target: &str, root: Option<String>) -> bool {
-        self.remote_open_with_selection(target, root, None)
-    }
-
-    fn remote_open_with_selection(
-        &mut self,
-        target: &str,
-        root: Option<String>,
-        select: Option<String>,
-    ) -> bool {
         if self.replace_is_applying() {
             self.notify(t!("replacements are still being applied"));
             return false;
@@ -1000,7 +990,6 @@ impl App {
                     destination: profile.destination.clone(),
                     key: profile.id.clone(),
                     root: Some(profile.root.clone()),
-                    select: select.clone(),
                     terminals,
                 },
             ),
@@ -1010,7 +999,6 @@ impl App {
                     destination: target.to_string(),
                     key: target.to_string(),
                     root: None,
-                    select,
                     terminals,
                 },
             ),
@@ -1041,16 +1029,6 @@ impl App {
         self.remote.pending_open = Some(pending);
         self.open_pending_workspace();
         true
-    }
-
-    /// Opens a parent on the same host and selects its child as part of that opening.
-    pub(crate) fn remote_open_parent_at(
-        &mut self,
-        target: &str,
-        root: String,
-        child: String,
-    ) -> bool {
-        self.remote_open_with_selection(target, Some(root), Some(child))
     }
 
     fn new_connection(&self, destination: &str) -> Connection {
@@ -1096,6 +1074,10 @@ impl App {
                     .flatten()
             });
             self.remote.set_route(scope);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.route_monitor = Default::default();
         }
         let mut conn = self.new_connection(destination);
         conn.connect();
@@ -1232,12 +1214,7 @@ impl App {
             files,
             ..
         } = opening;
-        let PendingOpen {
-            key,
-            select,
-            terminals,
-            ..
-        } = pending;
+        let PendingOpen { key, terminals, .. } = pending;
         if self.replace_is_applying() {
             return Err(t!("replacements are still being applied"));
         }
@@ -1321,16 +1298,8 @@ impl App {
                 .collect(),
         };
         let file_ops = RemoteFileOps::new(files, cache_root.clone());
-        let has_parent = crate::workspaces::remote_parent_root(&root, windows)
-            .is_ok_and(|parent| parent.is_some());
-        let mut tree = robotou_files::FilesPane::with_remote_backend(
-            &cache_root,
-            file_ops.read_files(),
-            has_parent,
-        );
-        if let Some(child) = select {
-            tree.reveal(cache_root.join(child));
-        }
+        let tree =
+            robotou_files::FilesPane::with_remote_backend(&cache_root, file_ops.read_files());
         // Git through the host's server, on the files' connection.
         let git = match file_ops.host_link() {
             Some(link) => {

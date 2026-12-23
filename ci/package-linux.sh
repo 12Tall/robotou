@@ -20,7 +20,7 @@ mkdir -p "$work/$name/assets/support"
 cp "$root/assets/support/support_paypal.png" "$root/assets/support/support_alipay.jpg" "$work/$name/assets/support/"
 # Keep the README gallery usable after offline extraction.
 mkdir -p "$work/$name/docs/architecture"
-for view in agent-ssh-review mail-body planner-month sql memo workspace-ux-preview memo-list; do
+for view in agent-ssh-review mail-body planner-month sql memo workspace-ux-preview memo-list connections; do
     cp "$root/docs/architecture/desktop-$view.png" "$work/$name/docs/architecture/"
 done
 tar czf "$output/$name.tar.gz" -C "$work" "$name"

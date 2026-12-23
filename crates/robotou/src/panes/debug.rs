@@ -6,15 +6,16 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Widget};
 use robotou_core::i18n::tr;
 use robotou_core::{Ctx, DebugView, Handled, Pane, PaneEvent, PaneKind};
 
-use super::list::{display_path, enter, render_rows, row_tip, set_first, ListCursor, ListMouse};
+use super::list::{
+    display_path, enter, render_tree_rows, row_tip, set_first, ListCursor, ListMouse,
+};
 
 /// Output lines shown at the bottom of the pane.
 const OUTPUT_SHOWN: usize = 12;
@@ -52,12 +53,12 @@ impl DebugPane {
         format!("{name}:{line}")
     }
 
-    /// The lines drawn, each with what Enter does on it (`None`: a heading or plain text).
-    fn rows(&self) -> Vec<(Line<'static>, Option<Action>)> {
+    /// Each row carries its Enter action and explicit nesting level.
+    fn rows(&self) -> Vec<(Line<'static>, Option<Action>, usize)> {
         let view = &self.view;
         let bold = Style::default().add_modifier(Modifier::BOLD);
         let dim = Style::default().fg(Color::DarkGray);
-        let mut rows = vec![(Line::styled(view.status.clone(), bold), None)];
+        let mut rows = vec![(Line::styled(view.status.clone(), bold), None, 0)];
         if !view.active && view.frames.is_empty() {
             rows.push((
                 Line::styled(
@@ -65,10 +66,11 @@ impl DebugPane {
                     dim,
                 ),
                 None,
+                0,
             ));
         }
         if view.paused {
-            rows.push((Line::styled(tr("Stack"), bold), None));
+            rows.push((Line::styled(tr("Stack"), bold), None, 0));
             for (i, frame) in view.frames.iter().enumerate() {
                 let mark = if i == view.selected_frame {
                     "▸ "
@@ -84,10 +86,10 @@ impl DebugPane {
                     Span::raw(format!("{mark}{} ", frame.name)),
                     Span::styled(place, dim),
                 ]);
-                rows.push((line, Some(Action::Frame(i))));
+                rows.push((line, Some(Action::Frame(i)), 1));
             }
             for (s, scope) in view.scopes.iter().enumerate() {
-                rows.push((Line::styled(scope.name.clone(), bold), None));
+                rows.push((Line::styled(scope.name.clone(), bold), None, 0));
                 if scope.rows.is_empty() {
                     let (text, action) = if scope.expensive {
                         (
@@ -97,7 +99,7 @@ impl DebugPane {
                     } else {
                         (format!("  ({})", tr("none")), None)
                     };
-                    rows.push((Line::styled(text, dim), action));
+                    rows.push((Line::styled(text, dim), action, 1));
                 }
                 for (r, var) in scope.rows.iter().enumerate() {
                     let indent = "  ".repeat(var.depth + 1);
@@ -112,36 +114,36 @@ impl DebugPane {
                     }
                     spans.push(Span::raw(format!(" = {}", var.value)));
                     let action = var.expandable.then_some(Action::Toggle(s, r));
-                    rows.push((Line::from(spans), action));
+                    rows.push((Line::from(spans), action, var.depth + 1));
                 }
             }
         }
         if !view.breakpoints.is_empty() {
-            rows.push((Line::styled(tr("Breakpoints"), bold), None));
+            rows.push((Line::styled(tr("Breakpoints"), bold), None, 0));
             for (path, line, verified) in &view.breakpoints {
                 let glyph = if *verified { "● " } else { "○ " };
                 let text = Line::from(vec![
                     Span::styled(format!("  {glyph}"), Style::default().fg(Color::Red)),
                     Span::raw(self.place(path, *line)),
                 ]);
-                rows.push((text, Some(Action::Open(path.clone(), *line))));
+                rows.push((text, Some(Action::Open(path.clone(), *line)), 1));
             }
         }
         if !view.output.is_empty() {
-            rows.push((Line::styled(tr("Output"), bold), None));
+            rows.push((Line::styled(tr("Output"), bold), None, 0));
             let skip = view.output.len().saturating_sub(OUTPUT_SHOWN);
             for line in &view.output[skip..] {
-                rows.push((Line::raw(format!("  {line}")), None));
+                rows.push((Line::raw(format!("  {line}")), None, 1));
             }
         }
         rows
     }
 
     /// Indexes (into [`DebugPane::rows`]) of the rows Enter does something on.
-    fn actionable(rows: &[(Line<'static>, Option<Action>)]) -> Vec<usize> {
+    fn actionable(rows: &[(Line<'static>, Option<Action>, usize)]) -> Vec<usize> {
         rows.iter()
             .enumerate()
-            .filter(|(_, (_, a))| a.is_some())
+            .filter(|(_, (_, a, _))| a.is_some())
             .map(|(i, _)| i)
             .collect()
     }
@@ -193,19 +195,14 @@ impl Pane for DebugPane {
     ) {
         let rows = self.rows();
         let actionable = Self::actionable(&rows);
-        if actionable.is_empty() {
-            let lines: Vec<Line> = rows.into_iter().map(|(l, _)| l).collect();
-            Paragraph::new(lines).render(area, screen);
-            return;
-        }
-        self.cursor.clamp(actionable.len());
-        let selected_row = actionable[self.cursor.selected];
         let total = rows.len();
-        let lines = rows.into_iter().map(|(l, _)| l).collect();
+        let (lines, depths): (Vec<_>, Vec<_>) = rows.into_iter().map(|(l, _, d)| (l, d)).unzip();
         let position =
             robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top);
         let content = robotou_core::scrollbar::content_area(area, position.total > position.shown);
-        render_rows(content, screen, lines, selected_row, &mut self.cursor);
+        render_tree_rows(content, screen, lines, &actionable, &mut self.cursor, |i| {
+            depths[i]
+        });
         if let Some(region) = robotou_core::scrollbar::draw(
             area,
             robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top),
@@ -219,7 +216,7 @@ impl Pane for DebugPane {
     }
 
     fn tooltip(&self, _column: u16, row: u16) -> Option<Vec<String>> {
-        let lines: Vec<Line> = self.rows().into_iter().map(|(l, _)| l).collect();
+        let lines: Vec<Line> = self.rows().into_iter().map(|(l, _, _)| l).collect();
         row_tip(&lines, &self.cursor, row)
     }
 
@@ -255,6 +252,19 @@ impl Pane for DebugPane {
 
     fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
         let rows = Self::actionable(&self.rows());
+        if matches!(
+            ev.kind,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) {
+            let delta = if ev.kind == MouseEventKind::ScrollUp {
+                -3
+            } else {
+                3
+            };
+            let top = self.cursor.top.saturating_add_signed(delta);
+            set_first(&mut self.cursor, top, &rows);
+            return Handled::Yes;
+        }
         match self.cursor.mouse(&ev, ctx.double_click(), &rows) {
             Some(ListMouse::Activate) => self.handle_key(enter(), ctx),
             Some(ListMouse::Moved) => Handled::Yes,
@@ -324,4 +334,55 @@ mod tests {
             )]
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn sticky_variables_scroll_through_non_actionable_values() {
+    use robotou_core::{DebugScope, DebugVar};
+    let mut p = DebugPane::default();
+    let scope = DebugScope {
+        name: "locals".into(),
+        expensive: false,
+        rows: (0..21)
+            .map(|i| DebugVar {
+                name: format!("value{i}"),
+                value: "1".into(),
+                depth: usize::from(i > 0),
+                expandable: i == 0,
+                expanded: i == 0,
+                type_name: None,
+            })
+            .collect(),
+    };
+    p.view = Arc::new(DebugView {
+        paused: true,
+        scopes: vec![scope],
+        ..Default::default()
+    });
+    let area = Rect::new(2, 4, 30, 5);
+    let draw = |pane: &mut DebugPane| {
+        let mut buf = Buffer::empty(area);
+        pane.render(area, &mut buf, true, &mut vec![]);
+        (area.y..area.bottom())
+            .map(|y| {
+                (area.x..area.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+    };
+    draw(&mut p);
+    p.set_scrollbar(robotou_core::ScrollbarPart::Debug, usize::MAX);
+    let rows = draw(&mut p);
+    assert!(
+        rows[0].contains("locals") && rows[1].contains("value0") && rows[4].contains("value20"),
+        "{rows:?}"
+    );
+    let mut ctx = Ctx::new();
+    ctx.set_double_click(true);
+    p.handle_mouse(robotou_core::list::click_at(1), &mut ctx);
+    assert!(ctx.take_requests().is_empty());
+    draw(&mut p);
+    assert!(p.cursor.top <= 3);
 }

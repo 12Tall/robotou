@@ -58,7 +58,8 @@ export HOME="$FIXTURE"'''))
         def shot(name):
             time.sleep(.45)
             geo = win.get_geometry()
-            ImageGrab.grab(xdisplay=env["DISPLAY"], bbox=(0, 0, geo.width, geo.height)).save(out/f"{name}.png")
+            # Exclude the host-specific bottom status rows from documentation captures.
+            ImageGrab.grab(xdisplay=env["DISPLAY"], bbox=(0, 0, geo.width, geo.height - 72)).save(out/f"{name}.png")
             assert app.poll() is None
 
         resize(1152, 648)
@@ -68,6 +69,8 @@ export HOME="$FIXTURE"'''))
         assert json.loads(logs.read_text().splitlines()[-1]) == [nics[-1]]
         command("session connections")
         shot("overview")
+        x11.key("a")
+        shot("addresses")
         x11.key("e")
         x11.key("space")
         shot("edit")
@@ -76,6 +79,7 @@ export HOME="$FIXTURE"'''))
         x11.key("e")
         x11.key("space")
         x11.key("s", "Control_L")
+        x11.key("Escape")
         shot("saved")
         assert policy.exists() and json.loads(policy.read_text())[0]["names"] == nics[:1]
         ids = json.loads(policy.read_text())[0]["ids"]
@@ -92,11 +96,10 @@ export HOME="$FIXTURE"'''))
         shot("reconnected")
         assert [json.loads(s) for s in logs.read_text().splitlines()] == [[nics[-1]],nics[:1]]
         command("session new studio")
-        # The new tab bar replaces the editor's second line once the desk
-        # has attached studio. Wait for the selected tab background.
+        # The plugin toolbar can shift the tab strip down by a row.
         def selected_tab(left):
-            row = ImageGrab.grab(xdisplay=env["DISPLAY"], bbox=(left, 19, left+320, 35))
-            return sum(n for n, color in row.getcolors(65536) if color == (44, 62, 85)) > 3000
+            row = ImageGrab.grab(xdisplay=env["DISPLAY"], bbox=(left, 18, left+320, 90))
+            return sum(n for n, color in row.getcolors(65536) if color == (40, 73, 95)) > 2000
 
         def click(x,y):
             x11.xtest.fake_input(x11.screen, x11.X.MotionNotify, x=x, y=y)
@@ -113,13 +116,15 @@ export HOME="$FIXTURE"'''))
         shot("sessions")
         resize(540, 396)
         shot("compact")
-        click(182,261)
+        click(182,275)
+        x11.key("e")
         shot("compact-edit")
         x11.key("space")
         x11.key("s","Control_L")
         time.sleep(.45)
         assert json.loads(policy.read_text()) == []
         assert json.loads(global_policy.read_text()) == [nics[-1]]
+        x11.key("Escape")
         x11.key("Return")
         resize(1152, 648)
         x11.wait_for(lambda: selected_tab(150), "switch did not activate original SSH session")
@@ -137,6 +142,7 @@ export HOME="$FIXTURE"'''))
         assert json.loads(logs.read_text().splitlines()[-1]) == [nics[-1]]
         command("session connections")
         shot("multi")
+        x11.key("a")
         x11.key("e")
         shot("multi-edit")
         x11.key("Escape")

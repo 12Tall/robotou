@@ -35,6 +35,16 @@ pub(super) enum Node {
     Add,
 }
 
+impl Node {
+    fn depth(&self) -> usize {
+        match self {
+            Self::Conn(_) | Self::Saved(_) | Self::Add => 0,
+            Self::Table(..) | Self::Note(..) => 1,
+            Self::Column(..) => 2,
+        }
+    }
+}
+
 /// What is unfolded: databases by path, tables by database path and name.
 #[derive(Debug, Default)]
 pub(super) struct Tree {
@@ -42,6 +52,7 @@ pub(super) struct Tree {
     pub(super) focus: bool,
     pub(super) selected: usize,
     top: usize,
+    pub(super) sticky: robotou_core::StickyRows,
     expanded: Vec<PathBuf>,
     tables: Vec<(PathBuf, String)>,
     /// Where it was drawn, relative to the pane, for clicks.
@@ -49,13 +60,14 @@ pub(super) struct Tree {
 }
 
 impl Tree {
-    pub(super) fn set_first_row(&mut self, first: usize, total: usize, shown: usize) {
-        self.top = first.min(total.saturating_sub(shown));
-        if self.selected < self.top {
-            self.selected = self.top;
-        } else if shown > 0 && self.selected >= self.top + shown {
-            self.selected = self.top + shown - 1;
-        }
+    pub(super) fn set_first_row(&mut self, first: usize, nodes: &[Node]) {
+        self.top = robotou_core::StickyRows::scroll(
+            first,
+            self.area.height.into(),
+            nodes.len(),
+            &mut self.selected,
+            |i| nodes[i].depth(),
+        );
     }
 
     pub(super) fn new() -> Self {
@@ -247,17 +259,22 @@ impl SqlPane {
         let content =
             robotou_core::scrollbar::content_area(scroll_area, position.total > position.shown);
         self.tree.selected = self.tree.selected.min(nodes.len().saturating_sub(1));
-        if self.tree.selected < self.tree.top {
-            self.tree.top = self.tree.selected;
-        } else if height > 0 && self.tree.selected >= self.tree.top + height {
-            self.tree.top = self.tree.selected + 1 - height;
-        }
+        self.tree.sticky = robotou_core::StickyRows::follow(
+            &mut self.tree.top,
+            height,
+            nodes.len(),
+            self.tree.selected,
+            |i| nodes[i].depth(),
+        );
         // The panel has no draft beside its tree, so no line between them.
         let text_width = content.width;
-        for (row, node) in nodes.iter().enumerate().skip(self.tree.top).take(height) {
+        for slot in 0..height.min(nodes.len().saturating_sub(self.tree.top)) {
+            let row = self.tree.sticky.source(self.tree.top, slot);
+            let node = &nodes[row];
             let (mut text, mut style) =
                 row_text(&self.conns, &self.saved, &self.tree, node, self.active);
-            let y = area.y + (row - self.tree.top) as u16;
+            let y = area.y + slot as u16;
+            style = self.tree.sticky.style(slot, style);
             let desktop = robotou_core::graphics::cell_size().is_some();
             if row == self.tree.selected && self.tree.focus && focused {
                 style = style.bg(if desktop {
@@ -513,14 +530,14 @@ impl SqlPane {
     /// selected database or table folds or unfolds it.
     pub(super) fn tree_click(&mut self, row: usize, ctx: &mut Ctx) {
         let nodes = self.tree.nodes(&self.conns, &self.saved);
-        let index = self.tree.top + row;
+        let index = self.tree.sticky.source(self.tree.top, row);
         let Some(node) = nodes.get(index).cloned() else {
             return;
         };
         let again = index == self.tree.selected && self.tree.focus;
         self.tree.focus = true;
         self.tree.selected = index;
-        if !again {
+        if !again || self.tree.sticky.pinned(row) {
             return;
         }
         let open = match node {

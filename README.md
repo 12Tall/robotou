@@ -4,9 +4,7 @@
 
 # robotou
 
-> **Linux, Windows and macOS desktop preview** · [v0.10.0-preview.2 · Downloads, dependencies and setup](https://github.com/12Tall/robotou/releases/tag/v0.10.0-preview.2)
->
-> This branch diverged at v0.4.1. The online installer below follows the stable release channel.
+> **Linux, Windows and macOS** · [Download v0.10.0 and read the upgrade notes](https://github.com/12Tall/robotou/releases/tag/v0.10.0)
 
 English | [简体中文](README.zh-CN.md)
 
@@ -26,6 +24,8 @@ Review an agent’s proposed edits in the editor and choose which files to updat
 | [![Inbox with a meeting invitation rendered in the reading pane](docs/architecture/desktop-mail-body.png)](docs/architecture/desktop-mail-body.png) | [![Month view with lunar dates, tasks and the selected day’s agenda](docs/architecture/desktop-planner-month.png)](docs/architecture/desktop-planner-month.png) |
 | **SQL console** | **Markdown and LaTeX** |
 | [![SQLite query and its results in a grid](docs/architecture/desktop-sql.png)](docs/architecture/desktop-sql.png) | [![A research note with a typeset equation and a task list](docs/architecture/desktop-memo.png)](docs/architecture/desktop-memo.png) |
+| **SSH connection center** | **HTML and Canvas preview** |
+| [![SSH connection center](docs/architecture/desktop-connections.png)](docs/architecture/desktop-connections.png) | [![HTML and Canvas preview](docs/architecture/desktop-workspace-ux-preview.png)](docs/architecture/desktop-workspace-ux-preview.png) |
 
 ## Available now
 
@@ -40,7 +40,7 @@ Review an agent’s proposed edits in the editor and choose which files to updat
 - Right-click a session tab to manage it. Use the gear in the Agent panel to configure providers.
 - Run `remote server install` to upgrade without stopping active terminals. Supported hosts can receive incremental uploads.
 - [SSH workspaces](docs/usage.md#workspace-ipv6) learn a remote IPv6 address on login and try it first on reconnect. Network failures fall back to the original SSH destination.
-- On Linux, [choose SSH interfaces](docs/usage.md#linux-ssh-interfaces) with `ssh route`. Use **Sessions → Connection center** to check active connections, override the default for a workspace, or reconnect after confirmation.
+- On Linux, **Sessions → Connection center** shows [automatic SSH routing](docs/usage.md#automatic-ssh-routing-on-linux). Open **Advanced network settings** for host addresses and interface overrides.
 - Enable **Quark Drive** or **USB mapping** separately in **Settings → Advanced features**. Both are hidden by default.
 - On Linux, USB mapping shares a serial port or a mounted drive with a trusted Linux SSH host. Drive access is read-only.
 - Use **Tab / Shift+Tab** to follow the on-screen field order. In fields with suggestions,
@@ -142,6 +142,7 @@ Use Quit to close the active project. A [desktop calendar](docs/usage.md#desktop
 It shows Chinese lunar dates, festivals and solar terms offline. Enabling Calendar adds event markers and today's titles. Set `calendar_wallpaper = false` under `[desktop]` to hide it.
 
 Open Sessions with Alt+I, Terminal with Alt+4, and actions with Alt+A.
+Trees [keep up to three parents visible](docs/usage.md#navigation) as you scroll. Click a pinned row to return to it.
 Drag files to the built-in Agent or add an editor selection from its context menu.
 On a [file review](docs/architecture/desktop-agent.png), press Enter to approve once or Esc to reject. A local edit needs a fresh review if its file or editor text changes while you decide.
 Press Alt+9 to see [Git history](docs/architecture/desktop-git.png) below Files and the editor when space permits. Opening the terminal moves Git back to the left.
@@ -291,10 +292,32 @@ build, the day it was published and the changes since the one running, and **Upd
 downloads it as a job (its progress in the status line, stoppable in the jobs list) for the next
 start. The first start after an update shows once what changed since the build that ran before.
 
+## Uninstall the client
+
+Save your work, unmount drives and quit Robotou. To also remove the local terminal server,
+run `robotou server uninstall` **before** removing the client. This ends its terminals and jobs.
+
+macOS and Linux
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/12Tall/robotou/main/install.sh | sh -s -- --uninstall
+```
+
+Windows PowerShell
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/12Tall/robotou/main/install.ps1))) -Uninstall
+```
+
+Settings, saved sessions, credentials and project files stay in place. For a custom installation,
+set `ROBOTOU_INSTALL_DIR` to the same folder again. Reopen your terminal afterwards.
+See [offline uninstall and cleanup details](docs/install.md#uninstall).
+
 ## Releases
 
-The [latest stable release](https://github.com/12Tall/robotou/releases/latest) includes Linux (x86_64),
-Windows (x86_64) and static Linux builds (x86_64 and aarch64). For example:
+The [latest stable release](https://github.com/12Tall/robotou/releases/latest) includes Linux
+(x86_64 and ARM64), Windows x64, macOS (Intel and Apple Silicon), and static Linux builds for servers.
+For example:
 
 ```sh
 curl -L https://github.com/12Tall/robotou/releases/latest/download/robotou-x86_64-unknown-linux-gnu.tar.gz | tar xz

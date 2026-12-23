@@ -448,10 +448,6 @@ pub struct App {
     pub(crate) jobs_frame: u128,
     /// Choosing another workspace with unsaved files was shown; choosing one again switches.
     pub(crate) workspace_switch_armed: bool,
-    /// Leaving through the parent row was asked about; only that action may confirm it.
-    pub(crate) workspace_parent_armed: bool,
-    /// The parent confirmation available to the input currently being handled.
-    pub(crate) repeating_workspace_parent: bool,
     /// A key, click or direct command is being handled, so nested commands share its confirmation.
     handling_input: bool,
     /// The project files the palette searches, listed the first time they are needed and
@@ -579,6 +575,8 @@ pub struct App {
     pub(crate) show_pages: bool,
     /// Remote host profiles and the SSH connection.
     pub(crate) remote: crate::remote::RemoteState,
+    #[cfg(target_os = "linux")]
+    pub(crate) route_monitor: crate::connections::Monitor,
     /// Marked palette opens waiting for their own remote fetches.
     pub(crate) remote_file_batches: crate::remote_files::RemoteFileBatches,
 }
@@ -728,8 +726,6 @@ impl App {
             local_publication_gate,
             jobs_frame: 0,
             workspace_switch_armed: false,
-            workspace_parent_armed: false,
-            repeating_workspace_parent: false,
             handling_input: false,
             detached: false,
             palette_files: None,
@@ -795,6 +791,8 @@ impl App {
             outside_copies: Vec::new(),
             show_pages: true,
             remote: crate::remote::RemoteState::new(),
+            #[cfg(target_os = "linux")]
+            route_monitor: Default::default(),
             remote_file_batches: crate::remote_files::RemoteFileBatches::default(),
             debug: crate::debug::DebugState::new(),
             sessions: crate::term_sessions::SessionsState::default(),
@@ -1621,6 +1619,10 @@ impl App {
         dirty |= self.tell_on_a_thread(robotou_server::local::why_on_a_thread());
         dirty |= self.poll_palette();
         dirty |= self.poll_remote();
+        #[cfg(target_os = "linux")]
+        {
+            dirty |= self.poll_route_monitor();
+        }
         dirty |= self.poll_quark_mount();
         #[cfg(target_os = "linux")]
         {
@@ -1771,17 +1773,15 @@ impl App {
         debug_assert!(!self.handling_input);
         self.handling_input = true;
         self.recommendations.interrupt_review();
-        self.repeating_workspace_parent = std::mem::take(&mut self.workspace_parent_armed);
-        if !preserve_quit || self.repeating_workspace_parent {
+        if !preserve_quit {
             self.quit_armed = false;
         }
-        if !preserve_switch || self.repeating_workspace_parent {
+        if !preserve_switch {
             self.workspace_switch_armed = false;
         }
     }
 
     pub(crate) fn finish_input(&mut self) {
-        self.repeating_workspace_parent = false;
         self.handling_input = false;
     }
 
@@ -3096,8 +3096,6 @@ impl App {
     pub fn execute(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
         let outer = !self.handling_input;
         if outer {
-            // Direct commands did not clear leave confirmations before parent confirmation was
-            // added; keep that behaviour while still giving the parent action its own scope.
             self.begin_input(true, true);
         }
         let result = self.execute_inner(id, args);
@@ -3179,7 +3177,6 @@ impl App {
                     | "changes.show"
                     | "workspace.open_prompt"
                     | "file.open_prompt"
-                    | "workspace.parent_selected"
                     | "menu.main"
                     | "panel.hide_terminal"
                     | "remote.push"
@@ -3593,8 +3590,6 @@ impl App {
             "changes.show" => self.show_changes(),
             "workspace.open_prompt" => self.prompt_open_folder(),
             "file.open_prompt" => self.open_palette(">open ./"),
-            "workspace.parent_selected" => self.keep_workspace_parent_confirmation(),
-            "workspace.parent" => self.workspace_parent(),
             "workspace.open" => {
                 let text = args.join(" ");
                 if text.trim().is_empty() {
@@ -5140,8 +5135,6 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("workspace.open", "Workspaces: open a local folder")
             .slash("workspace open")
             .args("<folder>"),
-        CommandSpec::new("workspace.parent", "Workspaces: open the parent folder")
-            .slash("workspace parent"),
         CommandSpec::new(
             "remote.terminal",
             "Remote: a terminal on the host (kept by its server)",
@@ -5187,7 +5180,7 @@ fn build_registry() -> CommandRegistry {
         #[cfg(target_os = "linux")]
         CommandSpec::new("ssh.route", "SSH network interfaces…")
             .slash("ssh route")
-            .args("[system | use <interface>…]"),
+            .args("[auto | system | use <interface>…]"),
         CommandSpec::new("plugins.list", "Plugins: list").slash("plugin list"),
         CommandSpec::new("plugins.builtin", "Plugins: manage built-in plugins")
             .slash("plugin builtin"),

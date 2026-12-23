@@ -183,86 +183,6 @@ impl App {
         self.mode = Mode::Context(menu);
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn ssh_route_menu(&mut self, args: &[String]) -> anyhow::Result<()> {
-        use robotou_remote::route;
-        let mut names = match args {
-            [] => route::selected()?,
-            [op] if op == "system" => {
-                route::save(&[])?;
-                self.notify(t!("New SSH connections will use the system route"));
-                return Ok(());
-            }
-            [op, names @ ..] if op == "use" && !names.is_empty() => {
-                route::save(names)?;
-                self.notify(t!(
-                    "New SSH connections will only use {names}",
-                    names = names.join(", ")
-                ));
-                return Ok(());
-            }
-            [op, _, names @ ..] if op == "toggle" => names.to_vec(),
-            _ => anyhow::bail!(t!("Usage: ssh route [system | use <interface>…]")),
-        };
-        let toggled = args.get(1);
-        if let Some(name) = toggled {
-            if names.contains(name) {
-                names.retain(|s| s != name);
-            } else {
-                names.push(name.clone());
-            }
-        }
-        let mut items = Vec::new();
-        let mut selected = 0;
-        let list = names.join(" ");
-        let interfaces = route::interfaces(&names);
-        let width = interfaces
-            .iter()
-            .map(|(name, _)| name.len())
-            .max()
-            .unwrap_or(0);
-        for (name, online) in interfaces {
-            if toggled == Some(&name) {
-                selected = items.len();
-            }
-            let mark = if names.contains(&name) { "[x]" } else { "[ ]" };
-            let kind = tr(route::interface_kind(&name));
-            let state = if online { "" } else { tr("offline") };
-            items.push(MenuItem {
-                label: format!("{mark} {name:<width$}  {kind}  {state}")
-                    .trim_end()
-                    .to_owned(),
-                key: String::new(),
-                command: format!("ssh.route toggle {name} {list}").into(),
-            });
-        }
-        let (label, command) = match names.as_slice() {
-            [] => (t!("Use system routing"), "ssh.route system".to_owned()),
-            [name] => (t!("Use only {name}", name), format!("ssh.route use {list}")),
-            _ => (
-                t!("Balance across {count} interfaces", count = names.len()),
-                format!("ssh.route use {list}"),
-            ),
-        };
-        items.push(MenuItem {
-            label,
-            key: "Ctrl+S".into(),
-            command: command.into(),
-        });
-        self.open_status_menu(
-            t!("SSH · select local interfaces"),
-            items,
-            Vec::new(),
-            (1, 0),
-        );
-        let hint = crate::ui::regions(self.screen, self.hint_row()).hint;
-        if let Mode::Context(menu) = &mut self.mode {
-            menu.at.1 = menu.at.1.saturating_sub(hint.height);
-            menu.selected = selected;
-        }
-        Ok(())
-    }
-
     /// A click on the status bar does what its item stands for. Returns whether there was one.
     pub(crate) fn click_status(&mut self, ev: MouseEvent) -> bool {
         let Some(item) = self
@@ -289,8 +209,6 @@ impl App {
                     entry(tr("Switch workspace…").to_string(), "workspace.pick"),
                     entry(tr("SSH: connection status").to_string(), "ssh.status"),
                     #[cfg(target_os = "linux")]
-                    entry(tr("SSH network interfaces…").to_string(), "ssh.route"),
-                    #[cfg(target_os = "linux")]
                     entry(tr("Connection center").to_string(), "session.connections"),
                     entry(tr("Ports: forward one here…").to_string(), "remote.ports"),
                     entry(tr("Terminal on the host").to_string(), "remote.terminal"),
@@ -303,8 +221,6 @@ impl App {
                     entry(tr("Switch workspace…").to_string(), "workspace.pick"),
                     entry(tr("Open remote workspace…").to_string(), "remote.open"),
                     entry(tr("Connect to SSH host…").to_string(), "ssh.connect"),
-                    #[cfg(target_os = "linux")]
-                    entry(tr("SSH network interfaces…").to_string(), "ssh.route"),
                     #[cfg(target_os = "linux")]
                     entry(tr("Connection center").to_string(), "session.connections"),
                 ];

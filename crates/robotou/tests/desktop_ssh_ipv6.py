@@ -124,6 +124,8 @@ def verify(executable, root, output):
                         x11.key("Down")
                         x11.key("Down")
                         x11.key("Return")
+                        x11.key("a")
+                        x11.key("g")
                         time.sleep(.25)
 
                     x11.xtest.fake_input(x11.screen, x11.X.MotionNotify, x=90, y=783)
@@ -139,13 +141,8 @@ def verify(executable, root, output):
                         snapshot("manual")
                         x11.key("Escape")
                         assert not policy.exists(), "cancel saved an interface"
-                        open_routes()
-                        # 18 px rows at the fixture's fixed scale, above the apply row.
-                        x11.xtest.fake_input(x11.screen, x11.X.MotionNotify, x=110, y=729 - 18 * len(nics))
-                        for event in (x11.X.ButtonPress, x11.X.ButtonRelease):
-                            x11.xtest.fake_input(x11.screen, event, 1)
-                        x11.screen.sync()
-                        time.sleep(.3)
+                        x11.key("g")
+                        x11.key("space")
                         if len(nics) >= 2:
                             for _ in nics[1:]:
                                 x11.key("Down")
@@ -155,7 +152,7 @@ def verify(executable, root, output):
                         x11.wait_for(policy.is_file, "SSH route selection not saved")
                         selected = [nics[0], nics[-1]] if len(nics) >= 2 else nics
                         assert json.loads(policy.read_text()) == selected
-                        open_routes()
+                        x11.key("g")
                         win.configure(width=560, height=430)
                         x11.screen.sync()
                         time.sleep(.4)
@@ -164,11 +161,11 @@ def verify(executable, root, output):
                             for _ in nics[1:]:
                                 x11.key("Down")
                             x11.key("space")
-                        x11.key("Down")
-                        x11.key("space")
                         assert json.loads(policy.read_text()) == selected
-                        x11.key("Return")
-                        x11.wait_for(lambda: json.loads(policy.read_text()) == [], "system route not restored")
+                        x11.key("s", "Control_L")
+                        x11.wait_for(lambda: not policy.exists(), "automatic route not restored")
+                        x11.key("Escape")
+                        x11.key("Escape")
                 actual = routes.read_text().splitlines()
                 assert actual == expected, (name, actual, expected)
                 print(name, actual, flush=True)

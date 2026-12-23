@@ -6294,3 +6294,24 @@ fn workspace_agent_queues_exact_envelope_with_undo_without_touching_the_composer
     );
     assert!(!p.has_dirty_compose());
 }
+
+#[test]
+fn sticky_mail_account_click_keeps_the_folder_list_open() {
+    let mut pane = MailPane::reading_for_test("body".into());
+    pane.part = Part::Panel;
+    pane.open_mut().unwrap().view = View::List;
+    pane.tree.selected = 38;
+    let area = Rect::new(4, 7, 36, 6);
+    let (text, _) = draw_reading(&mut pane, area);
+    assert!(
+        text.lines().next().unwrap().contains("fixture@example.com"),
+        "{text}"
+    );
+    assert!(pane.tree.sticky.pinned(0));
+    let mut ctx = Ctx::new();
+    ctx.set_double_click(true);
+    pane.handle_mouse(robotou_core::list::click_at(0), &mut ctx);
+    assert_eq!(pane.tree.selected, 0);
+    assert!(pane.folded.is_empty());
+    assert!(ctx.take_requests().is_empty());
+}

@@ -38,6 +38,11 @@ def compare(root=ROOT):
         raise AssertionError("inventory categories differ from the pre-desktop snapshot")
     for kind, names in baseline.items():
         expected = set(names)
+        if kind == "static command IDs":
+            # The file panel now starts at its workspace root on every platform.
+            expected.discard("workspace.parent")
+            if "workspace.parent" in current[kind]:
+                raise AssertionError("obsolete parent action registered")
         missing = expected - current[kind]
         if not expected or missing:
             raise AssertionError((kind, sorted(missing)))

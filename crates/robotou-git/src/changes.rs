@@ -105,6 +105,13 @@ pub struct Row {
     pub key: String,
 }
 
+impl Row {
+    /// Section labels are parents even though they share the root indentation.
+    pub(crate) fn level(&self) -> usize {
+        self.depth + usize::from(self.kind != RowKind::Header)
+    }
+}
+
 /// Key of a folder row; also the form stored for folded folders.
 pub fn folder_key(section: Section, path: &str) -> String {
     format!("D:{}:{path}", section.name())

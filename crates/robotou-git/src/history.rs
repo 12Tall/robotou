@@ -69,6 +69,7 @@ pub struct HistoryPane {
     rows: Vec<Row>,
     file_sel: usize,
     file_top: usize,
+    sticky: robotou_core::StickyRows,
     /// Keys go to the files rather than the log.
     in_files: bool,
     areas: Areas,
@@ -94,6 +95,7 @@ impl HistoryPane {
             rows: Vec::new(),
             file_sel: 0,
             file_top: 0,
+            sticky: Default::default(),
             in_files: false,
             areas: Areas::default(),
             want: None,
@@ -505,7 +507,13 @@ impl Pane for HistoryPane {
             ..side
         };
         self.areas = Areas { log, files };
-        follow(&mut self.file_top, self.file_sel, usize::from(files.height));
+        self.sticky = robotou_core::StickyRows::follow(
+            &mut self.file_top,
+            files.height.into(),
+            self.rows.len(),
+            self.file_sel,
+            |i| self.rows[i].depth,
+        );
         let sel = if self.in_files {
             self.file_sel
         } else {
@@ -518,6 +526,7 @@ impl Pane for HistoryPane {
             &Marking::<ChangeKey>::default(),
             sel,
             self.file_top,
+            self.sticky,
         );
     }
 
@@ -565,6 +574,13 @@ impl Pane for HistoryPane {
         Handled::Yes
     }
 
+    fn tooltip(&self, column: u16, row: u16) -> Option<Vec<String>> {
+        if inside(self.areas.files, column, row) {
+            return self.sticky.hint((row - self.areas.files.y).into());
+        }
+        None
+    }
+
     fn handle_mouse(&mut self, ev: MouseEvent, _ctx: &mut Ctx) -> Handled {
         let (column, row) = (ev.column, ev.row);
         match ev.kind {
@@ -573,13 +589,16 @@ impl Pane for HistoryPane {
                     self.in_files = false;
                     self.choose(self.top + usize::from(row - self.areas.log.y));
                 } else if inside(self.areas.files, column, row) {
-                    let index = self.file_top + usize::from(row - self.areas.files.y);
+                    let slot = usize::from(row - self.areas.files.y);
+                    let index = self.sticky.source(self.file_top, slot);
                     if index < self.rows.len() {
                         // A click on the chosen file opens it.
                         let again = self.in_files && index == self.file_sel;
                         self.in_files = true;
                         self.choose_file(index);
-                        if again || matches!(self.rows[index].kind, RowKind::Folder { .. }) {
+                        if !self.sticky.pinned(slot)
+                            && (again || matches!(self.rows[index].kind, RowKind::Folder { .. }))
+                        {
                             self.open_file();
                         }
                     }
@@ -590,15 +609,13 @@ impl Pane for HistoryPane {
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                 let down = ev.kind == MouseEventKind::ScrollDown;
                 if inside(self.areas.files, column, row) {
-                    let max = self.rows.len().saturating_sub(1);
-                    self.file_top = if down {
-                        (self.file_top + 3).min(max)
-                    } else {
-                        self.file_top.saturating_sub(3)
-                    };
-                    self.file_sel = self.file_sel.clamp(
-                        self.file_top,
-                        (self.file_top + usize::from(self.areas.files.height)).saturating_sub(1),
+                    self.file_top = robotou_core::StickyRows::scroll(
+                        self.file_top
+                            .saturating_add_signed(if down { 3 } else { -3 }),
+                        self.areas.files.height.into(),
+                        self.rows.len(),
+                        &mut self.file_sel,
+                        |i| self.rows[i].depth,
                     );
                 } else {
                     let next = if down {

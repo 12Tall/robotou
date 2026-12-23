@@ -2643,9 +2643,8 @@ impl Pane for SqlPane {
     fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
         match part {
             robotou_core::ScrollbarPart::SqlTree => {
-                let total = self.tree.nodes(&self.conns, &self.saved).len();
-                let shown = self.tree.area.height as usize;
-                self.tree.set_first_row(first, total, shown);
+                let nodes = self.tree.nodes(&self.conns, &self.saved);
+                self.tree.set_first_row(first, &nodes);
             }
             robotou_core::ScrollbarPart::SqlResult => {
                 let total = self.row_count();
@@ -2759,6 +2758,9 @@ impl Pane for SqlPane {
         items
     }
     fn tooltip(&self, column: u16, row: u16) -> Option<Vec<String>> {
+        if self.tree.area.contains((column, row).into()) {
+            return self.tree.sticky.hint((row - self.tree.area.y).into());
+        }
         if self.panel || !self.result_area.contains((column, row).into()) {
             return None;
         }

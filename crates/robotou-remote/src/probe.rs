@@ -19,6 +19,7 @@ pub enum SshRoute {
     Configured,
     Learned,
     Preferred,
+    Measured,
     Fallback,
     Cooling,
 }
@@ -28,6 +29,10 @@ pub struct Network {
     /// Address of the host side of this SSH connection, when reported.
     pub ssh_address: Option<std::net::IpAddr>,
     pub ssh_route: SshRoute,
+    pub addresses: Vec<(String, std::net::IpAddr)>,
+    /// Set only after a strict host-key-checked login to an explicit address.
+    #[cfg(target_os = "linux")]
+    pub(crate) authenticated_peer: Option<std::net::IpAddr>,
     /// One stable IPv6 address discovered inside the authenticated session.
     pub workspace_ipv6: Option<std::net::Ipv6Addr>,
     /// The selected client interface, when explicitly bound.
@@ -109,6 +114,7 @@ fn script(serve: bool, learn: bool) -> String {
     ip -o addr show 2>/dev/null | awk -v local_ip="$addr" '
       $3 == "inet" || $3 == "inet6" {
         split($4, a, "/")
+        if (++reported <= 256) print "interface_ip=" $2 " " a[1]
         if (a[1] == local_ip) device = $1
         if ($3 != "inet6" || $0 !~ / scope global( |$)/) next
         if ($0 ~ / (temporary|tentative|deprecated|dadfailed)( |$)/) next
@@ -194,6 +200,13 @@ pub fn parse(stdout: &str) -> Result<Capabilities, String> {
         match key {
             "hostname" => caps.hostname = value,
             "ssh_address" => caps.network.ssh_address = value.parse().ok(),
+            "interface_ip" if caps.network.addresses.len() < 256 => {
+                if let Some((name, ip)) = value.split_once(' ') {
+                    if let Ok(ip) = ip.parse() {
+                        caps.network.addresses.push((name.into(), ip));
+                    }
+                }
+            }
             "workspace_ipv6" => {
                 if let Ok(ip) = value.parse::<std::net::Ipv6Addr>() {
                     if crate::address::usable(ip)

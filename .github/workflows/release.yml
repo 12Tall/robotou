@@ -1,8 +1,8 @@
 name: Release
 
-# Only release a stable version tag, never an ordinary branch push or CI rerun.
 on:
   push:
+    branches: ['release/v*']
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
 permissions:
@@ -12,104 +12,107 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  build:
-    name: Build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            archive: tar.gz
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            archive: tar.gz
-          # Static builds: any Linux, whatever its libc; `remote server install` uses them.
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            archive: tar.gz
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-            archive: tar.gz
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive: zip
-    env:
-      ROBOTOU_COMMIT: ${{ github.sha }}
-      # The tag identifies the version. Fixed asset names work with /releases/latest/download/.
-      NAME: robotou-${{ matrix.target }}
+  validate:
+    name: Check version and release notes
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
-      - name: Linux desktop dependencies
-        if: endsWith(matrix.target, 'linux-gnu')
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libwebkit2gtk-4.1-dev
-      - name: musl C compiler
-        if: contains(matrix.target, 'musl')
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Build desktop and terminal
-        if: "!contains(matrix.target, 'musl')"
-        run: cargo build --release --locked --bin robotou --target ${{ matrix.target }}
-      - name: Build static terminal and SSH server
-        if: contains(matrix.target, 'musl')
-        run: cargo build --release --locked -p robotou --bin robotou --no-default-features --features mail --target ${{ matrix.target }}
-      - name: Package (unix)
-        if: matrix.archive == 'tar.gz'
-        shell: bash
+          persist-credentials: false
+      - name: Validate release branch or tag
         run: |
-          sh ci/package-linux.sh "${{ matrix.target }}" "target/${{ matrix.target }}/release/robotou" .
-          echo "ASSET=$NAME.tar.gz" >> "$GITHUB_ENV"
-      - name: Package (windows)
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory $env:NAME | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/robotou.exe $env:NAME/
-          Copy-Item README.md, README.zh-CN.md $env:NAME/
-          New-Item -ItemType Directory "$env:NAME/assets/icon" | Out-Null
-          Copy-Item assets/icon/robotou.png "$env:NAME/assets/icon/"
-          Compress-Archive -Path $env:NAME -DestinationPath "$env:NAME.zip"
-          "ASSET=$env:NAME.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.target }}
-          path: ${{ env.ASSET }}
+          python3 - <<'PYTHON'
+          import os, re, tomllib
+          from pathlib import Path
+          version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+          tag = "v" + version
+          if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+              raise SystemExit("Expected a stable version")
+          if os.environ["GITHUB_REF"] not in {f"refs/heads/release/{tag}", f"refs/tags/{tag}"}:
+              raise SystemExit(f"Release ref does not match {tag}")
+          if not Path("docs/releases", tag + ".md").read_text(encoding="utf-8-sig").strip():
+              raise SystemExit("Empty release notes")
+          PYTHON
 
-  publish:
-    name: Publish GitHub release
+  build:
+    if: startsWith(github.ref, 'refs/heads/release/')
+    needs: validate
+    uses: ./.github/workflows/desktop-preview.yml
+    with:
+      stable: true
+
+  assemble:
     needs: build
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
         with:
-          path: src
-      - name: Check tag against the binary version
-        run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("src/Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-          test "$GITHUB_REF_NAME" = "v$version"
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
+          path: packages
+          pattern: desktop-*
+      - name: Verify and assemble all nine downloads
+        run: |
+          set -eu
+          mkdir dist
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
+              x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
+              x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-msvc; do
+            dir="packages/desktop-$target"
+            (cd "$dir" && sha256sum --strict -c SHA256SUMS)
+            case "$target" in
+              *windows*) cp "$dir/robotou-$target.zip" dist/ ;;
+              *) cp "$dir/robotou-$target.tar.gz" dist/ ;;
+            esac
+          done
+          cp packages/desktop-x86_64-apple-darwin/Robotou-x86_64.app.zip dist/
+          cp packages/desktop-aarch64-apple-darwin/Robotou-arm64.app.zip dist/
+          cp install.sh install.ps1 dist/
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          sha256sum --strict -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stable-downloads
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Locate the successful release build for this exact commit
+        id: accepted
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs" \
+            -f branch="release/$GITHUB_REF_NAME" -f event=push -f status=success -f head_sha="$GITHUB_SHA" \
+            --jq '.workflow_runs[0].id // empty')
+          test -n "$run_id" || { echo "Missing accepted build for $GITHUB_SHA"; exit 1; }
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          name: stable-downloads
+          run-id: ${{ steps.accepted.outputs.run_id }}
+          github-token: ${{ github.token }}
           path: dist
-          merge-multiple: true
-      # For machines without internet: the install scripts take a copied archive, and check it
-      # against SHA256SUMS when it is beside them.
-      - name: Install scripts and checksums
-        run: |
-          cp src/install.sh src/install.ps1 dist/
-          cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
       - name: Publish the stable version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          (cd dist && sha256sum --strict -c SHA256SUMS)
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --target "$GITHUB_SHA" \
-            --latest --title "robotou $GITHUB_REF_NAME" --generate-notes
+            --latest --title "robotou $GITHUB_REF_NAME" \
+            --notes-file "docs/releases/$GITHUB_REF_NAME.md" --generate-notes

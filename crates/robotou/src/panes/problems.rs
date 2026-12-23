@@ -15,7 +15,9 @@ use robotou_core::i18n::tr;
 use robotou_core::t;
 use robotou_core::{Ctx, Diagnostic, Handled, LspReply, Pane, PaneEvent, PaneKind, Severity};
 
-use super::list::{enter, menu_item, render_rows, row_tip, set_first, ListCursor, ListMouse, OPEN};
+use super::list::{
+    enter, menu_item, render_tree_rows, row_tip, set_first, ListCursor, ListMouse, OPEN,
+};
 
 /// Diagnostics of every file, by path.
 #[derive(Default)]
@@ -49,25 +51,21 @@ impl ProblemsPane {
             .collect()
     }
 
-    /// The rows drawn, and the row of the selected problem.
-    fn rows(&self) -> (Vec<Row<'_>>, usize) {
+    /// All drawn rows and the indices of the selectable diagnostics.
+    fn rows(&self) -> (Vec<Row<'_>>, Vec<usize>) {
         let mut rows = Vec::new();
-        let mut selected_row = 0;
-        let mut index = 0;
+        let mut indices = Vec::new();
         for (path, items) in &self.files {
             if items.is_empty() {
                 continue;
             }
             rows.push(Row::File(path.as_path()));
             for diag in items {
-                if index == self.cursor.selected {
-                    selected_row = rows.len();
-                }
+                indices.push(rows.len());
                 rows.push(Row::Problem(diag));
-                index += 1;
             }
         }
-        (rows, selected_row)
+        (rows, indices)
     }
 
     /// Error and warning counts over every file.
@@ -161,13 +159,7 @@ impl Pane for ProblemsPane {
         if part != robotou_core::ScrollbarPart::Problems {
             return;
         }
-        let item_rows: Vec<usize> = self
-            .rows()
-            .0
-            .iter()
-            .enumerate()
-            .filter_map(|(i, row)| matches!(row, Row::Problem(_)).then_some(i))
-            .collect();
+        let item_rows = self.rows().1;
         set_first(&mut self.cursor, first, &item_rows);
     }
 
@@ -182,13 +174,15 @@ impl Pane for ProblemsPane {
             Paragraph::new(tr("No problems.")).render(area, screen);
             return;
         }
-        let (rows, selected_row) = self.rows();
+        let (rows, items) = self.rows();
         let total = rows.len();
         let lines = self.lines(rows);
         let position =
             robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top);
         let content = robotou_core::scrollbar::content_area(area, position.total > position.shown);
-        render_rows(content, screen, lines, selected_row, &mut self.cursor);
+        render_tree_rows(content, screen, lines, &items, &mut self.cursor, |i| {
+            usize::from(items.binary_search(&i).is_ok())
+        });
         if let Some(region) = robotou_core::scrollbar::draw(
             area,
             robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top),
@@ -243,15 +237,7 @@ impl Pane for ProblemsPane {
     }
 
     fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
-        // The rows of the problems, past the file headers.
-        let rows = self
-            .rows()
-            .0
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| matches!(row, Row::Problem(_)))
-            .map(|(at, _)| at)
-            .collect::<Vec<_>>();
+        let rows = self.rows().1;
         match self.cursor.mouse(&ev, ctx.double_click(), &rows) {
             Some(ListMouse::Activate) => self.handle_key(enter(), ctx),
             Some(ListMouse::Moved) => Handled::Yes,

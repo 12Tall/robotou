@@ -42,13 +42,6 @@ const MORE: &str = "context.more";
 const BACK: &str = "context.back";
 
 impl ContextMenu {
-    #[cfg(target_os = "linux")]
-    pub(crate) fn is_ssh_route(&self) -> bool {
-        self.items
-            .last()
-            .is_some_and(|i| i.command.as_str().starts_with("ssh.route "))
-    }
-
     pub(crate) fn showing_more(&self) -> bool {
         !self.alternate.is_empty()
             && self
@@ -467,29 +460,6 @@ impl App {
             return;
         };
         let mut menu = menu;
-        #[cfg(target_os = "linux")]
-        if menu.is_ssh_route() {
-            if key.code == KeyCode::Char(' ') && menu.selected + 1 == menu.items.len() {
-                self.mode = Mode::Context(menu);
-                return;
-            }
-            let save = key.code == KeyCode::Char('s') && key.modifiers == KeyModifiers::CONTROL;
-            let toggle =
-                matches!(key.code, KeyCode::Char(' ') | KeyCode::Enter) && key.modifiers.is_empty();
-            if save || toggle {
-                if key.kind == ratatui::crossterm::event::KeyEventKind::Press {
-                    let index = if save {
-                        menu.items.len() - 1
-                    } else {
-                        menu.selected
-                    };
-                    self.run_context_entry(&menu, index);
-                } else {
-                    self.mode = Mode::Context(menu);
-                }
-                return;
-            }
-        }
         // Terminal function keys normally pass through to the shell. A
         // visible rename action owns F2 while its menu is open.
         if key.code == KeyCode::F(2) && key.modifiers.is_empty() {

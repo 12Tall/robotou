@@ -6,6 +6,7 @@
 pub mod icons;
 pub mod tree;
 
+#[cfg(test)]
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -31,9 +32,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use tree::{Row, Tree};
-
-/// The tree's rows, and what the panel shows for them.
-type ParentRows = (Arc<Vec<Row>>, Arc<Vec<Row>>);
 
 /// Session form of the tree: root, expanded directories and selection, relative to the root.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -165,10 +163,6 @@ struct Dragging {
 /// The files pane: a lazily read directory tree with a selection.
 pub struct FilesPane {
     tree: Tree,
-    /// Whether the workspace has a known parent folder, shown as `..`.
-    has_parent: bool,
-    /// The tree's rows and the same with `..` before them.
-    rows_with_parent: RefCell<Option<ParentRows>>,
     /// Where the tree's files are, for copying files in and out.
     backend: Arc<dyn FileSystemBackend>,
     /// Remote changes are run by the app, which keeps their results if this pane goes away.
@@ -181,6 +175,7 @@ pub struct FilesPane {
     top: usize,
     /// Rows shown at the last render, used by PgUp and PgDn.
     page_height: usize,
+    sticky: robotou_core::StickyRows,
     /// Git status letter of each changed file, by full path.
     git_status: HashMap<PathBuf, char>,
     /// Every directory above a changed file, tinted as containing changes.
@@ -262,12 +257,6 @@ fn current_root() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-fn known_local_parent(root: &Path) -> bool {
-    std::fs::canonicalize(root)
-        .ok()
-        .is_some_and(|root| root.parent().is_some())
-}
-
 impl FilesPane {
     /// A pane showing the tree under `root`, with the root expanded and its first entry
     /// selected.
@@ -278,34 +267,28 @@ impl FilesPane {
     /// A pane whose listings come from `backend` (a remote host's, say). The rows are named by
     /// local paths under `root`, which `backend` maps to its own files.
     pub fn with_backend(root: &Path, backend: Arc<dyn FileSystemBackend>) -> Self {
-        Self::with_operations(root, backend, false, known_local_parent(root))
+        Self::with_operations(root, backend, false)
     }
 
     /// A remote tree whose content-changing operations are owned by the app.
-    pub fn with_remote_backend(
-        root: &Path,
-        backend: Arc<dyn FileSystemBackend>,
-        has_parent: bool,
-    ) -> Self {
-        Self::with_operations(root, backend, true, has_parent)
+    pub fn with_remote_backend(root: &Path, backend: Arc<dyn FileSystemBackend>) -> Self {
+        Self::with_operations(root, backend, true)
     }
 
     fn with_operations(
         root: &Path,
         backend: Arc<dyn FileSystemBackend>,
         app_file_operations: bool,
-        has_parent: bool,
     ) -> Self {
         FilesPane {
             selected: root.to_path_buf(),
             tree: Tree::with_backend(root, backend.clone()),
-            has_parent,
-            rows_with_parent: RefCell::new(None),
             backend,
             app_file_operations,
             transfer: None,
             top: 0,
             page_height: 1,
+            sticky: Default::default(),
             git_status: HashMap::new(),
             git_dirty_dirs: HashSet::new(),
             restore_selection: None,
@@ -346,11 +329,6 @@ impl FilesPane {
     /// Colour of a row's name: by git status letter for a changed file; folders bold blue,
     /// dotfiles and dot-folders dimmed, other files plain.
     fn row_style(&self, row: &Row) -> Style {
-        if self.is_parent_row(row) {
-            return Style::default()
-                .fg(Color::Indexed(110))
-                .add_modifier(Modifier::BOLD);
-        }
         if row.is_dir && row.name.starts_with('.') {
             return Style::default().fg(Color::Indexed(245));
         }
@@ -374,9 +352,6 @@ impl FilesPane {
     /// The git badge at the right of a row: the file's status letter in its colour, or `●` on a
     /// folder that holds changes.
     fn badge(&self, row: &Row) -> Option<(&'static str, Color)> {
-        if self.is_parent_row(row) {
-            return None;
-        }
         if row.is_dir {
             return self
                 .git_dirty_dirs
@@ -422,46 +397,8 @@ impl FilesPane {
         self.tree.root_path()
     }
 
-    fn parent_path(&self) -> PathBuf {
-        self.root().join("..")
-    }
-
-    fn is_parent_path(&self, path: &Path) -> bool {
-        self.has_parent && path == self.parent_path()
-    }
-
-    fn is_parent_row(&self, row: &Row) -> bool {
-        self.is_parent_path(&row.path)
-    }
-
-    fn parent_selected(&self) -> bool {
-        self.is_parent_path(&self.selected)
-    }
-
-    /// The visible rows, including the workspace's parent when it is known.
     fn rows(&self) -> Arc<Vec<Row>> {
-        let tree = self.tree.rows();
-        if !self.has_parent {
-            return tree;
-        }
-        // Kept as long as the tree keeps its rows: one drawing asks for them several times.
-        if let Some((of, rows)) = self.rows_with_parent.borrow().as_ref() {
-            if Arc::ptr_eq(of, &tree) {
-                return Arc::clone(rows);
-            }
-        }
-        let mut rows = Vec::with_capacity(tree.len() + 1);
-        rows.push(Row {
-            path: self.parent_path(),
-            name: "..".into(),
-            depth: 0,
-            is_dir: true,
-            expanded: false,
-        });
-        rows.extend(tree.iter().cloned());
-        let rows = Arc::new(rows);
-        *self.rows_with_parent.borrow_mut() = Some((tree, Arc::clone(&rows)));
-        rows
+        self.tree.rows()
     }
 
     /// Selects `path` once its containing folders have loaded.
@@ -548,7 +485,7 @@ impl FilesPane {
     fn visible_markable(&self) -> Vec<PathBuf> {
         self.rows()
             .iter()
-            .filter(|row| !self.is_parent_row(row) && row.path != self.root())
+            .filter(|row| row.path != self.root())
             .map(|row| row.path.clone())
             .collect()
     }
@@ -604,7 +541,7 @@ impl FilesPane {
 
     fn remember_download_selection(&mut self) -> Option<Vec<PathBuf>> {
         let (paths, mark_generation, selected) = if self.marks.is_empty() {
-            if self.parent_selected() || self.selected == self.root() {
+            if self.selected == self.root() {
                 return None;
             }
             (
@@ -730,21 +667,30 @@ impl FilesPane {
     /// marked row may drag all marks, but a release without a drag clears them.
     fn mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
         let rows = self.rows();
+        let slot = usize::from(ev.row);
+        let source = self.sticky.source(self.top, slot);
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                let Some(row) = rows.get(self.top + ev.row as usize).cloned() else {
+                let Some(row) = rows.get(source).cloned() else {
                     return Handled::No;
                 };
+                if self.sticky.pinned(slot) && ev.modifiers.is_empty() {
+                    self.restore_selection = None;
+                    self.dragging = None;
+                    self.marks.clear();
+                    self.selected = row.path;
+                    return Handled::Yes;
+                }
                 let old_selected = self.selected.clone();
                 let was_selected = row.path == old_selected;
                 let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
                 let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
                 if ctrl {
-                    if row.path != self.root() && !self.is_parent_row(&row) {
+                    if row.path != self.root() {
                         self.marks.toggle(row.path.clone());
                     }
                 } else if shift {
-                    if row.path != self.root() && !self.is_parent_row(&row) {
+                    if row.path != self.root() {
                         let ordered = self.visible_markable();
                         self.marks.range(&ordered, &old_selected, &row.path);
                     }
@@ -752,17 +698,6 @@ impl FilesPane {
                     self.marks.clear();
                 }
                 self.selected = row.path.clone();
-                if self.is_parent_row(&row) {
-                    self.dragging = None;
-                    if !ctrl && !shift {
-                        if ctx.double_click() {
-                            ctx.run("workspace.parent", Vec::new());
-                        } else {
-                            ctx.run("workspace.parent_selected", Vec::new());
-                        }
-                    }
-                    return Handled::Yes;
-                }
                 let sources = if self.marks.contains(&row.path) {
                     self.work_paths()
                 } else {
@@ -797,7 +732,7 @@ impl FilesPane {
             MouseEventKind::Down(MouseButton::Right) => {
                 self.restore_selection = None;
                 self.dragging = None;
-                let Some(row) = rows.get(self.top + ev.row as usize).cloned() else {
+                let Some(row) = rows.get(source).cloned() else {
                     self.marks.clear();
                     self.selected = self.root().to_owned();
                     return Handled::Yes;
@@ -809,15 +744,12 @@ impl FilesPane {
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 let root = self.root().to_path_buf();
-                let parent = self.parent_path();
-                let has_parent = self.has_parent;
                 let Some(drag) = self.dragging.as_mut() else {
                     return Handled::No;
                 };
                 drag.moved = true;
-                let under = rows.get(self.top + ev.row as usize);
+                let under = rows.get(source);
                 drag.into = under
-                    .filter(|row| !has_parent || row.path != parent)
                     .map(|row| {
                         if row.is_dir {
                             row.path.clone()
@@ -863,16 +795,29 @@ impl FilesPane {
     }
 
     fn wheel(&mut self, rows: &[Row], delta: isize) {
-        let Some(last) = rows.len().checked_sub(1) else {
-            return;
-        };
-        let height = self.page_height.max(1);
-        self.top = (self.top as isize + delta).clamp(0, last as isize) as usize;
-        let index = self.index_in(rows);
-        if index < self.top {
-            self.selected = rows[self.top].path.clone();
-        } else if index >= self.top + height {
-            self.selected = rows[(self.top + height - 1).min(last)].path.clone();
+        // Short trees still move the selection under the wheel, without
+        // scrolling the whole viewport past its last full page.
+        if rows.len() <= self.page_height {
+            let next = self.index_in(rows).saturating_add_signed(delta);
+            if let Some(row) = rows.get(next.min(rows.len().saturating_sub(1))) {
+                self.selected = row.path.clone();
+            }
+        } else {
+            self.scroll_to(rows, self.top.saturating_add_signed(delta));
+        }
+    }
+
+    fn scroll_to(&mut self, rows: &[Row], first: usize) {
+        let mut index = self.index_in(rows);
+        self.top = robotou_core::StickyRows::scroll(
+            first,
+            self.page_height,
+            rows.len(),
+            &mut index,
+            |i| rows[i].depth,
+        );
+        if let Some(row) = rows.get(index) {
+            self.selected = row.path.clone();
         }
     }
 
@@ -909,7 +854,7 @@ impl FilesPane {
             }
             KeyCode::Esc if !self.marks.is_empty() => self.marks.clear(),
             KeyCode::Char(' ') if !ctrl && !shift => {
-                if current.path != self.root() && !self.is_parent_row(current) {
+                if current.path != self.root() {
                     self.marks.toggle(current.path.clone());
                 }
                 self.select(&rows, here + 1);
@@ -923,11 +868,7 @@ impl FilesPane {
                 };
                 let keys: Vec<PathBuf> = rows
                     .iter()
-                    .filter(|row| {
-                        !self.is_parent_row(row)
-                            && row.path != root
-                            && row.path.parent() == Some(&folder)
-                    })
+                    .filter(|row| row.path != root && row.path.parent() == Some(&folder))
                     .map(|row| row.path.clone())
                     .collect();
                 self.marks.set(keys, Some(current.path.clone()));
@@ -940,7 +881,7 @@ impl FilesPane {
                 };
                 self.select(&rows, next);
                 let ordered = self.visible_markable();
-                let from = if current.path == self.root() || self.is_parent_row(current) {
+                let from = if current.path == self.root() {
                     self.selected.clone()
                 } else {
                     current.path.clone()
@@ -965,23 +906,15 @@ impl FilesPane {
                     self.tree.set_expanded(&current.path, false);
                 } else if let Some(parent) = rows[..index]
                     .iter()
-                    .rposition(|r| r.depth + 1 == current.depth && !self.is_parent_row(r))
+                    .rposition(|r| r.depth + 1 == current.depth)
                 {
                     self.selected = rows[parent].path.clone();
                 }
             }
             KeyCode::Backspace => {
-                if current.path == self.root() {
-                    if self.has_parent {
-                        self.selected = self.parent_path();
-                    }
-                } else if !self.is_parent_row(current) {
-                    let parent = current.path.parent().unwrap_or(self.root());
-                    self.selected = parent.to_path_buf();
+                if current.path != self.root() {
+                    self.selected = current.path.parent().unwrap_or(self.root()).to_path_buf();
                 }
-            }
-            KeyCode::Enter if self.is_parent_row(current) => {
-                ctx.run("workspace.parent", Vec::new());
             }
             KeyCode::Enter if !self.marks.is_empty() => self.open_marked(ctx),
             KeyCode::Enter => {
@@ -993,7 +926,7 @@ impl FilesPane {
                 }
             }
             KeyCode::F(4) => {
-                if !current.is_dir && !self.is_parent_row(current) {
+                if !current.is_dir {
                     ctx.open_file(current.path.clone());
                 }
             }
@@ -1056,9 +989,6 @@ impl FilesPane {
 
     /// The folder an upload goes to: the selected folder, or the selected file's.
     pub fn upload_dir(&self) -> Option<PathBuf> {
-        if self.parent_selected() {
-            return None;
-        }
         Some(
             match self.tree.rows().iter().find(|r| r.path == self.selected) {
                 Some(row) if !row.is_dir => row
@@ -1081,9 +1011,6 @@ impl FilesPane {
 
     /// The selected entry as a path from the root; `None` for the root itself.
     fn selected_rel(&self) -> Option<RelPath> {
-        if self.parent_selected() {
-            return None;
-        }
         RelPath::from_local(self.root(), &self.selected)
             .ok()
             .filter(|rel| !rel.as_str().is_empty())
@@ -1448,7 +1375,6 @@ impl FilesPane {
 
     pub fn paste_folder(&self) -> Option<&Path> {
         (self.marks.is_empty()
-            && !self.parent_selected()
             && (self.selected == self.root()
                 || self.row_for(&self.selected).is_some_and(|row| row.is_dir)))
         .then_some(self.selected.as_path())
@@ -1550,11 +1476,7 @@ impl FilesPane {
     }
 
     fn upload_prompt(&mut self, ctx: &mut Ctx) {
-        if self.parent_selected() {
-            ctx.notify(t!("select a file or a folder"));
-        } else {
-            ctx.run("cmdline.prefill", vec!["files upload ".into()]);
-        }
+        ctx.run("cmdline.prefill", vec!["files upload ".into()]);
     }
 
     fn download_prompt(&mut self, ctx: &mut Ctx) {
@@ -2054,16 +1976,7 @@ impl Pane for FilesPane {
     fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
         if part == robotou_core::ScrollbarPart::Files {
             let rows = self.rows();
-            let height = self.page_height.max(1);
-            self.top = first.min(rows.len().saturating_sub(height));
-            let index = self.index_in(&rows);
-            if index < self.top {
-                self.selected = rows[self.top].path.clone();
-            } else if index >= self.top + height {
-                self.selected = rows[(self.top + height - 1).min(rows.len() - 1)]
-                    .path
-                    .clone();
-            }
+            self.scroll_to(&rows, first);
         }
     }
 
@@ -2083,11 +1996,10 @@ impl Pane for FilesPane {
         let index = self.index_in(&rows);
         let position = robotou_core::ScrollPosition::new(rows.len(), height, self.top);
         let content = robotou_core::scrollbar::content_area(area, position.total > position.shown);
-        if index < self.top {
-            self.top = index;
-        } else if index >= self.top + height {
-            self.top = index + 1 - height;
-        }
+        self.sticky =
+            robotou_core::StickyRows::follow(&mut self.top, height, rows.len(), index, |i| {
+                rows[i].depth
+            });
         // The selected row is a bar, so its colours stay readable: blue when focused.
         let bar = if focused {
             Style::default().bg(Color::Indexed(24))
@@ -2097,9 +2009,11 @@ impl Pane for FilesPane {
         let guide = Style::default().fg(Color::Indexed(238));
         let fold = Style::default().fg(Color::Indexed(244));
         let width = content.width as usize;
-        for (offset, row) in rows.iter().skip(self.top).take(height).enumerate() {
+        for offset in 0..height.min(rows.len().saturating_sub(self.top)) {
+            let source = self.sticky.source(self.top, offset);
+            let row = &rows[source];
             let y = area.y + offset as u16;
-            let selected = self.top + offset == index;
+            let selected = source == index;
             let target = self
                 .dragging
                 .as_ref()
@@ -2112,7 +2026,7 @@ impl Pane for FilesPane {
                     // The folder a dragged entry would go into.
                     style.bg(Color::Indexed(22))
                 } else {
-                    style
+                    self.sticky.style(offset, style)
                 }
             };
             screen.set_style(
@@ -2130,21 +2044,26 @@ impl Pane for FilesPane {
                 (*x, _) = screen.set_stringn(*x, y, text, width.saturating_sub(used), on(style));
             };
             // Indent guides, one per level. A shape marks rows even without colour.
-            put(&mut x, &"│ ".repeat(row.depth), guide);
+            let indent = if self.sticky.pinned(offset) {
+                offset
+            } else {
+                row.depth
+            };
+            put(
+                &mut x,
+                &"│ ".repeat(indent.min(width.saturating_sub(8) / 2)),
+                guide,
+            );
             if self.marks.contains(&row.path) {
                 put(&mut x, "✓ ", Style::default().add_modifier(Modifier::BOLD));
             }
-            let marker = if self.is_parent_row(row) {
-                "  "
-            } else {
-                match (row.is_dir, row.expanded) {
-                    (true, true) => "▾ ",
-                    (true, false) => "▸ ",
-                    (false, _) => "  ",
-                }
+            let marker = match (row.is_dir, row.expanded) {
+                (true, true) => "▾ ",
+                (true, false) => "▸ ",
+                (false, _) => "  ",
             };
             put(&mut x, marker, fold);
-            if icons::shown() && !self.is_parent_row(row) {
+            if icons::shown() {
                 let (icon, colour) = icons::icon(&row.name, row.is_dir, row.expanded);
                 if x.saturating_add(1) < content.right() {
                     robotou_core::graphics::icon(x, y, icon, colour);
@@ -2351,16 +2270,17 @@ impl Pane for FilesPane {
     /// The entry's path from the root, and its git state or what a click does.
     fn tooltip(&self, _column: u16, row: u16) -> Option<Vec<String>> {
         let rows = self.rows();
-        let entry = rows.get(self.top + row as usize)?;
-        if self.is_parent_row(entry) {
-            return Some(vec!["..".into(), t!("open parent folder")]);
-        }
+        let entry = rows.get(self.sticky.source(self.top, row as usize))?;
         let rel = RelPath::from_local(self.root(), &entry.path).ok()?;
         let path = if rel.as_str().is_empty() {
             self.root().display().to_string()
         } else {
             rel.to_string()
         };
+        if let Some(mut hint) = self.sticky.hint(row.into()) {
+            hint.insert(0, path);
+            return Some(hint);
+        }
         let state = match self.git_status.get(&entry.path) {
             Some('M') => t!("modified since the last commit"),
             Some('A') => t!("added to the next commit"),
@@ -2383,8 +2303,6 @@ impl Pane for FilesPane {
     fn file_selection(&self) -> Vec<PathBuf> {
         if !self.marks.is_empty() {
             self.work_paths()
-        } else if self.parent_selected() {
-            Vec::new()
         } else {
             vec![self.selected.clone()]
         }
@@ -2395,90 +2313,86 @@ impl Pane for FilesPane {
         let marked = !self.marks.is_empty();
         let root = !marked && self.selected == self.root();
         let folder = root || self.row_for(&self.selected).is_some_and(|row| row.is_dir);
-        if self.parent_selected() && !marked {
-            entries.push(("o", "open parent folder", "workspace.parent"));
-        } else {
-            if !marked && folder {
-                entries.extend([
-                    ("n", "new file…", "files.new_file_prompt"),
-                    ("N", "new folder…", "files.new_folder_prompt"),
-                    ("u", "upload a file or folder here", "files.upload_prompt"),
-                ]);
-            } else if !marked {
-                entries.extend([
-                    ("o", "open", "files.open_selected"),
-                    ("p", "preview as text", "files.preview"),
-                ]);
-                if robotou_core::graphics::cell_size().is_some() {
-                    let text = self
-                        .selected
-                        .extension()
-                        .and_then(|v| v.to_str())
-                        .unwrap_or_default()
-                        .to_ascii_lowercase();
-                    if matches!(
-                        text.as_str(),
-                        "html" | "htm" | "xhtml" | "md" | "mdown" | "markdown" | "mkd"
-                    ) {
-                        entries.push(("", "Edit source", "file.edit_source"));
-                    }
-                    entries.push(("P", "Preview in workspace", "files.preview_web"));
-                } else {
-                    entries.extend([
-                        ("", "Preview image in terminal", "file.preview_image"),
-                        ("P", "preview in web view", "files.preview_web"),
-                    ]);
+        if !marked && folder {
+            entries.extend([
+                ("n", "new file…", "files.new_file_prompt"),
+                ("N", "new folder…", "files.new_folder_prompt"),
+                ("u", "upload a file or folder here", "files.upload_prompt"),
+            ]);
+        } else if !marked {
+            entries.extend([
+                ("o", "open", "files.open_selected"),
+                ("p", "preview as text", "files.preview"),
+            ]);
+            if robotou_core::graphics::cell_size().is_some() {
+                let text = self
+                    .selected
+                    .extension()
+                    .and_then(|v| v.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if matches!(
+                    text.as_str(),
+                    "html" | "htm" | "xhtml" | "md" | "mdown" | "markdown" | "mkd"
+                ) {
+                    entries.push(("", "Edit source", "file.edit_source"));
                 }
-                entries.push(("", "Preview in editor", "file.preview_window"));
-            }
-            if !root {
-                entries.push(("a", "Add to Agent draft", "agent.add_files"));
-                entries.push(("Ctrl+X", "cut", "files.cut"));
-                entries.push(("Ctrl+C", "copy", "files.copy"));
-            }
-            if folder && !marked {
-                entries.push(("Ctrl+V", "paste", "files.paste"));
-            }
-            entries.push(("c", "Copy path  ›", "files.path_menu"));
-            if !root {
-                if !marked {
-                    entries.push(("F2", "rename… (F2)", "files.rename_prompt"));
-                }
-                entries.push(("m", "move to…", "files.move_prompt"));
-                entries.push(("d", "download the file or folder", "files.download_prompt"));
-            }
-            if root {
+                entries.push(("P", "Preview in workspace", "files.preview_web"));
+            } else {
                 entries.extend([
-                    ("Ctrl+Shift+F", "Find in files", "project.find"),
-                    ("Alt+Shift+R", "Replace in files", "project.replace"),
-                    ("F5", "refresh", "files.refresh"),
-                    ("-", "Collapse all folders", "files.collapse_all"),
-                    (
-                        ".",
-                        if self.tree.dotfiles_hidden() {
-                            "Show dotfiles"
-                        } else {
-                            "Hide dotfiles"
-                        },
-                        "files.toggle_dotfiles",
-                    ),
-                    (
-                        "h",
-                        if self.tree.show_ignored() {
-                            "Hide ignored files"
-                        } else {
-                            "Show ignored files"
-                        },
-                        "files.toggle_hidden",
-                    ),
+                    ("", "Preview image in terminal", "file.preview_image"),
+                    ("P", "preview in web view", "files.preview_web"),
                 ]);
             }
+            entries.push(("", "Preview in editor", "file.preview_window"));
+        }
+        if !root {
+            entries.push(("a", "Add to Agent draft", "agent.add_files"));
+            entries.push(("Ctrl+X", "cut", "files.cut"));
+            entries.push(("Ctrl+C", "copy", "files.copy"));
+        }
+        if folder && !marked {
+            entries.push(("Ctrl+V", "paste", "files.paste"));
+        }
+        entries.push(("c", "Copy path  ›", "files.path_menu"));
+        if !root {
             if !marked {
-                entries.push(("Alt+Enter", "Properties", "files.properties"));
+                entries.push(("F2", "rename… (F2)", "files.rename_prompt"));
             }
-            if !root {
-                entries.push(("Delete", "delete… (Delete twice)", "files.delete"));
-            }
+            entries.push(("m", "move to…", "files.move_prompt"));
+            entries.push(("d", "download the file or folder", "files.download_prompt"));
+        }
+        if root {
+            entries.extend([
+                ("Ctrl+Shift+F", "Find in files", "project.find"),
+                ("Alt+Shift+R", "Replace in files", "project.replace"),
+                ("F5", "refresh", "files.refresh"),
+                ("-", "Collapse all folders", "files.collapse_all"),
+                (
+                    ".",
+                    if self.tree.dotfiles_hidden() {
+                        "Show dotfiles"
+                    } else {
+                        "Hide dotfiles"
+                    },
+                    "files.toggle_dotfiles",
+                ),
+                (
+                    "h",
+                    if self.tree.show_ignored() {
+                        "Hide ignored files"
+                    } else {
+                        "Show ignored files"
+                    },
+                    "files.toggle_hidden",
+                ),
+            ]);
+        }
+        if !marked {
+            entries.push(("Alt+Enter", "Properties", "files.properties"));
+        }
+        if !root {
+            entries.push(("Delete", "delete… (Delete twice)", "files.delete"));
         }
         entries
             .into_iter()
@@ -2492,9 +2406,6 @@ impl Pane for FilesPane {
 
     /// For the selected entry: a file opens and downloads, a folder expands and takes uploads.
     fn hints(&self) -> Vec<(String, String)> {
-        if self.parent_selected() {
-            return vec![("Enter".into(), t!("open parent folder"))];
-        }
         let on_folder = self
             .tree
             .rows()
@@ -2560,7 +2471,7 @@ impl Pane for FilesPane {
                 .iter()
                 .map(|p| relative(p.as_path()))
                 .collect(),
-            selected: if self.selected == root || self.parent_selected() {
+            selected: if self.selected == root {
                 String::new()
             } else {
                 relative(&self.selected)
@@ -2814,36 +2725,37 @@ mod tests {
     }
 
     #[test]
-    fn parent_row_opens_by_key_or_double_click() {
-        let project = Project::new("parent-open");
-        let mut pane = ready(FilesPane::new(&project.0));
-        assert_eq!(pane.rows()[0].name, "..");
-        assert_eq!(
-            pane.selected, project.0,
-            "the initial selection stays on the root"
-        );
-
-        let requests = press(&mut pane, KeyCode::Home);
-        assert!(requests.is_empty());
-        assert!(pane.parent_selected());
-        assert_eq!(
-            press(&mut pane, KeyCode::Enter),
-            vec![Request::Run {
-                command: CommandId::from("workspace.parent"),
-                args: Vec::new(),
-            }]
-        );
-        assert_eq!(
-            click(&mut pane, 0, true),
-            vec![Request::Run {
-                command: CommandId::from("workspace.parent"),
-                args: Vec::new(),
-            }]
-        );
+    fn files_start_at_the_workspace_root_for_both_backends() {
+        let project = Project::new("root-row");
+        for mut pane in [
+            ready(FilesPane::new(&project.0)),
+            ready(FilesPane::with_remote_backend(
+                &project.0,
+                Arc::new(LocalBackend::new(&project.0)),
+            )),
+        ] {
+            assert_eq!(pane.rows()[0].path, project.0);
+            assert!(pane.rows().iter().all(|row| row.name != ".."));
+            for key in [
+                KeyCode::Home,
+                KeyCode::Up,
+                KeyCode::Backspace,
+                KeyCode::Enter,
+            ] {
+                assert!(press(&mut pane, key).is_empty());
+                assert_eq!(pane.selected, project.0);
+            }
+            assert!(!pane.rows()[0].expanded);
+            assert!(click(&mut pane, 0, true).is_empty());
+            assert!(pane.rows()[0].expanded);
+            assert_eq!(pane.file_selection(), vec![project.0.clone()]);
+            assert!(press(&mut pane, KeyCode::Char(' ')).is_empty());
+            assert!(pane.marks.is_empty());
+        }
     }
 
     #[test]
-    fn backspace_selects_the_containing_folder_then_parent() {
+    fn backspace_selects_the_containing_folder_and_stops_at_root() {
         let project = Project::new("parent-backspace");
         let mut pane = ready(FilesPane::new(&project.0));
         press(&mut pane, KeyCode::Down);
@@ -2856,88 +2768,8 @@ mod tests {
         press(&mut pane, KeyCode::Backspace);
         assert_eq!(pane.selected, project.0);
         press(&mut pane, KeyCode::Backspace);
-        assert!(pane.parent_selected());
         assert!(press(&mut pane, KeyCode::Backspace).is_empty());
-        assert!(pane.parent_selected(), "Backspace never opens the parent");
-    }
-
-    #[test]
-    fn parent_row_is_not_a_file_operation_target() {
-        let project = Project::new("parent-operations");
-        let mut pane = ready(FilesPane::new(&project.0));
-        press(&mut pane, KeyCode::Home);
-
-        press_with(&mut pane, KeyCode::Char('a'), KeyModifiers::CONTROL);
-        assert_eq!(pane.marks.len(), 3, "Ctrl+A leaves the parent and root out");
-        assert!(!pane.marks.contains(&pane.parent_path()));
-        assert!(matches!(
-            press(&mut pane, KeyCode::Enter).as_slice(),
-            [Request::Run { command, .. }] if command.as_str() == "workspace.parent"
-        ));
-        press(&mut pane, KeyCode::Esc);
-        press_with(&mut pane, KeyCode::Down, KeyModifiers::SHIFT);
-        assert!(!pane.marks.contains(&pane.parent_path()));
-        press(&mut pane, KeyCode::Esc);
-        press(&mut pane, KeyCode::Home);
-        press(&mut pane, KeyCode::Char(' '));
-        assert!(pane.marks.is_empty(), "Space cannot mark the parent");
-        press(&mut pane, KeyCode::Home);
-
-        for code in [
-            KeyCode::F(2),
-            KeyCode::Char('m'),
-            KeyCode::Delete,
-            KeyCode::Char('u'),
-            KeyCode::Char('d'),
-            KeyCode::Char('n'),
-            KeyCode::Char('N'),
-            KeyCode::F(4),
-            KeyCode::Char('p'),
-            KeyCode::Char('P'),
-        ] {
-            let requests = press(&mut pane, code);
-            assert!(
-                requests
-                    .iter()
-                    .all(|request| matches!(request, Request::Notify(_))),
-                "{code:?} tried an operation: {requests:?}"
-            );
-        }
-        assert_eq!(pane.menu()[0].command.as_str(), "workspace.parent");
-        assert_eq!(pane.menu().len(), 1);
-        for key in ['f', 'R'] {
-            assert!(press(&mut pane, KeyCode::Char(key)).is_empty());
-        }
-        assert_eq!(pane.save_state()["selected"], "");
-
-        let mut ctx = Ctx::new();
-        pane.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0), &mut ctx);
-        assert!(pane.dragging.is_none(), "the parent cannot be dragged");
-        let readme = row_of(&pane, "README.md");
-        pane.handle_mouse(
-            mouse(MouseEventKind::Down(MouseButton::Left), readme),
-            &mut ctx,
-        );
-        pane.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 0), &mut ctx);
-        assert!(
-            pane.dragging
-                .as_ref()
-                .is_some_and(|drag| drag.into.is_none()),
-            "the parent cannot be a drop target"
-        );
-    }
-
-    #[test]
-    fn a_workspace_top_has_no_parent_row() {
-        let project = Project::new("no-parent");
-        let backend = Arc::new(LocalBackend::new(&project.0));
-        let mut pane = ready(FilesPane::with_remote_backend(&project.0, backend, false));
-        assert_ne!(pane.rows()[0].name, "..");
-        press(&mut pane, KeyCode::Backspace);
-        assert_eq!(
-            pane.selected, project.0,
-            "the selection stays on a drawn row"
-        );
+        assert_eq!(pane.selected, project.0);
     }
 
     #[test]
@@ -3076,6 +2908,59 @@ mod tests {
             click(&mut pane, readme, true),
             vec![Request::OpenFile(project.0.join("README.md"))]
         );
+    }
+
+    #[test]
+    fn sticky_files_share_paint_click_tooltip_and_drop_coordinates() {
+        let project = Project::new("sticky");
+        for i in 0..20 {
+            std::fs::write(project.0.join(format!("src/deep/file{i:02}.rs")), "").unwrap();
+        }
+        let mut pane = ready(FilesPane::new(&project.0));
+        for name in ["src", "deep"] {
+            press(&mut pane, KeyCode::Down);
+            assert_eq!(selected_name(&pane), name);
+            press(&mut pane, KeyCode::Enter);
+        }
+        let area = Rect::new(4, 7, 36, 6);
+        let draw = |p: &mut FilesPane| {
+            let mut buf = Screen::empty(area);
+            p.render(area, &mut buf, true, &mut vec![]);
+            (area.y..area.bottom())
+                .map(|y| {
+                    (area.x..area.right())
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        draw(&mut pane);
+        pane.set_scrollbar(robotou_core::ScrollbarPart::Files, 10);
+        let lines = draw(&mut pane);
+        assert_eq!(pane.top, 10);
+        assert!(
+            lines[1].contains("src") && lines[2].contains("deep"),
+            "{lines:?}"
+        );
+        assert!(lines[3].contains(&selected_name(&pane)));
+        assert!(pane.tooltip(3, 2).unwrap()[0].ends_with("deep"));
+        let mut ctx = Ctx::new();
+        pane.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 4), &mut ctx);
+        pane.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 1), &mut ctx);
+        assert_eq!(
+            pane.dragging.as_ref().unwrap().into,
+            Some(project.0.join("src"))
+        );
+        assert!(click(&mut pane, 2, true).is_empty());
+        assert_eq!(selected_name(&pane), "deep");
+        assert!(pane.dragging.is_none());
+        assert!(pane.row_for(&pane.selected).unwrap().expanded);
+        assert!(draw(&mut pane).iter().any(|line| line.contains("deep")));
+        assert!(pane.top < 10);
+        pane.set_scrollbar(robotou_core::ScrollbarPart::Files, 10);
+        draw(&mut pane);
+        pane.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Right), 1), &mut ctx);
+        assert_eq!(selected_name(&pane), "src");
     }
 
     #[test]

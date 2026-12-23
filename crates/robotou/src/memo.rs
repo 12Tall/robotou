@@ -448,6 +448,13 @@ impl Pane for Notebook {
             || self.folder.is_some()
             || !self.tag.is_empty()
     }
+    fn tooltip(&self, column: u16, row: u16) -> Option<Vec<String>> {
+        if matches!(self.mode, Mode::Browse) && self.layout.list.contains((column, row).into()) {
+            return self.tree.sticky.hint((row - self.layout.list.y).into());
+        }
+        None
+    }
+
     fn menu(&self) -> Vec<robotou_core::MenuItem> {
         if !matches!(self.mode, Mode::Browse) {
             return Vec::new();
@@ -896,6 +903,33 @@ mod tests {
         assert!(b.folder.is_none());
         assert_eq!(b.rows.len(), 1);
         assert_eq!(b.preview.unwrap().1, "Body");
+        Ok(())
+    }
+
+    #[test]
+    fn sticky_memo_heading_reveals_the_folder_without_closing_it() -> Result<()> {
+        let mut p = notebook();
+        for i in 0..20 {
+            save(p.db()?, None, &format!("note {i}"), "body")?;
+        }
+        p.refresh();
+        p.tree_select(15, false);
+        let area = Rect::new(9, 6, 38, 10);
+        p.render(area, &mut Buffer::empty(area), true, &mut vec![]);
+        assert!(p.tree.sticky.pinned(0));
+        p.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 3,
+                row: p.layout.list.y,
+                modifiers: M::NONE,
+            },
+            &mut Ctx::new(),
+        );
+        assert_eq!(p.tree.heading, Some(0));
+        assert!(p.tree.closed.is_empty());
+        p.render(area, &mut Buffer::empty(area), true, &mut vec![]);
+        assert_eq!(p.first, 0);
         Ok(())
     }
 

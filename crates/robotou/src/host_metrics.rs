@@ -101,6 +101,7 @@ pub struct MetricsPoll {
     asked: Option<Instant>,
     local_sampler: Arc<Mutex<Option<MetricsSampler>>>,
     legacy_probe: Option<Instant>,
+    addresses_checked: Option<Instant>,
 }
 
 impl Default for MetricsPoll {
@@ -116,6 +117,7 @@ impl Default for MetricsPoll {
             asked: None,
             local_sampler: Arc::new(Mutex::new(None)),
             legacy_probe: None,
+            addresses_checked: None,
         }
     }
 }
@@ -366,6 +368,7 @@ impl App {
         }
         if changed {
             self.metrics.legacy_probe = None;
+            self.metrics.addresses_checked = None;
             self.metrics.support = MetricsSupport::Unknown;
             self.redraw = true;
         }
@@ -403,6 +406,7 @@ impl App {
             self.metrics.link_generation = generation;
             self.metrics.snapshot = None;
             self.metrics.legacy_probe = None;
+            self.metrics.addresses_checked = None;
             self.metrics.support = MetricsSupport::Unknown;
             self.metrics.asking = None;
             self.metrics.asked = None;
@@ -439,7 +443,14 @@ impl App {
                     self.metrics.asking = None;
                     if matches_target {
                         match outcome {
-                            PollOutcome::Sample(snap, support) => {
+                            PollOutcome::Sample(mut snap, support) => {
+                                if snap.remote && snap.metrics.network_addresses.is_none() {
+                                    snap.metrics.network_addresses = self
+                                        .metrics
+                                        .snapshot
+                                        .as_mut()
+                                        .and_then(|s| s.metrics.network_addresses.take());
+                                }
                                 self.metrics.support = support;
                                 self.metrics.snapshot = Some(*snap);
                                 dirty = true;
@@ -509,6 +520,19 @@ impl App {
             if probe {
                 self.metrics.legacy_probe = Some(Instant::now());
             }
+            let known = (cfg!(target_os = "linux")
+                && client.can(robotou_server::proto::CAN_NETWORK_ADDRESSES)
+                && self
+                    .metrics
+                    .addresses_checked
+                    .is_none_or(|last| last.elapsed() >= Duration::from_secs(60)))
+            .then(|| {
+                self.metrics.addresses_checked = Some(Instant::now());
+                self.metrics
+                    .snapshot
+                    .as_ref()
+                    .map_or(0, |s| s.metrics.address_version())
+            });
             let cached = self
                 .metrics
                 .snapshot
@@ -516,7 +540,7 @@ impl App {
                 .map(|s| (s.metrics.workspace_disk, s.metrics.cpu_temp_c));
             std::thread::spawn(move || {
                 let started = Instant::now();
-                let reading = client.workspace_metrics(root.to_str());
+                let reading = client.workspace_metrics_since(root.to_str(), known);
                 let outcome = match reading {
                     Err(_) => PollOutcome::Unavailable,
                     Ok(reading) => {
@@ -1287,6 +1311,7 @@ mod tests {
 
     fn sample_metrics(battery: Option<(u8, bool)>) -> HostMetrics {
         HostMetrics {
+            network_addresses: None,
             workspace_disk: None,
             cpu_temp_c: None,
             cpu_percent: Some(42.4),

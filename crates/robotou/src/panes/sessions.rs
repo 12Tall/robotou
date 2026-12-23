@@ -27,7 +27,9 @@ use robotou_core::sessions::{
 use robotou_core::t;
 use robotou_core::{is_text_field_key, Ctx, Handled, Pane, PaneEvent, PaneKind};
 
-use super::list::{enter, menu_item, render_rows, row_tip, set_first, ListCursor, ListMouse, OPEN};
+use super::list::{
+    enter, menu_item, render_tree_rows, row_tip, set_first, ListCursor, ListMouse, OPEN,
+};
 
 /// A row that can be selected.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -700,13 +702,9 @@ impl Pane for SessionsPane {
         let position =
             robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top);
         let content = robotou_core::scrollbar::content_area(area, position.total > position.shown);
-        render_rows(
-            content,
-            screen,
-            lines,
-            at[self.cursor.selected],
-            &mut self.cursor,
-        );
+        render_tree_rows(content, screen, lines, &at, &mut self.cursor, |i| {
+            usize::from(at.binary_search(&i).is_ok())
+        });
         if let Some(region) = robotou_core::scrollbar::draw(
             area,
             robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top),

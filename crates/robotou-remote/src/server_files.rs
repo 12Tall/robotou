@@ -1219,6 +1219,7 @@ impl RemoteFiles for ServerFiles {
         &self,
         path: &ScopedPath,
         view: robotou_server::pixels::View,
+        previous: Option<&robotou_server::pixels::Previous>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Option<(robotou_server::pixels::Frame, Version)>, ScopedError> {
         let path = wire_path(path);
@@ -1228,7 +1229,7 @@ impl RemoteFiles for ServerFiles {
                     return Ok(None);
                 }
                 client
-                    .scoped_image(&self.root, &path, view, cancel)
+                    .scoped_image_after(&self.root, &path, view, previous, cancel)
                     .map(|(frame, v)| Some((frame, version(v))))
             })
             .map_err(|err| ScopedError::from_io(err, false))

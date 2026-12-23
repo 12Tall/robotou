@@ -901,7 +901,6 @@ fn start(
                 fresh: opts.fresh,
                 follow_named: false,
                 recent_remote: None,
-                select: None,
             }
         }
         (Some(WorkspaceOperand::Remote { .. }), None) => {
@@ -915,7 +914,6 @@ fn start(
                 fresh: opts.fresh,
                 follow_named: false,
                 recent_remote: None,
-                select: None,
             }
         }
         (Some(WorkspaceOperand::Remote { .. }), Some(session)) | (None, Some(session)) => {
@@ -927,7 +925,6 @@ fn start(
                 fresh: opts.fresh,
                 follow_named: false,
                 recent_remote: None,
-                select: None,
             }
         }
         (None, None) => workspaces::Switch {
@@ -937,7 +934,6 @@ fn start(
             fresh: opts.fresh,
             follow_named: false,
             recent_remote: None,
-            select: None,
         },
     };
     if session_path(&next.session).is_none() {

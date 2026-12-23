@@ -12,6 +12,7 @@ pub(super) struct Tree {
     pub folders: Vec<(i64, String)>,
     pub parents: Vec<i64>,
     pub nodes: Vec<Node>,
+    pub sticky: robotou_core::StickyRows,
     pub heading: Option<i64>,
     pub closed: std::collections::HashSet<i64>,
 }

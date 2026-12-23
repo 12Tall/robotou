@@ -25,6 +25,10 @@ pub struct ListCursor {
     pub width: u16,
     /// All rendered rows, including headings.
     pub total: usize,
+    /// Last painted header slots, also used by pointer events and tooltips.
+    pub sticky: crate::StickyRows,
+    /// The scrollbar owns the viewport until navigation resumes.
+    pub scrolled: bool,
 }
 
 impl ListCursor {
@@ -32,6 +36,7 @@ impl ListCursor {
     pub fn handle_key(&mut self, key: &KeyEvent, count: usize) -> bool {
         let last = count.saturating_sub(1);
         let page = self.page.max(1);
+        self.scrolled = false;
         self.selected = match key.code {
             KeyCode::Up => self.selected.saturating_sub(1),
             KeyCode::Down => (self.selected + 1).min(last),
@@ -74,7 +79,31 @@ impl ListCursor {
         double: bool,
         item_rows: &[usize],
     ) -> Option<ListMouse> {
+        let slot = usize::from(ev.row);
+        if self.sticky.pinned(slot)
+            && matches!(
+                ev.kind,
+                MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+            )
+        {
+            let row = self.sticky.source(self.top, slot);
+            let index = item_rows.partition_point(|&item| item < row);
+            let heading = item_rows.get(index) != Some(&row);
+            if heading && ev.kind == MouseEventKind::Down(MouseButton::Right) {
+                return None;
+            }
+            self.top = row;
+            self.scrolled = heading;
+            self.selected = index.min(item_rows.len().saturating_sub(1));
+            return Some(ListMouse::Moved);
+        }
         let last = item_rows.len().checked_sub(1)?;
+        if matches!(
+            ev.kind,
+            MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) {
+            self.scrolled = false;
+        }
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let row = self.top + usize::from(ev.row);
@@ -126,6 +155,7 @@ pub fn rows_from(first: usize, count: usize) -> Vec<usize> {
 pub fn set_first(cursor: &mut ListCursor, first: usize, item_rows: &[usize]) {
     let last = cursor.total.saturating_sub(cursor.page).min(first);
     cursor.top = last;
+    cursor.scrolled = true;
     if item_rows.is_empty() {
         return;
     }
@@ -212,6 +242,7 @@ pub fn render_rows(
     row: usize,
     cursor: &mut ListCursor,
 ) {
+    cursor.sticky = Default::default();
     let page = area.height.max(1) as usize;
     cursor.page = page;
     cursor.width = area.width;
@@ -237,6 +268,55 @@ pub fn render_rows(
     Paragraph::new(visible).render(area, screen);
 }
 
+/// Like render_rows, with depths for every line (including headings) and
+/// a separate list of selectable rows. Scrolling past non-interactive rows
+/// must not snap back to the last actionable item.
+pub fn render_tree_rows(
+    area: Rect,
+    screen: &mut Buffer,
+    mut lines: Vec<Line<'static>>,
+    items: &[usize],
+    cursor: &mut ListCursor,
+    depth: impl Fn(usize) -> usize,
+) {
+    let page = usize::from(area.height.max(1));
+    cursor.page = page;
+    cursor.width = area.width;
+    cursor.total = lines.len();
+    cursor.clamp(items.len());
+    cursor.top = cursor.top.min(lines.len().saturating_sub(page));
+    cursor.sticky = if cursor.scrolled || items.is_empty() {
+        let pins = crate::StickyRows::at(cursor.top, page, lines.len(), depth);
+        let first = items.partition_point(|&row| row < cursor.top + pins.len());
+        let end = items.partition_point(|&row| row < cursor.top + page);
+        if first < end {
+            cursor.selected = cursor.selected.clamp(first, end - 1);
+        }
+        pins
+    } else {
+        crate::StickyRows::follow(
+            &mut cursor.top,
+            page,
+            lines.len(),
+            items[cursor.selected],
+            depth,
+        )
+    };
+    for slot in 0..page.min(lines.len().saturating_sub(cursor.top)) {
+        let index = cursor.sticky.source(cursor.top, slot);
+        let mut line = std::mem::take(&mut lines[index]);
+        let rect = Rect::new(area.x, area.y + slot as u16, area.width, 1);
+        if cursor.sticky.pinned(slot) {
+            let style = cursor.sticky.style(slot, line.style);
+            screen.set_style(rect, style);
+            line.style = style;
+        } else if Some(&index) == items.get(cursor.selected) {
+            line = line.style(Style::default().add_modifier(Modifier::REVERSED));
+        }
+        line.render(rect, screen);
+    }
+}
+
 /// Widest line of a row's tooltip, and most lines.
 const TIP_WIDTH: usize = 80;
 const TIP_LINES: usize = 6;
@@ -245,11 +325,11 @@ const TIP_LINES: usize = 6;
 /// whole text when it was cut at the list's width, in lines of at most [`TIP_WIDTH`] columns.
 pub fn row_tip(rows: &[Line<'_>], cursor: &ListCursor, row: u16) -> Option<Vec<String>> {
     use unicode_width::UnicodeWidthChar;
-    let line = rows.get(cursor.top + usize::from(row))?;
+    let line = rows.get(cursor.sticky.source(cursor.top, usize::from(row)))?;
     let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
     let text = text.trim();
     if cursor.width == 0 || line.width() <= usize::from(cursor.width) || text.is_empty() {
-        return None;
+        return cursor.sticky.hint(row.into());
     }
     let mut lines = vec![String::new()];
     let mut used = 0;
@@ -265,6 +345,9 @@ pub fn row_tip(rows: &[Line<'_>], cursor: &ListCursor, row: u16) -> Option<Vec<S
         }
         lines.last_mut()?.push(c);
         used += w;
+    }
+    if let Some(hint) = cursor.sticky.hint(row.into()) {
+        lines.extend(hint);
     }
     Some(lines)
 }
@@ -324,6 +407,58 @@ mod tests {
     use super::*;
 
     use super::mouse_at as mouse;
+
+    #[test]
+    fn sticky_group_headers_never_activate_a_hidden_item() {
+        let mut cursor = ListCursor::default();
+        let items = [1, 2, 3, 4, 5, 6, 8];
+        let area = Rect::new(5, 2, 9, 3);
+        let draw = |cursor: &mut ListCursor| {
+            let lines = [
+                "first heading",
+                "one",
+                "two",
+                "three",
+                "four",
+                "five",
+                "six",
+                "second",
+                "seven",
+            ]
+            .into_iter()
+            .map(Line::raw)
+            .collect();
+            let mut buf = Buffer::empty(area);
+            render_tree_rows(area, &mut buf, lines, &items, cursor, |i| {
+                usize::from(items.contains(&i))
+            });
+            buf
+        };
+        draw(&mut cursor);
+        set_first(&mut cursor, 3, &items);
+        let screen = draw(&mut cursor);
+        assert_eq!(screen[(area.x, area.y)].symbol(), "f");
+        assert_eq!(items[cursor.selected], 4);
+        assert!(cursor.sticky.pinned(0));
+        assert_eq!(
+            cursor.mouse(&click_at(0), true, &items),
+            Some(ListMouse::Moved)
+        );
+        draw(&mut cursor);
+        assert_eq!((cursor.top, cursor.selected), (0, 0));
+        assert!(!cursor.sticky.pinned(0));
+        cursor.handle_key(
+            &KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            items.len(),
+        );
+        draw(&mut cursor);
+        assert_eq!(cursor.top, 6);
+        assert_eq!(
+            cursor.mouse(&click_at(2), true, &items),
+            Some(ListMouse::Activate)
+        );
+        assert_eq!(items[cursor.selected], 8);
+    }
 
     #[test]
     fn clicks_select_items_not_headers_and_the_wheel_moves() {

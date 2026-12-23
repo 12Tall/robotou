@@ -1851,6 +1851,8 @@ fn welcome(server: &Server, conn: &Conn) -> bool {
                         **capability,
                         crate::proto::CAN_SCOPED_FILES
                             | crate::pixels::CAP
+                            | crate::pixels::PAN_CAP
+                            | crate::pixels::SCALED_PAN_CAP
                             | crate::proto::CAN_COLLAB
                             | crate::proto::CAN_COLLAB_RECEIPTS
                     ) || crate::scoped_files::supported()
@@ -1882,13 +1884,25 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             in_background(conn, rid, move || drafts.handle(request, Some(tracking)));
             Ok(())
         }
-        Op::WorkspaceMetrics { root } => {
+        Op::WorkspaceMetrics {
+            root,
+            known_addresses,
+        } => {
             let server = Arc::clone(server);
             in_background(conn, rid, move || {
                 // A slow mount must never hold the sampler lock or the connection reader.
                 let disk = crate::metrics::disk_space(std::path::Path::new(&root));
                 let mut metrics = lock(&server.metrics).sample();
                 metrics.workspace_disk = disk;
+                #[cfg(unix)]
+                if let Some(version) = known_addresses {
+                    metrics.network_addresses = crate::metrics::interface_addresses();
+                    if metrics.address_version() == version {
+                        metrics.network_addresses = None;
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = known_addresses;
                 Ok(metrics)
             });
             Ok(())
@@ -2336,7 +2350,12 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             });
             Ok(())
         }
-        Op::ScopedImage { root, path, view } => {
+        Op::ScopedImage {
+            root,
+            path,
+            view,
+            previous,
+        } => {
             if let Err(err) = view.validate() {
                 return conn.reply(&io_error(rid, &err));
             }
@@ -2351,15 +2370,20 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                     let image = preview_source(&conn, data)?;
                     let frame = crate::pixels::render(&image, view)?;
                     drop(image);
-                    Ok((crate::pixels::pack(&frame)?, frame.shape.source, version))
+                    let shared = previous.and_then(|base| {
+                        crate::pixels::overlap(base, view, version, frame.shape.source)
+                    });
+                    let (wire, reused) = crate::pixels::encode_frame(&frame, shared)?;
+                    Ok((wire, frame.shape.source, version, reused))
                 })();
                 conn.image_busy.store(false, Ordering::Release);
                 match result {
-                    Ok((data, source, version)) => {
+                    Ok((data, source, version, reused)) => {
                         send_scoped_bytes(&conn, rid, data, |channel| crate::pixels::Opened {
                             channel,
                             source,
                             version,
+                            reused,
                         })
                     }
                     Err(err) => {

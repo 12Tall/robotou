@@ -10,7 +10,6 @@ fn launch(session: &str, folder: Option<PathBuf>) -> Switch {
         fresh: false,
         follow_named: false,
         recent_remote: None,
-        select: None,
     }
 }
 

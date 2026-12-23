@@ -6548,6 +6548,15 @@ impl Pane for MailPane {
         }
     }
 
+    fn tooltip(&self, _: u16, row: u16) -> Option<Vec<String>> {
+        if self.part == Part::Panel
+            && matches!(&self.state, State::Open(o) if o.confirm.is_none() && matches!(o.view, View::List))
+        {
+            return self.tree.sticky.hint(row.into());
+        }
+        None
+    }
+
     fn render(
         &mut self,
         mut area: Rect,
@@ -6686,6 +6695,9 @@ impl Pane for MailPane {
             area,
             metrics.is_some_and(|(_, total, shown, _)| total > shown),
         );
+        let tree_nodes = (panel
+            && matches!(&self.state, State::Open(open) if matches!(open.view, View::List)))
+        .then(|| self.panel_nodes());
         let cursor = match &mut self.state {
             State::Open(open) => {
                 let current = open.current;
@@ -6699,7 +6711,28 @@ impl Pane for MailPane {
             _ => None,
         };
         match (selected, cursor) {
-            (Some(row), Some(cursor)) => render_rows(content, buf, lines, row, cursor),
+            (Some(row), Some(cursor)) => {
+                if let Some(nodes) = tree_nodes.as_ref() {
+                    let first =
+                        row.saturating_sub(cursor.selected.min(nodes.len().saturating_sub(1)));
+                    let items = rows_from(first, nodes.len());
+                    robotou_core::list::render_tree_rows(
+                        content,
+                        buf,
+                        lines,
+                        &items,
+                        cursor,
+                        |i| {
+                            usize::from(matches!(
+                                i.checked_sub(first).and_then(|j| nodes.get(j)),
+                                Some(Node::Folder(..))
+                            ))
+                        },
+                    );
+                } else {
+                    render_rows(content, buf, lines, row, cursor);
+                }
+            }
             _ => render_text(content, buf, lines),
         }
         let caret = robotou_core::caret::position(buf, content);
@@ -6721,6 +6754,11 @@ impl Pane for MailPane {
             }
         }
         if let Some((part, total, shown, first)) = metrics {
+            let first = if tree_nodes.is_some() {
+                self.tree.top
+            } else {
+                first
+            };
             if let Some(region) = robotou_core::scrollbar::draw(
                 area,
                 robotou_core::ScrollPosition::new(total, shown, first),
@@ -6971,7 +7009,10 @@ impl Pane for MailPane {
                 return Handled::No;
             };
             let count = self.panel_nodes().len();
-            let rows = rows_from(line - self.tree.selected, count);
+            let rows = rows_from(
+                line.saturating_sub(self.tree.selected.min(count.saturating_sub(1))),
+                count,
+            );
             return match self.tree.mouse(&ev, ctx.double_click(), &rows) {
                 Some(ListMouse::Activate) => self.handle_key(enter(), ctx),
                 Some(ListMouse::Moved) => {

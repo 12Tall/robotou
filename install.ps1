@@ -2,6 +2,8 @@
 #
 #   irm https://raw.githubusercontent.com/12Tall/robotou/main/install.ps1 | iex
 #
+# Uninstall the client with: .\install.ps1 -Uninstall
+#
 # Without internet, give it a release archive copied from elsewhere (with the release's
 # SHA256SUMS beside it, it is checked against that):
 #
@@ -20,6 +22,99 @@ $repo = '12Tall/robotou'
 $target = 'x86_64-pc-windows-msvc'
 $asset = "robotou-$target.zip"
 $dir = if ($env:ROBOTOU_INSTALL_DIR) { $env:ROBOTOU_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\robotou' }
+
+if ($Archive -eq '-Uninstall' -or $Archive -eq '--uninstall') {
+    if ($args.Count -ne 1) { throw 'Usage: .\install.ps1 -Uninstall' }
+    $exe = Join-Path $dir 'robotou.exe'
+    if (-not (Test-Path -LiteralPath $exe)) {
+        Write-Host "robotou is not installed at $exe"
+        return
+    }
+
+    # Older releases have no installer receipt. Recognize the embedded completion
+    # scripts without running whatever happens to be in the selected directory.
+    function Test-RobotouBinary($File) {
+        $item = Get-Item -LiteralPath $File -Force
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+        # Scan in chunks with an overlap for a marker spanning a chunk boundary.
+        $marker = '# robotou completion'
+        $stream = [IO.File]::OpenRead($item.FullName)
+        try {
+            if ($stream.ReadByte() -ne 0x4d -or $stream.ReadByte() -ne 0x5a) { return $false }
+            $buffer = New-Object byte[] 65536
+            $tail = ''
+            while (($count = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $text = $tail + [Text.Encoding]::ASCII.GetString($buffer, 0, $count)
+                if ($text.Contains($marker)) { return $true }
+                $tail = $text.Substring([Math]::Max(0, $text.Length - $marker.Length + 1))
+            }
+            return $false
+        } finally { $stream.Dispose() }
+    }
+    if (-not (Test-RobotouBinary $exe)) { throw "Unrecognized file at $exe. Nothing removed." }
+
+    function Remove-RobotouCompletion($Folder) {
+        $scriptPath = Join-Path $Folder 'robotou-completion.ps1'
+        $startup = Join-Path $Folder 'Microsoft.PowerShell_profile.ps1'
+        if (Test-Path -LiteralPath $startup -PathType Leaf) {
+            if ((Get-Item -LiteralPath $startup -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                Write-Warning "Check the robotou lines in the linked profile $startup"
+                return
+            }
+            # Preserve UTF-8 / UTF-16, the BOM and the existing line endings.
+            $reader = [IO.StreamReader]::new($startup, [Text.UTF8Encoding]::new($false, $true), $true)
+            try {
+                $text = $reader.ReadToEnd()
+                $encoding = $reader.CurrentEncoding
+            } catch [Text.DecoderFallbackException] {
+                Write-Warning "Could not decode $startup. Check the robotou completion manually."
+                return
+            } finally { $reader.Dispose() }
+            $line = ". '" + $scriptPath.Replace("'", "''") + "' # robotou: completions"
+            $updated = $text -creplace ('(?m)^' + [regex]::Escape($line) + '(?:\r?\n|\z)'), ''
+            if ($updated -cne $text) {
+                $temp = "$startup.$([Guid]::NewGuid())"
+                try {
+                    [IO.File]::WriteAllText($temp, $updated, $encoding)
+                    [IO.File]::Replace($temp, $startup, "$temp.bak")
+                    [IO.File]::Delete("$temp.bak")
+                } finally {
+                    if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+                }
+            }
+        }
+        if ((Test-Path -LiteralPath $scriptPath -PathType Leaf) -and
+            -not ((Get-Item -LiteralPath $scriptPath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+            (Get-Content -LiteralPath $scriptPath -TotalCount 1) -ceq '# robotou completion') {
+            Remove-Item -LiteralPath $scriptPath
+        }
+    }
+
+    if ($env:ROBOTOU_NO_MODIFY_PATH -ne '1') {
+        $docs = [Environment]::GetFolderPath('MyDocuments')
+        if (-not $docs) { $docs = Join-Path $HOME 'Documents' }
+        foreach ($shell in 'PowerShell', 'WindowsPowerShell') {
+            Remove-RobotouCompletion (Join-Path $docs $shell)
+        }
+    }
+    if ((Test-Path -LiteralPath "$exe.old") -and (Test-RobotouBinary "$exe.old")) {
+        Remove-Item -LiteralPath "$exe.old"
+    }
+    Remove-Item -LiteralPath $exe
+    if ($env:ROBOTOU_NO_MODIFY_PATH -ne '1') {
+        # Only the dedicated, empty default directory is safe to drop from PATH.
+        if ($dir -eq (Join-Path $env:LOCALAPPDATA 'Programs\robotou') -and
+            -not (Get-ChildItem -LiteralPath $dir -Force)) {
+            $path = [Environment]::GetEnvironmentVariable('Path', 'User')
+            if (($path -split ';') -contains $dir) {
+                $kept = ($path -split ';') -ne $dir
+                [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'User')
+            }
+        }
+    }
+    Write-Host "Uninstalled $exe. Settings and data kept. Open a new terminal."
+    return
+}
 
 if (-not [Environment]::Is64BitOperatingSystem) {
     throw 'robotou install: only 64-bit Windows has a published build'

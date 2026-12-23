@@ -2714,6 +2714,48 @@ fn client_metrics_returns_live_host_telemetry_and_rtt() {
         .unwrap()
         .expect("server advertises metrics");
     assert!(first_rtt < Duration::from_secs(5), "rtt={first_rtt:?}");
+    #[cfg(target_os = "linux")]
+    {
+        assert!(first.network_addresses.is_none());
+        let directory = tempfile::tempdir().unwrap();
+        let request = |known| {
+            client
+                .workspace_metrics_since(directory.path().to_str(), known)
+                .unwrap()
+                .unwrap()
+                .0
+        };
+        let full = request(Some(0));
+        let addresses = full
+            .network_addresses
+            .as_ref()
+            .expect("Linux interface inventory");
+        assert!(addresses
+            .iter()
+            .any(|(name, ip)| !name.is_empty() && ip.is_loopback()));
+        assert!(addresses.len() <= 256);
+        let version = full.address_version();
+        assert_ne!(version, 0);
+        let unchanged = request(Some(version));
+        assert!(unchanged.network_addresses.is_none());
+        assert!(request(None).network_addresses.is_none());
+        assert_eq!(
+            request(Some(version.wrapping_add(1)))
+                .network_addresses
+                .as_ref(),
+            Some(addresses)
+        );
+        let mut legacy = serde_json::to_value(&full).unwrap();
+        let full_size = serde_json::to_vec(&legacy).unwrap().len();
+        let count = addresses.len();
+        let bytes = serde_json::to_vec(&unchanged).unwrap().len();
+        eprintln!("metrics payload: {bytes} B, with {count} addresses: {full_size} B");
+        legacy.as_object_mut().unwrap().remove("network_addresses");
+        assert!(serde_json::from_value::<crate::HostMetrics>(legacy)
+            .unwrap()
+            .network_addresses
+            .is_none());
+    }
 
     std::thread::sleep(Duration::from_millis(120));
 
@@ -3570,6 +3612,51 @@ fn terminal_image_tiles_use_scoped_reads_and_versioned_binary_channels() {
     for (x, y) in [(0, 0), (511, 511), (512, 512), (699, 559)] {
         assert_eq!(frame.rgb[(x, y)], image[(450 + x, 120 + y)]);
     }
+    assert!(client.can(pixels::PAN_CAP));
+    assert!(client.can(pixels::SCALED_PAN_CAP));
+    let scaled = View { zoom: 1375, ..view };
+    let (prior, _) = client
+        .scoped_image(&root, "test.png", scaled, &|| false)
+        .unwrap();
+    let previous = pixels::Previous {
+        base: pixels::Base {
+            view: scaled,
+            version,
+        },
+        rgb: prior.rgb,
+    };
+    let moved = View {
+        center: Some((713, 371)),
+        ..scaled
+    };
+    let (after, _) = client
+        .scoped_image_after(&root, "test.png", moved, Some(&previous), &|| false)
+        .unwrap();
+    assert_eq!(after.rgb, pixels::render(&image, moved).unwrap().rgb);
+    let base = pixels::Previous {
+        base: pixels::Base { view, version },
+        rgb: frame.rgb,
+    };
+    let panned = View {
+        center: Some((650, 330)),
+        ..view
+    };
+    let (next, v) = client
+        .scoped_image_after(&root, "test.png", panned, Some(&base), &|| false)
+        .unwrap();
+    assert_eq!(v, version);
+    assert_eq!(next.rgb, pixels::render(&image, panned).unwrap().rgb);
+    let replacement = image::RgbImage::from_pixel(1200, 720, image::Rgb([33, 66, 99]));
+    std::fs::write(
+        dir.path().join("test.png"),
+        pixels::png(&replacement).unwrap(),
+    )
+    .unwrap();
+    let (changed, v) = client
+        .scoped_image_after(&root, "test.png", panned, Some(&base), &|| false)
+        .unwrap();
+    assert_ne!(v, version);
+    assert!(changed.rgb.pixels().all(|p| p.0 == [33, 66, 99]));
     view.zoom = 0;
     let (fit, _) = client
         .scoped_image(&root, "test.png", view, &|| false)

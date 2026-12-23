@@ -133,6 +133,7 @@ pub struct GitPane {
     log_top: usize,
     changes_sel: usize,
     changes_top: usize,
+    sticky: robotou_core::StickyRows,
     /// A refresh job is queued or running.
     refresh_pending: bool,
     last_refresh: Option<Instant>,
@@ -181,6 +182,7 @@ impl GitPane {
             log_top: 0,
             changes_sel: 0,
             changes_top: 0,
+            sticky: Default::default(),
             refresh_pending: false,
             last_refresh: None,
             last_render: None,
@@ -577,7 +579,12 @@ impl GitPane {
                         self.log_sel = index;
                     }
                     SubTab::Changes => {
-                        let index = self.changes_top + offset;
+                        let index = self.sticky.source(self.changes_top, offset);
+                        if self.sticky.pinned(offset) && index < self.rows.len() {
+                            self.marks.clear();
+                            self.changes_sel = index;
+                            return Handled::Yes;
+                        }
                         let Some(row) = self.rows.get(index) else {
                             return Handled::No;
                         };
@@ -619,18 +626,24 @@ impl GitPane {
                         height,
                         delta,
                     ),
-                    SubTab::Changes => scroll_list(
-                        &mut self.changes_top,
-                        &mut self.changes_sel,
-                        self.rows.len(),
-                        height,
-                        delta,
-                    ),
+                    SubTab::Changes => {
+                        self.scroll_changes(self.changes_top.saturating_add_signed(delta))
+                    }
                 }
             }
             _ => return Handled::No,
         }
         Handled::Yes
+    }
+
+    fn scroll_changes(&mut self, first: usize) {
+        self.changes_top = robotou_core::StickyRows::scroll(
+            first,
+            self.page,
+            self.rows.len(),
+            &mut self.changes_sel,
+            |i| self.rows[i].level(),
+        );
     }
 
     fn move_selection(&mut self, delta: isize) {
@@ -904,7 +917,7 @@ impl GitPane {
                 self.log_sel = self.log_top + offset;
             }
             SubTab::Changes if self.changes_top + offset < self.rows.len() => {
-                self.changes_sel = self.changes_top + offset;
+                self.changes_sel = self.sticky.source(self.changes_top, offset);
             }
             _ => return false,
         }
@@ -980,13 +993,7 @@ impl Pane for GitPane {
                 height,
                 first,
             ),
-            robotou_core::ScrollbarPart::GitChanges => set_list_top(
-                &mut self.changes_top,
-                &mut self.changes_sel,
-                self.rows.len(),
-                height,
-                first,
-            ),
+            robotou_core::ScrollbarPart::GitChanges => self.scroll_changes(first),
             _ => {}
         }
     }
@@ -1055,12 +1062,26 @@ impl Pane for GitPane {
                     }
                     SubTab::Changes => {
                         self.changes_top = position.first;
-                        follow(&mut self.changes_top, self.changes_sel, height);
+                        self.sticky = robotou_core::StickyRows::follow(
+                            &mut self.changes_top,
+                            height,
+                            self.rows.len(),
+                            self.changes_sel,
+                            |i| self.rows[i].level(),
+                        );
                         if self.rows.is_empty() {
                             view::message(content, buf, &t!("no changes"));
                         } else {
                             let (rows, sel, top) = (&self.rows, self.changes_sel, self.changes_top);
-                            view::draw_changes(content, buf, rows, &self.marks, sel, top);
+                            view::draw_changes(
+                                content,
+                                buf,
+                                rows,
+                                &self.marks,
+                                sel,
+                                top,
+                                self.sticky,
+                            );
                         }
                     }
                 }
@@ -1206,6 +1227,9 @@ impl Pane for GitPane {
                 Some(vec![commit.subject.clone(), about])
             }
             SubTab::Changes => {
+                if let Some(hint) = self.sticky.hint(offset) {
+                    return Some(hint);
+                }
                 let row = self.rows.get(self.changes_top + offset)?;
                 if row.kind != RowKind::File {
                     return None;

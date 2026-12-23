@@ -1349,3 +1349,39 @@ fn dragging_survives_background_refresh_only_while_the_same_list_is_shown() {
         );
     }
 }
+
+#[test]
+fn sticky_changes_select_the_folder_without_folding_or_diffing_it() {
+    let changes = (0..30)
+        .map(|i| Change {
+            path: if i == 0 {
+                "src/root.rs".into()
+            } else {
+                format!("src/lib/{i:02}.rs").into()
+            },
+            ..sample_changes().remove(0)
+        })
+        .collect();
+    let mut pane = GitPane::preloaded(Path::new("/repo"), sample_commits(), changes);
+    pane.sub = SubTab::Changes;
+    let area = Rect::new(3, 7, 30, 8);
+    let draw = |p: &mut GitPane| p.render(area, &mut Buffer::empty(area), true, &mut vec![]);
+    draw(&mut pane);
+    pane.set_scrollbar(robotou_core::ScrollbarPart::GitChanges, 12);
+    draw(&mut pane);
+    assert_eq!(pane.changes_top, 12);
+    assert_eq!(pane.rows[pane.sticky.source(12, 0)].kind, RowKind::Header);
+    assert!(mouse_ctx(
+        &mut pane,
+        mouse(MouseEventKind::Down(MouseButton::Left), 2, 3),
+        true
+    )
+    .is_empty());
+    assert_eq!(pane.rows[pane.changes_sel].path, "src/lib");
+    assert!(pane.collapsed.is_empty());
+    draw(&mut pane);
+    assert!(pane.changes_top < 12);
+    pane.set_scrollbar(robotou_core::ScrollbarPart::GitChanges, usize::MAX);
+    draw(&mut pane);
+    assert_eq!(pane.changes_top + pane.page, pane.rows.len());
+}

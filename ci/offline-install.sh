@@ -75,6 +75,38 @@ env -i PATH="$work/bin:/usr/bin:/bin" TMPDIR="$work" HOME="$work/home" ROBOTOU_I
 test -f "$work/home/.local/share/applications/robotou.desktop"
 echo "stable install: ok"
 
+# Run the documented uninstall in a disposable home, including on both Mac runners.
+(cd "$work/copy" && sha256sum "$name.tar.gz" >SHA256SUMS)
+home="$work/test user's home"
+dir="$home/custom bin"
+mkdir -p "$home/.config/robotou"
+printf 'personal settings\n' > "$home/.config/robotou/config.toml"
+printf '# my shell\n# keep this # robotou: on PATH\n' > "$home/.zshrc"
+cp "$home/.zshrc" "$work/expected"
+install_test() {
+    env -i TMPDIR="$work" PATH=/usr/bin:/bin HOME="$home" SHELL=/bin/zsh ROBOTOU_INSTALL_DIR="$dir" \
+        sh -s -- "$@" < "$root/install.sh"
+}
+install_test "$work/copy/$name.tar.gz"
+completion="$home/.local/share/robotou/completions/_robotou"
+test -f "$completion"
+grep -q 'robotou: completions' "$home/.zshrc"
+printf 'user file\n' > "$dir/keep"
+mkdir -p "$home/.config/fish/completions"
+printf 'user completion\n' > "$home/.config/fish/completions/robotou.fish"
+install_test --uninstall
+test ! -e "$dir/robotou"
+test ! -e "$completion"
+grep -q 'user completion' "$home/.config/fish/completions/robotou.fish"
+cmp "$work/expected" "$home/.zshrc"
+grep -q 'personal settings' "$home/.config/robotou/config.toml"
+grep -q 'user file' "$dir/keep"
+install_test --uninstall
+printf 'different program\n' > "$dir/robotou"
+if install_test --uninstall; then exit 1; fi
+grep -q 'different program' "$dir/robotou"
+echo "uninstall: ok"
+
 # Use a tiny stand-in to test asset selection independently of the runner's CPU and libc.
 cat >"$work/bin/uname" <<'EOF'
 #!/bin/sh

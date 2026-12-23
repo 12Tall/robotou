@@ -23,6 +23,8 @@ use tempfile::NamedTempFile;
 
 use crate::{OpenSsh, SshError};
 
+mod monitor;
+pub use monitor::Measurement;
 mod workspace;
 pub use workspace::Workspace;
 
@@ -63,6 +65,19 @@ fn root() -> io::Result<PathBuf> {
 
 pub fn selected() -> io::Result<Vec<String>> {
     read_policy(&root()?)
+}
+
+/// An explicit empty selection means system-only, as in earlier releases.
+/// A new installation or a reset to automatic has no client override.
+pub fn automatic() -> io::Result<bool> {
+    Ok(!root()?.join(POLICY).try_exists()?)
+}
+
+pub fn reset_automatic() -> io::Result<()> {
+    match fs::remove_file(root()?.join(POLICY)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
 }
 
 pub fn save(names: &[String]) -> io::Result<()> {
