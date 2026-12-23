@@ -4206,8 +4206,17 @@ fn files_icons_setting_is_read_and_checked() {
 
 #[test]
 fn alt_o_opens_the_workspace_picker_and_open_folder_asks_for_one() {
+    if rerun_with_isolated_home(
+        "tests::alt_o_opens_the_workspace_picker_and_open_folder_asks_for_one",
+    ) {
+        return;
+    }
+    let data = tempfile::tempdir().unwrap();
+    let _guard = crate::workspaces::test_data_dir(data.path());
     let root = TempFile::new("a.txt", "");
     let mut app = App::new_with_root(&root.dir);
+    app.session_name = crate::workspaces::session_for_folder(&app.files_root());
+    crate::workspaces::remember(app.workspace_place());
     press(&mut app, KeyCode::Char('o'), KeyModifiers::ALT);
     let Mode::Workspaces(state) = &app.mode else {
         panic!("no picker: {:?}", app.mode.label());

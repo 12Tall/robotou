@@ -36,7 +36,7 @@ docker exec -u robotou robotou-sshd-alpha sh -ec '
 docker exec -u robotou robotou-sshd-beta mkdir -p /home/robotou/ci-workspace/target/inbox
 
 export ROBOTOU_HOME="$work/client"
-cargo test --locked -p robotou --bin robotou -- --ignored --exact \
+cargo test --locked -p robotou --no-default-features --features mail --bin robotou -- --ignored --exact \
   remote_tests::sshd::shared_language_tools_and_cross_host_copy --nocapture
 # Also fail if a test rename accidentally filtered out the entire acceptance gate.
 docker exec -u robotou robotou-sshd-alpha sh -ec '

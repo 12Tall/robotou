@@ -5,7 +5,7 @@
 //!
 //! ```sh
 //! ci/sshd/start.sh "$DIR"
-//! ROBOTOU_TEST_SSHD_CONFIG="$DIR/ssh_config" cargo test -p robotou --test server_ssh -- --ignored
+//! ROBOTOU_TEST_SSHD_CONFIG="$DIR/ssh_config" cargo test -p robotou --no-default-features --features mail --test server_ssh -- --ignored
 //! ```
 
 #![cfg(unix)]
