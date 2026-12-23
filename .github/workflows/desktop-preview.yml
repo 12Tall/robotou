@@ -63,7 +63,7 @@ jobs:
           bash ci/desktop-channel.sh
       - name: Test platform integration and workspace controls
         run: |
-          cargo test --locked -p robotou-core --lib -- sticky:: native_creation_modes_are_private ssh_config::store::routing_tests:: scrollbar::
+          cargo test --locked -p robotou-core --lib -- sticky:: staged_bytes_are_verified native_creation_modes_are_private ssh_config::store::routing_tests:: scrollbar::
           cargo test --locked -p robotou-server --lib -- metrics:: client_metrics_returns_live_host_telemetry_and_rtt older_server_without_metrics pixels:: collab_tests:: stopping_a_kept_process_ends_what_it_started
           cargo test --locked -p robotou-remote --lib -- route:: address::
           cargo test --locked -p robotou-files --lib

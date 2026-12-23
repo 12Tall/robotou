@@ -5,7 +5,7 @@ use super::{
 };
 use std::ffi::CString;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -566,10 +566,8 @@ impl StagingFile {
         self.file
             .sync_all()
             .map_err(|error| ScopedFsError::io(&self.name, error))?;
-        let mut candidate_file = File::open(descriptor_path(self.file.as_raw_fd()))
-            .map_err(|error| ScopedFsError::io(&self.name, error))?;
         let candidate = stable_read(
-            &mut candidate_file,
+            &mut self.file,
             &ScopedPath::from_names([self.name.as_str()], EndpointPlatform::Unix, usize::MAX)
                 .map_err(ScopedFsError::from)?,
             limit,
@@ -806,6 +804,10 @@ fn stable_read(
     if metadata.len > limit as u64 {
         return Err(ScopedFsError::ReadLimit { limit });
     }
+    // A staged file and any descriptor duplicated from it can share an
+    // offset at EOF. A version must cover the entire file on every platform.
+    file.rewind()
+        .map_err(|error| ScopedFsError::io(path.to_string(), error))?;
     let bytes = read_bounded(file, limit)?;
     let after = file
         .metadata()
@@ -1256,6 +1258,27 @@ mod tests {
         std::fs::hard_link(temp.path().join("a.txt"), temp.path().join("b.txt")).unwrap();
         let root = ScopedRoot::open(temp.path()).unwrap();
         assert_eq!(root.existing_name(&rel(&["b.txt"])).unwrap(), "b.txt");
+    }
+
+    #[test]
+    fn staged_bytes_are_verified_from_the_start_even_with_a_shared_offset() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = ScopedRoot::open(&temp.path().canonicalize().unwrap()).unwrap();
+        let path = rel(&["file"]);
+        let mut staging = root.open_sibling_staging(&path).unwrap();
+        let bytes = "edited 草稿".as_bytes();
+        staging.file_mut().write_all(bytes).unwrap();
+        // Like /dev/fd/N on macOS, dup shares the writer's offset at EOF.
+        let mut duplicate = staging.file_mut().try_clone().unwrap();
+        let read = stable_read(&mut duplicate, &path, bytes.len()).unwrap();
+        assert_eq!(read.bytes, bytes);
+        assert_eq!(
+            staging
+                .commit_checked(CheckedCommitBase::New, bytes.len())
+                .unwrap(),
+            read.version
+        );
+        assert_eq!(std::fs::read(temp.path().join("file")).unwrap(), bytes);
     }
 
     #[test]
