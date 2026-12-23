@@ -2668,6 +2668,7 @@
 "--preview cannot be combined with --from" = "--preview 与 --from 不能同时使用"
 "no published preview for {target}" = "没有适用于 {target} 的已发布预览版"
 "preview v{version} ({commit}), running v{current}" = "预览版 v{version}（{commit}），当前版本 v{current}"
+"Replace Robotou.app with the new app bundle to update it." = "请用新版 Robotou.app 替换现有应用来完成更新。"
 "no newer preview available" = "没有更新的预览版"
 "local build: use robotou update --preview --force to replace it" = "当前为本地构建，运行 robotou update --preview --force 可替换为预览版"
 "preview build: use robotou update --preview to update or robotou update --force for stable" = "当前为预览版，运行 robotou update --preview 更新，或用 robotou update --force 切换至稳定版"

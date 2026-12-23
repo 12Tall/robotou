@@ -88,7 +88,7 @@ The desktop positions the candidate window using the cursor reported by the inpu
 Some X11 input methods only report the end of the draft. Near the right edge the draft moves left to stay visible.
 Cancelling clears the draft. Only confirmed text goes to the active input.
 
-On Linux the menus share the title bar with three window controls.
+On Linux, Windows and macOS the menus share the title bar with three window controls.
 The low leaves minimize the window. The whole carrot maximizes it or restores its previous size.
 The crossed-out hole closes it. Drag the title to move the window or double-click it to maximize or restore.
 Set `integrated_titlebar = false` under `[desktop]` and restart to use the system title bar.
@@ -603,7 +603,9 @@ there. For push, open the palette, type `git push`, then press Enter.
 
 Run `robotou update --preview --check` to see the compatible preview and your current version.
 Run `robotou update --preview` to install a newer preview, then restart robotou.
-These commands are available starting with `0.10.0-linux.2`.
+Linux previews support these commands from `0.10.0-linux.2`.
+Windows x64 and Mac command-line previews support them from `0.10.0-preview.1`.
+On macOS, replace the entire Finder app when upgrading to keep the bundle signature intact.
 On `linux.1`, download the matching archive and `SHA256SUMS` together and first run
 `robotou update --from <archive>`. Use either `--from` or `--preview` in one command.
 

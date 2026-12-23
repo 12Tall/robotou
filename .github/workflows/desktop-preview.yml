@@ -1,0 +1,106 @@
+name: Native desktop preview
+
+on:
+  push:
+    branches: ['ci/desktop-preview-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  native:
+    name: Test and package ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    env:
+      TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Confirm native host and preview version
+        run: |
+          rustc -vV | grep -Fx "host: $TARGET"
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+          echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9]+$'
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Test platform integration and workspace controls
+        run: |
+          cargo test --locked -p robotou-core --lib -- native_creation_modes_are_private ssh_config::store::routing_tests:: scrollbar::
+          cargo test --locked -p robotou-server --lib -- metrics:: client_metrics_returns_live_host_telemetry_and_rtt older_server_without_metrics pixels::
+          cargo test --locked -p robotou --bin robotou -- desktop:: update::tests:: preview::rich:: preview::inline:: host_metrics:: git_dock_drag
+      - name: Build desktop with preview updates
+        env:
+          ROBOTOU_PREVIEW: '1'
+        run: cargo build --locked --release --bin robotou
+      - name: Package and check Windows installation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "robotou-$env:TARGET"
+          New-Item -ItemType Directory -Path "stage/$name/assets/icon", "stage/$name/docs/architecture", "dist" | Out-Null
+          Copy-Item target/release/robotou.exe, README.md, README.zh-CN.md "stage/$name/"
+          Copy-Item assets/icon/robotou.png "stage/$name/assets/icon/"
+          foreach ($view in 'agent-ssh-review','mail-body','planner-month','sql','memo') {
+            Copy-Item "docs/architecture/desktop-$view.png" "stage/$name/docs/architecture/"
+          }
+          Compress-Archive -Path "stage/$name" -DestinationPath "dist/$name.zip"
+          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
+          Set-Content dist/SHA256SUMS "$hash  $name.zip" -Encoding ascii
+          $env:ROBOTOU_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'native install'
+          $env:ROBOTOU_NO_MODIFY_PATH = '1'
+          & ./install.ps1 "dist/$name.zip"
+          $exe = Join-Path $env:ROBOTOU_INSTALL_DIR 'robotou.exe'
+          if ((& $exe --version) -ne "robotou $env:VERSION") { throw 'Wrong binary version' }
+          if ((Get-FileHash $exe).Hash -ne (Get-FileHash target/release/robotou.exe).Hash) { throw 'Installed binary differs' }
+          & $exe update --from "dist/$name.zip" --check
+          if ($LASTEXITCODE) { throw 'Offline update failed' }
+          python -B ci/native-desktop.py $exe
+          if ($LASTEXITCODE) { throw 'Desktop smoke failed' }
+      - name: Package and check macOS application and CLI
+        if: runner.os == 'macOS'
+        run: |
+          sh ci/package-macos.sh "$TARGET" target/release/robotou dist
+          (cd dist && shasum -a 256 *.tar.gz *.zip > SHA256SUMS)
+          export ROBOTOU_INSTALL_DIR="$RUNNER_TEMP/native install" ROBOTOU_NO_MODIFY_PATH=1
+          archive="dist/robotou-$TARGET.tar.gz"
+          sh install.sh "$archive"
+          exe="$ROBOTOU_INSTALL_DIR/robotou"
+          test "$("$exe" --version)" = "robotou $VERSION"
+          "$exe" update --from "$archive"
+          codesign --verify --strict "$exe"
+          ditto -xk "dist/Robotou-$(uname -m).app.zip" "$RUNNER_TEMP/gui"
+          app="$RUNNER_TEMP/gui/Robotou.app"
+          codesign --verify --strict "$app"
+          test "$("$app/Contents/MacOS/robotou" --version)" = "robotou $VERSION"
+          python3 -B ci/native-desktop.py "$app/Contents/MacOS/robotou"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.target }}
+          if-no-files-found: error
+          path: dist/
+          compression-level: 0

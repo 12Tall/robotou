@@ -22,14 +22,18 @@ fail() {
 }
 
 case "$(uname -s)/$(uname -m)" in
-    Linux/x86_64 | Linux/amd64) arch=x86_64 ;;
-    Linux/aarch64 | Linux/arm64) arch=aarch64 ;;
+    Darwin/x86_64) target=x86_64-apple-darwin ;;
+    Darwin/arm64) target=aarch64-apple-darwin ;;
+    Linux/x86_64 | Linux/amd64) target=x86_64-unknown-linux-gnu ;;
+    Linux/aarch64 | Linux/arm64) target=aarch64-unknown-linux-gnu ;;
     *) fail "no build is published for $(uname -s) $(uname -m); build from source with cargo" ;;
 esac
-target="$arch-unknown-linux-gnu"
-if ! getconf GNU_LIBC_VERSION >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; then
-    target="$arch-unknown-linux-musl"
-fi
+case "$target" in
+    *-linux-gnu)
+        if ! getconf GNU_LIBC_VERSION >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; then
+            target="${target%-gnu}-musl"
+        fi ;;
+esac
 asset="robotou-$target.tar.gz"
 archive="${1:-}"
 
@@ -81,7 +85,7 @@ else
     tag="$(printf '%s' "$release" | tr ',{}' '\n\n\n' | awk -F '"' '$2 == "tag_name" {print $4; exit}')"
     printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || fail "invalid stable release tag"
     # Older arm64 releases only have a static build.
-    if [ "$arch" = aarch64 ] && ! printf '%s' "$release" | grep -qF "\"$asset\""; then
+    if [ "$target" = aarch64-unknown-linux-gnu ] && ! printf '%s' "$release" | grep -qF "\"$asset\""; then
         asset=robotou-aarch64-unknown-linux-musl.tar.gz
     fi
     expected="$(printf '%s' "$release" | tr ',{}' '\n\n\n' | awk -v name="\"name\": *\"$asset\"" '

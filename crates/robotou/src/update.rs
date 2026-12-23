@@ -44,6 +44,8 @@ pub fn target() -> Option<&'static str> {
         ("linux", "aarch64", false) => Some("aarch64-unknown-linux-gnu"),
         ("linux", "x86_64", true) => Some("x86_64-unknown-linux-musl"),
         ("linux", "aarch64", true) => Some("aarch64-unknown-linux-musl"),
+        ("macos", "x86_64", _) => Some("x86_64-apple-darwin"),
+        ("macos", "aarch64", _) => Some("aarch64-apple-darwin"),
         ("windows", "x86_64", _) => Some("x86_64-pc-windows-msvc"),
         _ => None,
     }
@@ -690,6 +692,13 @@ pub fn install_with(
 /// it in place of `exe`.
 fn install_archive(asset: &str, bytes: &[u8], exe: &Path) -> Result<()> {
     let dir = exe.parent().context(t!("the binary has no folder"))?;
+    // Swapping only the executable invalidates the enclosing app's signature.
+    #[cfg(target_os = "macos")]
+    if dir.ends_with("Contents/MacOS") && dir.join("../Info.plist").is_file() {
+        bail!(t!(
+            "Replace Robotou.app with the new app bundle to update it."
+        ));
+    }
     // Unpacked next to the binary, so the final rename stays on one file system.
     let work = tempfile::Builder::new()
         .prefix(".robotou-update-")
@@ -1007,6 +1016,27 @@ pub fn check_in_background(settings: UpdateSettings) -> Option<std::sync::mpsc::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn native_preview_uses_the_published_archive() {
+        #[cfg(target_os = "macos")]
+        let expected = format!("{}-apple-darwin", std::env::consts::ARCH);
+        #[cfg(windows)]
+        let expected = "x86_64-pc-windows-msvc".to_owned();
+        let target = target().unwrap();
+        assert_eq!(target, expected);
+        let suffix = if cfg!(windows) { "zip" } else { "tar.gz" };
+        let name = format!("robotou-{target}.{suffix}");
+        let tag = "v0.10.0-preview.1";
+        let mut entry = preview(tag);
+        entry["assets"][0]["name"] = json!(name);
+        entry["assets"][0]["browser_download_url"] = json!(format!(
+            "https://github.com/12Tall/robotou/releases/download/{tag}/{name}"
+        ));
+        let (_, release) = preview_with(target, |_| Ok(json!([entry]))).unwrap();
+        assert_eq!(release.asset, name);
+    }
 
     /// The Windows build is read from its zip here, whatever tar this machine has.
     #[test]

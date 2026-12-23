@@ -798,12 +798,25 @@ fn collect_raw() -> RawSample {
     windows_native::collect_raw()
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[cfg(target_os = "macos")]
+fn collect_counters() -> (Option<CpuTimes>, Option<DiskTotals>, Option<NetTotals>) {
+    (macos::cpu_times(), None, None)
+}
+
+#[cfg(target_os = "macos")]
+fn collect_raw() -> RawSample {
+    macos::sample()
+}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 fn collect_counters() -> (Option<CpuTimes>, Option<DiskTotals>, Option<NetTotals>) {
     (None, None, None)
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 fn collect_raw() -> RawSample {
     RawSample::default()
 }

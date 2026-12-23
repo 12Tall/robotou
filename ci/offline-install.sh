@@ -78,7 +78,7 @@ echo "stable install: ok"
 # Use a tiny stand-in to test asset selection independently of the runner's CPU and libc.
 cat >"$work/bin/uname" <<'EOF'
 #!/bin/sh
-case "$1" in -s) echo Linux ;; -m) echo "$ARCH" ;; esac
+case "$1" in -s) echo "${OS:-Linux}" ;; -m) echo "$ARCH" ;; esac
 EOF
 printf '%s\n' '#!/bin/sh' 'test "$LIBC" = gnu' >"$work/bin/getconf"
 printf '%s\n' '#!/bin/sh' 'echo "$LIBC"' >"$work/bin/ldd"
@@ -100,3 +100,19 @@ check_asset aarch64 gnu musl  # older releases
 check_asset aarch64 musl musl
 check_asset x86_64 musl musl
 echo "Linux CPU and libc selection: ok"
+
+# A Mac must never fall back to an ARM Linux asset, even when ldd reports musl.
+for machine in arm64 x86_64; do
+    case "$machine" in arm64) arch=aarch64 ;; *) arch=x86_64 ;; esac
+    name=robotou-$arch-apple-darwin
+    home=$work/mac-$machine
+    mkdir -p "$home/$name"
+    cp /usr/bin/true "$home/$name/robotou"
+    tar -czf "$work/copy/$name.tar.gz" -C "$home" "$name"
+    env -i PATH="$work/bin:/usr/bin:/bin" TMPDIR="$work" HOME="$home" ARCH="$machine" OS=Darwin LIBC=musl \
+        ROBOTOU_NO_MODIFY_PATH=1 FIXTURE="$work/copy/$name.tar.gz" \
+        sh "$root/install.sh" >"$home/log"
+    test -x "$home/.local/bin/robotou"
+    test ! -e "$home/.local/share/applications/robotou.desktop"
+done
+echo "Darwin architecture selection: ok"

@@ -371,11 +371,10 @@ fn show(window: &Native) -> Result<()> {
         SetWindowLongW(
             hwnd,
             GWL_EXSTYLE,
-            ((style & !WS_EX_APPWINDOW)
+            ((style & !(WS_EX_APPWINDOW | WS_EX_TRANSPARENT))
                 | WS_EX_TOOLWINDOW
                 | WS_EX_NOACTIVATE
-                | WS_EX_LAYERED
-                | WS_EX_TRANSPARENT) as i32,
+                | WS_EX_LAYERED) as i32,
         );
         if SetLayeredWindowAttributes(hwnd, 0, 215, LWA_ALPHA) == 0 {
             return Err(std::io::Error::last_os_error().into());

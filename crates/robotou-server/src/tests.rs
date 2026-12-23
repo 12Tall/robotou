@@ -2711,7 +2711,7 @@ fn client_metrics_returns_live_host_telemetry_and_rtt() {
     assert!(missing.workspace_disk.is_none());
     assert!(second_rtt < Duration::from_secs(5), "rtt={second_rtt:?}");
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     {
         assert!(first.cpu_cores.is_some_and(|c| c >= 1), "{first:?}");
         let total = second.mem_total_bytes.expect("mem_total_bytes");

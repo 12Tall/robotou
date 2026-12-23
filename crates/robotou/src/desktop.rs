@@ -71,7 +71,7 @@ pub(super) fn run(app: &mut App, desk: &mut Desk) -> Result<()> {
         window: None,
         tray: None,
         tray_enabled,
-        integrated: cfg!(target_os = "linux")
+        integrated: cfg!(any(target_os = "linux", windows, target_os = "macos"))
             && desktop
                 .and_then(|t| t.get("integrated_titlebar"))
                 .and_then(toml::Value::as_bool)
@@ -228,7 +228,10 @@ impl View {
             bar.paint(&mut frame, cell, title.drag, self.window.is_maximized());
         }
         self.window.pre_present_notify();
-        frame.present().map_err(|e| anyhow!("{e}"))
+        frame.present().map_err(|e| anyhow!("{e}"))?;
+        static FIRST_FRAME: std::sync::Once = std::sync::Once::new();
+        FIRST_FRAME.call_once(|| tracing::info!("desktop frame presented: {cols}x{rows}"));
+        Ok(())
     }
 }
 
