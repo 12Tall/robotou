@@ -91,11 +91,14 @@ def verify(exe, home, output):
         # The row highlight starts just after the first cell when column 1 is selected.
         selected = (34, 60, 83)
         pixels = image.load()
-        points = [(x, y) for y in range(image.height // 4, image.height - 80)
-                  for x in range(image.width // 4, image.width - 10) if pixels[x, y] == selected]
-        assert points, "missing selected row"
-        xs, ys = zip(*points)
-        return min(xs), max(xs), min(ys), max(ys)
+        # A single anti-aliased glyph elsewhere can match the row color.
+        # Require a horizontal band, with several matching pixels per column.
+        xs = range(image.width // 4, image.width - 10)
+        rows = [y for y in range(image.height // 4, image.height - 80)
+                if sum(pixels[x, y] == selected for x in xs) > image.width // 10]
+        assert rows and rows[-1] - rows[0] < 40, f"missing or ambiguous selection: {rows}"
+        cols = [x for x in xs if sum(pixels[x, y] == selected for y in rows) >= 3]
+        return min(cols), max(cols), rows[0], rows[-1]
 
     def check_wide_badge(image):
         # " 结果 " spans six cells. A trailing cell painted with the strip's
@@ -200,8 +203,16 @@ def verify(exe, home, output):
         ascending = snapshot("ascending")
         left, _, top, bottom = row_bounds(ascending)
         height = bottom - top + 1
-        click(left - height, top - height // 2)
-        snapshot("descending")
+        # Click the center of the ID header, clear of the resize handle.
+        cell = [x for x in range(ascending.width // 4, left)
+                if ascending.getpixel((x, bottom)) == (114, 204, 220)]
+        assert cell, "missing active ID cell"
+        header = ((cell[0] + cell[-1]) // 2, top - height // 2)
+        click(*header)
+        descending = snapshot("descending")
+        bounds = (cell[0], top, cell[-1] + 1, bottom + 1)
+        assert ascending.crop(bounds).tobytes() != descending.crop(bounds).tobytes(), (
+            f"first ID did not change after header click at {header}, cell {bounds}")
         copy_cell("8")
         assert db.read_bytes() == original
         print("SQL console, narrow grid, copy, drag, retry, write cancellation and sorting ok")
