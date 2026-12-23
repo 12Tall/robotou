@@ -255,13 +255,30 @@ fn set_last_session_at(path: &Path, name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn clear_last_session_if_at(path: &Path, name: &str) -> anyhow::Result<()> {
-    let matches = match std::fs::read_to_string(path) {
+// Opening or switching sets the startup marker. Exit only supplies the tabs
+// for that marker. A fallback window or a forgotten workspace must not take
+// ownership of another instance's next launch.
+pub(crate) fn save_open_sessions(active: &str, state: &[u8]) -> anyhow::Result<()> {
+    let Some(dir) = data_dir() else {
+        return Ok(());
+    };
+    let _registry = RegistryLock::acquire(&dir)?;
+    if last_session_matches_at(&dir.join("last-session"), active)? {
+        atomic_write(&dir.join("open-sessions.json"), state, AtomicWrite::Replace)?;
+    }
+    Ok(())
+}
+
+fn last_session_matches_at(path: &Path, name: &str) -> anyhow::Result<bool> {
+    Ok(match std::fs::read_to_string(path) {
         Ok(current) => current.trim().eq_ignore_ascii_case(name),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(error).with_context(|| t!("cannot read last-session")),
-    };
-    if matches {
+    })
+}
+
+fn clear_last_session_if_at(path: &Path, name: &str) -> anyhow::Result<()> {
+    if last_session_matches_at(path, name)? {
         std::fs::remove_file(path).with_context(|| t!("cannot clear last-session"))?;
     }
     Ok(())

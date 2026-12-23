@@ -1,7 +1,6 @@
 //! The main window owns the session list. Each session keeps its own data and lock.
 use super::{App, Desk, Mode, Reopen};
 use crate::workspaces::{self, SessionLock};
-use robotou_core::session::{atomic_write, AtomicWrite};
 use robotou_core::{t, Confirm, CONFIRMED};
 use serde::{Deserialize, Serialize};
 
@@ -30,9 +29,6 @@ impl Desk {
     }
 
     pub(crate) fn remember_open(&self, app: &App) -> anyhow::Result<()> {
-        let Some(path) = workspaces::data_file("open-sessions.json") else {
-            return Ok(());
-        };
         let mut slots: Vec<_> = self.parked.iter().chain([app]).collect();
         slots.sort_by_key(|slot| slot.desk.id);
         let tabs = slots.iter().map(|a| a.session_name.clone()).collect();
@@ -40,8 +36,7 @@ impl Desk {
             active: app.session_name.clone(),
             tabs,
         };
-        atomic_write(&path, &serde_json::to_vec(&state)?, AtomicWrite::Replace)?;
-        workspaces::set_last_session(&app.session_name)
+        workspaces::save_open_sessions(&app.session_name, &serde_json::to_vec(&state)?)
     }
 
     pub(crate) fn restore_open(&mut self, app: &mut App) {
@@ -219,6 +214,31 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exiting_a_fallback_or_forgotten_session_preserves_the_startup_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new_default();
+        let _data = workspaces::test_data_dir(dir.path());
+        let desk = Desk::default();
+        let marker = dir.path().join("last-session");
+        let tabs = dir.path().join("open-sessions.json");
+        app.session_name = "Work".into();
+        workspaces::set_last_session("work").unwrap();
+        desk.remember_open(&app).unwrap();
+        let saved = std::fs::read(&tabs).unwrap();
+        let state: OpenSessions = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(state.active, "Work");
+
+        app.session_name = "fallback".into();
+        desk.remember_open(&app).unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "work");
+        assert_eq!(std::fs::read(&tabs).unwrap(), saved);
+        std::fs::remove_file(&marker).unwrap();
+        desk.remember_open(&app).unwrap();
+        assert!(!marker.exists());
+        assert_eq!(std::fs::read(&tabs).unwrap(), saved);
+    }
 
     #[test]
     fn exit_rechecks_each_tab_and_cancel_preserves_the_desk() {
