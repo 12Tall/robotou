@@ -56,7 +56,13 @@ impl Drop for TestServer {
 }
 
 fn root(dir: &tempfile::TempDir) -> String {
-    dir.path().to_string_lossy().into_owned()
+    // macOS places temporary files below /var, a symlink to /private/var.
+    // Resolve the fixture root as the local client does, never its children.
+    #[cfg(unix)]
+    let path = dir.path().canonicalize().unwrap();
+    #[cfg(not(unix))]
+    let path = dir.path();
+    path.to_string_lossy().into_owned()
 }
 
 fn request(root: &str, session: &str, path: &str, device: &str, known: Option<Version>) -> Request {
@@ -718,7 +724,7 @@ fn project_progress_follows_only_accepted_edits_across_devices() {
     assert_eq!(p.cursor, Some(2));
     assert_eq!(p.version, accepted.version);
     assert!(laptop.collab_progress(&root, "other").unwrap().is_none());
-    let other = dir.path().join("other");
+    let other = std::path::Path::new(&root).join("other");
     std::fs::create_dir(&other).unwrap();
     assert!(laptop
         .collab_progress(other.to_str().unwrap(), "work")

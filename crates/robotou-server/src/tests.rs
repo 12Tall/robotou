@@ -2765,12 +2765,22 @@ fn client_metrics_returns_live_host_telemetry_and_rtt() {
             .is_none());
     }
 
-    std::thread::sleep(Duration::from_millis(120));
-
-    let (second, second_rtt) = client
-        .metrics()
-        .unwrap()
-        .expect("server advertises metrics");
+    // The macOS host can return the same CPU counters for several polls.
+    // Require a live delta, with a bounded wait instead of assuming 120 ms.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let (second, second_rtt) = loop {
+        std::thread::sleep(Duration::from_millis(120));
+        let sample = client
+            .metrics()
+            .unwrap()
+            .expect("server advertises metrics");
+        if !cfg!(target_os = "macos")
+            || sample.0.cpu_percent.is_some()
+            || Instant::now() >= deadline
+        {
+            break sample;
+        }
+    };
     let dir = tempfile::tempdir().unwrap();
     let (workspace, _) = client
         .workspace_metrics(dir.path().to_str())
