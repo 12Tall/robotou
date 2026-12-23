@@ -12,6 +12,12 @@
 
 mod ssh_login;
 
+fn server_binary() -> std::path::PathBuf {
+    std::env::var_os("ROBOTOU_TEST_SSH_SERVER")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_robotou").into())
+        .into()
+}
+
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -143,7 +149,7 @@ fn host_sessions() -> Vec<robotou_core::sessions::KeptSession> {
 #[ignore = "needs ci/sshd/start.sh"]
 fn a_host_shell_outlives_a_dropped_connection() {
     // Install this build as `remote server install` does: over SFTP, checked on the host.
-    let exe = std::fs::read(env!("CARGO_BIN_EXE_robotou")).unwrap();
+    let exe = std::fs::read(server_binary()).unwrap();
     let transport = OpenSsh::new(SshOptions {
         config_file: Some(config()),
         ..SshOptions::default()

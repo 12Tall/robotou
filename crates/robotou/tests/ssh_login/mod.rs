@@ -257,7 +257,7 @@ pub fn takes_one_code_for_the_server(config: &Path, host: &str) {
     let _turn = CODES.lock().unwrap_or_else(|e| e.into_inner());
 
     let shared = config.with_file_name("alpha").join("robotou");
-    std::fs::copy(env!("CARGO_BIN_EXE_robotou"), &shared).unwrap();
+    std::fs::copy(super::server_binary(), &shared).unwrap();
     std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let codes = std::fs::read_to_string(config.with_file_name("codes")).unwrap();

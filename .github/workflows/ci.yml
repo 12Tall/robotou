@@ -96,6 +96,14 @@ jobs:
           cargo build --release --locked -p robotou --bin robotou --no-default-features --features mail --target ${{ matrix.target }}
           file target/${{ matrix.target }}/release/robotou | tee /dev/stderr | grep -q 'static'
           target/${{ matrix.target }}/release/robotou --version
+      - name: Share the static server with SSH container tests
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ssh-test-server
+          path: target/x86_64-unknown-linux-musl/release/robotou
+          if-no-files-found: error
+          retention-days: 1
       - name: The terminal server's tests, on musl
         run: cargo test -p robotou-server --target ${{ matrix.target }}
 
@@ -161,14 +169,26 @@ jobs:
 
   sshd:
     name: SSH servers (containers)
+    needs: musl
+    env:
+      ROBOTOU_TEST_SSH_SERVER: ${{ github.workspace }}/ssh-test-server/robotou
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # These tests copy CARGO_BIN_EXE_robotou to a headless SSH container.
-      # Use the server feature set from our static Linux release.
+      # Deploy the same static server as remote server install. The test
+      # client may depend on a newer libc than the disposable containers.
+      - uses: actions/download-artifact@v4
+        with:
+          name: ssh-test-server
+          path: ssh-test-server
+      - name: Check the SSH server binary
+        run: |
+          chmod +x "$ROBOTOU_TEST_SSH_SERVER"
+          file "$ROBOTOU_TEST_SSH_SERVER" | grep static
+          "$ROBOTOU_TEST_SSH_SERVER" --version
       - name: Build the tests
         run: |
           cargo test -p robotou-remote --test sshd --test sftp --test deploy --no-run

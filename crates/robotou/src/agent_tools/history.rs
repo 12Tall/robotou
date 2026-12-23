@@ -88,7 +88,13 @@ impl App {
                 .resolve_tool_path(&self.files_root(), &change.path, true)
                 .as_ref()
                 != Ok(&change.file)
-            || std::fs::canonicalize(&change.file).ok().as_ref() != Some(&change.file)
+            // The remote journal uses the configured cache root, even if its
+            // canonical spelling differs. A different relative path still fails.
+            || std::fs::canonicalize(&change.file)
+                .ok()
+                .map(|path| self.remote_copy_path(&path).unwrap_or(path))
+                .as_ref()
+                != Some(&change.file)
             || self.clean_agent_text(&change.file).as_deref() != Ok(expected)
         {
             return Err(conflict());

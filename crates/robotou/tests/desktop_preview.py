@@ -66,9 +66,9 @@ def verify(executable, home, output=None):
         screen.sync()
         time.sleep(.1)
 
-    def drag(y=80):
-        # Allow 14 px for the integrated title bar and 18 px for the plugin toolbar.
-        mouse(x11.X.ButtonPress, 80, y + 32)
+    def drag(row=0):
+        # The first file follows the root row directly. Rows are 18 px high.
+        mouse(x11.X.ButtonPress, 80, 95 + 18 * row)
         for x in (110, 350, 900, 1200):
             mouse(None, x, 190)
         mouse(x11.X.ButtonRelease, 1200, 190)
@@ -160,7 +160,7 @@ def verify(executable, home, output=None):
         assert pixels() == shared
         # Open another reference while the first tab remains open. Check the
         # orange portion of the project icon inside the viewer, away from text.
-        drag(98)
+        drag(row=1)
         buttons = x11.wait_for(removals, "missing icon reference")
         point = buttons[len(buttons) // 2]
         preview_reference()

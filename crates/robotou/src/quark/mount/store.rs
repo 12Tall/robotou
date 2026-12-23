@@ -542,14 +542,14 @@ impl Source {
         if !renamed {
             return Ok(());
         }
-        // Upload uses the local basename. Never retain a cache with the old name.
-        if let Some(mut cache) = slot.cache.take() {
-            let path = cache.temp.path().join(name);
-            if !path.try_exists().unwrap_or(true) && std::fs::rename(&cache.source, &path).is_ok() {
-                cache.source = path;
-                slot.cache = Some(cache);
-            }
-        }
+        // Upload uses the local basename. A fresh directory keeps case-only
+        // renames distinct even on a case-insensitive client filesystem.
+        slot.cache = slot.cache.take().and_then(|cache| {
+            let temp = drive::private_dir().ok()?;
+            let source = temp.path().join(name);
+            std::fs::rename(&cache.source, &source).ok()?;
+            Some(Staged { temp, source })
+        });
         Ok(())
     }
 

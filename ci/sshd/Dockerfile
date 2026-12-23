@@ -1,5 +1,5 @@
 # A throwaway SSH server for robotou's remote tests (M7). Never published or used outside tests.
-# trixie: its glibc runs robotou as the CI runner builds it (the server test uploads it).
+# CI uploads the static Linux server, independent of this image’s glibc.
 FROM debian:trixie-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends openssh-server git libpam-google-authenticator \

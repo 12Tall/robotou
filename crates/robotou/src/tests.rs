@@ -4241,6 +4241,23 @@ fn alt_o_opens_the_workspace_picker_and_open_folder_asks_for_one() {
     assert!(text.ends_with('/'), "{text}");
 }
 
+#[cfg(unix)]
+#[test]
+fn workspace_open_recognizes_the_active_folder_under_an_alias() {
+    if rerun_with_isolated_home("tests::workspace_open_recognizes_the_active_folder_under_an_alias")
+    {
+        return;
+    }
+    let here = TempFile::new("a.txt", "");
+    let alias = here.dir.join("alias");
+    std::os::unix::fs::symlink(&here.dir, &alias).unwrap();
+    let mut app = App::new_with_root(&alias);
+    app.session_name = crate::workspaces::session_for_folder(&app.files_root());
+    app.workspace_open(&here.dir);
+    assert!(app.switch_to.is_none());
+    assert!(status_text(&app).unwrap_or_default().ends_with("is open"));
+}
+
 #[test]
 fn workspace_open_switches_to_the_folders_own_session() {
     if rerun_with_isolated_home("tests::workspace_open_switches_to_the_folders_own_session") {

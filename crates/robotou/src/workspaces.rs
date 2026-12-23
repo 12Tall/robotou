@@ -1963,29 +1963,25 @@ impl App {
             }
         };
         let folder = strip_verbatim(folder);
-        if (follow_named
-            || self
-                .session_name
-                .eq_ignore_ascii_case(&session_for_folder(&folder)))
-            && self.remote.workspace.is_none()
+        // The current session can be keyed by the original path (e.g. a
+        // Windows short name). Only reuse it for the same physical folder.
+        let root = self.files_root();
+        if self.remote.workspace.is_none()
             && self.session_reopen.is_none()
-            && !self.remote.opening_outstanding()
-            && same_folder(&self.files_root(), &folder)
+            && same_folder(&root, &folder)
         {
-            return self.notify(t!("{folder} is open", folder = tilde(&folder)));
-        }
-        // This window already owns the folder's own session: a remote open still on its way is
-        // simply called off, without taking the lock this window holds.
-        if !follow_named
-            && self.remote.workspace.is_none()
-            && self.session_reopen.is_none()
-            && same_folder(&self.files_root(), &folder)
-            && self
-                .session_name
-                .eq_ignore_ascii_case(&session_for_folder(&folder))
-        {
-            self.remote.cancel_opening();
-            return self.notify(t!("{folder} is open", folder = tilde(&folder)));
+            let owns_folder = |path: &Path| {
+                self.session_name
+                    .eq_ignore_ascii_case(&session_for_folder(path))
+            };
+            if (follow_named && !self.remote.opening_outstanding())
+                || (!follow_named && (owns_folder(&root) || owns_folder(&folder)))
+            {
+                if self.remote.opening_outstanding() {
+                    self.remote.cancel_opening();
+                }
+                return self.notify(t!("{folder} is open", folder = tilde(&folder)));
+            }
         }
         let (session, lock) = if follow_named {
             (self.session_name.clone(), None)

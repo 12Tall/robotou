@@ -7876,7 +7876,11 @@ mod ssh_review {
     use serde_json::{json, Value};
 
     fn setup(name: &str) -> (Arc<DirFiles>, App, Fake) {
-        let (host, mut app) = test_workspace(name);
+        let (host, app) = test_workspace(name);
+        with_agent(host, app)
+    }
+
+    fn with_agent(host: Arc<DirFiles>, mut app: App) -> (Arc<DirFiles>, App, Fake) {
         let fake = Fake::new();
         app.panes.insert(
             app.docks.agent,
@@ -8133,7 +8137,12 @@ mod ssh_review {
     }
 
     fn history_edit(name: &str) -> (Arc<DirFiles>, App, Fake) {
-        let (host, mut app, fake) = setup(name);
+        apply_history_edit(setup(name))
+    }
+
+    fn apply_history_edit(
+        (host, mut app, fake): (Arc<DirFiles>, App, Fake),
+    ) -> (Arc<DirFiles>, App, Fake) {
         ask(&mut app, &fake, vec![edit()]);
         wait_for_text(&mut app, "[Approve]");
         press(&mut app, KeyCode::Enter);
@@ -8189,6 +8198,20 @@ mod ssh_review {
             );
             assert_eq!(fake.requests().len(), 2);
         }
+    }
+
+    #[test]
+    fn ssh_history_restores_through_the_configured_cache_name() {
+        let host = new_host("history-alias");
+        let cache = cache_with_another_resolved_name("history-alias");
+        let app = remote_workspace_app(&scratch("history-alias-local"), &cache);
+        let (host, mut app, fake) = apply_history_edit(with_agent(host, app));
+        assert_eq!(host_text(&host, "README.md"), "new title\n");
+        review_history(&mut app);
+        confirm_history(&mut app);
+        wait_for_text(&mut app, "Undone");
+        assert_eq!(host_text(&host, "README.md"), "remote readme\n");
+        assert_eq!(fake.requests().len(), 2);
     }
 
     #[test]

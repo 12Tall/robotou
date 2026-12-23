@@ -5,7 +5,7 @@ set -eu
 : "${ROBOTOU_TEST_SSHD_CONFIG:?expected ci/sshd/start.sh's ssh_config}"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-strip -o "$work/robotou" target/debug/robotou
+strip -o "$work/robotou" "${ROBOTOU_TEST_SSH_SERVER:-target/debug/robotou}"
 for host in robotou-sshd-alpha robotou-sshd-beta; do
   docker cp "$work/robotou" "$host:/tmp/robotou-ci"
   docker exec -u robotou "$host" sh -ec '
