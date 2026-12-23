@@ -1,15 +1,14 @@
-//! Optional desktop companion. Only the owning App can supply file contents.
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-use super::{hosts::ReadFile, FILE_LIMIT};
-use robotou_core::{i18n, t};
-
+//! Editor previews. File selection follows one reusable preview tab.
+use super::hosts::ReadFile;
+#[cfg(any(windows, test))]
+use super::FILE_LIMIT;
+use robotou_core::{t, PaneId};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 #[cfg(any(windows, test))]
 mod document;
 #[cfg(windows)]
@@ -30,16 +29,6 @@ fn zoom_shortcut(key: u32, ctrl: bool, alt: bool) -> Option<isize> {
         0x30 | 0x60 => Some(0),  // VK_0, VK_NUMPAD0
         _ => None,
     }
-}
-
-#[cfg(windows)]
-fn unavailable() -> String {
-    t!("Window preview needs a Windows desktop and Microsoft Edge WebView2 Runtime. Try Preview file as text.")
-}
-
-#[cfg(not(windows))]
-fn unavailable() -> String {
-    t!("Window preview needs a Linux desktop, Python 3, GTK 3, Pillow and WebKitGTK 4.1. Try Preview file as text.")
 }
 
 fn media(path: &Path) -> Result<&'static str, String> {
@@ -66,7 +55,6 @@ struct Follow {
     selected: Option<PathBuf>,
     due: Option<Instant>,
     last_poll: Option<Instant>,
-    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Follow {
@@ -74,18 +62,11 @@ impl Follow {
         if selected == self.selected {
             return;
         }
-        self.cancel_read();
         self.due = selected
             .as_ref()
-            .filter(|path| media(path).is_ok())
+            .filter(|path| media(path).is_ok() || crate::app::App::desktop_document(path))
             .map(|_| now + Duration::from_millis(150));
         self.selected = selected;
-    }
-
-    fn cancel_read(&mut self) {
-        if let Some(token) = self.cancel.take() {
-            token.store(true, Ordering::Release);
-        }
     }
 
     fn ready(&mut self, now: Instant, busy: bool) -> Option<PathBuf> {
@@ -97,120 +78,10 @@ impl Follow {
     }
 }
 
-struct Request {
-    path: PathBuf,
-    read: ReadFile,
-    mime: &'static str,
-    buffer: Option<String>,
-    cancel: Option<Arc<AtomicBool>>,
-}
-
-impl Request {
-    fn write(self, out: &mut impl Write) -> io::Result<()> {
-        let cancelled = || {
-            self.cancel
-                .as_ref()
-                .is_some_and(|token| token.load(Ordering::Acquire))
-        };
-        if cancelled() {
-            return Ok(());
-        }
-        let result = match self.buffer {
-            Some(text) => Ok(text.into_bytes()),
-            None => (self.read)(FILE_LIMIT),
-        };
-        // Drop stale data or errors before the frame starts. After the header
-        // the reader needs the entire payload to keep the pipe in sync.
-        if cancelled() {
-            return Ok(());
-        }
-        let data = result?;
-        if data.len() as u64 > FILE_LIMIT {
-            return Err(io::ErrorKind::FileTooLarge.into());
-        }
-        let name = self.path.file_name().unwrap_or_default().to_string_lossy();
-        let header = serde_json::json!({"name":name, "mime":self.mime, "size":data.len()});
-        writeln!(out, "{header}")?;
-        out.write_all(&data)?;
-        out.flush()
-    }
-}
-
 pub(crate) struct Window {
-    child: Child,
-    requests: Sender<Request>,
-    results: Receiver<io::Result<()>>,
-    busy: bool,
+    path: PathBuf,
+    pane: PaneId,
     follow: Option<Follow>,
-}
-
-impl Drop for Window {
-    fn drop(&mut self) {
-        // Revoke the window even if its file reader is blocked on a lost SSH link.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-#[cfg(windows)]
-fn companion() -> Result<Command, String> {
-    use std::os::windows::process::CommandExt;
-    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-    let exe = std::env::current_exe().map_err(|_| unavailable())?;
-    let mut command = Command::new(&exe);
-    command
-        .args(["__preview_window_v1", i18n::current().code()])
-        .current_dir(exe.parent().ok_or_else(unavailable)?)
-        .creation_flags(CREATE_NO_WINDOW);
-    Ok(command)
-}
-
-#[cfg(not(windows))]
-fn companion() -> Result<Command, String> {
-    if !cfg!(target_os = "linux")
-        || (std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none())
-    {
-        return Err(unavailable());
-    }
-    let mut command = Command::new("/usr/bin/python3");
-    command
-        .args([
-            "-I",
-            "-u",
-            "-c",
-            include_str!("window.py"),
-            i18n::current().code(),
-        ])
-        .current_dir("/");
-    Ok(command)
-}
-
-impl Window {
-    fn start() -> Result<Self, String> {
-        let mut child = companion()?
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| unavailable())?;
-        let mut stdin = child.stdin.take().expect("piped");
-        let (requests, jobs) = mpsc::channel::<Request>();
-        let (tx, results) = mpsc::channel();
-        std::thread::spawn(move || {
-            for request in jobs {
-                if tx.send(request.write(&mut stdin)).is_err() {
-                    break;
-                }
-            }
-        });
-        Ok(Self {
-            child,
-            requests,
-            results,
-            busy: false,
-            follow: None,
-        })
-    }
 }
 
 // The host can use a different path syntax than the desktop. Convert only
@@ -313,32 +184,33 @@ impl crate::app::App {
         Ok((path, from_files))
     }
     pub(crate) fn preview_window_command(&mut self, args: &[String]) -> Result<(), String> {
-        self.poll_window_job();
-        if self.preview_window.as_ref().is_some_and(|w| w.busy) {
-            return Err(t!("Wait for the current preview to load."));
-        }
         let (path, from_files) = self.selected_preview_path(args)?;
-        let cancel = from_files.then(|| Arc::new(AtomicBool::new(false)));
-        self.send_preview(path.clone(), cancel.clone())?;
-        self.preview_window.as_mut().unwrap().follow = from_files.then_some(Follow {
-            selected: Some(path),
-            cancel,
-            ..Default::default()
+        self.open_editor_preview(path.clone())?;
+        self.preview_window = Some(Window {
+            path: path.clone(),
+            pane: self.focused_id(),
+            follow: from_files.then_some(Follow {
+                selected: Some(path),
+                ..Default::default()
+            }),
         });
         if from_files {
+            self.focus_pane(self.docks.files);
             self.notify(t!("Preview follows the selected file."));
         }
         Ok(())
     }
-
+    fn open_editor_preview(&mut self, path: PathBuf) -> Result<(), String> {
+        if Self::desktop_document(&path) {
+            return self.preview_document(path);
+        }
+        self.preview_file_command(&[path.to_string_lossy().into_owned()])
+    }
     pub(crate) fn toggle_preview_follow(&mut self) -> Result<(), String> {
-        self.poll_window_job();
-        let window = self
-            .preview_window
-            .as_mut()
-            .ok_or_else(|| t!("Open a separate preview window first."))?;
-        if let Some(mut follow) = window.follow.take() {
-            follow.cancel_read();
+        let Some(window) = self.preview_window.as_mut() else {
+            return self.preview_window_command(&[]);
+        };
+        if window.follow.take().is_some() {
             self.notify(t!("Preview pinned to the current file."));
         } else {
             window.follow = Some(Follow::default());
@@ -347,103 +219,57 @@ impl crate::app::App {
         Ok(())
     }
 
-    fn send_preview(
-        &mut self,
-        path: PathBuf,
-        cancel: Option<Arc<AtomicBool>>,
-    ) -> Result<(), String> {
-        let mime = media(&path)?;
-        let read = self.preview_window_reader(&path)?;
-        let buffer = if mime == "text/html" {
-            self.panes
-                .values()
-                .find_map(|pane| pane.open_file_text(&path))
-        } else {
-            None
-        };
-        if self.preview_window.is_none() {
-            self.preview_window = Some(Window::start()?);
-        }
-        let window = self.preview_window.as_mut().unwrap();
-        window
-            .requests
-            .send(Request {
-                path,
-                read,
-                mime,
-                buffer,
-                cancel,
-            })
-            .map_err(|_| unavailable())?;
-        window.busy = true;
-        Ok(())
-    }
-
     pub(crate) fn poll_preview_window(&mut self) -> bool {
-        if self.preview_window.is_none() {
+        let Some(window) = self.preview_window.as_mut() else {
+            return false;
+        };
+        let id = window.pane;
+        if !self
+            .panes
+            .get(&id)
+            .is_some_and(|p| p.preview_selection().as_ref() == Some(&window.path))
+        {
+            self.preview_window = None;
             return false;
         }
-        let dirty = self.poll_window_job();
         if self.focused_id() != self.docks.files
             || !matches!(self.mode, crate::modes::Mode::Normal)
             || self.modal.is_some()
+            || !self.ws.active_tab().layout.contains(id)
         {
-            return dirty;
+            return false;
         }
-        let Some(window) = self.preview_window.as_mut() else {
-            return dirty;
-        };
-        let Some(follow) = window.follow.as_mut() else {
-            return dirty;
+        let Some(follow) = self.preview_window.as_mut().and_then(|w| w.follow.as_mut()) else {
+            return false;
         };
         let now = Instant::now();
         if follow
             .last_poll
             .is_some_and(|at| now.duration_since(at) < Duration::from_millis(40))
         {
-            return dirty;
+            return false;
         }
         follow.last_poll = Some(now);
         follow.changed(self.panes[&self.docks.files].preview_selection(), now);
-        if let Some(path) = follow.ready(now, window.busy) {
-            let cancel = Arc::new(AtomicBool::new(false));
-            follow.cancel = Some(cancel.clone());
-            if let Err(error) = self.send_preview(path, Some(cancel)) {
-                self.notify(error);
-                return true;
-            }
-        }
-        dirty
-    }
-
-    fn poll_window_job(&mut self) -> bool {
-        let Some(window) = &mut self.preview_window else {
+        let Some(path) = follow.ready(now, false) else {
             return false;
         };
-        match window.child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                self.preview_window = None;
-                return false;
-            }
-            Ok(None) => (),
-            _ => {
-                self.preview_window = None;
-                self.notify(unavailable());
-                return true;
-            }
-        }
-        if let Ok(result) = window.results.try_recv() {
-            window.busy = false;
-            if let Err(error) = result {
-                self.notify(match error.kind() {
-                    io::ErrorKind::FileTooLarge => t!("Window preview is limited to 16 MiB."),
-                    io::ErrorKind::BrokenPipe => unavailable(),
-                    _ => t!("Cannot read this file for window preview."),
-                });
-                return true;
+        if let Err(error) = self.open_editor_preview(path.clone()) {
+            self.notify(error);
+        } else {
+            let pane = self.focused_id();
+            if let Some(window) = self.preview_window.as_mut() {
+                window.pane = pane;
+                let old = std::mem::replace(&mut window.path, path);
+                if old != window.path {
+                    if let Ok(editor) = self.preview_editor_mut(id) {
+                        editor.release_preview(&old);
+                    }
+                }
             }
         }
-        false
+        self.focus_pane(self.docks.files);
+        true
     }
 }
 
@@ -505,108 +331,5 @@ mod tests {
         follow.changed(Some("d.png".into()), later(910));
         follow.changed(None, later(930));
         assert_eq!(follow.ready(later(1200), false), None);
-    }
-
-    #[test]
-    fn changed_selection_discards_a_slow_read_before_writing_the_header() {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let mut follow = Follow {
-            selected: Some("old.png".into()),
-            cancel: Some(cancel.clone()),
-            ..Default::default()
-        };
-        let request = Request {
-            path: "old.png".into(),
-            mime: "image/png",
-            read: Arc::new(|_| Ok(vec![1])),
-            buffer: None,
-            cancel: Some(cancel),
-        };
-        follow.changed(Some("new.png".into()), Instant::now());
-        let mut bytes = Vec::new();
-        request.write(&mut bytes).unwrap();
-        assert!(bytes.is_empty());
-    }
-
-    #[test]
-    fn cancelled_snapshots_and_queued_reads_never_start_a_frame() {
-        for buffer in [Some("<p>old draft</p>".into()), None] {
-            let request = Request {
-                path: "old.html".into(),
-                mime: "text/html",
-                read: Arc::new(|_| panic!("cancelled job read the file")),
-                buffer,
-                cancel: Some(Arc::new(AtomicBool::new(true))),
-            };
-            let mut bytes = Vec::new();
-            request.write(&mut bytes).unwrap();
-            assert!(bytes.is_empty());
-        }
-    }
-
-    #[test]
-    fn cancelled_inflight_read_suppresses_stale_errors() {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let request = Request {
-            path: "old.pdf".into(),
-            mime: "application/pdf",
-            cancel: Some(cancel.clone()),
-            read: Arc::new(move |_| {
-                cancel.store(true, Ordering::Release);
-                Err(io::ErrorKind::NotFound.into())
-            }),
-            buffer: None,
-        };
-        let mut bytes = Vec::new();
-        request.write(&mut bytes).unwrap();
-        assert!(bytes.is_empty());
-    }
-
-    #[test]
-    fn snapshot_precedes_read_and_does_not_disclose_path() {
-        let path = PathBuf::from("/host/private/file\n1.HTM");
-        let read: ReadFile = Arc::new(|_| panic!("unexpected read"));
-        let text = "你好\n<h1>Draft</h1>";
-        let mut bytes = Vec::new();
-        Request {
-            mime: media(&path).unwrap(),
-            path,
-            read,
-            buffer: Some(text.into()),
-            cancel: None,
-        }
-        .write(&mut bytes)
-        .unwrap();
-        let mut parts = bytes.splitn(2, |b| *b == b'\n');
-        let header: serde_json::Value = serde_json::from_slice(parts.next().unwrap()).unwrap();
-        assert_eq!(
-            header,
-            serde_json::json!({"name":"file\n1.HTM","mime":"text/html","size":text.len()})
-        );
-        assert_eq!(parts.next().unwrap(), text.as_bytes());
-    }
-
-    #[test]
-    fn bounded_read_rejects_oversize_before_transmission() {
-        let path = PathBuf::from("photo.JPEG");
-        let read: ReadFile = Arc::new(|limit| {
-            assert_eq!(limit, FILE_LIMIT);
-            Ok(vec![0; limit as usize + 1])
-        });
-        let mut bytes = Vec::new();
-        let request = Request {
-            mime: media(&path).unwrap(),
-            path,
-            read,
-            buffer: None,
-            cancel: None,
-        };
-        assert_eq!(
-            request.write(&mut bytes).unwrap_err().kind(),
-            io::ErrorKind::FileTooLarge
-        );
-        assert!(bytes.is_empty());
-        assert_eq!(media(Path::new("sheet.PDF")).unwrap(), "application/pdf");
-        assert!(media(Path::new("archive.zip")).is_err());
     }
 }

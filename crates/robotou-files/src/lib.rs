@@ -2386,7 +2386,7 @@ impl Pane for FilesPane {
                         ("P", "preview in web view", "files.preview_web"),
                     ]);
                 }
-                entries.push(("", "Preview in separate window", "file.preview_window"));
+                entries.push(("", "Preview in editor", "file.preview_window"));
             }
             if !root {
                 entries.push(("a", "Add to Agent draft", "agent.add_files"));

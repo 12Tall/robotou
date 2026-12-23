@@ -1,6 +1,7 @@
-//! Private Markdown notes. Only record IDs are handed to the Linux editor.
+//! Private Markdown notes. Only record IDs are handed to the desktop editor.
 //! Never serialize note titles or bodies into workspace or terminal history.
 mod browse;
+mod organize;
 use crate::personal::{self, Key};
 use anyhow::{ensure, Context, Result};
 use ratatui::{
@@ -41,7 +42,17 @@ pub fn register(registry: &mut Registry) {
 
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS memos(
     id INTEGER PRIMARY KEY AUTOINCREMENT,revision INTEGER NOT NULL DEFAULT 1,
-    title TEXT NOT NULL,body TEXT NOT NULL,updated INTEGER NOT NULL DEFAULT (unixepoch()))";
+    title TEXT NOT NULL,body TEXT NOT NULL,updated INTEGER NOT NULL DEFAULT (unixepoch()));
+    CREATE TABLE IF NOT EXISTS folders(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL UNIQUE);
+    CREATE TABLE IF NOT EXISTS memo_folders(memo INTEGER PRIMARY KEY,folder INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS memo_tags(memo INTEGER NOT NULL,tag TEXT NOT NULL,PRIMARY KEY(memo,tag));
+    CREATE TRIGGER IF NOT EXISTS memo_cleanup AFTER DELETE ON memos BEGIN
+        DELETE FROM memo_folders WHERE memo=old.id;
+        DELETE FROM memo_tags WHERE memo=old.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS folder_cleanup AFTER DELETE ON folders BEGIN
+        DELETE FROM memo_folders WHERE folder=old.id;
+    END;";
 
 pub(crate) fn validate(title: &str, body: &str) -> Result<()> {
     ensure!(
@@ -111,6 +122,7 @@ enum Mode {
     Find(Input),
     Delete(Key),
     Source(Option<Key>, Input),
+    Organize(organize::Panel),
 }
 struct Notebook {
     root: Option<PathBuf>,
@@ -126,11 +138,16 @@ struct Notebook {
     offset: usize,
     max_offset: usize,
     filter: String,
+    folder: Option<i64>,
+    tag: String,
+    tags: std::collections::HashMap<i64, String>,
+    original: String,
+    discard: bool,
+    raw: bool,
     note: String,
     check: Instant,
     version: i64,
     hits: Vec<(Rect, K)>,
-    #[cfg(target_os = "linux")]
     editor: Option<(std::process::Child, Option<Key>)>,
 }
 
@@ -150,11 +167,16 @@ impl Notebook {
             offset: 0,
             max_offset: 0,
             filter: String::new(),
+            folder: None,
+            tag: String::new(),
+            tags: Default::default(),
+            original: String::new(),
+            discard: false,
+            raw: false,
             note: String::new(),
             check: Instant::now(),
             version: -1,
             hits: vec![],
-            #[cfg(target_os = "linux")]
             editor: None,
         };
         p.refresh();
@@ -172,10 +194,26 @@ impl Notebook {
         }
         let db = self.db()?;
         let version = db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
-        let rows=db.prepare("SELECT id, revision,title, strftime('%Y-%m-%d %H:%M',updated,'unixepoch','localtime') FROM memos
-          WHERE ?1='' OR instr(lower(title),lower(?1)) OR instr(lower(body),lower(?1)) ORDER BY updated DESC,id DESC")?
-          .query_map([&self.filter],|r|Ok((Key(r.get(0)?,r.get(1)?),r.get(2)?,r.get(3)?)))?
-          .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut stmt=db.prepare(
+          "SELECT m.id, m.revision,m.title,strftime('%Y-%m-%d %H:%M',m.updated,'unixepoch','localtime'),
+             trim(coalesce(f.name,'') || ' ' || coalesce(group_concat('#'||t.tag,' '),''))
+           FROM memos m LEFT JOIN memo_folders mf ON mf.memo=m.id
+           LEFT JOIN folders f ON f.id=mf.folder LEFT JOIN memo_tags t ON t.memo=m.id
+           WHERE (?1='' OR instr(lower(m.title),lower(?1)) OR instr(lower(m.body),lower(?1)))
+           AND (?2 IS NULL OR mf.folder=?2)
+           AND (?3='' OR m.id IN (SELECT memo FROM memo_tags WHERE tag=?3))
+           GROUP BY m.id ORDER BY m.updated DESC,m.id DESC")?;
+        let mut rows = Vec::new();
+        let mut tags = std::collections::HashMap::new();
+        let mut result = stmt.query(params![self.filter, self.folder, self.tag])?;
+        while let Some(r) = result.next()? {
+            let key = Key(r.get(0)?, r.get(1)?);
+            rows.push((key, r.get(2)?, r.get(3)?));
+            tags.insert(key.0, r.get(4)?);
+        }
+        drop(result);
+        drop(stmt);
+        self.tags = tags;
         self.version = version;
         self.rows = rows;
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
@@ -193,7 +231,6 @@ impl Notebook {
     }
     fn open(&mut self, key: Option<Key>) -> Result<()> {
         self.db()?;
-        #[cfg(target_os = "linux")]
         if robotou_core::graphics::cell_size().is_some() {
             if self.editor.is_some() {
                 anyhow::bail!("{}", tr("Finish editing the open memo first."));
@@ -210,7 +247,7 @@ impl Notebook {
         self.source(key)
     }
     fn source(&mut self, key: Option<Key>) -> Result<()> {
-        let left = if let Some(Key(id, rev)) = key {
+        let left: String = if let Some(Key(id, rev)) = key {
             self.db()?.query_row(
                 "SELECT title||char(10)||body FROM memos WHERE id=? AND revision=?",
                 [id, rev],
@@ -219,6 +256,9 @@ impl Notebook {
         } else {
             String::new()
         };
+        self.original = left.clone();
+        self.discard = false;
+        self.raw = true;
         self.mode = Mode::Source(
             key,
             Input {
@@ -228,16 +268,22 @@ impl Notebook {
         );
         Ok(())
     }
-    #[cfg(target_os = "linux")]
     fn window(&self, key: Option<Key>) -> Result<std::process::Child> {
-        use std::{
-            io::Write,
-            process::{Command, Stdio},
-        };
+        use std::{io::Write, process::Stdio};
         let config = serde_json::json!({"file":self.root.as_ref().unwrap().join("local.sqlite3"),
             "key":key.map(|Key(id,rev)|[id,rev]),"zh":robotou_core::i18n::current().code()=="zh-CN"});
-        let mut child = Command::new("/usr/bin/python3")
-            .args(["-I", "-c", include_str!("memo/window.py")])
+        let mut process = crate::preview::python_process("ROBOTOU_MEMO_PYTHON");
+        let mut child = process
+            .args([
+                "-c",
+                concat!(
+                    include_str!("memo/window.py"),
+                    "\n",
+                    include_str!("memo/portable.py"),
+                    "\n",
+                    include_str!("memo/gtk.py")
+                ),
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -251,6 +297,18 @@ impl Notebook {
         Ok(child)
     }
     fn act(&mut self, k: K) -> Result<()> {
+        if matches!(self.mode, Mode::Organize(_)) {
+            return self.organize(k);
+        }
+        if self.discard {
+            if k == K::Char('y') {
+                self.mode = Mode::Browse;
+                self.refresh();
+            }
+            self.discard = false;
+            self.note.clear();
+            return Ok(());
+        }
         match &mut self.mode {
             Mode::Browse => match k {
                 K::Char('n') => self.open(None)?,
@@ -265,6 +323,7 @@ impl Notebook {
                         right: String::new(),
                     })
                 }
+                K::F(3) | K::F(4) => self.start_organize(k == K::F(3))?,
                 K::F(5) => self.refresh(),
                 K::Char(' ') if self.preview.is_some() => self.expanded = !self.expanded,
                 K::Esc if self.expanded => self.expanded = false,
@@ -281,6 +340,8 @@ impl Notebook {
                 }
                 K::Esc => {
                     self.filter.clear();
+                    self.folder = None;
+                    self.tag.clear();
                     self.refresh()
                 }
                 _ => (),
@@ -308,16 +369,26 @@ impl Notebook {
                 K::Esc | K::Char('n') => self.mode = Mode::Browse,
                 _ => (),
             },
+            Mode::Organize(_) => unreachable!(),
             Mode::Source(key, input) => match k {
+                K::F(9) => self.raw = !self.raw,
                 K::F(10) => {
                     let key = *key;
                     let draft = input.text();
                     let (title, body) = draft.split_once('\n').unwrap_or((&draft, ""));
                     save(self.db()?, key, title, body)?;
+                    if key.is_none() {
+                        self.folder = None;
+                        self.tag.clear();
+                    }
                     self.mode = Mode::Browse;
                     self.filter.clear();
                     self.selected = 0;
                     self.refresh()
+                }
+                K::Esc if self.original != input.text() => {
+                    self.discard = true;
+                    self.note = t!("Discard unsaved changes? y discard · Esc keep editing");
                 }
                 K::Esc => {
                     self.mode = Mode::Browse;
@@ -351,8 +422,19 @@ impl Pane for Notebook {
     fn title(&self) -> String {
         t!("Memos")
     }
+    fn unsaved_files(&self) -> Vec<String> {
+        if matches!(&self.mode,Mode::Source(_,i) if i.text()!=self.original) {
+            vec![t!("Memos")]
+        } else {
+            Vec::new()
+        }
+    }
     fn wants_esc(&self) -> bool {
-        !matches!(self.mode, Mode::Browse) || self.expanded || !self.filter.is_empty()
+        !matches!(self.mode, Mode::Browse)
+            || self.expanded
+            || !self.filter.is_empty()
+            || self.folder.is_some()
+            || !self.tag.is_empty()
     }
     fn menu(&self) -> Vec<robotou_core::MenuItem> {
         if self.preview.is_none() || !matches!(self.mode, Mode::Browse) {
@@ -375,6 +457,8 @@ impl Pane for Notebook {
         let keys: &[(&str, &str)] = match self.mode {
             Mode::Browse => &[
                 ("n", "new"),
+                ("F3", "Folder and tags"),
+                ("F4", "Folders and tags"),
                 ("Enter", "Edit memo"),
                 ("Space", "Toggle memo preview"),
                 ("a", "Agent draft"),
@@ -384,6 +468,7 @@ impl Pane for Notebook {
                 ("Delete", "Delete"),
             ],
             Mode::Delete(_) => &[("y", "Delete"), ("Esc", "cancel")],
+            Mode::Organize(_) => &[("Enter", "apply"), ("Esc", "cancel")],
             Mode::Source(..) => &[("Ctrl+S", "Save"), ("Esc", "cancel")],
             Mode::Find(_) => &[("Enter", "apply"), ("Esc", "cancel")],
         };
@@ -392,10 +477,21 @@ impl Pane for Notebook {
             .collect()
     }
     fn handle_key(&mut self, k: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if k.kind == KeyEventKind::Repeat && matches!(k.code, K::Esc | K::Enter | K::F(_)) {
+            return Handled::Yes;
+        }
         if k.kind == KeyEventKind::Release {
             return Handled::No;
         }
-        if robotou_core::suggest::save_key(&k) && matches!(self.mode, Mode::Source(..)) {
+        if k.code == K::Char('m')
+            && k.modifiers == M::CONTROL
+            && matches!(self.mode, Mode::Source(..))
+        {
+            return self.press(K::F(9));
+        }
+        if robotou_core::suggest::save_key(&k)
+            && matches!(self.mode, Mode::Source(..) | Mode::Organize(_))
+        {
             return self.press(K::F(10));
         }
         if k.modifiers == M::CONTROL && k.code == K::Char('f') && matches!(self.mode, Mode::Browse)
@@ -415,7 +511,7 @@ impl Pane for Notebook {
                     | K::PageUp
                     | K::PageDown
                     | K::Delete
-                    | K::F(2 | 5)
+                    | K::F(2..=5)
                     | K::Esc
             )
         {
@@ -441,6 +537,7 @@ impl Pane for Notebook {
     }
     fn popup_paste(&mut self, s: &str, _: &mut Ctx) -> Handled {
         match &mut self.mode {
+            Mode::Organize(panel) => panel.paste(s),
             Mode::Source(_, i) => i.left.push_str(s),
             Mode::Find(i) => i.left.extend(s.chars().filter(|c| !c.is_control())),
             _ => return Handled::No,
@@ -481,11 +578,23 @@ impl Pane for Notebook {
             return false;
         }
         self.check = Instant::now() + Duration::from_millis(500);
-        #[cfg(target_os = "linux")]
         if let Some((child, key)) = &mut self.editor {
             if let Ok(Some(status)) = child.try_wait() {
                 let key = *key;
                 self.editor = None;
+                if key.is_none()
+                    && status.success()
+                    && self.db.as_ref().is_some_and(|db| {
+                        db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+                            .ok()
+                            != Some(self.version)
+                    })
+                {
+                    self.folder = None;
+                    self.tag.clear();
+                    self.filter.clear();
+                    self.selected = 0;
+                }
                 self.refresh();
                 if !status.success() {
                     self.note = match self.source(key) {
@@ -521,10 +630,23 @@ impl Pane for Notebook {
             ),
             accent,
         )];
-        let actions: &[(K, &str)] = match &self.mode {
+        let actions: &[(K, &str)] = match &mut self.mode {
             Mode::Browse => return self.browse(area, buf),
+            Mode::Organize(p) => return p.draw(area, buf, &mut self.hits, &self.note),
             Mode::Delete(_) => &[(K::Char('y'), "Delete"), (K::Esc, "Cancel")],
-            Mode::Source(..) => &[(K::F(10), "Save"), (K::Esc, "Cancel")],
+            Mode::Source(..) if self.discard => &[(K::Char('y'), "Discard"), (K::Esc, "Cancel")],
+            Mode::Source(..) => &[
+                (K::F(10), "Save"),
+                (K::Esc, "Cancel"),
+                (
+                    K::F(9),
+                    if self.raw {
+                        "Preview"
+                    } else {
+                        "Markdown source"
+                    },
+                ),
+            ],
             Mode::Find(_) => &[(K::Enter, "Find"), (K::Esc, "Cancel")],
         };
         self.hits.clear();
@@ -554,13 +676,18 @@ impl Pane for Notebook {
                     accent,
                 ));
                 let width = area.width.max(1) as usize;
-                let head = robotou_agent::markdown::plain(&i.left, width, Span::raw("")).len();
-                let skip = head.saturating_sub(usize::from(area.height.saturating_sub(5)));
-                lines.extend(
-                    robotou_agent::markdown::plain(&i.shown(), width, Span::raw(""))
-                        .into_iter()
-                        .skip(skip),
-                );
+                let render = if self.raw {
+                    robotou_agent::markdown::plain
+                } else {
+                    robotou_agent::markdown::render
+                };
+                let rows = render(&i.shown(), width, Span::raw(""));
+                let head = rows
+                    .iter()
+                    .position(|r| r.to_string().contains('▏'))
+                    .unwrap_or(0);
+                let skip = (head + 1).saturating_sub(usize::from(area.height.saturating_sub(4)));
+                lines.extend(rows.into_iter().skip(skip));
             }
             Mode::Delete(_) => {
                 let title = self
@@ -571,7 +698,7 @@ impl Pane for Notebook {
                 lines.push(Line::raw(t!("Delete memo “{title}”?", title)));
             }
             Mode::Find(i) => lines.push(Line::raw(format!("{}   {}", tr("Find"), i.shown()))),
-            Mode::Browse => unreachable!(),
+            Mode::Browse | Mode::Organize(_) => unreachable!(),
         }
         Paragraph::new(lines).render(area, buf);
     }
@@ -655,7 +782,11 @@ mod tests {
         assert_eq!(p.preview.as_ref().unwrap().1, "updated");
         draw(&mut p, 100);
         p.handle_mouse(
-            mouse(3, 4, MouseEventKind::Down(MouseButton::Left)),
+            mouse(
+                3,
+                p.layout.list.y + 1,
+                MouseEventKind::Down(MouseButton::Left),
+            ),
             &mut ctx,
         );
         assert_eq!(p.preview.as_ref().unwrap().1, "second row");
@@ -668,6 +799,35 @@ mod tests {
         p.press(K::Esc);
         assert!(!p.wants_esc());
         assert_eq!(p.selected, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn folder_management_filters_and_keeps_contents() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut b = Notebook::new(Some(tmp.path().into()));
+        let mut c = Ctx::new();
+        save(b.db()?, None, "Title", "Body")?;
+        b.refresh();
+        b.press(K::F(3));
+        b.popup_paste("Company", &mut c);
+        b.press(K::Tab);
+        b.popup_paste("#test, Company, test", &mut c);
+        b.press(K::F(10));
+        assert_eq!(b.rows.len(), 1);
+        assert!(b.tags[&1].contains("#test"));
+        b.press(K::F(4));
+        b.press(K::Down);
+        b.press(K::Enter);
+        assert!(b.folder.is_some());
+        b.press(K::F(4));
+        b.press(K::Down);
+        b.press(K::Delete);
+        b.press(K::Char('y'));
+        b.press(K::Esc);
+        assert!(b.folder.is_none());
+        assert_eq!(b.rows.len(), 1);
+        assert_eq!(b.preview.unwrap().1, "Body");
         Ok(())
     }
 

@@ -53,6 +53,19 @@ pub fn regions(area: Rect, hint_row: bool) -> Regions {
 
 pub(crate) fn workspace_regions(screen: Rect, app: &App) -> Regions {
     let mut r = regions(screen, app.hint_row());
+    if screen.height >= 12 && robotou_core::graphics::cell_size().is_some() {
+        let count = crate::addons::descriptors()
+            .iter()
+            .filter(|d| show_launcher(d.id.as_str(), crate::addons::is_enabled(d.id.as_str())))
+            .map(|d| d.launchers.len())
+            .sum::<usize>()
+            + 1;
+        if separate_launchers(screen.width, count) {
+            r.tabs.height += 1;
+            r.body.y += 1;
+            r.body.height = r.body.height.saturating_sub(1);
+        }
+    }
     if app.desk.has_bar(screen) {
         r.body.y += 1;
         r.body.height = r.body.height.saturating_sub(1);
@@ -236,7 +249,7 @@ pub(crate) fn render_window(frame: &mut Frame, app: &mut App, title: Option<&mut
     app.settle_modal();
     robotou_core::scrollbar::set_enabled(app.scrollbars);
     let r = workspace_regions(area, app);
-    app.desk.render(frame);
+    app.desk.render(frame, r.tabs.bottom());
     // The focused pane of the main area is the one its stack shows.
     {
         let tab = app.ws.active_tab_mut();
@@ -295,32 +308,28 @@ pub(crate) fn render_window(frame: &mut Frame, app: &mut App, title: Option<&mut
         }
     }
 
-    // This belongs to the welcome view rather than the editor pane so modal overlays never leave
-    // pieces of the mascot visible around their edges.
+    // The welcome page belongs to every visible empty editor, independently
+    // of focus. Avoid leaving fragments around a modal or command palette.
     if app.modal.is_none() && matches!(app.mode, Mode::Normal) {
-        let empty_editor = app
-            .panes
-            .get(&focused)
-            .is_some_and(|pane| pane.shows_welcome());
-        if empty_editor {
-            if let Some((_, rect)) = rects.iter().find(|(id, _)| *id == focused) {
-                let inner = chrome(*rect, r.body).inner;
-                if inner.width >= 43
-                    && inner.height >= robotou_core::branding::CARROT_ART.len() as u16
-                {
-                    let art = Rect::new(
-                        inner.x + 32,
-                        inner.y,
-                        9,
-                        robotou_core::branding::CARROT_ART.len() as u16,
-                    );
-                    frame
-                        .render_widget(Paragraph::new(robotou_core::branding::carrot_lines()), art);
-                }
+        for (id, rect) in &rects {
+            if !app.panes.get(id).is_some_and(|p| p.shows_welcome()) {
+                continue;
             }
+            let area = chrome(*rect, r.body).inner;
+            let height = robotou_core::branding::CARROT_ART.len() as u16;
+            let (x, y) = if area.width >= 29 && area.height >= height {
+                (area.x + 32.min(area.width - 9), area.y)
+            } else if area.width >= 9 && area.height >= height + 16 {
+                (area.x, area.bottom() - height)
+            } else {
+                continue;
+            };
+            frame.render_widget(
+                Paragraph::new(robotou_core::branding::carrot_lines()),
+                Rect::new(x, y, 9, height),
+            );
         }
     }
-
     let mut words = Vec::new();
     for (rect, hit) in render_tab_bar(frame, r.tabs, app, title) {
         if let Hit::Menu(index) = hit {
@@ -528,7 +537,9 @@ fn draw_pane(
             .bg(Color::Cyan)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::Gray)
+        Style::default()
+            .fg(Color::Gray)
+            .add_modifier(Modifier::BOLD)
     };
     let has_corner = parts.border.is_some();
     let buf = frame.buffer_mut();
@@ -540,7 +551,9 @@ fn draw_pane(
             used = label.width() as u16;
             spans.push(Span::styled(label, title_style));
         } else {
-            let other = Style::default().fg(Color::Gray);
+            let other = Style::default()
+                .fg(Color::Gray)
+                .add_modifier(Modifier::BOLD);
             let room = usize::from(parts.header.width.saturating_sub(u16::from(has_corner)));
             // A title too long for the row is cut, so that its `×` is there.
             let most = room.saturating_sub(2 + 5).max(1);
@@ -690,6 +703,14 @@ fn launcher_count(
     }
 }
 
+fn show_launcher(id: &str, enabled: bool) -> bool {
+    enabled || !matches!(id, "todo" | "calendar" | "memo" | "contacts")
+}
+
+fn separate_launchers(width: u16, count: usize) -> bool {
+    count >= 7 || (count >= 5 && usize::from(width) < 48 + count * 16)
+}
+
 /// Draws the tab bar and returns the rectangle of every tab label and dock toggle.
 fn render_tab_bar(
     frame: &mut Frame,
@@ -734,7 +755,7 @@ fn render_tab_bar(
             let enabled = crate::addons::is_enabled(descriptor.id.as_str());
             // Optional planners are discoverable through the menu, slash commands
             // and Settings without using space on the title bar until opted in.
-            if !enabled && matches!(descriptor.id.as_str(), "todo" | "calendar" | "memo") {
+            if !show_launcher(descriptor.id.as_str(), enabled) {
                 continue;
             }
             let open = app.addon_launcher_open(descriptor.id.as_str(), launcher.id.as_str());
@@ -779,6 +800,47 @@ fn render_tab_bar(
                         .unwrap_or(Launcher::ALL.len())
             })
     });
+    let mut hits = Vec::new();
+    let split = area.height > 1;
+    if split {
+        let mut row = Vec::new();
+        let mut x = full.x;
+        let compact = tabs[first_launcher..]
+            .iter()
+            .map(|t| t.0.width() + 1)
+            .sum::<usize>()
+            > full.width as usize;
+        for (text, style, hit) in tabs.drain(first_launcher..) {
+            let text = if compact {
+                text.split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            } else {
+                text
+            };
+            // Keep access to the full menu when even the icon row overflows.
+            if x as usize + text.width() + usize::from(compact) > full.right() as usize {
+                if x < full.right() {
+                    push_label(
+                        &mut row,
+                        &mut hits,
+                        x,
+                        full.y + 1,
+                        "…".into(),
+                        style,
+                        Some(Hit::MainMenu),
+                    );
+                }
+                break;
+            }
+            x = push_label(&mut row, &mut hits, x, full.y + 1, text, style, hit);
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(row)).style(Style::default().bg(Color::Rgb(25, 35, 50))),
+            Rect::new(full.x, full.y + 1, full.width, 1),
+        );
+    }
     // The tab strip only when there is more than the code tab to choose from.
     let visible = app.ws.visible_indices();
     if visible.len() > 1 {
@@ -923,7 +985,6 @@ fn render_tab_bar(
     let mut pad = (area.width as usize).saturating_sub(used);
 
     let mut spans = Vec::new();
-    let mut hits = Vec::new();
     let mut x = area.x;
     let mut title = title;
     let mut tabs = tabs.into_iter();
@@ -941,12 +1002,35 @@ fn render_tab_bar(
     for (text, style, hit) in tabs {
         x = push_label(&mut spans, &mut hits, x, area.y, text, style, hit);
     }
-    spans.push(Span::raw(" ".repeat(pad)));
+    if (title.is_some() || robotou_core::graphics::cell_size().is_some())
+        && !split
+        && x > area.x
+        && matches!(
+            hits.last(),
+            Some((
+                _,
+                Hit::Launcher(_) | Hit::AddonLauncher { .. } | Hit::Tab(_)
+            ))
+        )
+    {
+        if let Some(gap) = spans.last_mut() {
+            *gap = Span::styled("│", Style::default().fg(Color::Rgb(101, 129, 152)));
+        }
+        if let Some((rect, _)) = hits.last_mut() {
+            rect.width = rect.width.saturating_sub(1);
+        }
+    }
+    if pad > 0 {
+        spans.push(Span::raw(" ".repeat(pad)));
+    }
     x = x.saturating_add(pad as u16);
     for (text, style, hit) in docks {
         x = push_label(&mut spans, &mut hits, x, area.y, text, style, hit);
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), full);
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)),
+        Rect { height: 1, ..full },
+    );
     if let Some(title) = title {
         let name = Rect::new(
             title.drag.start + 1,
@@ -955,9 +1039,11 @@ fn render_tab_bar(
             1,
         );
         frame.render_widget(
-            Paragraph::new(title.name)
-                .centered()
-                .style(Style::default().fg(Color::Rgb(164, 186, 209))),
+            Paragraph::new(title.name).centered().style(
+                Style::default()
+                    .fg(Color::Rgb(195, 215, 233))
+                    .add_modifier(Modifier::BOLD),
+            ),
             name,
         );
     }

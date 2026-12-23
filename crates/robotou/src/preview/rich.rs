@@ -15,7 +15,7 @@ use robotou_core::{t, Ctx, Handled, Pane, PaneKind};
 use super::{hosts::ReadFile, FILE_LIMIT};
 
 const MAX_PIXELS: usize = 16_000_000;
-const MAX_HEADER: u64 = 8192;
+const MAX_HEADER: u64 = 256 * 1024;
 const SMALL_PAGE: usize = 4 * 1024 * 1024;
 const RESIZE_DELAY: Duration = Duration::from_millis(150);
 const WARM_TAB: Duration = Duration::from_secs(15);
@@ -51,7 +51,18 @@ impl Kind {
     }
 }
 
+#[derive(serde::Deserialize, Clone)]
+struct Link {
+    href: String,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    anchor: Option<u32>,
+}
 struct Picture {
+    anchors: std::collections::HashMap<String, u32>,
+    links: Vec<Link>,
     width: u32,
     height: u32,
     pages: usize,
@@ -119,6 +130,8 @@ pub(super) struct RichPane {
     rendered_request: Option<RenderRequest>,
     resize: Option<(RenderRequest, Instant)>,
     buttons: Vec<Button>,
+    selected_link: Option<usize>,
+    fragment: Option<String>,
     page_count: usize,
     error: Option<String>,
     page: usize,
@@ -150,6 +163,8 @@ impl RichPane {
             rendered_request: None,
             resize: None,
             buttons: Vec::new(),
+            selected_link: None,
+            fragment: None,
             page_count: 0,
             error: None,
             page: 1,
@@ -173,6 +188,8 @@ impl RichPane {
             rendered_request: None,
             resize: None,
             buttons: Vec::new(),
+            selected_link: None,
+            fragment: None,
             page_count: 0,
             error: None,
             page: 1,
@@ -393,6 +410,22 @@ impl RichPane {
         }
     }
 
+    fn follow(&mut self, index: usize, ctx: &mut Ctx) {
+        let Some(path) = self.path.as_ref() else {
+            return;
+        };
+        let Some(link) = self.picture.as_ref().and_then(|p| p.links.get(index)) else {
+            return;
+        };
+        if let Some(y) = link.anchor {
+            self.scroll = y.min(self.max_scroll());
+        } else if !link.href.starts_with('#') {
+            ctx.run(
+                "file.follow_preview_link",
+                vec![path.to_string_lossy().into_owned(), link.href.clone()],
+            );
+        }
+    }
     fn turn(&mut self, delta: isize) {
         let pages = self.picture.as_ref().map_or(0, |picture| picture.pages);
         if self.kind != Kind::Pdf || pages == 0 {
@@ -543,6 +576,25 @@ impl Pane for RichPane {
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
         let line = robotou_core::graphics::cell_size().map_or(24, |(_, height)| u32::from(height));
         match key.code {
+            KeyCode::Tab | KeyCode::BackTab if self.path.is_some() => {
+                let Some(p) = &self.picture else {
+                    return Handled::No;
+                };
+                if p.links.is_empty() {
+                    return Handled::No;
+                }
+                let n = p.links.len();
+                let at = if key.code == KeyCode::BackTab {
+                    (self.selected_link.unwrap_or(0) + n - 1) % n
+                } else {
+                    self.selected_link.map_or(0, |i| (i + 1) % n)
+                };
+                self.selected_link = Some(at);
+                self.scroll = p.links[at].y.saturating_sub(line).min(self.max_scroll());
+            }
+            KeyCode::Enter if self.selected_link.is_some() => {
+                self.follow(self.selected_link.unwrap(), ctx)
+            }
             KeyCode::Char('e') if key.modifiers.is_empty() && self.kind != Kind::Pdf => {
                 let Some(path) = &self.path else {
                     return Handled::No;
@@ -585,6 +637,22 @@ impl Pane for RichPane {
                     .map(|b| b.key)
                 {
                     return self.handle_key(key.into(), ctx);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) if self.path.is_some() => {
+                if let (Some(pic), Some((cw, ch))) =
+                    (&self.picture, robotou_core::graphics::cell_size())
+                {
+                    let x = u32::from(event.column) * u32::from(cw);
+                    let y = u32::from(event.row.saturating_sub(1)) * u32::from(ch) + self.scroll;
+                    if let Some(i) = pic.links.iter().position(|l| {
+                        x < l.x.saturating_add(l.w)
+                            && x + u32::from(cw) > l.x
+                            && y < l.y.saturating_add(l.h)
+                            && y + u32::from(ch) > l.y
+                    }) {
+                        self.follow(i, ctx);
+                    }
                 }
             }
             MouseEventKind::ScrollUp => self.scroll_by(-i64::from(line * 3)),
@@ -648,7 +716,15 @@ impl Pane for RichPane {
             .map(|snapshot| (snapshot.request, snapshot.rx.try_recv()));
         match rendered {
             Some((request, Ok(Ok(picture)))) => {
+                self.selected_link = None;
                 self.page_count = picture.pages;
+                if let Some(top) = self
+                    .fragment
+                    .take()
+                    .and_then(|id| picture.anchors.get(&id).copied())
+                {
+                    self.scroll = top;
+                }
                 self.picture = Some(picture);
                 self.rendered_request = Some(request);
                 self.snapshot = None;
@@ -677,6 +753,9 @@ impl Pane for RichPane {
             ("F5".into(), t!("Render again")),
         ];
         if self.path.is_some() && self.kind != Kind::Pdf {
+            if self.picture.as_ref().is_some_and(|p| !p.links.is_empty()) {
+                hints.insert(0, ("Tab / Enter".into(), t!("Select / open link")));
+            }
             hints.insert(0, ("e".into(), t!("Edit source")));
         }
         if self.kind == Kind::Pdf {
@@ -686,6 +765,18 @@ impl Pane for RichPane {
     }
 
     fn status(&self) -> Option<String> {
+        if let Some(l) = self
+            .selected_link
+            .and_then(|i| self.picture.as_ref()?.links.get(i))
+        {
+            return Some(
+                l.href
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(150)
+                    .collect(),
+            );
+        }
         if self.kind == Kind::Pdf {
             let pages = self.page_count;
             Some(format!(
@@ -718,23 +809,8 @@ impl Pane for RichPane {
 }
 
 fn python() -> Command {
-    #[cfg(target_os = "linux")]
-    let command = "/usr/bin/python3";
-    #[cfg(windows)]
-    let command = "python.exe";
-    #[cfg(not(any(target_os = "linux", windows)))]
-    let command = "python3";
-    let command = std::env::var_os("ROBOTOU_PREVIEW_PYTHON")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| command.into());
-    let mut child = Command::new(command);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        child.creation_flags(0x08000000);
-    }
-    child.args(["-I", "-u", "-c", include_str!("rich.py")]);
+    let mut child = super::python_process("ROBOTOU_PREVIEW_PYTHON");
+    child.args(["-u", "-c", include_str!("rich.py")]);
     child
 }
 
@@ -817,6 +893,8 @@ fn rasterize(
                         image::imageops::FilterType::Triangle,
                     );
                     return Ok(Picture {
+                        anchors: Default::default(),
+                        links: Vec::new(),
                         width: request.0,
                         height: height as u32,
                         rgba: Arc::new(resized.into_raw()),
@@ -867,6 +945,8 @@ fn read_picture(input: impl Read) -> Result<Picture, String> {
         return Err(invalid());
     }
     Ok(Picture {
+        anchors: serde_json::from_value(header["anchors"].clone()).unwrap_or_default(),
+        links: serde_json::from_value(header["links"].clone()).unwrap_or_default(),
         width,
         height,
         pages,
@@ -881,7 +961,7 @@ impl crate::app::App {
                 || robotou_core::links::preview_image_mime(path).is_some())
     }
 
-    fn focus_preview_editor(&mut self) -> Result<(), String> {
+    pub(super) fn focus_preview_editor(&mut self, path: &Path) -> Result<(), String> {
         if !self.allow_leave_focused() {
             return Err(t!("Not available now"));
         }
@@ -889,10 +969,36 @@ impl crate::app::App {
             return Err(t!("no code tab to open the file in"));
         }
         self.after_tab_change();
-        if let Some(target) = self.editor_target() {
+        let owner = self
+            .ws
+            .active_tab()
+            .layout
+            .pane_ids()
+            .into_iter()
+            .find(|id| {
+                self.panes.get(id).is_some_and(|pane| {
+                    pane.kind() == robotou_core::PaneKind::Editor
+                        && pane.open_file_paths().iter().any(|p| p == path)
+                })
+            });
+        if let Some(target) = owner.or_else(|| self.editor_target()) {
             self.focus_pane(target);
+        } else {
+            self.show_in_editor("editor.next_tab", vec![]);
         }
-        Ok(())
+        self.preview_editor_mut(self.focused_id()).map(|_| ())
+    }
+
+    pub(crate) fn preview_editor_mut(
+        &mut self,
+        id: robotou_core::PaneId,
+    ) -> Result<&mut robotou_editor::EditorPane, String> {
+        self.panes
+            .get_mut(&id)
+            .and_then(|p| {
+                (p.as_mut() as &mut dyn std::any::Any).downcast_mut::<robotou_editor::EditorPane>()
+            })
+            .ok_or_else(|| t!("Not available now"))
     }
 
     pub(crate) fn preview_rich_command(&mut self, args: &[String]) -> Result<(), String> {
@@ -901,9 +1007,17 @@ impl crate::app::App {
     }
 
     pub(crate) fn preview_document(&mut self, path: PathBuf) -> Result<(), String> {
+        self.preview_document_at(path, None)
+    }
+
+    pub(super) fn preview_document_at(
+        &mut self,
+        path: PathBuf,
+        fragment: Option<String>,
+    ) -> Result<(), String> {
         #[cfg(feature = "desktop")]
         if robotou_core::links::preview_image_mime(&path).is_some() {
-            self.focus_preview_editor()?;
+            self.focus_preview_editor(&path)?;
             return self.open_image_tab(path);
         }
         let kind = Kind::for_path(&path)?;
@@ -920,34 +1034,31 @@ impl crate::app::App {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let pane = match data {
-            Some(html) => {
-                let mut pane = RichPane::html(title, html);
-                pane.kind = kind;
-                pane.path = Some(path.clone());
-                pane
-            }
-            None => RichPane::loading(title, path.clone(), kind, read),
-        };
-        self.focus_preview_editor()?;
-        let existing = self
-            .ws
-            .active_tab()
-            .layout
-            .pane_ids()
-            .into_iter()
-            .find(|id| {
-                self.panes
-                    .get(id)
-                    .and_then(|p| (p.as_ref() as &dyn std::any::Any).downcast_ref::<RichPane>())
-                    .is_some_and(|p| p.path.as_ref() == Some(&path))
-            });
-        if let Some(id) = existing {
-            self.panes.insert(id, Box::new(pane));
-            self.focus_pane(id);
+        let read: ReadFile = if let Some(text) = data {
+            let bytes = text.into_bytes();
+            Arc::new(move |limit| {
+                if bytes.len() as u64 <= limit {
+                    Ok(bytes.clone())
+                } else {
+                    Err(std::io::ErrorKind::FileTooLarge.into())
+                }
+            })
         } else {
-            self.open_in_stack(Box::new(pane));
-        }
+            read
+        };
+        let (kind, read) = if kind == Kind::Pdf {
+            (kind, read)
+        } else {
+            (
+                Kind::Html,
+                self.linked_reader(&path, read, kind == Kind::Markdown)?,
+            )
+        };
+        let mut pane = RichPane::loading(title, path.clone(), kind, read);
+        pane.fragment = fragment;
+        self.focus_preview_editor(&path)?;
+        self.preview_editor_mut(self.focused_id())?
+            .show_preview(path, Box::new(pane));
         Ok(())
     }
 
@@ -961,6 +1072,25 @@ impl crate::app::App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn linked_heading_scrolls_once_when_the_new_file_is_rendered() {
+        let mut pane = RichPane::html("sample".into(), "test".into());
+        pane.fragment = Some("section".into());
+        let (tx, rx) = mpsc::channel();
+        pane.snapshot = Some(Snapshot {
+            request: (1, 8, 1),
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        let mut frame = br#"{"width":1,"height":100,"anchors":{"section":60}}"#.to_vec();
+        frame.push(10);
+        frame.resize(frame.len() + 400, 255);
+        tx.send(read_picture(&frame[..])).unwrap();
+        assert!(pane.tick());
+        assert_eq!(pane.scroll, 60);
+        assert!(pane.fragment.is_none());
+    }
+
     #[test]
     fn renderer_frame_has_exactly_one_bounded_rgba_image() {
         let frame = |w: u32, h: u32, n: usize| {
@@ -984,6 +1114,8 @@ mod tests {
         let mut pane = RichPane::html("document".into(), "".into());
         pane.kind = Kind::Pdf;
         pane.picture = Some(Picture {
+            anchors: Default::default(),
+            links: Vec::new(),
             width: 1,
             height: 2,
             pages: 2,
@@ -1007,6 +1139,8 @@ mod tests {
             pane.kind = Kind::Pdf;
             pane.page_count = 2;
             pane.picture = Some(Picture {
+                anchors: Default::default(),
+                links: Vec::new(),
                 width: 1,
                 height: 4,
                 pages: 2,
@@ -1045,6 +1179,8 @@ mod tests {
         let mut pane = RichPane::html("mail".into(), "<p>sample</p>".into());
         pane.mail_generation = Some(u64::MAX);
         pane.picture = Some(Picture {
+            anchors: Default::default(),
+            links: Vec::new(),
             width: 1,
             height: 1,
             pages: 1,
@@ -1078,6 +1214,8 @@ mod tests {
         pane.scroll = 20;
         pane.rendered_request = Some((64, 64, 2));
         pane.picture = Some(Picture {
+            anchors: Default::default(),
+            links: Vec::new(),
             width: 64,
             height: 128,
             pages: 3,
@@ -1099,6 +1237,8 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
         });
         tx.send(Ok(Picture {
+            anchors: Default::default(),
+            links: Vec::new(),
             width: 1024,
             height: 1025,
             pages: 3,
@@ -1131,6 +1271,8 @@ mod tests {
     fn ready_page() -> RichPane {
         let mut pane = RichPane::html("sample".into(), "<p>same message</p>".into());
         pane.picture = Some(Picture {
+            anchors: Default::default(),
+            links: Vec::new(),
             width: 800,
             height: 900,
             pages: 1,
@@ -1242,6 +1384,8 @@ mod tests {
         pane.kind = Kind::Pdf;
         pane.rendered_request = Some((800, 64, 1));
         pane.picture = Some(Picture {
+            anchors: Default::default(),
+            links: Vec::new(),
             width: 1,
             height: 1,
             pages: 1,

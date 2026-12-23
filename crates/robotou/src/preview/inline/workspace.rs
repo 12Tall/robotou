@@ -105,13 +105,27 @@ impl Pane for ImagePane {
             return Handled::No;
         }
         if self.viewer.key(key) {
-            ctx.run("pane.close", vec![])
+            ctx.run(
+                if matches!(self.viewer.source, Source::Draft(_)) {
+                    "pane.close"
+                } else {
+                    "editor.close_tab"
+                },
+                vec![],
+            )
         }
         Handled::Yes
     }
     fn handle_mouse(&mut self, event: MouseEvent, ctx: &mut Ctx) -> Handled {
         if self.viewer.mouse(event) {
-            ctx.run("pane.close", vec![])
+            ctx.run(
+                if matches!(self.viewer.source, Source::Draft(_)) {
+                    "pane.close"
+                } else {
+                    "editor.close_tab"
+                },
+                vec![],
+            )
         }
         Handled::Yes
     }

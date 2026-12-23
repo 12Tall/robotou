@@ -3427,3 +3427,63 @@ fn close_buttons_use_the_drawn_session_even_after_an_exit() {
     );
     assert!(pane.sessions.is_empty() && pane.hide);
 }
+
+#[test]
+fn nested_terminal_splits_resize_focus_and_collapse_without_killing_tabs() {
+    let mut pane = detached();
+    let mut ctx = Ctx::new();
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    for right in [true, false] {
+        let previous = pane.active_session_id().unwrap();
+        pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+        pane.split_from(previous, right);
+    }
+    let drawn = screen_text(&mut pane, 81, 12, true);
+    assert!(drawn.contains('│') && drawn.contains('─'));
+    let sizes = |p: &TerminalPane| {
+        p.sessions
+            .iter()
+            .map(|s| {
+                s.screen_with(|scr| {
+                    let (rows, cols) = scr.size();
+                    (rows.get(), cols.get())
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(sizes(&pane), [(11, 40), (5, 40), (5, 40)]);
+    pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+    screen_text(&mut pane, 81, 12, true);
+    assert_eq!(sizes(&pane), [(11, 40), (5, 40), (5, 40), (11, 81)]);
+    pane.close_tab(3);
+    screen_text(&mut pane, 81, 12, true);
+    let left = MouseButton::Left;
+    pane.split_mouse(mouse(MouseEventKind::Down(left), 2, 4), false)
+        .unwrap();
+    for kind in [MouseEventKind::Drag(left), MouseEventKind::Up(left)] {
+        let event = pane.split_mouse(mouse(kind, 76, 3), false).unwrap();
+        assert_eq!((event.column, event.row), (39, 3));
+    }
+    for (kind, x) in [
+        (MouseEventKind::Down(left), 40),
+        (MouseEventKind::Drag(left), 20),
+        (MouseEventKind::Up(left), 20),
+    ] {
+        pane.handle_mouse(mouse(kind, x, 3), &mut ctx);
+    }
+    screen_text(&mut pane, 81, 12, true);
+    assert_eq!(sizes(&pane), [(11, 20), (5, 60), (5, 60)]);
+    pane.handle_mouse(mouse(MouseEventKind::Down(left), 4, 4), &mut ctx);
+    pane.handle_mouse(mouse(MouseEventKind::Up(left), 4, 4), &mut ctx);
+    assert_eq!(pane.active_index(), 0);
+    screen_text(&mut pane, 12, 4, true);
+    assert_eq!(pane.size, (3, 12));
+    screen_text(&mut pane, 81, 12, true);
+    assert_eq!(pane.size, (11, 20));
+    pane.close_tab(0);
+    screen_text(&mut pane, 81, 12, true);
+    assert_eq!(sizes(&pane), [(5, 81), (5, 81)]);
+    pane.close_tab(1);
+    screen_text(&mut pane, 81, 12, true);
+    assert_eq!(sizes(&pane), [(11, 81)]);
+}

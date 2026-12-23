@@ -145,6 +145,7 @@ impl Window {
         }
         match event {
             WindowEvent::CursorMoved { position, .. } => self.pointer = *position,
+            WindowEvent::Focused(false) => self.ctrl = false,
             WindowEvent::ModifiersChanged(mods) => self.ctrl = mods.state().control_key(),
             WindowEvent::MouseInput {
                 state: winit::event::ElementState::Pressed,
@@ -152,7 +153,7 @@ impl Window {
                 ..
             } => {
                 #[cfg(target_os = "linux")]
-                let ctrl = self.work.control();
+                let ctrl = self.ctrl || self.work.control();
                 #[cfg(not(target_os = "linux"))]
                 let ctrl = self.ctrl;
                 return Some(super::Click {

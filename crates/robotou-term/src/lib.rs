@@ -15,6 +15,7 @@ mod output;
 mod relaunch;
 mod selection;
 pub mod session;
+mod split;
 mod view;
 
 #[cfg(test)]
@@ -175,6 +176,7 @@ pub struct TerminalPane {
     sessions: Vec<TermSession>,
     // Keep hits bound to the visible frame even if another session exits.
     strip: Vec<(u64, usize)>,
+    splits: split::Groups,
     active: usize,
     /// Never starts shells; see [`TerminalPane::new_detached`].
     detached: bool,
@@ -227,6 +229,7 @@ impl TerminalPane {
             root,
             sessions: Vec::new(),
             strip: Vec::new(),
+            splits: split::Groups::default(),
             active: 0,
             detached: false,
             pending: Vec::new(),
@@ -368,12 +371,16 @@ impl TerminalPane {
     /// Updates the terminal body size and every existing sub-tab.
     fn resize(&mut self, size: Size) {
         let size = clamp_size(size);
+        let active = self.active_session_id();
+        self.splits.layout(size, active, &self.sessions);
+        let full_size = size;
+        let size = active.map_or(size, |id| self.splits.size(id, size));
         if self.size != size {
             self.dismiss_completion();
         }
         self.size = size;
         for session in &mut self.sessions {
-            session.resize(self.size);
+            session.resize(self.splits.size(session.tab_id, full_size));
         }
     }
 
@@ -508,6 +515,10 @@ impl TerminalPane {
     }
 
     fn activate(&mut self, index: usize) {
+        if index != self.active {
+            self.selection = None;
+            self.selecting = false;
+        }
         self.displayed_suggestion = None;
         self.dismiss_completion();
         for (at, session) in self.sessions.iter().enumerate() {
@@ -1500,6 +1511,8 @@ impl Pane for TerminalPane {
         use robotou_core::Tool;
         vec![
             Tool::new("+", "term.new", "New terminal"),
+            Tool::new("◫", "pane.split_right", "Split right"),
+            Tool::new("⬒", "pane.split_down", "Split down"),
             Tool::new("×", "term.close", "Close this terminal"),
         ]
     }
@@ -1595,6 +1608,7 @@ impl Pane for TerminalPane {
         }
         // Background sub-tabs must format output at the same width as the visible one.
         self.resize((body.height, body.width));
+        let body = self.draw_splits(body, buf);
         let selection = self.selection;
         let mut popup = self.completion_popup.take();
         if !focused || selection.is_some() {
@@ -1796,6 +1810,9 @@ impl Pane for TerminalPane {
     }
 
     fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        let Some(ev) = self.split_mouse(ev, ctx.double_click()) else {
+            return Handled::Yes;
+        };
         self.mouse(ev, ctx)
     }
 
@@ -1914,6 +1931,8 @@ impl Pane for TerminalPane {
     fn menu(&self) -> Vec<MenuItem> {
         let mut items: Vec<_> = [
             ("Alt+T", "new session", "term.new"),
+            ("Ctrl+Alt+\\", "Split right", "pane.split_right"),
+            ("Ctrl+Alt+-", "Split down", "pane.split_down"),
             ("Alt+W", "close session", "term.close"),
             ("F2", "rename session", "term.rename_prompt"),
             ("u", "scroll to bottom", "term.scroll_bottom"),
@@ -1936,7 +1955,7 @@ impl Pane for TerminalPane {
             });
             items.push(MenuItem {
                 key: String::new(),
-                label: "Preview in separate window".into(),
+                label: "Preview in editor".into(),
                 command: "file.preview_window".into(),
             });
         }

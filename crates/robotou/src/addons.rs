@@ -24,6 +24,7 @@ fn bundled_registry() -> Registry {
     robotou_mail_addon::register(&mut registry).expect("Mail is registered once");
     crate::personal::register::<crate::calendar::Calendar>(&mut registry);
     crate::memo::register(&mut registry);
+    crate::contacts::register(&mut registry);
     if let Some(base) = robotou_core::config::data_dir() {
         registry.set_data_root_base(base);
     }
@@ -80,7 +81,10 @@ pub fn enable_test_defaults() {
             // just as on a fresh profile; never poll a real calendar in app tests.
             set_runtime_enabled(
                 &id,
-                !matches!(id.as_str(), "todo" | "calendar" | "memo" | "quark"),
+                !matches!(
+                    id.as_str(),
+                    "todo" | "calendar" | "memo" | "contacts" | "quark"
+                ),
             )
             .expect("test add-on defaults");
         }

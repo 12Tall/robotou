@@ -127,7 +127,7 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 ("Show hidden files", "files.toggle_hidden", Always),
                 ("Preview file as text", "file.preview", Always),
                 ("Preview image in terminal", "file.preview_image", Always),
-                ("Preview in separate window", "file.preview_window", Always),
+                ("Preview in editor", "file.preview_window", Always),
                 ("Preview in workspace", "file.preview_rich", Always),
                 (
                     "Toggle preview following file selection",
@@ -236,6 +236,7 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 "messages.clear",
                 Always,
             ),
+            ("Sponsor Robotou", "help.sponsor", Always),
             ("Check for updates…", "app.update", Always),
         ],
     }

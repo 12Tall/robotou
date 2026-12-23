@@ -66,9 +66,21 @@ fn caption(name: &str) -> &str {
 pub(super) fn date_at(date: NaiveDate, size: Size, x: f64, y: f64) -> Option<NaiveDate> {
     let factor = WIDTH as f64 / size.width.max(1) as f64;
     let (x, y) = (x * factor, y * factor);
-    grid(date)
-        .find(|(_, cx, cy)| (x - *cx as f64).abs() < 25.5 && (y - (*cy + 17) as f64).abs() < 20.)
-        .map(|(day, _, _)| day)
+    if (18.0..WIDTH as f64 - 18.0).contains(&x) && (AGENDA as f64..435.0).contains(&y) {
+        return Some(date);
+    }
+    if !(47.0..404.0).contains(&x) || !(70.0..AGENDA as f64).contains(&y) {
+        return None;
+    }
+    let first = date.with_day(1)?;
+    let offset = first.weekday().num_days_from_monday() as usize;
+    let days = first
+        .iter_days()
+        .take_while(|d| d.month() == date.month())
+        .count();
+    let step = (AGENDA - 70) / (offset + days).div_ceil(7).max(5);
+    let index = ((y as usize - 70) / step) * 7 + (x as usize - 47) / 51;
+    date.with_day(index.checked_sub(offset)? as u32 + 1)
 }
 
 fn grid(date: NaiveDate) -> impl Iterator<Item = (NaiveDate, usize, usize)> {

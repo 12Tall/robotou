@@ -3641,7 +3641,11 @@ fn history_sparse_page_survives_an_expunged_anchor_and_rejects_new_epochs() {
         .push_with_uid(120 * 1000003, &[], fixture_message(120), 1700000001);
     let jobs = p.scheduled_refresh(true, true);
     assert_eq!(jobs[0].recv_timeout(Duration::from_secs(5)), Ok(true));
-    p.tick();
+    // The scheduler result is sent before the worker queues the UI reply.
+    wait(&mut p, "refreshed newest message", |p| {
+        matches!(&p.state, State::Open(o)
+            if o.boxes[0].messages.first().is_some_and(|m| m.uid == 120 * 1000003))
+    });
     let b = &p.open_mut().unwrap().boxes[0];
     assert_eq!(b.selected().unwrap().uid, selected);
     assert_eq!(b.marks.len(), 1);

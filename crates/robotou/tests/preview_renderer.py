@@ -13,6 +13,13 @@ spec.loader.exec_module(preview)
 
 
 class PreviewRenderer(unittest.TestCase):
+    def test_qt_stylesheet_does_not_hide_following_links_and_images(self):
+        before = '<!-- <link> -->\n<link href="a.css" />\n'
+        after = '<p><a href="other.html">Open</a></p><img src="sample.png">'
+        style = '<LINK rel="stylesheet"\n title="a>b" href="style.css">'
+        self.assertEqual(preview.qt_markup(before + style + after),
+                         before + style[:-1] + " />" + after)
+
     def test_auto_only_uses_static_text_for_simple_markup(self):
         self.assertTrue(preview.simple_html(b"<!doctype html><P>hello<br />world</P>"))
         for markup in (b"<style>p{color:red}</style>", b"<p STYLE='color:red'>",

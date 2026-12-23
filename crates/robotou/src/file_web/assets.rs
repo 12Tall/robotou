@@ -555,7 +555,7 @@ fn has_scheme(value: &str) -> bool {
         })
 }
 
-fn percent_decode(value: &str) -> Result<String, AssetError> {
+pub(crate) fn percent_decode(value: &str) -> Result<String, AssetError> {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -764,7 +764,7 @@ pub fn discover_preview_assets(
     report
 }
 
-fn resolved_relative(base_directory: &str, reference: &str) -> Option<String> {
+pub(crate) fn resolved_relative(base_directory: &str, reference: &str) -> Option<String> {
     let reference = decode_local_reference(reference).ok()?;
     let mut components = Vec::new();
     for component in base_directory.split('/').chain(reference.split('/')) {

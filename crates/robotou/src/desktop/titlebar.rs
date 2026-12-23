@@ -57,13 +57,7 @@ impl Bar {
         self.width.saturating_sub(self.button * 3)
     }
 
-    pub fn paint(
-        &mut self,
-        pixels: &mut [u32],
-        cell: (u16, u16),
-        drag: Range<u16>,
-        maximized: bool,
-    ) {
+    pub fn paint(&mut self, pixels: &mut [u32], cell: (u16, u16), drag: Range<u16>) {
         let (cw, ch) = (cell.0 as usize, cell.1 as usize);
         self.drag = drag.start as usize * cw..drag.end as usize * cw;
         if self.height * self.width > pixels.len() || self.button < 6 {
@@ -122,7 +116,7 @@ impl Bar {
             }
             let left = x + (self.button - icon) / 2;
             let top = (self.height - icon) / 2 + usize::from(self.pressed == Some(action));
-            draw_control(&mut buf, &self.logo, left, top, action, maximized);
+            draw_control(&mut buf, &self.logo, left, top, action);
         }
     }
 
@@ -263,14 +257,7 @@ impl Bar {
 }
 
 // Reuse the same crown on both buttons. The soil rim hides the base of the leaves.
-fn draw_control(
-    buf: &mut Canvas<'_>,
-    logo: &image::RgbaImage,
-    x: usize,
-    y: usize,
-    action: Action,
-    maximized: bool,
-) {
+fn draw_control(buf: &mut Canvas<'_>, logo: &image::RgbaImage, x: usize, y: usize, action: Action) {
     let size = logo.width() as usize;
     let ground = size * 3 / 4;
     if action != Action::Close {
@@ -287,16 +274,6 @@ fn draw_control(
             );
         }
         if !planted {
-            // A small pair of overlapping frames identifies the restore action.
-            if maximized {
-                let w = (size / 4).max(3);
-                for d in [0, w / 3] {
-                    let left = x + size - w - d;
-                    let top = y + d;
-                    buf.rect(left, top, w, w, 0xc8e3fa);
-                    buf.rect(left + 1, top + 1, w - 2, w - 2, BAR);
-                }
-            }
             return;
         }
     }
@@ -339,7 +316,7 @@ mod tests {
             let mut bar = Bar::default();
             bar.layout(600, cell, scale);
             let mut pixels = vec![BAR; bar.width * bar.height];
-            bar.paint(&mut pixels, cell, 3..12, false);
+            bar.paint(&mut pixels, cell, 3..12);
             for (i, action) in BUTTONS.into_iter().enumerate() {
                 let start = bar.start() + i * bar.button;
                 assert_eq!(
@@ -364,8 +341,9 @@ mod tests {
                 }
             }
             let old = pixels.clone();
-            bar.paint(&mut pixels, cell, 3..12, true);
-            assert_ne!(old, pixels);
+            pixels.fill(BAR);
+            bar.paint(&mut pixels, cell, 3..12);
+            assert_eq!(old, pixels);
         }
     }
 }

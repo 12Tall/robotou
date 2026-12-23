@@ -225,7 +225,7 @@ impl View {
             cursor,
         );
         if let (Some(bar), Some(title)) = (&mut self.bar, titlebar) {
-            bar.paint(&mut frame, cell, title.drag, self.window.is_maximized());
+            bar.paint(&mut frame, cell, title.drag);
         }
         self.window.pre_present_notify();
         frame.present().map_err(|e| anyhow!("{e}"))?;
@@ -286,7 +286,9 @@ impl Desktop<'_> {
         for pane in self.app.panes.values_mut() {
             if matches!(
                 pane.kind(),
-                robotou_core::PaneKind::Preview | robotou_core::PaneKind::Mail
+                robotou_core::PaneKind::Preview
+                    | robotou_core::PaneKind::Editor
+                    | robotou_core::PaneKind::Mail
             ) {
                 pane.set_preview_visible(false);
             }

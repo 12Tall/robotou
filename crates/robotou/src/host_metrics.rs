@@ -581,12 +581,14 @@ impl App {
                 }
             }
 
-            if let Some(t) = temperature(m).filter(|_| cfg.temperature) {
+            if cfg.temperature {
+                let temp = temperature(m);
+                let value = temp.map_or_else(|| "—".into(), |t| t.to_string());
                 segments.push(MetricSegment {
-                    priority: if t >= 85 { 2 } else { 6 },
-                    text: format!("{t}°C"),
-                    style: reading_style(base, t, 85, 95),
-                    compact: None,
+                    priority: 2,
+                    text: format!("♨ {value}°C"),
+                    style: temp.map_or(base.fg(Color::Gray), |t| reading_style(base, t, 85, 95)),
+                    compact: Some(format!("♨ {value}°")),
                 });
             }
             if cfg.mem {
@@ -601,7 +603,7 @@ impl App {
                             base.fg(Color::White)
                         };
                         segments.push(MetricSegment {
-                            priority: 2,
+                            priority: 3,
                             text: format_mem(used, total),
                             style,
                             compact: Some(format!("MEM {pct}%")),
@@ -610,12 +612,16 @@ impl App {
                 }
             }
 
-            if let Some((pct, _)) = disk_usage(m).filter(|_| cfg.disk) {
+            if cfg.disk {
+                let disk = disk_usage(m).map(|(pct, _)| pct);
+                let value = disk.map_or_else(|| "—".into(), |d| d.to_string());
                 segments.push(MetricSegment {
-                    priority: if pct >= 90 { 2 } else { 5 },
-                    text: format!("{} {pct}%", tr("Disk")),
-                    style: reading_style(base, pct as i32, 90, 95),
-                    compact: None,
+                    priority: 2,
+                    text: format!("▤ {} {value}%", tr("Disk")),
+                    style: disk.map_or(base.fg(Color::Gray), |pct| {
+                        reading_style(base, pct as i32, 90, 95)
+                    }),
+                    compact: Some(format!("▤ {value}%")),
                 });
             }
             if cfg.io && (m.disk_read_bps.is_some() || m.disk_write_bps.is_some()) {

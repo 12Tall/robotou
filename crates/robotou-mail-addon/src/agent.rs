@@ -5288,6 +5288,7 @@ mod tests {
                         references: Vec::new(),
                         has_attachments: true,
                         preview: Default::default(),
+                        ..Default::default()
                     },
                     Summary {
                         uid: 102,
@@ -5303,6 +5304,7 @@ mod tests {
                         references: Vec::new(),
                         has_attachments: false,
                         preview: Default::default(),
+                        ..Default::default()
                     },
                 ],
                 details,

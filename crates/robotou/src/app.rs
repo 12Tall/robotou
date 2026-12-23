@@ -163,7 +163,7 @@ impl BoxArea {
     /// Inserts a pane beside one complete visible leaf (including all of its stacked tabs).
     /// A standalone visible panel keeps the traditional panel/content split; otherwise the
     /// focused visible leaf, or the first visible leaf, is split.
-    fn insert_beside(&mut self, panel: PaneId, new: PaneId) -> bool {
+    fn insert_beside(&mut self, panel: PaneId, new: PaneId, ratio: f32) -> bool {
         let visible: Vec<PaneId> = self
             .layout
             .rects(Rect::new(0, 0, 200, 100))
@@ -183,7 +183,7 @@ impl BoxArea {
         };
         let placed = target.is_some_and(|target| self.layout.split(target, SplitDir::Right, new));
         if placed && panel_is_only_leaf {
-            self.layout.set_ratio_at(&[], 0.3);
+            self.layout.set_ratio_at(&[], ratio);
         }
         placed
     }
@@ -203,6 +203,8 @@ pub enum Launcher {
     Settings,
     /// The git history box; opened from the git panel or `git history`, not from the top row.
     History,
+    Messages,
+    Support,
 }
 
 impl Launcher {
@@ -226,6 +228,8 @@ impl Launcher {
             Launcher::Addon(alias) => alias,
             Launcher::Settings => "settings",
             Launcher::History => "history",
+            Launcher::Messages => "messages",
+            Launcher::Support => "support",
         }
     }
 
@@ -238,6 +242,8 @@ impl Launcher {
             }
             Launcher::Settings => "⚙",
             Launcher::History => "⎇",
+            Launcher::Messages => "✉",
+            Launcher::Support => "♥",
         }
     }
 
@@ -250,6 +256,8 @@ impl Launcher {
             }
             Launcher::Settings => "Settings",
             Launcher::History => "Git history",
+            Launcher::Messages => "Notifications",
+            Launcher::Support => "Sponsor Robotou",
         }
     }
 
@@ -983,6 +991,12 @@ impl App {
                     self.panes.insert(id, make_pane(&kind, &Value::Null));
                     BoxArea::leaf(id)
                 }
+                Launcher::Messages | Launcher::Support => {
+                    let id = self.ws.alloc_pane_id();
+                    self.panes
+                        .insert(id, Box::new(crate::information::Info::new(launcher)));
+                    BoxArea::leaf(id)
+                }
                 Launcher::History => {
                     let id = self.ws.alloc_pane_id();
                     let state = serde_json::json!({ "root": self.local_root().to_string_lossy() });
@@ -1493,7 +1507,7 @@ impl App {
                         && mail_box.is_some_and(|b| b.layout.shows(*id)),
                 );
             }
-            if pane.kind() == PaneKind::Preview {
+            if matches!(pane.kind(), PaneKind::Preview | PaneKind::Editor) {
                 pane.set_preview_visible(
                     !self.desk.parked && self.ws.active_tab().layout.shows(*id),
                 );
@@ -2174,6 +2188,10 @@ impl App {
             ));
             return;
         }
+        if self.remote.workspace.is_some() && database_name(&path) && self.fetch_remote_file(&path)
+        {
+            return;
+        }
         if is_sqlite(&path) {
             let arg = path.to_string_lossy().into_owned();
             // On a host the database is fetched first, which `sql connect` does; here it
@@ -2551,7 +2569,7 @@ impl App {
         let placed = if target != panel && area.layout.contains(target) {
             area.layout.stack_onto(target, id)
         } else {
-            area.insert_beside(panel, id)
+            area.insert_beside(panel, id, 0.3)
         };
         if !placed {
             self.panes.remove(&id);
@@ -2678,7 +2696,11 @@ impl App {
             None => {
                 let pane = self.ws.alloc_pane_id();
                 self.panes.insert(pane, make_pane(&main_kind, &Value::Null));
-                if !self.ensure_box(host).insert_beside(panel, pane) {
+                if !self.ensure_box(host).insert_beside(
+                    panel,
+                    pane,
+                    if host == Launcher::Mail { 0.25 } else { 0.3 },
+                ) {
                     self.panes.remove(&pane);
                     bail!(t!("cannot place add-on pane in its box"));
                 }
@@ -3098,6 +3120,27 @@ impl App {
         if let Some((addon, launcher)) = crate::addons::unavailable_command(id) {
             return self.activate_addon_launcher(addon, launcher, false);
         }
+        // All explicit preview routes share the same database detection as Enter.
+        // Mail rich preview without a path belongs to the open message.
+        if matches!(
+            id,
+            "file.preview"
+                | "file.preview_image"
+                | "file.preview_rich"
+                | "file.preview_window"
+                | "file.preview_web"
+        ) && !(args.is_empty() && self.modal == Some(Launcher::Mail))
+        {
+            if let Ok((path, _)) = self.selected_preview_path(&args) {
+                if database_name(&path) && self.fetch_for_view(&path, true) {
+                    return Ok(());
+                }
+                if is_sqlite(&path) {
+                    self.open_file(path);
+                    return Ok(());
+                }
+            }
+        }
         match id {
             "tab.next" => self.switch_tab(|ws| ws.next_tab()),
             "tab.prev" => self.switch_tab(|ws| ws.prev_tab()),
@@ -3216,6 +3259,17 @@ impl App {
             "files.copy" | "files.cut" | "files.paste" => self.file_clipboard(id)?,
             "files.copy_path" | "files.properties" => self.file_action(id, &args)?,
             "files.path_menu" => self.path_menu((1, 2)),
+            "file.follow_preview_link"
+                if args.len() == 2
+                    && self.panes[&self.focused_id()]
+                        .preview_selection()
+                        .as_deref()
+                        == Some(std::path::Path::new(&args[0]))
+                    && self.focused_kind() == PaneKind::Editor =>
+            {
+                self.follow_document_link(std::path::Path::new(&args[0]), &args[1])
+                    .map_err(anyhow::Error::msg)?;
+            }
             "file.preview" => self
                 .preview_file_command(&args)
                 .map_err(anyhow::Error::msg)?,
@@ -3557,7 +3611,7 @@ impl App {
                                 .map_err(anyhow::Error::msg)?;
                         }
                     } else if enabled
-                        && matches!(id.as_str(), "todo" | "calendar" | "memo")
+                        && matches!(id.as_str(), "todo" | "calendar" | "memo" | "contacts")
                         && crate::addons::explicit_choice(text, &id).map_err(anyhow::Error::msg)?
                             == Some(false)
                     {
@@ -3949,8 +4003,14 @@ impl App {
                 );
             }
             "messages.show" => self.show_messages(),
+            "help.sponsor" => self.open_modal(Launcher::Support),
             "messages.dismiss" => self.notices.dismiss(),
-            "messages.clear" => self.notices.clear(),
+            "messages.clear" => {
+                self.notices.clear();
+                if self.modal == Some(Launcher::Messages) {
+                    self.show_messages();
+                }
+            }
             "ui.reload_status_metrics" => {
                 self.sync_view.reload = true;
                 if let Some(text) = args.first() {
@@ -4123,7 +4183,7 @@ impl App {
             for pane in self
                 .panes
                 .values_mut()
-                .filter(|pane| pane.kind() == PaneKind::Preview)
+                .filter(|pane| matches!(pane.kind(), PaneKind::Preview | PaneKind::Editor))
             {
                 pane.handle_event(&event, &mut Ctx::new());
             }
@@ -4174,6 +4234,31 @@ impl App {
     }
 
     pub(crate) fn split_focused(&mut self, dir: SplitDir) -> anyhow::Result<()> {
+        if self.focus == Focus::Dock(DockKind::Terminal) && self.modal.is_none() {
+            let terminal = self.docks.terminal;
+            self.sync_terminal_size();
+            let before = self
+                .panes
+                .get(&terminal)
+                .and_then(|p| {
+                    (p.as_ref() as &dyn std::any::Any).downcast_ref::<robotou_term::TerminalPane>()
+                })
+                .and_then(|p| p.active_session_id());
+            if self.remote.workspace.is_some() {
+                self.remote_terminal_new(None);
+            } else {
+                self.run_terminal_command("term.new", vec![])?;
+            }
+            if let Some(before) = before {
+                if let Some(term) = self.panes.get_mut(&terminal).and_then(|p| {
+                    (p.as_mut() as &mut dyn std::any::Any)
+                        .downcast_mut::<robotou_term::TerminalPane>()
+                }) {
+                    term.split_from(before, matches!(dir, SplitDir::Right));
+                }
+            }
+            return Ok(());
+        }
         if self.focus != Focus::Center {
             bail!(t!("focus a centre pane to split it"));
         }
@@ -4243,7 +4328,7 @@ impl App {
         for pane in self
             .panes
             .values_mut()
-            .filter(|pane| pane.kind() == PaneKind::Preview)
+            .filter(|pane| matches!(pane.kind(), PaneKind::Preview | PaneKind::Editor))
         {
             pane.prepare_close_before(deadline);
         }
@@ -4807,7 +4892,7 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("file.preview_rich", "Preview in workspace")
             .slash("file preview_rich")
             .args("[path]"),
-        CommandSpec::new("file.preview_window", "Preview in separate window")
+        CommandSpec::new("file.preview_window", "Preview in editor")
             .slash("file preview_window")
             .args("[path]"),
         CommandSpec::new("file.preview_web", "Preview in web view")
@@ -5074,6 +5159,7 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("sync.now", "Sync selected modules now"),
         CommandSpec::new("sync.retry", "Retry failed sync modules"),
         CommandSpec::new("sync.history", "Sync history"),
+        CommandSpec::new("help.sponsor", "Sponsor Robotou").slash("sponsor"),
         CommandSpec::new("messages.show", "Show the last messages").slash("messages"),
         CommandSpec::new("messages.dismiss", "Dismiss the first notification"),
         CommandSpec::new("messages.clear", "Clear all notifications and history")
@@ -5151,22 +5237,33 @@ fn build_registry() -> CommandRegistry {
     r
 }
 
-/// Whether `path` is a SQLite database, opened in a SQL console rather than the editor: by its
-/// first bytes when it is here, else (a remote file not fetched yet) by its extension.
+/// Auto-open only a readable SQLite file, including one with a nonstandard extension.
 pub(crate) fn is_sqlite(path: &std::path::Path) -> bool {
     use std::io::Read;
-    let named = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+    if !path.is_file() {
+        return false;
+    }
+    let mut head = [0u8; 100];
+    if std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_err()
+    {
+        return false;
+    }
+    let size = u16::from_be_bytes([head[16], head[17]]);
+    &head[..16] == b"SQLite format 3\0"
+        && (size == 1 || (size >= 512 && size.is_power_of_two()))
+        && matches!(head[18], 1 | 2)
+        && matches!(head[19], 1 | 2)
+        && head[21..24] == [64, 32, 32]
+}
+
+fn database_name(path: &std::path::Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         ["db", "sqlite", "sqlite3", "db3"]
             .iter()
             .any(|x| e.eq_ignore_ascii_case(x))
-    });
-    let mut head = [0u8; 16];
-    match std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)) {
-        Ok(()) => &head == b"SQLite format 3\0",
-        // Not here (a remote file), or shorter than the header: by its name, if it is here
-        // only when it does not exist.
-        Err(_) => named && !path.is_file(),
-    }
+    })
 }
 
 /// Whether a change at `path` can change what the git panel shows: anything in the work tree,

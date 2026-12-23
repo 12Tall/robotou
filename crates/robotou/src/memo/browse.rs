@@ -5,7 +5,7 @@ use robotou_core::hitmap::contains;
 #[derive(Default)]
 pub(super) struct Layout {
     // Mouse events are relative to the pane, even when rendered in a modal.
-    list: Rect,
+    pub(super) list: Rect,
     preview: Rect,
 }
 impl Layout {
@@ -72,6 +72,11 @@ impl Notebook {
                 };
             }
         }
+        if let Mode::Organize(p) = &mut self.mode {
+            if ev.kind == MouseEventKind::Down(MouseButton::Left) && p.click(ev.row) {
+                return Handled::Yes;
+            }
+        }
         if !matches!(self.mode, Mode::Browse) {
             return Handled::No;
         }
@@ -87,9 +92,7 @@ impl Notebook {
             MouseEventKind::Down(MouseButton::Left) if over(self.layout.list) => {
                 let index = self.first + usize::from(ev.row - self.layout.list.y);
                 if index < self.rows.len() {
-                    if index == self.selected {
-                        return self.press(K::Enter);
-                    }
+                    self.expanded = self.layout.preview.is_empty();
                     self.selected = index;
                     self.load_preview();
                 }
@@ -135,8 +138,10 @@ impl Notebook {
             (K::Char('a'), "a Agent draft"),
             (K::Char('f'), "Ctrl+F Filter"),
             (K::Delete, "Del Delete"),
+            (K::F(3), "Folder and tags"),
+            (K::F(4), "Folders and tags"),
         ] {
-            if self.rows.is_empty() && !matches!(key, K::Char('n' | 'f')) {
+            if self.rows.is_empty() && !matches!(key, K::Char('n' | 'f') | K::F(4)) {
                 continue;
             }
             let part = Span::styled(
@@ -236,6 +241,10 @@ impl Notebook {
         Line::from(vec![
             Span::styled(format!("#{}  ", key.0), muted),
             Span::styled(self.rows[self.selected].1.as_str(), accent),
+            Span::styled(
+                format!("   {}", self.tags.get(&key.0).map_or("", String::as_str)),
+                muted,
+            ),
         ])
         .render(row(start, y, w), buf);
         self.layout.preview = Rect::new(start, top, w, height);

@@ -3,6 +3,18 @@ use tiny_skia::{LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform
 
 pub(super) fn shape(id: &str, w: u32, h: u32) -> Pixmap {
     let mut tile = Pixmap::new(w, h).unwrap();
+    if id == "agent" {
+        let logo =
+            image::load_from_memory(include_bytes!("../../../../assets/icon/robotou-48.png"))
+                .expect("bundled logo")
+                .resize_exact(w, h, image::imageops::FilterType::Lanczos3)
+                .into_rgba8();
+        for (dest, src) in tile.pixels_mut().iter_mut().zip(logo.pixels()) {
+            let [r, g, b, a] = src.0;
+            *dest = tiny_skia::ColorU8::from_rgba(r, g, b, a).premultiply();
+        }
+        return tile;
+    }
     let mut p = PathBuilder::new();
     let mut path = |points: &[(f32, f32)]| {
         for (i, &(x, y)) in points.iter().enumerate() {
@@ -15,6 +27,26 @@ pub(super) fn shape(id: &str, w: u32, h: u32) -> Pixmap {
     };
     let mut weight = 1.4;
     match id {
+        "♨" => {
+            path(&[(6., 10.), (6., 3.), (8., 1.), (10., 3.), (10., 10.)]);
+            path(&[(8., 6.), (8., 12.)]);
+            path(&[(12., 4.), (14., 4.)]);
+            path(&[(12., 7.), (13., 7.)]);
+            p.push_circle(8., 12., 3.);
+        }
+        "▤" => {
+            path(&[
+                (1., 10.),
+                (4., 3.),
+                (12., 3.),
+                (15., 10.),
+                (15., 14.),
+                (1., 14.),
+                (1., 10.),
+                (15., 10.),
+            ]);
+            path(&[(11., 12.), (13., 12.)]);
+        }
         "mail" | "✉" => {
             path(&[
                 (1., 3.),
@@ -123,19 +155,6 @@ pub(super) fn shape(id: &str, w: u32, h: u32) -> Pixmap {
         "term" => {
             path(&[(2., 3.), (7., 8.), (2., 13.)]);
             path(&[(8., 13.), (14., 13.)]);
-        }
-        "agent" => {
-            path(&[
-                (8., 1.),
-                (10., 6.),
-                (15., 8.),
-                (10., 10.),
-                (8., 15.),
-                (6., 10.),
-                (1., 8.),
-                (6., 6.),
-                (8., 1.),
-            ]);
         }
         "│" | "─" | "├" | "┤" | "╮" | "╭" | "╯" | "╰" => {
             weight = 2.1;

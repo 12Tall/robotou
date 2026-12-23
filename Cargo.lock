@@ -4387,7 +4387,7 @@ dependencies = [
 
 [[package]]
 name = "robotou"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4470,7 +4470,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-addon-api"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -4480,7 +4480,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-agent"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "anyhow",
  "insta",
@@ -4498,7 +4498,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-browser"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "anyhow",
  "directories",
@@ -4516,7 +4516,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-capture"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "png 0.18.1",
  "windows-sys 0.61.2",
@@ -4525,7 +4525,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-core"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -4549,7 +4549,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-dap"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "robotou-core",
  "robotou-dap",
@@ -4560,7 +4560,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-editor"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "insta",
  "nucleo-matcher",
@@ -4598,7 +4598,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-files"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "ignore",
  "ratatui",
@@ -4610,7 +4610,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-git"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "anyhow",
  "insta",
@@ -4622,7 +4622,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-lsp"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "anyhow",
  "flate2",
@@ -4642,7 +4642,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-mail"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4673,7 +4673,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-mail-addon"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4696,7 +4696,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-otp"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "base64 0.22.1",
  "data-encoding",
@@ -4716,7 +4716,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-otp-addon"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "qrcode",
  "ratatui",
@@ -4733,7 +4733,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-plugin"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "anyhow",
  "serde",
@@ -4745,7 +4745,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-quark-addon"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "base64 0.22.1",
  "keyring",
@@ -4764,7 +4764,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-remote"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "directories",
  "flate2",
@@ -4788,7 +4788,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-server"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "getrandom 0.2.17",
  "image",
@@ -4808,7 +4808,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-sql"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "anyhow",
  "robotou-core",
@@ -4820,7 +4820,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-term"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4843,7 +4843,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-usb"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "getrandom 0.2.17",
  "libc",
@@ -4856,7 +4856,7 @@ dependencies = [
 
 [[package]]
 name = "robotou-vault"
-version = "0.10.0-preview.1"
+version = "0.10.0-linux.4"
 dependencies = [
  "argon2",
  "base64 0.22.1",

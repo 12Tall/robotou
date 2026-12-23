@@ -4216,7 +4216,14 @@ impl MailPane {
                     .worker
                     .local()
                     .and_then(|l| l.categories(&folder, &raw, None))
-                    .and_then(|p| outgoing::categories::badge(&p));
+                    .and_then(|p| {
+                        if let Some(label) = p.category() {
+                            if let Some(row) = b.messages.iter_mut().find(|m| m.uid == uid) {
+                                row.category = Some(label.to_owned());
+                            }
+                        }
+                        outgoing::categories::badge(&p)
+                    });
                 let reading = Box::new(Reading {
                     has_page: robotou_mail::page::has_html(&raw),
                     account: index,
@@ -5352,14 +5359,40 @@ fn summary_card(
             header.push(Span::styled(format!(" {}", fit(&date, 11)), dim));
             header
         }),
-        Line::styled(
-            format!("  {}", fit(&m.subject, width.saturating_sub(2))),
-            style,
-        ),
-        Line::styled(
-            format!("  {}", fit(&preview_text(m), width.saturating_sub(2))),
-            dim,
-        ),
+        Line::from(vec![
+            Span::styled(
+                if m.important { "! " } else { "  " },
+                Style::default()
+                    .fg(Color::LightRed)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                fit(&m.subject, width.saturating_sub(2)),
+                style.add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from({
+            let mut footer = vec![Span::styled("╰ ", dim)];
+            if let Some(category) = &m.category {
+                let text = robotou_core::cells::cut(category, (width / 3).min(14));
+                footer.push(Span::styled(
+                    format!("[{text}] "),
+                    Style::default().fg(Color::LightMagenta),
+                ));
+            }
+            if m.answered {
+                footer.push(Span::styled("↩ ", Style::default().fg(Color::Green)));
+            }
+            if m.has_attachments {
+                footer.push(Span::styled("+ ", Style::default().fg(Color::Yellow)));
+            }
+            let used = footer.iter().map(Span::width).sum();
+            footer.push(Span::styled(
+                fit(&preview_text(m), width.saturating_sub(used)),
+                dim,
+            ));
+            footer
+        }),
     ]
 }
 
@@ -5468,6 +5501,7 @@ fn render_message_cards(
                 };
                 latest.seen = thread.unread_count == 0;
                 latest.flagged = thread.starred;
+                latest.important = thread.messages.iter().any(|m| m.important);
                 Some(latest)
             })
             .collect()
@@ -5563,11 +5597,16 @@ fn render_message_cards(
             let bg = if index == mailbox.cursor.selected {
                 Color::Rgb(34, 74, 91)
             } else if index.is_multiple_of(2) {
-                Color::Rgb(21, 31, 43)
+                Color::Rgb(28, 42, 58)
             } else {
                 Color::Rgb(16, 24, 34)
             };
             buf.set_style(rect, Style::default().bg(bg));
+            if index == mailbox.cursor.selected && rect.width > 0 {
+                buf[(rect.x, rect.y + 2)]
+                    .set_symbol("▌")
+                    .set_fg(Color::LightCyan);
+            }
         } else if index == mailbox.cursor.selected {
             buf.set_style(rect, Style::default().add_modifier(Modifier::REVERSED));
         }
@@ -5831,7 +5870,7 @@ impl MailPane {
             }
         } else {
             let max_list = area.width.saturating_sub(32);
-            let list_width = (area.width * 42 / 100).clamp(32, 48).min(max_list);
+            let list_width = (area.width * 37 / 100).clamp(30, 44).min(max_list);
             layout.list = Rect::new(area.x, area.y, list_width, area.height);
             let right_x = area.x.saturating_add(list_width).saturating_add(1);
             let right_width = area.width.saturating_sub(list_width.saturating_add(1));

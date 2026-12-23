@@ -134,6 +134,17 @@ pub fn welcome(area: Rect, screen: &mut Screen) {
         let pad = 15usize.saturating_sub(key.width());
         Line::raw(format!("{key}{}{}", " ".repeat(pad), tr(what)))
     }));
+    // Reserve space for the mascot without covering clickable labels.
+    if (29..42).contains(&area.width) && area.height >= 6 {
+        for line in start.iter_mut().take(6).skip(1) {
+            if line.width() > usize::from(area.width - 9) {
+                *line = Line::styled(
+                    robotou_core::cells::cut(&line.to_string(), usize::from(area.width - 10)),
+                    line.style,
+                );
+            }
+        }
+    }
     Paragraph::new(start).render(area, screen);
 }
 

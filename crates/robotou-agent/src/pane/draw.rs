@@ -129,6 +129,17 @@ pub(super) fn render(
     let end = lines.len() - chat.scroll;
     let start = end.saturating_sub(height);
     Paragraph::new(lines[start..end].to_vec()).render(msg_area, buf);
+    if msg_area.width >= 2 {
+        for (row, line) in lines[start..end].iter().enumerate() {
+            if line
+                .spans
+                .first()
+                .is_some_and(|s| s.content == "◆ " && s.style == accent())
+            {
+                robotou_core::graphics::icon(msg_area.x, msg_area.y + row as u16, "◆", Color::Cyan);
+            }
+        }
+    }
     // Buttons are recorded relative to the pane, as mouse events are.
     let offset_x = msg_area.x - area.x;
     let offset_y = msg_area.y - area.y;
@@ -286,6 +297,19 @@ fn draw_strip(pane: &mut AgentPane, area: Rect, buf: &mut Buffer) {
     pane.strip_offset = strip.view(width, pane.strip_offset).offset;
     pane.strip_width = width;
     strip.paint(area, buf, pane.strip_offset);
+    if !area.is_empty() {
+        for x in area.x..area.right() {
+            let cell = &mut buf[(x, area.y)];
+            if cell.bg == Color::Cyan {
+                cell.set_style(
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::LightCyan)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                );
+            }
+        }
+    }
 }
 
 /// `◆ claude · claude-opus-5-5 · effort medium`, then the model that served the last turn when it
@@ -392,6 +416,40 @@ fn spans_width(spans: &[Span<'_>]) -> usize {
 /// Clickable card buttons: (line, first column, last column, action).
 type Buttons = Vec<(usize, usize, usize, CardAction)>;
 
+/// Separate role headers from selectable message content. Backgrounds
+/// live on the lines, so copied text never includes the painted padding.
+fn bubble(out: &mut Vec<Line<'static>>, user: bool, width: usize, mut body: Vec<Line<'static>>) {
+    let (bg, ink) = if user {
+        (Color::Rgb(22, 53, 50), Color::LightGreen)
+    } else {
+        (Color::Rgb(29, 41, 64), Color::LightCyan)
+    };
+    let style = Style::default().bg(bg);
+    let title = if user { t!("you") } else { t!("Assistant") };
+    let marker = if user {
+        Span::styled("╭ ", accent().fg(ink))
+    } else {
+        Span::styled("◆ ", accent())
+    };
+    let header = format!("{} ", cells::cut(&title, width.saturating_sub(3)));
+    let n = width.saturating_sub(cells::width(&header) + 2);
+    out.push(
+        Line::from(vec![
+            marker,
+            Span::styled(header, accent().fg(ink)),
+            Span::styled(
+                "─".repeat(n),
+                Style::default().fg(ink).add_modifier(Modifier::DIM),
+            ),
+        ])
+        .style(style),
+    );
+    for line in &mut body {
+        line.style = line.style.patch(style);
+    }
+    out.extend(body);
+}
+
 /// Every line of the message view for `width` cells, and the buttons of the approval cards as
 /// `(line, x0, x1, action)`. `frame` drives the spinner.
 fn view_lines(
@@ -432,13 +490,12 @@ fn view_lines(
                 if i > 0 {
                     out.push(Line::default());
                 }
-                let prefix = Span::styled(
-                    format!("{} › ", t!("you")),
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
+                bubble(
+                    &mut out,
+                    true,
+                    width,
+                    markdown::plain(text, width, Span::raw("")),
                 );
-                out.extend(markdown::plain(text, width, prefix));
                 for chip in chips {
                     out.push(Line::from(Span::styled(
                         format!("  [{chip}]"),
@@ -452,9 +509,14 @@ fn view_lines(
                 }
                 let last = i + 1 == chat.view.len();
                 if !text.is_empty() {
-                    out.extend(markdown::render(text, width, Span::styled("◆ ", accent())));
+                    bubble(
+                        &mut out,
+                        false,
+                        width,
+                        markdown::render(text, width, Span::raw("")),
+                    );
                 } else if last && chat.is_streaming() {
-                    out.push(waiting_line(chat, frame));
+                    bubble(&mut out, false, width, vec![waiting_line(chat, frame)]);
                 } else {
                     out.push(Line::from(vec![
                         Span::styled("◆ ", accent()),
@@ -821,7 +883,14 @@ fn batch_rows(
 
 /// The plain text of a line, as drawn.
 fn line_text(line: &Line<'_>) -> String {
-    line.spans.iter().map(|s| s.content.as_ref()).collect()
+    let mut spans = line.spans.as_slice();
+    if let [marker, _, rule] = spans {
+        if matches!(marker.content.as_ref(), "╭ " | "◆ ") && rule.content.chars().all(|c| c == '─')
+        {
+            spans = &spans[..2];
+        }
+    }
+    spans.iter().map(|s| s.content.as_ref()).collect()
 }
 
 /// The text of `line` (as drawn) between display columns `from` and `to`; a wide character

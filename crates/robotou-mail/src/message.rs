@@ -65,6 +65,10 @@ pub struct Summary {
     pub date: i64,
     pub seen: bool,
     pub flagged: bool,
+    #[serde(default)]
+    pub important: bool,
+    #[serde(default)]
+    pub category: Option<String>,
     pub answered: bool,
     pub size: u32,
     #[serde(default)]
@@ -374,6 +378,22 @@ pub(crate) fn summary_with_date_fallback(
     date_fallback: i64,
 ) -> Summary {
     let m = MessageParser::default().parse_headers(header);
+    let field = |name: &'static str| {
+        std::str::from_utf8(m.as_ref()?.headers().get(name)?.raw_value())
+            .ok()
+            .map(str::trim)
+    };
+    let important = field("Importance").is_some_and(|v| v.eq_ignore_ascii_case("high"))
+        || field("Priority").is_some_and(|v| v.eq_ignore_ascii_case("urgent"))
+        || field("X-Priority")
+            .is_some_and(|v| matches!(v.split_whitespace().next(), Some("1" | "2")))
+        || flags.iter().any(|s| s.eq_ignore_ascii_case("$Important"));
+    let category = field("Keywords")
+        .or_else(|| field("X-Category"))
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| v.chars().filter(|c| !c.is_control()).take(64).collect());
     let (from, subject, date, message_id, in_reply_to, references, has_attachments) = match &m {
         Some(m) => (
             mailboxes(m.from())
@@ -420,6 +440,8 @@ pub(crate) fn summary_with_date_fallback(
         subject,
         date,
         seen: has("\\Seen"),
+        important,
+        category,
         flagged: has("\\Flagged"),
         answered: has("\\Answered"),
         size,
@@ -656,6 +678,17 @@ mod tests {
         assert_eq!(read("31 Dec 1969 23:59:59 +0000"), -1);
     }
 
+    #[test]
+    fn header_priority_and_category_do_not_require_a_star() {
+        let m = summary(
+            1,
+            b"From: a@b.test\r\nImportance: high\r\nKeywords: Work,Travel\r\n\r\n",
+            &[],
+            84,
+        );
+        assert!(m.important && !m.flagged);
+        assert_eq!(m.category.as_deref(), Some("Work"));
+    }
     #[test]
     fn summaries_come_from_the_header_and_flags() {
         let header = MAIL.split("\r\n\r\n").next().unwrap();

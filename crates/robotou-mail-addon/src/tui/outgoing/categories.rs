@@ -966,7 +966,7 @@ impl Categories {
             }
             _ => return Some(false),
         };
-        let mailbox = open.boxes.get(index)?;
+        let mailbox = open.boxes.get_mut(index)?;
         let View::Read(r) = &mut open.view else {
             return None;
         };
@@ -1005,6 +1005,9 @@ impl Categories {
                 edit,
             }),
         )?;
+        if let Some(row) = mailbox.messages.iter_mut().find(|m| m.uid == r.uid) {
+            row.category = self.panel.category().map(str::to_owned);
+        }
         r.layout.category = badge(&self.panel);
         r.layout.width = 0;
         r.layout.category_hit = None;

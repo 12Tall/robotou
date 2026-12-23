@@ -906,6 +906,10 @@ impl App {
     /// host does not have is kept, or it is already open. Returns false for files that are not
     /// in the remote workspace.
     pub(crate) fn fetch_remote_file(&mut self, path: &Path) -> bool {
+        self.fetch_for_view(path, false)
+    }
+
+    pub(crate) fn fetch_for_view(&mut self, path: &Path, preview: bool) -> bool {
         let Some(ws) = self.remote.workspace.as_ref() else {
             return false;
         };
@@ -923,7 +927,7 @@ impl App {
             .values()
             .any(|p| p.open_file_text(&path).is_some());
         if let Some(entry) = kept {
-            self.show_remote_copy(&path);
+            self.view_remote_copy(&path, preview);
             self.notify(match entry.state {
                 CopyState::Conflict { why } => t!(
                     "{rel}: not on the host ({why}); remote overwrite or remote revert",
@@ -939,17 +943,40 @@ impl App {
         }
         if open {
             // Fetching again would change the version a save is checked against.
-            self.show_remote_copy(&path);
+            self.view_remote_copy(&path, preview);
             return true;
         }
-        self.start_fetch(&path, rel, Purpose::Open);
+        self.start_fetch(
+            &path,
+            rel,
+            if preview {
+                Purpose::Preview
+            } else {
+                Purpose::Open
+            },
+        );
         true
+    }
+
+    fn view_remote_copy(&mut self, path: &Path, preview: bool) {
+        if preview && !crate::app::is_sqlite(path) {
+            if let Err(message) = self.preview_cached_file(path) {
+                self.notify(message);
+            }
+        } else {
+            self.show_remote_copy(path);
+        }
     }
 
     fn show_remote_copy(&mut self, path: &Path) {
         let path = normalize_local_path(path);
         let arg = path.to_string_lossy().into_owned();
-        if crate::preview::previews_on_open(&path) {
+        if crate::app::is_sqlite(&path) {
+            if let Some(ws) = self.remote.workspace.as_mut() {
+                ws.file_ops.record_database(path.clone());
+            }
+            self.open_database_copy("sql.connect", vec![arg]);
+        } else if crate::preview::previews_on_open(&path) {
             if let Err(message) = self.preview_file_command(std::slice::from_ref(&arg)) {
                 self.notify(message);
             }
@@ -1111,7 +1138,11 @@ impl App {
             .find(|(index, _, _)| Some(*index) == state.active)
             .or(placed.last());
         if let Some(&(_, path, pane)) = front {
-            if self.panes[&pane].kind() == robotou_core::PaneKind::Editor {
+            if self.panes[&pane].kind() == robotou_core::PaneKind::Editor
+                && !self
+                    .preview_editor_mut(pane)
+                    .is_ok_and(|e| e.select_preview(path))
+            {
                 // Brings its buffer to the front of the editor as well.
                 self.show_in_editor(
                     "editor.open_remote_copy",
@@ -2496,8 +2527,8 @@ impl App {
             return false;
         };
         match purpose {
-            Purpose::Open => {
-                self.show_remote_copy(path);
+            Purpose::Open | Purpose::Preview => {
+                self.view_remote_copy(path, purpose == Purpose::Preview);
                 true
             }
             Purpose::OpenBatch { .. } => true,
@@ -2567,12 +2598,14 @@ impl App {
                 .copies()
                 .and_then(|c| c.rel(path).map(|rel| c.entries.contains_key(rel.as_str())))
                 .unwrap_or(false);
-        if matches!(purpose, Purpose::Open | Purpose::OpenBatch { .. })
-            && e.kind != std::io::ErrorKind::NotFound
+        if matches!(
+            purpose,
+            Purpose::Open | Purpose::Preview | Purpose::OpenBatch { .. }
+        ) && e.kind != std::io::ErrorKind::NotFound
             && has_copy
         {
-            if *purpose == Purpose::Open {
-                self.show_remote_copy(path);
+            if matches!(purpose, Purpose::Open | Purpose::Preview) {
+                self.view_remote_copy(path, *purpose == Purpose::Preview);
             }
             let rel = self
                 .copies()

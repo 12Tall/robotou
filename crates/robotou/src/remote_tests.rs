@@ -7427,7 +7427,7 @@ fn an_uncached_marked_pdf_uses_the_preview_after_its_remote_fetch() {
 
     assert_eq!(
         app.focused_kind(),
-        robotou_core::PaneKind::Preview,
+        robotou_core::PaneKind::Editor,
         "pane kinds: {:?}; status: {}",
         app.panes
             .values()
@@ -7464,7 +7464,7 @@ fn a_remote_palette_batch_routes_text_database_and_preview_in_mark_order() {
     wait_until(&mut app, "the mixed marked batch did not finish", |app| {
         files_idle(app)
             && sql_status(app).starts_with("Connected")
-            && app.focused_kind() == robotou_core::PaneKind::Preview
+            && app.panes[&app.focused_id()].preview_selection().as_ref() == Some(&pdf)
     });
 
     let stack = app
@@ -7475,13 +7475,7 @@ fn a_remote_palette_batch_routes_text_database_and_preview_in_mark_order() {
         .into_iter()
         .map(|id| app.panes[&id].kind())
         .collect::<Vec<_>>();
-    assert_eq!(
-        stack,
-        vec![
-            robotou_core::PaneKind::Editor,
-            robotou_core::PaneKind::Preview,
-        ]
-    );
+    assert_eq!(stack, vec![robotou_core::PaneKind::Editor]);
     // The database went to the DB box, which the preview opened after it closed.
     assert_eq!(app.modal, None);
     assert!(app.boxes[&crate::app::Launcher::Db]
@@ -7521,7 +7515,8 @@ fn marked_remote_previews_keep_mark_order_with_the_selected_one_in_front() {
             && app
                 .panes
                 .values()
-                .filter(|pane| pane.kind() == robotou_core::PaneKind::Preview)
+                .filter(|pane| pane.kind() == robotou_core::PaneKind::Editor)
+                .flat_map(|pane| pane.open_copy_paths())
                 .count()
                 == 2
     });
@@ -7535,6 +7530,10 @@ fn marked_remote_previews_keep_mark_order_with_the_selected_one_in_front() {
         .flat_map(|id| app.panes[&id].open_copy_paths())
         .collect();
     assert_eq!(shown, [root.join("first.pdf"), root.join("second.pdf")]);
+    assert_eq!(
+        app.panes[&app.focused_id()].preview_selection(),
+        Some(root.join("first.pdf"))
+    );
     assert!(app.panes[&app.focused_id()]
         .open_copy_paths()
         .iter()
@@ -7554,11 +7553,11 @@ fn a_marked_file_the_editor_refuses_leaves_the_last_opened_one_in_front() {
             && app
                 .panes
                 .values()
-                .any(|pane| pane.kind() == robotou_core::PaneKind::Preview)
+                .any(|pane| pane.preview_selection().is_some())
             && message(app).contains("large.log")
     });
 
-    assert_eq!(app.focused_kind(), robotou_core::PaneKind::Preview);
+    assert_eq!(app.focused_kind(), robotou_core::PaneKind::Editor);
     assert!(app.panes[&app.focused_id()]
         .open_copy_paths()
         .iter()
@@ -8410,6 +8409,18 @@ fn in_a_remote_workspace_the_terminal_panel_is_on_the_host_and_closes() {
     app.execute("subtab.new", Vec::new()).unwrap();
     app.tick();
     assert!(has(&app, "dev (remote) 2"));
+    // Split commands keep both new shells on the same remote host.
+    for (id, name) in [
+        ("pane.split_right", "dev (remote) 3"),
+        ("pane.split_down", "dev (remote) 4"),
+    ] {
+        app.execute(id, Vec::new()).unwrap();
+        app.tick();
+        assert!(has(&app, name));
+    }
+    assert_eq!(app.panes[&terminal].sub_tab_count(), 4);
+    app.execute("subtab.close", Vec::new()).unwrap();
+    app.execute("subtab.close", Vec::new()).unwrap();
     // Closing every sub-tab hides the panel instead of starting a local shell.
     app.execute("subtab.close", Vec::new()).unwrap();
     app.execute("subtab.close", Vec::new()).unwrap();
@@ -12521,6 +12532,21 @@ fn gate_review_closing_a_remote_workspace_cannot_drop_a_committed_sql_write() {
         sql_status(app).starts_with("Connected")
     });
     assert_eq!(database_rows(&copy), 2);
+}
+
+#[test]
+fn explicit_remote_preview_keeps_non_sqlite_db_files_in_the_editor() {
+    let host = new_host("preview-db");
+    std::fs::write(host.root.join("notes.db"), "ordinary text").unwrap();
+    let mut app = remote_workspace_app(&scratch("local-preview-db"), &scratch("cache-preview-db"));
+    let path = app.files_root().join("notes.db");
+    app.execute("file.preview", vec!["notes.db".into()])
+        .unwrap();
+    wait_until(&mut app, "text preview never opened", |app| {
+        app.panes[&app.focused_id()].preview_selection().as_ref() == Some(&path)
+    });
+    assert!(app.modal.is_none());
+    assert_eq!(*host.fetches.lock().unwrap(), ["notes.db"]);
 }
 
 #[test]

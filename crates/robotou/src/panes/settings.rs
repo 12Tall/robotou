@@ -202,7 +202,7 @@ impl SettingsPane {
                 && change.addon().is_none())
                 || (!matches!(
                     change.addon(),
-                    Some("otp" | "todo" | "calendar" | "memo" | "quark")
+                    Some("otp" | "todo" | "calendar" | "memo" | "contacts" | "quark")
                 ) && change.addon_enabled() == Some(false));
         }
         if self
@@ -226,7 +226,7 @@ impl SettingsPane {
             form::Change::Usb(..) => t!("Saved {name}.", name),
             _ if change.sync() || change.launcher_order() || change.usb_mapping() => t!("Saved {name}.", name=tr(name)),
             _ if change.addon() == Some("otp") && change.addon_enabled() == Some(false) => t!("OTP disabled. The vault is unchanged."),
-            _ if matches!(change.addon(),Some("todo"|"calendar"|"memo"|"quark")) => t!("Saved {name}.", name = display_name),
+            _ if matches!(change.addon(),Some("todo"|"calendar"|"memo"|"contacts"|"quark")) => t!("Saved {name}.", name = display_name),
             _ if change.addon_enabled() == Some(false) => t!(
                 "Saved {name}. Restart robotou to turn this add-on off; running panes and services are unchanged.",
                 name = display_name

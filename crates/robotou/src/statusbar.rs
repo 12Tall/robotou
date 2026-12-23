@@ -425,10 +425,12 @@ impl App {
         if text.is_empty() {
             text = format!("{}\n", tr("No messages yet."));
         }
-        self.show_in_editor(
-            "editor.open_scratch",
-            vec![tr("messages").to_string(), String::new(), text],
-        );
+        let launcher = crate::app::Launcher::Messages;
+        self.open_modal(launcher);
+        if let Some(id) = self.modal_pane() {
+            self.panes
+                .insert(id, Box::new(crate::information::Info::messages(text)));
+        }
     }
 }
 
@@ -815,7 +817,7 @@ fn fit_segments(mut segments: Vec<MetricSegment>, budget: usize) -> (Vec<MetricS
     if segments_width(&segments, compact) > budget {
         compact = true;
     }
-    // Hot CPUs and nearly full disks share the memory priority.
+    // Keep temperature and disk usage ahead of rates and full memory totals.
     for drop_prio in (1..=6).rev() {
         if segments_width(&segments, compact) <= budget {
             return (segments, compact);
@@ -928,6 +930,7 @@ fn render_row2(
         let edge_style = if hovered { HOVER_STYLE } else { bar2 };
         let mid_sep = if hovered { HOVER_STYLE } else { sep_style };
         spans.push(Span::styled(" ", edge_style));
+        let mut column = mx + 1;
         for (i, seg) in segments.iter().enumerate() {
             if i > 0 {
                 spans.push(Span::styled(" · ", mid_sep));
@@ -938,6 +941,18 @@ fn render_row2(
                 seg.text.as_str()
             };
             let style = if hovered { HOVER_STYLE } else { seg.style };
+            if i > 0 {
+                column += 3;
+            }
+            if let Some(icon) = ["♨", "▤"].into_iter().find(|s| text.starts_with(s)) {
+                robotou_core::graphics::icon(
+                    column,
+                    area.y,
+                    icon,
+                    style.fg.unwrap_or(Color::White),
+                );
+            }
+            column += text.width() as u16;
             spans.push(Span::styled(text.to_string(), style));
         }
         spans.push(Span::styled(" ", edge_style));

@@ -1098,11 +1098,15 @@ pub(crate) fn completion_session_names(limit: usize, deadline: Instant) -> Vec<S
     names
 }
 
-fn metadata_for_place(place: &Place) -> Option<SessionMetadata> {
-    let name = match place {
+fn folder_session(place: &Place) -> String {
+    match place {
         Place::Local(root) => session_for_folder(root),
         Place::Remote { target, root } => session_for_host_folder(target, root),
-    };
+    }
+}
+
+fn metadata_for_place(place: &Place) -> Option<SessionMetadata> {
+    let name = folder_session(place);
     let path = session_path(&name)?;
     path.is_file()
         .then(|| metadata_for_path(name, &path).ok())
@@ -1514,7 +1518,7 @@ impl Choice {
                 let details = metadata
                     .as_ref()
                     .map_or_else(|| place.label(), metadata_text);
-                format!("{icon} {name}{now}  · {details}")
+                format!("{icon} {} · {name}{now}  · {details}", tr("Folder"))
             }
             Choice::Session {
                 name,
@@ -1684,12 +1688,23 @@ impl App {
             Choice::OpenFolder,
             Choice::ConnectHost,
         ]);
-        let mut places = recent();
-        if !places.contains(&current) {
-            places.insert(0, current.clone());
+        // A named session and its root are different resources. Never
+        // synthesize a non-removable recent entry for a named session.
+        let mut places = Vec::new();
+        for place in recent() {
+            if !places.contains(&place)
+                && !self
+                    .desk
+                    .tabs
+                    .iter()
+                    .any(|t| t.id != self.desk.id && t.name == folder_session(&place))
+            {
+                places.push(place);
+            }
         }
+
         choices.extend(places.into_iter().map(|place| Choice::Recent {
-            current: place == current,
+            current: place == current && is_folder_session(&self.session_name),
             metadata: metadata_for_place(&place),
             place,
         }));
@@ -1800,7 +1815,6 @@ impl App {
             return;
         };
         match choice {
-            Choice::Recent { current: true, .. } => self.notify(t!("that workspace is open")),
             Choice::Recent { place, .. } => {
                 if let Err(error) = forget(&place) {
                     self.notify(error.to_string());
@@ -2781,6 +2795,37 @@ mod tests {
         let final_list = read_recent_at(&recent_path).unwrap();
         assert_eq!(final_list.len(), 3);
         assert!(final_list.iter().any(|entry| entry.place == first.place));
+    }
+
+    #[test]
+    fn current_folder_recent_can_be_removed_without_recreating_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = test_data_dir(dir.path());
+        let mut app = App::new_with_root(dir.path());
+        let place = app.workspace_place();
+        remember(place.clone());
+        remember(place.clone());
+        app.open_workspace_picker();
+        let Mode::Workspaces(mut list) = std::mem::replace(&mut app.mode, Mode::Normal) else {
+            panic!()
+        };
+        let matches: Vec<_> = list
+            .choices
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| matches!(c,Choice::Recent{place:p,..} if p==&place).then_some(i))
+            .collect();
+        assert_eq!(matches.len(), 1);
+        app.delete_workspace_choice(&mut list, matches[0]);
+        app.open_workspace_picker();
+        let Mode::Workspaces(list) = &app.mode else {
+            panic!()
+        };
+        assert!(!list
+            .choices
+            .iter()
+            .any(|c| matches!(c,Choice::Recent{place:p,..} if p==&place)));
+        assert_eq!(app.workspace_place(), place);
     }
 
     #[test]

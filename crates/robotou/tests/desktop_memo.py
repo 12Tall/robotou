@@ -50,8 +50,11 @@ $$
     env.update(HOME=str(home), XDG_CONFIG_HOME=str(config), ROBOTOU_HOME=str(home),
                ROBOTOU_DISPLAY="gui", ROBOTOU_SINGLE_INSTANCE="0", LANG="C.UTF-8",
                SHELL="/bin/bash", WINIT_X11_SCALE_FACTOR="1")
+    qt = os.environ.get("ROBOTOU_MEMO_RENDERER") == "qt"
+    if qt:
+        env.update(ROBOTOU_MEMO_RENDERER="qt", ROBOTOU_MEMO_PYTHON=os.environ["ROBOTOU_MEMO_PYTHON"])
     screen = x11.screen = x11.display.Display()
-    app = subprocess.Popen([exe, "--fresh", str(project)], cwd=project, env=env)
+    app = subprocess.Popen([exe, "--wait", "--fresh", str(project)], cwd=project, env=env)
 
     def click(win, x, y):
         xy = screen.screen().root.translate_coords(win, x, y)
@@ -119,10 +122,17 @@ $$
         for char in "proof":
             x11.key(char)
         x11.key("Return")
-        click(editor, 472, 74)
+        if qt:
+            x11.key("b", "Control_L")
+            x11.key("4", "Shift_L")
+        else:
+            click(editor, 472, 74)
         x11.key("x")
         x11.key("6", "Shift_L")
         x11.key("2")
+        if qt:
+            x11.key("4", "Shift_L")
+            x11.key("b", "Control_L")
         shot("formula", editor)
         x11.key("Return")
         time.sleep(.3)
@@ -131,6 +141,8 @@ $$
         shot("created", editor)
         row = db.execute("SELECT title,body FROM memos ORDER BY id DESC LIMIT 1").fetchone()
         assert row[0] == "proof" and "$x^2$" in row[1], row
+        if qt:
+            assert "**" in row[1], row
         x11.key("Escape")
         x11.wait_for(lambda: len(x11.windows()) == 1, "editor still open")
         win.set_input_focus(x11.X.RevertToParent, x11.X.CurrentTime)

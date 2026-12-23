@@ -13,6 +13,7 @@ mod completions;
 mod confirm;
 #[cfg(target_os = "linux")]
 mod connections;
+mod contacts;
 mod context_menu;
 mod debug;
 mod desk;
@@ -27,6 +28,7 @@ mod file_web;
 mod find_files;
 mod hintbar;
 mod host_metrics;
+mod information;
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 mod instance;
 mod jobs;
@@ -112,7 +114,7 @@ use anyhow::{bail, Context as _, Result};
 use robotou_core::session::session_path;
 use robotou_core::t;
 
-const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--version]
+const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--wait] [--version]
        robotou --resident [<folder>] [--session <name>] [--fresh]   (Linux/Windows)
        robotou --resume | --resident-status                       (Linux/Windows)
        robotou --outlook-client | --outlook-sync | --outlook-diagnose
@@ -128,6 +130,7 @@ const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--v
   <folder>          open this folder, with its own session (default: the last workspace)
   --session <name>  session to load and save
   ROBOTOU_DISPLAY   gui or tui to override automatic desktop selection
+  --wait            keep the desktop window attached to this terminal
   --fresh           ignore the saved session and start a new workspace
   --resident        start a persistent workspace; Ctrl+Alt+D detaches the display
   --resume          reconnect to this profile's persistent workspace
@@ -190,6 +193,7 @@ struct Options {
     /// The workspace operand to open, classified only after grammar parsing.
     workspace: Option<String>,
     fresh: bool,
+    wait: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,6 +297,7 @@ fn parse_grammar<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, Stri
     let mut opts = Options {
         session: None,
         workspace: None,
+        wait: false,
         fresh: false,
     };
     let mut iter = args.into_iter().peekable();
@@ -484,6 +489,7 @@ fn parse_grammar<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, Stri
             {
                 return Ok(Parsed::Help);
             }
+            "--wait" if !opts.wait => opts.wait = true,
             "--fresh" if !opts.fresh => opts.fresh = true,
             "--session" if opts.session.is_none() => {
                 opts.session = Some(iter.next().ok_or_else(|| t!("--session needs a name"))?);
@@ -776,6 +782,64 @@ fn main() -> Result<()> {
             std::process::exit(2);
         }
     };
+    #[cfg(feature = "desktop")]
+    if !opts.wait
+        && desktop::wanted()
+        && (std::io::stdin().is_terminal()
+            || std::io::stdout().is_terminal()
+            || std::io::stderr().is_terminal())
+    {
+        use std::process::{Command, Stdio};
+        if let Some(WorkspaceOperand::Local(folder)) =
+            opts.workspace.as_deref().map(workspace_operand)
+        {
+            anyhow::ensure!(
+                opts.session.is_none(),
+                "{}",
+                t!("give a folder or --session, not both")
+            );
+            let folder = workspaces::expand(&folder);
+            anyhow::ensure!(
+                folder.is_dir(),
+                "{}",
+                t!("{folder} is not a folder", folder = folder.display())
+            );
+        }
+        if let Some(name) = &opts.session {
+            workspaces::validate_named_session(name)?;
+        }
+        let mut child = Command::new(std::env::current_exe()?);
+        child
+            .arg("--wait")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(if std::io::stderr().is_terminal() {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            });
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            child.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            child.creation_flags(0x0000_0008 | 0x0000_0200); // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        }
+        let mut child = child.spawn()?;
+        // Report immediate display/initialization failures without waiting for window close.
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            if let Some(status) = child.try_wait()? {
+                anyhow::ensure!(status.success(), "robotou: {status}");
+                break;
+            }
+        }
+        return Ok(());
+    }
     start(
         opts,
         #[cfg(any(target_os = "linux", windows))]
@@ -1072,7 +1136,8 @@ mod main_tests {
             Parsed::Run(Options {
                 session: Some("work".into()),
                 workspace: None,
-                fresh: true
+                fresh: true,
+                wait: false
             })
         );
         assert!(parse_args(["--session".to_string()]).is_err());
@@ -1102,7 +1167,8 @@ mod main_tests {
             Ok(Parsed::Run(Options {
                 session: Some(session),
                 workspace: Some(workspace),
-                fresh: false,
+                wait: false,
+        fresh: false,
             })) if session == "work" && workspace == "dev:/src"
         ));
     }

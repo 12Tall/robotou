@@ -28,7 +28,7 @@ impl EditorPane {
             .map(|b| TabInfo {
                 name: b.name(),
                 path: b.path.as_deref(),
-                read_only: b.read_only,
+                read_only: b.read_only || self.previews.contains_key(&b.identity()),
                 dirty: b.dirty(),
             })
             .collect();

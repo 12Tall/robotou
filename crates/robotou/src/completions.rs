@@ -592,6 +592,10 @@ impl CompletionContext {
                     self.add_flag("--session");
                     pending = Some("--session");
                 }
+                "--wait" => {
+                    self.roles[index] = Role::Flag;
+                    self.add_flag("--wait");
+                }
                 "--fresh" => {
                     self.roles[index] = Role::Flag;
                     self.add_flag("--fresh");
@@ -1064,6 +1068,7 @@ fn root_candidates(
                     t!("Check skipped Outlook events"),
                 );
             }
+            option(&mut out, "--wait", t!("Wait for the window to close"));
             option(&mut out, "--fresh", t!("new workspace"));
             option(&mut out, "--version", t!("print the version"));
             option(&mut out, "-V", t!("print the version"));

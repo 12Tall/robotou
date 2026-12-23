@@ -130,22 +130,24 @@ impl crate::app::App {
         Ok(Source::local(path, local_spawn))
     }
 
-    fn open_preview_source(&mut self, mut source: Source) {
+    fn open_preview_source(&mut self, mut source: Source) -> Result<(), String> {
+        self.focus_preview_editor(&source.path)?;
         source.unsaved = self
             .panes
             .values()
             .flat_map(|pane| pane.unsaved_texts())
             .any(|(path, _)| path == source.path);
-        self.open_in_stack(Box::new(PreviewPane::new(
-            source,
-            self.preview_settings.clone(),
-        )));
+        let path = source.path.clone();
+        let preview = PreviewPane::new(source, self.preview_settings.clone());
+        self.preview_editor_mut(self.focused_id())?
+            .show_preview(path, Box::new(preview));
+        Ok(())
     }
 
     pub(crate) fn preview_file_command(&mut self, args: &[String]) -> Result<(), String> {
         let path = self.preview_path(args)?;
         let source = self.preview_source(path)?;
-        self.open_preview_source(source);
+        self.open_preview_source(source)?;
         Ok(())
     }
 
@@ -154,8 +156,7 @@ impl crate::app::App {
             return Err(t!("no such file: {path}", path = path.display()));
         }
         let source = Source::local(path.to_path_buf(), self.local_preview_spawn());
-        self.open_preview_source(source);
-        Ok(())
+        self.open_preview_source(source)
     }
 
     pub(crate) fn open_outside_command(&mut self, args: &[String]) -> Result<(), String> {

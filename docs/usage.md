@@ -146,18 +146,22 @@ calendar_wallpaper = false
 On X11, transparency requires a compositor. On Wayland, the calendar needs the layer-shell protocol.
 If it is unavailable, the workspace still opens. Terminal mode does not create a calendar window.
 
+From an interactive shell, launching the desktop app returns control to the shell.
+Use `robotou --wait` to keep it attached. The TUI stays in the foreground.
+When many plugins are enabled, their buttons move to a separate row on taller desktops.
+
 ### Rich preview setup
 
 On the desktop, opening Markdown, HTML, PDF or a supported image previews it in the editor area.
 Choose **Edit source** in the Files menu for Markdown or HTML.
 
 Use **Preview in workspace** from View, a file context menu or the context menu of an open HTML message.
-Alt+A also accepts `file preview_rich [path]`. Text and separate-window actions remain available.
+Alt+A also accepts `file preview_rich [path]`. The text preview shares the editor tab strip.
 
 For PNG, JPEG or the first frame of a GIF, the desktop window draws the image directly.
 The same action works on SSH files with read access. Reopening the same image in the current workspace tab keeps its zoom.
 Use F to fit, 1 for actual pixels, + or − or the wheel to zoom, and drag or press arrows to pan.
-F5 reads the image again. Esc closes the image pane. The original full-screen viewer is still available.
+F5 reads the image again. Esc closes the image tab.
 Switching away releases the decoded image and its worker. Returning reads the file again at the previous zoom and position.
 This can require another SSH read. Split panes that remain visible keep their images.
 
@@ -204,8 +208,8 @@ $env:ROBOTOU_PREVIEW_PYTHON = "$HOME\robotou-preview\Scripts\python.exe"
 & $env:ROBOTOU_PREVIEW_PYTHON -m pip install PyQt6 pypdfium2
 ```
 
-Scripts and external resources are disabled. Qt text layout has limited CSS and omits embedded images.
-Linux prefers Poppler when available. The existing separate-window viewer has its own dependencies.
+Scripts and network resources are disabled. Qt supports a subset of CSS and image formats.
+Linux prefers Poppler when available.
 
 ## Navigation
 
@@ -388,6 +392,9 @@ F5 refreshes the sample. Tab switches actions, Enter runs the selected action an
 - In Settings → Status bar, toggle `status_metrics_disk` and `status_metrics_temperature` independently.
   The default interval is two seconds. Narrow windows hide lower-priority readings first.
   Disk use changes color at 90% and 95%. Temperature changes color at 85°C and 95°C.
+
+Alt+M opens notification history over the workspace. Esc returns to the previous editor tab.
+The bottom bar shows ♨ for CPU temperature and ▤ for workspace disk use.
 
 Notifications appear above workspace content at the top right. Ordinary notices disappear
 after a few seconds. Important alerts such as a failed save stay ahead of successes. Click `×`
@@ -1285,7 +1292,7 @@ use text blocks without original-pixel mode. If auto-detection is wrong, set
 The viewer accepts up to 32 million pixels and 64 MiB of input. SSH previews are confined
 to the workspace. Hosts advertising `image-preview-v1` return the visible portion in tiles for
 files over 2 MiB. Older hosts with scoped file reads can send original files up to 16 MiB.
-Use the separate window for WebP and BMP or for another way to view full detail.
+Use the desktop editor to view WebP and BMP.
 
 In the files panel press Ctrl+Shift+F for **Find in files** or Alt+Shift+R for **Replace in files**. Both are
 also on the right-click menu. They search the whole local or remote project, regardless of the
@@ -1296,46 +1303,19 @@ menu; without a path, the command previews the file shown by the editor. The tab
 finds, F3/Shift+F3 move between matches, Ctrl+C copies, F5 converts again, and Esc stops a conversion.
 Preview tabs are left out of saved sessions.
 
-**Preview in separate window** opens one reusable, read-only window on Linux or Windows.
-Select one file in Files and use its context menu, the View menu, or the action palette.
-`file preview_window [path]` works on a selection, a focused editor or an explicit path.
-Open the window from Files to follow the selected file. Pause on an item for 150 ms to load it.
-Arrow keys and mouse selection work alike. Folders, marked selections and unsupported formats
-leave the last preview visible. Switching selections cancels pending reads,
-including unsaved HTML snapshots, before the window receives the next document.
-Explicit paths and editor previews start pinned.
-Use **Toggle preview following file selection** in View or run `file preview_follow` to pin or
-resume. Closing the window stops automatic reads. Bind `file.preview_window` or
-`file.preview_follow` in your keymap if desired.
-The shortcut list reflects your binding. Existing `p` and `P` actions are unchanged.
+**Preview in editor** opens the selected file in the editor’s own tab strip.
+The compatibility command is `file preview_window [path]`. When started from Files it follows
+the selection after a 150 ms pause. Use **Toggle preview following file selection** or
+`file preview_follow` to pin the file or resume following.
 
-| Linux window control | Keyboard |
-| --- | --- |
-| Zoom | + / − or Ctrl + wheel |
-| Reset zoom | 0 |
-| Previous / next PDF page | PgUp / PgDn |
-| Close | Esc |
+On the desktop, preview and source share the same tab. Press **e** in Markdown or HTML to
+edit the source. Reopen the preview to render the current draft. An unsaved buffer stays intact.
+Click a relative file link, or select it with Tab or Shift+Tab and press Enter.
+Images and local styles resolve relative to the document within the workspace.
+Page scripts and network requests are blocked. HTML support varies by renderer.
+A recognized SQLite database opens in the DB plugin. SQL scripts and plain text use the editor.
 
-On Windows the window uses Microsoft Edge WebView2 Runtime in private mode.
-Use Ctrl+plus, Ctrl+minus and Ctrl+0 for zoom, Ctrl+wheel for fine adjustments,
-and the built-in PDF controls to navigate. Typing 0 in the page number field
-does not reset zoom. Close with Esc or the window close button.
-The GNU Windows build needs the matching `WebView2Loader.dll` beside `robotou.exe`.
-The MSVC build links the loader statically. If WebView2 is unavailable, use text preview.
-
-On Linux the TUI host needs a graphical desktop and system Python 3. On Debian install
-`python3-gi python3-gi-cairo python3-pil gir1.2-gtk-3.0 gir1.2-webkit2-4.1 poppler-utils`.
-A local TUI can read files in its SSH workspace. A headless TUI can still use text preview.
-The window never launches an external browser automatically.
-
-Supports UTF-8 HTML (including unsaved editor text), PNG, JPEG, GIF (first frame on Linux), WebP, BMP
-and PDF up to 16 MiB. Images are limited to 32 million pixels. HTML uses inline styles and
-embedded data images. Scripts, linked resources and navigation are disabled. Use web preview
-for interactive pages. Switching workspaces or disconnecting SSH closes the window.
-
-`file preview_web [path]` (also **Preview in web view** in the menus, or `P` in the Files
-panel) opens supported local or SSH-host Markdown, HTML, images, audio/video, and PDF documents in a
-separate browser window. Markdown and HTML start from the editor's current buffer, including unsaved
+In the TUI, `file preview_web [path]` opens the browser for supported files. Markdown and HTML start from the editor's current buffer, including unsaved
 text. Accepted browser edits update that buffer and regenerate the preview; **Refresh** reads the
 current editor text again. Only an explicit save writes the text file, using the same editor
 admission and conflict handling as a TUI save. PDF uses the browser's native viewer.
@@ -1517,7 +1497,7 @@ the selection and Ctrl+Shift+V pastes the clipboard; the program sees neither. P
 selection and paste.
 
 **Ctrl+click an image path** in terminal output for an [image preview](#file-preview-and-opening-outside).
-PNG, JPEG and GIF open in the terminal. WebP and BMP open in the separate window.
+Desktop previews use editor tabs. The TUI can display PNG, JPEG and GIF in the terminal.
 When a program captures the mouse, use Shift+drag to select the path first.
 Use a path inside the SSH workspace for a remote image. An attachment label such as
 `[Image #1]` alone carries no file path.
@@ -1636,6 +1616,12 @@ the profile to reconnect. Device connections stay out of shell history and
 are never reopened automatically on workspace restore.
 
 ### Terminal sessions
+
+With Terminal focused, use **View → Split right** (Ctrl+Alt+\) or **Split down** (Ctrl+Alt+−).
+Alt+A also accepts `vsplit` or `split`. These commands follow the current keymap.
+Split again to nest layouts. Click a shell or its tab to focus it. Drag a divider to resize.
+In a very small panel only the active shell is shown. Expand it to see the group again.
+Closing a shell gives its remaining space to its neighbor. Split positions last for this run.
 
 **Sessions** (`sessions`, or Sessions → Terminal sessions) is a tab listing the workspace's terminal
 sessions kept here and, in a remote workspace, kept by robotou's server on its host. Each row shows whether a
@@ -3859,6 +3845,11 @@ off does not delete it.
 ### Markdown memos
 
 Use **View → Memos** or **Alt+A** and `memo`. Enable the add-on once when prompted.
+Click a memo to preview it. Esc returns through the current view and closes the plugin from its list.
+Use **F3** to assign a folder and comma-separated tags, then **Ctrl+S**.
+Use **F4** and **Enter** to filter by a folder or tag. In the folder list, **n** creates,
+**F2** renames and **Delete** then **y** removes the folder while keeping its memos.
+
 Choose **n** or `memo new` to create a memo. Press **Enter** or **F2** to edit it,
 **Ctrl+F** to filter titles and bodies, **F5** to refresh, or **Delete** then **y** to remove it.
 Cancel a filter or deletion with **Esc**.
@@ -3884,9 +3875,15 @@ The table stores the title, Markdown body (up to 1 MiB), modification time and r
 It is a local SQLite database, outside the mail vault. Protect it with your usual profile backups.
 A stale save leaves your draft open. Copy your edits before reopening the newer version.
 
-The visual editor uses Python 3, GTK 3, PyGObject and WebKitGTK 4.1 on Linux.
-Tiptap and KaTeX are bundled for offline use. The terminal fallback edits Markdown source,
-with a title on the first line, **Ctrl+S** to save and **Esc** to cancel.
+On Linux, the visual editor uses Python 3, GTK 3, PyGObject and WebKitGTK 4.1.
+Tiptap and KaTeX are bundled for offline use. If the GTK dependencies are missing,
+Robotou tries PyQt6. Set `ROBOTOU_MEMO_RENDERER=qt` to select it directly.
+The Qt editor supports basic Markdown and displays formulas as source. Use **Ctrl+M**
+to edit source directly when preserving specialized Markdown formatting matters.
+Set `ROBOTOU_MEMO_PYTHON` to the absolute path of a Python interpreter to override
+`ROBOTOU_PREVIEW_PYTHON` or the system default.
+The terminal editor uses Markdown source with a title on the first line.
+Press **F9** to toggle formatting, **Ctrl+S** to save or **Esc** to cancel.
 KaTeX supports mathematical expressions. Full LaTeX documents and custom packages are outside this editor's scope.
 
 ### Automatic sync (experimental)
@@ -4265,3 +4262,21 @@ The agent shows a plugin or MCP tool's name, provider and arguments before appro
 workspace. `plugin list` lists the MCP servers, whether they run, their tools and their logs
 (`logs/plugins/mcp-<name>.log`); one that ends is started again on its next tool call, with the same
 back-off as plugins.
+
+## Address book
+
+Press Alt+A, type `contacts` and enable the plugin when prompted. Press **n** to add a contact,
+**F2** to edit, **Ctrl+F** to search and **Delete** to remove a contact after confirmation.
+The name is required. Use a local JPEG or PNG for the avatar. For a company or related person,
+press **Ctrl+Space**, select with arrows, then press **Tab** to accept.
+Use **F3** for a custom field such as QQ or a license plate, **F4** for a relationship,
+and **Ctrl+Delete** to remove the selected pair. **Ctrl+S** saves and **Esc** returns.
+
+Press **q** to show a vCard QR code. It includes the name, phone, email, organization,
+job title and address. Custom fields, relationships and photos stay private.
+The plugin stores contacts in the local profile’s SQLite database without encryption.
+
+## Support
+
+Choose **Help → Sponsor Robotou**. Left and Right switch between PayPal and Alipay.
+Contributions are optional. Esc returns to the workspace.

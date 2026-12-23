@@ -1550,19 +1550,20 @@ fn dragging_over_the_messages_selects_text_that_ctrl_c_copies() {
     send(&mut pane, "hello there");
     wait_idle(&mut pane);
     let shown = screen(&mut pane, 60, 14);
-    let you = row_of(&shown, "you › hello there");
+    let you = row_of(&shown, "╭ you") + 1;
+    assert!(shown.contains("╭ you") && shown.contains("◆ Assistant"));
     let reply = row_of(&shown, "first line");
     let left = MouseEventKind::Down(MouseButton::Left);
     let drag = MouseEventKind::Drag(MouseButton::Left);
 
     // From "hello" to the end of "first", across lines.
-    let x = "you › ".chars().count() as u16;
+    let x = 0;
     mouse(&mut pane, left, x, you, false);
-    mouse(&mut pane, drag, 7, reply, false);
+    mouse(&mut pane, drag, 5, reply, false);
     mouse(
         &mut pane,
         MouseEventKind::Up(MouseButton::Left),
-        7,
+        5,
         reply,
         false,
     );
@@ -1570,7 +1571,7 @@ fn dragging_over_the_messages_selects_text_that_ctrl_c_copies() {
         .selection_text()
         .unwrap_or_else(|| panic!("nothing selected from ({x}, {you}) to (7, {reply}):\n{shown}"));
     assert!(
-        text.starts_with("hello there") && text.ends_with("◆ first"),
+        text.starts_with("hello there") && text.ends_with("first"),
         "{text:?}"
     );
     let shown_after = {
@@ -1597,7 +1598,7 @@ fn dragging_over_the_messages_selects_text_that_ctrl_c_copies() {
 
     // A triple click takes a whole line; a plain click drops the selection.
     mouse(&mut pane, left, 2, reply, true);
-    assert_eq!(pane.selection_text().unwrap(), "◆ first line of the reply");
+    assert_eq!(pane.selection_text().unwrap(), "first line of the reply");
     mouse(&mut pane, left, 2, reply, false);
     mouse(
         &mut pane,

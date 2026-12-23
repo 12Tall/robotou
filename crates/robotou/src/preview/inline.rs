@@ -327,10 +327,15 @@ impl App {
 
     #[cfg(feature = "desktop")]
     pub(super) fn open_image_tab(&mut self, path: std::path::PathBuf) -> Result<(), String> {
-        if !self.focus_image_tab(&path, None) {
-            let viewer = self.make_image_viewer(&path)?;
-            self.open_in_stack(Box::new(ImagePane { viewer, path }));
+        if self
+            .preview_editor_mut(self.focused_id())?
+            .select_preview(&path)
+        {
+            return Ok(());
         }
+        let viewer = self.make_image_viewer(&path)?;
+        self.preview_editor_mut(self.focused_id())?
+            .show_preview(path.clone(), Box::new(ImagePane { viewer, path }));
         Ok(())
     }
     pub(crate) fn poll_inline_image(&mut self) -> bool {

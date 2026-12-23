@@ -169,6 +169,6 @@ fn desktop_image_pane_exposes_its_file_and_handles_view_controls() {
     assert!(ctx.take_requests().iter().any(|request| matches!(
         request,
         Request::Run { command, args }
-            if command.as_str() == "pane.close" && args.is_empty()
+            if command.as_str() == "editor.close_tab" && args.is_empty()
     )));
 }

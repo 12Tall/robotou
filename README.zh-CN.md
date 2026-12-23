@@ -6,7 +6,7 @@
 
 > **Windows 与 macOS 预览版 0.10.0-preview.1** · [下载和使用说明](https://github.com/12Tall/robotou/releases/tag/v0.10.0-preview.1)
 >
-> **Linux 预览版 0.10.0-linux.3** · [下载并使用独立配置试用](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.3)。本桌面分支从 v0.4.1 分出，下方在线安装命令指向稳定版。
+> **Linux 预览版 0.10.0-linux.4** · [下载并使用独立配置试用](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.4)。本桌面分支从 v0.4.1 分出，下方在线安装命令指向稳定版。
 
 [English](README.md) | 简体中文
 
@@ -77,7 +77,8 @@
 - [命令审批](docs/architecture/desktop-agent-command-review.png)显示执行主机、目录、Shell 和超时。按 **d** 查看详情，**Enter** 仅运行一次，**Esc** 拒绝。
   在智能体面板右键打开[操作历史](docs/architecture/desktop-agent-command-history.png)，核对执行位置、耗时和退出码。
 - 在 **视图 → 备忘录** 选中条目即可[分栏预览](docs/architecture/desktop-memo-list.png)。窄窗按 **空格** 预览，按 **a** 将编号加入 Agent 草稿。
-  按 **Enter** 打开[所见即所得编辑器](docs/architecture/desktop-memo.png)。**Ctrl+M** 切换 Markdown 源码，**Ctrl+S** 保存到本机 SQLite。支持行内和独立 LaTeX 公式。
+  按 **Enter** 打开[所见即所得编辑器](docs/architecture/desktop-memo.png)。**Ctrl+M** 切换 Markdown 源码，**Ctrl+S** 保存到本机 SQLite。GTK 版可离线排版 LaTeX 公式。
+  缺少 WebKitGTK 时可使用 [PyQt6 编辑器](docs/usage.md#markdown-memos)，公式显示为源码。
 - 工作区 Agent 可查询邮件、日程、待办和备忘录的标题与日期。读取正文、修改记录和发信都要[逐次确认](docs/architecture/desktop-personal-review.png)。
 - 在 **视图 → [同步中心](docs/architecture/desktop-sync.png)** 选中模块，按 **F5** 单独同步。[窄窗](docs/architecture/desktop-sync-compact.png)也能查看最近结果。选中日历或[待办](docs/architecture/desktop-sync-todo.png)后，可查看上传状态与本地数量。
 - 按 **Alt+S** [同步所选的邮件、日历和待办](docs/usage.md#automatic-sync-experimental)。点击状态栏的“重试失败项”可仅重试失败的模块。
@@ -144,11 +145,21 @@ cargo run --no-default-features --features mail
 - Linux [邮件阅读区](docs/architecture/desktop-mail-body.png)可直接显示 HTML 正文，默认阻止远程图片。按 **h** 切换文本，按 **o** 在工作区预览。仅登录授权会打开系统浏览器。
 - [拖动窗口](docs/architecture/desktop-mail-body-resize.png)时，邮件正文和 HTML、PDF 预览会保留当前页不超过 4 MiB 的画面，停下后按最终尺寸重排。
 - 阅读时，空闲的邮件代理收成一行，点击或按 **Ctrl+J** 展开。[窄窗](docs/architecture/desktop-mail-body-compact.png)可点击标签或按 **F6** 切换列表、正文和邮件代理。
-- HTML 邮件、HTML 文件和 PDF 也可在工作区预览。用工具栏或左右键翻页。保留文本预览与独立窗口。
+- HTML 邮件、HTML 文件和 PDF 也可在工作区预览。用工具栏或左右键翻页。文件预览与源码共用编辑器标签。
 - HTML 和 PDF 预览按需启动 Python 3 子进程。Linux 可用 WebKitGTK 4.1 与 Poppler。三端通用路径可选 PyQt6 与 pypdfium2。
 - 图片标签隐藏时释放解码缓存，切回后重新读取，保留缩放和平移位置。SSH 图片可能需要再次传输。
 - 默认按内容选择 HTML 渲染器。安装 PyQt6 后可设置 `ROBOTOU_HTML_RENDERER=qt` 使用静态排版，复杂样式可能简化。
 - 内置终端支持部分 Kitty 图片指令。完整范围、安装方法和实测见[桌面方案](docs/architecture/desktop.md)。
+
+从交互式命令行启动桌面版后，可继续使用原终端。加 `--wait` 可等待窗口退出。
+Markdown 和 HTML 预览按 **e** 原位编辑。点击文件链接或按 Tab 选中后回车。SQLite 数据库自动进入 DB 插件。
+焦点在终端时，按 **Ctrl+Alt+\\** 左右拆分，按 **Ctrl+Alt+−** 上下拆分。拖动分隔线可调节大小。
+按 Alt+A 输入 `contacts` 打开[通讯录](docs/usage.md#address-book)，输入 `memo` 打开备忘录。
+
+## 自愿赞助
+
+在「帮助 → 赞助 Robotou」查看打赏码。也可通过 [Buy Me a Coffee](https://buymeacoffee.com/robotou)、
+[PayPal](assets/support/support_paypal.png) 或[支付宝](assets/support/support_alipay.jpg)支持开发。
 
 ## 终端图片预览
 
@@ -156,7 +167,7 @@ cargo run --no-default-features --features mail
 
 - **F** 适应窗口，**1** 查看原像素，**+ / -** 或滚轮缩放，方向键或鼠标拖动平移。**F5** 重新读取，**Esc** 或右键退出。底栏也可单击。
 - 支持 PNG、JPEG 和 GIF 首帧。自动识别 Kitty、iTerm2 和 SIXEL 终端。没有像素尺寸或经过 tmux、screen 时使用彩色字符预览。字符模式不提供原像素显示。
-- 也可运行 `file preview_window 图片路径` 打开独立窗口。WebP 和 BMP 的 Ctrl+单击仍使用独立窗口。
+- 也可运行 `file preview_window 图片路径` 在编辑器中预览图片，桌面端支持 WebP 和 BMP。
 - SSH 工作区只读取项目内文件。新服务端按可见区域传输大图。支持受限读取的旧服务端最多读取 16 MiB。详见[预览说明](docs/architecture/terminal-image-preview.md)。
 
 ## 语言服务器

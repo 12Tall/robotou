@@ -6,17 +6,36 @@ import re
 import shutil
 import subprocess
 import sys
+from urllib.parse import unquote
 
 MAX_PIXELS = 16_000_000
-POLICY = ("default-src 'none'; style-src 'unsafe-inline'; img-src data:; "
+POLICY = ("default-src 'none'; script-src 'none'; style-src 'unsafe-inline' data:; img-src data:; "
           "font-src data:; base-uri 'none'; form-action 'none'; connect-src 'none'; "
           "media-src 'none'; object-src 'none'; frame-src 'none'")
+
+
+links = []
+anchors = {}
 
 
 def header(width, height, pages):
     if width < 1 or height < 1 or width * height > MAX_PIXELS:
         raise ValueError("invalid image")
-    sys.stdout.buffer.write((json.dumps({"width": width, "height": height, "pages": pages}) + "\n").encode())
+    info = {"width": width, "height": height, "pages": pages}
+    if links:
+        info["links"] = links
+    if anchors:
+        info["anchors"] = anchors
+    # Leave room for JSON escapes within the host's bounded header.
+    while True:
+        payload = (json.dumps(info, ensure_ascii=False) + "\n").encode()
+        if len(payload) <= 256 * 1024:
+            break
+        if anchors:
+            anchors.clear()
+        else:
+            del links[len(links)//2:]
+    sys.stdout.buffer.write(payload)
 
 
 def emit(width, height, pages, rgba):
@@ -96,6 +115,43 @@ def pdfium(data, width, page):
         emit(bitmap.width, bitmap.height, count, memoryview(bitmap.buffer).cast("B"))
 
 
+def qt_markup(source):
+    # QTextDocument can hide every sibling after an unclosed HTML link tag.
+    # Preserve text, comments, quoted attributes and already closed tags verbatim.
+    if not re.search(r"<link\b", source, re.I):
+        return source
+    from html.parser import HTMLParser
+    from io import StringIO
+
+    class Links(HTMLParser):
+        row = 1
+        offset = 0
+        start = 0
+
+        def handle_starttag(self, tag, attrs):
+            if tag == "link":
+                row, col = self.getpos()
+                while self.row < row:
+                    self.offset = source.index("\n", self.offset) + 1
+                    self.row += 1
+                end = self.offset + col + len(self.get_starttag_text()) - 1
+                output.write(source[self.start:end])
+                output.write(" /")
+                self.start = end
+
+        def handle_startendtag(self, tag, attrs):
+            pass
+
+    output = StringIO()
+    parser = Links()
+    parser.feed(source)
+    parser.close()
+    if not parser.start:
+        return source
+    output.write(source[parser.start:])
+    return output.getvalue()
+
+
 def rich_text(data, width):
     # A portable, static HTML subset. Never let the default loader open a URL or path.
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -103,15 +159,61 @@ def rich_text(data, width):
 
     class Document(QTextDocument):
         def loadResource(self, kind, url):
+            if url.scheme() == "data":
+                import base64
+                prefix, _, encoded = bytes(url.toEncoded()).partition(b",")
+                try:
+                    if prefix.startswith(b"data:image/") and prefix.endswith(b";base64"):
+                        return QImage.fromData(base64.b64decode(encoded, validate=True))
+                    if prefix == b"data:text/css;base64":
+                        return base64.b64decode(encoded, validate=True).decode("utf-8", "replace")
+                except ValueError:
+                    pass
             return QImage()
 
     app = QGuiApplication([])
     doc = Document()
-    doc.setHtml(data.decode("utf-8", "replace"))
+    doc.setHtml(qt_markup(data.decode("utf-8", "replace")))
     doc.setTextWidth(width)
     height = max(1, math.ceil(doc.size().height()))
     if width * height > MAX_PIXELS:
         raise ValueError("document is too tall")
+    # QTextDocument gives link fragments in logical document coordinates.
+    block = doc.begin()
+    while block.isValid() and (len(links) < 256 or len(anchors) < 256):
+        box = doc.documentLayout().blockBoundingRect(block)
+        if block.blockFormat().headingLevel():
+            slug = re.sub(r"\s+", "-", re.sub(r"[^\w\s-]", "", block.text().strip().lower()))
+            if len(anchors) < 256 and len(slug.encode()) <= 384:
+                anchors.setdefault(slug, max(0, int(box.y())))
+        it = block.begin()
+        while not it.atEnd() and (len(links) < 256 or len(anchors) < 256):
+            part = it.fragment()
+            attr = part.charFormat()
+            for name in attr.anchorNames():
+                if len(anchors) < 256 and len(name.encode()) <= 384:
+                    anchors.setdefault(name, max(0, int(box.y())))
+            href = attr.anchorHref()
+            if href and len(links) < 256 and len(href.encode()) <= 384:
+                start = part.position() - block.position()
+                end = start + part.length()
+                layout = block.layout()
+                for i in range(layout.lineCount()):
+                    line = layout.lineAt(i)
+                    lo = max(start, line.textStart())
+                    hi = min(end, line.textStart() + line.textLength())
+                    if hi <= lo:
+                        continue
+                    x1, x2 = line.cursorToX(lo)[0], line.cursorToX(hi)[0]
+                    links.append(dict(href=href, x=max(0,int(box.x()+min(x1,x2))),
+                                      y=max(0,int(box.y()+line.y())), w=math.ceil(abs(x2-x1)), h=math.ceil(line.height())))
+                    if len(links) >= 256:
+                        break
+            it += 1
+        block = block.next()
+    for link in links:
+        if link["href"].startswith("#"):
+            link["anchor"] = anchors.get(unquote(link["href"][1:]))
     picture = QImage(width, height, QImage.Format.Format_RGBA8888)
     picture.fill(0xffffffff)
     painter = QPainter(picture)
@@ -193,11 +295,59 @@ def html(data, width, viewport_height):
             state["error"] = exc
         loop.quit()
 
-    def loaded(web, event):
-        if event == WebKit2.LoadEvent.FINISHED:
+    def measured(web, result, _):
+        try:
+            rects, positions = json.loads(web.evaluate_javascript_finish(result).to_string())
+            anchors.update((name, y) for name, y in positions if len(name.encode()) <= 384)
+            links.extend(r for r in rects if len(r["href"].encode()) <= 384)
+        except Exception:
+            pass
+        finally:
+            settings.set_enable_javascript(False)
             web.get_snapshot(WebKit2.SnapshotRegion.FULL_DOCUMENT,
                              WebKit2.SnapshotOptions.NONE,
                              None, snap_done)
+
+    def loaded(web, event):
+        if event == WebKit2.LoadEvent.FINISHED:
+            # Fixed read-only query. Page scripts remain disabled.
+            script = """(() => {
+              const rows = [];
+              const headings = new Map();
+              for (const node of document.querySelectorAll('[id],a[name]')) {
+                const id = node.id || node.getAttribute('name');
+                if (id && id.length <= 384 && !headings.has(id)) headings.set(id, node);
+                if (headings.size >= 256) break;
+              }
+              for (const node of document.querySelectorAll('h1,h2,h3,h4,h5,h6')) {
+                const slug = node.textContent.trim().toLowerCase().replace(/[^\\p{L}\\p{N}_\\s-]/gu,'').replace(/\\s+/g,'-');
+                if (!headings.has(slug)) headings.set(slug, node);
+              }
+              const positions = [];
+              for (const [name, node] of headings) {
+                if (name.length <= 384) positions.push([name, Math.max(0, Math.floor(node.getBoundingClientRect().top))]);
+                if (positions.length >= 256) break;
+              }
+              for (const a of document.querySelectorAll('a[href]')) {
+                const href = a.getAttribute('href');
+                if (!href || href.length > 384) continue;
+                let dest = null;
+                if (href.startsWith('#')) {
+                  let id = href.slice(1);
+                  try { id = decodeURIComponent(id); } catch {}
+                  dest = document.getElementById(id) || headings.get(id);
+                }
+                for (const r of a.getClientRects()) {
+                  rows.push({href, x: Math.max(0,Math.floor(r.x)), y: Math.max(0,Math.floor(r.y)),
+                      w: Math.ceil(r.width), h: Math.ceil(r.height),
+                      anchor: dest ? Math.max(0,Math.floor(dest.getBoundingClientRect().top)) : null});
+                  if (rows.length >= 256) return JSON.stringify([rows, positions]);
+                }
+              }
+              return JSON.stringify([rows, positions]);
+            })()"""
+            settings.set_enable_javascript(True)
+            web.evaluate_javascript(script, -1, "robotou-measure", None, None, measured, None)
 
     view.connect("load-changed", loaded)
     prefix = ('<!doctype html><meta charset="utf-8">'

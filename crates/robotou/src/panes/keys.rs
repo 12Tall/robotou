@@ -93,10 +93,25 @@ pub(crate) fn common_lines() -> Vec<String> {
             ][..],
         ),
         (
+            tr("Address book"),
+            &[
+                ("n", tr("New contact")),
+                ("F2", tr("Edit")),
+                ("q", tr("Contact QR")),
+                ("F3", tr("Add field")),
+                ("F4", tr("Add relationship")),
+                ("Ctrl+Delete", tr("Remove pair")),
+                ("Ctrl+Space", tr("Suggestions")),
+                ("Ctrl+S", tr("Save")),
+            ][..],
+        ),
+        (
             tr("Memos"),
             &[
                 ("n", tr("New memo")),
                 ("Enter / F2", tr("Edit memo")),
+                ("F3", tr("Folder and tags")),
+                ("F4", tr("Folders and tags")),
                 ("Space", tr("Toggle memo preview")),
                 ("PgUp / PgDn", tr("Scroll preview")),
                 ("a", tr("Add memo ID to Agent draft")),

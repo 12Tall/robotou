@@ -81,6 +81,9 @@ pub struct EditorPane {
     /// An embedding pane owns a single draft, so no file-tab controls are shown.
     embedded: bool,
     buffers: Vec<Buffer>,
+    // Stable identities survive tab reorder. A read-only placeholder owns the tab until
+    // the source is loaded. On an existing buffer only the view changes.
+    previews: HashMap<u64, (PathBuf, Box<dyn Pane>)>,
     dirty_path_hook: Option<robotou_core::DirtyPathHook>,
     active: usize,
     clipboard: Clipboard,
@@ -168,6 +171,7 @@ impl EditorPane {
         EditorPane {
             embedded: false,
             buffers: Vec::new(),
+            previews: HashMap::new(),
             dirty_path_hook: None,
             active: 0,
             clipboard,
@@ -231,6 +235,61 @@ impl EditorPane {
     /// Open a writable recovery copy without reading or creating its destination.
     pub fn open_recovered(&mut self, path: PathBuf, text: &str, cursor: (usize, usize)) {
         self.insert_after_active(Buffer::recovered(path, text, cursor));
+    }
+
+    fn preview(&self) -> Option<&dyn Pane> {
+        self.previews
+            .get(&self.active_buffer()?.identity())
+            .map(|(_, p)| p.as_ref())
+    }
+
+    fn preview_mut(&mut self) -> Option<&mut (dyn Pane + 'static)> {
+        let id = self.active_buffer()?.identity();
+        self.previews.get_mut(&id).map(|(_, p)| p.as_mut())
+    }
+
+    pub fn select_preview(&mut self, path: &Path) -> bool {
+        if let Some(index) = self.buffers.iter().position(|b| {
+            self.previews
+                .get(&b.identity())
+                .is_some_and(|(open, _)| open == path)
+        }) {
+            self.activate(index);
+            return true;
+        }
+        false
+    }
+
+    pub fn show_preview(&mut self, path: PathBuf, view: Box<dyn Pane>) {
+        self.close_popups();
+        if !self.select_preview(&path) {
+            if let Some(i) = self
+                .buffers
+                .iter()
+                .position(|b| b.path.as_deref() == Some(&path))
+            {
+                self.activate(i);
+            } else {
+                self.open_scratch(&file_name(&path), "", None);
+            }
+        }
+        let id = self.buffers[self.active].identity();
+        self.previews.insert(id, (path, view));
+        self.strip_shown = None;
+    }
+
+    pub fn release_preview(&mut self, path: &Path) {
+        let Some((index, buf)) = self.buffers.iter().enumerate().find(|(_, buf)| {
+            self.previews
+                .get(&buf.identity())
+                .is_some_and(|(open, _)| open == path)
+        }) else {
+            return;
+        };
+        let placeholder = buf.path.is_none();
+        if self.previews.remove(&buf.identity()).is_some() && placeholder {
+            self.close_at(index, &mut Ctx::new(), false);
+        }
     }
 
     /// Opens a read-only buffer (a diff or other generated text) as a new sub-tab. `language`
@@ -400,10 +459,18 @@ impl EditorPane {
                 .as_deref()
                 .is_some_and(|p| robotou_core::same_file(p, path))
         }) {
+            self.previews.remove(&self.buffers[index].identity());
             self.active = index;
             return Ok(());
         }
-        let buffer = Buffer::open(path)?;
+        let mut buffer = Buffer::open(path)?;
+        if self.select_preview(path) {
+            self.previews.remove(&self.buffers[self.active].identity());
+            buffer.set_dirty_path_hook(self.dirty_path_hook.clone());
+            self.buffers[self.active] = buffer;
+            self.request_marks(path);
+            return Ok(());
+        }
         self.unopened.retain(|f| Path::new(&f.path) != path);
         self.insert_after_active(buffer);
         self.request_marks(path);
@@ -913,6 +980,7 @@ impl EditorPane {
             return;
         }
         let removed = self.buffers.remove(index);
+        self.previews.remove(&removed.identity());
         if let Some(path) = removed.path.clone().filter(|_| removed.lsp_opened()) {
             ctx.lsp_sync(DocSync::Close { path });
         }
@@ -1315,6 +1383,9 @@ impl Pane for EditorPane {
     }
 
     fn set_scrollbar(&mut self, part: robotou_core::ScrollbarPart, first: usize) {
+        if let Some(p) = self.preview_mut() {
+            return p.set_scrollbar(part, first);
+        }
         match part {
             robotou_core::ScrollbarPart::Editor
             | robotou_core::ScrollbarPart::SqlDraft
@@ -1367,6 +1438,10 @@ impl Pane for EditorPane {
             height: area.height - strip_height,
             ..area
         };
+        if let Some(preview) = self.preview_mut() {
+            preview.render(area, screen, focused, scrollbars);
+            return;
+        }
         let wanted_bar = self.bar_rows();
         let bar = if wanted_bar > area.height.saturating_sub(1) {
             // In a short pane, do not preserve a text row at the cost of hiding the active
@@ -1493,6 +1568,16 @@ impl Pane for EditorPane {
         if ev.row == 0 && presses && self.strip_rows() > 0 {
             return self.strip_mouse(ev, ctx);
         }
+        let rows = self.strip_rows();
+        if let Some(preview) = self.preview_mut() {
+            return preview.handle_mouse(
+                MouseEvent {
+                    row: ev.row.saturating_sub(rows),
+                    ..ev
+                },
+                ctx,
+            );
+        }
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if u32::from(ev.row) < u32::from(self.head_rows()) {
@@ -1594,6 +1679,9 @@ impl Pane for EditorPane {
     }
 
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if let Some(preview) = self.preview_mut() {
+            return preview.handle_key(key, ctx);
+        }
         self.keep_scroll = false;
         if self.buffers.is_empty() {
             return Handled::No;
@@ -1606,6 +1694,9 @@ impl Pane for EditorPane {
         if self.buffers.is_empty() {
             return Handled::No;
         }
+        if self.preview().is_some() {
+            return Handled::No;
+        }
         self.priority_key(key, ctx)
     }
 
@@ -1613,10 +1704,18 @@ impl Pane for EditorPane {
         if self.buffers.is_empty() {
             return Handled::No;
         }
+        if self.preview().is_some() {
+            return Handled::Yes;
+        }
         self.priority_paste(text)
     }
 
     fn handle_event(&mut self, ev: &PaneEvent, ctx: &mut Ctx) {
+        if matches!(ev, PaneEvent::FilesChanged(_)) {
+            for (_, p) in self.previews.values_mut() {
+                p.handle_event(ev, ctx);
+            }
+        }
         match ev {
             PaneEvent::SubTab(step) => self.step_tab(i64::from(*step)),
             PaneEvent::NewSubTab => {
@@ -1657,6 +1756,9 @@ impl Pane for EditorPane {
 
     fn tick(&mut self) -> bool {
         let mut changed = false;
+        for (_, p) in self.previews.values_mut() {
+            changed |= p.tick();
+        }
         while let Ok((path, marks)) = self.mark_rx.try_recv() {
             self.git_marks.insert(path, marks);
             changed = true;
@@ -1669,6 +1771,9 @@ impl Pane for EditorPane {
     }
 
     fn menu(&self) -> Vec<MenuItem> {
+        if let Some(p) = self.preview() {
+            return p.menu();
+        }
         [
             ("b", "save", "editor.save"),
             ("d", "duplicate line", "editor.duplicate_line"),
@@ -1754,6 +1859,9 @@ impl Pane for EditorPane {
     /// What is under the cursor first (a selection, a problem, a name, unsaved text), then the
     /// usual keys. `>command` keys show the key the command is bound to.
     fn hints(&self) -> Vec<(String, String)> {
+        if let Some(p) = self.preview() {
+            return p.hints();
+        }
         let mut out: Vec<(String, String)> = Vec::new();
         fn add(out: &mut Vec<(String, String)>, key: &str, label: &str) {
             if !out.iter().any(|(_, l)| l == label) {
@@ -1865,12 +1973,50 @@ impl Pane for EditorPane {
     }
 
     fn open_file_paths(&self) -> Vec<PathBuf> {
-        self.buffers.iter().filter_map(|b| b.path.clone()).collect()
+        self.buffers
+            .iter()
+            .filter_map(|b| {
+                b.path.clone().or_else(|| {
+                    self.previews
+                        .get(&b.identity())
+                        .map(|(path, _)| path.clone())
+                })
+            })
+            .collect()
+    }
+
+    fn preview_selection(&self) -> Option<PathBuf> {
+        self.previews
+            .get(&self.active_buffer()?.identity())
+            .map(|(path, _)| path.clone())
+    }
+
+    fn set_preview_visible(&mut self, visible: bool) {
+        let active = self.active_buffer().map(Buffer::identity);
+        for (&id, (_, p)) in &mut self.previews {
+            p.set_preview_visible(visible && Some(id) == active);
+        }
+    }
+
+    fn active_file_operations(&self) -> Vec<PathBuf> {
+        self.previews
+            .values()
+            .flat_map(|(_, p)| p.active_file_operations())
+            .collect()
+    }
+
+    fn prepare_close_before(&mut self, deadline: std::time::Instant) {
+        for (_, p) in self.previews.values_mut() {
+            p.prepare_close_before(deadline);
+        }
     }
 
     fn active_file(&self) -> Option<(PathBuf, usize)> {
         let buf = self.buffers.get(self.active)?;
-        Some((buf.path.clone()?, buf.cursor.0 + 1))
+        Some((
+            buf.path.clone().or_else(|| self.preview_selection())?,
+            buf.cursor.0 + 1,
+        ))
     }
 
     fn open_file_text(&self, path: &Path) -> Option<String> {
@@ -2093,6 +2239,9 @@ impl Pane for EditorPane {
     }
 
     fn wants_esc(&self) -> bool {
+        if let Some(p) = self.preview() {
+            return p.wants_esc();
+        }
         self.find.open
             || self.goto.is_some()
             || self.hover.is_some()
@@ -2106,6 +2255,9 @@ impl Pane for EditorPane {
     }
 
     fn status(&self) -> Option<String> {
+        if let Some(p) = self.preview() {
+            return p.status();
+        }
         let buf = self.active_buffer()?;
         let mut text = cursor_position(buf);
         if let Some(problem) = lsp::status_for_cursor(buf) {
@@ -2161,6 +2313,47 @@ impl Pane for EditorPane {
     }
 
     fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
+        if let Some(p) = self.preview_mut() {
+            let preview_action = match id {
+                "editor.find" => "preview.find",
+                "editor.copy" => "preview.copy",
+                "editor.find_next" | "editor.find_prev" => {
+                    let mods = if id == "editor.find_prev" {
+                        KeyModifiers::SHIFT
+                    } else {
+                        KeyModifiers::NONE
+                    };
+                    p.handle_key(KeyEvent::new(KeyCode::F(3), mods), ctx);
+                    return true;
+                }
+                _ => id,
+            };
+            if p.run_command(preview_action, args, ctx) {
+                return true;
+            }
+            // A preview must not pass editing commands to a hidden draft.
+            if id.starts_with("editor.")
+                && !matches!(
+                    id,
+                    "editor.next_tab"
+                        | "editor.prev_tab"
+                        | "editor.close_tab"
+                        | "editor.close_files"
+                        | "editor.open_path"
+                        | "editor.open_at"
+                        | "editor.open_remote_copy"
+                        | "editor.open_remote_batch"
+                        | "editor.follow_disk"
+                        | "editor.open_scratch"
+                        | "editor.reload_path"
+                        | "editor.save"
+                        | "editor.overwrite"
+                        | "editor.new"
+                )
+            {
+                return true;
+            }
+        }
         if find::run_find_command(self, id, args, ctx) {
             return true;
         }

@@ -198,14 +198,15 @@ def verify(exe, home, output, fallback):
         x11.key("F6")
         x11.wait_for(lambda: visible(footer), "switching regions lost scroll position")
         x11.key("g", "Control_L")
-        x11.wait_for(lambda: frame().getpixel((570, 75)) == (114, 204, 220),
+        # Sample the right padding, clear of the centered reader glyphs.
+        x11.wait_for(lambda: frame().getpixel((685, 75)) == (114, 204, 220),
                      "reader tab did not fill the hidden Agent's space")
         click(340, 81)
         x11.wait_for(lambda: not visible(footer), "two-tab layout did not switch")
         x11.key("Escape")
         x11.wait_for(lambda: visible(footer), "Esc did not return to the open message")
         x11.key("g", "Control_L")
-        x11.wait_for(lambda: frame().getpixel((570, 75)) != (114, 204, 220),
+        x11.wait_for(lambda: frame().getpixel((685, 75)) != (114, 204, 220),
                      "Ctrl+G did not restore the Agent tab")
         x11.key("Home")
         x11.wait_for(lambda: visible(badge), "Home did not restore image")

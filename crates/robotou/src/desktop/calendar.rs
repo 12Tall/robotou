@@ -102,7 +102,7 @@ struct Snapshot {
 #[cfg(target_os = "linux")]
 fn grid_input(size: Size) -> ratatui::layout::Rect {
     let px = |v: u32| (v * size.width / WIDTH) as u16;
-    ratatui::layout::Rect::new(px(47), px(70), px(357), px(252))
+    ratatui::layout::Rect::new(px(18), px(70), px(WIDTH - 36), px(365))
 }
 struct Click {
     size: Size,
@@ -190,7 +190,9 @@ impl Wallpaper {
                     Err(error) => tracing::warn!("Calendar day window unavailable: {error}"),
                 }
             }
-        } else if click.ctrl {
+        } else {
+            // With on-demand focus Wayland can deliver the first press
+            // before the keyboard enters. Require Ctrl on the second press.
             self.last_click = Some((click.at, day));
         }
     }

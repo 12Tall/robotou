@@ -527,6 +527,19 @@ struct ReferenceSpan {
     destination: String,
 }
 
+pub(crate) fn rewrite_preview_assets(
+    source: &str,
+    css: bool,
+    replace: impl FnMut(&str) -> Option<String>,
+) -> String {
+    let spans = if css {
+        css_reference_spans(source)
+    } else {
+        html_reference_spans(source)
+    };
+    rewrite_spans(source, spans, replace)
+}
+
 fn rewrite_spans(
     source: &str,
     mut spans: Vec<ReferenceSpan>,

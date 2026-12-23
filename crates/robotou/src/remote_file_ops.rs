@@ -28,6 +28,7 @@ use crate::replace_files::{process_remote_replace_fetch, ReplaceFetchPlan, Repla
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum FetchPurpose {
     Open,
+    Preview,
     /// One fetch started by a marked palette open.
     OpenBatch {
         batch: u64,
@@ -1168,7 +1169,7 @@ impl RemoteFileOps {
     pub(crate) fn start_fetch(&mut self, rel: RelPath, purpose: FetchPurpose) -> Result<(), Busy> {
         let limit = if matches!(
             purpose,
-            FetchPurpose::Database | FetchPurpose::OpenBatch { .. }
+            FetchPurpose::Database | FetchPurpose::Preview | FetchPurpose::OpenBatch { .. }
         ) {
             DATABASE_FETCH_LIMIT
         } else {

@@ -348,7 +348,8 @@ fn a_binary_file_opens_as_a_text_preview() {
         vec![file.path.to_string_lossy().into_owned()],
     )
     .unwrap();
-    assert_eq!(app.focused_kind(), PaneKind::Preview);
+    assert_eq!(app.focused_kind(), PaneKind::Editor);
+    assert!(app.panes[&app.focused_id()].preview_selection().is_some());
     wait_for(&mut app, |app| screen(app).contains("00000000"));
 }
 
@@ -1318,7 +1319,7 @@ fn default_screen() {
 }
 
 #[test]
-fn welcome_mascot_is_coloured_and_hidden_on_a_narrow_screen() {
+fn welcome_mascot_is_coloured_and_visible_on_a_narrow_screen() {
     let mut app = App::new_default();
     let wide = draw_sized(&mut app, 100, 30);
     assert!((0..wide.area.height).any(|y| {
@@ -1335,7 +1336,7 @@ fn welcome_mascot_is_coloured_and_hidden_on_a_narrow_screen() {
             .collect::<String>();
         row.contains("( o-o )")
     });
-    assert!(!has_hat);
+    assert!(has_hat);
 }
 
 #[test]
@@ -10257,4 +10258,149 @@ fn git_dock_drag_tracks_pixels_across_redraw_and_stops_on_release() {
     draw_sized(&mut app, 90, 18);
     assert!(app.drag_git_scrollbar(30, 18));
     assert!(app.scrollbar_drag.is_none());
+}
+
+#[test]
+fn sponsor_tabs_use_modal_coordinates_after_resize() {
+    let mut app = App::new_default();
+    app.execute("help.sponsor", vec![]).unwrap();
+    for (width, label) in [(140, "Alipay"), (96, "PayPal")] {
+        let screen = draw_sized(&mut app, width, 36);
+        let (x, y) = find_text(&screen, label).unwrap();
+        click(&mut app, x, y);
+        let text = screen_sized(&mut app, width, 36);
+        assert!(text.contains(&format!("[ {label} ]")), "{text}");
+    }
+}
+
+#[test]
+fn messages_do_not_replace_editor_tabs_and_sqlite_previews_open_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new_with_root(dir.path());
+    let editor = app.focused_id();
+    let before = app.ws.active_tab().layout.pane_ids();
+    app.notify("notice body");
+    app.execute("messages.show", vec![]).unwrap();
+    assert_eq!(app.modal, Some(Launcher::Messages));
+    assert!(screen(&mut app).contains("notice body"));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(app.focused_id(), editor);
+    assert_eq!(app.ws.active_tab().layout.pane_ids(), before);
+    let path = dir.path().join("example.sqlite3");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE t(x)")
+        .unwrap();
+    for cmd in [
+        "file.preview",
+        "file.preview_web",
+        "file.preview_window",
+        "file.preview_rich",
+    ] {
+        app.execute(cmd, vec![path.to_string_lossy().into_owned()])
+            .unwrap();
+        assert_eq!(app.modal, Some(Launcher::Db), "{cmd}");
+        app.close_modal();
+    }
+}
+
+#[test]
+fn only_database_content_auto_opens_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new_with_root(dir.path());
+    let editor = app.focused_id();
+    for (name, body) in [
+        ("query.sql", "SELECT 1;"),
+        ("empty.sqlite", ""),
+        ("not.db", "ordinary document"),
+        ("fake.db3", "SQLite format 3\0"),
+    ] {
+        let file = dir.path().join(name);
+        std::fs::write(&file, body).unwrap();
+        assert!(!crate::app::is_sqlite(&file));
+        app.open_file(file);
+        assert_eq!(app.modal, None);
+        assert_eq!(app.focused_id(), editor);
+    }
+    let db = dir.path().join("database.data");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("CREATE TABLE t(x)")
+        .unwrap();
+    app.open_file(db);
+    assert_eq!(app.modal, Some(Launcher::Db));
+}
+
+#[test]
+fn preview_and_source_share_one_editor_tab_and_preserve_drafts() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("doc.md");
+    std::fs::write(&file, "# Hello").unwrap();
+    let mut app = App::new_with_root(dir.path());
+    let arg = vec![file.to_string_lossy().into_owned()];
+    app.execute("file.edit_source", arg.clone()).unwrap();
+    let editor = app.focused_id();
+    type_text(&mut app, "foo");
+    let draft = app.panes[&editor].open_file_text(&file).unwrap();
+    assert!(draft.contains("foo"));
+    for _ in 0..2 {
+        app.execute("file.preview", arg.clone()).unwrap();
+        assert_eq!(app.focused_id(), editor);
+        assert_eq!(app.panes[&editor].sub_tab_count(), 1);
+        assert_eq!(app.panes[&editor].preview_selection(), Some(file.clone()));
+        type_text(&mut app, "x");
+        app.execute("file.edit_source", arg.clone()).unwrap();
+        assert!(app.panes[&editor].preview_selection().is_none());
+        assert_eq!(
+            app.panes[&editor].open_file_text(&file),
+            Some(draft.clone())
+        );
+    }
+}
+
+#[test]
+fn terminal_toolbar_opens_both_split_directions() {
+    let mut app = App::new_default();
+    app.execute("term.new", vec!["first".into()]).unwrap();
+    let id = app.docks.terminal;
+    for command in ["pane.split_right", "pane.split_down"] {
+        draw_sized(&mut app, 140, 40);
+        let count = app.panes[&id].sub_tab_count();
+        let index = app.panes[&id]
+            .toolbar()
+            .iter()
+            .position(|t| t.command == command)
+            .unwrap();
+        let area = rect_of(&app, &Hit::Tool(id, index));
+        click(&mut app, area.x, area.y);
+        assert_eq!(app.panes[&id].sub_tab_count(), count + 1);
+    }
+}
+
+#[test]
+fn following_preview_never_releases_another_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new_with_root(dir.path());
+    for name in ["first.html", "second.html"] {
+        std::fs::write(dir.path().join(name), name).unwrap();
+        app.execute(
+            if name == "first.html" {
+                "file.preview_window"
+            } else {
+                "file.preview"
+            },
+            vec![name.into()],
+        )
+        .unwrap();
+    }
+    let id = app.focused_id();
+    app.poll_preview_window();
+    assert!(app.preview_window.is_none());
+    app.preview_editor_mut(id)
+        .unwrap()
+        .release_preview(&dir.path().join("first.html"));
+    assert_eq!(
+        app.panes[&id].preview_selection(),
+        Some(dir.path().join("second.html"))
+    );
 }

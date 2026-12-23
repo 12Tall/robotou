@@ -3,6 +3,7 @@
 mod hosts;
 pub(crate) mod inline;
 mod kinds;
+mod linked;
 mod outside;
 mod pane;
 mod rich;
@@ -21,6 +22,30 @@ use robotou_core::t;
 
 pub use kinds::previews_on_open;
 pub use outside::OutsideJob;
+
+/// Both helpers use an absolute configured interpreter and run in isolated mode.
+pub(crate) fn python_process(variable: &str) -> std::process::Command {
+    use std::{path::PathBuf, process::Command};
+    #[cfg(target_os = "linux")]
+    let command = "/usr/bin/python3";
+    #[cfg(windows)]
+    let command = "python.exe";
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let command = "python3";
+    let command = std::env::var_os(variable)
+        .or_else(|| std::env::var_os("ROBOTOU_PREVIEW_PYTHON"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| command.into());
+    let mut child = Command::new(command);
+    child.arg("-I");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        child.creation_flags(0x08000000);
+    }
+    child
+}
 
 pub const TEXT_LIMIT: usize = 8 * 1024 * 1024;
 pub const FILE_LIMIT: u64 = 16 * 1024 * 1024;
@@ -154,7 +179,8 @@ mod tests {
         std::fs::write(&path, b"%PDF-1.4\n").unwrap();
         let mut app = crate::app::App::new_with_root(dir.path());
         app.open_file(path);
-        assert_eq!(app.focused_kind(), PaneKind::Preview);
+        assert_eq!(app.focused_kind(), PaneKind::Editor);
+        assert!(app.panes[&app.focused_id()].preview_selection().is_some());
         let saved = app.capture();
         assert!(saved
             .panes

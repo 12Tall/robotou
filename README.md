@@ -6,7 +6,7 @@
 
 > **Windows and macOS preview 0.10.0-preview.1** · [Downloads and setup](https://github.com/12Tall/robotou/releases/tag/v0.10.0-preview.1)
 >
-> **Linux preview 0.10.0-linux.3** · [Download and try with a separate profile](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.3). This desktop branch diverged at v0.4.1. The online installer below follows the stable release channel.
+> **Linux preview 0.10.0-linux.4** · [Download and try with a separate profile](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.4). This desktop branch diverged at v0.4.1. The online installer below follows the stable release channel.
 
 English | [简体中文](README.zh-CN.md)
 
@@ -77,7 +77,8 @@ Review an agent’s proposed edits in the editor and choose which files to updat
   **d** opens the full request. **Enter** runs it once. **Esc** rejects it. Use **Agent → Action history** to check the exit code.
 - Open **View → Memos** for a [local preview](docs/architecture/desktop-memo-list.png). Press **Space** to expand it.
   Press **a** to add the memo ID to an Agent draft or **Enter** for the [Linux editor](docs/architecture/desktop-memo.png).
-  Use **Ctrl+M** for source and **Ctrl+S** to save to local SQLite. Inline and display LaTeX work offline.
+  Use **Ctrl+M** for source and **Ctrl+S** to save to local SQLite. The GTK editor typesets LaTeX offline.
+  With PyQt6, the [fallback editor](docs/usage.md#markdown-memos) keeps formulas as source.
 - The workspace Agent can find titles and dates in Mail, Calendar, Todo and Memos.
   Each body read, change and outgoing message needs [individual approval](docs/architecture/desktop-personal-review.png).
 - **View → [Sync center](docs/architecture/desktop-sync.png)** shows each module’s latest result, even in [narrow windows](docs/architecture/desktop-sync-compact.png). Select Calendar or [To Do](docs/architecture/desktop-sync-todo.png) to see upload status and local counts. Press **F5** to sync the selected module.
@@ -150,6 +151,18 @@ Use **Preview in workspace** for PNG, JPEG, GIF, HTML, PDF or an HTML email.
 Image tabs support zoom and drag. The PDF toolbar supports mouse and keyboard navigation.
 Hidden image tabs release decoded pixels and reload on return. HTML previews select an available renderer on demand.
 See [preview setup](docs/usage.md#desktop-window) and the [desktop plan](docs/architecture/desktop.md).
+
+The desktop app returns control to an interactive shell after launch. Use `robotou --wait` to keep it attached.
+Markdown and HTML previews share a tab with the source. Press **e** to edit.
+Follow local links with a click or Tab and Enter. SQLite databases open in DB.
+With Terminal focused, split right with **Ctrl+Alt+\\** or down with **Ctrl+Alt+−**.
+Use Alt+A and `contacts` for the [address book](docs/usage.md#address-book) or `memo` for notes.
+
+## Support Robotou
+
+Optional tips help fund development. Choose **Help → Sponsor Robotou** or use
+[Buy Me a Coffee](https://buymeacoffee.com/robotou), [PayPal](assets/support/support_paypal.png)
+or [Alipay](assets/support/support_alipay.jpg).
 
 ## Local checks
 

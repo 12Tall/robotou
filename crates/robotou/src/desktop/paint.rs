@@ -147,7 +147,7 @@ impl<'a> Canvas<'a> {
             area.height as usize * self.ch,
         );
         let (bytes, channels, top, offset): (&[u8], usize, usize, usize) = match pixels {
-            Raster::Photo(rgb) => (rgb, 3, 0, ah.saturating_sub(h) / 2),
+            Raster::Photo(rgb) | Raster::ModalPhoto(rgb) => (rgb, 3, 0, ah.saturating_sub(h) / 2),
             Raster::Page { rgba, top } | Raster::MailBody { rgba, top } => {
                 (rgba, 4, *top as usize, 0)
             }
@@ -349,6 +349,12 @@ impl Painter {
             .or_insert_with(|| icons::shape(id, w as u32, h as u32));
         for (i, p) in mask.pixels().iter().enumerate() {
             if p.alpha() != 0 {
+                let tint = if id == "agent" {
+                    let c = p.demultiply();
+                    u32::from_be_bytes([0, c.red(), c.green(), c.blue()])
+                } else {
+                    tint
+                };
                 buf.pixel(x + i % w, y + i / w + usize::from(!graph), tint, p.alpha());
             }
         }
@@ -418,6 +424,7 @@ impl Painter {
                         symbol,
                         color,
                     } if (modal.is_none()
+                        || (matches!(symbol, "♨" | "▤") && y + 2 >= grid.area.bottom())
                         || (matches!(
                             (app.modal, symbol),
                             (Some(crate::app::Launcher::Db), "⛁" | "▦")
@@ -429,7 +436,8 @@ impl Painter {
                         ) && modal.is_some_and(|area| area.contains((x, y).into()))))
                         && grid.cell((x, y)).is_some_and(|c| c.symbol() == symbol) =>
                     {
-                        decor.insert((x, y), (symbol.to_owned(), rgb(color, FG), false));
+                        let name = if symbol == "◆" { "agent" } else { symbol };
+                        decor.insert((x, y), (name.to_owned(), rgb(color, FG), false));
                     }
                     Graphic::Graph {
                         x,
@@ -455,6 +463,15 @@ impl Painter {
                         if app.modal == Some(crate::app::Launcher::Mail)
                             && modal.is_some_and(|rect| rect.intersection(body) == body)
                         {
+                            images.push(g);
+                        }
+                    }
+                    Graphic::Raster {
+                        area,
+                        pixels: Raster::ModalPhoto(_),
+                        ..
+                    } => {
+                        if modal.is_some_and(|rect| rect.intersection(area) == area) {
                             images.push(g);
                         }
                     }

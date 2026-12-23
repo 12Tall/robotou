@@ -70,11 +70,14 @@ impl Tab {
         let (icon, status, color) = self.status();
         let base = if active {
             Style::default()
-                .bg(Color::DarkGray)
+                .bg(Color::Rgb(40, 73, 95))
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::Gray)
+            Style::default()
+                .fg(Color::Gray)
+                .bg(Color::Rgb(32, 43, 58))
+                .add_modifier(Modifier::BOLD)
         };
         let accent = base.fg(color);
         let mut detail = String::new();
@@ -98,13 +101,19 @@ impl Tab {
         let name = cut(&self.title, name_room);
         let pad = name_room.saturating_sub(name.width());
         Line::from(vec![
-            Span::styled(if active { "▌" } else { " " }, base.fg(Color::Cyan)),
+            Span::styled(
+                if active { "▌" } else { "▏" },
+                base.fg(if active { Color::Cyan } else { Color::DarkGray }),
+            ),
             Span::styled(format!("{icon} "), accent),
             Span::styled(name, base),
             Span::styled(dirty, base.fg(Color::Yellow)),
             Span::styled(" ".repeat(pad), base),
             Span::styled(detail, accent),
-            Span::styled("│", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                "▕",
+                base.fg(if active { Color::Cyan } else { Color::DarkGray }),
+            ),
         ])
     }
 }
@@ -217,7 +226,7 @@ impl State {
         !self.secondary && self.tabs.len() > 1 && screen.height >= 8 && screen.width >= 16
     }
 
-    pub fn render(&mut self, frame: &mut Frame) {
+    pub fn render(&mut self, frame: &mut Frame, row: u16) {
         self.hits.clear();
         let area = frame.area();
         if !self.has_bar(area) {
@@ -231,14 +240,14 @@ impl State {
             .min(self.tabs.len() - visible);
         let edge = |i: usize| area.x + (i * width as usize / visible) as u16;
         for (i, tab) in self.tabs.iter().skip(start).take(visible).enumerate() {
-            let rect = Rect::new(edge(i), area.y + 1, edge(i + 1) - edge(i), 1);
+            let rect = Rect::new(edge(i), row, edge(i + 1) - edge(i), 1);
             frame.render_widget(
                 Paragraph::new(tab.line(rect.width.into(), tab.id == self.id)),
                 rect,
             );
             self.hits.push((rect, tab.id));
         }
-        let plus = Rect::new(area.right() - 4, area.y + 1, 4, 1);
+        let plus = Rect::new(area.right() - 4, row, 4, 1);
         frame.render_widget(Paragraph::new(" + "), plus);
         self.hits.push((plus, 0));
     }

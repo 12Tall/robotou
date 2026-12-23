@@ -408,7 +408,7 @@ impl Draft {
             ..Self::new(String::new())
         }
     }
-    fn insert(&mut self, s: &str) -> Result<()> {
+    pub(crate) fn insert(&mut self, s: &str) -> Result<()> {
         // An explicit pipe-separated entry supersedes only an untouched default.
         let override_due = s.contains('|')
             && self
@@ -429,7 +429,7 @@ impl Draft {
         self.left.push_str(s);
         Ok(())
     }
-    fn edit(&mut self, code: KeyCode) -> Result<()> {
+    pub(crate) fn edit(&mut self, code: KeyCode) -> Result<()> {
         match code {
             KeyCode::Left => {
                 if let Some(c) = self.left.pop() {
@@ -450,7 +450,11 @@ impl Draft {
         }
         Ok(())
     }
-    fn prompt(&self, width: u16) -> String {
+    pub(crate) fn value(&self) -> String {
+        format!("{}{}", self.left, self.right)
+    }
+
+    pub(crate) fn prompt(&self, width: u16) -> String {
         use unicode_width::UnicodeWidthChar;
         let mut remaining = usize::from(width.saturating_sub(3));
         let mut first = self.left.len();

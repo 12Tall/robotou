@@ -259,9 +259,12 @@ pub fn draw_strip(area: Rect, buf: &mut Buffer, tabs: &[(String, bool)]) {
                     .bg(Color::Cyan)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::Gray)
+                Style::default().fg(Color::Gray).bg(Color::Rgb(32, 43, 58))
             };
-            [Span::styled(label.clone(), style), Span::raw(" ")]
+            [
+                Span::styled(label.clone(), style),
+                Span::styled(" ", Style::default().bg(Color::Rgb(12, 19, 28))),
+            ]
         })
         .collect();
     Paragraph::new(Line::from(spans)).render(area, buf);

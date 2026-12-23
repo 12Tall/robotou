@@ -60,6 +60,8 @@ pub fn cell_size() -> Option<(u16, u16)> {
 #[derive(Clone, Debug)]
 pub enum Raster {
     Photo(Arc<Vec<u8>>),
+    /// Local images painted inside a modal, never behind it.
+    ModalPhoto(Arc<Vec<u8>>),
     Page {
         rgba: Arc<Vec<u8>>,
         top: u32,
@@ -149,7 +151,7 @@ pub fn graph(x: u16, y: u16, glyph: char, color: Color, node: Option<CommitNode>
 }
 pub fn raster(area: Rect, width: u32, height: u32, pixels: Raster) {
     let (channels, len, start) = match &pixels {
-        Raster::Photo(rgb) => (3, rgb.len(), 0),
+        Raster::Photo(rgb) | Raster::ModalPhoto(rgb) => (3, rgb.len(), 0),
         Raster::Page { rgba, top } | Raster::MailBody { rgba, top } => (4, rgba.len(), *top),
     };
     if !area.is_empty()
